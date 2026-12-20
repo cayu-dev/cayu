@@ -22,7 +22,12 @@ _SettlementT = TypeVar("_SettlementT")
 # Keep public-only admission stable across supported Python patch versions. These
 # classifications were corrected in Python 3.13 and backported to later 3.11/
 # 3.12 patch releases, but Cayu also supports earlier patch releases.
-_IPV4_NON_GLOBAL_NETWORKS = (ipaddress.IPv4Network("192.0.0.0/24"),)
+_IPV4_NON_GLOBAL_NETWORKS = (
+    ipaddress.IPv4Network("192.0.0.0/24"),
+    # Azure's platform address: allocated as public, answered by the host to each
+    # virtual machine, and part of how a machine gets its configuration.
+    ipaddress.IPv4Network("168.63.129.16/32"),
+)
 _IPV4_GLOBAL_EXCEPTIONS = frozenset(
     {
         ipaddress.IPv4Address("192.0.0.9"),

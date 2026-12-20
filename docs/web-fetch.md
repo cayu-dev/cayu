@@ -233,6 +233,66 @@ The tool has no authenticated-browsing surface. Do not place credentials in a
 URL. Authenticated APIs should use explicit Cayu credential and egress
 boundaries instead.
 
+## An application's own requests
+
+`WebFetchTool` returns text to a model. Application code that needs the raw
+responses, such as a site audit that records every hop, gives its own HTTPX client
+`PublicHttpTransport`:
+
+```python
+import httpx
+
+from cayu.egress import PublicHttpTransport
+
+
+async def audit(url: str, *, max_hops: int, max_bytes: int) -> list[dict]:
+    hops = []
+    async with httpx.AsyncClient(transport=PublicHttpTransport()) as client:
+        request = client.build_request("GET", url, headers={"Accept-Encoding": "identity"})
+        while request is not None and len(hops) < max_hops:
+            response = await client.send(request, stream=True)
+            body = bytearray()
+            try:
+                # As sent: decompressing first could use far more memory than max_bytes.
+                async for chunk in response.aiter_raw():
+                    body.extend(chunk[: max_bytes - len(body)])
+                    if len(body) >= max_bytes:
+                        break
+            finally:
+                await response.aclose()
+            hops.append(
+                {
+                    "url": str(request.url),
+                    "status": response.status_code,
+                    "headers": response.headers.multi_items(),
+                    "body": bytes(body),
+                }
+            )
+            request = response.next_request
+    return hops
+```
+
+Every status, header, content type and body reaches the caller. Opening a
+connection resolves the host once, refuses it (`EgressDestinationDeniedError`)
+unless every answer is a public address, and connects to the addresses it
+checked, so a name that answers differently a moment later changes nothing. Each
+redirect opens its connection the same way, whether the client follows it
+(`follow_redirects=True`) or the code above does. Loopback, private, link-local,
+shared, multicast and reserved addresses are refused, cloud metadata addresses
+among them, in their IPv4, IPv6, IPv4-mapped and translated forms. A name that
+doesn't resolve is `httpx.ConnectError`.
+
+There is no separate function that only checks a URL: its answer could be out of
+date by the time something else connects.
+
+The transport decides addresses only. Schemes, ports, size, time and the number of
+redirects are the application's choice, and a client that follows redirects itself
+reads each hop's whole body, so bound it as above when the source isn't trusted. It
+uses no proxy, because a proxy would resolve the name again, so don't give the
+client `proxy=` or `mounts=`. Like `WebFetchTool`, it doesn't isolate the process:
+other code in it can still connect anywhere, and a public address that routes back
+to your own deployment is still a public address.
+
 ## Runner-backed browser adapter
 
 `WebFetchTool(adapter=BrowserWebFetchAdapter())` preserves the same tool name,

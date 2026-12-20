@@ -630,6 +630,12 @@ or a hosted adapter; see
 Do not write a second fetch tool beside it; one without admission lets a model
 read the deployment's own network.
 
+When your own code has to fetch URLs it didn't choose and `WebFetchTool` returns
+too little (a site audit that records every hop's status, headers, type and body),
+give your HTTPX client `cayu.egress.PublicHttpTransport`. It makes the same address
+check part of opening each connection and leaves statuses, types and bodies to you;
+see [an application's own requests](https://github.com/cayu-dev/cayu/blob/main/docs/web-fetch.md#an-applications-own-requests).
+
 ## Keep a tool's result inside its bound
 
 A tool's result is stored whole in its terminal event, so a result larger than
