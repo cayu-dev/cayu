@@ -133,7 +133,7 @@ The app calls only the application's API under `/app`, never Cayu's `/api`:
 | `GET /app/settings` | The Agent's managed settings, where each value comes from and the `cayu cloud settings` commands that change it, and the settings it reads at start-up |
 | `GET /app/overview` | The Agent's metrics for the person (`integrations/http/overview_metrics.py`) and what waits in Cayu's inbox |
 | `GET /app/task-runs` | The person's Cayu tasks, one row per run of the Agent's work |
-| `/app/inbox` | Cayu's inbox for this Agent, listed and settled as the person; Cayu decides what they may do |
+| `/app/inbox` | Cayu's inbox for the whole application, listed and settled as the person; Cayu decides what they may see and do |
 
 The last five are generated (`integrations/http/generated/`, each file marked `GENERATED.`);
 the Agent supplies its people, metrics and start-up settings to `build_generated_router` in

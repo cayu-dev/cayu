@@ -36,6 +36,13 @@ owns it and may rewrite it) or `THE AGENT'S OWN.` (yours).
 | `integrations/http/__init__.py` | The routes under `/app`. The Agent's own go on its `router`, behind the same sign-in. Yours. |
 | `integrations/http/generated/` | The routes the generated pages read: `/app/whoami`, `/app/settings`, `/app/overview`, `/app/task-runs` and `/app/inbox`, and `/app/knowledge` when the Agent has knowledge. Generated. |
 
+The Overview's "Waiting for a person" and `/app/inbox` cover the whole application:
+what waits in the sessions of every agent it registers (an approval a specialist asks
+for, too), its knowledge proposals and its notices. Cayu answers them as the signed-in
+person, so an inbox access rule hides the same items as on `/api/inbox`, and a person it
+limits gets no counts. To list one agent's items, pass `agent_name` to `/app/inbox`; that
+leaves out knowledge proposals and notices, which belong to no agent.
+
 Every app has the generated Overview and Settings, and its navigation links to
 Cayu's Inbox (`/cayu/inbox`), where approvals and questions are decided, and to the
 Developer dashboard. What `web/src/agent/` adds depends on the preset: the agent

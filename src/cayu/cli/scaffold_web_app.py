@@ -63,7 +63,7 @@ from integrations.http.generated import Person, build_generated_router
 from integrations.http.generated.task_runs import operator_tasks
 from integrations.http.overview_metrics import overview_metrics
 
-# The agent the web app's Inbox and Overview are about.
+# The agent the web app starts conversations with.
 AGENT_NAME = "__AGENT_NAME__"
 # The Agent's application in Cayu Cloud when Cloud doesn't say (CAYU_CLOUD_APPLICATION_ID):
 # the slug `cayu cloud init` makes from the project's name.
@@ -95,13 +95,12 @@ def build_router(app: CayuApp, *, development: bool, auth: Any = None) -> APIRou
             fixed_settings=fixed_settings,
             # Operators see every task, as on the Developer dashboard.
             read_tasks=operator_tasks,
-            agent_name=AGENT_NAME,
         )
     )
 
     @router.get("/agent")
     async def agent(signed_in: Person = Depends(person)) -> dict[str, str]:
-        """The agent the web app's Conversations and Inbox are about."""
+        """The agent the web app's Conversations are with."""
 
         return {"name": AGENT_NAME}
 

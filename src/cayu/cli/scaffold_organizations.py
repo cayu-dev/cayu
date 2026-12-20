@@ -630,7 +630,6 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
             application=cloud_application(),
             overview_metrics=overview_metrics,
             fixed_settings=fixed_settings,
-            agent_name=AGENT_NAME,
         )
     )
 
@@ -976,7 +975,6 @@ def _routes(app: CayuApp):
         application="example-agent",
         overview_metrics=_metrics,
         fixed_settings=_fixed,
-        agent_name="example-agent",
         inbox_page="/inbox",
     )
 
@@ -1272,7 +1270,7 @@ def _cayu_inbox_stand_in(seen: list[tuple[str, str, dict[str, Any]]]) -> FastAPI
     """A server whose `/api/inbox` routes record what they were asked, standing in for Cayu's."""
 
     server = FastAPI()
-    items = {"ours": "example-agent", "theirs": "other-agent", "for-carol": "example-agent"}
+    items = {"ours", "specialists", "for-carol"}
 
     @server.get("/api/inbox")
     async def listed(request: Request) -> dict[str, Any]:
@@ -1282,20 +1280,16 @@ def _cayu_inbox_stand_in(seen: list[tuple[str, str, dict[str, Any]]]) -> FastAPI
     @server.get("/api/inbox/counts")
     async def counted(request: Request) -> dict[str, Any]:
         seen.append(("GET", "/inbox/counts", dict(request.query_params)))
-        return {"complete": True, "total_count": 0, "counts": {}}
+        return {"complete": True, "total_count": 3, "counts": {"approval": 2, "notice": 1}}
 
-    @server.get("/api/inbox/{item_id}")
-    async def item(item_id: str) -> dict[str, Any]:
+    @server.post("/api/inbox/{item_id}/settle")
+    async def settle(item_id: str, request: Request) -> dict[str, Any]:
         if item_id == "forbidden":
             raise HTTPException(
                 403, {"code": "role_forbidden", "message": "Your role can't use this."}
             )
         if item_id not in items:
             raise HTTPException(404, "Pending action not found.")
-        return {"id": item_id, "status": "pending", "agent_name": items[item_id]}
-
-    @server.post("/api/inbox/{item_id}/settle")
-    async def settle(item_id: str, request: Request) -> dict[str, Any]:
         if item_id == "for-carol":
             raise HTTPException(403, "Human-review recipient does not match authentication.")
         seen.append(("POST", f"/inbox/{item_id}/settle", await request.json()))
@@ -1304,24 +1298,29 @@ def _cayu_inbox_stand_in(seen: list[tuple[str, str, dict[str, Any]]]) -> FastAPI
     return server
 
 
-def test_the_inbox_is_cayus_for_this_agent_only() -> None:
+def test_the_inbox_is_cayus_for_the_whole_application() -> None:
     seen: list[tuple[str, str, dict[str, Any]]] = []
     app = _app()
     with _client(app, server=_cayu_inbox_stand_in(seen)) as client:
         bob = {"x-person": "bob"}
-        assert client.get("/app/inbox?kind=approval&agent_name=other", headers=bob).status_code == 200
+        assert client.get("/app/inbox?kind=approval", headers=bob).status_code == 200
+        assert client.get("/app/inbox?agent_name=other", headers=bob).status_code == 200
         assert client.get("/app/inbox/counts?q=invoice", headers=bob).status_code == 200
         decision = {"decision": "approve", "reason": None}
         settled = client.post("/app/inbox/ours/settle", json=decision, headers=bob)
-        theirs = client.post("/app/inbox/theirs/settle", json=decision, headers=bob)
+        specialists = client.post(
+            "/app/inbox/specialists/settle", json=decision, headers=bob
+        )
         missing = client.post("/app/inbox/missing/settle", json=decision, headers=bob)
     assert seen == [
-        ("GET", "/inbox", {"limit": "50", "kind": "approval", "agent_name": "example-agent"}),
-        ("GET", "/inbox/counts", {"q": "invoice", "agent_name": "example-agent"}),
+        ("GET", "/inbox", {"limit": "50", "kind": "approval"}),
+        ("GET", "/inbox", {"limit": "50", "agent_name": "other"}),
+        ("GET", "/inbox/counts", {"q": "invoice"}),
         ("POST", "/inbox/ours/settle", decision),
+        ("POST", "/inbox/specialists/settle", decision),
     ]
     assert settled.json()["item"]["status"] == "settled"
-    assert (theirs.status_code, missing.status_code) == (404, 404)
+    assert (specialists.status_code, missing.status_code) == (200, 404)
 
 
 def test_the_inbox_keeps_cayus_reason_unless_it_refuses_the_person_outright() -> None:
@@ -1335,12 +1334,18 @@ def test_the_inbox_keeps_cayus_reason_unless_it_refuses_the_person_outright() ->
     assert role.status_code == 403 and "operators" in role.json()["detail"]
 
 
-def test_the_overview_counts_only_this_agents_inbox() -> None:
+def test_the_overview_counts_the_whole_application_and_names_each_kind() -> None:
     seen: list[tuple[str, str, dict[str, Any]]] = []
     with _client(_app(), server=_cayu_inbox_stand_in(seen)) as client:
         answer = client.get("/app/overview", headers={"x-person": "bob"})
     assert answer.status_code == 200
-    assert seen == [("GET", "/inbox/counts", {"agent_name": "example-agent"})]
+    assert seen == [("GET", "/inbox/counts", {})]
+    inbox = answer.json()["inbox"]
+    assert inbox["total"] == 3
+    assert [(row["label"], row["count"]) for row in inbox["by_kind"]] == [
+        ("Approvals", 2),
+        ("Notices", 1),
+    ]
 
 
 def test_the_inbox_says_when_cayu_refuses_the_person() -> None:
@@ -1893,8 +1898,8 @@ both at it, and no page changes.
 The navigation's Runtime group links to Cayu's Inbox (`/cayu/inbox`), where approvals and
 questions are decided, and to the Developer dashboard (`/cayu/`); the Overview's "Waiting for
 a person" links there too. Both are for the Agent's operators: deployed, `OPERATOR_ONLY_AUTH`
-refuses the people Cayu Cloud signs in as members. `/app/inbox` serves this Agent's inbox as
-the signed-in person, for an Inbox page of the app's own.
+refuses the people Cayu Cloud signs in as members. `/app/inbox` serves Cayu's inbox for
+the application as the signed-in person, for an Inbox page of the app's own.
 """
 
 

@@ -33,7 +33,7 @@
     },
     "integrations/http/generated/__init__.py": {
       "reference_sha256": "a9ce5bfa133fa1adb44d33fa8aad22bd3a19cab7fc9afae3eac898a21e9a4f44",
-      "deviation": "The /app/inbox line no longer says an Inbox imported from the Developer dashboard reads it. Passes agent_name to the Overview too, so its counts are this Agent's. Its docstring says settings, overview and task-runs answer with an ETag. Takes `read_tasks` for /app/task-runs, as the task-runs module does. Formatted at ruff's default line length, so `ruff format --check` passes in a project without ruff settings."
+      "deviation": "The /app/inbox line no longer says an Inbox imported from the Developer dashboard reads it. Takes no agent_name: the Overview and /app/inbox cover the whole application. Its docstring says settings, overview and task-runs answer with an ETag. Takes `read_tasks` for /app/task-runs, as the task-runs module does. Formatted at ruff's default line length, so `ruff format --check` passes in a project without ruff settings."
     },
     "integrations/http/generated/cayu_api.py": {
       "reference_sha256": "12a1f7a97847913719a6bc68e61fa8ce44ffc59b65413c97f536120581d25ec3",
@@ -41,11 +41,11 @@
     },
     "integrations/http/generated/inbox.py": {
       "reference_sha256": "61da01208e2d026b32b02734de27f5888abaa606091700911e1d9bac0caec479",
-      "deviation": "The docstring no longer says the route is for an Inbox imported from the Developer dashboard. Only a 401 or Cayu's role_forbidden becomes the closed-inbox 403; another 403 keeps Cayu's reason. The person dependency is declared once on the router. Formatted at ruff's default line length, so `ruff format --check` passes in a project without ruff settings."
+      "deviation": "Lists and settles the whole application's inbox, with agent_name as an optional filter. The docstring no longer says the route is for an Inbox imported from the Developer dashboard. Only a 401 or Cayu's role_forbidden becomes the closed-inbox 403; another 403 keeps Cayu's reason. The person dependency is declared once on the router. Formatted at ruff's default line length, so `ruff format --check` passes in a project without ruff settings."
     },
     "integrations/http/generated/overview.py": {
       "reference_sha256": "05ea3c3217d4d135d3b723059b4341a8a296e9bb18bc2ad06786e72209f909b7",
-      "deviation": "With agent_name, counts only this Agent's inbox items, as /app/inbox lists them; uses the shared sentences from cayu_api.py. Answers through cayu.server.etag's tagged_json with a tag of everything but as_of, so an unchanged overview costs a 304. Formatted at ruff's default line length, so `ruff format --check` passes in a project without ruff settings."
+      "deviation": "Counts the whole application's inbox, as /app/inbox lists it, and names notices; uses the shared sentences from cayu_api.py. Answers through cayu.server.etag's tagged_json with a tag of everything but as_of, so an unchanged overview costs a 304. Formatted at ruff's default line length, so `ruff format --check` passes in a project without ruff settings."
     },
     "integrations/http/generated/settings.py": {
       "reference_sha256": "82e9b0796e48772fdf774ddff908670b4ed11735e1fb750c9f0a392eda3b8228",
@@ -65,7 +65,7 @@
     },
     "tests/test_generated_routes.py": {
       "reference_sha256": "84ee3465b174180c1ccc7645c6b9a78b8b96f4b722a545a691f5ceb6accb7142",
-      "deviation": "Two settings asserts that joined `is False`/`is True` with `and` are split: Cayu's check for literal capability branches in generated projects refuses `False and` and `True and`. Two tests added: the Overview counts only this Agent's inbox, and /app/inbox keeps Cayu's own 403 reason unless Cayu refuses the person outright. Tests for those three: the Overview keeps its metrics when Cayu's inbox fails, a refused value missing from Cloud's values, and a run with open work beyond the window. A store whose status reads miss open tasks, as when they change status between reads, checks that a run with a missed open task isn't reported ended. A test that settings, the Overview and task runs answer an unchanged read with a 304 and a changed one with a new tag. Imports cayu.memberships instead of carrying copies of the membership policy, sharing labels and membership SQL. No departments: Cayu's organizations have members and roles only, and grouping people inside an organization is the application's choice. The reference is to make the same change."
+      "deviation": "Two settings asserts that joined `is False`/`is True` with `and` are split: Cayu's check for literal capability branches in generated projects refuses `False and` and `True and`. Two tests added: the Overview counts the whole application's inbox, and /app/inbox keeps Cayu's own 403 reason unless Cayu refuses the person outright. Tests for those three: the Overview keeps its metrics when Cayu's inbox fails, a refused value missing from Cloud's values, and a run with open work beyond the window. A store whose status reads miss open tasks, as when they change status between reads, checks that a run with a missed open task isn't reported ended. A test that settings, the Overview and task runs answer an unchanged read with a 304 and a changed one with a new tag. Imports cayu.memberships instead of carrying copies of the membership policy, sharing labels and membership SQL. No departments: Cayu's organizations have members and roles only, and grouping people inside an organization is the application's choice. The reference is to make the same change."
     },
     "tests/test_http_api.py": {
       "reference_sha256": "a74e7c077c6ca57065f2c0a0c7bb68df107d23b8fffaa3f3c01b89b2ede6edfc",

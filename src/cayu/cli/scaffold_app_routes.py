@@ -61,14 +61,14 @@ def build_generated_router(
     run_key: RunKey | None = None,
     run_title: RunTitle | None = None,
     read_tasks: TaskReader | None = None,
-    agent_name: str | None = None,
     inbox_page: str | None = None,
 ) -> APIRouter:
     """The generated routes, relative to /app. ``application`` is the Agent's name in Cayu
     Cloud, for the `cayu cloud settings` commands the Settings page shows.
 
-    ``agent_name`` is the Agent's specialist in Cayu; with it, `/app/inbox` serves its
-    inbox and the Overview counts only its items. ``inbox_page`` is where the Overview sends a person to decide what waits: the
+    `/app/inbox` and the Overview's counts cover the whole application: every agent it
+    registers, its knowledge proposals and its notices, as far as Cayu lets the person see
+    them. ``inbox_page`` is where the Overview sends a person to decide what waits: the
     app's own Inbox (for example `/inbox`), or by default the Developer dashboard's.
     ``read_tasks`` reads the tasks `/app/task-runs` groups: by default as the person, through
     Cayu's resource-access policy; `task_runs.operator_tasks` reads every task, for an Agent
@@ -87,11 +87,9 @@ def build_generated_router(
             person=person,
             metrics=overview_metrics,
             inbox_page=inbox_page or overview.INBOX_PAGE,
-            agent_name=agent_name,
         )
     )
-    if agent_name is not None:
-        routes.include_router(inbox.router(person=person, agent_name=agent_name))
+    routes.include_router(inbox.router(person=person))
     routes.include_router(
         task_runs.router(
             app,
@@ -573,6 +571,7 @@ INBOX_KINDS = {
     "question": "Questions",
     "recovery": "Interrupted sessions",
     "knowledge": "Knowledge proposals",
+    "notice": "Notices",
 }
 # Where a person decides inbox items by default: the Developer dashboard's Inbox. An app
 # with its own Inbox passes its path instead (`router(inbox_page=...)`).
@@ -627,17 +626,13 @@ class OverviewView(BaseModel):
     inbox: InboxView
 
 
-async def inbox_counts(
-    request: Request, *, inbox_page: str = INBOX_PAGE, agent_name: str | None = None
-) -> InboxView:
-    """Cayu's inbox counts, as the person behind ``request`` may read them, of the agent
-    named ``agent_name`` (every agent's without one). Each kind links to ``inbox_page``
-    filtered to it."""
+async def inbox_counts(request: Request, *, inbox_page: str = INBOX_PAGE) -> InboxView:
+    """Cayu's inbox counts for the whole application, as the person behind ``request`` may
+    read them. Each kind links to ``inbox_page`` filtered to it."""
 
-    params = {} if agent_name is None else {"agent_name": agent_name}
     try:
         async with cayu_api_client(request) as client:
-            response = await client.get("/inbox/counts", params=params)
+            response = await client.get("/inbox/counts")
     except httpx.HTTPError as exc:
         logger.warning("%s %s", INBOX_SILENT, type(exc).__name__)
         return _unavailable(INBOX_SILENT)
@@ -667,7 +662,10 @@ async def inbox_counts(
     return InboxView(
         total=answer.get("total_count") or 0,
         by_kind=by_kind,
-        empty="No approval, question, interrupted session or knowledge proposal is waiting.",
+        empty=(
+            "No approval, question, interrupted session, knowledge proposal or notice "
+            "is waiting."
+        ),
         unavailable=None,
     )
 
@@ -682,10 +680,8 @@ def router(
     person: PersonDependency,
     metrics: OverviewMetrics,
     inbox_page: str = INBOX_PAGE,
-    agent_name: str | None = None,
 ) -> APIRouter:
-    """`GET /overview`, relative to /app. With ``agent_name``, the inbox counts are that
-    agent's, as `/app/inbox` lists them."""
+    """`GET /overview`, relative to /app. Its inbox counts are of what `/app/inbox` lists."""
 
     routes = APIRouter()
 
@@ -706,9 +702,7 @@ def router(
                 )
                 for item in found
             ],
-            inbox=await inbox_counts(
-                request, inbox_page=inbox_page, agent_name=agent_name
-            ),
+            inbox=await inbox_counts(request, inbox_page=inbox_page),
         )
         # `as_of` changes on every read: tagged with it, the overview would never be unchanged.
         return tagged_json(
@@ -982,13 +976,15 @@ def _iso(value: datetime) -> str:
     return value.astimezone(UTC).isoformat()
 '''
 
-_INBOX_PY = '''"""GENERATED. `/app/inbox`: Cayu's inbox for this Agent, as the signed-in person, for a client
-of the Agent's own API that lists or decides what waits for a person.
+_INBOX_PY = '''"""GENERATED. `/app/inbox`: Cayu's inbox for this application, as the signed-in person, for a
+client of the Agent's own API that lists or decides what waits for a person.
 
 - `GET /app/inbox` and `GET /app/inbox/counts` answer what Cayu's `GET /api/inbox` and
-  `GET /api/inbox/counts` answer, filtered to this Agent (`agent_name`).
-- `POST /app/inbox/{item_id}/settle` settles an item of this Agent through Cayu's
-  `POST /api/inbox/{item_id}/settle`; an item of another agent looks missing.
+  `GET /api/inbox/counts` answer: what waits in the sessions of every agent the application
+  registers, its knowledge proposals and its notices. `agent_name` narrows them to one
+  agent's sessions, which leaves out proposals and notices: they belong to no agent.
+- `POST /app/inbox/{item_id}/settle` settles an item through Cayu's
+  `POST /api/inbox/{item_id}/settle`; one Cayu doesn't show the person looks missing.
 
 Each request goes to Cayu's own route in this process with the person's credentials
 (`cayu_api`), so Cayu checks them and records the decision as theirs, exactly as on the
@@ -1016,11 +1012,9 @@ from integrations.http.generated.whoami import PersonDependency
 
 logger = logging.getLogger(__name__)
 
-_NOT_FOUND = "Inbox item not found."
 
-
-def router(*, person: PersonDependency, agent_name: str) -> APIRouter:
-    """The inbox routes, relative to /app, for the agent named ``agent_name``."""
+def router(*, person: PersonDependency) -> APIRouter:
+    """The inbox routes, relative to /app."""
 
     # Only a signed-in person; Cayu decides what they may read and settle.
     routes = APIRouter(dependencies=[Depends(person)])
@@ -1033,6 +1027,7 @@ def router(*, person: PersonDependency, agent_name: str) -> APIRouter:
         kind: str | None = None,
         q: str | None = None,
         session_id: str | None = None,
+        agent_name: str | None = None,
     ) -> JSONResponse:
         query = {
             "limit": limit,
@@ -1040,21 +1035,19 @@ def router(*, person: PersonDependency, agent_name: str) -> APIRouter:
             "kind": kind,
             "q": q,
             "session_id": session_id,
+            "agent_name": agent_name,
         }
-        return await _forward(
-            request, "GET", "/inbox", params=_with_agent(query, agent_name)
-        )
+        return await _forward(request, "GET", "/inbox", params=_given(query))
 
     @routes.get("/inbox/counts")
     async def inbox_counts(
         request: Request,
         q: str | None = None,
         session_id: str | None = None,
+        agent_name: str | None = None,
     ) -> JSONResponse:
-        query = {"q": q, "session_id": session_id}
-        return await _forward(
-            request, "GET", "/inbox/counts", params=_with_agent(query, agent_name)
-        )
+        query = {"q": q, "session_id": session_id, "agent_name": agent_name}
+        return await _forward(request, "GET", "/inbox/counts", params=_given(query))
 
     @routes.post("/inbox/{item_id}/settle")
     async def settle(
@@ -1062,21 +1055,13 @@ def router(*, person: PersonDependency, agent_name: str) -> APIRouter:
         item_id: str,
         body: dict[str, Any] = Body(...),  # noqa: B008
     ) -> JSONResponse:
-        # Read the item first, as the person, so the app settles only this Agent's items.
-        status, current = await _call(request, "GET", f"/inbox/{item_id}")
-        if status != 200:
-            return JSONResponse(current, status_code=status)
-        if current.get("agent_name") != agent_name:
-            return JSONResponse({"detail": _NOT_FOUND}, status_code=404)
         return await _forward(request, "POST", f"/inbox/{item_id}/settle", json=body)
 
     return routes
 
 
-def _with_agent(query: dict[str, Any], agent_name: str) -> dict[str, Any]:
-    return {key: value for key, value in query.items() if value is not None} | {
-        "agent_name": agent_name
-    }
+def _given(query: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in query.items() if value is not None}
 
 
 async def _forward(

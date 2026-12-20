@@ -40,6 +40,7 @@ INBOX_KINDS = {
     "question": "Questions",
     "recovery": "Interrupted sessions",
     "knowledge": "Knowledge proposals",
+    "notice": "Notices",
 }
 # Where a person decides inbox items by default: the Developer dashboard's Inbox. An app
 # with its own Inbox passes its path instead (`router(inbox_page=...)`).
@@ -94,17 +95,13 @@ class OverviewView(BaseModel):
     inbox: InboxView
 
 
-async def inbox_counts(
-    request: Request, *, inbox_page: str = INBOX_PAGE, agent_name: str | None = None
-) -> InboxView:
-    """Cayu's inbox counts, as the person behind ``request`` may read them, of the agent
-    named ``agent_name`` (every agent's without one). Each kind links to ``inbox_page``
-    filtered to it."""
+async def inbox_counts(request: Request, *, inbox_page: str = INBOX_PAGE) -> InboxView:
+    """Cayu's inbox counts for the whole application, as the person behind ``request`` may
+    read them. Each kind links to ``inbox_page`` filtered to it."""
 
-    params = {} if agent_name is None else {"agent_name": agent_name}
     try:
         async with cayu_api_client(request) as client:
-            response = await client.get("/inbox/counts", params=params)
+            response = await client.get("/inbox/counts")
     except httpx.HTTPError as exc:
         logger.warning("%s %s", INBOX_SILENT, type(exc).__name__)
         return _unavailable(INBOX_SILENT)
@@ -134,7 +131,10 @@ async def inbox_counts(
     return InboxView(
         total=answer.get("total_count") or 0,
         by_kind=by_kind,
-        empty="No approval, question, interrupted session or knowledge proposal is waiting.",
+        empty=(
+            "No approval, question, interrupted session, knowledge proposal or notice "
+            "is waiting."
+        ),
         unavailable=None,
     )
 
@@ -149,10 +149,8 @@ def router(
     person: PersonDependency,
     metrics: OverviewMetrics,
     inbox_page: str = INBOX_PAGE,
-    agent_name: str | None = None,
 ) -> APIRouter:
-    """`GET /overview`, relative to /app. With ``agent_name``, the inbox counts are that
-    agent's, as `/app/inbox` lists them."""
+    """`GET /overview`, relative to /app. Its inbox counts are of what `/app/inbox` lists."""
 
     routes = APIRouter()
 
@@ -173,9 +171,7 @@ def router(
                 )
                 for item in found
             ],
-            inbox=await inbox_counts(
-                request, inbox_page=inbox_page, agent_name=agent_name
-            ),
+            inbox=await inbox_counts(request, inbox_page=inbox_page),
         )
         # `as_of` changes on every read: tagged with it, the overview would never be unchanged.
         return tagged_json(

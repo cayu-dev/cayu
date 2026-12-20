@@ -43,14 +43,14 @@ def build_generated_router(
     run_key: RunKey | None = None,
     run_title: RunTitle | None = None,
     read_tasks: TaskReader | None = None,
-    agent_name: str | None = None,
     inbox_page: str | None = None,
 ) -> APIRouter:
     """The generated routes, relative to /app. ``application`` is the Agent's name in Cayu
     Cloud, for the `cayu cloud settings` commands the Settings page shows.
 
-    ``agent_name`` is the Agent's specialist in Cayu; with it, `/app/inbox` serves its
-    inbox and the Overview counts only its items. ``inbox_page`` is where the Overview sends a person to decide what waits: the
+    `/app/inbox` and the Overview's counts cover the whole application: every agent it
+    registers, its knowledge proposals and its notices, as far as Cayu lets the person see
+    them. ``inbox_page`` is where the Overview sends a person to decide what waits: the
     app's own Inbox (for example `/inbox`), or by default the Developer dashboard's.
     ``read_tasks`` reads the tasks `/app/task-runs` groups: by default as the person, through
     Cayu's resource-access policy; `task_runs.operator_tasks` reads every task, for an Agent
@@ -69,11 +69,9 @@ def build_generated_router(
             person=person,
             metrics=overview_metrics,
             inbox_page=inbox_page or overview.INBOX_PAGE,
-            agent_name=agent_name,
         )
     )
-    if agent_name is not None:
-        routes.include_router(inbox.router(person=person, agent_name=agent_name))
+    routes.include_router(inbox.router(person=person))
     routes.include_router(
         task_runs.router(
             app,
