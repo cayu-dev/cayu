@@ -939,12 +939,25 @@
     },
     "cayu.connectors.slack": {
       "defined_in": {
+        "cayu.connectors.slack._reconciler": [
+          "SlackLookupIncomplete"
+        ],
         "cayu.connectors.slack.client": [
           "SlackClient"
         ],
         "cayu.connectors.slack.credentials": [
           "connections_from_environment",
           "token_connections"
+        ],
+        "cayu.connectors.slack.posts": [
+          "PostOutcome",
+          "PostedOnce",
+          "PostedThread",
+          "SlackPost",
+          "SlackPostUnknown",
+          "find_post",
+          "post_once",
+          "post_thread_once"
         ],
         "cayu.connectors.slack.toolkit": [
           "SlackError",
@@ -959,7 +972,8 @@
         "DEFAULT_PAGE_SIZE",
         "DEFAULT_SLOT",
         "MAX_MESSAGE_CHARACTERS",
-        "MAX_PAGE_SIZE"
+        "MAX_PAGE_SIZE",
+        "MAX_SINGLE_MESSAGE_CHARACTERS"
       ]
     },
     "cayu.connectors.snowflake": {

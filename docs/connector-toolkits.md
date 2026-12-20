@@ -277,6 +277,70 @@ that bot token; with neither it answers None, and `SlackClient(None)` raises `Va
 naming it. A broker always wins over a token, as with GitHub, so the same code reads the
 binding's credential on Cayu Cloud and the token on a laptop.
 
+### Post once
+
+`post_once(client, channel, text, key=...)` posts a message once for a key however often a task
+restarts, `post_thread_once(client, channel, text, replies, key=...)` posts a message with its
+thread once and later brings both up to date, and `find_post(client, channel, key)` looks one up:
+
+```python
+client = slack.SlackClient()
+key = f"acme-digest/{day}"
+posted = await slack.post_thread_once(
+    client, channel_id, summary, details, key=key, retired_text="_No longer in this digest._"
+)
+```
+
+- **Finding a post.** Each post carries message metadata with a digest of its key and of its
+  content, never the key. A call looks first: it asks Slack who the slot posts as (`auth.test`),
+  then reads the channel's history, or the thread, for a message by that bot with the key.
+  Metadata can be read and copied by any app in the workspace, so another author's doesn't
+  count. Applications sharing one Slack connection post as the same bot, so start a key with
+  the application's name. `channel` is an ID, as history is read by one, and the slot needs
+  `chat:write` and `channels:history`.
+- **What a lookup costs.** It reads back to the post it finds, and all of the history when there
+  is none. `since=` reads only what Slack stamped after that time: use it when the post can't be
+  older, as for a key naming its own day, and leave room for the two clocks to differ. Rate limits
+  are waited out for as long as Slack says; `asyncio.timeout` bounds the whole call. A lookup that
+  couldn't read everything raises `SlackLookupIncomplete`, with the `SlackError` in `error`, and
+  nothing is posted.
+- **Bringing a post up to date.** `post_once` leaves a post it finds (`found`, with `current` false
+  when it shows other content) unless `update=True` edits it in place (`updated`).
+  `post_thread_once` always does: it edits the message and each reply that differ, by their place
+  in the list, and posts the replies the thread lacks, so calling again also finishes a thread a
+  stopped process left partway. Replies an earlier call posted beyond the list are in `extra`,
+  edited to `retired_text` when it is given; nothing is deleted. An edit takes only the text and
+  the blocks, so `mrkdwn`, `unfurl_links` and `unfurl_media` count when a message is first posted.
+  What differs is judged by the digest of the content these functions last wrote, as Slack rewrites
+  the text it shows: an edit made another way, such as with `slack_update_message`, keeps that
+  digest, so it is neither seen nor undone.
+- **Length.** A text is at most `MAX_SINGLE_MESSAGE_CHARACTERS` (4,000): Slack may split a longer
+  one into several messages, and refuses it in an edit. Put the rest in replies.
+- **A lost answer.** A post whose answer was lost is looked for again and never resent. When Slack
+  doesn't show it, `SlackPostUnknown` is raised: it may never have arrived, or may still appear.
+  Slack can't prove that a message was never posted, so None from `find_post` means only that
+  Slack shows none. Calling `post_once` again looks first and then posts, which is right for a
+  digest. When a second message would be worse than none, claim the post in a task step and
+  settle it yourself:
+
+  ```python
+  async def send(claim):
+      return (await slack.post_once(client, channel_id, text, key=key)).ts
+
+  async def find_sent(claim):
+      found = await slack.find_post(client, channel_id, key)
+      if found is None:
+          raise LookupError("Slack doesn't show the post")  # stays claimed, for a person
+      return found.ts
+
+  ts = await steps.act_once("post-digest", send, reconcile=find_sent)
+  ```
+
+  Return `TASK_STEP_NOT_DONE` instead of raising to post again. A message someone deleted isn't
+  found either.
+- **Races.** Two callers with one key at the same moment can both find nothing and both post. Give
+  a key to one task at a time.
+
 ### Testing with a fake Slack
 
 `cayu.connectors.slack.testing.FakeSlack` is a connection client that answers from data, so an

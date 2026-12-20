@@ -14,6 +14,7 @@ couldn't read and why.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
@@ -56,7 +57,12 @@ _CONVERSATION_ID = re.compile(r"[CGD][A-Z0-9]+")
 
 class SlackLookupIncomplete(RuntimeError):
     """A lookup that couldn't read everything it must, so it can't say the post isn't there.
-    The call stays unknown; ask again later, or submit a receipt naming the message."""
+    A tool call stays unknown; ask again later, or submit a receipt naming the message.
+    ``error`` is the ``SlackError`` that stopped it, when one did."""
+
+    def __init__(self, message: str, error: SlackError | None = None) -> None:
+        super().__init__(message)
+        self.error = error
 
 
 _RESULT_SCHEMA = {
@@ -129,12 +135,14 @@ class PostMessageReconciler:
 
 class _Lookup:
     """One lookup: every page of every member channel and thread, newest first, waiting out
-    Slack's rate limits while the runtime's wait for it lasts."""
+    Slack's rate limits while the runtime's wait for it lasts. One ``started`` at None is an
+    application's own, which no runtime waits for and no receipt settles."""
 
-    def __init__(self, client: ConnectionClient | None, slot: str, started: float) -> None:
+    def __init__(self, client: ConnectionClient | None, slot: str, started: float | None) -> None:
         self._client = client
         self._slot = slot
-        self._deadline = started + LOOKUP_TIMEOUT_SECONDS
+        self._deadline = math.inf if started is None else started + LOOKUP_TIMEOUT_SECONDS
+        self._or_else = "." if started is None else ", or submit a receipt naming the message."
 
     async def search(self, key: str) -> tuple[str, str, str | None] | None:
         user = (await self._get("auth.test", {}, "who the app is")).get("user_id")
@@ -267,7 +275,7 @@ class _Lookup:
                 # reading rather than run on unheard.
                 raise SlackLookupIncomplete(
                     f"The lookup's wait ran out before reading {what}. The post may be there; "
-                    "look it up again, or submit a receipt naming the message."
+                    f"look it up again{self._or_else}"
                 )
             try:
                 return await call(self._client, self._slot, method, query=query)
@@ -278,15 +286,16 @@ class _Lookup:
                 if code != "too_many_calls":
                     raise SlackLookupIncomplete(
                         f"Couldn't read {what}: {details.get('message') or code}. The post "
-                        "may be there; fix that and look it up again, or submit a receipt "
-                        "naming the message."
+                        f"may be there; fix that and look it up again{self._or_else}",
+                        error,
                     ) from None
                 if not isinstance(delay, int | float) or loop.time() + delay >= self._deadline:
                     raise SlackLookupIncomplete(
                         f"Slack rate-limited reading {what}"
                         + ("" if delay is None else f" for {delay} seconds")
                         + ", past the lookup's wait. The post may be there; look it up again "
-                        "later, or submit a receipt naming the message."
+                        f"later{self._or_else}",
+                        error,
                     ) from None
                 await asyncio.sleep(delay)
 

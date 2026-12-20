@@ -1,0 +1,439 @@
+"""Slack posts that happen once for a key: the lookup, the post, the edit in place, a thread
+brought up to date, and what a lost answer leaves."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from cayu.connections import ConnectionCallError, ConnectionResponse
+from cayu.connectors import slack
+from cayu.connectors.slack import _reconciler as reconciler_module
+from cayu.connectors.slack import posts as posts_module
+from cayu.connectors.slack.testing import FakeSlack
+from cayu.connectors.slack.toolkit import call_metadata
+from cayu.tasks import TASK_STEP_NOT_DONE, InMemoryTaskStepStore, TaskStepUnresolved, task_steps
+
+run = asyncio.run
+KEY = "acme-digest/2026-12-19"
+OLD = datetime(2020, 1, 1, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The writes' waits, recorded and skipped."""
+
+    waited: list[float] = []
+
+    async def skip(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(posts_module, "_sleep", skip)
+    return waited
+
+
+class _Losing(FakeSlack):
+    """A fake whose next answers to ``method`` are lost after the call took effect."""
+
+    def __init__(
+        self, method: str = "chat.postMessage", *, after: int = 0, **settings: Any
+    ) -> None:
+        super().__init__(**settings)
+        self.method, self.after, self.lost = method, after, False
+
+    async def request(self, slot: str, method: str, path: str, **sent: Any) -> ConnectionResponse:
+        answer = await super().request(slot, method, path, **sent)
+        if path == f"/api/{self.method}" and not self.lost:
+            self.after -= 1
+            if self.after < 0:
+                self.lost = True
+                raise ConnectionCallError("No answer.", code="upstream_failed")
+        return answer
+
+
+def _setup(fake: FakeSlack | None = None) -> tuple[FakeSlack, str, slack.SlackClient]:
+    fake = fake or FakeSlack()
+    channel = fake.add_channel("digests", "C0DIGESTS").id
+    return fake, channel, fake.client()
+
+
+def _methods(fake: FakeSlack) -> list[str]:
+    return [call.api_method for call in fake.requests]
+
+
+def _texts(fake: FakeSlack, channel: str) -> list[str]:
+    return [message["text"] for message in fake.channel(channel).messages]
+
+
+# --------------------------------------------------------------------- post_once
+
+
+def test_a_post_is_made_once_for_its_key() -> None:
+    fake, channel, client = _setup()
+    fake.add_message(channel, "earlier")
+
+    first = run(slack.post_once(client, channel, "Digest", key=KEY, unfurl_links=False))
+    again = run(slack.post_once(client, channel, "Digest", key=KEY, unfurl_links=False))
+    other = run(slack.post_once(client, channel, "Digest", key="acme-digest/2026-12-20"))
+
+    assert first.outcome is slack.PostOutcome.CREATED
+    assert again == slack.PostedOnce(slack.PostOutcome.FOUND, channel, first.ts)
+    assert other.outcome == "created" and other.ts != first.ts
+    assert [post.ts for post in fake.posts] == [first.ts, other.ts]
+    assert fake.posts[0].arguments["unfurl_links"] is False
+    # Anyone in the workspace can read a message's metadata: it holds no key, only a digest.
+    assert KEY not in str(fake.posts[0].arguments["metadata"])
+    assert not fake.unanswered
+
+
+def test_a_found_post_is_left_unless_asked_to_update_it() -> None:
+    fake, channel, client = _setup()
+    first = run(slack.post_once(client, channel, "Draft", key=KEY))
+
+    left = run(slack.post_once(client, channel, "Final", key=KEY))
+    assert (left.outcome, left.ts, left.current) == (slack.PostOutcome.FOUND, first.ts, False)
+    assert _texts(fake, channel) == ["Draft"]
+
+    blocks = [{"type": "divider"}]
+    for outcome in (slack.PostOutcome.UPDATED, slack.PostOutcome.FOUND):
+        edited = run(slack.post_once(client, channel, "Final", key=KEY, update=True, blocks=blocks))
+        assert (edited.outcome, edited.ts, edited.current) == (outcome, first.ts, True)
+    [message] = fake.channel(channel).messages
+    assert (message["text"], message["blocks"]) == ("Final", blocks)
+    # The same text without its blocks is other content.
+    run(slack.post_once(client, channel, "Final", key=KEY, update=True))
+    assert "blocks" not in message
+    assert _methods(fake).count("chat.update") == 2
+    assert not fake.unanswered
+
+
+def test_a_text_slack_rewrote_is_still_current() -> None:
+    fake, channel, client = _setup()
+    run(slack.post_once(client, channel, "See https://example.com", key=KEY))
+    fake.channel(channel).messages[0]["text"] = "See <https://example.com>"
+
+    found = run(slack.post_once(client, channel, "See https://example.com", key=KEY, update=True))
+
+    assert (found.outcome, found.current) == (slack.PostOutcome.FOUND, True)
+
+
+def test_only_the_slots_own_bots_post_for_the_key_counts() -> None:
+    fake, channel, client = _setup()
+    ours = run(slack.post_once(client, channel, "Digest", key=KEY))
+    [message] = fake.channel(channel).messages
+    message["bot_id"] = "B0OTHERAPP"  # another app's copy of the metadata
+    fake.add_message(channel, "a tool's", bot_id=fake.bot_id, metadata=call_metadata(KEY))
+    broken = {"event_type": "cayu_post_once", "event_payload": "?"}
+    fake.add_message(channel, "broken", bot_id=fake.bot_id, metadata=broken)
+
+    assert run(slack.find_post(client, channel, KEY)) is None
+    posted = run(slack.post_once(client, channel, "Digest", key=KEY))
+
+    assert posted.outcome is slack.PostOutcome.CREATED and posted.ts != ours.ts
+
+
+def test_a_persons_token_finds_its_own_posts_by_user() -> None:
+    class _Person(FakeSlack):
+        async def request(self, *args: Any, **sent: Any) -> ConnectionResponse:
+            answer = await super().request(*args, **sent)
+            if args[2] != "/api/auth.test":
+                return answer
+            return ConnectionResponse(
+                200, answer.headers, b'{"ok": true, "user_id": "U0CAYUAGENT"}'
+            )
+
+    _, channel, client = _setup(_Person())
+    first = run(slack.post_once(client, channel, "hi", key=KEY))
+    assert run(slack.post_once(client, channel, "hi", key=KEY)).ts == first.ts
+
+
+def test_a_post_in_a_thread_is_looked_for_in_that_thread() -> None:
+    _, channel, client = _setup()
+    parent = run(slack.post_once(client, channel, "Parent", key=KEY))
+
+    reply = run(slack.post_once(client, channel, "Reply", key=KEY, thread_ts=parent.ts))
+    again = run(slack.post_once(client, channel, "Reply", key=KEY, thread_ts=parent.ts))
+    found = run(slack.find_post(client, channel, KEY, thread_ts=parent.ts))
+    top = run(slack.find_post(client, channel, KEY))
+
+    assert (reply.outcome, reply.thread_ts) == (slack.PostOutcome.CREATED, parent.ts)
+    assert (again.outcome, again.ts) == (slack.PostOutcome.FOUND, reply.ts)
+    assert found is not None and (found.ts, found.thread_ts) == (reply.ts, parent.ts)
+    assert found.message["text"] == "Reply"
+    assert top is not None and (top.ts, top.thread_ts) == (parent.ts, None)
+
+
+def test_a_post_past_the_first_page_is_found_and_since_bounds_the_read() -> None:
+    fake, channel, client = _setup()
+    first = run(slack.post_once(client, channel, "Digest", key=KEY))
+    for number in range(slack.MAX_PAGE_SIZE + 1):
+        fake.add_message(channel, f"chat {number}")
+
+    found = run(slack.find_post(client, channel, KEY, since=OLD))
+    assert found is not None and found.ts == first.ts
+    assert _methods(fake)[-2:] == ["conversations.history"] * 2
+    assert fake.requests[-1].query["oldest"] == "1577836800.000000"
+
+    later = datetime.fromtimestamp(float(fake.channel(channel).messages[-1]["ts"]) + 1, UTC)
+    assert run(slack.find_post(client, channel, KEY, since=later)) is None
+
+
+@pytest.mark.parametrize(
+    ("arguments", "words"),
+    [
+        ({"channel": "#digests"}, "channel's ID"),
+        ({"key": " "}, "key is"),
+        ({"text": ""}, "text is"),
+        ({"text": "x" * (slack.MAX_SINGLE_MESSAGE_CHARACTERS + 1)}, "at most 4,000"),
+        ({"thread_ts": ""}, "thread_ts, when given"),
+        ({"since": datetime(2026, 1, 1)}, "timezone-aware"),
+    ],
+)
+def test_a_post_that_cant_be_kept_to_one_is_refused_unsent(
+    arguments: dict[str, Any], words: str
+) -> None:
+    fake, channel, client = _setup()
+    with pytest.raises(ValueError, match=words):
+        run(slack.post_once(client, **{"channel": channel, "text": "x", "key": KEY, **arguments}))
+    assert fake.requests == []
+
+
+# ------------------------------------------------------------- failures and retries
+
+
+def test_a_lookup_that_cant_read_everything_posts_nothing() -> None:
+    fake, channel, client = _setup()
+    fake.fail("conversations.history", error="not_in_channel")
+
+    with pytest.raises(slack.SlackLookupIncomplete, match="not_in_channel") as raised:
+        run(slack.post_once(client, channel, "Digest", key=KEY))
+
+    assert raised.value.error is not None
+    assert raised.value.error.slack_error == "not_in_channel"
+    assert "receipt" not in str(raised.value)
+    assert fake.posts == []
+
+
+def test_a_post_whose_answer_was_lost_is_found_not_sent_again() -> None:
+    fake, channel, client = _setup(_Losing())
+    fake.add_message(channel, "earlier")
+    newest = fake.channel(channel).messages[-1]["ts"]
+
+    posted = run(slack.post_once(client, channel, "Digest", key=KEY))
+
+    assert posted.outcome is slack.PostOutcome.CREATED
+    assert [post.ts for post in fake.posts] == [posted.ts]
+    # Only what came after the first look is read again, by Slack's own clock.
+    assert fake.requests[-1].query["oldest"] == newest
+
+
+def test_a_post_slack_doesnt_show_after_a_lost_answer_is_the_callers_to_settle() -> None:
+    fake, channel, client = _setup()
+    fake.refuse("upstream_failed", "chat.postMessage")
+
+    with pytest.raises(slack.SlackPostUnknown) as raised:
+        run(slack.post_once(client, channel, "Digest", key=KEY))
+    assert raised.value.ambiguous and raised.value.code == "upstream_failed"
+    assert _methods(fake).count("chat.postMessage") == 1
+
+    # Calling again is the caller's choice: it looks first, then posts.
+    assert run(slack.post_once(client, channel, "Digest", key=KEY)).outcome == "created"
+    assert len(fake.posts) == 1
+
+
+def test_a_lost_answer_and_a_failed_second_look_leave_the_post_unknown() -> None:
+    fake, channel, client = _setup()
+    fake.refuse("upstream_failed", "chat.postMessage")
+    real = fake.request
+
+    async def request(slot: str, method: str, path: str, **sent: Any) -> ConnectionResponse:
+        if path == "/api/chat.postMessage":
+            fake.fail("conversations.history", status=502)
+        return await real(slot, method, path, **sent)
+
+    fake.request = request  # type: ignore[method-assign]
+    with pytest.raises(slack.SlackPostUnknown):
+        run(slack.post_once(client, channel, "Digest", key=KEY))
+
+
+def test_a_refused_post_is_raised_as_it_is() -> None:
+    fake, channel, client = _setup()
+    fake.fail("chat.postMessage", error="is_archived")
+    with pytest.raises(slack.SlackError, match="is_archived") as refused:
+        run(slack.post_once(client, channel, "Digest", key=KEY))
+    assert not isinstance(refused.value, slack.SlackPostUnknown)
+
+
+def test_rate_limits_are_waited_out(waits: list[float], monkeypatch: pytest.MonkeyPatch) -> None:
+    reads: list[float] = []
+
+    async def skip(seconds: float) -> None:
+        reads.append(seconds)
+
+    monkeypatch.setattr(reconciler_module.asyncio, "sleep", skip)
+    fake, channel, client = _setup()
+    limited = {"error": "ratelimited", "status": 429}
+    # Longer than any wait the runtime's own reconciler would give it.
+    fake.fail("conversations.history", headers={"retry-after": "900"}, **limited)
+    fake.fail("chat.postMessage", headers={"retry-after": "30"}, **limited)
+
+    assert run(slack.post_once(client, channel, "Digest", key=KEY)).outcome == "created"
+    assert reads == [900.0]
+    assert waits == [30.0, 1.0]
+    assert len(fake.posts) == 1
+
+    fake.fail("chat.postMessage", **limited)
+    with pytest.raises(slack.SlackError) as unnamed:
+        run(slack.post_once(client, channel, "Other", key="other"))
+    assert unnamed.value.code == "too_many_calls"
+
+
+def test_a_lost_edit_is_raised_and_the_next_call_settles_it() -> None:
+    fake, channel, client = _setup(_Losing("chat.update"))
+    run(slack.post_once(client, channel, "Draft", key=KEY))
+
+    with pytest.raises(slack.SlackError) as lost:
+        run(slack.post_once(client, channel, "Final", key=KEY, update=True))
+    assert lost.value.ambiguous
+
+    settled = run(slack.post_once(client, channel, "Final", key=KEY, update=True))
+    assert (settled.outcome, settled.current) == (slack.PostOutcome.FOUND, True)
+    assert _texts(fake, channel) == ["Final"]
+
+
+def test_a_task_step_settles_a_lost_post_with_the_lookup() -> None:
+    async def steps(fake: FakeSlack) -> None:
+        channel = fake.add_channel("digests").id
+        client = fake.client()
+        kept = task_steps(InMemoryTaskStepStore(), "task-1")
+
+        async def post(_: Any) -> str:
+            return (await slack.post_once(client, channel, "Digest", key=KEY)).ts
+
+        async def look(_: Any) -> str:
+            found = await slack.find_post(client, channel, KEY)
+            if found is None:
+                raise LookupError("Slack doesn't show the post; a person decides.")
+            return found.ts
+
+        async def look_then_post(claim: Any) -> Any:
+            try:
+                return await look(claim)
+            except LookupError:
+                return TASK_STEP_NOT_DONE
+
+        fake.refuse("upstream_failed", "chat.postMessage")
+        with pytest.raises(slack.SlackPostUnknown):
+            await kept.act_once("post", post, reconcile=look)
+        with pytest.raises(TaskStepUnresolved):
+            await kept.act_once("post", post, reconcile=look)
+        assert fake.posts == []
+        ts = await kept.act_once("post", post, reconcile=look_then_post)
+        assert [sent.ts for sent in fake.posts] == [ts]
+
+    run(steps(FakeSlack()))
+
+
+# --------------------------------------------------------------- post_thread_once
+
+
+def _thread(client: slack.SlackClient, channel: str, *texts: str, **settings: Any) -> Any:
+    text, *replies = texts
+    return run(slack.post_thread_once(client, channel, text, replies, key=KEY, **settings))
+
+
+def test_a_thread_is_posted_once_a_second_apart(waits: list[float]) -> None:
+    fake, channel, client = _setup()
+
+    posted = _thread(client, channel, "Day", "one", "two", mrkdwn=True)
+
+    assert posted.message.outcome == "created"
+    assert [reply.outcome for reply in posted.replies] == ["created", "created"]
+    assert {reply.thread_ts for reply in posted.replies} == {posted.message.ts}
+    assert waits == [1.0, 1.0]
+    assert [post.arguments["mrkdwn"] for post in fake.posts] == [True] * 3
+    again = _thread(client, channel, "Day", "one", "two", mrkdwn=True)
+    assert [again.message.ts, *(reply.ts for reply in again.replies)] == [
+        post.ts for post in fake.posts
+    ]
+    assert len(fake.posts) == 3 and "chat.update" not in _methods(fake)
+
+
+def test_a_thread_is_brought_up_to_date_in_place() -> None:
+    fake, channel, client = _setup()
+    first = _thread(client, channel, "Day", "one", "two", "three")
+    fake.add_message(channel, "a person's reply", thread_ts=first.message.ts)
+
+    shorter = _thread(client, channel, "Day, again", "one", "2", retired_text="_Gone._")
+
+    assert shorter.message.outcome == "updated" and shorter.message.ts == first.message.ts
+    assert [reply.outcome for reply in shorter.replies] == ["found", "updated"]
+    assert [(gone.outcome, gone.ts) for gone in shorter.extra] == [("updated", first.replies[2].ts)]
+    assert _texts(fake, channel) == ["Day, again", "one", "2", "_Gone._", "a person's reply"]
+
+    same = _thread(client, channel, "Day, again", "one", "2", retired_text="_Gone._")
+    assert [gone.outcome for gone in same.extra] == ["found"]
+    # Without a text for them, extra replies are reported as they are.
+    [left] = _thread(client, channel, "Day, again", "one", "2").extra
+    assert (left.outcome, left.ts, left.current) == ("found", first.replies[2].ts, False)
+
+    longer = _thread(client, channel, "Day, again", "one", "2", "3", "4")
+    assert [reply.outcome for reply in longer.replies] == ["found", "found", "updated", "created"]
+    assert longer.replies[2].ts == first.replies[2].ts and longer.extra == ()
+    assert _texts(fake, channel)[-1] == "4"
+
+
+def test_a_thread_a_stopped_process_left_is_finished() -> None:
+    fake, channel, client = _setup()
+    fake.add_message(channel, "chat")
+    real = fake.request
+
+    async def request(slot: str, method: str, path: str, **sent: Any) -> ConnectionResponse:
+        if path == "/api/chat.postMessage" and len(fake.posts) == 2:
+            raise RuntimeError("the worker died")
+        return await real(slot, method, path, **sent)
+
+    fake.request = request  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        _thread(client, channel, "Day", "one", "two")
+    fake.request = real  # type: ignore[method-assign]
+    finished = _thread(client, channel, "Day", "one", "two")
+
+    assert finished.message.outcome == "found"
+    assert [reply.outcome for reply in finished.replies] == ["found", "created"]
+    assert _texts(fake, channel) == ["chat", "Day", "one", "two"]
+
+
+def test_a_thread_that_cant_be_read_leaves_the_message_as_it_was() -> None:
+    fake, channel, client = _setup()
+    _thread(client, channel, "Day", "one")
+    fake.fail("conversations.replies", error="missing_scope")
+
+    with pytest.raises(slack.SlackLookupIncomplete, match="missing_scope"):
+        _thread(client, channel, "Day, again", "1")
+
+    assert _texts(fake, channel) == ["Day", "one"]
+
+
+@pytest.mark.parametrize("after", [0, 1, 2])
+def test_a_lost_answer_in_a_thread_is_found(after: int) -> None:
+    fake, channel, client = _setup(_Losing(after=after))
+
+    posted = _thread(client, channel, "Day", "one", "two")
+
+    assert [posted.message.ts, *(reply.ts for reply in posted.replies)] == [
+        post.ts for post in fake.posts
+    ]
+    assert _texts(fake, channel) == ["Day", "one", "two"]
+
+
+def test_a_thread_refuses_a_bad_reply_before_posting_anything() -> None:
+    fake, channel, client = _setup()
+    with pytest.raises(TypeError, match="sequence of texts"):
+        run(slack.post_thread_once(client, channel, "Day", "one", key=KEY))
+    with pytest.raises(ValueError, match="nonblank"):
+        _thread(client, channel, "Day", "one", " ")
+    assert fake.requests == []
