@@ -45,7 +45,11 @@ from cayu.egress import (
     VirtualEgressRunnerRequest,
 )
 from cayu.environments import EnvironmentFactoryOperation
-from cayu.sandbox_broker import BrokeredSandboxRunner, SandboxAllocationFailedError
+from cayu.sandbox_broker import (
+    BrokeredSandboxRunner,
+    SandboxAllocationFailedError,
+    SandboxBrokerSettings,
+)
 from cayu.sessions import InMemorySessionStore
 
 REQUEST = f"GET /sdk/index.json HTTP/1.1\r\nHost: {ORIGIN_HOST}\r\n\r\n".encode()
@@ -638,3 +642,171 @@ def test_the_listener_serves_as_many_connections_as_clouds_tunnel_limit(
     assert before_ready == (max_connections or 64)
     assert admitted == expected
     assert reported == tunnel_limit
+
+
+def _owning_adapter(
+    cloud: AgentBrokerCloud, monkeypatch: pytest.MonkeyPatch
+) -> CloudAgentBrokerEgressAdapter:
+    """An adapter that makes its own client, as one in an Agent on Cloud does."""
+
+    monkeypatch.setattr(adapter_module.SandboxBrokerClient, "from_env", cloud.client)
+    return CloudAgentBrokerEgressAdapter(listener_host="127.0.0.1", ready_timeout_s=5)
+
+
+def test_an_owned_client_closes_with_the_last_of_the_sessions_that_share_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> AgentBrokerCloud:
+        async with (
+            FakeOrigin() as origin,
+            FakeUpstreamEntry("127.0.0.1", "", origin) as entry,
+        ):
+            cloud = _cloud(tmp_path, entry)
+            adapter = _owning_adapter(cloud, monkeypatch)
+
+            async def open_session() -> tuple[Any, Any]:
+                binding = await adapter.prepare(
+                    session_id="sess_1", grants=(), broker=_broker(_upstream(origin))
+                )
+                return await adapter.create_runner(_request(adapter, binding)), binding
+
+            first_runner, first_binding = await open_session()
+            second_runner, second_binding = await open_session()
+            connections = adapter.client._client
+            assert connections is not None
+
+            await first_runner.close()
+            await first_binding.close()
+            # The other session still uses these connections.
+            assert adapter.client._client is connections and not connections.is_closed
+
+            # The binding can close before its sandbox is destroyed, as it does when a
+            # destroy is retried; the client waits for both.
+            await second_binding.close()
+            assert not connections.is_closed
+            await second_runner.close()
+            assert connections.is_closed and adapter.client._client is None
+
+            # A later session opens it again, and closes it again.
+            runner, binding = await open_session()
+            reopened = adapter.client._client
+            assert reopened is not None and reopened is not connections
+            await runner.close()
+            assert not reopened.is_closed
+            await binding.close()
+            assert reopened.is_closed and adapter.client._client is None
+            return cloud
+
+    assert asyncio.run(run()).live() == []
+
+
+@pytest.mark.parametrize("failure", ["create_refused", "never_proved", "rollback_failed"])
+def test_an_owned_client_closes_after_a_creation_that_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    async def run() -> AgentBrokerCloud:
+        async with (
+            FakeOrigin() as origin,
+            FakeUpstreamEntry("127.0.0.1", "", origin) as entry,
+        ):
+            cloud = _cloud(tmp_path, entry)
+            if failure == "create_refused":
+                cloud.refuse_create = (422, "egress_mode_unsupported")
+            elif failure == "never_proved":
+                cloud.probe_listener = False
+            else:
+
+                async def refused(*_args: Any, **_kwargs: Any) -> datetime:
+                    cloud.fail_destroy = True  # The sandbox can't be destroyed either.
+                    raise UnsupportedEgressError("the preflight failed")
+
+                monkeypatch.setattr(adapter_module, "run_enforcement_preflight", refused)
+            adapter = _owning_adapter(cloud, monkeypatch)
+            factory = VirtualEgressEnvironmentFactory(
+                policies=_policies(),
+                approved_destinations=[
+                    ApprovedEgressDestination(destination=ORIGIN_HOST, policy_name="docs")
+                ],
+                upstream=_upstream(origin),
+                adapter=adapter,
+                image="coding-python",
+            )
+            opened: list[httpx.AsyncClient] = []
+            http = adapter.client._http
+
+            def recorded() -> httpx.AsyncClient:
+                opened.append(http())
+                return opened[-1]
+
+            monkeypatch.setattr(adapter.client, "_http", recorded)
+            store = InMemorySessionStore()
+            session = await _create_session(store)
+            resolution = await _resolve(
+                store, session, factory, operation=EnvironmentFactoryOperation.CREATE
+            )
+            assert resolution.error is not None
+            assert opened and all(client.is_closed for client in opened)
+            assert adapter.client._client is None
+            return cloud
+
+    # A sandbox that couldn't be destroyed is left to its lease.
+    assert len(asyncio.run(run()).live()) == (1 if failure == "rollback_failed" else 0)
+
+
+def test_a_session_that_ends_while_the_client_closes_closes_what_it_opened(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Connections:
+        closed = False
+
+        async def aclose(self) -> None:
+            await asyncio.sleep(0)
+            self.closed = True
+
+    class User:
+        pass
+
+    async def run() -> None:
+        client = adapter_module.SandboxBrokerClient(
+            SandboxBrokerSettings(
+                api_url="https://cloud.example", application_id="app", token="fake-token"
+            )
+        )
+        uses = adapter_module._ClientUses(client, owned=True)
+        first, second = User(), User()
+        opened = [Connections(), Connections()]
+        uses.add(first)
+        monkeypatch.setattr(client, "_client", opened[0])
+        closing = asyncio.create_task(uses.release(first))
+        await asyncio.sleep(0)
+        assert client._client is None and not opened[0].closed
+
+        uses.add(second)
+        client._client = opened[1]  # type: ignore[assignment]
+        await uses.release(second)
+        await closing
+        assert all(connections.closed for connections in opened)
+        assert client._client is None
+
+    asyncio.run(run())
+
+
+def test_a_client_the_caller_passed_stays_open(tmp_path: Path) -> None:
+    async def run() -> None:
+        async with (
+            FakeOrigin() as origin,
+            FakeUpstreamEntry("127.0.0.1", "", origin) as entry,
+        ):
+            adapter = _adapter(_cloud(tmp_path, entry))
+            binding = await adapter.prepare(
+                session_id="sess_1", grants=(), broker=_broker(_upstream(origin))
+            )
+            runner = await adapter.create_runner(_request(adapter, binding))
+            await runner.close()
+            await binding.close()
+            connections = adapter.client._client
+            assert connections is not None and not connections.is_closed
+            await adapter.client.aclose()
+            assert connections.is_closed
+
+    asyncio.run(run())

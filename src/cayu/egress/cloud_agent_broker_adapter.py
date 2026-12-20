@@ -70,7 +70,7 @@ _BROKER_CLAIMS: dict[str, Literal["denied", "reachable"]] = {
 }
 
 
-@dataclass
+@dataclass(eq=False)
 class _Listener:
     server: Any
     host: str
@@ -89,6 +89,46 @@ class _AgentBrokerSandboxRunner(BrokeredSandboxRunner):
     so the evidence its probes report is the evidence the adapter admitted."""
 
     isolation = "cloud-agent-broker"
+
+    def __init__(self, client: SandboxBrokerClient, *args: Any, uses: _ClientUses, **kwargs: Any):
+        super().__init__(client, *args, **kwargs)
+        self._client_uses = uses
+
+    async def close(self) -> None:
+        await super().close()
+        await self._client_uses.release(self)
+
+
+class _ClientUses:
+    """The bindings and runners still using the broker client an adapter made.
+
+    The client closes when the last of them does, so a session that ends or fails
+    to start leaves no pooled connection open, and one that ends beside others
+    doesn't close theirs. Users are held weakly: one dropped without closing
+    doesn't keep the client open for the rest. A client closed this way opens
+    again for the adapter's next session.
+    """
+
+    def __init__(self, client: SandboxBrokerClient, *, owned: bool) -> None:
+        self._client = client
+        self._owned = owned
+        self._users: weakref.WeakSet[Any] = weakref.WeakSet()
+
+    def add(self, user: Any) -> None:
+        self._users.add(user)
+
+    async def release(self, user: Any) -> None:
+        if user not in self._users:
+            return  # Released already, or never added.
+        # Forgotten before the wait, so a session that starts and ends during it
+        # sees that it is the last and closes the connections it opened.
+        self._users.discard(user)
+        if self._owned and not self._users:
+            try:
+                await self._client.aclose()
+            except BaseException:
+                self._users.add(user)  # Its next release tries again.
+                raise
 
 
 class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
@@ -125,6 +165,12 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
     the sandbox trusts only this process's session CA. A sandbox whose creating
     process stops reaches nothing from then on, is never renewed, and Cloud
     destroys it once its lease (``lease_seconds``) lapses.
+
+    Without ``client`` the adapter makes one from the ``CAYU_CLOUD_*`` variables,
+    shares it between its sessions, and closes it whenever the last open session's
+    binding and sandbox have closed, a failed creation's included. A ``client``
+    passed in belongs to the caller, who may share it with anything else: the
+    adapter never closes it, so close it with ``aclose()`` when nothing uses it.
     """
 
     runner_kind = _AgentBrokerSandboxRunner.isolation
@@ -134,7 +180,7 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
     def __init__(
         self,
         *,
-        client: SandboxBrokerClient,
+        client: SandboxBrokerClient | None = None,
         listener_host: str | None = None,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
         ready_timeout_s: float = DEFAULT_READY_TIMEOUT_SECONDS,
@@ -143,15 +189,16 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
         loop: asyncio.AbstractEventLoop | None = None,
         proxy_server_factory: ProxyServerFactory = DEFAULT_PROXY_SERVER_FACTORY,
     ) -> None:
-        if not isinstance(client, SandboxBrokerClient):
-            raise TypeError("client must be a SandboxBrokerClient.")
+        if client is not None and not isinstance(client, SandboxBrokerClient):
+            raise TypeError("client must be a SandboxBrokerClient or None.")
         if listener_host is not None:
             _agent_broker.non_public_ipv4(listener_host)
         if type(preflight_timeout_s) is not int or preflight_timeout_s <= 0:
             raise ValueError("preflight_timeout_s must be a positive integer.")
         if type(ready_timeout_s) not in {int, float} or not ready_timeout_s > 0:
             raise ValueError("ready_timeout_s must be a positive number.")
-        self.client = client
+        self.client = SandboxBrokerClient.from_env() if client is None else client
+        self._client_uses = _ClientUses(self.client, owned=client is None)
         self.listener_host = listener_host
         self.lease_seconds = validate_lease_seconds(lease_seconds)
         self.ready_timeout_s = float(ready_timeout_s)
@@ -205,6 +252,7 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
             # Revocation completes before the listener stops serving.
             await broker.revoke_authority_and_wait(tuple(g.presented_value for g in grants))
             await listener.server.close()
+            await self._client_uses.release(listener)
 
         try:
             binding = EgressBinding(
@@ -224,6 +272,7 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
                 certificate_authority=server.authority,
             )
             self._listeners[server.authority] = weakref.ref(listener)
+            self._client_uses.add(listener)
         except BaseException:
             await server.close()
             raise
@@ -329,7 +378,11 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
                 self.client, record, lease_seconds=self.lease_seconds
             ).start()
             runner = _AgentBrokerSandboxRunner(
-                self.client, record, lease_keeper=keeper, env_overlay=request.env_overlay
+                self.client,
+                record,
+                lease_keeper=keeper,
+                env_overlay=request.env_overlay,
+                uses=self._client_uses,
             )
             await run_setup_commands(
                 runner,
@@ -358,6 +411,9 @@ class CloudAgentBrokerEgressAdapter(SandboxEgressAdapter):
             except Exception as cleanup_error:
                 keep_cleanup_owners(cleanup_error, into=error)
             raise
+        # Until here the binding keeps the client open, and no one else can close a
+        # runner whose rollback failed.
+        self._client_uses.add(runner)
         self._admitted[runner] = _Admitted(listener=listener, preflight_observed_at=observed_at)
         return runner
 

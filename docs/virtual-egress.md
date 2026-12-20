@@ -1669,15 +1669,21 @@ from cayu.egress import (
     HttpxUpstream,
     VirtualEgressEnvironmentFactory,
 )
-from cayu.sandbox_broker import SandboxBrokerClient
 
 factory = VirtualEgressEnvironmentFactory(
     ...,  # policies, credentials or approved destinations, as for any runner
     upstream=HttpxUpstream(transport=AgentBrokerUpstreamTransport()),
-    adapter=CloudAgentBrokerEgressAdapter(client=SandboxBrokerClient.from_env()),
+    adapter=CloudAgentBrokerEgressAdapter(),
     image="coding-python",  # a Cloud catalog image
 )
 ```
+
+The adapter reads the `CAYU_CLOUD_*` variables, as `SandboxBrokerClient.from_env()`
+does, and shares one client between its sessions. It closes that client whenever
+the last open session's sandbox and listener have closed, after a failed creation
+too, and the next session opens it again. A client you pass
+(`CloudAgentBrokerEgressAdapter(client=...)`) stays yours: the adapter never closes
+it, so you can share it, and you close it with `await client.aclose()`.
 
 The install must offer the mode; a sandbox create answers 422
 `egress_mode_unsupported` otherwise. For each session the adapter:
