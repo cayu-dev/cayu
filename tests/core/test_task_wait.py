@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 
 import pytest
 
@@ -415,12 +416,13 @@ def test_shielded_task_outcome_does_not_mask_fatal_signal_with_pending_child(
 ) -> None:
     fatal_signal = GeneratorExit("consumer abandoned stream")
 
-    async def raise_fatal(_task: asyncio.Task[object]) -> None:
+    async def raise_fatal(_task: object, **_options: object) -> None:
         raise fatal_signal
 
     async def run() -> None:
         child = asyncio.create_task(asyncio.Event().wait())
-        monkeypatch.setattr(task_wait.asyncio, "shield", raise_fatal)
+        wait_primitive = "shield" if timeout_s is None else "wait"
+        monkeypatch.setattr(task_wait.asyncio, wait_primitive, raise_fatal)
         try:
             with pytest.raises(GeneratorExit) as exc_info:
                 await await_shielded_task_outcome(child, timeout_s=timeout_s)
@@ -429,6 +431,65 @@ def test_shielded_task_outcome_does_not_mask_fatal_signal_with_pending_child(
             child.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await child
+
+    asyncio.run(run())
+
+
+def test_bounded_wait_keeps_a_cancellation_that_meets_the_childs_completion() -> None:
+    async def run() -> None:
+        current = asyncio.current_task()
+        assert current is not None
+        task = asyncio.create_task(asyncio.sleep(0, result="done"))
+        task.add_done_callback(lambda _done: current.cancel("caller left"))
+        outcome = await await_shielded_task_outcome(task, timeout_s=30)
+
+        assert outcome.result == "done"
+        assert outcome.cancellation is not None
+        assert outcome.cancellation.args == ("caller left",)
+        assert outcome.cancellation_requests_consumed == 1
+        assert current.cancelling() == 0
+
+    asyncio.run(run())
+
+
+def test_bounded_wait_keeps_the_first_of_two_cancellations() -> None:
+    async def run() -> None:
+        release = asyncio.Event()
+        child = asyncio.create_task(release.wait())
+        waiter = asyncio.create_task(await_shielded_task_outcome(child, timeout_s=30))
+        # The waiter's first step is its checkpoint; after the second it is in the wait.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        waiter.cancel("first")
+        await asyncio.sleep(0)
+        waiter.cancel("second")
+        release.set()
+        outcome = await waiter
+
+        assert outcome.result is True
+        assert outcome.cancellation is not None
+        assert outcome.cancellation.args == ("first",)
+        assert outcome.cancellation_requests_consumed == 2
+
+    asyncio.run(run())
+
+
+def test_bounded_wait_keeps_a_cancellation_that_meets_its_deadline() -> None:
+    async def run() -> None:
+        child = asyncio.create_task(asyncio.Event().wait())
+        waiter = asyncio.create_task(await_shielded_task_outcome(child, timeout_s=0.05))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        asyncio.get_running_loop().call_later(0.06, waiter.cancel, "caller left")
+        # Hold the loop until both timers are due, so they run in one turn, deadline first.
+        time.sleep(0.1)
+        outcome = await waiter
+
+        assert outcome.timed_out is True
+        assert outcome.cancellation is not None
+        assert outcome.cancellation.args == ("caller left",)
+        assert outcome.cancellation_requests_consumed == 1
+        child.cancel()
 
     asyncio.run(run())
 

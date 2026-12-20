@@ -363,7 +363,11 @@ async def await_shielded_task_outcome(
                         cancellation_requests_consumed=cancellation_requests_consumed,
                         timed_out=True,
                     )
-                await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+                # ``wait`` never cancels this task or the child, so a caller's cancellation
+                # arrives as it was sent. ``wait_for`` and ``timeout`` cancel this task at
+                # the deadline, which can replace the message of a cancellation made in the
+                # same turn, and ``wait_for`` on Python 3.11 can drop a cancellation.
+                await asyncio.wait((task,), timeout=remaining)
         except asyncio.CancelledError as exc:
             if capture_pending_cancellation(
                 exc,
@@ -373,14 +377,6 @@ async def await_shielded_task_outcome(
             if task.done():
                 break
             raise
-        except TimeoutError:
-            if not task.done():
-                return ShieldedTaskOutcome(
-                    cancellation=cancellation,
-                    subsequent_cancellation=subsequent_cancellation,
-                    cancellation_requests_consumed=cancellation_requests_consumed,
-                    timed_out=True,
-                )
         except BaseException:
             if not task.done():
                 raise
