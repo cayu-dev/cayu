@@ -64,6 +64,7 @@ from cayu._application_task_types import ApplicationTaskTypes
 from cayu._application_workflow_entrances import WorkflowEntrances
 from cayu._event_schema import private_event_linkage_value
 from cayu._store_notices import resolve_notice_store
+from cayu._store_task_steps import resolve_task_step_store
 from cayu._task_wait import collect_failures, combine_drain_results, wait_until_idle
 from cayu._validation import (
     canonical_bounded_durable_json_bytes,
@@ -751,6 +752,7 @@ from cayu.tasks.scheduling import (
     TaskScheduleEvent,
     TaskScheduleReceipt,
 )
+from cayu.tasks.steps import TaskStepStore
 from cayu.tasks.store import TaskStore
 from cayu.tasks.types import TaskTypeSpec
 from cayu.tasks.worker import abandoned_task_lease_operations
@@ -995,6 +997,7 @@ class CayuApp(
         resource_access_policy: ResourceAccessPolicy | None = None,
         task_store: TaskStore | None = None,
         task_progress_store: TaskProgressStore | None = None,
+        task_step_store: TaskStepStore | None = None,
         notice_store: NoticeStore | None = None,
         show_knowledge_flags: bool = True,
         knowledge_checks: KnowledgeChecks | None = None,
@@ -1123,6 +1126,9 @@ class CayuApp(
             task_progress_store, TaskProgressStore
         ):
             raise TypeError("task_progress_store must be a TaskProgressStore.")
+        # Without its own, an app on a task store from ``open_application_stores``
+        # keeps saved steps in the store built beside it (``cayu._store_task_steps``).
+        task_step_store = resolve_task_step_store(task_step_store, task_store)
         if notice_store is not None and not isinstance(notice_store, NoticeStore):
             raise TypeError("notice_store must be a NoticeStore.")
         # Without its own, an app on a session store from ``open_application_stores``
@@ -1332,6 +1338,7 @@ class CayuApp(
         )
         self._task_store = task_store
         self._task_progress_store = task_progress_store
+        self._task_step_store = task_step_store
         self._notice_store = notice_store
         # Set when an agent registers a wake tool; task workers then reconcile wakes.
         self._uses_session_wakes = False
@@ -6503,6 +6510,16 @@ class CayuApp(
         """Where the app's tasks report progress (``cayu.tasks.progress``), or ``None``."""
 
         return self._task_progress_store
+
+    @property
+    def task_step_store(self) -> TaskStepStore | None:
+        """Where the app's task handlers save finished steps (``cayu.tasks.steps``), or ``None``.
+
+        Pass it to ``task_steps(app.task_step_store, task)``. An app on the stores of
+        ``open_application_stores`` has the one built beside its task store.
+        """
+
+        return self._task_step_store
 
     @property
     def knowledge_store(self) -> KnowledgeStore | None:

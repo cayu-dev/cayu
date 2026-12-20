@@ -97,6 +97,16 @@ app's inbox notices and knowledge flags are kept. It raises nothing itself. Pass
 `CayuApp(notice_store=...)` to use another store, or
 `open_application_stores(..., notices=False)` to build none.
 
+With a task store they also include a task step store in the same database
+(`ApplicationStores.task_step_store`): a `SQLiteTaskStepStore` in the SQLite file, or a
+`PostgresTaskStepStore` on the shared pool, so it adds no connections. A `CayuApp`
+built on that task store without its own `task_step_store` uses it, so a task handler
+saves its steps with `task_steps(app.task_step_store, task)`
+([saved step results](triggering-runs.md#saved-step-results)). It is recorded beside the
+task store, not the session store, because steps are keyed by task id. Pass
+`CayuApp(task_step_store=...)` to use another store, or
+`open_application_stores(..., task_steps=False)` to build none.
+
 `ApplicationStores.knowledge_store_for(scope)` builds another knowledge store
 bound to `scope` in the same database, for an application that keeps several
 knowledge namespaces with their own access scopes: a `SQLiteKnowledgeStore` in

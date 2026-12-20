@@ -227,14 +227,11 @@ proposal filed with another service. Save their results in a step store keyed
 by the task id and a step name:
 
 ```python
-from cayu.storage import SQLiteTaskStepStore
 from cayu.tasks import task_steps
-
-step_store = SQLiteTaskStepStore("app.db")  # the task store's database
 
 
 async def handle_task(app, task, worker_id):
-    steps = task_steps(step_store, task)
+    steps = task_steps(app.task_step_store, task)
     checkout = await steps.run("checkout", lambda: clone(task.input["repository"]))
     findings = await steps.run("rank", lambda: rank(checkout))
     ...
@@ -244,7 +241,12 @@ async def handle_task(app, task, worker_id):
 otherwise calls `fn` (sync or async), saves what it returns and returns it. The
 first saved result for a step wins. Results are JSON values of at most 256 KiB;
 save a reference such as an artifact id or a commit sha for anything bigger.
-`PostgresTaskStepStore` does the same on PostgreSQL, and
+A generated project has `app.task_step_store` with no wiring:
+`open_application_stores(...)` builds it in the task store's database (on
+PostgreSQL's shared pool, so it adds no connections), and a `CayuApp` built on
+those stores uses it. An app that builds its stores another way passes
+`CayuApp(task_step_store=...)` with a `SQLiteTaskStepStore` or
+`PostgresTaskStepStore` on that database;
 `InMemoryTaskStepStore` is for tests. `steps.forget(name)` makes the next run
 repeat one step, and `steps.clear()` drops a task's saved steps. Clear them
 only after the task is complete, so a loss during cleanup doesn't throw away
@@ -317,7 +319,7 @@ which is the record of whether the effect happened. Do not keep a "sending" or
 
 ```python
 async def handle_task(app, task, worker_id):
-    steps = task_steps(step_store, task)
+    steps = task_steps(app.task_step_store, task)
     checkout = await steps.run("checkout", lambda: clone(task.input["repository"]))
     findings = await steps.run("rank", lambda: rank(checkout))
     proposed = []

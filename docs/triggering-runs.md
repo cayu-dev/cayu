@@ -644,14 +644,11 @@ finished, save each step's result as it finishes, keyed by the task id and a
 step name you choose:
 
 ```python
-from cayu.storage import SQLiteTaskStepStore
 from cayu.tasks import complete_managed_task, task_steps
-
-step_store = SQLiteTaskStepStore("app.db")  # the task store's database
 
 
 async def handle_task(app, task, worker_id):
-    steps = task_steps(step_store, task)
+    steps = task_steps(app.task_step_store, task)
     checkout = await steps.run("checkout", lambda: clone(task.input["repository"]))
     proposed = []
     for finding in await steps.run("rank", lambda: rank(checkout)):
@@ -666,6 +663,11 @@ The first saved result for a step wins, so two runs racing on one step agree.
 Results are JSON values of at most 256 KiB; save a reference such as an
 artifact id or a commit sha for anything larger. An exception saves nothing,
 and `steps.forget(name)` deletes one step so the next run repeats it.
+
+An application on the stores of `open_application_stores` has
+`app.task_step_store` with no wiring: it is in the task store's database and, on
+PostgreSQL, on the shared pool. An application that builds its stores another way
+passes `CayuApp(task_step_store=...)`; without one `app.task_step_store` is `None`.
 
 `SQLiteTaskStepStore` and `PostgresTaskStepStore` keep results in their own
 table (storage revision 136) and work beside any task store; point them at the
