@@ -1,14 +1,14 @@
 """What `cayu cloud cases` keeps on this computer between commands, for one Agent.
 
 A request that spends or decides is kept here before it is sent and dropped once Cayu Cloud
-answers it (a decision, once its command's every decision is answered), so that when its answer is lost (a timeout, a cut connection, a server error) a later
-command can find out what became of it instead of doing it twice:
+answers it (a decision, once its command's every decision is answered):
 
-- `cases write`: the window, the job the request named (``after_job_id``), the figure the person
-  confirmed, when it was kept, and when it expires. Cloud names a start by its window, the person
-  and that job, so the kept request is what a later command sends again, without a confirmed
-  figure, to ask Cloud whether it started that job (`_cloud_case_writes`). Each kept request is
-  keyed by that identity, so two terminals keep and drop only their own.
+- `cases write`: kept under a unique local id (`unverified_writes` for unguarded starts) or under
+  its `confirmation_id` (`pending_guarded_writes` for guarded return-mode starts) before it is
+  sent and dropped once Cloud answers cleanly. When the answer is lost, the entry stays kept and
+  is never sent again as a purchase automatically: guarded entries are looked up with
+  `resolve_only: true`, and legacy `pending_writes` entries are moved into `unverified_writes`
+  under the file lock on first read so older binaries cannot re-send them.
 - `cases confirm|discard`: the decision and its idempotency key, which the case's revisions are
   part of, the cases of the command that sent it, and the case service's receipt once it
   answered. Once recorded, the case is no longer listed among the proposals, so neither the
@@ -19,21 +19,20 @@ It also keeps the case-writing jobs this computer started or was answered, newes
 Cloud on main has no route that lists an Agent's jobs (`cases writes list`).
 
 Each Agent's file is named by a digest of the Cloud, the Organization, the person and the Agent,
-read from the login or CLI sign-in the command acts with (`SignedIn`),
-in a `case-review` directory beside the CLI's config, written privately and atomically. Every
-read-modify-write holds a cooperative lock on that file (`cooperative_path_lock`, as the login
-file's updates do), so two commands at once don't lose each other's entries. Nothing in it is a
-credential.
+read from the login or CLI sign-in the command acts with (`SignedIn`), in a `case-review`
+directory beside the CLI's config, written privately and atomically. Every read-modify-write
+holds a cooperative lock on that file (`cooperative_path_lock`). An unreadable or mismatched file
+fails closed rather than acting as empty. Nothing in it is a credential.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterator, Mapping
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,29 +43,37 @@ from cayu.cli._cloud_private_state import write_private_json
 KEPT_JOBS = 20
 _DIRECTORY = "case-review"
 _LOCKS = "cayu-cloud-case-review-locks-v1"
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
+_KNOWN_KEYS = frozenset(
+    {
+        "schema_version",
+        "scope",
+        "references",
+        "jobs",
+        "pending_decisions",
+        "pending_writes",
+        "unverified_writes",
+        "pending_guarded_writes",
+    }
+)
 
 
-def write_identity(request: Mapping[str, Any]) -> str:
-    """What makes two kept starts the same request: Cloud's own key for it, less the person
-    and the Agent this file already belongs to."""
+class UnverifiedWritesPendingError(RuntimeError):
+    """Raised under the lock when unverified write entries block saving a new start."""
 
-    return json.dumps(
-        [
-            request.get("agent"),
-            request.get("start"),
-            request.get("end"),
-            request.get("after_job_id"),
-        ],
-        separators=(",", ":"),
+    def __init__(self, entries: list[dict[str, Any]]) -> None:
+        super().__init__("Unverified case-writing requests are kept for this Agent.")
+        self.entries = entries
+
+
+def _state_error(path: Path, problem: str) -> Exception:
+    from cayu.cli.cloud import CloudCommandError
+
+    return CloudCommandError(
+        "case_review_state_unreadable",
+        f"Kept case-review state ({path}) {problem}. Inspect or remove that file after "
+        "checking Case review job history.",
     )
-
-
-def _instant(value: object) -> datetime | None:
-    try:
-        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return moment if moment.tzinfo is not None else None
 
 
 @dataclass(frozen=True)
@@ -87,13 +94,6 @@ def _scope(signed_in: SignedIn, application_id: str) -> dict[str, Any]:
         "user_id": signed_in.user_id,
         "application_id": application_id,
     }
-
-
-def expires_at(request: Mapping[str, Any]) -> datetime | None:
-    """When a kept start stops mattering: when the allowance it was confirmed under expires.
-    None where that isn't known: it is then kept until Cloud answers it or `--forget` drops it."""
-
-    return _instant(request.get("expires_at"))
 
 
 @dataclass(frozen=True)
@@ -128,19 +128,28 @@ class CaseReviewState:
         """This person's files for the Agent ``reference`` names (its id, or a name a command
         gave it by), in this Cloud and Organization, found without asking Cloud."""
 
+        direct = cls.for_agent(directory, signed_in, reference)
+        if direct.path.exists():
+            direct._read_existing()
+            return [direct]
         found = []
         for path in sorted((directory / _DIRECTORY).glob("*.json")):
-            value = cls(path)._read()
+            value = cls(path)._read_existing()
+            if value is None:
+                continue
             scope = value.get("scope")
             if not isinstance(scope, dict):
                 continue
-            mine = _scope(signed_in, str(scope.get("application_id")))
+            application_id = scope.get("application_id")
+            if not isinstance(application_id, str):
+                continue
+            mine = _scope(signed_in, application_id)
             references = value.get("references")
-            named = scope.get("application_id") == reference or (
+            named = application_id == reference or (
                 isinstance(references, list) and reference in references
             )
             if scope == mine and named:
-                found.append(cls(path))
+                found.append(cls(path, mine))
         return found
 
     @property
@@ -155,107 +164,233 @@ class CaseReviewState:
         with cooperative_path_lock(self.path.parent, self.path.name, lock_directory_name=_LOCKS):
             yield
 
-    def _read(self) -> dict[str, Any]:
+    def _read_existing(self) -> dict[str, Any] | None:
         try:
-            value = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            # Missing or unreadable keeps nothing; a request is then sent as new.
-            return {}
-        return value if isinstance(value, dict) else {}
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except UnicodeDecodeError:
+            raise _state_error(self.path, "is not valid UTF-8") from None
+        except OSError as exc:
+            raise _state_error(self.path, f"could not be read ({exc.strerror or exc})") from None
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            raise _state_error(self.path, "is not valid JSON") from None
+        if not isinstance(value, dict):
+            raise _state_error(self.path, "must be a JSON object") from None
+        if self.scope is not None:
+            if value.get("scope") != dict(self.scope):
+                raise _state_error(
+                    self.path, "does not match this Cloud, Organization, person and Agent"
+                )
+            if "schema_version" in value:
+                version = value["schema_version"]
+                if type(version) is not int or version not in _SUPPORTED_SCHEMA_VERSIONS:
+                    raise _state_error(
+                        self.path,
+                        f"uses unsupported schema_version {version!r}; upgrade the CLI",
+                    )
+            unknown = sorted(set(value) - _KNOWN_KEYS)
+            if unknown:
+                raise _state_error(
+                    self.path,
+                    f"contains unrecognized state ({', '.join(unknown)}) from a newer or "
+                    "incompatible CLI; upgrade the CLI",
+                )
+        return value
+
+    def _save_if_changed(self, value: dict[str, Any], before: str | None) -> None:
+        if before is None and not value:
+            return
+        if self.scope is not None and (value or before is not None):
+            value["scope"] = dict(self.scope)
+            references = value.get("references")
+            named = (
+                [item for item in references if isinstance(item, str)]
+                if isinstance(references, list)
+                else []
+            )
+            if self.reference is not None and self.reference not in named:
+                named.append(self.reference)
+            value["references"] = named
+        if json.dumps(value, sort_keys=True) != before:
+            write_private_json(self.path, value)
 
     def _update(self, change: Callable[[dict[str, Any]], Any]) -> Any:
-        """Apply ``change`` to the file's content under the lock, and write it back when it
-        changed anything; answer what ``change`` answered."""
+        """Apply ``change`` to the file's content under the lock, migrating legacy
+        ``pending_writes`` first and writing back when anything changed (even if ``change``
+        raises ``UnverifiedWritesPendingError``)."""
 
         with self._locked():
-            value = self._read()
-            before = json.dumps(value, sort_keys=True)
-            answer = change(value)
-            if self.scope is not None and (value or before != "{}"):
-                value["scope"] = dict(self.scope)
-                references = value.get("references")
-                named = (
-                    [item for item in references if isinstance(item, str)]
-                    if isinstance(references, list)
-                    else []
-                )
-                if self.reference is not None and self.reference not in named:
-                    named.append(self.reference)
-                value["references"] = named
-            if json.dumps(value, sort_keys=True) != before:
-                write_private_json(self.path, value)
+            existing = self._read_existing()
+            value = {} if existing is None else existing
+            before = None if existing is None else json.dumps(existing, sort_keys=True)
+            self._migrate_legacy(value)
+            try:
+                answer = change(value)
+            except UnverifiedWritesPendingError:
+                self._save_if_changed(value, before)
+                raise
+            self._save_if_changed(value, before)
             return answer
 
     # --- cases write ------------------------------------------------------------------
 
-    @staticmethod
-    def _writes(value: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-        kept = value.get("pending_writes")
-        if not isinstance(kept, dict):
+    def _validated_writes(self, value: Mapping[str, Any], field: str) -> dict[str, dict[str, Any]]:
+        if field not in value:
             return {}
-        return {
-            identity: request
-            for identity, request in kept.items()
-            if isinstance(request, dict)
-            and all(isinstance(request.get(name), str) for name in ("start", "end"))
-        }
+        raw = value[field]
+        if not isinstance(raw, dict):
+            raise _state_error(self.path, f"has an invalid `{field}` map")
+        valid: dict[str, dict[str, Any]] = {}
+        for entry_id, request in raw.items():
+            if not (
+                isinstance(entry_id, str)
+                and entry_id
+                and isinstance(request, dict)
+                and isinstance(request.get("start"), str)
+                and isinstance(request.get("end"), str)
+            ):
+                raise _state_error(self.path, f"has a malformed `{field}` entry")
+            valid[entry_id] = dict(request)
+        return valid
 
-    def pending_writes(
-        self, *, now: datetime | None = None
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """The kept starts still worth asking about, oldest first, and the ones that expired,
-        which are dropped."""
+    def _migrate_legacy(self, value: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Move legacy ``pending_writes`` under lock into ``unverified_writes`` with unique ids."""
 
-        moment = now or datetime.now(UTC)
+        kept = self._validated_writes(value, "unverified_writes")
+        if "pending_writes" in value:
+            for request in self._validated_writes(value, "pending_writes").values():
+                local_id = str(uuid.uuid4())
+                kept[local_id] = {**request, "id": local_id}
+            value.pop("pending_writes", None)
+            self._store_unverified(value, kept)
+        return kept
 
-        def split(value: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-            kept = self._writes(value)
-            live = {
-                key: request
-                for key, request in kept.items()
-                if (expiry := expires_at(request)) is None or expiry > moment
-            }
-            expired = [request for key, request in kept.items() if key not in live]
-            if expired:
-                value["pending_writes"] = live
-            ordered = sorted(live.values(), key=lambda request: str(request.get("kept_at")))
-            return ordered, expired
+    @staticmethod
+    def _store_unverified(value: dict[str, Any], kept: dict[str, dict[str, Any]]) -> None:
+        if kept:
+            value["unverified_writes"] = kept
+        else:
+            value.pop("unverified_writes", None)
 
-        return self._update(split)
+    @staticmethod
+    def _ordered(kept: Mapping[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(
+            ({**request, "id": entry_id} for entry_id, request in kept.items()),
+            key=lambda request: (str(request.get("kept_at") or ""), str(request.get("id") or "")),
+        )
 
-    def keep_write(self, request: Mapping[str, Any]) -> None:
-        def keep(value: dict[str, Any]) -> None:
-            kept = self._writes(value)
-            kept[write_identity(request)] = dict(request)
-            value["pending_writes"] = kept
+    def unverified_writes(self) -> list[dict[str, Any]]:
+        return self._update(
+            lambda value: self._ordered(self._validated_writes(value, "unverified_writes"))
+        )
 
-        self._update(keep)
+    def keep_unverified_write(
+        self, request: Mapping[str, Any], *, require_clear: bool = False
+    ) -> str:
+        def keep(value: dict[str, Any]) -> str:
+            kept = self._validated_writes(value, "unverified_writes")
+            guarded = self._validated_guarded(value)
+            if require_clear and (kept or guarded):
+                raise UnverifiedWritesPendingError([*self._ordered(guarded), *self._ordered(kept)])
+            local_id = str(uuid.uuid4())
+            kept[local_id] = {**request, "id": local_id}
+            value["unverified_writes"] = kept
+            return local_id
 
-    def drop_write(self, request: Mapping[str, Any]) -> None:
+        return self._update(keep)
+
+    def drop_unverified_writes(self, local_ids: Sequence[str]) -> list[dict[str, Any]]:
+        def drop(value: dict[str, Any]) -> list[dict[str, Any]]:
+            kept = self._validated_writes(value, "unverified_writes")
+            dropped = [kept.pop(local_id) for local_id in local_ids if local_id in kept]
+            if dropped:
+                self._store_unverified(value, kept)
+            return dropped
+
+        return self._update(drop)
+
+    def _validated_guarded(self, value: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        if "pending_guarded_writes" not in value:
+            return {}
+        raw = value["pending_guarded_writes"]
+        if not isinstance(raw, dict):
+            raise _state_error(self.path, "has an invalid `pending_guarded_writes` map")
+        valid: dict[str, dict[str, Any]] = {}
+        required = ("confirmation_id", "agent", "start", "end", "estimate_binding")
+        for cid, entry in raw.items():
+            if not (
+                isinstance(cid, str)
+                and cid
+                and isinstance(entry, dict)
+                and entry.get("confirmation_id") == cid
+                and all(isinstance(entry.get(key), str) and entry[key] for key in required)
+            ):
+                raise _state_error(self.path, "has a malformed `pending_guarded_writes` entry")
+            valid[cid] = dict(entry)
+        return valid
+
+    @staticmethod
+    def _ordered_guarded(guarded: Mapping[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(
+            guarded.values(),
+            key=lambda item: (str(item.get("kept_at") or ""), str(item["confirmation_id"])),
+        )
+
+    def guarded_writes(self) -> list[dict[str, Any]]:
+        return self._update(lambda value: self._ordered_guarded(self._validated_guarded(value)))
+
+    def keep_guarded_write(self, entry: Mapping[str, Any], *, require_clear: bool = False) -> str:
+        cid = str(entry["confirmation_id"])
+
+        def keep(value: dict[str, Any]) -> str:
+            unverified = self._validated_writes(value, "unverified_writes")
+            guarded = self._validated_guarded(value)
+            if require_clear and (unverified or guarded):
+                raise UnverifiedWritesPendingError(
+                    [*self._ordered(guarded), *self._ordered(unverified)]
+                )
+            guarded[cid] = dict(entry)
+            value["pending_guarded_writes"] = guarded
+            return cid
+
+        return self._update(keep)
+
+    def drop_guarded_write(self, confirmation_id: str) -> None:
         def drop(value: dict[str, Any]) -> None:
-            kept = self._writes(value)
-            if kept.pop(write_identity(request), None) is not None:
-                value["pending_writes"] = kept
+            guarded = self._validated_guarded(value)
+            if guarded.pop(confirmation_id, None) is not None:
+                if guarded:
+                    value["pending_guarded_writes"] = guarded
+                else:
+                    value.pop("pending_guarded_writes", None)
 
         self._update(drop)
 
     def forget_writes(self) -> list[dict[str, Any]]:
-        """Drop every kept start without sending it; answer what was dropped."""
-
         def forget(value: dict[str, Any]) -> list[dict[str, Any]]:
-            kept = list(self._writes(value).values())
-            value.pop("pending_writes", None)
-            return kept
+            unverified = self._ordered(self._validated_writes(value, "unverified_writes"))
+            guarded = self._ordered_guarded(self._validated_guarded(value))
+            value.pop("unverified_writes", None)
+            value.pop("pending_guarded_writes", None)
+            return [*guarded, *unverified]
 
         return self._update(forget)
 
     def jobs(self) -> list[dict[str, Any]]:
-        listed = self._read().get("jobs")
-        if not isinstance(listed, list):
-            return []
-        return [
-            job for job in listed if isinstance(job, dict) and isinstance(job.get("job_id"), str)
-        ]
+        def read_jobs(value: dict[str, Any]) -> list[dict[str, Any]]:
+            listed = value.get("jobs")
+            if not isinstance(listed, list):
+                return []
+            return [
+                job
+                for job in listed
+                if isinstance(job, dict) and isinstance(job.get("job_id"), str)
+            ]
+
+        return self._update(read_jobs)
 
     def remember_job(self, job_id: str, *, agent: object, window: Mapping[str, Any]) -> None:
         entry = {
@@ -283,18 +418,21 @@ class CaseReviewState:
         command that kept it (``batch``), and once the case service answered it, its
         ``receipt``."""
 
-        kept = self._read().get("pending_decisions")
-        if not isinstance(kept, dict):
-            return {}
-        return {
-            case_id: record
-            for case_id, record in kept.items()
-            if isinstance(record, dict)
-            and isinstance(record.get("key"), str)
-            and isinstance(record.get("body"), dict)
-            and record["body"].get("case_id") == case_id
-            and isinstance(record.get("batch"), list)
-        }
+        def read_decisions(value: dict[str, Any]) -> dict[str, dict[str, Any]]:
+            kept = value.get("pending_decisions")
+            if not isinstance(kept, dict):
+                return {}
+            return {
+                case_id: record
+                for case_id, record in kept.items()
+                if isinstance(record, dict)
+                and isinstance(record.get("key"), str)
+                and isinstance(record.get("body"), dict)
+                and record["body"].get("case_id") == case_id
+                and isinstance(record.get("batch"), list)
+            }
+
+        return self._update(read_decisions)
 
     def keep_decision(self, key: str, body: Mapping[str, Any], *, batch: list[str]) -> None:
         def keep(value: dict[str, Any]) -> None:

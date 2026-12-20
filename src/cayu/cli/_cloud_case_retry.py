@@ -153,19 +153,26 @@ def action_command(action: object, recovery_arguments: Sequence[str] = ()) -> st
 
 
 def window_write_command(
-    action: object, job: Mapping[str, Any], recovery_arguments: Sequence[str] = ()
+    action: object,
+    job: Mapping[str, Any],
+    recovery_arguments: Sequence[str] = (),
+    *,
+    signed_in_person: str | None = None,
 ) -> str | None:
     """For a job whose ``retry_writers.action`` names a retry, the `cases write` that runs the
     writers it marks: a new job over the job's own window (``--since``, ``--until``) for the
     same Agent and watched agent, after this one (``--after-job``), since a request for a window
     the person already asked for answers its first job. A writer runs only at a job whose window
     holds its session, and the default window ends now and reaches back only as far as Compass's
-    passes read. None when the action is no retry, or the job doesn't give its window and id."""
+    passes read. None when the action is no retry, the job belongs to another person, or the job
+    doesn't give its window and id."""
 
     target = _target(action)
     window = job.get("window")
     job_id = job.get("job_id")
     if target is None or target[0] != "retry-writers" or not isinstance(window, dict):
+        return None
+    if signed_in_person is not None and job.get("started_by") != f"user:{signed_in_person}":
         return None
     start, end = window.get("start"), window.get("end")
     if not (_instant(start) and _instant(end) and isinstance(job_id, str) and job_id):

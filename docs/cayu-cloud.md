@@ -4138,35 +4138,71 @@ now (`3d`, `12h`, `30m`). Left out, the window ends now and reaches back as far 
 read; it is at most 90 days and can't end in the future (`invalid_case_window`). `--agent` names
 the watched agent when Compass watches several of the Agent's (`agent_required` lists them).
 
-The start sends the estimate's own window. Cloud names a request by its window, the person and the
-job the request says it holds, and answers a request it has seen with the job it started, even one
-that has finished since, before it prices anything. `write` keeps the request beside the CLI's
-config before it sends it, and drops it once Cloud answers. When the answer may be lost (a
-timeout or cut connection after sending, a server error without Cloud's code, or
-`compass_outcome_unknown` or `compass_unavailable`), the error says Cloud may have started the job
-(`case_writes_outcome_unknown`). A server error carrying another of Cloud's codes is a refusal that
-started nothing, and nothing is kept. The next `write` for the Agent first prints the kept request
-(when it was kept, its window and the figure confirmed for it) and sends it again without the
-confirmed figure, which starts nothing: Cloud answers the job it started, or, having never seen
-the request, refuses it with `case_writes_cost_changed` (or another refusal Cloud gives only after
-it has looked for the request's job: `model_runs_not_allowed`, `model_runs_used_up`,
-`forks_used_up`, `case_writes_unpriced`, `cost_budget_unpriced`, and `invalid_case_window`, which
-the kept window would have had the first time too). Either way the kept request is dropped, and the
-command goes on with its own estimate and question, unless it asked for that same request, in which
-case the job is its answer. A refusal Cloud gives before it looks for the job (the role gate, the
-Agent, case review off or paused, the case service unavailable or not configured, Compass not
-watching the Agent or without its grant) proves nothing about it: the kept request stays, the
-command starts nothing and says so, and the next `write` asks again. So a lost answer never starts
-a job without a yes given in that run. A kept request expires with the model-run allowance it was
-confirmed under (when that isn't known, it stays kept until Cloud answers it or it is forgotten),
-and `cayu cloud cases write --application AGENT --forget` drops it without asking Cloud: it
-only reads and changes this computer's own record, so it works while Cloud can't answer, and takes
-the Agent's id or a name it was written to by. The kept file is
-updated under a lock, so two terminals keep and drop only their own requests. An answer that names
-a job asked for before says the request was already started and shows that job (`started` false,
-`replayed` true); to write the same window again after it, pass `--after-job JOB_ID`. When the job
-`--after-job` names is still under way, Cloud answers that job (`held` true) and the command says
-to follow it rather than ask again.
+The start sends the estimate's own window. When Cloud's estimate reports `guarded_start` true,
+`write` sends a guarded return-mode start (`if_running` `"return"`) with the estimate's
+`estimate_binding`, resolved watched `agent`, and a deterministic `confirmation_id` derived from
+the exact terms without the spending ceiling — API URL, Organization, person, application,
+enrollment, watched agent, exact UTC-second window, binding, and predecessor (`--after-job`) — in
+both terminal and `--yes` modes. Repeating the same agent and exact window therefore replays the
+first job on any computer regardless of ceiling while Compass retains its receipt, a fresh too-low
+ceiling is still refused before buying, and changing `--after-job` selects another request. When
+Cloud's estimate reports `guarded_start` null (Cloud could not check how this install starts Write
+cases just now), `write` stops before prompting or sending anything (`case_writes_mode_unknown`,
+exit 2) without changing kept entries so you can run the command again. Each guarded confirmation
+is stored under `pending_guarded_writes` before sending (an older CLI will not re-send a kept
+guarded entry by itself, though its own explicit `--yes` does not read `pending_guarded_writes` and
+can still start a job while the entry is pending; this CLI keeps the entry and blocks afterwards).
+A job started with an earlier CLI version (or before the install served guarded starts) and the
+identical command repeated with this version (or the reverse, repeating a guarded start with an
+earlier CLI version) use two different receipts for one week, so that one repeat can buy once more;
+check the job list (`cayu cloud cases writes list`) first, and pass `--after-job JOB_ID` when you
+deliberately want another job for the same window.
+When `guarded_start` is false or absent (an older Cloud), `write` keeps the request beside
+the CLI's config under a unique local id (`unverified_writes`) before it sends it, and drops it
+once Cloud answers cleanly. Only answers on an explicit closed list that prove Compass was not
+asked to start a job (connect-stage transport errors, unstructured 422 schema
+validation, and registered pre-dispatch refusals such as `case_review_off`, `forks_used_up`,
+`model_runs_used_up`, `case_writes_cost_changed`, `case_writes_target_mismatch`,
+`invalid_case_window`, `agent_required`, `case_writes_unconfigured`, `case_review_unavailable`, or
+`case_writes_running_unknown`) drop a kept entry. Every other failure — including a timeout or cut
+connection after sending, an invalid 2xx answer, unstructured 404/405 on the start request, `409
+request_unresolved`, `409 case_writes_recovery_unresolved` (except `predecessor_unverified` on a
+guarded purchase), `422 invalid_request`, `502 invalid_compass_record`, `503 compass_unavailable`,
+`504 compass_outcome_unknown`, and any unknown or unregistered error code —
+says the job may still start or may already have run (`case_writes_outcome_unknown`) and keeps the
+entry. A kept purchase is never sent again automatically: the next `write` for the Agent checks
+kept unverified records first across windows, stopping with `case_writes_unverified_pending` when
+`--yes` is passed or standard input is not a terminal, and at an interactive terminal asking to
+dismiss them before fetching a fresh estimate and asking to confirm again. Kept guarded
+confirmations (`pending_guarded_writes`) are looked up with `resolve_only: true` (never starting a
+new job): a verified replay (`replayed` true) drops the kept confirmation and returns without
+buying in the same run (one run either recovers or buys). When the command repeats the earlier
+request (matching resolved `--agent`, `--after-job`, and window bounds floored to whole seconds or
+equivalent durations such as `3d` vs `72h`), `write` reports that job as this request's and `--wait`
+follows it; otherwise it reports that an earlier request was still open and started that job
+(exiting 3 with `started` false, `replayed` false, `checked_earlier_only` true, an empty `result`,
+and the earlier job under `earlier_requests` alone), does not poll or adopt the earlier job's
+failure exit code, and asks you to run the command again to start it. When `--after-job` is given
+with no kept confirmations pending, `write` reads the predecessor first: a default window adopts
+the predecessor's exact window and agent, while an explicit relative bound, differing fixed bound,
+or conflicting `--agent` stops before estimating or buying and prints the exact fixed-window
+command; a foreign, unreadable, or windowless predecessor stops before estimating or buying without
+printing a repeat command. Any unresolved lookup keeps the confirmation and stops
+without buying (`--dry-run` neither looks up nor dismisses kept records). Kept records do not
+expire automatically, and an unreadable, unsupported-version, or mismatched kept-state file fails
+closed (`case_review_state_unreadable`) without sending anything.
+`cayu cloud cases write --application AGENT --forget` clears all kept requests for this Agent on
+this computer without asking Cloud (this cannot cancel work already started): it only reads and
+changes this computer's own record, so it works while Cloud can't answer, and takes the Agent's id
+or a name it was written to by. The kept file is updated under a lock, so concurrent starts keep
+and drop only their own entries; legacy `pending_writes` entries written by an older CLI are moved
+into `unverified_writes` under the lock on first read so an older binary cannot re-send them. An
+answer that names a job asked for before says the request was already started and prints the
+exact-bounds command with `--after-job JOB_ID` (`started` false, `replayed` true). When Cloud
+answers `start_unknown` true, Compass accepted the job but Cloud couldn't confirm whether this
+request started it. When an unfinished job blocks the start (`held` true), nothing new is queued:
+the command prints the blocking job's starter and window without `--wait` following it or adopting
+its exit status.
 What is kept belongs to the person and Organization the command signs in as, read from the saved
 login or CLI sign-in without renewing it, so `--forget` works offline too, and two people signed in
 on one computer never send or drop each other's requests or decisions.
@@ -4185,11 +4221,15 @@ keeps its error (`cayu cloud compass probe show`). Cayu Cloud has no route
 that lists an Agent's jobs, so `writes list` reads again each job this computer started or was
 answered (the newest 20); a job started in the portal or on another computer is read by its id.
 A job that failed, or finished with no case proposed or waiting, exits 1, as a job that achieved
-nothing. `--json` prints the JSON envelope with Cloud's answer as `result`, the job's `outcome`
-(`running`, `failed`, `cases_proposed`, `cases_waiting` or `no_cases`), and for `write` whether
-this request `started` a job, whether Cloud answered a job asked for before (`replayed`) or the
-job `--after-job` named, still under way (`held`), what became of kept requests asked about first
-(`earlier_requests`), `follow_command` and `again_command` (null while `held`). "Asked by" prints
+nothing (a held start or an earlier-only recovery run where the requested start was not sent exits
+3; on a hold, `result` and `outcome` belong to the blocking job, while on `checked_earlier_only`
+`result` is empty and the earlier job is under `earlier_requests` alone). `--json` prints the JSON
+envelope with Cloud's answer as `result` (empty when `checked_earlier_only` is true, with the
+earlier job under `earlier_requests` alone), the job's `outcome` (`unknown`, `running`, `failed`,
+`cases_proposed`, `cases_waiting` or `no_cases`), and for `write` whether this request `started` a
+job, whether Cloud answered a job asked for before (`replayed`), couldn't confirm start attribution
+(`start_unknown`), or held behind an unfinished job (`held`), `follow_command` and `again_command`
+(null while `held`). "Asked by" prints
 Cloud's own label for the person (`user:...`), as every `cayu cloud` command prints who did
 something.
 
@@ -4197,7 +4237,8 @@ something.
 | --- | --- |
 | 0 | A job proposed cases or has cases waiting; a job still under way (without `--wait`, or after Ctrl-C stopped the wait, with `stopped_waiting` true); a dry run (`started` false, no job); `--forget`; `writes list` |
 | 1 | The job failed or finished with no case proposed or waiting (`outcome` `failed` or `no_cases`); the JSON envelope is `ok` with the job as Cloud gave it |
-| 2 | A refusal, a usage error, `wait_timeout` (the job goes on), a lost answer (`case_writes_outcome_unknown`), an estimate above `--at-most-usd`; the error envelope, whose `category` tells them apart |
+| 2 | A refusal, a usage error, `wait_timeout` (the job goes on), a lost answer (`case_writes_outcome_unknown`), unverified kept requests (`case_writes_unverified_pending`), an unknown start mode (`case_writes_mode_unknown`), an unreadable kept-state file (`case_review_state_unreadable`), an estimate above `--at-most-usd`; the error envelope, whose `category` tells them apart |
+| 3 | Your request was not started: an unfinished job blocked the start (`held` true; `result` and `outcome` belong to the blocking job), or the run only checked an earlier kept request (`checked_earlier_only` true; `result` is empty and the earlier job is under `earlier_requests`) |
 
 All three routes need a developer or admin signed in with `cayu cloud login`; Cloud refuses an API
 key with `person_required`. Cloud's other refusals come through with its sentence and code, and
@@ -4207,9 +4248,11 @@ the Agent (`compass_not_watching`), may not propose its cases (`case_proposals_n
 `cayu cloud cases enable` grants) or is too old to write cases (`case_writes_unsupported`); model
 runs aren't allowed (`model_runs_not_allowed`) or the allowance or forks are used up
 (`model_runs_used_up`, `forks_used_up`); the cost can't be priced (`case_writes_unpriced`,
-`cost_budget_unpriced`); the install doesn't run both Compass and case services per Organization
-(`case_writes_unconfigured`); or Compass didn't answer (`compass_unavailable`, or
-`compass_outcome_unknown` for a start, which the same command finishes). A Cayu Cloud without the
+`cost_budget_unpriced`); or the install doesn't run both Compass and case services per Organization
+(`case_writes_unconfigured`). When Compass didn't answer (`compass_unavailable`, or
+`compass_outcome_unknown` for a start), the job may still start or may already have run, and the
+request is kept on this computer without sending a new purchase again automatically (guarded
+confirmations are looked up with `resolve_only: true` on the next `write`). A Cayu Cloud without the
 routes answers that it doesn't offer writing cases yet (`case_writes_not_offered`).
 
 ### Retrying case writers

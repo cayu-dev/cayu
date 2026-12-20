@@ -262,15 +262,21 @@ _REPORTED_API_REFUSALS = frozenset(
         (422, "invalid_case_review"),
         # `cayu cloud cases write|writes`: why Compass can't write the Agent's cases now; each
         # message says what to do. `case_writes_cost_changed` carries the new `estimate`.
+        (404, "compass_record_not_found"),
         (409, "case_proposals_not_granted"),
         (409, "case_review_off"),
+        (409, "case_writes_admission_unavailable"),
         (409, "case_writes_cost_changed"),
+        (409, "case_writes_enrollment_changed"),
+        (409, "case_writes_recovery_unresolved"),
+        (409, "case_writes_target_mismatch"),
         (409, "case_writes_unpriced"),
         (409, "case_writes_unsupported"),
         (409, "compass_not_watching"),
         (409, "forks_used_up"),
         (409, "model_runs_used_up"),
         (422, "invalid_case_window"),
+        (503, "case_writes_running_unknown"),
         (503, "case_writes_unconfigured"),
         # `cayu cloud cases retry-writers`: the Organization's Compass serves no retry of case
         # writers yet; the message names what it serves, what is needed and who upgrades it.
