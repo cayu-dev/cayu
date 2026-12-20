@@ -76,7 +76,9 @@ refuses a new entry without a basis, and an edit that would drop one, while entr
 before the rule stay as they are. Check
 it worked: `cayu knowledge add "..."` without `--basis` is refused with a message saying
 what a basis is. `RememberKnowledgePolicy(require_basis=True)` is the narrower switch that
-asks it of the model's new notes only.
+asks it of the model's new notes only. A note without one is refused before your tool policy
+sees the call, so nobody is asked to approve a note that can't be kept; the model is told
+what is missing. Passing `same_as` to add a source to an existing entry needs no basis.
 
 ## Keep flags where people can find them
 

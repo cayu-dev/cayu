@@ -264,7 +264,8 @@ def _registered_tool_argument_error(registered_tool, arguments):
         # Their schemas are provider hints; replacing the preflight would lose
         # selector/process denial codes and their repair instructions.
         return None
-    return tool_argument_validation_error(arguments, registered_tool.schema)
+    error = tool_argument_validation_error(arguments, registered_tool.schema)
+    return registered_tool.tool._argument_error(arguments) if error is None else error
 
 
 _AMBIGUOUS_POLICY_RECOVERY_REASON = (

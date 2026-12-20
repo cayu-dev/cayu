@@ -320,7 +320,8 @@ class RememberKnowledgePolicy(BaseModel):
     #: it can be rechecked later. Corroborating an entry with ``same_as`` writes no new
     #: note. This covers the model's notes only; to require a basis on every write path,
     #: build the knowledge store with a ``KnowledgeBasisRequirement``, which this tool
-    #: answers to as well.
+    #: answers to as well. A call with neither ``basis`` nor ``same_as`` is refused before
+    #: the tool policy sees it, so nobody is asked to approve it.
     require_basis: StrictBool = False
 
     @field_validator("default_namespace", "default_kind")
@@ -1044,6 +1045,20 @@ class RememberKnowledgeTool(Tool):
         elif activation_policy is None:
             raise ValueError("Automatic and autonomous governance require activation_policy.")
         self._activation_policy = activation_policy
+        if self._policy.require_basis and isinstance(
+            self.spec.input_schema.get("properties", {}).get("basis"), dict
+        ):
+            schema = copy_json_value(self.spec.input_schema, "input_schema")
+            schema["properties"]["basis"] = {
+                **schema["properties"]["basis"],
+                "description": (
+                    "List of what this knowledge rests on, so it can be rechecked when those "
+                    "change: the files, symbols, records or documents you checked it against. "
+                    "Required for new knowledge; leave it out only with `same_as`."
+                ),
+            }
+            self.spec = self.spec.model_copy(update={"input_schema": schema})
+            self._validate_spec()
         if self._policy.allowed_kinds is not None:
             schema = copy_json_value(self.spec.input_schema, "input_schema")
             schema["properties"]["kind"] = {
@@ -1097,6 +1112,18 @@ class RememberKnowledgeTool(Tool):
         """Keep knowledge material out of terminal audit/transcript projections."""
 
         return False
+
+    def _argument_error(self, arguments: dict[str, Any]) -> str | None:
+        if (
+            self._policy.require_basis
+            and arguments.get("same_as") is None
+            and not arguments.get("basis")
+        ):
+            return (
+                f"Tool argument `basis` is missing. {KNOWLEDGE_BASIS_REQUIRED_NOTE} "
+                "Correct the call; approval cannot repair invalid arguments."
+            )
+        return None
 
     @property
     def retain_arguments_for_model(self) -> bool:

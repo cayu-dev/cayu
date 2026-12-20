@@ -1485,6 +1485,16 @@ class Tool(ABC):
         """
         return (arguments,)
 
+    def _argument_error(self, arguments: dict[str, Any]) -> str | None:
+        """Why a call that satisfies the input schema is still invalid, or ``None``.
+
+        For a rule of the tool's configuration between several arguments, which providers
+        accept no top-level schema keyword for. Such a call is denied as a schema violation
+        is: before the tool policy, so nobody is asked to approve it. The text reaches the
+        model and must not quote an argument.
+        """
+        return None
+
     @property
     def _publish_arguments(self) -> bool:
         """Whether terminal events may publish redacted invocation arguments."""

@@ -1136,6 +1136,7 @@ class ToolInvocation:
                         limit_applies=limit_applies,
                         secret_resolution_scope=policy_output_secret_resolution_scope,
                         registered_tool=registered_tool,
+                        arguments=tool_call.arguments,
                     )
                 reason = tool_execution.policy_denial_reason(public_policy_result)
                 result = tool_execution.blocked_tool_result(public_policy_result, reason=reason)

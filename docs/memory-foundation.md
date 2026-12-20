@@ -1553,8 +1553,10 @@ answers 422 with it, so `cayu knowledge add` without `--basis` prints it, and
 `remember_knowledge` answers the model with it (outcome `basis_required`).
 
 `RememberKnowledgePolicy(require_basis=True)` is the narrower switch: it requires a basis
-of the model's new notes only and leaves the other paths alone. With the store's rule on
-it adds nothing.
+of the model's new notes only and leaves the other paths alone. A call with neither
+`basis` nor `same_as` is denied as invalid arguments, before the tool policy, so it never
+pauses for an approval that couldn't make it valid. The store's rule covers the same notes,
+but is applied when the note is written, after any approval.
 
 ### Marking entries that rest on nothing
 

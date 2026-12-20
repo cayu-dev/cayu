@@ -7,6 +7,13 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from cayu.agents import AgentSpec
+from cayu.applications import CayuApp
+from cayu.approvals.tools import ToolApprovalDecision, ToolApprovalRequest
+from cayu.approvals.user_input import UserInputResponse
+from cayu.environments.base import Environment, EnvironmentSpec
+from cayu.evals.testing import ScriptedModelProvider
+from cayu.events import EventType
 from cayu.knowledge.publication_contracts import prepare_knowledge_publication
 from cayu.knowledge.records import (
     KNOWLEDGE_BASIS_REQUIRED_NOTE,
@@ -19,9 +26,14 @@ from cayu.knowledge.records import (
     current_knowledge_validity,
     knowledge_entry_payload_bytes,
 )
+from cayu.messages import Message, ToolResultPart
+from cayu.providers import ModelStreamEvent
+from cayu.sessions.outcomes import run_to_completion
+from cayu.sessions.records import SessionStatus
+from cayu.sessions.requests import RunRequest
 from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
 from cayu.storage.memory import InMemoryKnowledgeStore, KnowledgeAccessScope
-from cayu.tools.base import ToolContext
+from cayu.tools.base import ToolContext, ToolSpec
 from cayu.tools.knowledge import (
     KNOWLEDGE_UNRECHECKABLE_NOTE,
     ReadKnowledgeTool,
@@ -29,6 +41,12 @@ from cayu.tools.knowledge import (
     RememberKnowledgeTool,
     SearchKnowledgeTool,
 )
+from cayu.tools.policy import (
+    EveryCallRule,
+    ParameterConstrainedToolPolicy,
+    ToolPolicyDecision,
+)
+from cayu.tools.user_input import UserInputTool
 
 _SCOPE = KnowledgeAccessScope.privileged()
 _AT = datetime(2026, 3, 1, tzinfo=UTC)
@@ -435,3 +453,191 @@ def test_the_indexer_refuses_times_from_the_future() -> None:
         )
     # `valid_until` is the one that may be ahead.
     KnowledgeIndexRequest(entry_id="terms", text="Refunds within 30 days.", valid_until=future)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "asks"),
+    [
+        ({"text": "Refunds settle in five days."}, False),
+        ({"text": "Refunds settle in five days.", "basis": []}, False),
+        (
+            {
+                "text": "Refunds settle in five days.",
+                "basis": [{"kind": "document", "reference": "https://example.com/terms"}],
+            },
+            True,
+        ),
+        # Corroboration writes no new note, so it needs no basis and is asked about as usual.
+        ({"text": "Refunds settle in five days.", "same_as": "refunds"}, True),
+    ],
+)
+def test_a_note_without_its_required_basis_is_refused_before_anyone_is_asked(
+    arguments: dict, asks: bool
+) -> None:
+    async def run():
+        app = CayuApp(enable_logging=False)
+        provider = ScriptedModelProvider(
+            [
+                [
+                    ModelStreamEvent.tool_call(
+                        id="note", name="remember_knowledge", arguments=arguments
+                    ),
+                    ModelStreamEvent.completed(),
+                ],
+                [ModelStreamEvent.text_delta("Done."), ModelStreamEvent.completed()],
+            ]
+        )
+        app.register_provider(provider, default=True)
+        app.register_environment(
+            Environment(
+                EnvironmentSpec(name="local"),
+                knowledge_store=InMemoryKnowledgeStore(access_scope=_SCOPE),
+            ),
+            default=True,
+        )
+        app.register_agent(
+            AgentSpec(name="assistant", model="model"),
+            tools=[RememberKnowledgeTool(policy=RememberKnowledgePolicy(require_basis=True))],
+            tool_policy=ParameterConstrainedToolPolicy(
+                {"remember_knowledge": (EveryCallRule(),)},
+                decision=ToolPolicyDecision.REQUIRE_APPROVAL,
+            ),
+        )
+        outcome = await run_to_completion(
+            app,
+            RunRequest(
+                agent_name="assistant",
+                session_id="noting",
+                messages=[Message.text("user", "Remember it.")],
+            ),
+        )
+        events = await app.session_store.load_events("noting")
+        await app.aclose()
+        return outcome, events, provider.requests
+
+    outcome, events, requests = asyncio.run(run())
+    asked = [event for event in events if event.type == EventType.TOOL_CALL_APPROVAL_REQUESTED]
+    if asks:
+        assert outcome.status is SessionStatus.INTERRUPTED
+        assert len(asked) == 1 and len(requests) == 1
+        return
+    # The model sees what is missing on its next step; nobody was asked and nothing ran.
+    assert outcome.status is SessionStatus.COMPLETED
+    assert asked == [] and len(requests) == 2
+    assert EventType.TOOL_CALL_STARTED not in {event.type for event in events}
+    [answered] = [
+        part
+        for message in requests[1].messages
+        for part in message.content
+        if isinstance(part, ToolResultPart)
+    ]
+    assert answered.is_error
+    assert "`basis` is missing" in answered.content
+    assert KNOWLEDGE_BASIS_REQUIRED_NOTE in answered.content
+
+
+@pytest.mark.parametrize("pause", ["approval", "question"])
+def test_a_note_refused_beside_a_paused_call_still_says_what_is_missing(pause: str) -> None:
+    valid = {"text": "A.", "basis": [{"kind": "document", "reference": "terms"}]}
+    paused = (
+        ModelStreamEvent.tool_call(id="pauses", name="remember_knowledge", arguments=valid)
+        if pause == "approval"
+        else ModelStreamEvent.tool_call(id="pauses", name="ask_user", arguments={"question": "?"})
+    )
+
+    async def run():
+        app = CayuApp(enable_logging=False)
+        provider = ScriptedModelProvider(
+            [
+                [
+                    paused,
+                    ModelStreamEvent.tool_call(
+                        id="refused", name="remember_knowledge", arguments={"text": "B."}
+                    ),
+                    ModelStreamEvent.completed(),
+                ],
+                [ModelStreamEvent.text_delta("Done."), ModelStreamEvent.completed()],
+            ]
+        )
+        app.register_provider(provider, default=True)
+        app.register_environment(
+            Environment(
+                EnvironmentSpec(name="local"),
+                knowledge_store=InMemoryKnowledgeStore(access_scope=_SCOPE),
+            ),
+            default=True,
+        )
+        app.register_agent(
+            AgentSpec(name="assistant", model="model"),
+            tools=[
+                RememberKnowledgeTool(policy=RememberKnowledgePolicy(require_basis=True)),
+                UserInputTool(),
+            ],
+            tool_policy=ParameterConstrainedToolPolicy(
+                {"remember_knowledge": (EveryCallRule(),)},
+                decision=ToolPolicyDecision.REQUIRE_APPROVAL,
+            ),
+        )
+        await run_to_completion(
+            app,
+            RunRequest(
+                agent_name="assistant",
+                session_id="noting",
+                messages=[Message.text("user", "Remember both.")],
+            ),
+        )
+        events = await app.session_store.load_events("noting")
+        if pause == "approval":
+            [asked] = [e for e in events if e.type == EventType.TOOL_CALL_APPROVAL_REQUESTED]
+            resumed = app.resolve_tool_approval(
+                ToolApprovalRequest(
+                    session_id="noting",
+                    approval_id=asked.payload["approval_id"],
+                    tool_round_id=asked.payload["tool_round_id"],
+                    tool_call_id="pauses",
+                    decision=ToolApprovalDecision.APPROVE,
+                )
+            )
+        else:
+            [asked] = [e for e in events if e.type == EventType.SESSION_AWAITING_USER_INPUT]
+            resumed = app.resolve_user_input(
+                UserInputResponse(
+                    session_id="noting", input_id=asked.payload["input_id"], answer="Yes."
+                )
+            )
+        async for _event in resumed:
+            pass
+        await app.aclose()
+        return provider.requests
+
+    requests = asyncio.run(run())
+    assert len(requests) == 2
+    answers = {
+        part.tool_call_id: part
+        for message in requests[1].messages
+        for part in message.content
+        if isinstance(part, ToolResultPart)
+    }
+    assert not answers["pauses"].is_error
+    assert answers["refused"].is_error
+    assert "`basis` is missing" in answers["refused"].content
+
+
+def test_a_schema_of_the_applications_own_may_leave_the_basis_out() -> None:
+    spec = RememberKnowledgeTool.spec.model_dump()
+    del spec["input_schema"]["properties"]["basis"]
+    tool = RememberKnowledgeTool(
+        spec=ToolSpec(**spec), policy=RememberKnowledgePolicy(require_basis=True)
+    )
+    assert "basis" not in tool.schema["properties"]
+    assert tool._argument_error({"text": "A fact.", "same_as": "entry"}) is None
+
+
+def test_only_a_tool_that_requires_a_basis_says_so_in_its_schema() -> None:
+    def described(**policy) -> str:
+        tool = RememberKnowledgeTool(policy=RememberKnowledgePolicy(**policy))
+        return tool.schema["properties"]["basis"]["description"]
+
+    assert "Required for new knowledge" in described(require_basis=True)
+    assert "Required" not in described()
+    assert RememberKnowledgeTool()._argument_error({"text": "A fact."}) is None

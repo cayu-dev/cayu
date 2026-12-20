@@ -140,19 +140,32 @@ def planned_denial_publication(
     limit_applies: bool,
     secret_resolution_scope: Literal["static", "dynamic", "unknown"],
     registered_tool: RegisteredTool | None,
+    arguments: dict[str, Any],
 ) -> tuple[ToolPolicyResult, str]:
     """How a planned denial is published, and its ``denied_by``, on every path.
 
     A refusal at the limit is the runtime's own text and is published as is.
     Any other denial is published as production publishes it, without the
     runtime's not-started mark. Without ``limit_applies`` this is exactly the
-    ordinary denial.
+    ordinary denial. A call planned as invalid is validated again from its
+    ``arguments``: the model gets that text, the runtime's own, and never the
+    recorded reason, which a policy could have written.
     """
 
     from cayu.runtime import _approval_support as approval_support
+    from cayu.runtime._tool_invocation.admission import _registered_tool_argument_error
 
     if limit_applies and is_fork_tool_call_limit_result(result):
         return result, FORK_TOOL_CALL_LIMIT
+    if result.metadata.get("reason") == "invalid_arguments":
+        error = _registered_tool_argument_error(registered_tool, arguments)
+        if error is not None:
+            invalid = ToolPolicyResult(
+                decision=ToolPolicyDecision.DENY,
+                reason=error,
+                metadata={"reason": "invalid_arguments"},
+            )
+            return invalid, _TOOL_POLICY_DENIAL_SOURCE
     return (
         approval_support.public_policy_denial_result(
             secret_resolution_scope=secret_resolution_scope,
