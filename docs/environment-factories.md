@@ -573,6 +573,12 @@ factory = BrokeredSandboxCodingEnvironmentFactory.from_env(
 )
 ```
 
+Whoever makes the broker client closes it. One you pass as `broker` stays yours: close
+it with `await client.aclose()`. The one `from_env` makes closes with the factory's
+`close_idle_resources()`, which an app's `aclose()` calls for every registered factory;
+call it yourself for a factory no app registered. Sessions still running then, or
+started later, go on working: the client just keeps no connection between requests.
+
 | Variable | Meaning |
 |---|---|
 | `CAYU_CLOUD_API_URL` | Cloud API base URL. Must be HTTPS; plain HTTP works only for a loopback host. Cloud sets it. |

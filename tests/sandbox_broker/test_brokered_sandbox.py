@@ -384,6 +384,99 @@ def test_factory_from_env_requires_an_explicit_egress_mode(tmp_path: Path) -> No
         )
 
 
+@pytest.mark.parametrize("creation", ["succeeds", "fails"])
+def test_a_factory_from_env_closes_the_client_it_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, creation: str
+) -> None:
+    broker = FakeBroker(tmp_path / "cloud")
+    monkeypatch.setattr(SandboxBrokerClient, "from_env", lambda environ=None: broker.client())
+    factory = BrokeredSandboxCodingEnvironmentFactory.from_env(
+        source_workspace=LocalWorkspace(_project(tmp_path), workspace_id="project"),
+        environ={**_ENV, "CAYU_CLOUD_SANDBOX_EGRESS": "none"},
+    )
+    sibling = factory.with_source_workspace(factory.source_workspace)
+    assert sibling is not None
+
+    async def run() -> None:
+        if creation == "fails":
+            broker.refuse_create = (422, "egress_mode_unsupported")
+            with pytest.raises(SandboxBrokerRefusedError):
+                await factory.create(_request())
+        else:
+            created = await factory.create(_request())
+            assert created.release is not None
+            await created.release(EnvironmentFactoryReleaseAction.DISCARD)
+        connections = factory.broker._client
+        assert connections is not None
+        # A copy over another source shares the client, and leaves it to the original.
+        await sibling.close_idle_resources()
+        assert not connections.is_closed
+        await factory.close_idle_resources()
+        assert connections.is_closed and factory.broker._client is None
+
+    asyncio.run(run())
+    assert broker.live() == []
+
+
+def test_a_session_outlives_the_close_of_a_factory_from_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = FakeBroker(tmp_path / "cloud")
+    monkeypatch.setattr(SandboxBrokerClient, "from_env", lambda environ=None: broker.client())
+    factory = BrokeredSandboxCodingEnvironmentFactory.from_env(
+        source_workspace=LocalWorkspace(_project(tmp_path), workspace_id="project"),
+        environ={**_ENV, "CAYU_CLOUD_SANDBOX_EGRESS": "none"},
+    )
+    client = factory.broker
+    opened: list[httpx.AsyncClient] = []
+    http = client._http
+
+    def recorded() -> httpx.AsyncClient:
+        opened.append(http())
+        return opened[-1]
+
+    monkeypatch.setattr(client, "_http", recorded)
+
+    async def run() -> None:
+        first, second = [await factory.create(_request(name)) for name in ("one", "two")]
+        runner = first.environment.runner
+        assert runner is not None
+        before = len(broker.started)
+        command = asyncio.create_task(runner.exec(ExecCommand.process("/bin/sleep", "1")))
+        while len(broker.started) == before or not client._in_flight:
+            await asyncio.sleep(0)
+        in_use = opened[-1]
+        await factory.close_idle_resources()
+        # The request in flight keeps its connection.
+        assert client._in_flight and not in_use.is_closed
+        assert (await command).exit_code == 0
+        assert in_use.is_closed
+
+        # One session started, and the rest released, after the factory closed.
+        late = await factory.create(_request("three"))
+        for created in (first, second, late):
+            assert created.release is not None
+            await created.release(EnvironmentFactoryReleaseAction.DISCARD)
+        assert all(connections.is_closed for connections in opened)
+        assert client._client is None
+
+    asyncio.run(run())
+    assert broker.live() == []
+
+
+def test_a_factory_leaves_a_client_it_was_given_open(tmp_path: Path) -> None:
+    broker = FakeBroker(tmp_path / "cloud")
+    factory = _factory(broker, _project(tmp_path))
+
+    async def run() -> None:
+        connections = factory.broker._http()
+        await factory.close_idle_resources()
+        assert not connections.is_closed
+        await factory.broker.aclose()
+
+    asyncio.run(run())
+
+
 def test_factory_from_env_reads_an_allowlist_and_its_hosts(tmp_path: Path) -> None:
     source = LocalWorkspace(tmp_path)
     factory = BrokeredSandboxCodingEnvironmentFactory.from_env(

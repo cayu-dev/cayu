@@ -848,8 +848,8 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         self.reuse_pool = reuse_pool
         self._pool = BrokeredSandboxPool() if reuse_pool is None else reuse_pool
         self._reuse_closed = False
-        # Set only by the Cayu Cloud coding backend, for a broker client it made.
-        self._backend_broker: _BackendBroker | None = None
+        # Set only for a broker client made for this factory: by from_env or the coding backend.
+        self._owned_broker: _OwnedBroker | None = None
         owned_sandbox_exclusions = tuple(sandbox_excluded_directory_names)
         names = {
             name.casefold(): name
@@ -971,7 +971,12 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         environ: Mapping[str, str] | None = None,
         **options: Any,
     ) -> BrokeredSandboxCodingEnvironmentFactory:
-        """Build from ``CAYU_CLOUD_*`` variables (see ``docs/environment-factories.md``)."""
+        """Build from ``CAYU_CLOUD_*`` variables (see ``docs/environment-factories.md``).
+
+        The broker client made here closes with the factory's
+        ``close_idle_resources``, which an app's ``aclose()`` calls for the
+        factories registered with it. Call it yourself for any other.
+        """
 
         env = os.environ if environ is None else environ
         egress = env.get(BROKERED_SANDBOX_EGRESS_ENV, "").strip()
@@ -1000,8 +1005,9 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             lease_seconds = int(lease_text) if lease_text else DEFAULT_LEASE_SECONDS
         except ValueError:
             raise ValueError(f"{BROKERED_SANDBOX_LEASE_ENV} must be an integer.") from None
-        return cls(
-            broker=SandboxBrokerClient.from_env(env),
+        broker = SandboxBrokerClient.from_env(env)
+        factory = cls(
+            broker=broker,
             source_workspace=source_workspace,
             egress=mode,
             egress_hosts=hosts,
@@ -1010,6 +1016,8 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             lease_seconds=lease_seconds,
             **options,
         )
+        _OwnedBroker(broker).track(factory)
+        return factory
 
     def construction_admission_candidate(self) -> ExecutionAdmissionCandidate:
         return self._declared_candidate(ExecutionRequirements.trusted())
@@ -1228,15 +1236,16 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     async def close_idle_resources(self) -> None:
         """Destroy the sandboxes waiting for reuse, and keep none from now on.
 
-        The ``broker`` passed in stays open for its owner. A broker client the
-        Cayu Cloud coding backend made is closed here once every factory
-        built on it has closed.
+        The ``broker`` passed in stays open for its owner. A broker client
+        ``from_env`` or the Cayu Cloud coding backend made is closed here once
+        every factory built on it has closed. Sessions that still run, or start
+        later, go on working; the client then keeps no connection between requests.
         """
 
         self._reuse_closed = True
         await self.release_idle_resources()
-        if self._backend_broker is not None:
-            await self._backend_broker.factory_closed(self)
+        if self._owned_broker is not None:
+            await self._owned_broker.factory_closed(self)
 
     def _reuse_key(self, request: EnvironmentFactoryRequest) -> tuple[str, str, str] | None:
         """Which idle sandboxes ``request``'s session may take and leave, or ``None`` for none."""
@@ -1864,12 +1873,13 @@ class BrokeredCodingBackendOptions:
         )
 
 
-class _BackendBroker:
-    """A broker client the Cayu Cloud coding backend made, and the factories built on it.
+class _OwnedBroker:
+    """A broker client Cayu made for its factories, and the factories built on it.
 
     The client closes once every factory still alive has closed its idle
     resources, which an app's ``aclose()`` does for the factories registered
-    with it. Factories are held weakly, so one dropped without closing (an
+    with it. A factory may still have sessions then, and may get more: their
+    requests work, and the client keeps no connection after them. Factories are held weakly, so one dropped without closing (an
     unregistered environment) doesn't keep the client open. Copies made by
     ``with_source_workspace`` aren't tracked: they share the client while their
     original lives.
@@ -1880,7 +1890,8 @@ class _BackendBroker:
         self._open: weakref.WeakSet[BrokeredSandboxCodingEnvironmentFactory] = weakref.WeakSet()
 
     def track(self, factory: BrokeredSandboxCodingEnvironmentFactory) -> None:
-        factory._backend_broker = self
+        factory._owned_broker = self
+        self.client._keep_connections = True
         self._open.add(factory)
 
     async def factory_closed(self, factory: BrokeredSandboxCodingEnvironmentFactory) -> None:
@@ -1888,7 +1899,7 @@ class _BackendBroker:
             return  # Closed already.
         if len(self._open) == 1:
             # Forgotten only once closed, so a close that failed is retried.
-            await self.client.aclose()
+            await self.client._close_when_idle()
         self._open.discard(factory)
 
 
@@ -1919,7 +1930,7 @@ def brokered_coding_backend(context: Any) -> Any:
     owned = None
     if broker is None:
         broker = SandboxBrokerClient.from_env(context.environ)
-        owned = _BackendBroker(broker)
+        owned = _OwnedBroker(broker)
 
     def build_factory(
         source_workspace: LocalWorkspace,
