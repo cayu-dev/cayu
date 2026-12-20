@@ -284,9 +284,11 @@ class LocalExecutionAttemptRequest(BaseModel):
     def validate_argv(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         owned: list[str] = []
         for item in value:
-            if type(item) is not str or not item.strip():
-                raise ValueError("argv entries must be non-empty strings.")
+            if type(item) is not str:
+                raise ValueError("argv entries must be strings.")
             owned.append(require_durable_text(item, "argv entry"))
+        if owned and not owned[0].strip():
+            raise ValueError("argv must start with a program name.")
         return tuple(owned)
 
     @field_validator("cwd")

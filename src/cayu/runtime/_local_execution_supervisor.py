@@ -101,7 +101,8 @@ def _read_sealed_launch(fd: int) -> dict[str, Any]:
     if (
         type(argv) is not list
         or not argv
-        or any(type(item) is not str or not item for item in argv)
+        or any(type(item) is not str for item in argv)
+        or not argv[0].strip()
         or (cwd is not None and type(cwd) is not str)
         or type(environment) is not dict
         or any(type(key) is not str or type(value) is not str for key, value in environment.items())

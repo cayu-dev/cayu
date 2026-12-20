@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import signal
 import sys
@@ -1235,6 +1236,39 @@ def test_runner_conformance_preserves_process_argv_and_intentional_shell_expansi
             assert process_result.stdout == f"{literal}\n"
             assert shell_result.exit_code == 0
             assert shell_result.stdout == "expanded"
+        finally:
+            await harness.aclose()
+
+    with evidence.reporting():
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("registration", REGISTRATIONS, ids=lambda item: item.name)
+def test_runner_conformance_passes_empty_and_blank_arguments_through(
+    registration: RunnerConformanceRegistration,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evidence = ConformanceEvidence("empty-arguments", registration.name, "required")
+
+    async def run() -> None:
+        harness = await registration.factory(tmp_path, monkeypatch)
+        try:
+            result = await harness.runner.exec(
+                ExecCommand.process(
+                    sys.executable,
+                    "-c",
+                    "import json, sys; print(json.dumps(sys.argv[1:]))",
+                    "--tools",
+                    "",
+                    " ",
+                    "",
+                ),
+            )
+            evidence.observed = result.model_dump()
+
+            assert result.exit_code == 0
+            assert json.loads(result.stdout) == ["--tools", "", " ", ""]
         finally:
             await harness.aclose()
 

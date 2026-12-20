@@ -1652,7 +1652,9 @@ def _validated_payload(
         raw_argv = request.get("argv")
         if type(raw_argv) is not list or not raw_argv:
             raise CommandRequestError("process commands require non-empty argv")
-        argv = [_nonblank_string(value, "argv") for value in raw_argv]
+        # An empty argument is a value the program reads; only the program needs a name.
+        argv = [_string(value, "argv") for value in raw_argv]
+        _nonblank_string(argv[0], "argv program")
     else:
         shell = _nonblank_string(request.get("shell"), "shell")
         argv = ["/bin/bash", "-c", shell]

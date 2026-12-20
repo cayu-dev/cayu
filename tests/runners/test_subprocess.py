@@ -368,8 +368,10 @@ def test_subprocess_command_rejects_invalid_argv_and_shell() -> None:
     with pytest.raises(ValueError, match="empty"):
         SubprocessCommand(argv=[])
 
-    with pytest.raises(ValueError, match="non-empty"):
+    with pytest.raises(ValueError, match="program name"):
         SubprocessCommand(argv=[" "])
+
+    assert SubprocessCommand(argv=["echo", "", " "]).argv == ["echo", "", " "]
 
     with pytest.raises(ValueError, match="non-empty"):
         SubprocessCommand(shell=" ")

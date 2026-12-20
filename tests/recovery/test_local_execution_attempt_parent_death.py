@@ -229,7 +229,14 @@ def test_concurrent_recovery_cannot_break_the_live_owner_result(
         )
         request = LocalExecutionAttemptRequest(
             effect_lineage_id="live-owner-receipt-effect",
-            argv=(sys.executable, "-c", "print('live-owner-output')"),
+            # Empty and blank arguments reach the program through the supervisor.
+            argv=(
+                sys.executable,
+                "-c",
+                "import sys; print('live-owner-output' if sys.argv[1:] == ['', ' '] else sys.argv)",
+                "",
+                " ",
+            ),
             effect_policy=LocalExecutionEffectPolicy.LOCAL_ONLY,
             limits=LocalExecutionAttemptLimits(deadline_seconds=5),
         )

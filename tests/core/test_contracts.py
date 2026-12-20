@@ -3525,11 +3525,16 @@ def test_exec_command_separates_process_and_shell_execution():
     with pytest.raises(ValidationError, match="non-empty argv"):
         ExecCommand(kind="process")
 
-    with pytest.raises(ValidationError, match="argv entries"):
+    with pytest.raises(ValidationError, match="must start with a program name"):
         ExecCommand.process("")
 
-    with pytest.raises(ValidationError, match="argv entries"):
-        ExecCommand.process("python", " ")
+    with pytest.raises(ValidationError, match="must start with a program name"):
+        ExecCommand.process(" ", "-c")
+
+    with pytest.raises(ValidationError, match="NUL"):
+        ExecCommand.process("python", "a\0b")
+
+    assert ExecCommand.process("python", "", " ").argv == ["python", "", " "]
 
     with pytest.raises(ValidationError, match="cannot define shell"):
         ExecCommand(kind="process", argv=["echo"], shell="echo ok")

@@ -404,7 +404,8 @@ _COMMAND_VALIDATION_LOCATIONS = frozenset(
 _SAFE_COMMAND_SHAPE_MESSAGES = frozenset(
     {
         "Process commands require non-empty argv.",
-        "Process argv entries must be non-empty strings.",
+        "Process argv entries must be strings.",
+        "Process argv must start with a program name.",
         "Process commands cannot define shell script.",
         "Shell commands require a non-empty script.",
         "Shell commands cannot define argv.",
@@ -895,6 +896,8 @@ class ExecCommand(_CommandValidationModel):
 
     `argv` is the default safe process form. `shell` is reserved for explicit
     shell scripts where parsing, expansion, and quoting are intentional.
+    The first `argv` entry names the program. Every later one reaches it
+    unchanged, empty strings included.
     """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
@@ -936,9 +939,12 @@ class ExecCommand(_CommandValidationModel):
             if not self.argv:
                 raise ValueError("Process commands require non-empty argv.")
             for item in self.argv:
-                if type(item) is not str or not item.strip():
-                    raise ValueError("Process argv entries must be non-empty strings.")
+                if type(item) is not str:
+                    raise ValueError("Process argv entries must be strings.")
                 require_durable_text(item, "Process argv entry")
+            # Only the program needs a name; an empty argument is a value tools read.
+            if not self.argv[0].strip():
+                raise ValueError("Process argv must start with a program name.")
             if self.shell is not None:
                 raise ValueError("Process commands cannot define shell script.")
         if self.kind == "shell":

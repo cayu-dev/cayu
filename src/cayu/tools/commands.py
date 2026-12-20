@@ -713,6 +713,9 @@ def _command_from_args(args: dict) -> ExecCommand:
             if type(item) is not str:
                 raise ValueError("Tool argument `argv` entries must be strings.")
             _validate_command_text(item, "argv entry")
+            # The tool's schema says so too, but admission leaves this check here.
+            if not item.strip():
+                raise ValueError("Tool argument `argv` entries must not be blank.")
         return ExecCommand.process(*argv)
     if kind == "shell":
         if argv is not None:

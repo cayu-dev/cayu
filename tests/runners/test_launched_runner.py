@@ -171,7 +171,8 @@ def test_function_launcher_receives_a_copy_and_must_return_a_command() -> None:
     [
         ("sudo -u sandbox", TypeError),
         ((), ValueError),
-        (("sudo", ""), ValueError),
+        (("", "sudo"), ValueError),
+        (("sudo", "a\0b"), ValueError),
     ],
 )
 def test_launcher_must_be_an_argv_prefix_or_function(launcher, error) -> None:

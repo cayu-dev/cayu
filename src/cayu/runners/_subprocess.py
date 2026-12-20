@@ -146,9 +146,11 @@ class SubprocessCommand:
             if not argv:
                 raise ValueError("Subprocess argv cannot be empty.")
             for item in argv:
-                if type(item) is not str or not item.strip():
-                    raise ValueError("Subprocess argv entries must be non-empty strings.")
+                if type(item) is not str:
+                    raise ValueError("Subprocess argv entries must be strings.")
                 require_durable_text(item, "Subprocess argv entry")
+            if not argv[0].strip():
+                raise ValueError("Subprocess argv must start with a program name.")
             self.argv = list(argv)
             self.shell = None
             return

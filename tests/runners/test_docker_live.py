@@ -141,6 +141,10 @@ def test_real_docker_runner_executes_and_cleans_up_timed_out_command() -> None:
             close_action="remove",
         ) as runner:
             ok = await runner.exec(ExecCommand.process("sh", "-c", "printf docker-live-ok"))
+            empty_arguments = await runner.exec(
+                ExecCommand.process("sh", "-c", 'printf "[%s]" "$@"', "sh", "--tools", "", "x", "")
+            )
+            assert empty_arguments.stdout == "[--tools][][x][]"
             assert ok.exit_code == 0
             assert ok.stdout == "docker-live-ok"
             assert ok.timed_out is False

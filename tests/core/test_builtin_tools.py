@@ -5860,6 +5860,20 @@ def test_exec_command_tool_rejects_cwd_outside_runner_root_before_policy_or_exec
     assert runner.command is None
 
 
+@pytest.mark.parametrize("blank", ["", " "])
+def test_exec_command_tool_rejects_blank_arguments_before_exec(tmp_path, blank: str):
+    result = asyncio.run(
+        ExecCommandTool().run(
+            ToolContext(session_id="sess", runner=LocalRunner(tmp_path)),
+            {"argv": ["touch", blank]},
+        )
+    )
+
+    assert result.is_error is True
+    assert result.structured == {"error": "invalid_arguments"}
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_exec_command_tool_rejects_blank_cwd_before_policy_or_exec():
     runner = RecordingRunner()
     runner.default_cwd = "/workspace"

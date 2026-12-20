@@ -551,7 +551,8 @@ class Executor:
         raw_argv = request.get("argv")
         if type(raw_argv) is not list or not raw_argv:
             raise CommandRequestError("argv must be a non-empty list")
-        argv = [_nonblank_string(value, "argv") for value in raw_argv]
+        argv = [_string(value, "argv") for value in raw_argv]
+        _nonblank_string(argv[0], "argv program")
         raw_env = request.get("env")
         if type(raw_env) is not dict:
             raise CommandRequestError("env must be an object")

@@ -193,6 +193,8 @@ class ExecCommand(BaseModel):
 `process` is argv (no shell parsing). `shell` is a script string where quoting and
 expansion are intentional. Translate both to your platform:
 
+- Pass every argument on as it is, empty strings included: command-line tools read
+  `--tools ""` as a value. Only the first entry, the program, can't be blank.
 - If your SDK takes argv natively (Modal), pass `command.argv`
   through and run a `shell` script as `["bash", "-c", command.shell]`.
 - If your SDK only takes a command *string* (E2B runs through Bash), quote argv

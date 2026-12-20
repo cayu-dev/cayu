@@ -453,6 +453,7 @@ def test_git_command_policy_denies_remote_credential_destructive_and_helper_comm
 @pytest.mark.parametrize(
     "path",
     [
+        "",
         ".",
         "..",
         "../escape",
@@ -474,11 +475,6 @@ def test_git_command_policy_rejects_unsafe_or_ambiguous_paths(path: str) -> None
 
     assert result.decision is CommandPolicyDecision.DENY
     assert result.reason == "Git path is not allowed by the Git policy."
-
-
-def test_git_command_policy_empty_path_is_rejected_by_process_command_shape() -> None:
-    with pytest.raises(ValueError, match="argv entries must be non-empty"):
-        _request(*_SAFE_INDEX_PREFIX, "add", "--", "")
 
 
 def test_git_command_policy_nul_path_is_rejected_by_command_boundary() -> None:

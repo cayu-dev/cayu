@@ -120,6 +120,22 @@ def test_local_attempt_limits_reject_boolean_seconds(field_name: str) -> None:
         LocalExecutionAttemptLimits(**{field_name: True})
 
 
+def test_local_attempt_argv_keeps_empty_arguments_and_needs_a_program() -> None:
+    request = LocalExecutionAttemptRequest(
+        effect_lineage_id="effect-a",
+        argv=("/usr/bin/true", "--tools", "", " "),
+        effect_policy=LocalExecutionEffectPolicy.LOCAL_ONLY,
+    )
+    assert request.argv == ("/usr/bin/true", "--tools", "", " ")
+    for argv in (("", "x"), ("/usr/bin/true", "a\0b")):
+        with pytest.raises(ValueError):
+            LocalExecutionAttemptRequest(
+                effect_lineage_id="effect-a",
+                argv=argv,
+                effect_policy=LocalExecutionEffectPolicy.LOCAL_ONLY,
+            )
+
+
 def test_local_attempt_drain_rejects_boolean_timeout(tmp_path: Path) -> None:
     coordinator = LocalExecutionAttemptCoordinator(
         InMemoryTaskStore(),

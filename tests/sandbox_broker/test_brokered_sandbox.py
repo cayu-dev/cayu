@@ -1412,6 +1412,18 @@ def test_a_gzip_archive_upload_says_so_and_must_be_gzip(tmp_path: Path) -> None:
     assert put.headers["content-encoding"] == "gzip"
 
 
+def test_a_command_keeps_its_empty_arguments(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        runner = await _ready_runner(FakeBroker(tmp_path / "cloud"))
+        result = await runner.exec(
+            ExecCommand.process("/bin/sh", "-c", 'printf "[%s]" "$@"', "sh", "--tools", "", "")
+        )
+        assert (result.exit_code, result.stdout) == (0, "[--tools][][]")
+        await runner.close()
+
+    asyncio.run(scenario())
+
+
 def _env_of_exactly(items: int, total: int) -> dict[str, str]:
     """``items`` variables whose ``NAME=value`` strings add up to ``total`` UTF-8 bytes."""
 
