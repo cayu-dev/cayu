@@ -2776,7 +2776,13 @@ Cost. Each recheck is a session of its own, run with `run_to_completion` and the
 application names the causal budget its rechecks are charged to (`budget`): the session
 takes it as its `causal_budget_id`, `get_causal_budget_cost` sums them, and the
 application's `BudgetPolicy` limits with `scope="causal"` and that key apply, with their
-reservations. `cap` is required, with no default: a priced, session-scoped
+reservations. A pass's caller may name another budget, with limits of its own, for the
+rechecks that pass starts: `KnowledgeFlagMaintenance.run(rechecks=KnowledgeRecheckCharge(
+causal_budget_id, budget_limits=...))`. Those limits have `scope="causal"` and that budget
+as their key, as the limits a session's subagents inherit do; the application's limits on
+that budget apply too, and rechecks on the other triggers are charged as before. `cap` is
+optional. Without it a recheck's spend is bounded only by those limits and whatever else
+limits the application; with it, by a priced, session-scoped
 `BudgetLimit` with `action="interrupt"` and a `reservation`, the most tokens one model
 step may use. It is a hard cap, built as a fork controller's per-fork cap is
 (`reserved_session_cap`, with a ledger identity of that one recheck session): before
@@ -2787,9 +2793,9 @@ request is held inside the reservation as a capped fork's is: its output capped 
 bounded (files, provider-hosted tools). So the step in flight never takes a recheck past
 its cap. A recheck stopped by it counts as can't tell; its session shows
 `budget.reservation_failed` and ends interrupted with `limit="estimated_cost"`, and the
-log names the session and the limit. The cap is held by the application
+log names the session and the limit. The run, with its cap if it has one, is held by the application
 (`app.knowledge_recheck_caps`) from before the run starts until it has ended; a session
-marked as a recheck that this process holds no cap for, as after a restart, is refused
+marked as a recheck that this process didn't start, as after a restart, is refused
 before any model step.
 
 How long. `timeout_seconds` is required too, at most `MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS`,
@@ -2811,7 +2817,8 @@ and says who pays, since who should pay for a recheck at use is the application'
   With no reading session bound, or with too little left in its budget for a step's
   reservation, the recheck is can't tell and the tool call or recall goes on.
 
-Either way `cap` bounds each recheck. With `at_use` unset the check starts no run at use,
+Either way `cap`, when given, bounds each recheck.
+With `at_use` unset the check starts no run at use,
 spends nothing and counts as can't tell: the revision shows as "Not checked" (or as
 `unchecked` says) until a scheduled pass or a change confirms it, and then as usual
 while the confirmation stands (see the section on how long "still correct" lasts).
@@ -2996,8 +3003,8 @@ What can happen meanwhile:
   ends it as interrupted without calling the model again; the pass died with it and
   counted nothing. A reservation its step held is settled as for any session that dies
   mid-step: a step sent without usage stays charged at its reservation, so the cap and
-  the budget charged are never passed. The cap died with the process, so the session can't
-  be resumed to run again.
+  the budget charged are never passed. Nothing waits for its verdict any more, so the
+  session can't be resumed to run again, capped or not.
 
 ### Where more would attach
 

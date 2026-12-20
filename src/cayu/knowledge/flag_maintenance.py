@@ -50,6 +50,7 @@ from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from cayu._resource_access_errors import ResourceAccessDenied
 from cayu.knowledge._cannot_tell_flags import RECHECK_CANNOT_TELL_REASON, publish_question
+from cayu.knowledge._recheck_charge import KnowledgeRecheckCharge, recheck_charge_scope
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.flags import (
     KnowledgeFlag,
@@ -288,8 +289,16 @@ class KnowledgeFlagMaintenance:
 
         return tuple(producer.id for producer in self._producers)
 
-    async def run(self, *, now: datetime | None = None) -> KnowledgeFlagMaintenanceResult:
-        """Scan with every producer, then raise and resolve flags. Safe to repeat."""
+    async def run(
+        self, *, now: datetime | None = None, rechecks: KnowledgeRecheckCharge | None = None
+    ) -> KnowledgeFlagMaintenanceResult:
+        """Scan with every producer, then raise and resolve flags. Safe to repeat.
+
+        ``rechecks`` says who pays for the agent rechecks this pass starts
+        (``cayu.knowledge.agent_checks``): the caller's causal budget and its limits,
+        instead of the budget each check names. A recheck those limits refuse counts as
+        can't tell, so its entry waits for a later pass.
+        """
 
         at = now or datetime.now(UTC)
         found: list[tuple[KnowledgeFlagProducer, KnowledgeFlagFinding]] = []
@@ -297,7 +306,8 @@ class KnowledgeFlagMaintenance:
         covered: dict[str, frozenset[str] | None] = {}
         incomplete: list[str] = []
         for producer in self._producers:
-            scan = await producer.scan()
+            with recheck_charge_scope(rechecks):
+                scan = await producer.scan()
             covered[producer.id] = scan.covered
             for finding in scan.findings:
                 if finding.reason not in producer.reasons:
@@ -596,6 +606,7 @@ async def run_knowledge_flag_maintenance_worker(
     *,
     interval_seconds: float,
     on_result: Callable[[KnowledgeFlagMaintenanceResult], object] | None = None,
+    rechecks: KnowledgeRecheckCharge | None = None,
 ) -> None:
     """Run ``maintenance`` every ``interval_seconds`` until ``stop`` is set.
 
@@ -603,7 +614,8 @@ async def run_knowledge_flag_maintenance_worker(
     ``(app, stop)`` signature wraps this loop (``cayu worker``), and nothing starts it
     implicitly. A pass with no producers has nothing to check, so the loop returns at
     once. A failed pass is logged and retried on the next interval; ``on_result`` (sync
-    or async) receives every result.
+    or async) receives every result. ``rechecks`` is each pass's
+    (``KnowledgeFlagMaintenance.run``); a limit in it with a calendar window renews itself.
     """
 
     if not isinstance(maintenance, KnowledgeFlagMaintenance):
@@ -612,12 +624,14 @@ async def run_knowledge_flag_maintenance_worker(
         raise TypeError("interval_seconds must be a number.")
     if not 1 <= float(interval_seconds) <= 7 * 86_400:
         raise ValueError("interval_seconds must be between 1 second and 7 days.")
+    if rechecks is not None and type(rechecks) is not KnowledgeRecheckCharge:
+        raise TypeError("rechecks must be a KnowledgeRecheckCharge or None.")
     if not maintenance.producer_ids:
         _LOG.info("Knowledge flag maintenance has no producers; not running.")
         return
     while not stop.is_set():
         try:
-            result = await maintenance.run()
+            result = await maintenance.run(rechecks=rechecks)
         except Exception:
             _LOG.exception("Knowledge flag maintenance pass failed.")
         else:

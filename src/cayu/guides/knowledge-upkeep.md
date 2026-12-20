@@ -187,12 +187,14 @@ then `cayu knowledge flags list` shows it flagged.
 
 Some facts only an agent can recheck: read the file again, query the system, judge.
 `agent_knowledge_check(...)` builds a check whose verdict comes from a run of one of your
-registered agents. A recheck costs a model run, so it takes three required settings, with
-no defaults: `budget`, the causal budget its runs are charged to; `cap`, a priced
-`BudgetLimit` for one recheck, with a `reservation`, the most tokens one of its model steps
-may use (each step reserves that against the cap before it is sent, so a recheck never
-spends more than its cap); and `timeout_seconds`, at most the registry's
-`MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS` (60).
+registered agents. A recheck costs a model run, so it takes two required settings, with
+no defaults: `budget`, the causal budget its runs are charged to, and `timeout_seconds`,
+at most the registry's `MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS` (60).
+
+Its spend is bounded by your own limits on that budget and whatever else already limits
+the application. To bound each recheck too, pass `cap`, a priced `BudgetLimit` with a
+`reservation`, the most tokens one of its model steps may use: each step reserves that
+against the cap before it is sent, so a recheck never spends more than its cap.
 
 ```python
 from cayu.budgets import BudgetLimit, BudgetReservation
@@ -206,7 +208,7 @@ app.knowledge_checks.register(
         app=app,
         agent_name="note-rechecker",
         budget="knowledge-rechecks",
-        cap=BudgetLimit.usd(  # your price for one recheck
+        cap=BudgetLimit.usd(  # optional: the most one recheck may cost
             "0.20",
             reservation=BudgetReservation(max_input_tokens=50_000, max_output_tokens=4_000),
         ),
@@ -218,7 +220,8 @@ app.knowledge_checks.register(
 
 An agent check runs on a scheduled pass and when a source changes. At use it runs only when
 you say who pays: `at_use="budget"` charges `budget`, `at_use="session"` the session
-reading the entry, as its subagents are charged; each recheck stays under `cap`. Give it
+reading the entry, as its subagents are charged; each recheck stays under `cap`, if you
+set one. Give it
 `at_use_wait_seconds=`, how long the model waits for it (at most 60): the registry's
 two-second deadline is too short for a model run. Without `at_use`, an entry it applies to
 shows as "Not checked" until a recheck has confirmed it. When a source
@@ -318,6 +321,38 @@ knowledge-checks = "operations.workers:run_knowledge_checks"
 Check it worked: `cayu worker knowledge-checks --processes 1` runs a pass at once, then
 `cayu knowledge flags summary --json` shows what it found. On Cayu Cloud the worker runs as
 the Agent's `[worker]`.
+
+When a pass is part of work with its own money limit, say who pays for the agent rechecks
+it starts. They are charged to that causal budget instead of the one each check names, and
+run under its limits:
+
+```python
+from cayu.budgets import BudgetLimit, BudgetReservation
+from cayu.knowledge.agent_checks import KnowledgeRecheckCharge
+
+budget = f"weekly-review-{week}"  # its own budget, so the limit counts this week's work only
+await maintenance.run(
+    rechecks=KnowledgeRecheckCharge(
+        budget,
+        budget_limits=(
+            BudgetLimit.usd(
+                left_this_month,
+                scope="causal",
+                key=budget,
+                reservation=BudgetReservation(max_input_tokens=50_000, max_output_tokens=4_000),
+            ),
+        ),
+    )
+)
+```
+
+The limit counts everything ever charged to that budget, unless it has a `window`. It is a
+hard ceiling only while everything charged there runs under this same limit: what other
+work spent counts, but reserves nothing against it, so the rechecks in flight can pass it
+by their own steps. A budget used for the pass alone avoids that. A recheck the limit refuses counts as can't
+tell, and its entry waits for a later pass. `run_knowledge_flag_maintenance_worker` takes
+the same `rechecks=`. Check it worked: the recheck's session in `cayu session show
+SESSION_ID --json` names the budget it was charged to.
 
 **When a source changes.** When your application knows a source just changed (an upload,
 a webhook, a push), it says so, naming the source as a basis item does, and every check

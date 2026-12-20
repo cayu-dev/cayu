@@ -443,8 +443,8 @@ async def test_an_entry_edited_while_its_recheck_runs_is_judged_only_as_it_was()
     assert await knowledge.read_confirmation("parse-note", access_scope=SCOPE) is None
 
 
-async def test_a_recheck_session_without_its_cap_does_not_run() -> None:
-    # As after a restart: the session says it is a recheck, but nothing here holds its cap.
+async def test_a_recheck_session_this_process_did_not_start_does_not_run() -> None:
+    # As after a restart: the session says it is a recheck, but nothing here waits for it.
     provider = _scripted(_answer("still_correct"))
     app = _app(provider)
     request = RunRequest(
@@ -455,7 +455,7 @@ async def test_a_recheck_session_without_its_cap_does_not_run() -> None:
     )
     outcome = await run_to_completion(app, request)
     assert outcome.status is SessionStatus.FAILED, outcome
-    assert "cap isn't known" in (outcome.error or "")
+    assert "wasn't started by this process" in (outcome.error or "")
     assert provider.requests == []
 
 

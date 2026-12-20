@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from cayu._fork_controller_errors import ForkControllerDenied
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.budgets import BudgetLimit, BudgetPolicy, BudgetReservation, default_price_book
@@ -19,6 +20,7 @@ from cayu.evals.testing import ScriptedModelProvider, model_facing_text
 from cayu.events import EventType
 from cayu.knowledge.agent_checks import (
     KNOWLEDGE_RECHECK_TAINT_LABEL,
+    KnowledgeRecheckCharge,
     agent_knowledge_check,
     current_knowledge_recheck,
 )
@@ -32,7 +34,10 @@ from cayu.knowledge.checks import (
     knowledge_check_producer,
     scoped_knowledge_reader,
 )
-from cayu.knowledge.flag_maintenance import KnowledgeFlagMaintenance
+from cayu.knowledge.flag_maintenance import (
+    KnowledgeFlagMaintenance,
+    run_knowledge_flag_maintenance_worker,
+)
 from cayu.knowledge.flags import list_knowledge_flags
 from cayu.knowledge.records import (
     KNOWLEDGE_CHECKS_CONFIRMER,
@@ -706,22 +711,141 @@ async def test_a_cap_must_bound_each_recheck() -> None:
     with pytest.raises(ValueError, match="unpriced"):
         _check(app, cap=BudgetLimit.usd(1, allow_unpriced=True))
     with pytest.raises(TypeError, match="cap must be a BudgetLimit"):
-        _check(app, cap=None)
+        _check(app, cap="1")
     with pytest.raises(ValueError, match="at most"):
         _check(app, timeout_seconds=MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS + 1)
     with pytest.raises(ValueError, match="every_use"):
         _check(app, fresh_for="every_use")
-    # There is no default cap.
-    without_cap: dict[str, Any] = {
-        "id": "file-notes",
-        "reason": "function_changed",
-        "app": app,
-        "agent_name": AGENT,
-        "budget": BUDGET,
-        "timeout_seconds": 30,
-    }
-    with pytest.raises(TypeError, match="cap"):
-        agent_knowledge_check(**without_cap)
+
+
+async def test_without_a_cap_a_recheck_runs_under_the_budgets_limits() -> None:
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    await knowledge.create_entry(_entry(), access_scope=SCOPE)
+    app = _app(_scripted(_answer("still_correct")))
+    check = agent_knowledge_check(
+        id="file-notes",
+        reason="function_changed",
+        app=app,
+        agent_name=AGENT,
+        budget=BUDGET,
+        timeout_seconds=30,
+        basis_kinds={"file"},
+    )
+    await _pass(knowledge, notices, KnowledgeChecks([check])).run()
+    assert await knowledge.read_confirmation("parse-note", access_scope=SCOPE) is not None
+    [session] = await _recheck_sessions(app)
+    assert session.causal_budget_id == BUDGET
+    inspection = session_budget_inspection(await app.session_store.load_events(session.id))
+    assert inspection.reservation_count == 0
+
+    # Once the check stops waiting for it, the session is refused, uncapped or not.
+    with pytest.raises(ForkControllerDenied, match="wasn't started by this process"):
+        app.knowledge_recheck_caps.limits(session)
+
+    # The application's own limit on the named budget still refuses one.
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    await knowledge.create_entry(_entry(), access_scope=SCOPE)
+    provider = _scripted(_answer("still_correct"))
+    app = _app(provider)
+    app.budget_policy = BudgetPolicy(
+        limits=(BudgetLimit.usd(Decimal("0.0001"), scope="causal", key=BUDGET, reservation=STEP),)
+    )
+    await _pass(knowledge, notices, KnowledgeChecks([_check(app, cap=None)])).run()
+    assert provider.requests == []
+    assert await knowledge.read_confirmation("parse-note", access_scope=SCOPE) is None
+
+
+# ---------------------------------------------------------------------------
+# A pass whose caller pays
+# ---------------------------------------------------------------------------
+
+WORK = "weekly-review"
+
+
+def _charge(amount: Decimal) -> KnowledgeRecheckCharge:
+    return KnowledgeRecheckCharge(
+        WORK,
+        budget_limits=(BudgetLimit.usd(amount, scope="causal", key=WORK, reservation=STEP),),
+    )
+
+
+async def test_a_passs_caller_pays_for_its_rechecks_under_its_own_limit(stores) -> None:
+    knowledge, notices = stores
+    for entry_id in ("a", "b"):
+        await knowledge.create_entry(_entry(entry_id), access_scope=SCOPE)
+    provider = _scripted(_answer("still_correct"), _answer("still_correct"))
+    app = _app(provider)
+    # One scheduled slot, so the two rechecks run in turn; the caller's limit has room for
+    # one step and what it spent, not for a second one.
+    checks = KnowledgeChecks([_check(app, cap=None)], max_concurrency=2)
+    maintenance = _pass(knowledge, notices, checks)
+    await maintenance.run(rechecks=_charge(step_reservation() + USAGE_COST / 2))
+
+    assert len(provider.requests) == 1
+    sessions = await _recheck_sessions(app)
+    assert {session.causal_budget_id for session in sessions} == {WORK}
+    assert (await app.get_causal_budget_cost(WORK, default_price_book())).total_cost == USAGE_COST
+    with pytest.raises(KeyError):  # nothing was charged to the budget the check names
+        await app.get_causal_budget_cost(BUDGET, default_price_book())
+    # The entry the limit kept from a recheck waits for a later pass, charged as the check
+    # says when that pass names nobody.
+    confirmed = [
+        entry_id
+        for entry_id in ("a", "b")
+        if await knowledge.read_confirmation(entry_id, access_scope=SCOPE) is not None
+    ]
+    assert len(confirmed) == 1
+    await maintenance.run()
+    assert len(provider.requests) == 2
+    assert (await app.get_causal_budget_cost(BUDGET, default_price_book())).total_cost == USAGE_COST
+
+
+async def test_a_checks_cap_still_applies_when_the_passs_caller_pays() -> None:
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    await knowledge.create_entry(_entry(), access_scope=SCOPE)
+    provider = _scripted(_answer("still_correct"))
+    app = _app(provider)
+    cap = BudgetLimit.usd(step_reservation() / 2, reservation=STEP)
+    await _pass(knowledge, notices, KnowledgeChecks([_check(app, cap=cap)])).run(
+        rechecks=_charge(Decimal(5))
+    )
+    assert provider.requests == []
+
+
+async def test_the_worker_hands_each_pass_its_charge() -> None:
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    await knowledge.create_entry(_entry(), access_scope=SCOPE)
+    app = _app(_scripted(_answer("still_correct")))
+    maintenance = _pass(knowledge, notices, KnowledgeChecks([_check(app)]))
+    stop = asyncio.Event()
+    await run_knowledge_flag_maintenance_worker(
+        maintenance,
+        stop,
+        interval_seconds=60,
+        on_result=lambda _result: stop.set(),
+        rechecks=KnowledgeRecheckCharge(WORK),
+    )
+    [session] = await _recheck_sessions(app)
+    assert session.causal_budget_id == WORK
+    with pytest.raises(TypeError, match="rechecks must be"):
+        await run_knowledge_flag_maintenance_worker(
+            maintenance,
+            stop,
+            interval_seconds=60,
+            rechecks=WORK,  # type: ignore[arg-type]
+        )
+
+
+async def test_a_charges_limits_are_on_the_budget_it_names() -> None:
+    for limit in (
+        BudgetLimit.usd(1, scope="causal", key="another"),
+        BudgetLimit.usd(1),
+        BudgetLimit.usd(1, scope="app"),
+    ):
+        with pytest.raises(ValueError, match="scope='causal'"):
+            KnowledgeRecheckCharge(WORK, budget_limits=(limit,))
+    with pytest.raises(ValueError):
+        KnowledgeRecheckCharge(" ")
 
 
 # ---------------------------------------------------------------------------

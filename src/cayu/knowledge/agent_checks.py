@@ -6,7 +6,6 @@ query the system and judge. :func:`agent_knowledge_check` builds a
 for that, given the entry's text, what it rests on and an instruction to look again with
 its own tools, and asks it to answer in a fixed structure (:data:`AGENT_RECHECK_OUTPUT`)::
 
-    from cayu.budgets import BudgetLimit
     from cayu.knowledge.agent_checks import agent_knowledge_check
 
     check = agent_knowledge_check(
@@ -15,7 +14,6 @@ its own tools, and asks it to answer in a fixed structure (:data:`AGENT_RECHECK_
         app=app,
         agent_name="note-rechecker",
         budget="knowledge-rechecks",
-        cap=BudgetLimit.usd("0.50"),
         timeout_seconds=60,
         basis_kinds={"file"},
     )
@@ -50,6 +48,7 @@ from cayu._validation import require_clean_nonblank
 from cayu.budgets.base import BudgetLimit, copy_budget_limit
 from cayu.context.structured_output import StructuredOutputSpec
 from cayu.knowledge._recheck_caps import KNOWLEDGE_RECHECK_METADATA_KEY, KnowledgeRecheckCaps
+from cayu.knowledge._recheck_charge import KnowledgeRecheckCharge, current_recheck_charge
 from cayu.knowledge.access import context_without_agent_knowledge_lineage, recording_knowledge_reads
 from cayu.knowledge.checks import (
     CANNOT_TELL,
@@ -210,11 +209,14 @@ KnowledgeFingerprintReader = Callable[
 ]
 
 
-def _validated_cap(value: object) -> BudgetLimit:
-    """A per-recheck cap: a hard, priced limit on one recheck session's whole run."""
+def _validated_cap(value: object) -> BudgetLimit | None:
+    """A per-recheck cap: a hard, priced limit on one recheck session's whole run; ``None``
+    caps nothing."""
 
+    if value is None:
+        return None
     if type(value) is not BudgetLimit:
-        raise TypeError("cap must be a BudgetLimit.")
+        raise TypeError("cap must be a BudgetLimit or None.")
     cap = copy_budget_limit(value)
     if cap.scope != "session":
         raise ValueError("cap must have scope='session': it caps each recheck run.")
@@ -333,7 +335,7 @@ class AgentRecheck:
         app: KnowledgeRecheckApp,
         agent_name: str,
         budget: str,
-        cap: BudgetLimit,
+        cap: BudgetLimit | None,
         instructions: str,
         read_fingerprints: KnowledgeFingerprintReader | None,
         pinned_label_keys: tuple[str, ...],
@@ -526,13 +528,17 @@ class AgentRecheck:
         and the metadata that records it. Runs that share a verdict are keyed by it."""
 
         entry = subject.entry
+        # The pass's caller may say who pays for its rechecks; other triggers never do.
+        charge = current_recheck_charge() if subject.trigger == "scheduled" else None
+        payer = reader if charge is None else charge
         return {
             "agent_name": self.agent_name,
             # The named budget, or the reading session's causal budget and its own causal
-            # limits, as its subagents are charged. The application's causal limits for
-            # that id apply, reservations included.
-            "causal_budget_id": self.budget if reader is None else reader.causal_budget_id,
-            "budget_limits": () if reader is None else reader.budget_limits,
+            # limits, as its subagents are charged, or what a pass's caller gave for its
+            # rechecks. The application's causal limits for that id apply, reservations
+            # included.
+            "causal_budget_id": self.budget if payer is None else payer.causal_budget_id,
+            "budget_limits": () if payer is None else payer.budget_limits,
             "messages": [Message.text("user", _prompt(self.instructions, subject))],
             "structured_output": AGENT_RECHECK_OUTPUT,
             # The run is the entry's own labels' work: the runtime pins its knowledge reads,
@@ -577,9 +583,10 @@ class AgentRecheck:
         or the pass is cancelled), the run is interrupted, as a subagent's is when its
         parent is, and the cancellation goes on.
 
-        The run's cap is held by the application (``knowledge_recheck_caps``) from before
-        the run starts until it has ended, so every step of it, and the release of the
-        step in flight when it is interrupted, is under the cap."""
+        The run, with its cap if the check gives one, is held by the application
+        (``knowledge_recheck_caps``) from before it starts until it has ended, so every step
+        of it, and the release of the step in flight when it is interrupted, is under the
+        cap."""
 
         from cayu.sessions.outcomes import run_to_completion
         from cayu.tools.subagents import SUBAGENT_CANCEL_CLEANUP_TIMEOUT_S, _interrupt_child_session
@@ -836,8 +843,8 @@ def agent_knowledge_check(
     app: KnowledgeRecheckApp,
     agent_name: str,
     budget: str,
-    cap: BudgetLimit,
     timeout_seconds: float,
+    cap: BudgetLimit | None = None,
     instructions: str = DEFAULT_AGENT_RECHECK_INSTRUCTIONS,
     read_fingerprints: KnowledgeFingerprintReader | None = None,
     title: str | None = None,
@@ -857,17 +864,19 @@ def agent_knowledge_check(
 
     Each recheck is a session of its own, charged to the causal budget ``budget`` (the
     application's ``BudgetPolicy`` limits with ``scope="causal"`` and that key apply,
-    reservations included) and capped by ``cap``, a priced, session-scoped
-    ``BudgetLimit`` with a ``reservation``: each model step reserves that against the cap
+    reservations included), unless the maintenance pass that starts it says who pays
+    (``KnowledgeRecheckCharge``). That budget and the application's other limits are all
+    that bounds its spend unless ``cap`` is given: a priced, session-scoped
+    ``BudgetLimit`` with a ``reservation``. Each model step reserves that against the cap
     before it is sent and is refused when it wouldn't fit, so a recheck never spends more
-    than its cap. There is no default cap.
+    than its cap.
     ``timeout_seconds`` bounds one recheck, at most the registry's
     ``MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS``; the agent's own run limits apply inside it.
 
     At use it runs only when ``at_use`` says who pays: ``"budget"`` charges ``budget`` as
     on the other triggers, ``"session"`` the session the entry is about to be shown to
     (its causal budget and its run's causal limits, as its subagents are charged), each
-    under ``cap``. With nothing said it starts no run at use and counts as can't tell.
+    under ``cap`` when there is one. With nothing said it starts no run at use and counts as can't tell.
     ``at_use_wait_seconds`` is how long a result waits for it at use, in place of the
     registry's ``deadline_seconds`` (the run still stops at ``timeout_seconds``). Callers
     that would start the very same run at once (see ``AgentRecheck._shared``) wait for
@@ -976,6 +985,7 @@ __all__ = [
     "AgentRecheck",
     "KnowledgeFingerprintReader",
     "KnowledgeRecheckApp",
+    "KnowledgeRecheckCharge",
     "KnowledgeRecheckPayer",
     "agent_knowledge_check",
     "current_knowledge_recheck",
