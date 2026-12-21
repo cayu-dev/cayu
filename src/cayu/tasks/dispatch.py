@@ -3190,13 +3190,9 @@ class TaskStoreDispatcher(Dispatcher):
                 backoff_multiplier=configured_demand_policy.backoff_multiplier,
                 jitter_ratio=configured_demand_policy.jitter_ratio,
             )
-        poller = self._tasks._durable_worker_poller(
-            claim_queries,
-            demand_policy,
-            clock=loop.time,
-        )
-        if metrics is not None:
-            poller.set_metrics(metrics)
+        # A closing runtime must not take a polling turn from another worker.
+        if durable_runtime.lifecycle_state != "open":
+            return
         reconciliation_cadence = DurableWorkerCadence(reconciliation_every_s)
         reclaim_cadence = DurableWorkerCadence(reclaim_every_s)
 
@@ -3366,23 +3362,29 @@ class TaskStoreDispatcher(Dispatcher):
                 activity=meaningful_activity,
             )
 
-        # A closing runtime's stores may already be closed.
-        if durable_runtime.lifecycle_state != "open":
-            return
         admission_wakeup = None
         kept_claims = _KeptDispatchClaims(self, stop)
-        # A CayuApp also records the lag on the sessions it slowed.
-        session_lag = app_session_event_loop_lag_recorder(durable_runtime)
-        lag_monitor = worker_event_loop_lag_monitor(
-            metrics,
-            # Only the base claim boundary counts the handlers an override runs.
-            active_sessions=(
-                poller.metrics.active_handler_count if uses_base_claim_boundary else None
-            ),
-            session_lag=session_lag,
-        )
+        session_lag = None
+        lag_monitor = None
         completed = False
+        poller = self._tasks._durable_worker_poller(
+            claim_queries,
+            demand_policy,
+            clock=loop.time,
+        )
         try:
+            if metrics is not None:
+                poller.set_metrics(metrics)
+            # A CayuApp also records the lag on the sessions it slowed.
+            session_lag = app_session_event_loop_lag_recorder(durable_runtime)
+            lag_monitor = worker_event_loop_lag_monitor(
+                metrics,
+                # Only the base claim boundary counts the handlers an override runs.
+                active_sessions=(
+                    poller.metrics.active_handler_count if uses_base_claim_boundary else None
+                ),
+                session_lag=session_lag,
+            )
             lag_monitor.start()
             admission_wakeup = await self._tasks._task_admission_wakeup(claim_queries)
 
@@ -3418,7 +3420,8 @@ class TaskStoreDispatcher(Dispatcher):
                     # Claims kept for an ended run's cleanup go back to the queue.
                     await kept_claims.aclose(leaving=leaving)
                 finally:
-                    lag_monitor.stop()
+                    if lag_monitor is not None:
+                        lag_monitor.stop()
                     # Last: waiting for lag writes in flight can be cancelled.
                     if session_lag is not None:
                         await session_lag.aclose()

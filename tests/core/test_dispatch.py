@@ -6835,6 +6835,37 @@ def test_run_worker_samples_event_loop_lag_into_its_metrics(
     assert snapshot.event_loop_lag_max_s >= 0.05
 
 
+def test_run_worker_keeps_polling_after_a_metrics_mismatch() -> None:
+    h = _build([])
+    metrics = DurableWorkerMetrics()
+    stop = asyncio.Event()
+
+    async def run(worker_id: str, metrics: DurableWorkerMetrics) -> None:
+        await h.dispatcher.run_worker(
+            h.app, worker_id=worker_id, stop=stop, metrics=metrics, poll_interval_s=0.02
+        )
+
+    async def scenario() -> None:
+        worker = asyncio.create_task(run("live", metrics))
+        try:
+            async with asyncio.timeout(5):
+                while not metrics.snapshot().empty_claims:
+                    await asyncio.sleep(0.01)
+                with pytest.raises(ValueError, match="share one metrics instance"):
+                    await run("rejected", DurableWorkerMetrics())
+                # The next empty poll hands off the turn. It must come back to the live worker.
+                before = metrics.snapshot().empty_claims
+                while metrics.snapshot().empty_claims < before + 2:
+                    await asyncio.sleep(0.01)
+        finally:
+            stop.set()
+            await worker
+            await h.app.aclose()
+        assert h.tasks._durable_worker_poller_groups == {}
+
+    asyncio.run(scenario())
+
+
 def test_hundred_idle_dispatch_workers_meet_claim_operation_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
