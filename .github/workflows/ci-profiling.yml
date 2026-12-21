@@ -19,7 +19,9 @@ permissions:
 jobs:
   collection:
     runs-on: ${{ fromJSON(vars.CI_RUNNER_ANCILLARY || '["ubuntu-latest"]') }}
-    timeout-minutes: 5
+    # The same collection lane and limit as the CI collection job: serial collection
+    # alone can take over four minutes, and five cancelled every profiling run.
+    timeout-minutes: 10
     outputs:
       repetitions: ${{ steps.inputs.outputs.repetitions }}
     steps:
