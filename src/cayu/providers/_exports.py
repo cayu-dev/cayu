@@ -7,6 +7,11 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "AnthropicProtocolError": ("cayu.providers.anthropic", "AnthropicProtocolError"),
     "AnthropicProvider": ("cayu.providers.anthropic", "AnthropicProvider"),
     "AnthropicTransport": ("cayu.providers.anthropic", "AnthropicTransport"),
+    "AnthropicWebSearch": ("cayu.providers.hosted", "AnthropicWebSearch"),
+    "AnthropicWebSearchLocation": (
+        "cayu.providers.hosted",
+        "AnthropicWebSearchLocation",
+    ),
     "AuxiliaryInferenceUnsupportedError": (
         "cayu.providers.base",
         "AuxiliaryInferenceUnsupportedError",
@@ -218,6 +223,8 @@ PUBLIC_NAMES = [
     "AnthropicProtocolError",
     "AnthropicProvider",
     "AnthropicTransport",
+    "AnthropicWebSearch",
+    "AnthropicWebSearchLocation",
     "AuxiliaryInferenceUnsupportedError",
     "BedrockAPIError",
     "BedrockContextOverflowError",

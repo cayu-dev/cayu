@@ -6694,8 +6694,8 @@ class SessionEngine(BeforeStopPolicies):
             not limit.allow_unpriced for limit in hosted_search_budget_limits
         ):
             raise HostedToolCapabilityError(
-                "Strict cost budgets cannot admit OpenAI hosted web search because "
-                "the Responses API exposes no hard per-response search-call ceiling. "
+                "Strict cost budgets cannot admit provider-hosted web search, which has "
+                "no hard per-response search-call ceiling. "
                 "Use an explicitly allow_unpriced budget or disable hosted search."
             )
         retry_policy = copy_retry_policy(retry_policy)

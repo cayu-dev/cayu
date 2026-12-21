@@ -73,6 +73,7 @@ from cayu.runtime.provider_operations import provider_operation_progress_event_i
 from cayu.runtime.retry_policy import RetryDecision, retry_diagnostic_payload
 from cayu.sessions._model_stage import ModelCompletionStage
 from cayu.sessions.records import Session
+from cayu.tool_inventory import DEFAULT_HOSTED_TOOL_NAME
 
 
 @dataclass(frozen=True)
@@ -446,6 +447,11 @@ def _model_stream_event_to_runtime_event(
             "model": requested_model,
             "provider_operation_id": _provider_operation_id(model_attempt_identity),
         }
+        # An agent has at most one hosted tool, so a call its adapter didn't name ran
+        # that one. OpenAI's is what an unnamed call counts under already.
+        for tool in registered_agent.hosted_tools:
+            if tool.type != DEFAULT_HOSTED_TOOL_NAME:
+                payload.setdefault("hosted_tool", tool.type)
     elif stream_event.type == ModelStreamEventType.CITATION:
         event_type = EventType.MODEL_CITATION
         payload = {

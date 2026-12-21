@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Callable, Mapping
+from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from cayu._validation import copy_json_value, require_clean_nonblank
@@ -26,6 +27,15 @@ from cayu.messages import (
     ThinkingPart,
     ToolCallPart,
     ToolResultPart,
+)
+from cayu.providers._anthropic_search import (
+    WEB_SEARCH_TOOL_NAME,
+    AnthropicContentRecorder,
+    anthropic_hosted_tool,
+    replayed_search_content,
+    search_results_by_page,
+    settle_search_blocks,
+    waiting_searches,
 )
 from cayu.providers._api_keys import resolve_api_key
 from cayu.providers._config import positive_finite_seconds
@@ -115,6 +125,7 @@ from cayu.providers.deadlines import (
     _resolve_provider_stream_deadlines,
     observe_provider_semantic_progress,
 )
+from cayu.providers.hosted import AnthropicWebSearch, HostedTool, HostedToolCapabilityError
 from cayu.providers.request_controls import ModelRequestControls, request_controls_from_values
 from cayu.proxies import CredentialProxy
 from cayu.vaults import SecretRef, copy_secret_ref
@@ -398,6 +409,16 @@ class AnthropicProvider(ModelProvider):
     def preflight_thinking(self, *, model: str, thinking: ThinkingConfig | None) -> None:
         preflight_thinking_effort(thinking, protocol="anthropic", model=model)
 
+    def preflight_hosted_tools(
+        self,
+        *,
+        model: str,
+        hosted_tools: tuple[HostedTool, ...],
+        options: dict[str, Any],
+    ) -> None:
+        if any(type(tool) is not AnthropicWebSearch for tool in hosted_tools):
+            super().preflight_hosted_tools(model=model, hosted_tools=hosted_tools, options=options)
+
     def preflight_portable_messages(
         self,
         *,
@@ -611,6 +632,8 @@ class AnthropicProvider(ModelProvider):
                 for event in anthropic_response_events(
                     response,
                     reasoning_provenance=self._reasoning_state_provenance,
+                    waiting=waiting_searches(payload),
+                    results=search_results_by_page(payload),
                 ):
                     completion_emitted = event.type == ModelStreamEventType.COMPLETED
                     yield event
@@ -631,6 +654,8 @@ class AnthropicProvider(ModelProvider):
                 events = anthropic_stream_events(
                     raw_events,
                     reasoning_provenance=self._reasoning_state_provenance,
+                    waiting=waiting_searches(payload),
+                    results=search_results_by_page(payload),
                 )
                 async with aclosing_provider_stream(raw_events), aclosing_provider_stream(events):
                     # Completion is synthesized only after the raw Messages
@@ -896,6 +921,8 @@ def build_anthropic_payload(
     resolved_attachments = resolved_file_attachments_from_options(request.options)
     messages: list[dict[str, Any]] = []
     late_note_indexes: set[int] = set()
+    # Anthropic refuses search blocks in a request that doesn't define the tool.
+    replay_searches = bool(request.hosted_tools)
     for _index, message, late_system in placed_conversation_messages(request.messages):
         if late_system:
             late_note_indexes.add(len(messages))
@@ -910,13 +937,25 @@ def build_anthropic_payload(
             message,
             resolved_attachments=resolved_attachments,
             reasoning_provenance=reasoning_provenance,
+            replay_searches=replay_searches,
         )
         if anthropic_message is not None:
             messages.append(anthropic_message)
+    if replay_searches:
+        messages, late_note_indexes = settle_search_blocks(
+            messages, late_note_indexes=late_note_indexes
+        )
     payload["messages"] = messages
     if not payload["messages"]:
         raise ValueError("Anthropic requests require at least one non-system message.")
     tools = [_anthropic_tool(tool) for tool in request.tools]
+    if request.hosted_tools:
+        if any(tool["name"] == WEB_SEARCH_TOOL_NAME for tool in tools):
+            raise HostedToolCapabilityError(
+                f"Anthropic's web search is named {WEB_SEARCH_TOOL_NAME!r}; an agent that has it "
+                "can't also have a tool of that name."
+            )
+        tools.extend(anthropic_hosted_tool(tool) for tool in request.hosted_tools)
     if tools:
         payload["tools"] = tools
     payload.update(options)
@@ -1142,7 +1181,12 @@ def anthropic_response_events(
     response: Mapping[str, Any],
     *,
     reasoning_provenance: ReasoningStateProvenance = _DEFAULT_ANTHROPIC_REASONING_PROVENANCE,
+    waiting: Mapping[str, str | None] | None = None,
+    results: Mapping[str, tuple[str, ...]] | None = None,
 ) -> list[ModelStreamEvent]:
+    """Translate one whole response. ``waiting`` names the searches its request left to run,
+    ``results`` the search results it sent, by page."""
+
     if not isinstance(response, Mapping):
         raise AnthropicProtocolError("Anthropic response must be a JSON object.")
     content = response.get("content")
@@ -1153,6 +1197,14 @@ def anthropic_response_events(
         raise AnthropicProtocolError("Anthropic response usage must be an object.")
 
     events: list[ModelStreamEvent] = []
+    recorder = AnthropicContentRecorder(
+        label="Anthropic",
+        protocol_error=AnthropicProtocolError,
+        provenance=reasoning_provenance,
+        waiting=waiting,
+        results=results,
+    )
+    recorder.started()
     for index, block in enumerate(content):
         if not isinstance(block, Mapping):
             raise AnthropicProtocolError(f"Anthropic content block {index} must be an object.")
@@ -1164,6 +1216,7 @@ def anthropic_response_events(
                 raise AnthropicProtocolError(f"Anthropic text block {index} requires string text.")
             if text:
                 events.append(ModelStreamEvent.text_delta(text))
+            events.extend(recorder.text(text, block.get("citations")))
         elif block_type == "thinking":
             thinking_text = block.get("thinking", "")
             if not isinstance(thinking_text, str):
@@ -1178,6 +1231,7 @@ def anthropic_response_events(
             if isinstance(signature, str) and signature:
                 provider_state["signature"] = signature
             events.append(ModelStreamEvent.thinking(thinking_text, provider_state=provider_state))
+            recorder.thinking()
         elif block_type == "redacted_thinking":
             data = block.get("data")
             if not isinstance(data, str) or not data:
@@ -1195,6 +1249,7 @@ def anthropic_response_events(
                     }
                 )
             )
+            recorder.thinking()
         elif block_type == "tool_use":
             tool_id = block.get("id")
             name = block.get("name")
@@ -1218,11 +1273,26 @@ def anthropic_response_events(
                     arguments=copy_json_value(tool_input, "tool_input"),
                 )
             )
+            recorder.tool_use(tool_id)
+        elif block_type == "server_tool_use":
+            tool_input = block.get("input", {})
+            if type(tool_input) is not dict:
+                raise AnthropicProtocolError(
+                    f"Anthropic server_tool_use block {index} input must be an object."
+                )
+            events.append(recorder.search_started(block))
+            recorder.search_called(block, copy_json_value(tool_input, "server_tool_use"))
+        elif block_type == "web_search_tool_result":
+            events.append(recorder.search_finished(block))
         else:
             raise AnthropicProtocolError(
                 f"Unsupported Anthropic content block type: {block_type!r}."
             )
 
+    closing, search_completion = recorder.finish(
+        stop_reason=_optional_string(response, "stop_reason"), usage=usage
+    )
+    events.extend(closing)
     events.append(
         ModelStreamEvent.completed(
             {
@@ -1231,6 +1301,7 @@ def anthropic_response_events(
                 "stop_reason": _optional_string(response, "stop_reason"),
                 "stop_sequence": _optional_string(response, "stop_sequence"),
                 "usage": copy_json_value(None if usage is None else dict(usage), "usage"),
+                **search_completion,
             }
         )
     )
@@ -1248,6 +1319,9 @@ class _PendingContentBlock:
         self.data: str | None = None
         self.tool_id: str | None = None
         self.tool_name: str | None = None
+        self.text_parts: list[str] = []
+        self.citations: list[Any] = []
+        self.block: dict[str, Any] = {}
 
 
 async def anthropic_stream_events(
@@ -1258,6 +1332,8 @@ async def anthropic_stream_events(
     protocol_error: type[Exception] = AnthropicProtocolError,
     context_overflow_error: Callable[..., Exception] = AnthropicContextOverflowError,
     reasoning_provenance: ReasoningStateProvenance = _DEFAULT_ANTHROPIC_REASONING_PROVENANCE,
+    waiting: Mapping[str, str | None] | None = None,
+    results: Mapping[str, tuple[str, ...]] | None = None,
 ) -> AsyncIterator[ModelStreamEvent]:
     """Translate Anthropic Messages SSE events into Cayu model stream events.
 
@@ -1266,9 +1342,54 @@ async def anthropic_stream_events(
     a thinking block's signature is computed over its complete text (a partial
     block cannot round-trip), and tool_use arguments arrive as partial JSON that
     only parses once complete. Usage merges ``message_start`` input counts with
-    the ``message_delta`` output counts. The error classes are parameterized so
+    the ``message_delta`` output counts. A web search still running when the stream
+    fails is reported with an unknown outcome. The error classes are parameterized so
     Anthropic-compatible hosts (Vertex) surface their own typed errors.
     """
+    recorder = AnthropicContentRecorder(
+        label=provider_label,
+        protocol_error=protocol_error,
+        provenance=reasoning_provenance,
+        waiting=waiting,
+        results=results,
+    )
+    translated = _translated_stream_events(
+        events,
+        recorder=recorder,
+        provider_label=provider_label,
+        api_error=api_error,
+        protocol_error=protocol_error,
+        context_overflow_error=context_overflow_error,
+        reasoning_provenance=reasoning_provenance,
+    )
+    del events
+    failure: Exception | None = None
+    async with aclosing_provider_stream(translated):
+        try:
+            async for event in translated:
+                yield event
+        except Exception as exc:
+            failure = exc
+    if failure is None:
+        return
+    for event in recorder.lost():
+        yield event
+    try:
+        raise failure
+    finally:
+        failure = None
+
+
+async def _translated_stream_events(
+    events: AsyncIterator[Mapping[str, Any]],
+    *,
+    recorder: AnthropicContentRecorder,
+    provider_label: str,
+    api_error: Callable[..., Exception],
+    protocol_error: type[Exception],
+    context_overflow_error: Callable[..., Exception],
+    reasoning_provenance: ReasoningStateProvenance,
+) -> AsyncIterator[ModelStreamEvent]:
     blocks: dict[int, _PendingContentBlock] = {}
     started_block_indexes: set[int] = set()
     stop_reason: str | None = None
@@ -1357,6 +1478,7 @@ async def anthropic_stream_events(
             if isinstance(start_usage, Mapping):
                 usage = {**(usage or {}), **start_usage}
             observe_provider_semantic_progress(ProviderProgressKind.RESPONSE_IDENTITY)
+            recorder.started()
             continue
         if event_type == "content_block_start":
             index = block_index(event)
@@ -1372,9 +1494,14 @@ async def anthropic_stream_events(
                 )
             block_type = content_block.get("type")
             if block_type == "text":
-                blocks[index] = _PendingContentBlock("text")
+                pending = _PendingContentBlock("text")
+                blocks[index] = pending
+                citations = content_block.get("citations")
+                if isinstance(citations, list):
+                    pending.citations.extend(citations)
                 text = content_block.get("text")
                 if isinstance(text, str) and text:
+                    pending.text_parts.append(text)
                     yield ModelStreamEvent.text_delta(text)
             elif block_type == "thinking":
                 pending = _PendingContentBlock("thinking")
@@ -1398,6 +1525,13 @@ async def anthropic_stream_events(
                 pending.tool_name = required_string(content_block, "name", "tool_use block")
                 blocks[index] = pending
                 observe_provider_semantic_progress(ProviderProgressKind.TOOL_CALL)
+            elif block_type in {"server_tool_use", "web_search_tool_result"}:
+                pending = _PendingContentBlock(block_type)
+                pending.block = copy_json_value(dict(content_block), block_type)
+                blocks[index] = pending
+                observe_provider_semantic_progress(ProviderProgressKind.TOOL_CALL)
+                if block_type == "server_tool_use":
+                    yield recorder.search_started(pending.block)
             else:
                 raise protocol_error(
                     f"Unsupported {provider_label} content block type: {block_type!r}."
@@ -1419,7 +1553,10 @@ async def anthropic_stream_events(
                 if not isinstance(text, str):
                     raise protocol_error(f"{provider_label} text_delta requires string text.")
                 if text:
+                    pending.text_parts.append(text)
                     yield ModelStreamEvent.text_delta(text)
+            elif delta_type == "citations_delta":
+                pending.citations.append(copy_json_value(delta.get("citation"), "citation"))
             elif delta_type == "thinking_delta":
                 thinking = delta.get("thinking")
                 if not isinstance(thinking, str):
@@ -1459,7 +1596,12 @@ async def anthropic_stream_events(
                 raise protocol_error(
                     f"{provider_label} content_block_stop arrived before content_block_start."
                 )
-            if pending.type == "thinking":
+            if pending.type == "text":
+                for citation in recorder.text("".join(pending.text_parts), pending.citations):
+                    yield citation
+            elif pending.type == "web_search_tool_result":
+                yield recorder.search_finished(pending.block)
+            elif pending.type == "thinking":
                 provider_state = reasoning_state(
                     "thinking",
                     provenance=reasoning_provenance,
@@ -1467,11 +1609,13 @@ async def anthropic_stream_events(
                 signature = "".join(pending.signature_parts)
                 if signature:
                     provider_state["signature"] = signature
+                recorder.thinking()
                 yield ModelStreamEvent.thinking(
                     "".join(pending.thinking_parts),
                     provider_state=provider_state,
                 )
             elif pending.type == "redacted_thinking":
+                recorder.thinking()
                 yield ModelStreamEvent.thinking(
                     provider_state={
                         **reasoning_state(
@@ -1481,23 +1625,29 @@ async def anthropic_stream_events(
                         "data": pending.data,
                     }
                 )
-            elif pending.type == "tool_use":
+            elif pending.type in {"tool_use", "server_tool_use"}:
                 joined = "".join(pending.json_parts)
                 if joined:
                     try:
                         arguments = json.loads(joined)
                     except ValueError as exc:
                         raise protocol_error(
-                            f"{provider_label} tool_use input was not valid JSON."
+                            f"{provider_label} {pending.type} input was not valid JSON."
                         ) from exc
                 else:
-                    arguments = {}
+                    arguments = pending.block.get("input", {})
                 if type(arguments) is not dict:
                     raise protocol_error(
-                        f"{provider_label} tool_use input must decode to an object."
+                        f"{provider_label} {pending.type} input must decode to an object."
                     )
-                if pending.tool_name is None:
+                if pending.type == "server_tool_use":
+                    recorder.search_called(
+                        pending.block, copy_json_value(arguments, "server_tool_use")
+                    )
+                    continue
+                if pending.tool_name is None or pending.tool_id is None:
                     raise protocol_error(f"{provider_label} tool_use block is missing a name.")
+                recorder.tool_use(pending.tool_id)
                 yield ModelStreamEvent.tool_call(
                     id=pending.tool_id,
                     name=pending.tool_name,
@@ -1530,12 +1680,16 @@ async def anthropic_stream_events(
                 )
             )
             observe_provider_semantic_progress(ProviderProgressKind.TERMINAL)
+            closing, search_completion = recorder.finish(stop_reason=stop_reason, usage=usage)
+            for closing_event in closing:
+                yield closing_event
             completed_payload = {
                 "id": lifecycle.response_id,
                 "model": lifecycle.model,
                 "stop_reason": stop_reason,
                 "stop_sequence": stop_sequence,
                 "usage": copy_json_value(usage, "usage"),
+                **search_completion,
             }
             continue
         if event_type == "error":
@@ -1763,6 +1917,7 @@ def _anthropic_message(
     *,
     resolved_attachments: dict[str, dict[str, Any]],
     reasoning_provenance: ReasoningStateProvenance = _DEFAULT_ANTHROPIC_REASONING_PROVENANCE,
+    replay_searches: bool = False,
 ) -> dict[str, Any] | None:
     if message.role == MessageRole.SYSTEM:
         return None
@@ -1775,6 +1930,20 @@ def _anthropic_message(
             ],
         }
     if message.role == MessageRole.ASSISTANT:
+        recorded = (
+            replayed_search_content(
+                message,
+                provenance=reasoning_provenance,
+                thinking_block=partial(
+                    _assistant_thinking_block, reasoning_provenance=reasoning_provenance
+                ),
+                tool_use_block=_assistant_block,
+            )
+            if replay_searches
+            else None
+        )
+        if recorded:
+            return {"role": "assistant", "content": recorded}
         # Thinking blocks must lead the assistant content and round-trip verbatim with
         # their signature/data (Anthropic rejects modified blocks during tool use); the
         # runtime assembles them first, so preserving content order keeps that ordering.

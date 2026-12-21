@@ -13250,7 +13250,8 @@ terminal event's `billed_searches`: `0` for a search the provider doesn't charge
 more than one for a call that ran several. Usage, cost and stored totals count that
 number; without it a terminal call is one search. A call with an unknown outcome is
 never counted as billed. `hosted_tool` names the hosted tool's `type`, under which tool
-usage lists the call; without it the call counts as `openai_web_search`.
+usage lists the call. An adapter may leave it out: the event then names the agent's
+registered hosted tool. An event with no name counts as `openai_web_search`.
 Transport loss after start is an unknown outcome. A retry may repeat the search and cost. Because OpenAI does
 not expose a hard per-response search-call ceiling, strict cost budgets reject
 hosted search before provider dispatch. See [`web-fetch.md`](web-fetch.md).

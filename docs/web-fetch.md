@@ -503,6 +503,44 @@ for a live API-key example that prints durable citations, complete sources, and
 session usage. The subscription backend remains an experimental local-development
 path, not a documented OpenAI Platform API or API-credit substitute.
 
+## Anthropic-hosted search
+
+`AnthropicProvider` runs Anthropic's own web search the same way, with its own type:
+
+```python
+from cayu.providers import AnthropicWebSearch, AnthropicWebSearchLocation
+
+app.register_agent(
+    AgentSpec(name="researcher", model="claude-opus-5-5"),
+    hosted_tools=[
+        AnthropicWebSearch(
+            max_uses=5,
+            allowed_domains=("python.org",),
+            user_location=AnthropicWebSearchLocation(country="US"),
+        )
+    ],
+)
+```
+
+It sends the basic `web_search_20250305` tool, without Anthropic's code-execution
+filtering. `max_uses` caps the searches of one turn; leave it out and the model
+decides. Set allowed or blocked domains, not both. The agent can't also have a tool
+named `web_search`. Other Claude hosts (`VertexProvider`, `BedrockProvider`) refuse it.
+
+Anthropic bills a search that succeeds and not one that fails, so a failed search is
+listed as a failed call and adds nothing to usage or cost.
+
+Anthropic needs its search results and citations sent back unchanged, so Cayu keeps
+them with the assistant message and replays them while the agent has the tool. After
+a text redaction, a switch to another provider or a run without the tool, the request
+carries only the message's text. When Anthropic pauses a long turn, the run takes
+another model step and goes on from there, within the run's step limit. A search asked
+for beside one of the agent's own tools runs once that tool's result is sent, and is
+in progress until then. If other input arrives in between, that search is dropped and
+the model can ask again.
+
+Strict cost budgets refuse it, as they refuse OpenAI's.
+
 ## Provider-neutral Cayu-executed search and fetch
 
 `WebSearchTool` adds the provider-neutral `web_search` contract. Its closed

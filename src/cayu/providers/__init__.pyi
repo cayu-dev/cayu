@@ -97,6 +97,8 @@ from cayu.providers.gateway import GatewayPricesUnavailable as GatewayPricesUnav
 from cayu.providers.gateway import GatewayProvider as GatewayProvider
 from cayu.providers.gateway import GatewayTransport as GatewayTransport
 from cayu.providers.gateway import HttpxGatewayTransport as HttpxGatewayTransport
+from cayu.providers.hosted import AnthropicWebSearch as AnthropicWebSearch
+from cayu.providers.hosted import AnthropicWebSearchLocation as AnthropicWebSearchLocation
 from cayu.providers.hosted import HostedTool as HostedTool
 from cayu.providers.hosted import HostedToolCapabilityError as HostedToolCapabilityError
 from cayu.providers.hosted import OpenAIWebSearch as OpenAIWebSearch
