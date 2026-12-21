@@ -153,7 +153,7 @@ test("blank scenario authoring is target-bound and starts with one initial input
 test("suite validation mirrors Python Unicode whitespace and immutable scenario references", () => {
   const blank = newEvalSuiteDraft("assistant.default")
   blank.cases[0].stimulus.input.messages[0].text = "\u0085"
-  assert.match(validateEvalSuiteDraft(blank).error, /must contain/)
+  assert.match(validateEvalSuiteDraft(blank).error, /cannot be blank/)
 
   blank.cases[0].stimulus.input.messages[0].text = "\ufeff"
   assert.deepEqual(validateEvalSuiteDraft(blank), { ok: true, draft: blank })
@@ -339,4 +339,13 @@ test("preserve null expectations and refuse rounded structured numbers", () => {
     check.value = value
     assert.match(validateEvalSuiteDraft(draft).error, /exactly representable/)
   }
+})
+
+test("one captured message can use the full case input budget", () => {
+  const draft = newEvalSuiteDraft("assistant.default")
+  const messages = draft.cases[0].stimulus.input.messages
+  messages[0].text = "🪐".repeat(262_144)
+  assert.equal(validateEvalSuiteDraft(draft).ok, true)
+  messages.push({ role: "user", text: "x" })
+  assert.equal(validateEvalSuiteDraft(draft).ok, false)
 })

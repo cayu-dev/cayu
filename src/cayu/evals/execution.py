@@ -34,7 +34,6 @@ from cayu.evals.capacity import (
 from cayu.evals.capture_policy import SessionTrajectoryBounds
 from cayu.evals.corpus import (
     EVAL_CORPUS_MAX_CASES,
-    EVAL_CORPUS_MAX_MESSAGE_CHARS,
     EVAL_CORPUS_MAX_MESSAGES_PER_CASE,
     EVAL_CORPUS_MAX_TIMEOUT_SECONDS,
     EVAL_CORPUS_MAX_TOTAL_MESSAGE_CHARS,
@@ -118,6 +117,7 @@ from cayu.sessions.requests import RunRequest, copy_run_request
 from cayu.workflows.base import WorkflowSpec, copy_workflow_spec
 
 CORPUS_EXECUTION_MAX_BOOTSTRAP_MESSAGES = 128
+_MAX_BOOTSTRAP_MESSAGE_CHARS = 65_536
 CORPUS_EXECUTION_MAX_TOTAL_INPUT_CHARS = EVAL_CORPUS_MAX_TOTAL_MESSAGE_CHARS * 2
 CORPUS_EXECUTION_MAX_COMPILED_INPUT_CHARS = 8 << 20
 CORPUS_EXECUTION_DEFAULT_MAX_CONCURRENCY = DEFAULT_EVAL_MAX_ACTIVE_TRIALS
@@ -803,10 +803,10 @@ class CorpusTarget(BaseModel):
                     "CorpusTarget bootstrap_messages must each contain exactly one TextPart."
                 )
             text = getattr(content[0], "text", None)
-            if type(text) is not str or len(text) > EVAL_CORPUS_MAX_MESSAGE_CHARS:
+            if type(text) is not str or len(text) > _MAX_BOOTSTRAP_MESSAGE_CHARS:
                 raise ValueError(
                     f"bootstrap_messages[{index}] text must be at most "
-                    f"{EVAL_CORPUS_MAX_MESSAGE_CHARS} characters."
+                    f"{_MAX_BOOTSTRAP_MESSAGE_CHARS} characters."
                 )
             copied.append(detach_message(message))
         return tuple(copied)

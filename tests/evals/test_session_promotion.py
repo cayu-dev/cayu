@@ -1858,7 +1858,12 @@ def test_single_turn_structured_promotion_requires_matching_tool_free_target():
             "additionalProperties": False,
         },
     )
-    app, trajectory = asyncio.run(_run_trajectory(InMemorySessionStore(), structured_output=spec))
+    text = "🪐" * (corpus.EVAL_CORPUS_MAX_TOTAL_MESSAGE_CHARS // 2)
+    app, trajectory = asyncio.run(
+        _run_trajectory(
+            InMemorySessionStore(), structured_output=spec, messages=[Message.text("user", text)]
+        )
+    )
     base = RunRequest(
         agent_name="assistant",
         messages=[],
@@ -1907,7 +1912,7 @@ def test_single_turn_structured_promotion_requires_matching_tool_free_target():
     document = eval_corpus_from_json(export_promotion_corpus(candidate).decode())
     compiled = compile_corpus_suite(document, target, candidate.suite.id)
     request = compiled.suite.cases[0].request
-    assert request.messages == [Message.text("user", "promote this run")]
+    assert request.messages == [Message.text("user", text)]
     assert request.structured_output == spec
     assert request.tool_capability_ceiling == base.tool_capability_ceiling
     assert b"additionalProperties" not in export_promotion_corpus(candidate)

@@ -6,6 +6,7 @@ import pytest
 from pydantic import ValidationError
 from tests.evals.test_corpus_execution import _corpus
 
+from cayu.evals.corpus import EVAL_CORPUS_MAX_MESSAGE_CHARS
 from cayu.evals.scenario import (
     EVAL_SCENARIO_MAX_BYTES,
     EVAL_SCENARIO_SCHEMA_VERSION,
@@ -370,6 +371,7 @@ def test_scenario_nested_structured_input_is_immutable_and_serializable() -> Non
             ),
         ),
     )
+    assert isinstance(scenario.events[0], ScenarioInitialInputEventV2)
     part = scenario.events[0].input.messages[0].content[0]
     assert isinstance(part, ScenarioJsonPartV2)
 
@@ -408,8 +410,11 @@ def test_scenario_loader_applies_byte_limit_before_json_decode(tmp_path) -> None
         load_eval_scenario(path)
 
 
-def test_corpus_v2_runnable_case_compiles_to_scenario_v2() -> None:
-    corpus = _corpus(input_text="Evaluate this request")
+@pytest.mark.parametrize(
+    "text", ["Evaluate this request", "x" * EVAL_CORPUS_MAX_MESSAGE_CHARS], ids=["short", "full"]
+)
+def test_corpus_v2_runnable_case_compiles_to_scenario_v2(text: str) -> None:
+    corpus = _corpus(input_text=text)
     case = corpus.cases[0]
 
     scenario = scenario_from_corpus_case(corpus, case.id)
@@ -422,7 +427,7 @@ def test_corpus_v2_runnable_case_compiles_to_scenario_v2() -> None:
     parts = initial.input.messages[0].content
     assert len(parts) == 1
     assert isinstance(parts[0], ScenarioTextPartV2)
-    assert parts[0].text == "Evaluate this request"
+    assert parts[0].text == text
     assert scenario.artifact_requirements == ()
     assert scenario.secret_requirements == ()
 

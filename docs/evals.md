@@ -1996,8 +1996,9 @@ input is authored.
 including duplicate-key, non-finite-number, integer-range, Unicode, and nesting
 validation. Input is rejected before an unbounded read or decode. The hard
 document limit is 8 MiB, with at most 64 suites, 1,000 cases, 64 assertions per
-case, 0 to 16 messages per case, 65,536 characters per message, 262,144 input
-characters per case, 100 sequential trials, and a 3,600-second per-trial timeout.
+case, 0 to 16 messages per case, 262,144 input characters per case, 100 sequential
+trials, and a 3,600-second per-trial timeout. A single user message can fill the
+case input budget without changing the original turn boundary.
 Each suite may expand to at most 10,000 published assertion results across its
 cases and trials, matching the boundary of the one-suite execution result. A
 multi-suite corpus may exceed that aggregate because suites execute and publish

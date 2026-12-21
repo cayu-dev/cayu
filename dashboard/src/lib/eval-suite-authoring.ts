@@ -313,8 +313,8 @@ export function validateEvalSuiteDraft(draft: EvalSuiteDraftV3): EvalSuiteDraftV
           }
           const messageLabel = `${label} input message ${messageIndex + 1}`
           const length = durableTextLength(message.text, messageLabel)
-          if (isPythonBlank(message.text) || length > 65_536) {
-            throw new Error(`${messageLabel} must contain 1 to 65,536 characters.`)
+          if (isPythonBlank(message.text)) {
+            throw new Error(`${messageLabel} cannot be blank.`)
           }
           total += length
         }

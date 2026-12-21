@@ -331,9 +331,6 @@ function validateDraft(draft: EvaluationPromotionDraft): void {
     if (isPythonBlank(message.text)) {
       throw new Error(`Input message ${index + 1} cannot be blank.`)
     }
-    if (messageChars > 65_536) {
-      throw new Error(`Input message ${index + 1} cannot exceed 65,536 characters.`)
-    }
     totalMessageChars += messageChars
   }
   if (totalMessageChars > 262_144) {
