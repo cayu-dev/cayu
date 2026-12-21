@@ -1109,6 +1109,7 @@ def _print_state(state: dict[str, Any]) -> None:
         deadline = item.get("execution_deadline")
         if isinstance(deadline, dict):
             rows.append(("deadline", deadline.get("expires_at")))
+        rows.append(("relies on", _relied_on_text(state.get("knowledge_relied_on"))))
     settlement = state.get("settlement")
     if isinstance(settlement, dict):
         decided_by = settlement.get("decided_by") or {}
@@ -1123,6 +1124,41 @@ def _print_state(state: dict[str, Any]) -> None:
         if value is not None:
             # A value of several lines (the numbered options) keeps its column.
             print(f"{name.ljust(width)}  " + _plain(value).replace("\n", "\n" + " " * (width + 2)))
+
+
+def _relied_on_text(relied: Any) -> str | None:
+    """What a waiting approval rests on, one revision a line, and whether the list may be
+    incomplete; ``None`` when the inbox gave none."""
+
+    if not isinstance(relied, dict):
+        return None
+    lines = []
+    for revision in relied.get("revisions") or ():
+        doubt = []
+        if revision.get("state") == "replaced":
+            doubt.append(f"replaced by revision {revision.get('current_revision')}")
+        elif revision.get("state") in {"retired", "not_found"}:
+            doubt.append(str(revision.get("state")).replace("_", " "))
+        elif revision.get("state") == "store_unavailable":
+            doubt.append("its store can't be read here")
+        if revision.get("flags"):
+            doubt.append("flagged: " + ", ".join(revision["flags"]))
+        lines.append(
+            f"{revision.get('entry_id')}@{revision.get('revision')}"
+            + (f"  ({'; '.join(doubt)})" if doubt else "")
+        )
+    complete = relied.get("complete") is True
+    withheld = relied.get("withheld") is True
+    if withheld:
+        lines.append("some knowledge isn't shown to you, and may be in doubt")
+    if not lines:
+        # Only a complete record shows the call used no kept knowledge.
+        lines.append("no kept knowledge" if complete else "no revisions recorded")
+    if not complete:
+        gaps = [gap for gap in relied.get("incomplete_because") or () if gap != "withheld"]
+        if gaps or not withheld:
+            lines.append("may be incomplete" + (f": {', '.join(gaps)}" if gaps else ""))
+    return "\n".join(lines)
 
 
 def _numbered(options: Any) -> str | None:

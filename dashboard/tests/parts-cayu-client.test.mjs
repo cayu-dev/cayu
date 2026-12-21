@@ -80,3 +80,16 @@ test("watch follows client.js's watchInbox and returns its stop", () => {
   assert.deepEqual(seen, [true, "x", "stopped"])
   assert.equal(changes, 1)
 })
+
+test("one item is read with getInboxItem when client.js has it", async () => {
+  const client = fakeClient()
+  assert.equal(inboxApiFromCayuClient(client).item, undefined)
+  const state = { id: "i1", kind: "approval", status: "pending", knowledge_relied_on: null }
+  client.getInboxItem = async (id, options) => {
+    client.calls.push(["getInboxItem", id, options])
+    return state
+  }
+  const signal = new AbortController().signal
+  assert.equal(await inboxApiFromCayuClient(client).item("i1", signal), state)
+  assert.deepEqual(client.calls, [["getInboxItem", "i1", { signal }]])
+})

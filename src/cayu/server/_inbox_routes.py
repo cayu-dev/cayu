@@ -74,9 +74,10 @@ from cayu.runtime.human_attention import (
     observe_human_attention,
 )
 from cayu.server._artifact_query import read_titles
-from cayu.server._inbox_access import PENDING_KINDS, InboxAccessGate
+from cayu.server._inbox_access import PENDING_KINDS, InboxAccessGate, has_full_access
 from cayu.server._inbox_counts import conditional_counts, count_inbox
 from cayu.server._inbox_cursor import InboxCursorSeal
+from cayu.server._inbox_reliance import inbox_knowledge_reliance
 from cayu.server._kept_knowledge import KNOWLEDGE_REVIEWER_VERSION, settle_kept_correction
 from cayu.server._knowledge_preview import INBOX_DETAIL_CHARS, knowledge_excerpt
 from cayu.server.contracts import ApiErrorResponse
@@ -91,11 +92,9 @@ from cayu.server.inbox import (
     InboxIssue,
     InboxItem,
     InboxItemKind,
-    InboxItemScope,
     InboxItemState,
     InboxItemStatus,
     InboxKnowledgeEntry,
-    InboxNotice,
     InboxPage,
     InboxProfileAdoption,
     InboxSettledDecision,
@@ -557,17 +556,9 @@ def _notice_item(notice: Notice, cayu_app: Any) -> InboxItem:
         title=cayu_app.redact_json(notice.title),
         # The whole text: a notice is one bounded record (``NOTICE_RECORD_MAX_BYTES``).
         detail=text,
-        notice=_inbox_notice(notice),
+        notice=InboxAccessGate.notice_scope(notice).notice,
         decisions=list(INBOX_DECISIONS["notice"]),
     )
-
-
-def _inbox_notice(notice: Notice) -> InboxNotice:
-    return InboxNotice(key=notice.key, occurrence=notice.occurrence, severity=notice.severity)
-
-
-def _notice_scope(notice: Notice) -> InboxItemScope:
-    return InboxItemScope(kind="notice", notice=_inbox_notice(notice))
 
 
 def _notice_state(
@@ -1807,7 +1798,7 @@ def inbox_operations(
             listed = await notice_store.list_notices(after=position, limit=wanted)
             for notice in listed:
                 position = notice.key
-                if await inbox_gate.permits(auth_context, _notice_scope(notice)):
+                if await inbox_gate.permits(auth_context, inbox_gate.notice_scope(notice)):
                     item = _notice_item(notice, cayu_app)
                     if _inbox_item_matches_query(item, q):
                         items.append(item)
@@ -1903,7 +1894,7 @@ def inbox_operations(
             if (
                 state is not None
                 and notice is not None
-                and await inbox_gate.permits(auth_context, _notice_scope(notice))
+                and await inbox_gate.permits(auth_context, inbox_gate.notice_scope(notice))
             ):
                 return state, locator
         raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
@@ -2042,7 +2033,27 @@ def inbox_operations(
         return InboxCounts(counts=counts, total_count=sum(counts.values()), complete=True)
 
     async def item_state(item_id: str, auth_context: AuthContext | None) -> InboxItemState:
-        state, _source = await visible_item(item_id, auth_context)
+        state, source = await visible_item(item_id, auth_context)
+        if (
+            isinstance(source, _SessionItem)
+            and source.kind == "approval"
+            and source.pending is not None
+            and source.pending.approval_id is not None
+        ):
+            # Only here, one item at a time: the list never reads it.
+            relied = await inbox_knowledge_reliance(
+                cayu_app,
+                source.session.id,
+                source.pending.approval_id,
+                person=auth_context,
+                gate=inbox_gate,
+                workflow=(
+                    None if knowledge_review_workflow is None else knowledge_review_workflow()
+                ),
+                roles=control_plane_roles,
+            )
+            if relied is not None:
+                state = state.model_copy(update={"knowledge_relied_on": relied})
         return state
 
     async def settle(
@@ -2073,14 +2084,6 @@ def inbox_operations(
                 answer.item,
             )
         return answer
-
-    def full_access(auth_context: AuthContext | None) -> bool:
-        """Whether the caller has full access: no role policy limits it."""
-
-        if auth_context is None or control_plane_roles is None:
-            return True
-        role = auth_context.claims.get(control_plane_roles.role_claim)
-        return type(role) is str and role in control_plane_roles.full_access
 
     async def repeated_hidden_drop(
         item_id: str, body: InboxSettleRequest, auth_context: AuthContext | None
@@ -2123,7 +2126,7 @@ def inbox_operations(
         mine = settled.decided_by == _knowledge_decider(annotations, identity)
         shown = (
             state
-            if mine or full_access(auth_context)
+            if mine or has_full_access(auth_context, control_plane_roles)
             else state.model_copy(
                 update={
                     "settlement": settled.model_copy(update={"decided_by": None, "reason": None})

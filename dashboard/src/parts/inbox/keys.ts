@@ -26,6 +26,11 @@ export const inboxKeys = {
   counts: (filters?: InboxCountsQuery) =>
     filters === undefined ? ([...all, "counts"] as const) : ([...all, "counts", filters] as const),
   sessionTitles: (ids: string[]) => [...all, "session-titles", ids] as const,
+  /**
+   * One item read on its own, with what a waiting approval rests on. Under `all`, so a
+   * settle, an acknowledged flag or the Inbox's watch refreshes an opened card too.
+   */
+  item: (itemId: string) => [...all, "item", itemId] as const,
 }
 
 /**

@@ -55,9 +55,9 @@ from cayu.knowledge._flag_views import (
 )
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.flags import knowledge_flag_reason
-from cayu.knowledge.records import MAX_KNOWLEDGE_REVISION, KnowledgeEntry, KnowledgeStatus
+from cayu.knowledge.records import MAX_KNOWLEDGE_REVISION, KnowledgeEntry
 from cayu.notices import NoticeStore
-from cayu.server._inbox_access import InboxAccessGate
+from cayu.server._inbox_access import InboxAccessGate, has_full_access
 from cayu.server.auth import AuthContext
 from cayu.server.contracts import (
     ADD_KNOWLEDGE_TEXT_MAX_BYTES,
@@ -142,14 +142,6 @@ def register_knowledge_flags(
 ) -> None:
     auth_default = cast("AuthContext | None", optional_auth_context)
 
-    def full_access(auth_context: AuthContext | None) -> bool:
-        """Whether the caller has full access: no role policy limits it."""
-
-        if auth_context is None or control_plane_roles is None:
-            return True
-        role = auth_context.claims.get(control_plane_roles.role_claim)
-        return type(role) is str and role in control_plane_roles.full_access
-
     def notices() -> NoticeStore:
         store = app.notice_store
         if store is None:
@@ -157,29 +149,7 @@ def register_knowledge_flags(
         return store
 
     def loader(owner: KnowledgeReviewWorkflow, auth_context: AuthContext | None):
-        """Reads entries as a reviewer would, and hides what the caller may not read.
-
-        An entry the store doesn't return is hidden too: a scoped store returns nothing
-        for an entry outside its scope, so the server can't tell it from one that is gone,
-        and a flag on it is neither listed nor counted. Archived entries are read with
-        full access only, as the archived-knowledge routes are, so for anyone else the
-        flags on them are hidden as well.
-        """
-
-        limited = gate.applies(auth_context)
-        archived_visible = full_access(auth_context)
-
-        async def load(entry_id: str, revision: int | None) -> KnowledgeEntry | None:
-            entry = await owner.get_review_entry(entry_id, revision=revision)
-            if entry is None:
-                raise PermissionError("Knowledge entry not visible.")
-            if entry.status is KnowledgeStatus.ARCHIVED and not archived_visible:
-                raise PermissionError("Knowledge entry not visible.")
-            if limited and not await gate.permits(auth_context, gate.knowledge_scope(entry)):
-                raise PermissionError("Knowledge entry not visible.")
-            return entry
-
-        return load
+        return gate.entry_loader(auth_context, owner, control_plane_roles)
 
     def scoped_namespace(owner: KnowledgeReviewWorkflow, namespace: str | None) -> str | None:
         if namespace is None or not namespace.strip():
@@ -268,7 +238,7 @@ def register_knowledge_flags(
                 reasons=reason_codes(reason),
                 redact=app.redact_json,
                 # Replaced revisions are read with full access only, as archived ones are.
-                past_text=full_access(auth_context),
+                past_text=has_full_access(auth_context, control_plane_roles),
                 checks=app.knowledge_checks,
             )
         except PermissionError:

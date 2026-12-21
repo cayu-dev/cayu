@@ -20251,6 +20251,17 @@
           "title": "Kind",
           "type": "string"
         },
+        "knowledge_relied_on": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/InboxKnowledgeReliance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For a pending approval read on its own (never in the list): the kept knowledge the call rests on and how it stands now. Null for other items, and for a call whose environment has no knowledge store."
+        },
         "session_id": {
           "anyOf": [
             {
@@ -20315,6 +20326,132 @@
         "kind"
       ],
       "title": "InboxKnowledgeEntry",
+      "type": "object"
+    },
+    "InboxKnowledgeReliance": {
+      "additionalProperties": false,
+      "description": "What a waiting approval rests on: the record frozen when it started to wait, read\nagainst the knowledge as it stands now (``cayu.knowledge.reliance``).",
+      "properties": {
+        "complete": {
+          "description": "False when the list may be missing something, or a revision couldn't be read in full; incomplete_because says why. Show it as 'may be incomplete'.",
+          "title": "Complete",
+          "type": "boolean"
+        },
+        "in_doubt": {
+          "description": "A listed revision is flagged, replaced, retired, gone, or couldn't be read. It says nothing about what is withheld.",
+          "title": "In Doubt",
+          "type": "boolean"
+        },
+        "incomplete_because": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Incomplete Because",
+          "type": "array"
+        },
+        "revisions": {
+          "items": {
+            "$ref": "#/components/schemas/InboxKnowledgeRevision"
+          },
+          "title": "Revisions",
+          "type": "array"
+        },
+        "withheld": {
+          "default": false,
+          "description": "The call also rests on knowledge, or a listed revision has flags, that this caller may not see. The answer is then not complete and says nothing else about them.",
+          "title": "Withheld",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "revisions",
+        "in_doubt",
+        "complete"
+      ],
+      "title": "InboxKnowledgeReliance",
+      "type": "object"
+    },
+    "InboxKnowledgeRevision": {
+      "additionalProperties": false,
+      "description": "One kept-knowledge revision a waiting call rests on, and how it stands now.",
+      "properties": {
+        "current_revision": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Current Revision"
+        },
+        "entry_id": {
+          "title": "Entry Id",
+          "type": "string"
+        },
+        "flags": {
+          "description": "Reason codes of the open flags on this revision, in its store or none.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Flags",
+          "type": "array"
+        },
+        "in_doubt": {
+          "title": "In Doubt",
+          "type": "boolean"
+        },
+        "revision": {
+          "minimum": 1.0,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "shown_as": {
+          "items": {
+            "enum": [
+              "text",
+              "preview",
+              "listed"
+            ],
+            "type": "string"
+          },
+          "title": "Shown As",
+          "type": "array"
+        },
+        "state": {
+          "description": "current; replaced by a newer revision; retired (no longer active); not_found in its store under that store's scope here; store_unavailable: its store isn't here, or no store was named, so nothing about it could be read.",
+          "enum": [
+            "current",
+            "replaced",
+            "retired",
+            "not_found",
+            "store_unavailable"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "store_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The store it came from; null when its lookup named none.",
+          "title": "Store Id"
+        }
+      },
+      "required": [
+        "entry_id",
+        "revision",
+        "shown_as",
+        "state",
+        "in_doubt"
+      ],
+      "title": "InboxKnowledgeRevision",
       "type": "object"
     },
     "InboxNotice": {

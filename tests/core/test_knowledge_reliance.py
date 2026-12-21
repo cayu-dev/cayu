@@ -131,16 +131,20 @@ class Work:
         with_store=True,
         context_policy=None,
         respond=None,
+        notices=None,
+        **app_options,
     ):
         self.sessions = sessions
         self.knowledge = knowledge or InMemoryKnowledgeStore(access_scope=SCOPE)
         self.app = CayuApp(
             session_store=sessions,
+            notice_store=notices,
             request_footprint=RequestFootprintConfig(
                 fingerprint_key_id="test-memory-key",
                 fingerprint_key="knowledge-reliance-test-key-material",
             ),
             enable_logging=False,
+            **app_options,
         )
         self.app.register_provider(
             ScriptedModelProvider(response_factory=respond or _scripted(calls)), default=True
@@ -161,7 +165,8 @@ class Work:
         )
 
     async def start(self) -> None:
-        await self.knowledge.create_entry(KnowledgeEntry(id="guidance", text="Give 10%."))
+        entry = KnowledgeEntry(id="guidance", text="Give 10%.")
+        await self.knowledge.create_entry(entry, access_scope=SCOPE)
         request = RunRequest(
             agent_name="pricing", session_id="work", messages=[Message.text("user", "Refund it")]
         )

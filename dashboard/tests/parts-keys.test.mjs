@@ -29,6 +29,7 @@ test("every key a part uses starts with cayu", () => {
     inboxKeys.counts(),
     inboxKeys.counts({ q: "x" }),
     inboxKeys.sessionTitles(["s1"]),
+    inboxKeys.item("i1"),
   ]
   for (const key of keys) assert.equal(key[0], "cayu", JSON.stringify(key))
   for (const key of keys.slice(6)) assert.deepEqual(key.slice(0, 2), inboxKeys.all)

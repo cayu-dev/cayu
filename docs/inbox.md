@@ -229,6 +229,45 @@ record on a tool approval as `approval_context`, with `event_sequence` in place 
 marks an external effect and each matched label, with the rest under "Why this needs
 approval".
 
+### The knowledge a waiting call rests on
+
+When the call's environment has a knowledge store, the Runtime freezes with the approval
+the kept-knowledge revisions the session was shown before the call (and, for a child
+session, what its parents were shown). `GET /api/inbox/{item_id}` on a pending approval
+reads that record against the knowledge as it stands now and returns it as
+`knowledge_relied_on`; the list never reads it. Each revision has its `entry_id`,
+`revision`, `store_id`, how it was shown (`text`, `preview` or `listed`), its `state`
+(`current`, `replaced`, `retired`, `not_found`, or `store_unavailable` when its store
+isn't here or can't be read), and the reasons of the open flags on it in its store. A
+revision that isn't current or is flagged is `in_doubt`. `complete` is `false`, with
+`incomplete_because`, when the record may be missing something (a tool read knowledge
+without saying what it showed, a lookup named no store or revision, a parent couldn't be
+followed) or the read couldn't finish (a store or the notice store couldn't be read, or a
+flag names no store and may be another store's). Show that as "may be incomplete".
+An empty list says the call used no kept knowledge only when `complete` is `true`.
+
+A revision is read in the store its `store_id` names, among the stores the application
+knows: its own, those `ApplicationStores.knowledge_store_for` built, each registered
+environment's, and each environment factory's `configured_knowledge_store`. A store a
+factory attaches per session isn't known outside that session, so its revisions read
+`store_unavailable`. Flags need only the notice store, so a revision whose store isn't
+here still carries the flags that name its store.
+
+Seeing an approval doesn't allow seeing its knowledge. A caller with full access whom no
+`inbox_access` rule limits gets every revision. Anyone else gets a revision only when the
+knowledge routes would show them its entry (an archived one takes full access, and an
+entry in another store isn't theirs to read there), and a flag only when the rule also
+lets them see its notice. The scoped inbox (`(await app.access(subject)).inbox`) shows its
+people no knowledge. When something is held back, `withheld` is `true`, `complete` is
+`false` and `incomplete_because` has `withheld`; nothing says which entry, store or flag
+it was, how many, or whether it is in doubt, and `in_doubt` covers only what is listed.
+The CLI and the card say that some knowledge isn't shown.
+
+`cayu inbox show` prints it as "relies on", one revision a line with what is in doubt,
+and the dashboard's approval card has it under "Knowledge it rests on", read when the
+section is opened. In code, `cayu.knowledge.reliance.knowledge_relied_on(app,
+session_id, approval_id)` gives the same read.
+
 ## Notices
 
 A notice tells a person about something with no session to pause: the application's

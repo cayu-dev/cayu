@@ -258,6 +258,58 @@ class InboxSettlement(_InboxModel):
     decided_at: datetime | None = None
 
 
+class InboxKnowledgeRevision(_InboxModel):
+    """One kept-knowledge revision a waiting call rests on, and how it stands now."""
+
+    entry_id: str
+    revision: int = Field(ge=1)
+    store_id: str | None = Field(
+        default=None, description="The store it came from; null when its lookup named none."
+    )
+    shown_as: list[Literal["text", "preview", "listed"]]
+    state: Literal["current", "replaced", "retired", "not_found", "store_unavailable"] = Field(
+        description=(
+            "current; replaced by a newer revision; retired (no longer active); not_found in "
+            "its store under that store's scope here; store_unavailable: its store isn't "
+            "here, or no store was named, so nothing about it could be read."
+        )
+    )
+    current_revision: int | None = None
+    flags: list[str] = Field(
+        default_factory=list,
+        description="Reason codes of the open flags on this revision, in its store or none.",
+    )
+    in_doubt: bool
+
+
+class InboxKnowledgeReliance(_InboxModel):
+    """What a waiting approval rests on: the record frozen when it started to wait, read
+    against the knowledge as it stands now (``cayu.knowledge.reliance``)."""
+
+    revisions: list[InboxKnowledgeRevision]
+    in_doubt: bool = Field(
+        description=(
+            "A listed revision is flagged, replaced, retired, gone, or couldn't be read. "
+            "It says nothing about what is withheld."
+        )
+    )
+    complete: bool = Field(
+        description=(
+            "False when the list may be missing something, or a revision couldn't be read "
+            "in full; incomplete_because says why. Show it as 'may be incomplete'."
+        )
+    )
+    incomplete_because: list[str] = Field(default_factory=list)
+    withheld: bool = Field(
+        default=False,
+        description=(
+            "The call also rests on knowledge, or a listed revision has flags, that this "
+            "caller may not see. The answer is then not complete and says nothing else "
+            "about them."
+        ),
+    )
+
+
 class InboxItemState(_InboxModel):
     """The current state of one item: the item while pending, its settlement after."""
 
@@ -268,6 +320,14 @@ class InboxItemState(_InboxModel):
     agent_name: str | None = None
     item: InboxItem | None = None
     settlement: InboxSettlement | None = None
+    knowledge_relied_on: InboxKnowledgeReliance | None = Field(
+        default=None,
+        description=(
+            "For a pending approval read on its own (never in the list): the kept knowledge "
+            "the call rests on and how it stands now. Null for other items, and for a call "
+            "whose environment has no knowledge store."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_status_detail(self) -> InboxItemState:

@@ -21,7 +21,11 @@ import {
   pauseTask,
   resumeTask,
 } from "@/lib/api"
-import type { InboxSettleResponse, ToolUsageResponse } from "@/lib/generated/server-api"
+import type {
+  InboxItemState,
+  InboxSettleResponse,
+  ToolUsageResponse,
+} from "@/lib/generated/server-api"
 import {
   executeInterruptMutation,
   executeRecoverToolApprovalMutation,
@@ -106,6 +110,7 @@ export const realApi: Api = {
   },
   resumeTask: (id) => resumeTask(id),
   inbox: (q = {}, signal) => json<InboxPage>(`/inbox${query(q)}`, { signal }),
+  inboxItem: (id, signal) => json<InboxItemState>(`/inbox/${encodeURIComponent(id)}`, { signal }),
   settle: async (id, body) => {
     const result = await json<InboxSettleResponse>(`/inbox/${encodeURIComponent(id)}/settle`, {
       method: "POST",

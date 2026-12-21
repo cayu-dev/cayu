@@ -1,0 +1,138 @@
+"""What a waiting approval rests on, as one caller may see it.
+
+``cayu.knowledge.reliance.knowledge_relied_on`` reads with the application's own access,
+in every store it knows. Being allowed to see an approval doesn't allow seeing that
+knowledge, so everything that leaves the server goes through ``inbox_knowledge_reliance``,
+which takes the caller and holds back what the knowledge and notice routes would hide.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING, Any
+
+from cayu.knowledge.reliance import KnowledgeReliedOnNow, knowledge_relied_on
+from cayu.knowledge.usage import knowledge_reader_store_id
+from cayu.server._inbox_access import InboxAccessGate, has_full_access
+from cayu.server.inbox import InboxKnowledgeReliance, InboxKnowledgeRevision
+
+if TYPE_CHECKING:
+    from cayu.server.auth import AuthContext
+    from cayu.server.proxy_identity import ControlPlaneRoles
+    from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
+
+_LOG = logging.getLogger(__name__)
+
+
+async def inbox_knowledge_reliance(
+    cayu_app: Any,
+    session_id: str,
+    approval_id: str,
+    *,
+    person: AuthContext | None,
+    gate: InboxAccessGate,
+    workflow: KnowledgeReviewWorkflow | None,
+    roles: ControlPlaneRoles | None,
+) -> InboxKnowledgeReliance | None:
+    """``knowledge_relied_on`` for one waiting approval, as ``person`` may see it.
+
+    A caller with full access whom no inbox access rule limits sees all of it. Anyone else
+    sees a revision only when the knowledge routes would show them its entry (the same
+    store, read through ``workflow`` by ``InboxAccessGate.entry_loader``), and a flag only
+    when the rule also lets them see its notice. A revision those routes can't read (gone,
+    or in another store) is held back too: nothing can say the caller may see it. What is
+    held back shows only as ``withheld``: neither ``in_doubt`` nor ``incomplete_because``
+    says anything about it.
+    """
+
+    now = await knowledge_relied_on(cayu_app, session_id, approval_id)
+    if now is None:
+        return None
+    if not gate.applies(person) and has_full_access(person, roles):
+        return InboxKnowledgeReliance(
+            revisions=[_revision(revision) for revision in now.revisions],
+            in_doubt=now.in_doubt,
+            complete=now.complete,
+            incomplete_because=list(now.incomplete_because),
+        )
+    readable = await _readable_entries(now.revisions, person, gate, workflow, roles)
+    shown: list[KnowledgeReliedOnNow] = []
+    withheld = False
+    for revision in now.revisions:
+        if (revision.store_id, revision.entry_id) not in readable:
+            withheld = True
+            continue
+        flags = tuple(
+            [
+                flag
+                for flag in revision.open_flags
+                if await gate.permits(person, gate.notice_scope(flag.notice))
+            ]
+        )
+        withheld = withheld or len(flags) != len(revision.open_flags)
+        shown.append(
+            revision.model_copy(
+                update={
+                    "open_flags": flags,
+                    "flags": tuple(dict.fromkeys(flag.reason for flag in flags)),
+                }
+            )
+        )
+    reasons = list(now.incomplete_because)
+    if withheld:
+        # The record's reasons can be about what is held back; keep those the revisions
+        # shown bear out.
+        reasons = ["withheld"]
+        if shown and "flags_unavailable" in now.incomplete_because:
+            reasons.append("flags_unavailable")
+        if any(flag.store_id is None for revision in shown for flag in revision.open_flags):
+            reasons.append("flag_store_unnamed")
+    return InboxKnowledgeReliance(
+        revisions=[_revision(revision) for revision in shown],
+        in_doubt=any(revision.in_doubt for revision in shown),
+        complete=not reasons,
+        incomplete_because=reasons,
+        withheld=withheld,
+    )
+
+
+async def _readable_entries(
+    revisions: tuple[KnowledgeReliedOnNow, ...],
+    person: AuthContext | None,
+    gate: InboxAccessGate,
+    workflow: KnowledgeReviewWorkflow | None,
+    roles: ControlPlaneRoles | None,
+) -> set[tuple[str | None, str]]:
+    """The entries, each by its store and id, the knowledge routes would show ``person``."""
+
+    if workflow is None or not revisions:
+        return set()
+    readable: set[tuple[str | None, str]] = set()
+    load = gate.entry_loader(person, workflow, roles)
+    try:
+        store_id = await knowledge_reader_store_id(workflow.store)
+        if store_id is None:
+            return set()
+        for entry_id in dict.fromkeys(r.entry_id for r in revisions if r.store_id == store_id):
+            try:
+                await load(entry_id, None)
+            except PermissionError:
+                continue
+            readable.add((store_id, entry_id))
+    except Exception as error:
+        # A store that can't say what the caller may see: the rest stays held back.
+        _LOG.warning("Access to a waiting call's knowledge unread: %s", type(error).__name__)
+    return readable
+
+
+def _revision(revision: KnowledgeReliedOnNow) -> InboxKnowledgeRevision:
+    return InboxKnowledgeRevision(
+        entry_id=revision.entry_id,
+        revision=revision.revision,
+        store_id=revision.store_id,
+        shown_as=list(revision.shown_as),
+        state=revision.state,
+        current_revision=revision.current_revision,
+        flags=list(revision.flags),
+        in_doubt=revision.in_doubt,
+    )

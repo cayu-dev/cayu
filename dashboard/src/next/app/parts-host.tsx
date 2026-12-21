@@ -62,6 +62,7 @@ export function DashboardPartsHost({ children }: { children: ReactNode }) {
       list: (query, signal) => api.inbox(query, signal),
       counts: (query, signal) => api.inboxCounts(query, signal),
       settle: (id, body) => api.settle(id, body),
+      item: (id, signal) => api.inboxItem(id, signal),
       sessionTitles: (ids, signal) => api.overviews(ids, signal),
     }
     return {

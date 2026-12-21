@@ -13,6 +13,9 @@ from typing import TYPE_CHECKING, Literal
 from cayu.environments.base import NO_ENVIRONMENT, NoEnvironment
 
 if TYPE_CHECKING:
+    from cayu.applications import CayuApp
+    from cayu.knowledge.base import KnowledgeStore
+    from cayu.knowledge.scopes import KnowledgeAccessScope
     from cayu.runtime._runtime_records import RegisteredEnvironment
 
 KnowledgeSupply = Literal["supplied", "missing", "unknown"]
@@ -62,6 +65,57 @@ def environment_knowledge_supply(registered: RegisteredEnvironment) -> Knowledge
     except Exception:
         return "unknown"
     return "missing" if store is None else "supplied"
+
+
+def application_knowledge_sources(
+    app: CayuApp, *, include_factories: bool
+) -> list[tuple[KnowledgeStore, KnowledgeAccessScope | None]]:
+    """The knowledge stores the application knows its sessions can read, each with the
+    scope it is read under, in order: the application's own; those
+    ``ApplicationStores.knowledge_store_for`` built, each under the scope it is bound to;
+    each concrete environment's; and, with ``include_factories``, each factory's
+    ``configured_knowledge_store``. Cloud registration leaves factories out: a store
+    only a factory holds isn't reported. A factory that declares none may attach a
+    store per session, and only that session knows it. A store listed twice under the
+    same scope is listed once.
+    """
+
+    stores: list[tuple[KnowledgeStore | None, KnowledgeAccessScope | None]] = [
+        (app.knowledge_store, app.knowledge_access_scope)
+    ]
+    application_stores = app.application_stores
+    if application_stores is not None:
+        stores.extend(
+            (store, store.bound_access_scope())
+            for store in application_stores.scoped_knowledge_stores
+        )
+    for _, registration in sorted(app._environment_registry.registrations.items()):
+        factory = registration.factory
+        if factory is None:
+            environment = registration.environment
+            stores.append((environment.knowledge_store, environment.knowledge_access_scope))
+        elif (
+            include_factories
+            and getattr(type(factory), "configured_knowledge_store", None) is not None
+        ):
+            try:
+                stores.append(
+                    (
+                        getattr(factory, "configured_knowledge_store", None),
+                        getattr(factory, "configured_knowledge_access_scope", None),
+                    )
+                )
+            except Exception:
+                # As environment_knowledge_supply: a factory that can't say now adds none.
+                continue
+    listed: list[tuple[KnowledgeStore, KnowledgeAccessScope | None]] = []
+    for store, scope in stores:
+        if store is None or any(
+            store is seen and scope == seen_scope for seen, seen_scope in listed
+        ):
+            continue
+        listed.append((store, scope))
+    return listed
 
 
 def agent_knowledge_supply(

@@ -729,6 +729,20 @@ export function createMockApi(initial = SEEDS[0]?.id ?? "month-end"): MockApi {
         issues: [],
       })
     },
+    async inboxItem(itemId) {
+      const item = data.inbox.find((i) => i.id === itemId)
+      if (!item) throw new NotFound(`Inbox item ${itemId}`)
+      // The prototype's calls keep no knowledge record.
+      return wait<InboxItemState>({
+        id: item.id,
+        kind: item.kind,
+        status: "pending",
+        session_id: item.session_id,
+        agent_name: item.agent_name,
+        item,
+        knowledge_relied_on: null,
+      })
+    },
     async settle(itemId, body) {
       const item = data.inbox.find((i) => i.id === itemId)
       if (!item) throw new NotFound(`Inbox item ${itemId}`)

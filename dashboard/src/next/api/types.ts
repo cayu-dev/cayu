@@ -271,6 +271,11 @@ export type Api = {
     query: OverviewCountsQuery,
     signal?: AbortSignal,
   ): Promise<SessionOverviewCountsResponse>
+  /**
+   * `GET /api/inbox/{id}`: one item on its own; for a waiting approval, with the kept
+   * knowledge the call rests on and how it stands now.
+   */
+  inboxItem(itemId: string, signal?: AbortSignal): Promise<InboxItemState>
   /** `POST /api/inbox/{id}/settle`. Recovery items can't be settled here (409 `not_settleable`). */
   settle(itemId: string, body: InboxSettleRequest): Promise<InboxItemState>
   /**

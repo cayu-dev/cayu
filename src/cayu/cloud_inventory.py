@@ -31,6 +31,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
+from cayu._knowledge_tool_supply import application_knowledge_sources
 from cayu._version import __version__
 from cayu.cloud_reporting import _store_identity
 from cayu.events import EventType
@@ -364,41 +365,6 @@ async def _kept_correction_reviewed(
     )
 
 
-def _knowledge_sources(
-    app: CayuApp,
-) -> list[tuple[KnowledgeStore, KnowledgeAccessScope | None]]:
-    """The stores registration reads, each with the scope it is read under, in order."""
-    stores: list[tuple[KnowledgeStore | None, KnowledgeAccessScope | None]] = [
-        (app.knowledge_store, app.knowledge_access_scope)
-    ]
-    # The stores the app built with ApplicationStores.knowledge_store_for, each read
-    # under the scope it is bound to.
-    application_stores = app.application_stores
-    if application_stores is not None:
-        stores.extend(
-            (store, store.bound_access_scope())
-            for store in application_stores.scoped_knowledge_stores
-        )
-    stores.extend(
-        (
-            registration.environment.knowledge_store,
-            registration.environment.knowledge_access_scope,
-        )
-        for _, registration in sorted(app._environment_registry.registrations.items())
-        if registration.factory is None
-    )
-    listed: list[tuple[KnowledgeStore, KnowledgeAccessScope | None]] = []
-    for store, scope in stores:
-        # A store listed twice under the same scope (the app's own store built by
-        # knowledge_store_for, say) is read once; under another scope it is read again.
-        if store is None or any(
-            store is seen and scope == seen_scope for seen, seen_scope in listed
-        ):
-            continue
-        listed.append((store, scope))
-    return listed
-
-
 @dataclass(frozen=True)
 class _ListedKnowledge:
     """What one knowledge listing found, and the earliest expiry among what it reported."""
@@ -420,7 +386,7 @@ async def _registered_knowledge(
     namespaces: dict[str, str] = {}
     expires_at: datetime | None = None
     now = datetime.now(UTC)
-    for store, scope in _knowledge_sources(app):
+    for store, scope in application_knowledge_sources(app, include_factories=False):
         available = True
         cursor = None
         while not truncated:
@@ -1249,7 +1215,7 @@ class CloudInventoryPublisher:
         """The stores registration reads and each one's newest change sequence: one cheap
         read per store, never a listing. A store that can't answer gives None, so a change
         in it is seen only with another signal's."""
-        sources = _knowledge_sources(self._app)
+        sources = application_knowledge_sources(self._app, include_factories=False)
         stores: list[KnowledgeStore] = []
         for store, _ in sources:
             if not any(store is seen for seen in stores):

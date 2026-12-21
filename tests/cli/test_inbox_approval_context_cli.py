@@ -79,3 +79,46 @@ def test_list_and_show_mark_the_external_effect_and_the_matched_label(
     shown = capsys.readouterr().out
     assert "asked by    approval_floor" in shown
     assert "taint " not in shown
+
+
+def test_show_says_what_an_approval_rests_on_and_when_it_may_be_incomplete() -> None:
+    from cayu.cli.inbox import _relied_on_text
+
+    text = _relied_on_text(
+        {
+            "revisions": [
+                {"entry_id": "guidance", "revision": 1, "state": "current", "flags": ["wrong"]},
+                {"entry_id": "rounding", "revision": 2, "state": "replaced", "current_revision": 3},
+                {"entry_id": "fees", "revision": 1, "state": "current", "flags": []},
+            ],
+            "complete": False,
+            "incomplete_because": ["unreported_read"],
+        }
+    )
+    assert text == (
+        "guidance@1  (flagged: wrong)\n"
+        "rounding@2  (replaced by revision 3)\n"
+        "fees@1\n"
+        "may be incomplete: unreported_read"
+    )
+    assert _relied_on_text(None) is None
+    assert _relied_on_text({"revisions": [], "complete": True}) == "no kept knowledge"
+    # A tool that read the store without recording it leaves an empty list that proves
+    # nothing: it must not read as "no kept knowledge".
+    assert _relied_on_text(
+        {"revisions": [], "complete": False, "incomplete_because": ["unreported_read"]}
+    ) == ("no revisions recorded\nmay be incomplete: unreported_read")
+
+
+def test_show_says_when_knowledge_is_held_back_and_never_that_there_is_none() -> None:
+    from cayu.cli.inbox import _relied_on_text
+
+    held_back = "some knowledge isn't shown to you, and may be in doubt"
+    withheld = {"complete": False, "incomplete_because": ["withheld"], "withheld": True}
+    assert _relied_on_text({"revisions": [], **withheld}) == held_back
+    shown = {"entry_id": "fees", "revision": 1, "state": "current", "flags": []}
+    assert _relied_on_text({"revisions": [shown], **withheld}) == f"fees@1\n{held_back}"
+    unread = {**withheld, "incomplete_because": ["withheld", "flags_unavailable"]}
+    assert _relied_on_text({"revisions": [shown], **unread}) == (
+        f"fees@1\n{held_back}\nmay be incomplete: flags_unavailable"
+    )

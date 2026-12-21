@@ -65,6 +65,11 @@ export interface InboxApi {
    * server's `code`, such as 409 `profile_changed`.
    */
   settle(itemId: string, body: InboxSettleRequest): Promise<InboxItemState>
+  /**
+   * One item read on its own. For a waiting approval it says what kept knowledge the call
+   * rests on and how it stands now; the card asks only when the person opens that section.
+   */
+  item?(itemId: string, signal?: AbortSignal): Promise<InboxItemState>
   /** Titles for the sessions items belong to. Without it, an item shows its session's ID. */
   sessionTitles?(
     ids: string[],

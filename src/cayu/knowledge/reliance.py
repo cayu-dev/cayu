@@ -31,18 +31,23 @@ An environment without a knowledge store gets no record and no read.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from cayu.events import EventType
+from cayu.knowledge.flags import KnowledgeFlag, StoreFlags
 from cayu.knowledge.usage import (
     KNOWLEDGE_SHOWN_AS,
     KnowledgeShownAs,
     knowledge_lookup_shown_items,
+    knowledge_store_identity,
 )
 from cayu.sessions.event_queries import EventQuery
+
+_LOG = logging.getLogger(__name__)
 
 #: The checkpoint key the record is kept under. A key of its own, not a field of the
 #: pending approval: that model refuses fields it doesn't know, and a release rolled back
@@ -241,3 +246,190 @@ def knowledge_reliance_from_checkpoint(
         return None
     reliance = KnowledgeReliance.model_validate(value)
     return reliance if reliance.approval_id == approval_id else None
+
+
+# ---------------------------------------------------------------------------
+# Reading a waiting call's record against the knowledge as it stands now
+# ---------------------------------------------------------------------------
+
+KnowledgeRevisionState = Literal["current", "replaced", "retired", "not_found", "store_unavailable"]
+
+
+class KnowledgeReliedOnNow(BaseModel):
+    """One revision a waiting call rests on, and how it stands now."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    entry_id: str
+    revision: StrictInt = Field(ge=1)
+    store_id: str | None
+    shown_as: tuple[KnowledgeShownAs, ...]
+    session_id: str
+    #: ``current``; ``replaced`` by a newer revision; ``retired`` (the entry is no longer
+    #: active); ``not_found`` in its store, under that store's access scope here;
+    #: ``store_unavailable``: its store isn't one this
+    #: process has, or the record names none, so its entry couldn't be read; the flags
+    #: on it still are.
+    state: KnowledgeRevisionState
+    current_revision: StrictInt | None = None
+    #: The reasons of the open flags on this revision that name its store or none.
+    flags: tuple[str, ...] = ()
+    #: Those flags, with the notices that carry them, for a reader that decides who may
+    #: see each one.
+    open_flags: tuple[KnowledgeFlag, ...] = Field(default=(), exclude=True, repr=False)
+
+    @property
+    def in_doubt(self) -> bool:
+        return self.state != "current" or bool(self.flags)
+
+
+class KnowledgeRelianceNow(BaseModel):
+    """A waiting call's knowledge record, read against the knowledge as it stands now."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    approval_id: str
+    revisions: tuple[KnowledgeReliedOnNow, ...]
+    #: ``False`` when the record may be missing revisions (``incomplete_because``), or a
+    #: revision's state or flags couldn't be read in full: its store isn't here
+    #: (``store_unavailable``), or a flag on it names no store (``flag_store_unnamed``).
+    complete: bool
+    incomplete_because: tuple[str, ...] = ()
+
+    @property
+    def in_doubt(self) -> bool:
+        """Whether a revision is flagged, replaced, retired or gone, or nothing can say."""
+
+        return any(revision.in_doubt for revision in self.revisions)
+
+
+async def _reviewed_entry(store: Any, scope: Any, entry_id: str) -> Any:
+    """``entry_id`` read as a reviewer of ``scope`` reads it: a scope that admits only
+    active entries still finds one that was retired, so it isn't taken for a missing one."""
+
+    from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
+
+    if scope is None and store.bound_access_scope() is None:
+        # Nothing to review through: what the store itself answers without a scope.
+        return await store.get_entry(entry_id)
+    return await KnowledgeReviewWorkflow(store, access_scope=scope).get_review_entry(entry_id)
+
+
+async def knowledge_relied_on(
+    app: Any, session_id: str, approval_id: str
+) -> KnowledgeRelianceNow | None:
+    """How the knowledge the waiting call ``approval_id`` rests on stands now, from the
+    record frozen when it started to wait; ``None`` when that call isn't waiting (its
+    approval was answered or replaced) or has no record (its environment has no
+    knowledge store).
+
+    Each revision is read in the store whose identity the record names, among the stores
+    the application knows (``application_knowledge_sources`` with factories: its own,
+    the ones it built per scope, its environments' and its factories' configured ones),
+    with that store's access scope as a reviewer reads it (retired entries included), and
+    checked against the open flags in the
+    application's notice store that name that store or none, whether or not the store
+    itself is here. Nothing is inferred: what the record doesn't say, or a store this
+    process doesn't have, makes the answer incomplete, and says so.
+    """
+
+    from cayu._knowledge_tool_supply import application_knowledge_sources
+    from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef, KnowledgeStatus
+    from cayu.sessions._pending_approval_reader import (
+        APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY,
+        PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
+    )
+
+    checkpoint = await app.session_store.load_checkpoint(session_id)
+    if checkpoint is None or APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY in checkpoint:
+        return None
+    pending = checkpoint.get(PENDING_TOOL_APPROVAL_CHECKPOINT_KEY)
+    if type(pending) is not dict or pending.get("approval_id") != approval_id:
+        return None
+    record = knowledge_reliance_from_checkpoint(checkpoint, approval_id)
+    if record is None:
+        return None
+    gaps: dict[str, None] = dict.fromkeys(record.incomplete_because)
+    stores: dict[str, tuple[Any, Any]] = {}
+    for store, scope in application_knowledge_sources(app, include_factories=True):
+        identity = await knowledge_store_identity(store)
+        if identity is not None:
+            stores.setdefault(identity, (store, scope))
+    by_store: dict[str | None, list[KnowledgeReliedOn]] = {}
+    for relied in record.revisions:
+        by_store.setdefault(relied.store_id, []).append(relied)
+    read: list[KnowledgeReliedOnNow] = []
+    notices = app.notice_store
+    for store_id, revisions in by_store.items():
+        found = None if store_id is None else stores.get(store_id)
+        flags: dict[KnowledgeRevisionRef, list[Any]] = {}
+        # Flags need only the notice store and the store's identity, not the store: a
+        # store this process can't open still shows the doubts raised on its revisions.
+        # A revision whose record names no store meets only flags that name none.
+        if notices is not None:
+            try:
+                flags = await StoreFlags(notices, store_id).current(
+                    [
+                        KnowledgeRevisionRef(entry_id=r.entry_id, revision=r.revision)
+                        for r in revisions
+                    ]
+                )
+            except Exception as error:
+                # A view: a notice store that fails leaves the flags unread, said as such.
+                _LOG.warning("Flags on a waiting call's knowledge unread: %s", type(error).__name__)
+                gaps["flags_unavailable"] = None
+        for relied in revisions:
+            ref = KnowledgeRevisionRef(entry_id=relied.entry_id, revision=relied.revision)
+            state: KnowledgeRevisionState = "store_unavailable"
+            current: int | None = None
+            if found is not None:
+                store, scope = found
+                unread = False
+                try:
+                    entry = await _reviewed_entry(store, scope, relied.entry_id)
+                except (KeyError, PermissionError):
+                    # Gone, or out of the store's scope here: either way not readable.
+                    entry = None
+                except Exception as error:
+                    _LOG.warning("A waiting call's knowledge unread: %s", type(error).__name__)
+                    entry, unread = None, True
+                if unread:
+                    gaps["store_unavailable"] = None
+                elif not isinstance(entry, KnowledgeEntry):
+                    state = "not_found"
+                else:
+                    current = entry.revision
+                    state = (
+                        "retired"
+                        if entry.status is not KnowledgeStatus.ACTIVE
+                        else "replaced"
+                        if entry.revision != relied.revision
+                        else "current"
+                    )
+            else:
+                gaps["store_unavailable"] = None
+            on_ref = flags.get(ref, [])
+            if any(flag.store_id is None for flag in on_ref):
+                gaps["flag_store_unnamed"] = None
+            read.append(
+                KnowledgeReliedOnNow(
+                    entry_id=relied.entry_id,
+                    revision=relied.revision,
+                    store_id=relied.store_id,
+                    shown_as=relied.shown_as,
+                    session_id=relied.session_id,
+                    state=state,
+                    current_revision=current,
+                    flags=tuple(dict.fromkeys(flag.reason for flag in on_ref)),
+                    open_flags=tuple(on_ref),
+                )
+            )
+    if notices is None and read:
+        # No notice store: no flag can be read.
+        gaps["flags_unavailable"] = None
+    return KnowledgeRelianceNow(
+        approval_id=approval_id,
+        revisions=tuple(read),
+        complete=not gaps,
+        incomplete_because=tuple(gaps),
+    )

@@ -24,6 +24,7 @@ import { ErrorState } from "../states"
 import type {
   InboxItem,
   InboxItemState,
+  InboxKnowledgeReliance,
   InboxSettleRequest,
   PendingKnowledgeDetailResponse,
   RecoveryRequest,
@@ -31,7 +32,8 @@ import type {
 import { isProfileChangedConflict, withProfileAdoption } from "./inbox-adoption"
 import { approvalMarks } from "./inbox-approval"
 import { noticeLines } from "./inbox-notice"
-import { refreshAfterChange } from "./keys"
+import { relianceNotes } from "./inbox-reliance"
+import { inboxKeys, refreshAfterChange } from "./keys"
 
 const KIND: Record<InboxItem["kind"], { icon: KitIcon; label: string }> = {
   approval: { icon: SecurityCheckIcon, label: "Needs your approval" },
@@ -101,6 +103,19 @@ export function InboxCard({
       !!item.session_id &&
       recoveryEnabled &&
       !mutationBlocked,
+    retry: false,
+  })
+  // What a waiting approval rests on is read only when the person opens that section.
+  const [reliedOpen, setReliedOpen] = useState(false)
+  // While open it is read again on the Inbox's own cadence, and on each reopening: the
+  // list never carries it, so a doubt raised meanwhile reaches the card only this way.
+  const { pollMs = 10_000 } = host.inbox
+  const reliedOn = useQuery({
+    queryKey: inboxKeys.item(item.id),
+    queryFn: ({ signal }) => api.item!(item.id, signal),
+    enabled: reliedOpen && !!api.item && item.kind === "approval",
+    staleTime: 0,
+    refetchInterval: pollMs,
     retry: false,
   })
   const queryClient = useQueryClient()
@@ -505,6 +520,21 @@ export function InboxCard({
             </div>
           </details>
         )}
+        {item.kind === "approval" && !!api.item && (
+          <details
+            className="text-xs text-muted-foreground"
+            onToggle={(event) => setReliedOpen(event.currentTarget.open)}
+          >
+            <summary className="cursor-pointer">Knowledge it rests on</summary>
+            <div className="mt-2 space-y-1">
+              {reliedOn.isPending && <p>Reading…</p>}
+              {reliedOn.error && <p>What it rests on couldn't be read.</p>}
+              {reliedOn.data && (
+                <ReliedOnKnowledge relied={reliedOn.data.knowledge_relied_on ?? null} />
+              )}
+            </div>
+          </details>
+        )}
         {item.kind !== "approval" && item.arguments_unavailable_reason === "quarantined" && (
           <p className="text-xs text-muted-foreground">{QUARANTINED_NOTE}</p>
         )}
@@ -797,6 +827,45 @@ function KnowledgeSource({
           </pre>
         </details>
       )}
+    </>
+  )
+}
+
+const REVISION_STATES: Record<string, string> = {
+  retired: "retired",
+  not_found: "not found",
+  store_unavailable: "its store can't be read here",
+}
+
+/** What a waiting approval rests on, one revision a line, and whether that may be all. */
+function ReliedOnKnowledge({ relied }: { relied: InboxKnowledgeReliance | null }) {
+  if (!relied) return <p>No kept knowledge is recorded for this call.</p>
+  return (
+    <>
+      {relied.revisions.map((revision) => {
+        const doubts = [
+          revision.state === "replaced"
+            ? `replaced by revision ${revision.current_revision}`
+            : revision.state !== "current"
+              ? REVISION_STATES[revision.state]
+              : null,
+          revision.flags?.length ? `flagged: ${revision.flags.join(", ")}` : null,
+        ].filter(Boolean)
+        return (
+          <p
+            key={`${revision.store_id}:${revision.entry_id}@${revision.revision}`}
+            className={`[overflow-wrap:anywhere] ${revision.in_doubt ? "text-destructive" : ""}`}
+          >
+            <code className="font-mono">
+              {revision.entry_id}@{revision.revision}
+            </code>
+            {doubts.length > 0 && ` (${doubts.join("; ")})`}
+          </p>
+        )
+      })}
+      {relianceNotes(relied).map((note) => (
+        <p key={note}>{note}</p>
+      ))}
     </>
   )
 }

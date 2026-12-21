@@ -12,6 +12,7 @@ export interface CayuInboxClient {
   listInbox(options?: Filters & { limit?: number; cursor?: string }): Promise<unknown>
   getInboxCounts(options?: Omit<Filters, "kind">): Promise<unknown>
   settleInboxItem(itemId: string, decision: InboxSettleRequest): Promise<unknown>
+  getInboxItem?(itemId: string, options?: { signal?: AbortSignal }): Promise<unknown>
   watchInbox?(options?: InboxSearch & { onChange?: () => void }): () => void
 }
 
@@ -49,7 +50,10 @@ export function inboxApiFromCayuClient(client: CayuInboxClient): InboxApi {
       return result.item
     },
   }
-  const { watchInbox } = client
+  const { getInboxItem, watchInbox } = client
+  if (getInboxItem)
+    api.item = async (itemId, signal) =>
+      (await getInboxItem.call(client, itemId, { signal })) as InboxItemState
   if (watchInbox)
     api.watch = (filters, onChange) => watchInbox.call(client, { ...filters, onChange })
   return api

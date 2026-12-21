@@ -347,6 +347,35 @@ export interface InboxItemState {
   item: InboxItem | null
   /** Present once settled. */
   settlement: InboxSettlement | null
+  /**
+   * For a pending approval read on its own with `getInboxItem` (never in a list): the kept
+   * knowledge the call rests on and how it stands now. Null for other items.
+   */
+  knowledge_relied_on?: InboxKnowledgeReliance | null
+}
+
+export interface InboxKnowledgeRevision {
+  entry_id: string
+  revision: number
+  /** The store it came from; null when its lookup named none. */
+  store_id: string | null
+  shown_as: ("text" | "preview" | "listed")[]
+  state: "current" | "replaced" | "retired" | "not_found" | "store_unavailable"
+  current_revision: number | null
+  /** Reason codes of the open flags on this revision. */
+  flags: string[]
+  in_doubt: boolean
+}
+
+export interface InboxKnowledgeReliance {
+  revisions: InboxKnowledgeRevision[]
+  /** A listed revision is flagged, replaced, retired, gone, or couldn't be read. */
+  in_doubt: boolean
+  /** False when the list may be missing something: show "may be incomplete". */
+  complete: boolean
+  incomplete_because: string[]
+  /** Some of it isn't shown to this caller; nothing else is said about that part. */
+  withheld: boolean
 }
 
 export interface InboxIssue {

@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, Any
 from fastapi import HTTPException
 
 from cayu.events import EventType
-from cayu.server.inbox import InboxItemKind, InboxItemScope, InboxKnowledgeEntry
+from cayu.knowledge.records import KnowledgeStatus
+from cayu.server.inbox import InboxItemKind, InboxItemScope, InboxKnowledgeEntry, InboxNotice
 from cayu.sessions._inbox_item_ids import PENDING_INBOX_KINDS
 from cayu.sessions.checkpoints import CheckpointCompatibilityError
 from cayu.sessions.event_queries import EventOrder, EventQuery
@@ -33,9 +34,12 @@ from cayu.sessions.queries import SessionOrder, encode_session_cursor
 from cayu.sessions.records import PendingActionKind, PendingActionSession, Session
 
 if TYPE_CHECKING:
+    from cayu.knowledge._flag_views import EntryLoader
     from cayu.knowledge.records import KnowledgeEntry
+    from cayu.notices import Notice
     from cayu.server.auth import AuthContext
     from cayu.server.inbox import InboxAccess
+    from cayu.server.proxy_identity import ControlPlaneRoles
     from cayu.sessions.pending_action_contracts import PendingActionRecord
     from cayu.sessions.store import SessionStore
     from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
@@ -68,6 +72,15 @@ class PermittedPendingPage:
     actions: list[PendingActionRecord]
     next_cursor: str | None
     hidden_after: str | None = None
+
+
+def has_full_access(person: AuthContext | None, roles: ControlPlaneRoles | None) -> bool:
+    """Whether the caller has full access: no role policy limits it."""
+
+    if person is None or roles is None:
+        return True
+    role = person.claims.get(roles.role_claim)
+    return type(role) is str and role in roles.full_access
 
 
 class InboxAccessGate:
@@ -111,6 +124,45 @@ class InboxAccessGate:
                 entry_id=entry.id, revision=entry.revision, kind=entry.kind
             ),
         )
+
+    @staticmethod
+    def notice_scope(notice: Notice) -> InboxItemScope:
+        return InboxItemScope(
+            kind="notice",
+            notice=InboxNotice(
+                key=notice.key, occurrence=notice.occurrence, severity=notice.severity
+            ),
+        )
+
+    def entry_loader(
+        self,
+        person: AuthContext | None,
+        workflow: KnowledgeReviewWorkflow,
+        roles: ControlPlaneRoles | None,
+    ) -> EntryLoader:
+        """Reads entries as a reviewer would, and hides what the caller may not read
+        (``PermissionError``).
+
+        An entry the store doesn't return is hidden too: a scoped store returns nothing
+        for an entry outside its scope, so the server can't tell it from one that is gone,
+        and a flag on it is neither listed nor counted. Archived entries are read with
+        full access only, as the archived-knowledge routes are, so for anyone else the
+        flags on them are hidden as well.
+        """
+
+        archived_visible = has_full_access(person, roles)
+
+        async def load(entry_id: str, revision: int | None) -> KnowledgeEntry | None:
+            entry = await workflow.get_review_entry(entry_id, revision=revision)
+            if entry is None:
+                raise PermissionError("Knowledge entry not visible.")
+            if entry.status is KnowledgeStatus.ARCHIVED and not archived_visible:
+                raise PermissionError("Knowledge entry not visible.")
+            if not await self.permits(person, self.knowledge_scope(entry)):
+                raise PermissionError("Knowledge entry not visible.")
+            return entry
+
+        return load
 
     async def _session(
         self, session_id: str, sessions: dict[str, Session | None]
