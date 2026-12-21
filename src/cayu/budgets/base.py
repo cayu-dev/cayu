@@ -38,6 +38,7 @@ from cayu._validation import (
 from cayu._validation import (
     require_durable_clean_nonblank as require_clean_nonblank,
 )
+from cayu.budgets._price_book_identity import price_book_for_identity
 from cayu.budgets.billing import (
     UNRESOLVED_BILLING_IDENTITY,
     BillingIdentity,
@@ -1264,9 +1265,11 @@ class BudgetLimit(BaseModel):
 
 
 _BUDGET_LIMIT_FIELDS = set(BudgetLimit.model_fields)
+#: The identity namespace of an application's ``BudgetPolicy`` limits.
+_APP_POLICY_NAMESPACE = "app_policy"
 # Validated budget limits and their definition digests, by a hash of the limit's
-# JSON form; see _budget_limit_definition_digest.
-_DEFINITION_DIGESTS: OrderedDict[str, tuple[str, BudgetLimit]] = OrderedDict()
+# JSON form and how its book counts; see _budget_limit_definition_digest.
+_DEFINITION_DIGESTS: OrderedDict[tuple[str, int | None], tuple[str, BudgetLimit]] = OrderedDict()
 _DEFINITION_DIGESTS_LOCK = Lock()
 _DEFINITION_DIGESTS_MAX = 64
 # Validated price books by a hash of their JSON form; see _detached_price_book.
@@ -1300,6 +1303,13 @@ def _detached_price_book(value: object) -> object:
 
     if type(value) is not PriceBook:
         return revalidate_model_input(value, PriceBook)
+    detached = _detached_price_book_value(value)
+    # Equal books share one template, also when only one of them is the bundled one.
+    detached._own_prices = value._own_prices
+    return detached
+
+
+def _detached_price_book_value(value: PriceBook) -> PriceBook:
     try:
         key = sha256(value.model_dump_json(warnings=False).encode()).hexdigest()
     except Exception:
@@ -1358,7 +1368,7 @@ class _EffectiveBudgetLimit(BudgetLimit):
     def validate_runtime_identity(self) -> _EffectiveBudgetLimit:
         if self.identity_occurrence >= self.identity_occurrences:
             raise ValueError("Budget limit identity occurrence is outside its duplicate set.")
-        definition_digest = _budget_limit_definition_digest(self)
+        definition_digest = _budget_limit_definition_digest(self, namespace=self.identity_namespace)
         if definition_digest != self.identity_definition_sha256:
             raise ValueError("Budget limit identity does not match its configured definition.")
         expected_id = _budget_limit_id_from_material(
@@ -3823,7 +3833,7 @@ def _effective_budget_limits(
             if type(limit) is _EffectiveBudgetLimit
             else _copy_budget_limit(limit)
         )
-        definition_digest = _budget_limit_definition_digest(copied_limit)
+        definition_digest = _budget_limit_definition_digest(copied_limit, namespace=namespace)
         definition_counts[definition_digest] = definition_counts.get(definition_digest, 0) + 1
         prepared.append((copied_limit, definition_digest))
 
@@ -3860,18 +3870,26 @@ def _effective_budget_limits(
     return tuple(effective)
 
 
-def _budget_limit_definition_digest(limit: BudgetLimit) -> str:
-    """Hash budget semantics independently of Decimal input spelling."""
+def _budget_limit_definition_digest(limit: BudgetLimit, *, namespace: str) -> str:
+    """Hash budget semantics independently of Decimal input spelling.
 
+    An application's policy is built again from code by every release, so the bundled
+    price book counts there as that book, not as the prices in it. Any other limit
+    keeps the exact book its run or operation recorded.
+    """
+
+    bundled_by_name = namespace == _APP_POLICY_NAMESPACE
     # Recomputing the digest revalidates and walks the whole price book, and a
     # model step copies its limits many times. A limit equal to one validated
     # earlier has that one's digest.
     try:
-        key = sha256(
+        content = sha256(
             limit.model_dump_json(include=_BUDGET_LIMIT_FIELDS, warnings=False).encode()
         ).hexdigest()
     except Exception:
-        return _computed_budget_limit_definition_digest(limit)[0]
+        return _computed_budget_limit_definition_digest(limit, bundled_by_name=bundled_by_name)[0]
+    # The same prices count differently in a book built on the bundled one.
+    key = (content, limit.pricing._own_prices if bundled_by_name else None)
     with _DEFINITION_DIGESTS_LOCK:
         cached = _DEFINITION_DIGESTS.get(key)
         if cached is not None:
@@ -3881,7 +3899,9 @@ def _budget_limit_definition_digest(limit: BudgetLimit) -> str:
         for name in _BUDGET_LIMIT_FIELDS
     ):
         return cached[0]
-    digest, configured = _computed_budget_limit_definition_digest(limit)
+    digest, configured = _computed_budget_limit_definition_digest(
+        limit, bundled_by_name=bundled_by_name
+    )
     with _DEFINITION_DIGESTS_LOCK:
         _DEFINITION_DIGESTS[key] = (digest, configured)
         while len(_DEFINITION_DIGESTS) > _DEFINITION_DIGESTS_MAX:
@@ -3889,10 +3909,17 @@ def _budget_limit_definition_digest(limit: BudgetLimit) -> str:
     return digest
 
 
-def _computed_budget_limit_definition_digest(limit: BudgetLimit) -> tuple[str, BudgetLimit]:
+def _computed_budget_limit_definition_digest(
+    limit: BudgetLimit, *, bundled_by_name: bool
+) -> tuple[str, BudgetLimit]:
     configured = BudgetLimit(**_copy_budget_limit_fields(limit))
-    python_value = configured.model_dump(mode="python")
-    json_value = configured.model_dump(mode="json")
+    identified = (
+        configured.model_copy(update={"pricing": price_book_for_identity(configured.pricing)})
+        if bundled_by_name
+        else configured
+    )
+    python_value = identified.model_dump(mode="python")
+    json_value = identified.model_dump(mode="json")
     semantic_value = _semantic_budget_identity_value(python_value, json_value)
     digest = sha256(canonical_durable_json_bytes(semantic_value, "budget_limit")).hexdigest()
     return digest, configured

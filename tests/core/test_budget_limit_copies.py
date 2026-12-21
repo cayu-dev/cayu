@@ -69,23 +69,23 @@ def _unvalidated_twin(book: PriceBook, corruption: str) -> PriceBook:
 def test_cached_definition_digest_matches_the_computed_one(pricing) -> None:
     limit = BudgetLimit.usd(Decimal("5"), pricing=pricing)
 
-    first = _budget_limit_definition_digest(limit)
+    first = _budget_limit_definition_digest(limit, namespace="request")
 
-    assert first == _computed_budget_limit_definition_digest(limit)[0]
-    assert _budget_limit_definition_digest(limit) == first
+    assert first == _computed_budget_limit_definition_digest(limit, bundled_by_name=False)[0]
+    assert _budget_limit_definition_digest(limit, namespace="request") == first
     respelled = BudgetLimit.usd(Decimal("5.000"), pricing=pricing)
-    assert _budget_limit_definition_digest(respelled) == first
+    assert _budget_limit_definition_digest(respelled, namespace="request") == first
 
 
 def test_a_limit_changed_after_its_digest_was_cached_gets_its_own_digest() -> None:
     limit = BudgetLimit.usd(Decimal("5"), pricing=_small_book())
-    before = _budget_limit_definition_digest(limit)
+    before = _budget_limit_definition_digest(limit, namespace="request")
 
     limit.pricing.price_book_version = "copies-2"
 
-    after = _budget_limit_definition_digest(limit)
+    after = _budget_limit_definition_digest(limit, namespace="request")
     assert after != before
-    assert after == _computed_budget_limit_definition_digest(limit)[0]
+    assert after == _computed_budget_limit_definition_digest(limit, bundled_by_name=False)[0]
 
 
 def test_an_effective_limit_with_a_corrupted_price_book_is_still_rejected() -> None:

@@ -5125,7 +5125,7 @@ baseline but cannot be rewritten in place as governed egress profiles.
 | `live_state_projection` | Configured live-state inputs that can enter model context | Reject as authority-changing. The current absence is represented explicitly as `none`, never inferred from an omitted component. |
 | `provider_adapter` | The selected provider adapter's bounded built-in behavior or application-declared identity | Reject as authority-changing; custom adapters without an identity are `process_local`. |
 | `provider_request_policy` | Effective provider-visible request controls and thinking configuration | Reject as authority-changing. Safe controls are structural; private controls use a process-scoped keyed commitment and are not cross-process comparable. |
-| `application_budget_policy` | Content-bound identities of application-wide budget limits | Reject as authority-changing. |
+| `application_budget_policy` | Content-bound identities of application-wide budget limits. Prices that come from the bundled price book count as that book, whatever edition the release ships | Reject as authority-changing. |
 | `invocation_budget_policy` | Content-bound identities of request/run budget limits | Reject as authority-changing. |
 | `structured_output` | Strategy, retry controls, and schema identity governing structured output | Reject as authority-changing. |
 | `finalization` | Step limits, retry/final-output controls, and terminal model-loop semantics | Reject as authority-changing. |

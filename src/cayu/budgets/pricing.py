@@ -13,6 +13,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     StrictBool,
     StrictInt,
     field_serializer,
@@ -489,6 +490,13 @@ def _pricing_context_selectors_overlap(
     )
 
 
+def price_entry(price: ModelPrice) -> tuple[str, str, object]:
+    """What ``PriceBook.with_prices`` replaces a price by: provider, model and context."""
+
+    context = None if price.pricing_context is None else price.pricing_context.storage_key()
+    return _normalize_provider(price.provider_name), price.model, context
+
+
 class PriceBook(BaseModel):
     """A versioned collection of application-owned commercial model prices."""
 
@@ -499,6 +507,15 @@ class PriceBook(BaseModel):
     prices: tuple[ModelPrice, ...] = Field(min_length=1)
     contextual_pricing_requirements: tuple[ContextualPricingRequirement, ...] = ()
     resource_mappings: tuple[PricingResourceMapping, ...] = ()
+    #: How many of the last prices were put on top of Cayu's bundled book, or ``None``
+    #: for a book that wasn't built on it in this process. It is where the book came
+    #: from, not part of its value: it is never serialized and ``==`` ignores it.
+    _own_prices: int | None = PrivateAttr(default=None)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return NotImplemented
+        return self.__dict__ == other.__dict__
 
     @field_validator("price_book_version", "generated_at")
     @classmethod
@@ -578,18 +595,14 @@ class PriceBook(BaseModel):
         aliases or prefixes collide with another entry is rejected.
         """
 
-        def identity(price: ModelPrice) -> tuple[str, str, object]:
-            context = None if price.pricing_context is None else price.pricing_context.storage_key()
-            return (_normalize_provider(price.provider_name), price.model, context)
-
         for price in prices:
             if type(price) is not ModelPrice:
                 raise TypeError("with_prices accepts ModelPrice values.")
-        overrides = {identity(price): price for price in prices}
+        overrides = {price_entry(price): price for price in prices}
         if len(overrides) != len(prices):
             raise ValueError("with_prices received the same model price more than once.")
-        kept = tuple(price for price in self.prices if identity(price) not in overrides)
-        return PriceBook(
+        kept = tuple(price for price in self.prices if price_entry(price) not in overrides)
+        book = PriceBook(
             price_book_version=(
                 f"{self.price_book_version}+application"
                 if price_book_version is None
@@ -600,6 +613,12 @@ class PriceBook(BaseModel):
             contextual_pricing_requirements=self.contextual_pricing_requirements,
             resource_mappings=self.resource_mappings,
         )
+        if self._own_prices is not None:
+            own = self.prices[len(self.prices) - self._own_prices :]
+            book._own_prices = len(prices) + sum(
+                price_entry(price) not in overrides for price in own
+            )
+        return book
 
     def with_fallback(
         self,
@@ -652,7 +671,7 @@ class PriceBook(BaseModel):
             (_normalize_provider(mapping.provider_name), mapping.resource_id)
             for mapping in self.resource_mappings
         }
-        return PriceBook(
+        book = PriceBook(
             price_book_version=(
                 f"{self.price_book_version}+{fallback.price_book_version}"
                 if price_book_version is None
@@ -684,6 +703,9 @@ class PriceBook(BaseModel):
                 ),
             ),
         )
+        if self._own_prices is not None:
+            book._own_prices = self._own_prices + len(added)
+        return book
 
     def input_token_tier_boundaries(self) -> tuple[int, ...]:
         """Input-token counts at which any price in this book changes tier.
@@ -1004,7 +1026,9 @@ def _external_tool_dispatch_price() -> ModelPrice:
 def default_price_book() -> PriceBook:
     """Load Cayu's bundled, dated price book without network access."""
     resource = resources.files("cayu.data").joinpath("default_price_book.json")
-    return PriceBook.model_validate_json(resource.read_text(encoding="utf-8"))
+    book = PriceBook.model_validate_json(resource.read_text(encoding="utf-8"))
+    book._own_prices = 0
+    return book
 
 
 class CostLineItem(BaseModel):
@@ -1281,7 +1305,7 @@ class CausalBudgetCostSummary(BaseModel):
 def copy_price_book(price_book: PriceBook) -> PriceBook:
     if type(price_book) is not PriceBook:
         raise TypeError("price_book must be a PriceBook instance.")
-    return PriceBook(
+    copied = PriceBook(
         price_book_version=price_book.price_book_version,
         generated_at=price_book.generated_at,
         prices=tuple(price.model_copy(deep=True) for price in price_book.prices),
@@ -1293,6 +1317,8 @@ def copy_price_book(price_book: PriceBook) -> PriceBook:
             mapping.model_copy(deep=True) for mapping in price_book.resource_mappings
         ),
     )
+    copied._own_prices = price_book._own_prices
+    return copied
 
 
 def estimate_session_cost(

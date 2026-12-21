@@ -425,6 +425,11 @@ priced either, so the cap stops the session after it. The stop message names
 which cause applies. Other scopes: `"run"`, `"agent"` (key = agent name), `"causal"` (key = causal budget id, which
 defaults to the root session id and is shared by its subagents) and `"app"`;
 the last three can also go in `CayuApp(budget_policy=BudgetPolicy(limits=...))`.
+A policy limit on the bundled prices, also with `with_prices(...)` on top, stays the
+same budget when a Cayu release refreshes them: sessions keep resuming and what is
+reserved keeps counting, at the new prices. Changing your own prices makes it another
+budget. To pin all prices, save the book with `dump_price_book` and load it with
+`load_price_book`: a loaded book is your own.
 `window=BudgetWindow.rolling(seconds=3600)` or
 `BudgetWindow.calendar(period="day")` limits the spend counted; the default is
 all time. `action="notify"` only emits `budget.limit_reached`.
