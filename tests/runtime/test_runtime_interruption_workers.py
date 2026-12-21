@@ -647,9 +647,8 @@ def test_interruption_cascade_status_prefers_cleared_durable_marker_over_stale_d
 
 def test_background_interruption_heartbeat_retries_transient_store_error(monkeypatch):
     async def run():
-        monkeypatch.setattr(
-            interruption_coordinator_module, "_BACKGROUND_INTERRUPTION_LEASE_SECONDS", 0.1
-        )
+        # The lease keeps its default: a short one ends the claim whenever the
+        # event loop stalls for longer, which says nothing about retries.
         monkeypatch.setattr(
             interruption_coordinator_module, "_BACKGROUND_INTERRUPTION_HEARTBEAT_SECONDS", 0.01
         )
@@ -686,7 +685,7 @@ def test_background_interruption_heartbeat_retries_transient_store_error(monkeyp
         renewal_succeeded = asyncio.Event()
 
         async def interrupt_after_renewal(request):
-            await asyncio.wait_for(renewal_succeeded.wait(), timeout=1)
+            await asyncio.wait_for(renewal_succeeded.wait(), timeout=10)
             await store.update_status(request.session_id, SessionStatus.INTERRUPTED)
             yield Event(
                 type=EventType.SESSION_INTERRUPTED,
@@ -728,7 +727,7 @@ def test_background_interruption_heartbeat_retries_transient_store_error(monkeyp
                 "interruption_type": "operator_requested",
             },
         )
-        drained = await app.drain_background_interruptions(timeout_s=1)
+        drained = await app.drain_background_interruptions(timeout_s=10)
         return drained, renew_attempts, await store.load_checkpoint(parent_id)
 
     drained, renew_attempts, checkpoint = asyncio.run(run())
