@@ -13,6 +13,7 @@ from cayu.connectors.slack.posts import (
 from cayu.connectors.slack.posts import PostedOnce as PostedOnce
 from cayu.connectors.slack.posts import PostedThread as PostedThread
 from cayu.connectors.slack.posts import PostOutcome as PostOutcome
+from cayu.connectors.slack.posts import SlackDeadlineReached as SlackDeadlineReached
 from cayu.connectors.slack.posts import SlackPost as SlackPost
 from cayu.connectors.slack.posts import SlackPostUnknown as SlackPostUnknown
 from cayu.connectors.slack.posts import find_post as find_post

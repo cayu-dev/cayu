@@ -14,6 +14,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "PostedOnce": ("cayu.connectors.slack.posts", "PostedOnce"),
     "PostedThread": ("cayu.connectors.slack.posts", "PostedThread"),
     "SlackClient": ("cayu.connectors.slack.client", "SlackClient"),
+    "SlackDeadlineReached": ("cayu.connectors.slack.posts", "SlackDeadlineReached"),
     "SlackError": ("cayu.connectors.slack.toolkit", "SlackError"),
     "SlackLookupIncomplete": ("cayu.connectors.slack._reconciler", "SlackLookupIncomplete"),
     "SlackPost": ("cayu.connectors.slack.posts", "SlackPost"),

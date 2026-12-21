@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -136,11 +136,20 @@ class PostMessageReconciler:
 class _Lookup:
     """One lookup: every page of every member channel and thread, newest first, waiting out
     Slack's rate limits while the runtime's wait for it lasts. One ``started`` at None is an
-    application's own, which no runtime waits for and no receipt settles."""
+    application's own, which no runtime waits for and no receipt settles; it waits with
+    ``wait``, given the seconds and the error that named them, which may raise instead."""
 
-    def __init__(self, client: ConnectionClient | None, slot: str, started: float | None) -> None:
+    def __init__(
+        self,
+        client: ConnectionClient | None,
+        slot: str,
+        started: float | None,
+        *,
+        wait: Callable[[float, SlackError], Awaitable[None]] | None = None,
+    ) -> None:
         self._client = client
         self._slot = slot
+        self._wait = wait
         self._deadline = math.inf if started is None else started + LOOKUP_TIMEOUT_SECONDS
         self._or_else = "." if started is None else ", or submit a receipt naming the message."
 
@@ -289,6 +298,9 @@ class _Lookup:
                         f"may be there; fix that and look it up again{self._or_else}",
                         error,
                     ) from None
+                if self._wait is not None and isinstance(delay, int | float):
+                    await self._wait(delay, error)
+                    continue
                 if not isinstance(delay, int | float) or loop.time() + delay >= self._deadline:
                     raise SlackLookupIncomplete(
                         f"Slack rate-limited reading {what}"

@@ -4,7 +4,8 @@
 real ``SlackClient`` (and the Slack tools) against Slack-shaped answers: ``ok`` and the method's
 fields, or ``ok: false`` with Slack's ``error``. Channels and their messages are plain objects a
 test sets up and may change; every call is recorded in ``requests``, and every message posted in
-``posts``.
+``posts``. Its ``client()`` waits no real time: each wait the post helpers make is kept in
+``waits`` and moves the fake's time (``now()``) on instead.
 
 It answers ``auth.test``, ``chat.postMessage``, ``chat.update``, ``conversations.history`` and
 ``conversations.replies``, and ``chat.delete`` for a message without replies. Any
@@ -23,6 +24,7 @@ import json
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -146,7 +148,7 @@ class _Fault:
 class FakeSlack:
     """Slack in memory, behind a connection slot: give it where a ``ConnectionClient`` goes, or
     take ``client()``. Posts are by the bot ``bot_id`` and its user ``user_id``; a message's
-    ``ts`` is ``clock``'s second and a sequence number, so each is later than the last."""
+    ``ts`` is ``now()``'s second and a sequence number, so each is later than the last."""
 
     def __init__(
         self,
@@ -170,15 +172,27 @@ class FakeSlack:
         #: ``NotImplementedError``. An application may catch that, so a test asserts this is
         #: empty.
         self.unanswered: list[Call] = []
+        #: The seconds of each wait ``client()``'s callers made, oldest first, none of it waited.
+        self.waits: list[float] = []
+        #: The seconds waited in all, kept apart from ``waits`` so clearing that keeps the time.
+        self._waited = 0.0
         self._sequence = itertools.count(1)
         self._channel_ids = itertools.count(1)
         self._last = Decimal(0)
         self._faults: list[_Fault] = []
 
     def client(self) -> SlackClient:
-        """A ``SlackClient`` on this fake; ``SlackClient(fake)`` is the same."""
+        """A ``SlackClient`` on this fake that waits no real time: a wait (a rate limit's
+        ``Retry-After``, the second between a thread's posts) is kept in ``waits`` and moves
+        ``now()`` on. ``SlackClient(fake)`` waits as against Slack."""
 
-        return SlackClient(self, self.slot)
+        return SlackClient(self, self.slot, clock=self.now, sleep=self._skip)
+
+    def now(self) -> datetime:
+        """The fake's time: ``clock``, moved on by every wait ``client()``'s callers made, also
+        those since cleared from ``waits``."""
+
+        return datetime.fromtimestamp(self._seconds(), UTC)
 
     # ---------------------------------------------------------------- state
 
@@ -338,8 +352,15 @@ class FakeSlack:
             found = self._named(ref.removeprefix("#"))
         return found
 
+    async def _skip(self, seconds: float) -> None:
+        self.waits.append(seconds)
+        self._waited += seconds
+
+    def _seconds(self) -> float:
+        return self.clock() + self._waited
+
     def _next_ts(self) -> str:
-        second = max(int(self.clock()), int(self._last))
+        second = max(int(self._seconds()), int(self._last))
         ts = f"{second}.{next(self._sequence):06d}"
         while _ts_key(ts) <= self._last:
             second += 1

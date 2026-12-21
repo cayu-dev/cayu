@@ -953,6 +953,7 @@
           "PostOutcome",
           "PostedOnce",
           "PostedThread",
+          "SlackDeadlineReached",
           "SlackPost",
           "SlackPostUnknown",
           "find_post",

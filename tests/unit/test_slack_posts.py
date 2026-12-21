@@ -4,15 +4,13 @@ brought up to date, and what a lost answer leaves."""
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
 from cayu.connections import ConnectionCallError, ConnectionResponse
 from cayu.connectors import slack
-from cayu.connectors.slack import _reconciler as reconciler_module
-from cayu.connectors.slack import posts as posts_module
 from cayu.connectors.slack.testing import FakeSlack
 from cayu.connectors.slack.toolkit import call_metadata
 from cayu.tasks import TASK_STEP_NOT_DONE, InMemoryTaskStepStore, TaskStepUnresolved, task_steps
@@ -20,19 +18,6 @@ from cayu.tasks import TASK_STEP_NOT_DONE, InMemoryTaskStepStore, TaskStepUnreso
 run = asyncio.run
 KEY = "acme-digest/2026-12-19"
 OLD = datetime(2020, 1, 1, tzinfo=UTC)
-
-
-@pytest.fixture(autouse=True)
-def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """The writes' waits, recorded and skipped."""
-
-    waited: list[float] = []
-
-    async def skip(seconds: float) -> None:
-        waited.append(seconds)
-
-    monkeypatch.setattr(posts_module, "_sleep", skip)
-    return waited
 
 
 class _Losing(FakeSlack):
@@ -267,25 +252,23 @@ def test_a_refused_post_is_raised_as_it_is() -> None:
     assert not isinstance(refused.value, slack.SlackPostUnknown)
 
 
-def test_rate_limits_are_waited_out(waits: list[float], monkeypatch: pytest.MonkeyPatch) -> None:
-    reads: list[float] = []
+LIMITED = {"error": "ratelimited", "status": 429}
 
-    async def skip(seconds: float) -> None:
-        reads.append(seconds)
 
-    monkeypatch.setattr(reconciler_module.asyncio, "sleep", skip)
+def test_rate_limits_are_waited_out() -> None:
     fake, channel, client = _setup()
-    limited = {"error": "ratelimited", "status": 429}
+    started = fake.now()
     # Longer than any wait the runtime's own reconciler would give it.
-    fake.fail("conversations.history", headers={"retry-after": "900"}, **limited)
-    fake.fail("chat.postMessage", headers={"retry-after": "30"}, **limited)
+    fake.fail("conversations.history", headers={"retry-after": "900"}, **LIMITED)
+    fake.fail("chat.postMessage", headers={"retry-after": "30"}, **LIMITED)
 
     assert run(slack.post_once(client, channel, "Digest", key=KEY)).outcome == "created"
-    assert reads == [900.0]
-    assert waits == [30.0, 1.0]
+    # The read's wait, the post's, and the second between the post's two tries.
+    assert fake.waits == [900.0, 30.0, 1.0]
+    assert fake.now() - started >= timedelta(seconds=931)
     assert len(fake.posts) == 1
 
-    fake.fail("chat.postMessage", **limited)
+    fake.fail("chat.postMessage", **LIMITED)
     with pytest.raises(slack.SlackError) as unnamed:
         run(slack.post_once(client, channel, "Other", key="other"))
     assert unnamed.value.code == "too_many_calls"
@@ -345,7 +328,7 @@ def _thread(client: slack.SlackClient, channel: str, *texts: str, **settings: An
     return run(slack.post_thread_once(client, channel, text, replies, key=KEY, **settings))
 
 
-def test_a_thread_is_posted_once_a_second_apart(waits: list[float]) -> None:
+def test_a_thread_is_posted_once_a_second_apart() -> None:
     fake, channel, client = _setup()
 
     posted = _thread(client, channel, "Day", "one", "two", mrkdwn=True)
@@ -353,7 +336,7 @@ def test_a_thread_is_posted_once_a_second_apart(waits: list[float]) -> None:
     assert posted.message.outcome == "created"
     assert [reply.outcome for reply in posted.replies] == ["created", "created"]
     assert {reply.thread_ts for reply in posted.replies} == {posted.message.ts}
-    assert waits == [1.0, 1.0]
+    assert fake.waits == [1.0, 1.0]
     assert [post.arguments["mrkdwn"] for post in fake.posts] == [True] * 3
     again = _thread(client, channel, "Day", "one", "two", mrkdwn=True)
     assert [again.message.ts, *(reply.ts for reply in again.replies)] == [
@@ -437,3 +420,119 @@ def test_a_thread_refuses_a_bad_reply_before_posting_anything() -> None:
     with pytest.raises(ValueError, match="nonblank"):
         _thread(client, channel, "Day", "one", " ")
     assert fake.requests == []
+
+
+# ---------------------------------------------------------------------- waits
+
+
+def test_a_wait_past_the_deadline_stops_before_the_write() -> None:
+    fake, channel, client = _setup()
+    deadline = fake.now() + timedelta(seconds=60)
+    fake.fail("chat.postMessage", headers={"retry-after": "120"}, **LIMITED)
+
+    with pytest.raises(slack.SlackDeadlineReached) as stopped:
+        run(slack.post_once(client, channel, "Digest", key=KEY, deadline=deadline))
+    assert stopped.value.wait == 120 and stopped.value.deadline == deadline
+    assert stopped.value.error is not None and stopped.value.error.code == "too_many_calls"
+    assert not fake.posts and not fake.waits
+    # Called again once Slack allows it, it looks first and posts.
+    assert run(slack.post_once(client, channel, "Digest", key=KEY)).outcome == "created"
+
+
+def test_a_wait_within_the_deadline_is_waited() -> None:
+    fake, channel, client = _setup()
+    deadline = fake.now() + timedelta(seconds=60)
+    fake.fail("conversations.history", headers={"retry-after": "20"}, **LIMITED)
+    fake.fail("chat.postMessage", headers={"retry-after": "30"}, **LIMITED)
+
+    posted = run(slack.post_once(client, channel, "Digest", key=KEY, deadline=deadline))
+
+    assert posted.outcome == "created" and fake.waits == [20.0, 30.0, 1.0]
+
+
+def test_a_lookup_past_the_deadline_raises_and_reads_no_further() -> None:
+    fake, channel, client = _setup()
+    run(slack.post_once(client, channel, "Digest", key=KEY))
+    fake.fail("conversations.history", headers={"retry-after": "900"}, **LIMITED)
+    deadline = fake.now() + timedelta(minutes=5)
+
+    with pytest.raises(slack.SlackDeadlineReached):
+        run(slack.find_post(client, channel, KEY, deadline=deadline))
+    assert run(slack.find_post(client, channel, KEY)) is not None
+
+
+def test_a_thread_stops_at_the_deadline_and_the_next_call_finishes_it() -> None:
+    fake, channel, client = _setup()
+    # Each write is a second after the last, so the second reply's would end past this.
+    deadline = fake.now() + timedelta(seconds=1.5)
+
+    with pytest.raises(slack.SlackDeadlineReached) as stopped:
+        _thread(client, channel, "Day", "one", "two", deadline=deadline)
+    assert stopped.value.error is None and stopped.value.wait == 1.0
+    assert _texts(fake, channel) == ["Day", "one"]
+
+    finished = _thread(client, channel, "Day", "one", "two")
+    assert [reply.outcome for reply in finished.replies] == ["found", "created"]
+    assert _texts(fake, channel) == ["Day", "one", "two"]
+
+
+def test_a_deadline_is_an_aware_time() -> None:
+    fake, channel, client = _setup()
+    with pytest.raises(ValueError, match="timezone-aware"):
+        run(slack.post_once(client, channel, "Digest", key=KEY, deadline=datetime(2030, 1, 1)))
+    assert not fake.requests
+
+
+def test_a_lost_answer_whose_second_look_reaches_the_deadline_is_unknown() -> None:
+    class _LosingThenLimited(_Losing):
+        async def request(self, slot: str, method: str, path: str, **sent: Any) -> Any:
+            try:
+                return await super().request(slot, method, path, **sent)
+            except ConnectionCallError:
+                # The look for the lost post is rate-limited past the deadline.
+                self.fail("conversations.history", headers={"retry-after": "120"}, **LIMITED)
+                raise
+
+    fake, channel, client = _setup(_LosingThenLimited())
+    deadline = fake.now() + timedelta(seconds=60)
+
+    with pytest.raises(slack.SlackPostUnknown):
+        run(slack.post_once(client, channel, "Digest", key=KEY, deadline=deadline))
+    assert len(fake.posts) == 1
+    # It did land, so the next call finds it rather than posting again.
+    assert run(slack.post_once(client, channel, "Digest", key=KEY)).outcome == "found"
+
+
+def test_clearing_the_fakes_waits_keeps_its_time() -> None:
+    fake, channel, client = _setup()
+    deadline = fake.now() + timedelta(seconds=15)
+    fake.fail("conversations.history", headers={"retry-after": "10"}, **LIMITED)
+    run(slack.find_post(client, channel, KEY, deadline=deadline))
+    fake.waits.clear()
+
+    fake.fail("conversations.history", headers={"retry-after": "10"}, **LIMITED)
+    with pytest.raises(slack.SlackDeadlineReached):
+        run(slack.find_post(client, channel, KEY, deadline=deadline))
+    assert not fake.waits
+
+
+def test_a_slack_client_waits_with_the_sleep_and_clock_it_is_given() -> None:
+    fake = FakeSlack()
+    channel = fake.add_channel("digests", "C0DIGESTS").id
+    slept: list[float] = []
+    now = datetime(2030, 1, 1, tzinfo=UTC)
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    client = slack.SlackClient(fake, clock=lambda: now, sleep=sleep)
+    fake.fail("chat.postMessage", headers={"retry-after": "5"}, **LIMITED)
+    run(slack.post_once(client, channel, "Digest", key=KEY, deadline=now + timedelta(seconds=5)))
+    assert slept == [5.0, 1.0] and not fake.waits
+    fake.fail("chat.postMessage", headers={"retry-after": "6"}, **LIMITED)
+    with pytest.raises(slack.SlackDeadlineReached):
+        run(
+            slack.post_once(
+                client, channel, "Other", key="other", deadline=now + timedelta(seconds=5)
+            )
+        )

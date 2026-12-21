@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from datetime import datetime
 from typing import Any
 
+from cayu._clock import utc_clock
 from cayu.connections import CloudConnectionBroker, ConnectionClient
 from cayu.connectors.slack.toolkit import DEFAULT_SLOT, call, delete_body, post_body
 
@@ -23,17 +26,33 @@ class SlackClient:
     ``call(method, query=..., body=...)`` answers any Web API method; ``post_message`` posts,
     and ``delete_message`` deletes a message the slot's bot posted.
     On Cayu Cloud the broker attaches the bot token and checks each method against the
-    binding's scopes; off it, give ``connections_from_environment()``."""
+    binding's scopes; off it, give ``connections_from_environment()``.
 
-    def __init__(self, client: ConnectionClient | None = None, slot: str = DEFAULT_SLOT) -> None:
+    ``clock`` (aware times, default: the system's) and ``sleep`` (default: ``asyncio.sleep``)
+    are what ``post_once``, ``post_thread_once`` and ``find_post`` read the time with and wait
+    with, for Slack's rate limits and a ``deadline``: a test gives its own, or takes
+    ``FakeSlack.client()``, which waits no real time."""
+
+    def __init__(
+        self,
+        client: ConnectionClient | None = None,
+        slot: str = DEFAULT_SLOT,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        sleep: Callable[[float], Awaitable[object]] | None = None,
+    ) -> None:
         resolved = client if client is not None else CloudConnectionBroker.from_environment()
         if resolved is None:
             raise ValueError(
                 "This process has no connection client: outside Cayu Cloud, give one, such as "
                 "slack.connections_from_environment()."
             )
+        if sleep is not None and not callable(sleep):
+            raise TypeError("sleep, when given, is an async function taking seconds.")
         self._client = resolved
         self._slot = slot
+        self._clock = utc_clock(clock)
+        self._sleep = asyncio.sleep if sleep is None else sleep
 
     def __repr__(self) -> str:
         return f"SlackClient(slot={self._slot!r})"

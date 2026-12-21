@@ -314,10 +314,19 @@ posted = await slack.post_thread_once(
   `chat:write` and `channels:history`.
 - **What a lookup costs.** It reads back to the post it finds, and all of the history when there
   is none. `since=` reads only what Slack stamped after that time: use it when the post can't be
-  older, as for a key naming its own day, and leave room for the two clocks to differ. Rate limits
-  are waited out for as long as Slack says; `asyncio.timeout` bounds the whole call. A lookup that
+  older, as for a key naming its own day, and leave room for the two clocks to differ. A lookup that
   couldn't read everything raises `SlackLookupIncomplete`, with the `SlackError` in `error`, and
   nothing is posted.
+- **Rate limits and a deadline.** Each call waits out Slack's rate limits for as long as its
+  `Retry-After` says, in reads and writes, and keeps a thread's writes a second apart, as Slack
+  asks. Give `deadline=` (an aware time, such as when the next run is due) and a wait that would
+  end past it raises `slack.SlackDeadlineReached` instead: the read or write it held back wasn't
+  sent, `wait` says how long Slack asked for, and `error` is the rate limit's `SlackError` (None
+  for the second between posts). What was written before stays, and calling again goes on from
+  there. A post whose answer was lost and whose second look reaches the deadline is still
+  `SlackPostUnknown`, as it may be there. The deadline bounds the waits, not a slow request:
+  `asyncio.timeout` bounds the whole call. The waits use the client's
+  `SlackClient(..., clock=, sleep=)`, by default the system's clock and `asyncio.sleep`.
 - **Bringing a post up to date.** `post_once` leaves a post it finds (`found`, with `current` false
   when it shows other content) unless `update=True` edits it in place (`updated`).
   `post_thread_once` always does: it edits the message and each reply that differ, by their place
@@ -414,6 +423,11 @@ assert not fake.unanswered
 - **Recording.** `requests` holds every `Call`, with its `api_method`, query, headers, body and
   `arguments`; `posts` every `Post` made, with its channel ID, `ts`, text, thread and the
   arguments sent.
+- **No real waits.** `fake.client()` waits no real time: each wait the post helpers make (a rate
+  limit's `Retry-After`, the second between a thread's posts) is kept in `waits` and moves the
+  fake's time, `now()`, on by it, so a test of a `deadline` sets it from `fake.now()`. New
+  messages' `ts` follow `now()`, and clearing `waits` doesn't move it back. `SlackClient(fake)`
+  waits as against Slack, unless given its own `clock=` and `sleep=`.
 
 ## Snowflake statements
 

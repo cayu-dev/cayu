@@ -4,16 +4,16 @@ bot posted, and brought up to date in place."""
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
+from cayu._clock import normalize_utc_datetime
 from cayu._validation import thaw_json_value
 from cayu.connectors.slack._reconciler import (
     _CONVERSATION_ID,
@@ -34,7 +34,6 @@ _WRITE_SPACING_SECONDS = 1.0
 #: in its thread (0: the message itself, or a post made on its own).
 _EVENT_TYPE = "cayu_post_once"
 _KEY_NAMESPACE = b"cayu.connectors.slack.post_once:"
-_sleep = asyncio.sleep
 
 
 class PostOutcome(StrEnum):
@@ -83,6 +82,24 @@ class SlackPostUnknown(SlackError):
     first, and posts when it still isn't there."""
 
 
+class SlackDeadlineReached(RuntimeError):
+    """A wait for Slack's rate limits that would have ended past the call's ``deadline``, so the
+    call stopped before what it was waiting to send: that post, edit or read wasn't made.
+    ``wait`` is the seconds it would have waited, and ``error`` the ``SlackError`` that named
+    them (Slack's ``Retry-After``), or None for the second Slack asks between a channel's
+    posts. What was written before stays; calling again goes on from there."""
+
+    def __init__(self, deadline: datetime, wait: float, error: SlackError | None) -> None:
+        reason = "Slack rate-limited a call" if error is not None else "Slack asks for a second"
+        super().__init__(
+            f"{reason}, a wait of {wait:g} seconds that ends past the deadline "
+            f"{deadline.isoformat()}; nothing more was sent."
+        )
+        self.deadline = deadline
+        self.wait = wait
+        self.error = error
+
+
 async def find_post(
     slack: SlackClient,
     channel: str,
@@ -90,20 +107,22 @@ async def find_post(
     *,
     thread_ts: str | None = None,
     since: datetime | None = None,
+    deadline: datetime | None = None,
 ) -> SlackPost | None:
     """The message ``post_once`` posted for ``key`` in ``channel`` (its ID), or in ``thread_ts``'s
     thread; None when everything was read and it isn't there.
 
     None says Slack doesn't show the message, never that it wasn't posted: a post still on its
     way, or one since deleted, isn't there either. A lookup that couldn't read everything raises
-    ``SlackLookupIncomplete`` instead. Rate limits are waited out for as long as Slack says; put
-    the call under ``asyncio.timeout`` to bound it.
+    ``SlackLookupIncomplete`` instead. Rate limits are waited out for as long as Slack says, or
+    with ``deadline`` (an aware time) until a wait would end past it, which raises
+    ``SlackDeadlineReached``. The waits and the time are the client's ``sleep`` and ``clock``.
 
     ``since`` reads only messages Slack stamped after it, by Slack's own clock, so a channel's
     whole history isn't read: it is safe only when the post can't be older.
     """
 
-    place = _Place(slack, channel, key, thread_ts)
+    place = _Place(slack, channel, key, thread_ts, waits=_Waits(slack, deadline))
     found, _ = await place.find(since=_ts(since))
     return found
 
@@ -117,6 +136,7 @@ async def post_once(
     thread_ts: str | None = None,
     update: bool = False,
     since: datetime | None = None,
+    deadline: datetime | None = None,
     blocks: Iterable[Mapping[str, Any]] | None = None,
     mrkdwn: bool | None = None,
     unfurl_links: bool | None = None,
@@ -129,6 +149,9 @@ async def post_once(
     was last written (``UPDATED``); else it is posted (``CREATED``). Slack's edit takes only the
     text and the blocks: ``mrkdwn``, ``unfurl_links`` and ``unfurl_media`` go on a new post.
 
+    Rate limits are waited out as Slack says; with ``deadline``, a wait that would end past it
+    raises ``SlackDeadlineReached`` instead, and the call it held back isn't sent.
+
     A post whose answer was lost is looked for again and never resent: when it isn't there,
     ``SlackPostUnknown`` is raised. Calling again after it, or after a process that stopped
     mid-post, looks first and posts when nothing is found; Slack can't prove a message was never
@@ -140,7 +163,7 @@ async def post_once(
     the same bot, so start it with the application's name. Slack holds only a digest of it.
     """
 
-    place = _Place(slack, channel, key, thread_ts)
+    place = _Place(slack, channel, key, thread_ts, waits=_Waits(slack, deadline))
     content = _content(text, blocks)
     found, newest = await place.find(since=_ts(since))
     options = {"mrkdwn": mrkdwn, "unfurl_links": unfurl_links, "unfurl_media": unfurl_media}
@@ -156,6 +179,7 @@ async def post_thread_once(
     key: str,
     retired_text: str | None = None,
     since: datetime | None = None,
+    deadline: datetime | None = None,
     mrkdwn: bool | None = None,
     unfurl_links: bool | None = None,
     unfurl_media: bool | None = None,
@@ -169,15 +193,17 @@ async def post_thread_once(
     reply an earlier call posted beyond ``replies`` is edited to ``retired_text`` when given and
     always listed in ``extra``: nothing is deleted, as a slot may allow edits and not deletions.
 
-    Writes are a second apart, as Slack asks, and wait out its rate limits. A failure raises and
-    leaves what was written; call again to go on from there.
+    Writes are a second apart, as Slack asks, and wait out its rate limits; with ``deadline``, a
+    wait that would end past it raises ``SlackDeadlineReached``. A failure raises and leaves
+    what was written; call again to go on from there.
     """
 
     if isinstance(replies, str):
         raise TypeError("replies is a sequence of texts, not one text.")
     contents = [_content(reply, None) for reply in replies]
     retired = None if retired_text is None else _content(retired_text, None)
-    place = _Place(slack, channel, key, None)
+    waits = _Waits(slack, deadline)
+    place = _Place(slack, channel, key, None, waits=waits)
     content = _content(text, None)
     found, newest = await place.find(since=_ts(since))
     options = {"mrkdwn": mrkdwn, "unfurl_links": unfurl_links, "unfurl_media": unfurl_media}
@@ -185,9 +211,11 @@ async def post_thread_once(
     last_reply = None
     if found is not None:
         # Read before the first write, so a thread that can't be read changes nothing.
-        posted, last_reply = await _Place(slack, channel, key, found.ts, bot=place.bot).parts()
+        posted, last_reply = await _Place(
+            slack, channel, key, found.ts, waits=waits, bot=place.bot
+        ).parts()
     message = await place.settle(found, content, newest, update=True, options=options)
-    thread = _Place(slack, channel, key, message.ts, bot=place.bot, wrote=place.wrote)
+    thread = _Place(slack, channel, key, message.ts, waits=waits, bot=place.bot, wrote=place.wrote)
     newest = last_reply or message.ts
     settled = [
         await thread.settle(
@@ -207,6 +235,23 @@ async def post_thread_once(
                 await thread.settle(beyond, retired, newest, update=True, options={}, part=part)
             )
     return PostedThread(message, tuple(settled), tuple(extra))
+
+
+class _Waits:
+    """One call's waits, with the client's ``sleep`` and ``clock``: each refused when it would
+    end past ``deadline``."""
+
+    def __init__(self, slack: SlackClient, deadline: datetime | None) -> None:
+        self._sleep = slack._sleep
+        self._clock = slack._clock
+        self._deadline = None if deadline is None else normalize_utc_datetime(deadline, "deadline")
+
+    async def wait(self, seconds: float, error: SlackError | None) -> None:
+        if self._deadline is not None and self._clock() + timedelta(seconds=seconds) > (
+            self._deadline
+        ):
+            raise SlackDeadlineReached(self._deadline, seconds, error)
+        await self._sleep(seconds)
 
 
 @dataclass(frozen=True)
@@ -242,6 +287,7 @@ class _Place:
         key: str,
         thread_ts: str | None,
         *,
+        waits: _Waits,
         bot: tuple[str, str] | None = None,
         wrote: bool = False,
     ) -> None:
@@ -254,7 +300,8 @@ class _Place:
         if thread_ts is not None and (not isinstance(thread_ts, str) or not thread_ts.strip()):
             raise ValueError("thread_ts, when given, is the ts of the thread's parent message.")
         self._slack = slack
-        self._lookup = _Lookup(slack._client, slack.slot, None)
+        self._waits = waits
+        self._lookup = _Lookup(slack._client, slack.slot, None, wait=waits.wait)
         self._channel = channel
         self._thread_ts = thread_ts
         self._key = hashlib.sha256(_KEY_NAMESPACE + key.encode()).hexdigest()
@@ -341,7 +388,7 @@ class _Place:
 
         try:
             landed, _ = await self.find(since=newest, part=part)
-        except SlackLookupIncomplete:
+        except (SlackLookupIncomplete, SlackDeadlineReached):
             landed = None
         if landed is None:
             raise SlackPostUnknown(error.result) from error
@@ -353,14 +400,14 @@ class _Place:
 
         while True:
             if self.wrote:
-                await _sleep(_WRITE_SPACING_SECONDS)
+                await self._waits.wait(_WRITE_SPACING_SECONDS, None)
             self.wrote = True
             try:
                 return await send()
             except SlackError as error:
                 if error.code != "too_many_calls" or error.ambiguous or error.retry_after is None:
                     raise
-                await _sleep(error.retry_after)
+                await self._waits.wait(error.retry_after, error)
 
     async def _who(self) -> None:
         if self.bot is None:
