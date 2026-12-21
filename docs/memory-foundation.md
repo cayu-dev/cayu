@@ -3277,6 +3277,17 @@ revision it returned as shown as a `preview`, as it always has. An application t
 shows knowledge records it with `record_knowledge_lookup(namespace, returned_ids,
 revisions=..., shown=[KnowledgeShown(entry_id, revision, "text")])`.
 
+A lookup also names the store it read, as `store_id`: the identity the store keeps in its
+database (`await store.read_store_identity()`, 32 hex digits). Another process that opens
+the same database reads the same identity, and the knowledge store and session store
+over one database share it; an in-memory store has one of its own for as
+long as it lives. So the same entry and revision in two stores are told apart, and a
+reader can check that the store in front of it is the one a revision came from. Cayu's
+knowledge tools and automatic recall name their store; an application tool passes
+`store=` the store it read (`record_knowledge_lookup(..., store=ctx.knowledge_store)`).
+A lookup without `store_id` read a store that has no identity (a custom store that doesn't
+implement `read_store_identity`), or was recorded before lookups named their store.
+
 A proposed correction is a pending entry, not current kept knowledge, so `RejectedWorkFlags`
 never flags it. Outcomes that count against it stay with it as evidence: `cayu knowledge
 outcomes list PROPOSAL_ID` shows the rejected work that used it to whoever reviews it, and

@@ -8,10 +8,16 @@ front of the model and how: an outcome of rejected work counts against them
 its lookup returns nothing and shows what it shows; a search shows what it returned,
 less what a check withheld; automatic recall's searches show nothing themselves, and
 what it admitted into the context is a lookup of its own.
+
+``store_id`` names the store a lookup read, by the identity the store keeps in its
+database (``KnowledgeStore.read_store_identity``), so a revision can be told apart from
+the same entry and revision in another store. A lookup without it read a store that has
+no identity, or was recorded before lookups named their store.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -58,6 +64,7 @@ async def record_knowledge_lookup(
     *,
     revisions: Sequence[int] | None = None,
     shown: Iterable[KnowledgeShown] | None = None,
+    store: object | None = None,
 ) -> None:
     """Record one lookup: what it returned and what it showed, never query or text.
 
@@ -67,13 +74,39 @@ async def record_knowledge_lookup(
     says it showed none. Left out, the lookup counts what it returned as shown as
     previews, as every lookup recorded before lookups said what they showed does.
     ``namespace`` is the searched namespace; a lookup that returned nothing may have none.
+    ``store`` is the store the lookup read: the lookup names it by its identity
+    (``store_id``). Left out, or a store with no identity, the lookup names no store.
     """
     observer = _LOOKUP_OBSERVER.get()
     if observer is None:
         return
     payload = knowledge_lookup_payload(namespace, entry_ids, revisions, shown)
     if payload["entry_ids"] or payload.get("shown_ids"):
+        store_id = await knowledge_store_identity(store)
+        if store_id is not None:
+            payload["store_id"] = store_id
         await observer(payload)
+
+
+_STORE_IDENTITY = re.compile(r"[0-9a-f]{32}")
+
+
+async def knowledge_store_identity(store: object) -> str | None:
+    """``store``'s identity (``KnowledgeStore.read_store_identity``), or ``None`` for a
+    store that has none or can't give it now."""
+
+    read = getattr(store, "read_store_identity", None)
+    if not callable(read):
+        return None
+    try:
+        identity = await read()
+    except Exception:
+        # No identity (NotImplementedError), or none to be had right now: the lookup is
+        # still recorded, naming no store, and the work that made it goes on.
+        return None
+    if type(identity) is not str or _STORE_IDENTITY.fullmatch(identity) is None:
+        raise ValueError("A knowledge store's identity must be 32 lowercase hex digits.")
+    return identity
 
 
 def knowledge_lookup_payload(
@@ -81,8 +114,12 @@ def knowledge_lookup_payload(
     entry_ids: Sequence[str],
     revisions: Sequence[int] | None,
     shown: Iterable[KnowledgeShown] | None = None,
+    *,
+    store_id: str | None = None,
 ) -> dict[str, object]:
-    """The ``knowledge.lookup`` payload: returned ids and revisions, and what was shown."""
+    """The ``knowledge.lookup`` payload: returned ids and revisions, and what was shown.
+
+    ``store_id`` is the identity of the store read (``knowledge_store_identity``)."""
 
     if revisions is not None and len(revisions) != len(entry_ids):
         raise ValueError("revisions must give one revision for each entry id.")
@@ -103,6 +140,10 @@ def knowledge_lookup_payload(
         payload["shown_ids"] = [item.entry_id for item in items]
         payload["shown_revisions"] = [item.revision for item in items]
         payload["shown_as"] = [item.shown_as for item in items]
+    if store_id is not None:
+        if type(store_id) is not str or _STORE_IDENTITY.fullmatch(store_id) is None:
+            raise ValueError("store_id must be 32 lowercase hex digits.")
+        payload["store_id"] = store_id
     return payload
 
 

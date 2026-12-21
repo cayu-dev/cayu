@@ -53,6 +53,23 @@ from cayu.tasks.records import Task, TaskStatus
 _INTERRUPTED_HANDOFF_MIGRATION_BATCH_SIZE = 256
 
 
+def read_store_identity(connection: sqlite3.Connection) -> str:
+    """The database's identity (``SessionStore.read_store_identity``), shared by every
+    store over it, sessions and knowledge alike."""
+    if (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cayu_store_identity'"
+        ).fetchone()
+        is not None
+    ):
+        row = connection.execute(
+            "SELECT store_id FROM cayu_store_identity WHERE singleton = 1"
+        ).fetchone()
+        if row is not None:
+            return str(row[0])
+    raise NotImplementedError("This database has no store identity; run `cayu storage migrate`.")
+
+
 @contextmanager
 def _revision_transaction(connection: sqlite3.Connection, *, managed: bool) -> Iterator[None]:
     with sqlite_connection._transaction(connection) if managed else nullcontext():

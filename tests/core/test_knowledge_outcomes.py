@@ -448,12 +448,14 @@ def test_each_tool_path_counts_exactly_the_revisions_it_showed(backend) -> None:
             lookups = await sessions.query_events(
                 EventQuery(session_id=reads, event_type=EventType.KNOWLEDGE_LOOKUP)
             )
+            identity = await store.read_store_identity()
             assert [record.event.payload for record in lookups] == [
                 {
                     "entry_ids": [],
                     "shown_ids": ["discount-guidance"],
                     "shown_revisions": [revision],
                     "shown_as": ["text"],
+                    "store_id": identity,
                 }
                 for revision in (2, 1)
             ]
@@ -522,6 +524,7 @@ def test_an_entry_a_check_withheld_was_not_shown_on_any_path() -> None:
             "shown_ids": ["shipping"],
             "shown_revisions": [1],
             "shown_as": ["text"],
+            "store_id": await store.read_store_identity(),
         }
         assert (listed["shown_ids"], listed["shown_as"]) == (["shipping"], ["preview"])
         assert (found["shown_ids"], found["shown_as"]) == (["shipping"], ["listed"])

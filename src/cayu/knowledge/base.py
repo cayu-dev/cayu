@@ -136,6 +136,19 @@ class KnowledgeStore(ABC):
 
         require_knowledge_basis(self._basis_requirement, entry, previous=previous)
 
+    async def read_store_identity(self) -> str:
+        """This store's identity: 32 lowercase hex digits, chosen once when its storage was
+        created.
+
+        A durable store keeps it in its database, so another process that opens the same
+        database reads the same identity, a restart reads it again, and a different
+        database has another. The knowledge store and the session store over one
+        database share it. A copy of the database, or one restored from a backup, keeps
+        the identity it had when it was copied. A ``knowledge.lookup`` names the store it
+        read by it (``store_id``), so a reader can tell which store a revision came from.
+        """
+        raise NotImplementedError("This KnowledgeStore has no store identity.")
+
     def bound_access_scope(self) -> KnowledgeAccessScope | None:
         """Return the explicitly bound single-principal scope, if configured."""
 

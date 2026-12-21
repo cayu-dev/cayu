@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -316,6 +317,8 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             None if access_scope is None else copy_knowledge_access_scope(access_scope)
         )
         self._clock = utc_clock(clock)
+        # Nothing outlives the process, so each store is a store of its own.
+        self._store_identity = secrets.token_hex(16)
         self._entries: dict[str, dict[int, KnowledgeEntry]] = {}
         self._entry_payload_bytes: dict[tuple[str, int], int] = {}
         self._current_revisions: dict[str, int] = {}
@@ -395,6 +398,9 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 self._evidence[(copied.id, 1)] = []
                 change = self._prepare_change(copied, kind=KnowledgeChangeKind.CREATED)
                 self._record_change(change, before_entry=None, after_entry=copied)
+
+    async def read_store_identity(self) -> str:
+        return self._store_identity
 
     @runtime_knowledge_operation("create")
     async def create_entry(

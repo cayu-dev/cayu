@@ -711,6 +711,7 @@ def test_search_and_automatic_recall_record_ids_only():
                 "shown_ids": ["entry"],
                 "shown_revisions": [1],
                 "shown_as": ["preview"],
+                "store_id": await store.read_store_identity(),
             }
         ]
         telemetry = []
@@ -731,6 +732,7 @@ def test_search_and_automatic_recall_record_ids_only():
             "shown_ids": [],
             "shown_revisions": [],
             "shown_as": [],
+            "store_id": await store.read_store_identity(),
         }
         assert "invoice" not in json.dumps(telemetry[0].payload)
 

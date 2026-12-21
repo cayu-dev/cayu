@@ -61,7 +61,12 @@ from cayu.knowledge.records import (
     KnowledgeRevisionRef,
     KnowledgeStatus,
 )
-from cayu.knowledge.usage import KnowledgeShown, KnowledgeShownAs, knowledge_lookup_payload
+from cayu.knowledge.usage import (
+    KnowledgeShown,
+    KnowledgeShownAs,
+    knowledge_lookup_payload,
+    knowledge_store_identity,
+)
 from cayu.memory.base import (
     AutomaticRecallContribution,
     AutomaticRecallDiagnostics,
@@ -1056,7 +1061,13 @@ class AutomaticRecallContextPolicy(RuntimeManagedContextPolicy):
                     ContextRecallTelemetry(
                         event_type=EventType.KNOWLEDGE_LOOKUP,
                         payload=knowledge_lookup_payload(
-                            self.sources.knowledge_namespace, (), None, admitted_shown
+                            self.sources.knowledge_namespace,
+                            (),
+                            None,
+                            admitted_shown,
+                            # None when the store can't give it now: the admission
+                            # stands, and its lookup names no store.
+                            store_id=await knowledge_store_identity(request.knowledge_store),
                         ),
                     )
                 )

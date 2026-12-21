@@ -791,6 +791,23 @@ class _PostgresStoreBase:
         async with self._connection() as conn:
             yield conn
 
+    async def read_store_identity(self) -> str:
+        """The database's identity (``SessionStore.read_store_identity``), shared by every
+        store over it, sessions and knowledge alike."""
+        identity = None
+        async with self._ready_connection() as conn, conn.cursor() as cur:
+            await cur.execute("SELECT to_regclass('cayu_store_identity')")
+            registered = await cur.fetchone()
+            if registered is not None and registered[0] is not None:
+                await cur.execute("SELECT store_id FROM cayu_store_identity WHERE singleton = 1")
+                row = await cur.fetchone()
+                identity = None if row is None else str(row[0])
+        if identity is None:
+            raise NotImplementedError(
+                "This database has no store identity; run `cayu storage migrate`."
+            )
+        return identity
+
     async def ensure_schema(self) -> None:
         """Open the pool and reconcile the schema now (per ``schema_mode``).
 

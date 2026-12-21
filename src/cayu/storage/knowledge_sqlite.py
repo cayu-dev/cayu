@@ -353,6 +353,10 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             self._connection.close()
             raise
 
+    async def read_store_identity(self) -> str:
+        async with self._lock:
+            return sqlite_support.read_store_identity(self._connection)
+
     @runtime_knowledge_operation("create")
     async def create_entry(
         self,

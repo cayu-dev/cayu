@@ -306,7 +306,7 @@ class FindKnowledgeTool(Tool):
         # Kept entries only, as with flags: a proposal isn't kept knowledge. A comparison
         # returns no search result, so it adds to no lookup count.
         await record_knowledge_lookup(
-            policy.default_namespace, shown=_shown(kept.values(), notes, "listed")
+            policy.default_namespace, shown=_shown(kept.values(), notes, "listed"), store=store
         )
         return ToolResult(
             content=_format_matches(
