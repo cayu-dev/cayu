@@ -497,6 +497,27 @@ def test_transfer_cleanup_uses_detached_command(
             monkeypatch.setattr(
                 resources, "RESOURCE_FOREGROUND_TIMEOUT_S", 1.0 if termination == "timeout" else 5.0
             )
+            if termination == "timeout":
+                original_observe = destination._observe
+                observed = False
+
+                async def observe_once_blocked(work_task, work=None):
+                    # Start the shortened foreground wait once the work is held in
+                    # the phase under test. Started earlier, a slow path to that
+                    # phase times out first and stops the work before it arrives.
+                    nonlocal observed
+                    if not observed:
+                        observed = True
+                        reached = asyncio.ensure_future(entered.wait())
+                        try:
+                            await asyncio.wait(
+                                {reached, work_task}, return_when=asyncio.FIRST_COMPLETED
+                            )
+                        finally:
+                            reached.cancel()
+                    return await original_observe(work_task, work)
+
+                monkeypatch.setattr(destination, "_observe", observe_once_blocked)
             task = asyncio.create_task(destination.accept_transfer(payload, source_owner=source))
             try:
                 async with asyncio.timeout(10):
