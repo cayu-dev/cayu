@@ -7,8 +7,9 @@ test sets up and may change; every call is recorded in ``requests``, and every m
 ``posts``. Its ``client()`` waits no real time: each wait the post helpers make is kept in
 ``waits`` and moves the fake's time (``now()``) on instead.
 
-It answers ``auth.test``, ``chat.postMessage``, ``chat.update``, ``conversations.history`` and
-``conversations.replies``, and ``chat.delete`` for a message without replies. Any
+It answers ``auth.test``, ``chat.postMessage``, ``chat.update``, ``conversations.history``,
+``conversations.list`` and ``conversations.replies``, and ``chat.delete`` for a message without
+replies. Any
 other method, or an argument of these it doesn't know, raises ``NotImplementedError`` rather
 than being guessed or ignored, and is kept in ``unanswered``, which a test asserts is empty in
 case the application caught the error.
@@ -61,6 +62,9 @@ _DELETE_ARGUMENTS = frozenset({"channel", "ts"})
 _READ_ARGUMENTS = frozenset(
     {"channel", "limit", "cursor", "oldest", "latest", "inclusive", "include_all_metadata"}
 )
+_LIST_ARGUMENTS = frozenset({"types", "exclude_archived", "limit", "cursor"})
+#: The conversation types ``conversations.list`` answers here: the fake has no direct messages.
+_CHANNEL_TYPES = frozenset({"public_channel", "private_channel"})
 _CURSOR_PREFIX = "next_ts:"
 
 
@@ -127,12 +131,15 @@ class Post:
 
 @dataclass
 class Channel:
-    """A public channel and every message in it, replies included, in the order they were
-    added. A message is the object Slack answers for it."""
+    """A channel and every message in it, replies included, in the order they were added. A
+    message is the object Slack answers for it. ``private`` and ``archived`` say what
+    ``conversations.list`` answers for it."""
 
     id: str
     name: str
     messages: list[dict[str, Any]] = field(default_factory=list)
+    private: bool = False
+    archived: bool = False
 
     def message(self, ts: str) -> dict[str, Any] | None:
         return next((message for message in self.messages if message["ts"] == ts), None)
@@ -196,14 +203,19 @@ class FakeSlack:
 
     # ---------------------------------------------------------------- state
 
-    def add_channel(self, name: str, id: str | None = None) -> Channel:
-        """A public channel named ``name`` (without its ``#``), with ``id`` or a made-up one."""
+    def add_channel(
+        self, name: str, id: str | None = None, *, private: bool = False, archived: bool = False
+    ) -> Channel:
+        """A channel named ``name`` (without its ``#``), with ``id`` or a made-up one: public
+        unless ``private``, open unless ``archived``."""
 
         name = name.removeprefix("#")
         channel_id = id if id is not None else f"C{next(self._channel_ids):08d}"
         if channel_id in self.channels or self._named(name) is not None:
             raise ValueError(f"A channel {channel_id} or #{name} is there already.")
-        channel = self.channels[channel_id] = Channel(channel_id, name)
+        channel = self.channels[channel_id] = Channel(
+            channel_id, name, private=private, archived=archived
+        )
         return channel
 
     def channel(self, ref: str) -> Channel:
@@ -589,6 +601,46 @@ def _page(
     return _ok(messages=shown, has_more=bool(rest), response_metadata={"next_cursor": following})
 
 
+def _list(fake: FakeSlack, call: Call, arguments: Mapping[str, Any]) -> ConnectionResponse:
+    """The channels of ``types`` (``public_channel`` by default, as Slack's), in the order they
+    were added, ``limit`` at a time (100 by default); ``exclude_archived`` leaves archived ones
+    out. Each is answered with its ``id``, ``name``, ``is_channel``, ``is_private``,
+    ``is_archived`` and ``is_member`` (the fake's bot is in every channel)."""
+
+    types = set(str(arguments.get("types", "public_channel")).split(","))
+    if not types <= _CHANNEL_TYPES:
+        raise fake.unanswerable(
+            call, f"FakeSlack lists only {', '.join(sorted(_CHANNEL_TYPES))} conversations."
+        )
+    try:
+        limit = int(arguments.get("limit", DEFAULT_LIMIT))
+        cursor = arguments.get("cursor")
+        start = int(base64.b64decode(str(cursor), validate=True)) if cursor else 0
+    except ValueError:
+        return _refused("invalid_cursor" if "cursor" in arguments else "invalid_limit")
+    listed = [
+        channel
+        for channel in fake.channels.values()
+        if ("private_channel" if channel.private else "public_channel") in types
+        and not (channel.archived and _flag(arguments.get("exclude_archived")))
+    ]
+    page = listed[start : start + max(limit, 1)]
+    following = start + len(page)
+    answered = [
+        {
+            "id": channel.id,
+            "name": channel.name,
+            "is_channel": True,
+            "is_private": channel.private,
+            "is_archived": channel.archived,
+            "is_member": True,
+        }
+        for channel in page
+    ]
+    cursor = base64.b64encode(str(following).encode()).decode() if following < len(listed) else ""
+    return _ok(channels=answered, response_metadata={"next_cursor": cursor})
+
+
 def _cursor(ts: str) -> str:
     return base64.b64encode(f"{_CURSOR_PREFIX}{ts}".encode()).decode()
 
@@ -610,5 +662,6 @@ _METHODS: dict[str, tuple[frozenset[str], _Handler]] = {
     "chat.postMessage": (_POST_ARGUMENTS, _post_message),
     "chat.update": (_UPDATE_ARGUMENTS, _update),
     "conversations.history": (_READ_ARGUMENTS, _history),
+    "conversations.list": (_LIST_ARGUMENTS, _list),
     "conversations.replies": (_READ_ARGUMENTS | {"ts"}, _replies),
 }

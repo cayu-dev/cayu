@@ -169,7 +169,7 @@ def test_a_post_past_the_first_page_is_found_and_since_bounds_the_read() -> None
 @pytest.mark.parametrize(
     ("arguments", "words"),
     [
-        ({"channel": "#digests"}, "channel's ID"),
+        ({"channel": " "}, "channel is"),
         ({"key": " "}, "key is"),
         ({"text": ""}, "text is"),
         ({"text": "x" * (slack.MAX_SINGLE_MESSAGE_CHARACTERS + 1)}, "at most 4,000"),
@@ -422,6 +422,97 @@ def test_a_thread_refuses_a_bad_reply_before_posting_anything() -> None:
     assert fake.requests == []
 
 
+# ------------------------------------------------------------------- channel names
+
+
+def test_a_channel_is_named_by_its_id_or_its_name() -> None:
+    fake, channel, client = _setup()
+    fake.add_channel("other")
+
+    posted = run(slack.post_once(client, "#digests", "Digest", key=KEY))
+
+    assert posted.channel == channel and fake.posts[0].channel == channel
+    assert run(slack.find_post(client, "digests", KEY)).ts == posted.ts
+    thread = _thread(client, "digests", "Day", "one")
+    assert thread.message.channel == channel
+    # An ID is used as it is, with no list read.
+    assert run(slack.resolve_channel(client, channel)) == channel
+    listed = [call.query for call in fake.requests if call.api_method == "conversations.list"]
+    assert len(listed) == 3
+    assert all(query["types"] == "public_channel" for query in listed)
+    assert all(query["exclude_archived"] == "true" for query in listed)
+
+
+def test_a_name_is_found_past_the_first_page_and_among_private_channels() -> None:
+    fake = FakeSlack()
+    for number in range(205):
+        fake.add_channel(f"team-{number}")
+    secret = fake.add_channel("secret", private=True)
+    client = fake.client()
+
+    assert run(slack.resolve_channel(client, "team-204")) == fake.channel("#team-204").id
+    assert run(slack.resolve_channel(client, "#secret")) == secret.id
+    types = [call.query["types"] for call in fake.requests]
+    assert types == ["public_channel"] * 2 + ["public_channel"] * 2 + ["private_channel"]
+
+
+def test_an_unknown_or_archived_name_is_a_lookup_error_and_nothing_is_posted() -> None:
+    fake = FakeSlack()
+    fake.add_channel("old-digests", archived=True)
+    client = fake.client()
+
+    with pytest.raises(LookupError, match="#old-digests"):
+        run(slack.post_once(client, "#old-digests", "Digest", key=KEY))
+    assert not fake.posts
+
+
+def test_a_private_name_without_groups_read_says_what_it_needs() -> None:
+    class _NoGroupsRead(FakeSlack):
+        async def request(self, slot: str, method: str, path: str, **sent: Any) -> Any:
+            if (sent.get("query") or {}).get("types") == "private_channel":
+                self.fail("conversations.list", error="missing_scope")
+            return await super().request(slot, method, path, **sent)
+
+    fake = _NoGroupsRead()
+    fake.add_channel("secret", private=True)
+
+    with pytest.raises(LookupError, match="groups:read") as missing:
+        run(slack.post_once(fake.client(), "#secret", "Digest", key=KEY))
+    assert isinstance(missing.value.__cause__, slack.SlackLookupIncomplete)
+    assert not fake.posts
+
+
+def test_a_private_list_that_fails_otherwise_is_incomplete_not_unknown() -> None:
+    class _PrivateDown(FakeSlack):
+        async def request(self, slot: str, method: str, path: str, **sent: Any) -> Any:
+            if (sent.get("query") or {}).get("types") == "private_channel":
+                self.fail("conversations.list", error="internal_error")
+            return await super().request(slot, method, path, **sent)
+
+    fake = _PrivateDown()
+    fake.add_channel("secret", private=True)
+
+    with pytest.raises(slack.SlackLookupIncomplete, match="internal_error"):
+        run(slack.post_once(fake.client(), "#secret", "Digest", key=KEY))
+    assert not fake.posts
+
+
+def test_a_list_that_cant_be_read_raises_and_posts_nothing() -> None:
+    fake, _, client = _setup()
+    fake.fail("conversations.list", error="missing_scope")
+
+    with pytest.raises(slack.SlackLookupIncomplete, match="missing_scope"):
+        run(slack.post_once(client, "#digests", "Digest", key=KEY))
+    assert not fake.posts
+
+
+def test_a_blank_channel_is_refused_unsent() -> None:
+    fake, _, client = _setup()
+    with pytest.raises(ValueError, match="channel"):
+        run(slack.resolve_channel(client, " "))
+    assert not fake.requests
+
+
 # ---------------------------------------------------------------------- waits
 
 
@@ -536,3 +627,16 @@ def test_a_slack_client_waits_with_the_sleep_and_clock_it_is_given() -> None:
                 client, channel, "Other", key="other", deadline=now + timedelta(seconds=5)
             )
         )
+
+
+def test_a_deadline_bounds_the_channel_list_read() -> None:
+    fake, _, client = _setup()
+    deadline = fake.now() + timedelta(seconds=60)
+    fake.fail("conversations.list", headers={"retry-after": "120"}, **LIMITED)
+
+    with pytest.raises(slack.SlackDeadlineReached):
+        run(slack.post_once(client, "#digests", "Digest", key=KEY, deadline=deadline))
+    assert not fake.posts and not fake.waits
+    fake.fail("conversations.list", headers={"retry-after": "20"}, **LIMITED)
+    run(slack.resolve_channel(client, "#digests", deadline=deadline))
+    assert fake.waits == [20.0]

@@ -27,6 +27,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "find_post": ("cayu.connectors.slack.posts", "find_post"),
     "post_once": ("cayu.connectors.slack.posts", "post_once"),
     "post_thread_once": ("cayu.connectors.slack.posts", "post_thread_once"),
+    "resolve_channel": ("cayu.connectors.slack.posts", "resolve_channel"),
     "review_fields": ("cayu.connectors.slack.toolkit", "review_fields"),
     "token_connections": ("cayu.connectors.slack.credentials", "token_connections"),
     "tools": ("cayu.connectors.slack.toolkit", "tools"),

@@ -310,8 +310,20 @@ posted = await slack.post_thread_once(
   then reads the channel's history, or the thread, for a message by that bot with the key.
   Metadata can be read and copied by any app in the workspace, so another author's doesn't
   count. Applications sharing one Slack connection post as the same bot, so start a key with
-  the application's name. `channel` is an ID, as history is read by one, and the slot needs
-  `chat:write` and `channels:history`.
+  the application's name. The slot needs `chat:write`, and `channels:history` to read a public
+  channel's history or `groups:history` a private one's.
+- **Naming the channel.** History is read by a channel's ID, so `channel` given as a name
+  (`releases` or `#releases`) is first looked up with `slack.resolve_channel(client, channel)`,
+  which reads Slack's `conversations.list`: the public channels (the slot then needs
+  `channels:read`), and only when none has the name, the private channels the app was added to
+  (`groups:read`). Archived channels don't count, and a name no channel has raises `LookupError`
+  before anything is posted, as does a private list Slack refuses for a missing scope; another
+  failure to read the list is `SlackLookupIncomplete`. The list is read on every call that gets
+  a name, a page of 200 at a time (Slack's advised most), and a name can point at another
+  channel after a rename; to read it once, keep the ID `resolve_channel` answers, or give an ID
+  from the start, such as one `resolve_channel` or the `slack_list_channels` tool answered.
+  Slack's own advice is to keep a channel's ID, as its name may change. A call's `deadline` bounds the list
+  read's rate-limit waits too, as does `resolve_channel(..., deadline=)`.
 - **What a lookup costs.** It reads back to the post it finds, and all of the history when there
   is none. `since=` reads only what Slack stamped after that time: use it when the post can't be
   older, as for a key naming its own day, and leave room for the two clocks to differ. A lookup that
@@ -383,8 +395,8 @@ assert post.channel == releases.id and post.arguments["unfurl_links"] is False
 assert not fake.unanswered
 ```
 
-- **Data.** `add_channel(name, id=None)` answers a `Channel` whose `messages` a test may read or
-  change; `add_message(channel, text, user=..., ts=None, thread_ts=None, **fields)` adds a
+- **Data.** `add_channel(name, id=None, private=False, archived=False)` answers a `Channel` whose
+  `messages` a test may read or change; `add_message(channel, text, user=..., ts=None, thread_ts=None, **fields)` adds a
   message by a person, or a reply, and answers it. A channel is named by its ID or `#name`.
   Threads are one level deep, as Slack's: a reply to a reply joins its parent's thread.
   Each new `ts` is the fake's `clock` second and a sequence number, later than any before.
@@ -410,6 +422,10 @@ assert not fake.unanswered
   like its replies, and answers a reply's `ts` with its whole thread. An unknown thread is
   `thread_not_found`, a bad cursor `invalid_cursor`, a bad bound `invalid_ts_oldest` or
   `invalid_ts_latest`.
+  `conversations.list` answers the channels of `types` (`public_channel` by default, or
+  `private_channel`) in the order they were added, with `id`, `name`, `is_private`,
+  `is_archived` and `is_member`, `limit` at a time with `cursor`, and leaves archived ones out
+  with `exclude_archived`.
 - **Nothing guessed.** Any other method, an argument of these the fake doesn't know (such as
   `reply_broadcast`), a query value that isn't text or a reply to a message it doesn't have
   raises `NotImplementedError` and is kept in `unanswered`: assert it is empty, as an

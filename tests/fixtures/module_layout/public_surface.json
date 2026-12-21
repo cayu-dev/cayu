@@ -958,7 +958,8 @@
           "SlackPostUnknown",
           "find_post",
           "post_once",
-          "post_thread_once"
+          "post_thread_once",
+          "resolve_channel"
         ],
         "cayu.connectors.slack.toolkit": [
           "SlackError",

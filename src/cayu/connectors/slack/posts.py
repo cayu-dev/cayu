@@ -100,6 +100,61 @@ class SlackDeadlineReached(RuntimeError):
         self.error = error
 
 
+async def resolve_channel(
+    slack: SlackClient, channel: str, *, deadline: datetime | None = None
+) -> str:
+    """The ID of ``channel``: an ID (``C...``) as it is, or a channel's name (``releases`` or
+    ``#releases``) looked up among the workspace's public channels (``conversations.list``,
+    which needs ``channels:read``), then the private ones the app was added to (which needs
+    ``groups:read``). Archived channels don't count. A name no channel has, or a private list
+    refused for a missing scope, raises ``LookupError``; a list that couldn't be read otherwise
+    raises ``SlackLookupIncomplete``.
+
+    A name can point at another channel after a rename, and the list is read on each call:
+    keep the ID this answers to look it up once. Rate limits are waited out as the post
+    helpers wait them, with ``deadline`` as theirs."""
+
+    return await _resolve(slack, channel, _Waits(slack, deadline))
+
+
+async def _resolve(slack: SlackClient, channel: str, waits: _Waits) -> str:
+
+    if not isinstance(channel, str) or not channel.strip():
+        raise ValueError("channel is a channel's ID (C...) or its name (#releases).")
+    if _CONVERSATION_ID.fullmatch(channel):
+        return channel
+    name = channel.removeprefix("#")
+    lookup = _Lookup(slack._client, slack.slot, None, wait=waits.wait)
+    public = await _named(lookup, name, "public_channel")
+    if public is not None:
+        return public
+    try:
+        private = await _named(lookup, name, "private_channel")
+    except SlackLookupIncomplete as error:
+        # Only a missing scope says the name can't be looked up; another failure may pass.
+        if error.error is None or error.error.slack_error != "missing_scope":
+            raise
+        raise LookupError(
+            f"No public channel is named #{name}, and the private channels couldn't be read: "
+            f"{error} A private channel's name needs groups:read, and the app added to it; or "
+            "give the channel's ID."
+        ) from error
+    if private is None:
+        raise LookupError(
+            f"No channel the app can see is named #{name}: public channels need channels:read, "
+            "private ones groups:read and the app added to them."
+        )
+    return private
+
+
+async def _named(lookup: _Lookup, name: str, kind: str) -> str | None:
+    query = {"types": kind, "exclude_archived": "true"}
+    async for found in lookup._pages("conversations.list", query, "channels", f"the {kind}s"):
+        if found.get("name") == name and isinstance(found.get("id"), str):
+            return found["id"]
+    return None
+
+
 async def find_post(
     slack: SlackClient,
     channel: str,
@@ -109,8 +164,9 @@ async def find_post(
     since: datetime | None = None,
     deadline: datetime | None = None,
 ) -> SlackPost | None:
-    """The message ``post_once`` posted for ``key`` in ``channel`` (its ID), or in ``thread_ts``'s
-    thread; None when everything was read and it isn't there.
+    """The message ``post_once`` posted for ``key`` in ``channel`` (its ID, or its name, as
+    ``resolve_channel`` reads it), or in ``thread_ts``'s thread; None when everything was read
+    and it isn't there.
 
     None says Slack doesn't show the message, never that it wasn't posted: a post still on its
     way, or one since deleted, isn't there either. A lookup that couldn't read everything raises
@@ -122,7 +178,8 @@ async def find_post(
     whole history isn't read: it is safe only when the post can't be older.
     """
 
-    place = _Place(slack, channel, key, thread_ts, waits=_Waits(slack, deadline))
+    waits = _Waits(slack, deadline)
+    place = _Place(slack, await _resolve(slack, channel, waits), key, thread_ts, waits=waits)
     found, _ = await place.find(since=_ts(since))
     return found
 
@@ -142,7 +199,8 @@ async def post_once(
     unfurl_links: bool | None = None,
     unfurl_media: bool | None = None,
 ) -> PostedOnce:
-    """Post ``text`` to ``channel`` (its ID), or in ``thread_ts``'s thread, once for ``key``.
+    """Post ``text`` to ``channel`` (its ID, or its name, as ``resolve_channel`` reads it), or in
+    ``thread_ts``'s thread, once for ``key``.
 
     The message is looked for first, as ``find_post`` does (``since`` is its). Found, it is left
     (``FOUND``), or with ``update`` edited in place when ``text`` or ``blocks`` differ from what
@@ -163,8 +221,9 @@ async def post_once(
     the same bot, so start it with the application's name. Slack holds only a digest of it.
     """
 
-    place = _Place(slack, channel, key, thread_ts, waits=_Waits(slack, deadline))
     content = _content(text, blocks)
+    waits = _Waits(slack, deadline)
+    place = _Place(slack, await _resolve(slack, channel, waits), key, thread_ts, waits=waits)
     found, newest = await place.find(since=_ts(since))
     options = {"mrkdwn": mrkdwn, "unfurl_links": unfurl_links, "unfurl_media": unfurl_media}
     return await place.settle(found, content, newest, update=update, options=options)
@@ -184,8 +243,9 @@ async def post_thread_once(
     unfurl_links: bool | None = None,
     unfurl_media: bool | None = None,
 ) -> PostedThread:
-    """Post ``text`` to ``channel`` (its ID) with ``replies`` in its thread once for ``key``, or
-    bring the message and the replies an earlier call posted up to date.
+    """Post ``text`` to ``channel`` (its ID, or its name, as ``resolve_channel`` reads it) with
+    ``replies`` in its thread once for ``key``, or bring the message and the replies an earlier
+    call posted up to date.
 
     Each is settled as ``post_once`` settles one with ``update=True``: the message, then each
     reply by its place, edited when it differs and posted when the thread lacks it. So calling
@@ -202,9 +262,10 @@ async def post_thread_once(
         raise TypeError("replies is a sequence of texts, not one text.")
     contents = [_content(reply, None) for reply in replies]
     retired = None if retired_text is None else _content(retired_text, None)
-    waits = _Waits(slack, deadline)
-    place = _Place(slack, channel, key, None, waits=waits)
     content = _content(text, None)
+    waits = _Waits(slack, deadline)
+    channel = await _resolve(slack, channel, waits)
+    place = _Place(slack, channel, key, None, waits=waits)
     found, newest = await place.find(since=_ts(since))
     options = {"mrkdwn": mrkdwn, "unfurl_links": unfurl_links, "unfurl_media": unfurl_media}
     posted: dict[int, SlackPost] = {}
