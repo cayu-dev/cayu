@@ -995,3 +995,54 @@ def test_observer_failure_does_not_prevent_disposal(tmp_path, monkeypatch):
     asyncio.run(scenario())
     assert not broker.live()
     assert broker.calls.count(("POST", "/")) == 1
+
+
+@pytest.mark.parametrize("gap", [40, 90])
+@pytest.mark.parametrize("policy", ["off", "default", "short", "final"])
+def test_matched_session_trace(tmp_path, caplog, monkeypatch, gap, policy):
+    """Replay waits on a logical clock. Exercise real checkout and retirement with a fake broker."""
+    caplog.set_level("INFO", logger="cayu.sandbox_broker.coding")
+    broker = FakeBroker(tmp_path / "cloud")
+    retention = 60 if policy == "short" else 600
+
+    async def scenario():
+        factory = _factory(
+            broker,
+            _project(tmp_path),
+            setup_commands=("echo setup",),
+            reuse=None if policy == "off" else BrokeredSandboxReuse(idle_seconds=retention),
+        )
+        await _session(factory, "one")
+        loop = asyncio.get_running_loop()
+        original_time = loop.time
+        offset = 0
+        monkeypatch.setattr(loop, "time", lambda: original_time() + offset)
+
+        async def advance(seconds):
+            nonlocal offset
+            # Arm the factory's actual expiry timer before advancing the loop.
+            await asyncio.sleep(0)
+            offset += seconds
+            await asyncio.sleep(0.01)
+            if seconds >= retention and policy != "off":
+                assert not factory._pool._idle
+
+        await advance(gap)
+        await _session(factory, "two")
+        if policy == "final":
+            # No background process, pending review or further consumer here.
+            await factory.release_idle_resources()
+        elif policy != "off":
+            await advance(retention)
+        await factory.close_idle_resources()
+
+    asyncio.run(scenario())
+    starts = broker.calls.count(("POST", "/"))
+    events = [r.sandbox_pool for r in caplog.records if hasattr(r, "sandbox_pool")]
+    hits = sum(e["kind"] == "pool_taken" for e in events)
+    expired = sum(e["kind"] == "pool_left" and e["reason"] == "idle_expired" for e in events)
+    assert starts == 1 + (policy == "off" or (policy == "short" and gap >= retention))
+    assert hits == 2 - starts
+    assert expired == (starts if policy in ("short", "default") else 0)
+    assert not broker.live()
+    assert sum("echo setup" in " ".join(argv) for argv in broker.started) == starts
