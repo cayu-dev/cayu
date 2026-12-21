@@ -591,21 +591,24 @@ def _is_replay(
 def _changes_nothing(
     entry: KnowledgeEntry, revised: _Revised, patch: dict[str, Any] | None
 ) -> bool:
-    """Whether the revision an edit would build is the current one again. The text is
-    compared by its source hash, which covers the whole document an indexer may have kept
-    only a prefix of; an entry written without one compares its text."""
+    """Whether the revision an edit would build is the current one again."""
 
-    same_text = (
-        revised.source_hash == entry.source_hash
-        if entry.source_hash is not None
-        else revised.text == entry.text
-    )
     return (
-        same_text
+        _holds_text(entry, revised.text, revised.source_hash)
         and revised.title == entry.title
         and revised.kind == entry.kind
         and _metadata_matches(entry, patch)
     )
+
+
+def _holds_text(entry: KnowledgeEntry, text: str, source_hash: str | None) -> bool:
+    """Whether ``entry`` already holds ``text``, whose source hash is ``source_hash``. The
+    text is compared by its source hash, which covers the whole document an indexer may
+    have kept only a prefix of; an entry written without one compares its text."""
+
+    if entry.source_hash is not None:
+        return source_hash == entry.source_hash
+    return text == entry.text
 
 
 def _metadata_matches(entry: KnowledgeEntry, patch: dict[str, Any] | None) -> bool:
@@ -706,12 +709,13 @@ def _text_successor(
     *,
     basis: list[KnowledgeBasisItem] | None = None,
     correction: dict[str, Any] | None = None,
+    patch: dict[str, Any] | None = None,
 ) -> tuple[KnowledgeEntry, list[Any]]:
     """The revision an edit with new ``text`` (and ``title``) publishes, with its chunks,
     as ``revise_knowledge_entry`` builds it; a correction's rule reads it before publishing."""
 
     revised = _build_revision(entry, text, title)
-    successor = _successor(entry, revised, by, basis=basis, correction=correction)
+    successor = _successor(entry, revised, by, basis=basis, correction=correction, patch=patch)
     assert revised.chunks is not None
     return successor, _rebuilt_chunks(successor, revised.chunks)
 

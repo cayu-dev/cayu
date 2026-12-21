@@ -1942,6 +1942,23 @@ stands alone. Reading the proposals adds at most one more bounded read to a resu
 has an open flag a check raised: within the flag lookup's deadline, and never failing the
 result.
 
+Application code proposes an edit of its own with
+`propose_knowledge_edit(store, entry, text=..., proposer=..., reason=..., metadata=...)`
+(`cayu.knowledge.edits`): no check, no flag, and no place in front of the model while it
+waits. It is kept, dropped and goes stale as a correction does. The revision it becomes
+takes its `metadata` keys (`None` removes one) and records the proposer and the reason, so
+an application that mirrors a source of its own can read there which wording was last kept.
+Its id comes from the revision, the proposer, the reason and the whole edit, so the same
+edit of one revision is proposed once, whatever became of it. An edit changes the text;
+one that leaves it as it is writes nothing (`unchanged`). One of a revision that is no
+longer current is refused to the proposer.
+
+A proposal of either kind that a person could neither keep nor drop isn't written: its
+review request must fit one activation request, its metadata must leave room for a drop's
+record, and the revision it would become must be a valid entry. An edit is refused to its
+proposer; a check's correction is logged, and its flag stands alone. A keep that couldn't be
+published with the reviewer's notes is refused before the decision is recorded.
+
 One proposal per revision and reason: its id comes from the entry, the revision and the
 flag's reason (`knowledge_correction_id`), so finding the same thing again, at use, on the
 next pass, in another session or in two at once, writes nothing more. A recheck after a

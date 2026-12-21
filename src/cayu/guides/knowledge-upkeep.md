@@ -232,6 +232,37 @@ deadline and the cap for that. Give the recheck
 agent read-only tools. Check it worked: `cayu session list` shows each recheck as a session
 of its own.
 
+## Propose an edit from your own source
+
+When your application mirrors a source people edit, such as a facts file, propose its new
+wording and let a person keep or drop it. Attach what identifies the wording, and compare
+it with the kept revision on the next pass:
+
+```python
+from cayu.knowledge.edits import propose_knowledge_edit
+
+entry = await store.get_entry(fact.id)
+if entry.metadata.get("facts_sha256") != fact.sha256:
+    await propose_knowledge_edit(
+        store,
+        entry,
+        text=fact.text,
+        proposer="facts-file",
+        reason="facts.md changed.",
+        metadata={"facts_sha256": fact.sha256},
+    )
+```
+
+The entry stays as it is until a person keeps the edit. The revision it then becomes has
+your `metadata` and records `proposer` and `reason`. Proposing the same edit of the same
+revision again writes nothing, also after it was dropped. Another `reason` makes it another
+edit, so keep anything that changes on every pass, such as the time, out of it. When the
+entry already has this text, nothing is proposed and the outcome is `unchanged`.
+
+Check it worked: `cayu knowledge list --status pending` lists it, `cayu knowledge show
+PROPOSAL_ID` says which revision it edits, who proposed it and why, and `cayu knowledge
+keep PROPOSAL_ID` publishes it.
+
 ## When checks run
 
 A check needs at least one of the three triggers below. `cayu check` warns about a

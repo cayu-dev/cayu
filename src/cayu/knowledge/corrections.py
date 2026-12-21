@@ -118,21 +118,48 @@ def _require_author(author: object) -> KnowledgeCorrectionAuthor:
     return author
 
 
-def knowledge_correction_id(ref: KnowledgeRevisionRef, reason: str) -> str:
-    """The id of the correction proposed for ``ref`` for ``reason``: one per revision and
-    reason, whoever finds it. The hash is cut as the store's other derived entry ids are."""
-
+def _proposal_id(kind: str, ref: KnowledgeRevisionRef, what: str) -> str:
     material = json.dumps(
-        ["correction", ref.entry_id, ref.revision, reason],
-        ensure_ascii=False,
-        separators=(",", ":"),
+        [kind, ref.entry_id, ref.revision, what], ensure_ascii=False, separators=(",", ":")
     )
     return f"knowledge_{hashlib.sha256(material.encode('utf-8')).hexdigest()[:32]}"
 
 
+def knowledge_correction_id(ref: KnowledgeRevisionRef, reason: str) -> str:
+    """The id of the correction proposed for ``ref`` for ``reason``: one per revision and
+    reason, whoever finds it. The hash is cut as the store's other derived entry ids are."""
+
+    return _proposal_id("correction", ref, reason)
+
+
+def proposed_edit_id(ref: KnowledgeRevisionRef, edit_sha256: str) -> str:
+    """The id of an edit application code proposes for ``ref`` (``cayu.knowledge.edits``):
+    one per revision and exact edit, never the id of a correction for a flag."""
+
+    return _proposal_id("edit", ref, edit_sha256)
+
+
+def proposed_edit_record(entry: KnowledgeEntry) -> dict[str, Any] | None:
+    """What an edit application code proposed records (``cayu.knowledge.edits``): its
+    ``proposer``, ``reason`` and the ``metadata`` the edited revision takes. ``None`` for
+    any other entry, a check's or a model's correction among them."""
+
+    if knowledge_correction_target(entry) is None:
+        return None
+    recorded = entry.metadata[KNOWLEDGE_CORRECTION_METADATA_KEY]
+    if (
+        recorded.get("proposed_by") != "application"
+        or type(recorded.get("proposer")) is not str
+        or not isinstance(recorded.get("metadata"), dict)
+    ):
+        return None
+    return recorded
+
+
 def knowledge_correction_target(entry: KnowledgeEntry) -> tuple[KnowledgeRevisionRef, str] | None:
     """The revision ``entry`` proposes to correct and the flag's reason, or ``None`` when
-    it is no proposed correction (or one whose id doesn't match what it says it corrects)."""
+    it is no proposed correction (or one whose id doesn't match what it says it corrects).
+    For an edit application code proposed, the reason is the proposer's own words."""
 
     recorded = entry.metadata.get(KNOWLEDGE_CORRECTION_METADATA_KEY)
     if not isinstance(recorded, dict):
@@ -148,7 +175,11 @@ def knowledge_correction_target(entry: KnowledgeEntry) -> tuple[KnowledgeRevisio
         ref = KnowledgeRevisionRef(entry_id=entry_id, revision=revision)
     except ValueError:
         return None
-    if knowledge_correction_id(ref, reason) != entry.id:
+    if recorded.get("proposed_by") == "application":
+        expected = proposed_edit_id(ref, str(recorded.get("edit_sha256")))
+    else:
+        expected = knowledge_correction_id(ref, reason)
+    if expected != entry.id:
         return None
     return ref, reason
 
@@ -204,23 +235,55 @@ def _build(
     author: KnowledgeCorrectionAuthor,
     audience: str | None = None,
 ) -> tuple[KnowledgeEntry, list[KnowledgeChunk]]:
+    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+    proposal, chunks = build_revision_proposal(
+        entry,
+        correction,
+        proposal_id=knowledge_correction_id(ref, reason),
+        created_by=f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
+        created_by_type=author.actor_type,
+        reason=reason,
+        record={
+            "check_id": check_id,
+            "evidence": evidence.model_dump(mode="json"),
+            **_written_in(correction),
+            **({} if author.applied_by == "check" else {"proposed_by": author.applied_by}),
+        },
+        at=at,
+    )
+    return (proposal if audience is None else _with_audience(proposal, audience)), chunks
+
+
+def build_revision_proposal(
+    entry: KnowledgeEntry,
+    correction: KnowledgeCorrection,
+    *,
+    proposal_id: str,
+    created_by: str,
+    created_by_type: KnowledgeActorType,
+    reason: str,
+    record: dict[str, Any],
+    at: datetime,
+) -> tuple[KnowledgeEntry, list[KnowledgeChunk]]:
+    """The pending entry that proposes ``correction`` as ``entry``'s next revision, and its
+    chunks: a check's or a model's correction, or an edit application code proposes."""
+
     from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
 
-    ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
     basis = _dated_basis(correction, at)
     if basis is None:
         basis = list(validity_for_new_text(entry)["basis"])
     built = KnowledgeIndexer().build(
         KnowledgeIndexRequest(
             text=correction.text,
-            entry_id=knowledge_correction_id(ref, reason),
+            entry_id=proposal_id,
             namespace=entry.namespace,
             labels=dict(entry.labels),
             kind=entry.kind,
             visibility=entry.visibility,
             status=KnowledgeStatus.PENDING,
-            created_by_type=author.actor_type,
-            created_by=f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
+            created_by_type=created_by_type,
+            created_by=created_by,
             # Who may see an entry, and until when it is kept, decide who may see the
             # proposal too.
             source_type=entry.source_type,
@@ -233,11 +296,8 @@ def _build(
                     "entry_id": entry.id,
                     "revision": entry.revision,
                     "reason": reason,
-                    "check_id": check_id,
-                    "evidence": evidence.model_dump(mode="json"),
                     "proposed_at": at.isoformat(),
-                    **_written_in(correction),
-                    **({} if author.applied_by == "check" else {"proposed_by": author.applied_by}),
+                    **record,
                 }
             },
             basis=basis,
@@ -246,9 +306,99 @@ def _build(
     )
     if built.truncated or built.entry_text_truncated:
         raise ValueError("The corrected text is too long for one knowledge entry.")
-    if audience is None:
-        return built.entry, list(built.chunks)
-    return _with_audience(built.entry, audience), list(built.chunks)
+    return built.entry, list(built.chunks)
+
+
+def kept_revision(
+    proposal: KnowledgeEntry,
+    *,
+    operation_id: str,
+    reviewer_version: str,
+    annotations: dict[str, object] | None,
+) -> dict[str, Any]:
+    """What keeping ``proposal`` publishes as the next revision of the entry it corrects:
+    the arguments of ``revise_knowledge_entry``, with what the revision records of the keep.
+    An application's edit adds its metadata, its proposer and its reason."""
+
+    edit = proposed_edit_record(proposal)
+    record: dict[str, Any] = {
+        "entry_id": proposal.id,
+        "operation_id": operation_id,
+        "reviewer_version": reviewer_version,
+        "annotations": dict(annotations or {}),
+    }
+    if edit is not None:
+        record |= {"proposer": edit["proposer"], "proposed_reason": edit["reason"]}
+    return {
+        "text": proposal.text,
+        "title": proposal.title,
+        "basis": list(proposal.basis),
+        "metadata": None if edit is None else edit["metadata"],
+        "correction": record,
+    }
+
+
+def require_publishable(entry: KnowledgeEntry, revision: dict[str, Any], *, by: str) -> None:
+    """Raise ``ValueError`` when ``revision`` (:func:`kept_revision`) can't be the next one
+    of ``entry``: its metadata past the bound with what the keep records, say."""
+
+    from pydantic import ValidationError
+
+    from cayu.knowledge._flag_settlement import (
+        KnowledgeSettlementRefused,
+        _metadata_patch,
+        _text_successor,
+    )
+
+    try:
+        _text_successor(
+            entry,
+            revision["text"],
+            revision["title"],
+            by,
+            basis=revision["basis"],
+            correction=revision["correction"],
+            patch=_metadata_patch(revision["metadata"]),
+        )
+    except ValidationError as exc:
+        raise ValueError(exc.errors()[0]["msg"]) from None
+    except KnowledgeSettlementRefused as exc:
+        raise ValueError(str(exc)) from None
+
+
+async def write_revision_proposal(
+    knowledge: Any, entry: KnowledgeEntry, proposal: KnowledgeEntry, chunks: list[KnowledgeChunk]
+) -> bool:
+    """Write ``proposal`` of ``entry``'s revision through ``knowledge`` (a store bound to the
+    proposer's scope): ``False`` when one with its id was written before. Raises
+    ``ValueError`` for one nobody could keep or drop, and what the store refuses."""
+
+    from cayu.knowledge._proposal_review import LONGEST_REVIEW_OPERATION_ID, require_reviewable
+    from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+
+    bound = getattr(knowledge, "bound_access_scope", None)
+    scope = bound() if callable(bound) else None
+    require_reviewable(
+        proposal,
+        chunks,
+        scope if isinstance(scope, KnowledgeAccessScope) else KnowledgeAccessScope.privileged(),
+    )
+    require_publishable(
+        entry,
+        kept_revision(
+            proposal,
+            operation_id=LONGEST_REVIEW_OPERATION_ID,
+            reviewer_version="1",
+            annotations=None,
+        ),
+        by=proposal.created_by,
+    )
+    try:
+        await knowledge.create_entry(proposal, chunks)
+    except (KnowledgeRevisionConflict, KnowledgePublicationConflict):
+        return False
+    return True
 
 
 def _with_audience(proposal: KnowledgeEntry, audience: str) -> KnowledgeEntry:
@@ -347,8 +497,6 @@ async def _propose(
     author: KnowledgeCorrectionAuthor,
     audience: str | None = None,
 ) -> bool:
-    from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
-
     try:
         proposal, chunks = _build(
             entry,
@@ -360,14 +508,14 @@ async def _propose(
             author=author,
             audience=audience,
         )
-        await knowledge.create_entry(proposal, chunks)
-    except (KnowledgeRevisionConflict, KnowledgePublicationConflict):
-        # Proposed before for this revision and reason: one waits, or was kept or dropped.
-        return True
+        # Written now, or proposed before for this revision and reason: one waits, or was
+        # kept or dropped.
+        await write_revision_proposal(knowledge, entry, proposal, chunks)
     except Exception as error:
         # Out of the finder's scope (one that admits no pending entries), a store that
-        # requires a basis the correction and the revision lack, a text too long, or a store
-        # that writes no entries: the flag is raised all the same.
+        # requires a basis the correction and the revision lack, a text too long for an
+        # entry or its review, or a store that writes no entries: the flag is raised all the
+        # same.
         _LOG.info(
             "Knowledge check %r found %s@%d wrong with a correction it couldn't propose: %s",
             check_id,
@@ -758,6 +906,14 @@ async def knowledge_correction_proposed(
     failed. A caller then treats the correction as one a person may have.
     """
 
+    return await revision_proposed(knowledge, knowledge_correction_id(ref, reason), ref)
+
+
+async def revision_proposed(
+    knowledge: Any, proposal_id: str, ref: KnowledgeRevisionRef
+) -> bool | None:
+    """:func:`knowledge_correction_proposed` for the proposal ``proposal_id`` of ``ref``."""
+
     from cayu.knowledge.scopes import KnowledgeAccessScope, knowledge_review_scope
 
     bound = getattr(knowledge, "bound_access_scope", None)
@@ -768,21 +924,19 @@ async def knowledge_correction_proposed(
     if KnowledgeStatus.PENDING not in knowledge_review_scope(scope).allowed_statuses:
         return None
     try:
-        found = await read(knowledge_correction_id(ref, reason))
+        found = await read(proposal_id)
     except asyncio.CancelledError:
         raise
     except Exception as error:
         _LOG.info(
-            "Corrections proposed for %s@%d couldn't be read: %s",
+            "What was proposed for %s@%d couldn't be read: %s",
             ref.entry_id,
             ref.revision,
             type(error).__name__,
         )
         return None
-    return isinstance(found, KnowledgeEntry) and knowledge_correction_target(found) == (
-        ref,
-        reason,
-    )
+    target = knowledge_correction_target(found) if isinstance(found, KnowledgeEntry) else None
+    return target is not None and target[0] == ref
 
 
 async def pending_knowledge_correction(
@@ -895,6 +1049,8 @@ __all__ = [
     "model_correction_author",
     "pending_knowledge_correction",
     "propose_knowledge_correction",
+    "proposed_edit_id",
+    "proposed_edit_record",
     "repeats_own_correction",
     "settle_model_knowledge_correction",
 ]

@@ -854,3 +854,17 @@ async def _propose_via(store, scope, entry, check) -> None:
         evidence=verdict.evidence,
         at=datetime.now(UTC),
     )
+
+
+def test_a_correction_too_long_to_review_leaves_the_flag_alone() -> None:
+    # It fits one entry, but nobody could keep or drop it through review.
+    check = Renamed(correction=KnowledgeCorrection(text="word " * 100_000)).check()
+
+    async def run():
+        store, notices = await _store(), InMemoryNoticeStore()
+        await _notes(store, KnowledgeChecks([check]), notices)
+        return await _proposal(store), await list_knowledge_flags(notices)
+
+    proposal, flags = asyncio.run(run())
+    assert proposal is None
+    assert [flag.ref for flag in flags] == [NOTE]

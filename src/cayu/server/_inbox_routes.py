@@ -47,7 +47,7 @@ from cayu.execution_profiles import (
     ExecutionProfileComponentClass,
 )
 from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
-from cayu.knowledge.corrections import knowledge_correction_target
+from cayu.knowledge.corrections import knowledge_correction_target, proposed_edit_record
 from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 from cayu.knowledge.records import KnowledgeRevisionConflict, KnowledgeStatus
 from cayu.knowledge.search import decode_knowledge_list_cursor, encode_knowledge_list_cursor
@@ -527,7 +527,15 @@ def _state_conflict(state: InboxItemState) -> HTTPException:
 
 def _knowledge_item(entry: KnowledgeEntry, cayu_app: Any) -> InboxItem:
     redacted = cayu_app.redact_json(entry.text)
-    preview = knowledge_excerpt(redacted, INBOX_DETAIL_CHARS)
+    detail = redacted
+    edit = proposed_edit_record(entry)
+    if edit is not None:
+        # Which entry it edits, who proposed it and why come before the new text.
+        why = cayu_app.redact_json(
+            f"Edit of {edit['entry_id']} proposed by {edit['proposer']}: {edit['reason']}"
+        )
+        detail = f"{why}\n\n{redacted}"
+    preview = knowledge_excerpt(detail, INBOX_DETAIL_CHARS)
     title = cayu_app.redact_json(entry.title) or knowledge_excerpt(redacted)
     return InboxItem(
         id=_knowledge_item_id(_KnowledgeLocator(entry.id, entry.revision)),

@@ -35,7 +35,9 @@ from cayu.knowledge.activation_contracts import (
 )
 from cayu.knowledge.corrections import (
     KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION,
+    kept_revision,
     knowledge_correction_target,
+    require_publishable,
 )
 from cayu.knowledge.maintenance_contracts import (
     KnowledgeMaintenanceDecision,
@@ -612,7 +614,9 @@ class KnowledgeReviewWorkflow:
         entry = await self._require_pending_entry(
             clean_entry_id, expected_revision=expected_revision
         )
-        await self._require_correctable(entry)
+        await self._require_correctable(
+            entry, operation_id, reviewer_identity, reviewer_version, annotations
+        )
         chunks = await self.store.read_chunks(
             entry.id,
             revision=entry.revision,
@@ -676,15 +680,44 @@ class KnowledgeReviewWorkflow:
         )
         return ref, still, current
 
-    async def _require_correctable(self, proposal: KnowledgeEntry) -> None:
+    async def _require_correctable(
+        self,
+        proposal: KnowledgeEntry,
+        operation_id: str,
+        reviewer_identity: str,
+        reviewer_version: str,
+        annotations: dict[str, object] | None,
+    ) -> None:
+        """Refuse a keep whose edit couldn't be published, before the decision is recorded:
+        the corrected revision is no longer current, or the next one, with what the keep
+        records on it, isn't a valid entry (metadata past its bound, say)."""
+
         corrected = await self._corrected_revision(proposal)
-        if corrected is not None and corrected[1] is None:
+        if corrected is None:
+            return
+        if corrected[1] is None:
             ref = corrected[0]
             raise ValueError(
                 f"Knowledge entry {proposal.id!r} corrects revision {ref.revision} of "
                 f"{ref.entry_id!r}, which is no longer its current, kept revision; drop the "
                 "proposal. A check that still finds the current revision wrong proposes again."
             )
+        try:
+            require_publishable(
+                corrected[1],
+                kept_revision(
+                    proposal,
+                    operation_id=operation_id,
+                    reviewer_version=reviewer_version,
+                    annotations=annotations,
+                ),
+                by=reviewer_identity,
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"Knowledge entry {proposal.id!r} can't be kept: the revision it would become "
+                f"isn't valid ({exc}). Keep it with shorter notes, or drop the proposal."
+            ) from None
 
     async def _apply_correction(
         self,
@@ -713,18 +746,15 @@ class KnowledgeReviewWorkflow:
                 await revise_knowledge_entry(
                     cast("KnowledgeStore", self.store),
                     still,
-                    text=kept.text,
-                    title=kept.title,
                     expected_revision=ref.revision,
                     by=reviewer_identity,
                     access_scope=self.access_scope,
-                    basis=list(kept.basis),
-                    correction={
-                        "entry_id": kept.id,
-                        "operation_id": operation_id,
-                        "reviewer_version": reviewer_version,
-                        "annotations": dict(annotations or {}),
-                    },
+                    **kept_revision(
+                        kept,
+                        operation_id=operation_id,
+                        reviewer_version=reviewer_version,
+                        annotations=annotations,
+                    ),
                 )
             except KnowledgeSettlementRefused as exc:
                 if exc.kind != "conflict":

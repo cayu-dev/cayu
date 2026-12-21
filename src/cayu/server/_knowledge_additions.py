@@ -11,13 +11,8 @@ from typing import TYPE_CHECKING, Any, cast
 from fastapi import APIRouter, HTTPException
 from pydantic import ValidationError
 
-from cayu.knowledge.activation_contracts import (
-    MAX_KNOWLEDGE_ACTIVATION_CHUNKS,
-    KnowledgeActivationConflict,
-    KnowledgeActivationSource,
-    KnowledgeGovernanceMode,
-    prepare_knowledge_activation_request,
-)
+from cayu.knowledge._proposal_review import require_reviewable
+from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 from cayu.knowledge.records import (
@@ -174,30 +169,13 @@ def register_knowledge_addition(
         }
 
 
-# Keeping uses its Idempotency-Key as the operation id (at most 256 characters) or a shorter
-# generated one; the check below sizes the request with the longest.
-_LONGEST_REVIEW_OPERATION_ID = "o" * 256
-
-
 def _require_reviewable(
     owner: KnowledgeReviewWorkflow, entry: KnowledgeEntry, chunks: list[KnowledgeChunk]
 ) -> None:
-    """Refuse a proposal that couldn't be kept: its activation request, which carries the
-    text and every chunk, must fit the activation request's byte bound."""
+    """Refuse a proposal that couldn't be kept or dropped (``require_reviewable``)."""
 
-    if len(chunks) > MAX_KNOWLEDGE_ACTIVATION_CHUNKS:
-        raise HTTPException(413, _TOO_LARGE_TO_REVIEW)
     try:
-        prepare_knowledge_activation_request(
-            entry,
-            chunks,
-            access_scope=owner.access_scope,
-            operation_id=_LONGEST_REVIEW_OPERATION_ID,
-            governance_mode=KnowledgeGovernanceMode.REVIEWED,
-            source=KnowledgeActivationSource.REVIEW_APPROVAL,
-            expected_revision=entry.revision,
-            forbidden_authority_identities=(entry.created_by,),
-        )
+        require_reviewable(entry, chunks, owner.access_scope)
     except ValueError:
         raise HTTPException(413, _TOO_LARGE_TO_REVIEW) from None
 

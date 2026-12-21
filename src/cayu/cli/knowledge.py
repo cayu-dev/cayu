@@ -849,6 +849,7 @@ def _correction_rows(metadata: object) -> list[dict[str, Any]]:
     evidence = cast("dict[str, Any]", evidence) if isinstance(evidence, dict) else {}
     # A model's correction (``flag_knowledge``) names its tool where a check names itself.
     by_model = recorded.get("proposed_by") == "model"
+    by_application = recorded.get("proposed_by") == "application"
     return [
         {"field": name, "value": value}
         for name, value in (
@@ -860,6 +861,8 @@ def _correction_rows(metadata: object) -> list[dict[str, Any]]:
             (
                 ("proposed_by", f"model ({_display(recorded.get('check_id'))})")
                 if by_model
+                else ("proposed_by", f"application ({_display(recorded.get('proposer'))})")
+                if by_application
                 else ("proposed_by_check", _display(recorded.get("check_id")))
             ),
             ("session" if by_model else "", _display(recorded.get("session_id"))),
