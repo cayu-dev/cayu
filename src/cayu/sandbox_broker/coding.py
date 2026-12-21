@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from uuid import uuid4
 
 from cayu._validation import canonical_durable_json_bytes
 from cayu.egress.sandbox_coding import SandboxWorkspaceTransferLimits
@@ -292,6 +293,25 @@ class _IdleSandbox:
     key: tuple[str, str, str]
     broker: SandboxBrokerClient
     expiry: asyncio.Task[None] | None = None
+    stay: str = ""
+    entered: float = 0
+    reason: str = "released"
+
+    def observe(self, kind: str, reason: str | None = None) -> None:
+        # Use the broker application as scope. A reuse key can include a credential
+        # fingerprint, and the allocation's original provenance is not the next session.
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            observation = dict(
+                kind=kind,
+                event_id=uuid4().hex,
+                stay=self.stay,
+                sandbox_id=self.sandbox.id,
+                application_id=self.sandbox.application_id,
+                at=datetime.now(UTC).isoformat(),
+                elapsed_seconds=self.loop.time() - self.entered,
+                reason=reason,
+            )
+            _LOGGER.info("Sandbox pool %s", observation, extra={"sandbox_pool": observation})
 
 
 class BrokeredSandboxPool:
@@ -1214,8 +1234,8 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
                 return False
             for entry in [entry for entry in self._pool._idle if entry.sandbox.id == sandbox_id]:
                 self._pool._idle.remove(entry)
-                self._cancel_expiry(entry)
-                await entry.keeper.stop()
+                await self._destroy_idle(entry, propagate=True)
+                return True
         with contextlib.suppress(SandboxNotFoundError):
             await self.broker.destroy(sandbox_id)
         return True
@@ -1231,6 +1251,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             # Another create or the idle timer may have taken it meanwhile.
             if entry in self._pool._idle:
                 self._pool._idle.remove(entry)
+                entry.reason = "closed" if self._reuse_closed else "released"
                 await self._destroy_idle(entry)
 
     async def close_idle_resources(self) -> None:
@@ -1286,6 +1307,11 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             self._pool._idle.remove(entry)
             self._cancel_expiry(entry)
             if not self._reusable(entry.sandbox, entry.keeper):
+                entry.reason = (
+                    "reuse_failed"
+                    if entry.keeper.lost is not None or not entry.keeper.running
+                    else "lifetime_short"
+                )
                 await self._destroy_idle(entry)
                 continue
             self._pool._checking_out.add(entry.sandbox.id)
@@ -1296,12 +1322,19 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             except BaseException:
                 # Cancelled while asking: the sandbox waits on.
                 self._pool._checking_out.discard(entry.sandbox.id)
-                self._park(entry)
+                if self._reuse_closed:
+                    entry.reason = "closed"
+                    await self._destroy_idle(entry)
+                else:
+                    entry.observe("pool_reparked", "cancelled")
+                    self._park(entry)
                 raise
             if record is None or record.status != "ready":
                 self._pool._checking_out.discard(entry.sandbox.id)
+                entry.reason = "reuse_failed"
                 await self._destroy_idle(entry)
                 continue
+            entry.observe("pool_taken")
             return record, entry.keeper
 
     async def _return_sandbox(
@@ -1333,6 +1366,10 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     def _park(self, entry: _IdleSandbox) -> None:
         reuse = self.reuse
         assert reuse is not None
+        if not entry.stay:
+            entry.stay = uuid4().hex
+            entry.entered = entry.loop.time()
+            entry.observe("pool_returned")
         entry.expiry = asyncio.create_task(
             self._expire_idle(entry, reuse.idle_seconds),
             name=f"sandbox-idle:{entry.sandbox.id}",
@@ -1344,6 +1381,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         if entry in self._pool._idle:
             self._pool._idle.remove(entry)
             entry.expiry = None
+            entry.reason = "idle_expired"
             await self._destroy_idle(entry)
 
     @staticmethod
@@ -1352,14 +1390,26 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         if expiry is not None:
             expiry.cancel()
 
-    async def _destroy_idle(self, entry: _IdleSandbox) -> None:
+    async def _destroy_idle(self, entry: _IdleSandbox, *, propagate: bool = False) -> None:
         self._cancel_expiry(entry)
+        entry.observe("pool_left", entry.reason)
         try:
             await entry.keeper.stop()
             with contextlib.suppress(SandboxNotFoundError):
                 # The broker that allocated it, which in a shared pool may be another factory's.
-                await entry.broker.destroy(entry.sandbox.id)
+                record = await entry.broker.destroy(entry.sandbox.id)
+                entry.observe(
+                    "pool_disposal", "destroyed" if record.status == "destroyed" else "requested"
+                )
+                return
+            entry.observe("pool_disposal", "not_found")
+        except asyncio.CancelledError:
+            entry.observe("pool_disposal", "unconfirmed")
+            raise
         except Exception as error:
+            entry.observe("pool_disposal", "unconfirmed")
+            if propagate:
+                raise
             # Renewal has stopped, so the broker destroys it when its lease lapses.
             _LOGGER.warning(
                 "Destroying idle brokered sandbox %s failed (%s); its lease will lapse.",

@@ -302,7 +302,8 @@ def test_an_old_sessions_runner_cant_reach_the_reused_sandbox(tmp_path: Path) ->
     assert broker.live() == []
 
 
-def test_unreachable_discard_spares_a_sandbox_a_session_holds(tmp_path: Path) -> None:
+def test_unreachable_discard_spares_a_sandbox_a_session_holds(tmp_path: Path, caplog) -> None:
+    caplog.set_level("INFO", logger="cayu.sandbox_broker.coding")
     source = _project(tmp_path)
     broker = FakeBroker(tmp_path / "cloud")
 
@@ -322,6 +323,9 @@ def test_unreachable_discard_spares_a_sandbox_a_session_holds(tmp_path: Path) ->
         await third.release(EnvironmentFactoryReleaseAction.DISCARD)
 
     asyncio.run(scenario())
+    events = [r.sandbox_pool for r in caplog.records if hasattr(r, "sandbox_pool")]
+    assert [e["kind"] for e in events[-3:]] == ["pool_returned", "pool_left", "pool_disposal"]
+    assert len({e["stay"] for e in events[-3:]}) == 1
 
 
 def test_detach_refuses_a_runner_whose_lease_was_lost(tmp_path: Path) -> None:
@@ -933,3 +937,61 @@ def test_sharing_across_agents_is_a_bool_and_part_of_the_configuration(tmp_path:
     )
     rebuilt = across.with_source_workspace(LocalWorkspace(source, workspace_id="project"))
     assert rebuilt is not None and rebuilt.reuse_pool is across.reuse_pool
+
+
+def test_pool_history_survives_cancelled_checkout(tmp_path, caplog, monkeypatch):
+    caplog.set_level("INFO", logger="cayu.sandbox_broker.coding")
+    source = _project(tmp_path)
+    broker = FakeBroker(tmp_path / "cloud")
+
+    async def scenario():
+        pool = BrokeredSandboxPool()
+        a, b = (_factory(broker, source, reuse_pool=pool) for _ in range(2))
+        await _session(a, "one")
+
+        async def cancel(*args):
+            raise asyncio.CancelledError
+
+        with monkeypatch.context() as m:
+            m.setattr(b.broker, "get", cancel)
+            with pytest.raises(asyncio.CancelledError):
+                await b.create(_request("two"))
+        await _session(b, "three")
+        await a.close_idle_resources()
+
+    asyncio.run(scenario())
+    events = [r.sandbox_pool for r in caplog.records if hasattr(r, "sandbox_pool")]
+    assert [e["kind"] for e in events] == [
+        "pool_returned",
+        "pool_reparked",
+        "pool_taken",
+        "pool_returned",
+        "pool_left",
+        "pool_disposal",
+    ]
+    assert events[0]["stay"] == events[2]["stay"] != events[3]["stay"] == events[4]["stay"]
+    assert events[4]["reason"] == "closed"
+    assert len(set(e["event_id"] for e in events)) == len(events)
+    assert str(tmp_path) not in str(events)
+    assert not broker.live()
+
+
+def test_observer_failure_does_not_prevent_disposal(tmp_path, monkeypatch):
+    from cayu.sandbox_broker import coding
+
+    broker = FakeBroker(tmp_path / "cloud")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError
+
+    monkeypatch.setattr(coding._LOGGER, "info", fail)
+
+    async def scenario():
+        factory = _factory(broker, _project(tmp_path))
+        await _session(factory, "one")
+        await _session(factory, "two")
+        await factory.release_idle_resources()
+
+    asyncio.run(scenario())
+    assert not broker.live()
+    assert broker.calls.count(("POST", "/")) == 1
