@@ -11,11 +11,11 @@ import json
 import logging
 import math
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import suppress
 from functools import partial
 from hashlib import sha256
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -77,6 +77,7 @@ _RETRYABLE_GATEWAY_CODES = frozenset({"rate_limited", "gateway_unavailable", "up
 # a model step gets when its run sets none: the same attempts, backoff and time budget
 # (`max_retry_elapsed_s`).
 _LOOKUP_RETRY_POLICY = RetryPolicy()
+_Read = TypeVar("_Read")
 _RESPONSE_UNAVAILABLE_MESSAGE = (
     "Gateway already ran this request under the same Idempotency-Key and cannot return "
     "its response (response_unavailable). It is not sent again; read its outcome with "
@@ -336,9 +337,10 @@ class GatewayProvider(ChatCompletionsProvider):
             )
         # The catalog lookup in flight for each Gateway URL and credential, shared by the
         # price book and the served model limits.
-        self._catalog_lookups: dict[
-            tuple[str, str, bool], asyncio.Future[list[dict[str, Any]]]
-        ] = {}
+        self._catalog_lookups: dict[tuple[str, str, bool], asyncio.Future[Any]] = {}
+        # The recorded-usage book being built for each Gateway URL and credential, shared
+        # the same way, so concurrent reports read ``/v1/retired-models`` once.
+        self._usage_lookups: dict[tuple[str, str, bool], asyncio.Future[Any]] = {}
         # The served model limits, kept once a lookup has read them (None if it found none).
         self._served_limits: ModelCatalog | None = None
         self._served_limits_read = False
@@ -502,6 +504,35 @@ class GatewayProvider(ChatCompletionsProvider):
         return catalog_price_book(models, url=f"{self.base_url.rstrip('/')}/models")
 
     @detach_provider_call_traceback
+    async def usage_price_book(self) -> PriceBook:
+        """``price_book()`` with the ids the Gateway retired, for pricing recorded usage.
+
+        Besides the catalog it reads ``/v1/retired-models``, the ids the Gateway no longer
+        serves: a renamed id at the price of the id it is served under now, a removed
+        model at its last price. This book prices them too, so a cost report keeps the
+        cost of the calls made under them. It is for what already ran: a budget given it
+        would admit a new step for a retired id and reserve for it, and the Gateway
+        refuses the request, so budgets take ``price_book()``. A Gateway without the
+        route (404) gives the same prices as ``price_book()``. Both reads are retried
+        like ``price_book()``'s lookup, and a failure of either raises. Concurrent calls
+        share one build, as ``price_book()`` calls share one lookup.
+        """
+        return await self._shared(self._usage_lookups, self._build_usage_price_book, retry=True)
+
+    async def _build_usage_price_book(self) -> PriceBook:
+        from cayu.providers._gateway_pricing import catalog_price_book
+
+        models = await self._catalog_models()
+        retired = await self._retrying(self._retired_models, retry=True)
+        base_url = self.base_url.rstrip("/")
+        return catalog_price_book(
+            models,
+            url=f"{base_url}/models",
+            retired=retired,
+            retired_url=f"{base_url}/retired-models",
+        )
+
+    @detach_provider_call_traceback
     async def served_model_catalog(self) -> ModelCatalog | None:
         """The input and output limits the Gateway serves each model with.
 
@@ -547,17 +578,43 @@ class GatewayProvider(ChatCompletionsProvider):
         ``Cache-Control: no-store``; a failure reaches every current caller. Without
         ``retry`` it is one attempt, shared only with others like it.
         """
+        return await self._shared(
+            self._catalog_lookups, lambda: self._lookup_catalog(retry=retry), retry=retry
+        )
+
+    async def _shared(
+        self,
+        lookups: dict[tuple[str, str, bool], asyncio.Future[Any]],
+        start: Callable[[], Awaitable[_Read]],
+        *,
+        retry: bool,
+    ) -> _Read:
+        """``start()``'s result, joined by concurrent callers for this URL and key.
+
+        One caller's cancellation leaves it running for the others, a failure reaches
+        every current caller, and a finished one is never reused.
+        """
         key = (self.base_url, self.api_key, retry)
-        lookup = self._catalog_lookups.get(key)
+        lookup = lookups.get(key)
         # A done lookup awaits its removal callback; it is finished, so it is not joined.
         if lookup is None or lookup.done() or lookup.get_loop() is not asyncio.get_running_loop():
-            lookup = asyncio.ensure_future(self._lookup_catalog(retry=retry))
-            self._catalog_lookups[key] = lookup
-            lookup.add_done_callback(partial(self._end_catalog_lookup, key))
+            lookup = asyncio.ensure_future(start())
+            lookups[key] = lookup
+            lookup.add_done_callback(partial(_end_lookup, lookups, key))
         return await asyncio.shield(lookup)
 
     async def _lookup_catalog(self, *, retry: bool) -> list[dict[str, Any]]:
         from cayu.providers._gateway_pricing import catalog_model_limits
+
+        models = await self._retrying(self._get_models, retry=retry)
+        # Every successful lookup keeps the served limits, so a price-book read
+        # also serves the first context policy that needs them.
+        with suppress(ValueError):
+            self._keep_served_limits(catalog_model_limits(models))
+        return models
+
+    async def _retrying(self, read: Callable[[float], Awaitable[_Read]], *, retry: bool) -> _Read:
+        """``read`` with the timeout each attempt has, retried like a model call's lookup."""
         from cayu.runtime.retry_policy import retry_decision
 
         policy = _LOOKUP_RETRY_POLICY
@@ -570,7 +627,7 @@ class GatewayProvider(ChatCompletionsProvider):
             if budget_s is not None:
                 timeout_s = min(timeout_s, budget_s - (loop.time() - started))
             try:
-                models = await self._get_models(timeout_s)
+                return await read(timeout_s)
             except ModelProviderError as failure:
                 elapsed_s = loop.time() - started
                 decision = retry_decision(
@@ -589,23 +646,32 @@ class GatewayProvider(ChatCompletionsProvider):
                     or (budget_s is not None and elapsed_s + decision.delay_seconds >= budget_s)
                 ):
                     raise
-            else:
-                # Every successful lookup keeps the served limits, so a price-book read
-                # also serves the first context policy that needs them.
-                with suppress(ValueError):
-                    self._keep_served_limits(catalog_model_limits(models))
-                return models
             await asyncio.sleep(decision.delay_seconds)
             attempt += 1
 
-    def _end_catalog_lookup(
-        self, key: tuple[str, str, bool], lookup: asyncio.Future[list[dict[str, Any]]]
-    ) -> None:
-        if self._catalog_lookups.get(key) is lookup:
-            del self._catalog_lookups[key]
-        if not lookup.cancelled():
-            # Retrieved here so a failure every caller abandoned is not logged as unhandled.
-            lookup.exception()
+    async def _retired_models(self, timeout_s: float) -> object:
+        """``/v1/retired-models``'s ``data``: ids the Gateway no longer serves, with the
+        price their past calls are settled at. A Gateway without the route answers 404,
+        read as none."""
+        try:
+            result = await self._read("retired-models", timeout_s=timeout_s)
+        except ModelProviderError as failure:
+            if failure.status_code == 404:
+                return None
+            raise
+        return result.get("data")
+
+
+def _end_lookup(
+    lookups: dict[tuple[str, str, bool], asyncio.Future[Any]],
+    key: tuple[str, str, bool],
+    lookup: asyncio.Future[Any],
+) -> None:
+    if lookups.get(key) is lookup:
+        del lookups[key]
+    if not lookup.cancelled():
+        # Retrieved here so a failure every caller abandoned is not logged as unhandled.
+        lookup.exception()
 
 
 class GatewayPricesUnavailable(RuntimeError):
@@ -645,6 +711,7 @@ class GatewayPrices:
         self.refresh_after_s = float(refresh_after_s)
         self._clock = clock
         self._cached: tuple[float, PriceBook] | None = None
+        self._cached_usage: tuple[float, PriceBook] | None = None
 
     async def price_book(self) -> PriceBook:
         """The Gateway's prices, read at most once per ``refresh_after_s``."""
@@ -654,11 +721,16 @@ class GatewayPrices:
         cached = self._cached
         if cached is not None and self._clock() - cached[0] < self.refresh_after_s:
             return cached[1]
+        book = await self._read(
+            self.provider.price_book() if retry else self.provider._price_book(retry=False)
+        )
+        self._cached = (self._clock(), book)
+        return book
+
+    async def _read(self, lookup: Awaitable[PriceBook]) -> PriceBook:
         url = f"{self.provider.base_url.rstrip('/')}/models"
         try:
-            book = await (
-                self.provider.price_book() if retry else self.provider._price_book(retry=False)
-            )
+            return await lookup
         except ModelProviderError as exc:
             # The provider's lookup errors carry fixed messages and never an upstream body.
             detail = str(exc).rstrip(".")
@@ -675,8 +747,6 @@ class GatewayPrices:
                 "Models served through the Gateway have no price, so estimated-cost "
                 "budgets refuse them."
             ) from None
-        self._cached = (self._clock(), book)
-        return book
 
     async def priced(self, base: PriceBook | None = None) -> PriceBook:
         """``base`` with the Gateway's prices added for the models it does not price.
@@ -687,6 +757,24 @@ class GatewayPrices:
         list stays unpriced.
         """
         gateway = await self.price_book()
+        return (default_price_book() if base is None else base).with_fallback(gateway)
+
+    async def usage_price_book(self) -> PriceBook:
+        """``GatewayProvider.usage_price_book()``, read at most once per ``refresh_after_s``.
+
+        For cost reports of what already ran, never for a budget: it prices the ids the
+        Gateway retired. It fails like ``price_book()``, with ``GatewayPricesUnavailable``.
+        """
+        cached = self._cached_usage
+        if cached is not None and self._clock() - cached[0] < self.refresh_after_s:
+            return cached[1]
+        book = await self._read(self.provider.usage_price_book())
+        self._cached_usage = (self._clock(), book)
+        return book
+
+    async def usage_priced(self, base: PriceBook | None = None) -> PriceBook:
+        """``priced()`` from ``usage_price_book()``: for cost reports, never a budget."""
+        gateway = await self.usage_price_book()
         return (default_price_book() if base is None else base).with_fallback(gateway)
 
 

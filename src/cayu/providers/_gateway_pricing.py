@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import Counter
 from decimal import ROUND_CEILING, Decimal, localcontext
-from typing import Any, TypeGuard
+from typing import Any, TypeGuard, cast
 
 from cayu.budgets.pricing import ModelCatalog, ModelInfo, ModelPrice, PriceBook, Provenance
 
@@ -28,7 +29,7 @@ def _version(value: dict[str, Any]) -> bool:
     return type(version) is int and version == 1
 
 
-def _price(row: dict[str, Any], *, url: str) -> ModelPrice | None:
+def _price(row: dict[str, Any], *, url: str, source: str = "Gateway catalog") -> ModelPrice | None:
     metadata = row.get("cayu")
     if (
         not _version(row)
@@ -81,7 +82,7 @@ def _price(row: dict[str, Any], *, url: str) -> ModelPrice | None:
         cache_read_input_per_million=rates.get("cached_input_tokens"),
         cache_write_input_per_million=rates.get("cache_write_tokens"),
         provenance=Provenance(
-            source=f"Gateway catalog price_id={metadata['price_id']}", url=url, as_of="unspecified"
+            source=f"{source} price_id={metadata['price_id']}", url=url, as_of="unspecified"
         ),
     )
 
@@ -98,8 +99,22 @@ def _checked_rows(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return models
 
 
-def catalog_price_book(models: list[dict[str, Any]], *, url: str) -> PriceBook:
-    """Build one detached snapshot; unsupported rows never become zero prices."""
+def catalog_price_book(
+    models: list[dict[str, Any]],
+    *,
+    url: str,
+    retired: object = None,
+    retired_url: str | None = None,
+) -> PriceBook:
+    """Build one detached snapshot; unsupported rows never become zero prices.
+
+    ``retired`` is ``/v1/retired-models``'s ``data``, read from ``retired_url``: ids the
+    Gateway no longer serves, each priced as the Gateway says (a renamed id at the price
+    of the id it is served under now, a removed one at its last price), so usage
+    recorded under them can still be priced. They only add prices: a malformed list or row, an id listed twice or one
+    the Gateway also serves is left out, and a catalog needs a served price of its own.
+    A book with them is for recorded usage, never for a budget's admission of new work.
+    """
     # The catalog supplies no authoritative timestamp. Local fetch time would
     # change ordinary budget/profile identities even when prices are unchanged.
     prices = []
@@ -109,9 +124,29 @@ def catalog_price_book(models: list[dict[str, Any]], *, url: str) -> PriceBook:
             prices.append(price)
     if not prices:
         raise ValueError("Gateway catalog has no supported token prices.")
+    prices.extend(
+        _retired_prices(retired, served={row["id"] for row in models}, url=retired_url or url)
+    )
     prices.sort(key=lambda price: price.model)
     digest = hashlib.sha256("\n".join(p.model_dump_json() for p in prices).encode()).hexdigest()
     return PriceBook(price_book_version=f"gateway-catalog:{digest}", prices=tuple(prices))
+
+
+def _retired_prices(retired: object, *, served: set[str], url: str) -> list[ModelPrice]:
+    if type(retired) is not list:
+        return []
+    rows = [
+        row for row in cast("list[Any]", retired) if type(row) is dict and _identity(row.get("id"))
+    ]
+    listed = Counter(row["id"] for row in rows)
+    prices = []
+    for row in rows:
+        if row["id"] in served or listed[row["id"]] > 1:
+            continue
+        price = _price(row, url=url, source="Gateway catalog retired id")
+        if price is not None:
+            prices.append(price)
+    return prices
 
 
 def _limit(value: Any) -> int | None:

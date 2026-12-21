@@ -589,6 +589,22 @@ like any other unpriced model. Unchanged catalog prices keep the same book ident
 across refreshes; a resumed session whose restated cap carries changed prices follows
 the profile-adoption rules described under refresh below.
 
+A Gateway may also list, at `/v1/retired-models`, model IDs it no longer serves: a
+renamed ID priced as the ID it is served under now, or a removed model at its last
+price. To keep the cost of usage recorded under them, price cost reports with
+`await prices.usage_priced()` (or `usage_price_book()`), which also read that list
+and add those IDs. Don't give that book to a budget: it would admit a new step for a
+retired ID and reserve for it, and the Gateway refuses the request. `price_book()`,
+`priced()`, `get_models()` and `served_model_catalog()` never read it. A Gateway
+without the route (404) gives the same prices as `priced()`, and a malformed entry
+only leaves its own ID unpriced.
+
+```python
+from cayu.sessions import EventQuery
+
+cost = await app.get_sessions_cost(EventQuery(agent_name="assistant"), await prices.usage_priced())
+```
+
 This uses ordinary Runtime reservations and estimate-based settlement. The helper
 is optional: inference does not fetch prices automatically. It makes an authenticated
 `/v1/models` lookup and returns an independently usable `PriceBook`; applications
