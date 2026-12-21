@@ -97,6 +97,8 @@ from cayu.storage._tool_call_preauthorization_schema import (
 from cayu.storage._trace_event_schema import POSTGRES_TRACE_EVENTS_DDL, TRACE_EVENTS_REVISION
 from cayu.storage._usage_event_schema import POSTGRES_USAGE_EVENTS_DDL
 from cayu.storage._usage_projection_schema import (
+    HOSTED_SEARCH_BILLING_REVISION,
+    POSTGRES_HOSTED_SEARCH_BILLING_DDL,
     POSTGRES_USAGE_PROJECTION_DDL,
     USAGE_PROJECTION_REVISION,
 )
@@ -1110,6 +1112,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     KNOWLEDGE_CHECK_RENEWALS_REVISION: POSTGRES_KNOWLEDGE_CHECK_RENEWALS_DDL,
     # Who a notice's text may be shown to.
     NOTICE_TEXT_AUDIENCE_REVISION: POSTGRES_NOTICE_TEXT_AUDIENCE_DDL,
+    # Hosted calls count what their provider billed, under the tool that ran.
+    HOSTED_SEARCH_BILLING_REVISION: POSTGRES_HOSTED_SEARCH_BILLING_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

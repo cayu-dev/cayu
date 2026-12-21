@@ -103,7 +103,7 @@ from cayu.storage._receipt_ledger_rows import join_receipt_ledger
 from cayu.storage._session_execution import PostgresSessionExecutionMixin
 from cayu.storage._session_summary_schema import SESSION_SUMMARY_REVISION
 from cayu.storage._trace_event_schema import TRACE_EVENTS_REVISION
-from cayu.storage._usage_projection_schema import USAGE_PROJECTION_REVISION
+from cayu.storage._usage_projection_schema import HOSTED_SEARCH_BILLING_REVISION
 from cayu.storage.budget_postgres import PostgresBudgetLedger as PostgresBudgetLedger
 from cayu.storage.event_watchers_postgres import (
     PostgresEventWatcherStore as PostgresEventWatcherStore,
@@ -486,7 +486,7 @@ _POSTGRES_SESSION_MIN_REQUIRED_REVISION = max(
     EVENT_CHAIN_REVISION,
     TRACE_EVENTS_REVISION,
     SESSION_SUMMARY_REVISION,
-    USAGE_PROJECTION_REVISION,
+    HOSTED_SEARCH_BILLING_REVISION,
 )
 
 _SESSION_LABELS_QUERY = locked_reads.SESSION_LABELS_QUERY

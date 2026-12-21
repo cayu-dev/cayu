@@ -5,7 +5,7 @@ each ``tool.call.completed`` or ``tool.call.failed`` event with a tool name is o
 call (failed ones also a failure), each ``tool.call.approved`` or
 ``tool.call.approval_denied`` event with a tool name is one approval decision, and
 each ``model.hosted_tool_call`` whose payload ``tool_type`` is ``web_search`` and
-whose ``status`` is a terminal string is one ``openai_web_search`` call. Only
+whose ``status`` is a terminal string is one call of the hosted tool it names. Only
 hosted calls read the payload; every other event is tallied from its columns. The
 statement reads ``cayu_usage_events``, the narrow copy of those events, under the
 ``cayu_events`` name so event query plans and access bounds apply unchanged. It is
@@ -22,9 +22,8 @@ from cayu import tool_inventory
 from cayu.events import EventType
 from cayu.sessions.event_queries import EventQuery
 from cayu.storage import _session_store_sql as session_store_sql
-from cayu.tool_inventory import TOOL_USAGE_EVENT_TYPES
+from cayu.tool_inventory import DEFAULT_HOSTED_TOOL_NAME, TOOL_USAGE_EVENT_TYPES
 
-HOSTED_WEB_SEARCH_TOOL_NAME = "openai_web_search"
 _HOSTED_TERMINAL_STATUSES = tuple(sorted(tool_inventory._HOSTED_TERMINAL_STATUSES))
 
 
@@ -70,6 +69,17 @@ def _quoted(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _hosted_tool(
+    payload_text: Callable[[str], str], payload_is_string: Callable[[str], str]
+) -> str:
+    """The tool a hosted call counts under; matches ``tool_inventory.hosted_tool_name``."""
+
+    return (
+        f"CASE WHEN {payload_is_string('hosted_tool')} THEN {payload_text('hosted_tool')} "
+        f"ELSE {_quoted(DEFAULT_HOSTED_TOOL_NAME)} END"
+    )
+
+
 def tool_usage_totals_sql(
     *,
     dialect: session_store_sql.SessionStoreSqlDialect,
@@ -111,7 +121,7 @@ def tool_usage_totals_sql(
         SELECT
             CASE
                 WHEN cayu_events.event_type = {hosted}
-                THEN {_quoted(HOSTED_WEB_SEARCH_TOOL_NAME)}
+                THEN {_hosted_tool(payload_text, payload_is_string)}
                 ELSE cayu_events.tool_name
             END AS tool,
             SUM(CASE WHEN {call} THEN 1 ELSE 0 END) AS calls,
@@ -148,8 +158,8 @@ def tool_call_heads_sql(
 
     With ``raw_names``, each name is one ``(tool_name, sequence)`` index range
     read newest first and only ``limit`` rows deep, so a rare tool costs as much
-    as a common one. ``openai_web_search`` also reads hosted web searches. With
-    ``None``, every call event is read newest first. ``payload_text`` and
+    as a common one. Hosted calls are read the same way, through the index on the
+    tool they name. With ``None``, every call event is read newest first. ``payload_text`` and
     ``payload_is_string`` render the copy's payload members as in
     ``tool_usage_totals_sql``.
     """
@@ -164,9 +174,10 @@ def tool_call_heads_sql(
         f"AND {payload_text('tool_type')} = 'web_search' AND {payload_is_string('status')} "
         f"AND {payload_text('status')} IN ({statuses}))"
     )
+    hosted_tool = _hosted_tool(payload_text, payload_is_string)
     columns = (
         "sequence, session_id, event_id, "
-        f"CASE WHEN event_type = {hosted} THEN {_quoted(HOSTED_WEB_SEARCH_TOOL_NAME)} "
+        f"CASE WHEN event_type = {hosted} THEN {hosted_tool} "
         f"ELSE tool_name END AS tool_name"
     )
     before = "" if before_sequence is None else f" AND sequence < {marker}"
@@ -192,13 +203,12 @@ def tool_call_heads_sql(
                 f"ORDER BY sequence DESC LIMIT {marker}"
             )
             params.extend((name, *before_params, limit))
-        if HOSTED_WEB_SEARCH_TOOL_NAME in raw_names:
             parts.append(
                 f"SELECT {columns} FROM cayu_usage_events "
-                f"WHERE {hosted_call}{before} "
+                f"WHERE {hosted_tool} = {marker} AND {hosted_call}{before} "
                 f"ORDER BY sequence DESC LIMIT {marker}"
             )
-            params.extend((*before_params, limit))
+            params.extend((name, *before_params, limit))
     if not parts:
         return "SELECT NULL WHERE 1 = 0", ()
     union = " UNION ALL ".join(

@@ -1352,7 +1352,8 @@ def _estimate_session_cost(
     """Estimate one session from already validated scalar inputs and a pricing snapshot."""
 
     from cayu.budgets.aggregates import (
-        aggregate_hosted_tool_usage_metrics_from_event_payload,
+        hosted_tool_cost_metrics_from_event_payload,
+        hosted_tool_is_free,
     )
 
     line_items: list[CostLineItem] = []
@@ -1363,7 +1364,7 @@ def _estimate_session_cost(
             raise TypeError("events must contain Event instances.")
         if event.type != EventType.MODEL_HOSTED_TOOL_CALL:
             continue
-        hosted_metrics = aggregate_hosted_tool_usage_metrics_from_event_payload(event.payload)
+        hosted_metrics = hosted_tool_cost_metrics_from_event_payload(event.payload)
         if hosted_metrics is None:
             continue
         model_attempt_id = _optional_nonblank(event.payload.get("model_attempt_id"))
@@ -1396,7 +1397,6 @@ def _estimate_session_cost(
         auxiliary = event.type == EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED
         model_step += int(not auxiliary)
         line_step = 0 if auxiliary else model_step
-        metrics = _cost_usage_metrics_from_event_payload(event.payload)
         execution_profile_fingerprint = _optional_execution_profile_fingerprint(
             event.payload.get("execution_profile_fingerprint")
         )
@@ -1406,8 +1406,9 @@ def _estimate_session_cost(
             if model_attempt_id is None
             else hosted_by_attempt.pop((event.session_id, model_attempt_id), None)
         )
-        if hosted_evidence is not None:
-            metrics = _merge_hosted_cost_metrics(metrics, hosted_evidence[0])
+        metrics = _cost_usage_metrics_from_event_payload(
+            event.payload, None if hosted_evidence is None else hosted_evidence[0]
+        )
         if metrics is None:
             line_items.append(
                 _unpriced_line_item(
@@ -1440,6 +1441,8 @@ def _estimate_session_cost(
         *(evidence for evidence in hosted_by_attempt.values()),
     ]
     for hosted_metrics, timestamp, execution_profile_fingerprint in remaining_hosted:
+        if hosted_tool_is_free(hosted_metrics):
+            continue
         line_items.append(
             _cost_line_item(
                 model_step=0,
@@ -2117,14 +2120,61 @@ def _optional_billing_identity(value: object) -> BillingIdentity | None:
         return None
 
 
-def _cost_usage_metrics_from_event_payload(payload: dict[str, Any]) -> UsageMetrics | None:
+def _cost_usage_metrics_from_event_payload(
+    payload: dict[str, Any],
+    hosted: UsageMetrics | None = None,
+) -> UsageMetrics | None:
     """Return priceable metrics without reinterpreting a normalized projection.
 
     A present ``usage_metrics`` field is authoritative even when malformed. The
     strict raw-usage fallback remains only for events written before normalized
     usage was published. Invalid price-relevant data makes the step unpriced
     instead of aborting cost composition or budget enforcement.
+
+    ``hosted`` is the attempt's terminal hosted-call evidence. Every reader of cost
+    events builds a completion's metrics here, by one rule: identity and tokens come
+    from the completion; the search count comes from that evidence when there is
+    some, else from the completion's own count; and a step is priceable when it has
+    token usage or a search that was billed or may have been. Token usage that is
+    there but can't be read leaves the step unpriced, whatever the searches cost.
     """
+
+    from cayu.budgets.aggregates import hosted_tool_is_free
+
+    metrics = _token_cost_metrics(payload)
+    if metrics is None and (
+        payload.get("usage_normalization_failed") is True
+        or "usage_metrics" in payload
+        or payload.get("usage") is not None
+    ):
+        return None
+    hosted_tools = (
+        hosted_tool_usage_metrics_from_payload(payload) if hosted is None else hosted.hosted_tools
+    )
+    if hosted_tools is None:
+        return metrics
+    if metrics is None:
+        if hosted_tool_is_free(hosted_tools):
+            # Free calls say nothing about the tokens of a completion without usage.
+            return None
+        metrics = UsageMetrics(
+            provider_name=_optional_nonblank(payload.get("provider_name")),
+            requested_model=_optional_nonblank(payload.get("requested_model")),
+            model=_optional_nonblank(payload.get("model")),
+            billing_identity=_optional_billing_identity(payload.get("billing_identity")),
+        )
+    update: dict[str, object] = {"hosted_tools": hosted_tools}
+    if hosted is not None:
+        update |= {
+            "provider_name": metrics.provider_name or hosted.provider_name,
+            "requested_model": metrics.requested_model or hosted.requested_model,
+            "model": metrics.model or hosted.model,
+        }
+    return metrics.model_copy(update=update, deep=True)
+
+
+def _token_cost_metrics(payload: dict[str, Any]) -> UsageMetrics | None:
+    """A completion's own usage, leaving out its hosted count; None when it has none."""
 
     if payload.get("usage_normalization_failed") is True:
         return None
@@ -2143,26 +2193,11 @@ def _cost_usage_metrics_from_event_payload(payload: dict[str, Any]) -> UsageMetr
             MAX_USAGE_PRICING_INPUT_BYTES,
         ):
             return None
-        try:
-            metrics = usage_metrics_from_event_payload(pricing_payload)
-        except (TypeError, ValueError):
-            return None
-    else:
-        try:
-            metrics = usage_metrics_from_event_payload(payload)
-        except (TypeError, ValueError):
-            return None
-    hosted_tools = hosted_tool_usage_metrics_from_payload(payload)
-    if hosted_tools is None:
-        return metrics
-    if metrics is None:
-        return UsageMetrics(
-            provider_name=_optional_nonblank(payload.get("provider_name")),
-            requested_model=_optional_nonblank(payload.get("requested_model")),
-            model=_optional_nonblank(payload.get("model")),
-            hosted_tools=hosted_tools,
-        )
-    return metrics.model_copy(update={"hosted_tools": hosted_tools}, deep=True)
+        payload = pricing_payload
+    try:
+        return usage_metrics_from_event_payload(payload)
+    except (TypeError, ValueError):
+        return None
 
 
 def _combine_hosted_cost_metrics(left: UsageMetrics, right: UsageMetrics) -> UsageMetrics:
@@ -2186,23 +2221,6 @@ def _combine_hosted_cost_metrics(left: UsageMetrics, right: UsageMetrics) -> Usa
                 + right.hosted_tools.web_search_outcome_unknown
             ),
         ),
-    )
-
-
-def _merge_hosted_cost_metrics(
-    metrics: UsageMetrics | None,
-    hosted: UsageMetrics,
-) -> UsageMetrics:
-    if metrics is None:
-        return hosted
-    return metrics.model_copy(
-        update={
-            "provider_name": metrics.provider_name or hosted.provider_name,
-            "requested_model": metrics.requested_model or hosted.requested_model,
-            "model": metrics.model or hosted.model,
-            "hosted_tools": hosted.hosted_tools,
-        },
-        deep=True,
     )
 
 

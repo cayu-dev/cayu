@@ -42,6 +42,8 @@ TOOL_USAGE_EVENT_TYPES = (
     EventType.TOOL_CALL_APPROVAL_DENIED,
     EventType.MODEL_HOSTED_TOOL_CALL,
 )
+#: The tool a hosted call without a ``hosted_tool`` name ran.
+DEFAULT_HOSTED_TOOL_NAME = "openai_web_search"
 _HOSTED_TERMINAL_STATUSES = frozenset({"completed", "failed", "incomplete", "outcome_unknown"})
 _LINE_BREAKS = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -132,6 +134,16 @@ class ToolUsageContribution:
     outcome: Literal["completed", "failed", "incomplete", "outcome_unknown"] | None = None
 
 
+def hosted_tool_name(payload: Mapping[str, object]) -> str:
+    """The registered hosted tool a hosted call counts under.
+
+    Events from before an adapter named its tool came from OpenAI's, the only one.
+    """
+
+    name = payload.get("hosted_tool")
+    return name if type(name) is str else DEFAULT_HOSTED_TOOL_NAME
+
+
 def tool_usage_contribution(event: Event) -> ToolUsageContribution | None:
     """One retained terminal call or approval decision; never infer missing outcomes."""
     if event.type == EventType.MODEL_HOSTED_TOOL_CALL:
@@ -153,7 +165,10 @@ def tool_usage_contribution(event: Event) -> ToolUsageContribution | None:
         else:
             outcome = "outcome_unknown"
         return ToolUsageContribution(
-            "openai_web_search", calls=1, failures=int(status == "failed"), outcome=outcome
+            hosted_tool_name(event.payload),
+            calls=1,
+            failures=int(status == "failed"),
+            outcome=outcome,
         )
     if event.tool_name is None:
         return None

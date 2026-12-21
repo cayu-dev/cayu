@@ -24,7 +24,8 @@ from typing import Any, Protocol, cast
 
 from cayu._validation import compact_json_utf8_size, durable_json_object_from_pairs
 from cayu.budgets.aggregates import (
-    aggregate_hosted_tool_usage_metrics_from_event_payload,
+    hosted_tool_cost_metrics_from_event_payload,
+    hosted_tool_is_free,
     summary_usage_metrics_from_event_payload,
 )
 from cayu.budgets.base import is_complete_budget_reconciliation_pricing
@@ -32,7 +33,6 @@ from cayu.budgets.pricing import (
     PriceBook,
     _combine_hosted_cost_metrics,
     _cost_usage_metrics_from_event_payload,
-    _merge_hosted_cost_metrics,
     estimate_model_step_cost,
 )
 from cayu.budgets.usage import (
@@ -106,7 +106,7 @@ class CallPricer:
 
         if event.type == EventType.MODEL_HOSTED_TOOL_CALL:
             try:
-                hosted = aggregate_hosted_tool_usage_metrics_from_event_payload(event.payload)
+                hosted = hosted_tool_cost_metrics_from_event_payload(event.payload)
             except (TypeError, ValueError):
                 # Malformed hosted evidence is skipped, as the usage totals skip it.
                 return None
@@ -123,11 +123,11 @@ class CallPricer:
                     else (_combine_hosted_cost_metrics(current[0], hosted), current[1])
                 )
             return None
-        metrics = _cost_usage_metrics_from_event_payload(event.payload)
         attempt = _optional_string(event.payload.get("model_attempt_id"))
         claimed = None if attempt is None else self._hosted.pop(attempt, None)
-        if claimed is not None:
-            metrics = _merge_hosted_cost_metrics(metrics, claimed[0])
+        metrics = _cost_usage_metrics_from_event_payload(
+            event.payload, None if claimed is None else claimed[0]
+        )
         if metrics is None:
             return CallCost(priced=False, reason="no usage evidence")
         return self._price(metrics, event.timestamp)
@@ -135,7 +135,11 @@ class CallPricer:
     def unclaimed(self) -> list[CallCost]:
         """Hosted tool calls no completion claimed, each priced on its own."""
 
-        return [self._price(metrics, at) for metrics, at in (*self._loose, *self._hosted.values())]
+        return [
+            self._price(metrics, at)
+            for metrics, at in (*self._loose, *self._hosted.values())
+            if not hosted_tool_is_free(metrics)
+        ]
 
     def _price(self, metrics: UsageMetrics, at: datetime) -> CallCost:
         estimate = estimate_model_step_cost(

@@ -94,6 +94,8 @@ from cayu.storage._tool_call_preauthorization_schema import (
 from cayu.storage._trace_event_schema import SQLITE_TRACE_EVENTS_DDL, TRACE_EVENTS_REVISION
 from cayu.storage._usage_event_schema import SQLITE_USAGE_EVENTS_DDL
 from cayu.storage._usage_projection_schema import (
+    HOSTED_SEARCH_BILLING_REVISION,
+    SQLITE_HOSTED_SEARCH_BILLING_DDL,
     SQLITE_USAGE_EVENT_ADDED_COLUMNS,
     SQLITE_USAGE_PROJECTION_DDL,
     USAGE_PROJECTION_REVISION,
@@ -892,6 +894,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     KNOWLEDGE_CHECK_RENEWALS_REVISION: SQLITE_KNOWLEDGE_CHECK_RENEWALS_DDL,
     # Who a notice's text may be shown to; its column is added by _MIGRATION_ADD_COLUMNS.
     NOTICE_TEXT_AUDIENCE_REVISION: "",
+    # Hosted calls count what their provider billed, under the tool that ran.
+    HOSTED_SEARCH_BILLING_REVISION: SQLITE_HOSTED_SEARCH_BILLING_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

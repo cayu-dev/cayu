@@ -54,7 +54,10 @@ from cayu.storage._task_progress_schema import TASK_PROGRESS_REVISION
 from cayu.storage._task_series_schema import TASK_SERIES_REVISION
 from cayu.storage._tool_call_preauthorization_schema import TOOL_CALL_PREAUTHORIZATION_REVISION
 from cayu.storage._trace_event_schema import TRACE_EVENTS_REVISION
-from cayu.storage._usage_projection_schema import USAGE_PROJECTION_REVISION
+from cayu.storage._usage_projection_schema import (
+    HOSTED_SEARCH_BILLING_REVISION,
+    USAGE_PROJECTION_REVISION,
+)
 
 # Prefix for every Cayu-owned table, so Cayu state never collides with an app's own
 # tables in a shared database.
@@ -825,6 +828,19 @@ REVISIONS: tuple[Revision, ...] = (
     # stores require it.
     Revision(
         revision=NOTICE_TEXT_AUDIENCE_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # A hosted call says how many searches its provider billed and which hosted tool
+    # ran. The usage triggers copy both and count by them, and an index finds hosted
+    # calls by tool. Stored totals stay as they are: events from before carry neither
+    # and count as they did. Older binaries write events without them and read the same
+    # tables, so they keep working, except that they count a call with a billed count as
+    # one when they read it from its event: a usage series whose buckets split an hour
+    # holding such a call is refused there, because it disagrees with the stored totals.
+    # The floor stays at revision 161's. Session stores require it.
+    Revision(
+        revision=HOSTED_SEARCH_BILLING_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

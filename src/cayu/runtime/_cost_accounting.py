@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from cayu._validation import MAX_DURABLE_JSON_INTEGER, JsonUtf8SizeCounter, require_clean_nonblank
-from cayu.budgets.aggregates import aggregate_hosted_tool_usage_metrics_from_event_payload
+from cayu.budgets.aggregates import (
+    hosted_tool_cost_metrics_from_event_payload,
+    hosted_tool_is_free,
+)
 from cayu.budgets.pricing import (
     CausalBudgetCostSummary,
     CostLineItem,
@@ -21,7 +24,6 @@ from cayu.budgets.pricing import (
     _cost_line_item,
     _cost_usage_metrics_from_event_payload,
     _effective_date,
-    _merge_hosted_cost_metrics,
     _missing_usage_pricing_reason,
     _optional_billing_identity,
     _optional_execution_profile_fingerprint,
@@ -281,7 +283,7 @@ class CostAccountingReducer:
         self._current_pending = self._pending.pop(key, [])
 
     def _add_hosted(self, sequence: int, event: Event) -> None:
-        metrics = aggregate_hosted_tool_usage_metrics_from_event_payload(event.payload)
+        metrics = hosted_tool_cost_metrics_from_event_payload(event.payload)
         if metrics is None:
             return
         profile = _optional_execution_profile_fingerprint(
@@ -307,12 +309,12 @@ class CostAccountingReducer:
 
     def _add_completion(self, sequence: int, event: Event) -> None:
         auxiliary = event.type == EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED
-        metrics = _cost_usage_metrics_from_event_payload(event.payload)
+        metrics = _cost_usage_metrics_from_event_payload(
+            event.payload, None if self._completion_seen else self._hosted
+        )
         profile = _optional_execution_profile_fingerprint(
             event.payload.get("execution_profile_fingerprint")
         )
-        if not self._completion_seen and self._hosted is not None:
-            metrics = _merge_hosted_cost_metrics(metrics, self._hosted)
         self._completion_seen = True
         if metrics is None:
             item = _unpriced_line_item(
@@ -354,7 +356,11 @@ class CostAccountingReducer:
         for sequence, event in self._current_pending:
             if event.type in {EventType.MODEL_COMPLETED, EventType.MODEL_AUXILIARY_ATTEMPT_SETTLED}:
                 self._add_completion(sequence, event)
-        if not self._completion_seen and self._hosted is not None:
+        if (
+            not self._completion_seen
+            and self._hosted is not None
+            and not hosted_tool_is_free(self._hosted)
+        ):
             assert self._hosted_time is not None
             self._add_item(
                 2 if self._key[1] else 1,

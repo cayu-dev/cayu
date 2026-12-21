@@ -1443,8 +1443,8 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
     policies[EventType.MODEL_TEXT_DELTA] = model_delta
     policies[EventType.MODEL_THINKING_DELTA] = model_delta
     policies[EventType.MODEL_HOSTED_TOOL_CALL] = _observed_policy(
-        "action attempt call_id max_attempts model model_attempt_id model_step_id "
-        "provider_name provider_operation_id source_count status step tool_type",
+        "action attempt billed_searches call_id hosted_tool max_attempts model "
+        "model_attempt_id model_step_id provider_name provider_operation_id source_count status step tool_type",
         owned_nested_paths={
             ("action", "type"),
             ("action", "query"),

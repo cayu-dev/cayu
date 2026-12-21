@@ -98,7 +98,7 @@ from cayu.storage._read_lanes import ReadLane, current_read_lane
 from cayu.storage._session_execution import SQLiteSessionExecutionMixin
 from cayu.storage._session_summary_schema import SESSION_SUMMARY_REVISION
 from cayu.storage._trace_event_schema import TRACE_EVENTS_REVISION
-from cayu.storage._usage_projection_schema import USAGE_PROJECTION_REVISION
+from cayu.storage._usage_projection_schema import HOSTED_SEARCH_BILLING_REVISION
 from cayu.storage.targets import require_sqlite_store_allowed
 
 if TYPE_CHECKING:
@@ -476,7 +476,7 @@ _SQLITE_SESSION_MIN_REQUIRED_REVISION = max(
     EVENT_CHAIN_REVISION,
     TRACE_EVENTS_REVISION,
     SESSION_SUMMARY_REVISION,
-    USAGE_PROJECTION_REVISION,
+    HOSTED_SEARCH_BILLING_REVISION,
 )
 _T = TypeVar("_T")
 # Read-only connections per file-backed session store. Interactive reads (one

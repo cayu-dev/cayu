@@ -47,10 +47,13 @@ from cayu.storage._usage_event_schema import (
     postgres_usage_event_update_trigger,
     sqlite_usage_event_triggers,
 )
+from cayu.tool_inventory import DEFAULT_HOSTED_TOOL_NAME
 
 #: The storage revision that adds the usage projections. Several sessions add
 #: revisions at once, so keep this the only place that names the number.
 USAGE_PROJECTION_REVISION = 157
+#: Hosted calls count what their provider billed, under the tool that ran.
+HOSTED_SEARCH_BILLING_REVISION = 170
 
 #: Input-token boundaries that split projection rows. They are the tier
 #: boundaries of the price books Cayu ships and documents; a request whose book
@@ -111,7 +114,6 @@ USAGE_TYPES: tuple[str, ...] = (
 PRICED_TYPES: tuple[str, ...] = USAGE_TYPES[:3]
 MODEL_TYPES: tuple[str, ...] = USAGE_TYPES[:2]
 HOSTED = "model.hosted_tool_call"
-HOSTED_WEB_SEARCH_TOOL_NAME = "openai_web_search"
 _HOSTED_TERMINAL_STATUSES = ("completed", "failed", "incomplete", "outcome_unknown")
 
 PROJECTION_TABLES: tuple[str, ...] = (
@@ -128,6 +130,24 @@ _MAX = MAX_AGGREGATE_USAGE_COUNTER
 _COMPACTION_LOCK = 0x6361797575736167
 _COMMA_LINE = ",\n        "
 _COMMA_SHORT = ",\n    "
+
+
+def _sqlite_hosted_tool(payload: str) -> str:
+    """The tool a hosted call counts under; matches ``tool_inventory.hosted_tool_name``."""
+
+    return (
+        f"CASE WHEN json_type({payload}, '$.hosted_tool') = 'text' "
+        f"THEN json_extract({payload}, '$.hosted_tool') ELSE '{DEFAULT_HOSTED_TOOL_NAME}' END"
+    )
+
+
+def _postgres_hosted_tool(payload: str) -> str:
+    """The tool a hosted call counts under; matches ``tool_inventory.hosted_tool_name``."""
+
+    return (
+        f"CASE WHEN jsonb_typeof({payload} -> 'hosted_tool') = 'string' "
+        f"THEN {payload} ->> 'hosted_tool' ELSE '{DEFAULT_HOSTED_TOOL_NAME}' END"
+    )
 
 
 def _sql_list(values: tuple[str, ...]) -> str:
@@ -297,7 +317,7 @@ def sqlite_tool_delta(source: str) -> str:
     )
     call = f"e.event_type IN ('tool.call.completed', 'tool.call.failed', '{HOSTED}')"
     return f"""SELECT
-        CASE WHEN e.event_type = '{HOSTED}' THEN '{HOSTED_WEB_SEARCH_TOOL_NAME}'
+        CASE WHEN e.event_type = '{HOSTED}' THEN {_sqlite_hosted_tool("e.payload_json")}
              ELSE e.tool_name END AS tool_name,
         COALESCE(e.agent_name, '') AS agent_name,
         substr(e.timestamp, 1, 13) || ':00:00+00:00' AS hour_start,
@@ -446,7 +466,8 @@ def _sqlite_tool_last_call(row: str) -> str:
     agent = f"COALESCE(x.agent_name, '') = {row}.agent_name"
     hosted = (
         f"SELECT MAX(x.timestamp) FROM cayu_usage_events AS x "
-        f"WHERE {row}.tool_name = '{HOSTED_WEB_SEARCH_TOOL_NAME}' AND x.event_type = '{HOSTED}' "
+        f"WHERE x.event_type = '{HOSTED}' "
+        f"AND {row}.tool_name = {_sqlite_hosted_tool('x.payload_json')} "
         f"AND {hour} AND {agent} "
         "AND json_type(x.payload_json, '$.tool_type') = 'text' "
         "AND json_extract(x.payload_json, '$.tool_type') = 'web_search' "
@@ -586,6 +607,44 @@ DELETE FROM cayu_tool_usage;
 {_sqlite_add(_SQLITE_ALL_EVENTS)};
 """
 
+_SQLITE_USAGE_PROJECTION_TRIGGERS = f"""
+CREATE TRIGGER IF NOT EXISTS cayu_usage_projection_replace
+BEFORE INSERT ON cayu_usage_events
+FOR EACH ROW
+WHEN NEW.event_type IN ({_ALL_COPIED_TYPES_SQL})
+ AND EXISTS (SELECT 1 FROM cayu_usage_events WHERE sequence = NEW.sequence)
+BEGIN
+    {_sqlite_remove(_SQLITE_EXISTING)};
+END;
+
+CREATE TRIGGER IF NOT EXISTS cayu_usage_projection_insert
+AFTER INSERT ON cayu_usage_events
+FOR EACH ROW
+WHEN NEW.event_type IN ({_ALL_COPIED_TYPES_SQL})
+BEGIN
+    {_sqlite_identity_intern(_sqlite_row("NEW"))};
+    {_sqlite_add(_sqlite_row("NEW"))};
+END;
+
+CREATE TRIGGER IF NOT EXISTS cayu_usage_projection_delete
+AFTER DELETE ON cayu_usage_events
+FOR EACH ROW
+WHEN OLD.event_type IN ({_ALL_COPIED_TYPES_SQL})
+BEGIN
+    {_sqlite_remove(_sqlite_row("OLD"))};
+END;
+
+CREATE TRIGGER IF NOT EXISTS cayu_usage_projection_update
+AFTER UPDATE ON cayu_usage_events
+FOR EACH ROW
+WHEN OLD.event_type IN ({_ALL_COPIED_TYPES_SQL}) OR NEW.event_type IN ({_ALL_COPIED_TYPES_SQL})
+BEGIN
+    {_sqlite_remove(_sqlite_row("OLD"))};
+    {_sqlite_identity_intern(_sqlite_row("NEW"))};
+    {_sqlite_add(_sqlite_row("NEW"))};
+END;
+"""
+
 SQLITE_USAGE_PROJECTION_DDL = f"""
 UPDATE cayu_usage_events SET
     agent_name = (SELECT event.agent_name FROM cayu_events AS event
@@ -634,41 +693,25 @@ CREATE TABLE IF NOT EXISTS cayu_tool_usage (
 
 {SQLITE_USAGE_PROJECTION_REBUILD}
 
-CREATE TRIGGER IF NOT EXISTS cayu_usage_projection_replace
-BEFORE INSERT ON cayu_usage_events
-FOR EACH ROW
-WHEN NEW.event_type IN ({_ALL_COPIED_TYPES_SQL})
- AND EXISTS (SELECT 1 FROM cayu_usage_events WHERE sequence = NEW.sequence)
-BEGIN
-    {_sqlite_remove(_SQLITE_EXISTING)};
-END;
+{_SQLITE_USAGE_PROJECTION_TRIGGERS}"""
 
-CREATE TRIGGER IF NOT EXISTS cayu_usage_projection_insert
-AFTER INSERT ON cayu_usage_events
-FOR EACH ROW
-WHEN NEW.event_type IN ({_ALL_COPIED_TYPES_SQL})
-BEGIN
-    {_sqlite_identity_intern(_sqlite_row("NEW"))};
-    {_sqlite_add(_sqlite_row("NEW"))};
-END;
 
-CREATE TRIGGER IF NOT EXISTS cayu_usage_projection_delete
-AFTER DELETE ON cayu_usage_events
-FOR EACH ROW
-WHEN OLD.event_type IN ({_ALL_COPIED_TYPES_SQL})
-BEGIN
-    {_sqlite_remove(_sqlite_row("OLD"))};
-END;
-
-CREATE TRIGGER IF NOT EXISTS cayu_usage_projection_update
-AFTER UPDATE ON cayu_usage_events
-FOR EACH ROW
-WHEN OLD.event_type IN ({_ALL_COPIED_TYPES_SQL}) OR NEW.event_type IN ({_ALL_COPIED_TYPES_SQL})
-BEGIN
-    {_sqlite_remove(_sqlite_row("OLD"))};
-    {_sqlite_identity_intern(_sqlite_row("NEW"))};
-    {_sqlite_add(_sqlite_row("NEW"))};
-END;
+#: A hosted call says what it was billed for and which tool ran. The triggers copy both
+#: and count by them. Events from before carry neither and count as they did, so the
+#: stored totals stay as they are.
+SQLITE_HOSTED_SEARCH_BILLING_DDL = f"""
+DROP TRIGGER IF EXISTS cayu_usage_events_insert;
+DROP TRIGGER IF EXISTS cayu_usage_events_delete;
+DROP TRIGGER IF EXISTS cayu_usage_events_update;
+DROP TRIGGER IF EXISTS cayu_usage_projection_replace;
+DROP TRIGGER IF EXISTS cayu_usage_projection_insert;
+DROP TRIGGER IF EXISTS cayu_usage_projection_delete;
+DROP TRIGGER IF EXISTS cayu_usage_projection_update;
+{sqlite_usage_event_triggers(attributed=True)}
+{_SQLITE_USAGE_PROJECTION_TRIGGERS}
+CREATE INDEX IF NOT EXISTS idx_cayu_usage_events_hosted_tool
+    ON cayu_usage_events(({_sqlite_hosted_tool("payload_json")}), sequence)
+    WHERE event_type = '{HOSTED}';
 """
 
 
@@ -983,7 +1026,7 @@ def _postgres_tool_values() -> str:
     call = f"ev.event_type IN ('tool.call.completed', 'tool.call.failed', '{HOSTED}')"
     return f"""
         tool_counted := {_postgres_tool_counted()};
-        tool_key := CASE WHEN ev.event_type = '{HOSTED}' THEN '{HOSTED_WEB_SEARCH_TOOL_NAME}'
+        tool_key := CASE WHEN ev.event_type = '{HOSTED}' THEN {_postgres_hosted_tool("ev.payload")}
                          ELSE ev.tool_name END;
         tool_calls := CASE WHEN {call} THEN 1 ELSE 0 END;
         tool_failures := CASE WHEN ev.event_type = 'tool.call.failed' THEN 1
@@ -1000,8 +1043,8 @@ def _postgres_tool_last_call(row: str) -> str:
     agent = f"COALESCE(x.agent_name, '') = {row}.agent_name"
     return f"""GREATEST(
                 (SELECT MAX(x.timestamp) FROM cayu_usage_events AS x
-                 WHERE {row}.tool_name = '{HOSTED_WEB_SEARCH_TOOL_NAME}'
-                   AND x.event_type = '{HOSTED}'
+                 WHERE x.event_type = '{HOSTED}'
+                   AND {row}.tool_name = {_postgres_hosted_tool("x.payload")}
                    AND {hour} AND {agent}
                    AND jsonb_typeof(x.payload -> 'tool_type') = 'string'
                    AND x.payload ->> 'tool_type' = 'web_search'
@@ -1296,7 +1339,7 @@ def _postgres_tool_backfill() -> str:
         tool_name, agent_name, hour_start, calls, failures, approved, rejected, last_used_at
     )
     SELECT
-        CASE WHEN ev.event_type = '{HOSTED}' THEN '{HOSTED_WEB_SEARCH_TOOL_NAME}'
+        CASE WHEN ev.event_type = '{HOSTED}' THEN {_postgres_hosted_tool("ev.payload")}
              ELSE ev.tool_name END,
         COALESCE(ev.agent_name, ''),
         {_postgres_hour("ev.timestamp")},
@@ -1434,4 +1477,18 @@ POSTGRES_USAGE_PROJECTION_DDL: tuple[str, ...] = (
     FOR EACH ROW EXECUTE FUNCTION cayu_track_usage_projection()
     """,
     *POSTGRES_USAGE_PROJECTION_REBUILD,
+)
+
+#: See ``SQLITE_HOSTED_SEARCH_BILLING_DDL``. The triggers stay; their functions change.
+POSTGRES_HOSTED_SEARCH_BILLING_DDL: tuple[str, ...] = (
+    # A writer between two of these would store an event by half of them.
+    "LOCK TABLE cayu_events, cayu_usage_events IN ACCESS EXCLUSIVE MODE",
+    postgres_usage_event_function(attributed=True),
+    _postgres_price_identity_function(),
+    _postgres_projection_function(),
+    _postgres_apply_function(),
+    _postgres_compact_function(),
+    f"""CREATE INDEX IF NOT EXISTS idx_cayu_usage_events_hosted_tool
+        ON cayu_usage_events(({_postgres_hosted_tool("payload")}), sequence)
+        WHERE event_type = '{HOSTED}'""",
 )

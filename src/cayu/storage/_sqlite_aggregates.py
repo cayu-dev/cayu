@@ -40,15 +40,27 @@ from cayu.sessions.usage import UsageRollupQuery
 from cayu.storage._reported_costs import reported_cost_page, reported_cost_statement
 from cayu.storage._session_store_sql import SessionQuerySqlPlan
 
+# The searches one finished hosted call was billed for; matches hosted_billed_searches.
+_BILLED_SEARCHES_SQL = f"""CASE
+                WHEN json_type(event.payload_json, '$.billed_searches') = 'integer'
+                 AND json_extract(event.payload_json, '$.billed_searches')
+                     BETWEEN 0 AND {MAX_AGGREGATE_USAGE_COUNTER}
+                THEN json_extract(event.payload_json, '$.billed_searches')
+                ELSE 1 END"""
+
 # Match aggregate_hosted_tool_usage_metrics_from_event_payload: progress is not usage.
 # Reuse across headline/groups, series, per-session totals and pricing populations.
-_HOSTED_USAGE_ELIGIBILITY_SQL = """(
+_HOSTED_USAGE_ELIGIBILITY_SQL = f"""(
           event.event_type != 'model.hosted_tool_call'
           OR (
               event.event_type = 'model.hosted_tool_call'
               AND json_extract(event.payload_json, '$.tool_type') = 'web_search'
               AND json_extract(event.payload_json, '$.status') IN (
                   'completed', 'incomplete', 'failed', 'outcome_unknown'
+              )
+              AND (
+                  json_extract(event.payload_json, '$.status') = 'outcome_unknown'
+                  OR {_BILLED_SEARCHES_SQL} > 0
               )
           )
       )"""
@@ -1177,7 +1189,7 @@ def _sqlite_usage_metrics_projection() -> str:
                 'hosted_tools', json_object(
                     'web_search_calls', CASE
                         WHEN json_extract(event.payload_json, '$.status') = 'outcome_unknown'
-                        THEN 0 ELSE 1 END,
+                        THEN 0 ELSE {_BILLED_SEARCHES_SQL} END,
                     'web_search_outcome_unknown', CASE
                         WHEN json_extract(event.payload_json, '$.status') = 'outcome_unknown'
                         THEN 1 ELSE 0 END
@@ -1283,14 +1295,14 @@ def _web_search_unknown_count() -> str:
 
 
 def _web_search_terminal_count() -> str:
-    return """
+    return f"""
         CASE
             WHEN event.event_type = 'model.hosted_tool_call'
              AND json_extract(event.payload_json, '$.tool_type') = 'web_search'
              AND json_extract(event.payload_json, '$.status') IN (
                  'completed', 'incomplete', 'failed'
              )
-            THEN 1
+            THEN {_BILLED_SEARCHES_SQL}
             ELSE 0
         END
     """.strip()

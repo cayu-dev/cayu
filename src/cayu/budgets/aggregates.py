@@ -241,21 +241,59 @@ def aggregate_usage_metrics_from_event_payload(
     )
 
 
+def hosted_billed_searches(payload: dict[str, object]) -> int:
+    """The searches a provider billed for one finished hosted call.
+
+    ``billed_searches`` is what the adapter knows the provider charges for: none for a
+    failed search, or several for a call that ran several queries. Without it the call
+    is one search, as OpenAI bills it and as every earlier event meant.
+    """
+
+    billed = payload.get("billed_searches")
+    if type(billed) is not int or not 0 <= billed <= MAX_AGGREGATE_USAGE_COUNTER:
+        return 1
+    return billed
+
+
+def hosted_tool_is_free(metrics: UsageMetrics | HostedToolUsageMetrics) -> bool:
+    """Whether hosted evidence says its calls cost nothing, rather than how many did."""
+
+    hosted = metrics.hosted_tools if isinstance(metrics, UsageMetrics) else metrics
+    return hosted.web_search_calls == 0 and hosted.web_search_outcome_unknown == 0
+
+
 def aggregate_hosted_tool_usage_metrics_from_event_payload(
     payload: dict[str, object],
 ) -> UsageMetrics | None:
-    """Project independently durable terminal hosted-resource evidence."""
+    """One finished hosted call as usage, or None when it isn't any.
+
+    A call the provider charged nothing for is a tool call but not usage.
+    """
+
+    metrics = hosted_tool_cost_metrics_from_event_payload(payload)
+    return None if metrics is None or hosted_tool_is_free(metrics) else metrics
+
+
+def hosted_tool_cost_metrics_from_event_payload(
+    payload: dict[str, object],
+) -> UsageMetrics | None:
+    """One finished hosted call as cost evidence, a free one included.
+
+    Cost follows these events over the count on the attempt's completion, so a free call
+    has to say so there.
+    """
 
     if payload.get("tool_type") != "web_search":
         return None
     status = payload.get("status")
     if status not in {"completed", "incomplete", "failed", "outcome_unknown"}:
         return None
+    calls = 0 if status == "outcome_unknown" else hosted_billed_searches(payload)
     return UsageMetrics(
         provider_name=aggregate_identity_value(payload.get("provider_name")),
         model=aggregate_identity_value(payload.get("model")),
         hosted_tools=HostedToolUsageMetrics(
-            web_search_calls=int(status != "outcome_unknown"),
+            web_search_calls=calls,
             web_search_outcome_unknown=int(status == "outcome_unknown"),
         ),
     )

@@ -48,7 +48,9 @@ PAYLOAD_EVENT_TYPES: tuple[str, ...] = tuple(
 #: The top-level payload members usage rollups, pricing inputs, reported costs
 #: and hosted tool tallies read. Each is copied whole when present.
 PAYLOAD_KEYS: tuple[str, ...] = (
+    "billed_searches",
     "billing_identity",
+    "hosted_tool",
     "id",
     "model",
     "provider_name",

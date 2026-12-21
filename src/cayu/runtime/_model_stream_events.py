@@ -7,6 +7,7 @@ from hashlib import sha256
 from typing import Any
 
 from cayu._validation import (
+    MAX_DURABLE_JSON_INTEGER,
     DurableValueError,
     canonical_durable_json_bytes,
     copy_durable_json_object,
@@ -297,6 +298,16 @@ def _validated_hosted_tool_call_payload(payload: dict[str, Any]) -> dict[str, An
         "outcome_unknown",
     }:
         raise ValueError("Hosted tool stream events have an unsupported status.")
+    billed = copied.get("billed_searches")
+    if billed is not None and (
+        type(billed) is not int or not 0 <= billed <= MAX_DURABLE_JSON_INTEGER
+    ):
+        raise ValueError("Hosted tool stream events require a nonnegative billed_searches count.")
+    hosted_tool = copied.get("hosted_tool")
+    if hosted_tool is not None:
+        if type(hosted_tool) is not str:
+            raise ValueError("Hosted tool stream events require a string hosted_tool.")
+        copied["hosted_tool"] = require_durable_clean_nonblank(hosted_tool, "hosted_tool")
     action = copied.get("action")
     if action is not None:
         copied["action"] = WebSearchAction.model_validate(action).model_dump(mode="json")

@@ -4825,6 +4825,172 @@ def test_hosted_search_lifecycle_and_completion_cost_are_deduplicated() -> None:
     assert cost.line_items[0].web_search_cost == Decimal("0.01")
 
 
+def _cost_by_every_reader(
+    events: list[Event], pricing: PriceBook
+) -> list[tuple[Decimal, int, int, int]]:
+    """Cost, priced steps, unpriced steps and rows, from each reader of cost events."""
+
+    from cayu.events import EventType
+    from cayu.runtime._cost_accounting import CostAccountingReducer
+    from cayu.sessions._call_inspection import CallPricer
+    from cayu.sessions.event_queries import EventQuery
+
+    reducer = CostAccountingReducer(
+        EventQuery(session_id="session_1"), pricing, currency="USD", details=True
+    )
+    for sequence, event in enumerate(events, start=1):
+        reducer.add(sequence, event)
+    reduced = reducer.snapshot().details
+    assert reduced is not None
+    pricer = CallPricer(pricing)
+    calls = [cost for event in events if (cost := pricer.observe(event)) is not None]
+    steps = sum(event.type is EventType.MODEL_COMPLETED for event in events)
+    assert len(calls) == steps
+    loose = pricer.unclaimed()
+    read = [
+        (cost.total_cost, cost.priced_model_steps, cost.unpriced_model_steps, len(cost.line_items))
+        for cost in (
+            estimate_session_cost(session_id="session_1", events=events, pricing=pricing),
+            reduced,
+        )
+    ]
+    priced = sum(call.priced for call in calls)
+    amount = sum((call.amount for call in (*calls, *loose)), Decimal(0))
+    return [*read, (amount, priced, steps - priced, len(calls) + len(loose))]
+
+
+@pytest.mark.parametrize(
+    ("billed", "completion", "expected"),
+    [
+        # The completion counts one call, and the event says it was free.
+        ([0], "usage", ("0.000002", 1, 0, 1)),
+        ([3], "usage", ("0.030002", 1, 0, 1)),
+        ([0, 2], "usage", ("0.020002", 1, 0, 1)),
+        # A free call doesn't stand in for usage the completion lacks.
+        ([0], "no usage", ("0", 0, 1, 1)),
+        # Nor when the completion counts that call but reports no tokens.
+        ([0], "searches only", ("0", 0, 1, 1)),
+        # A billed call still prices such a completion, as its own count would.
+        ([2], "searches only", ("0.02", 1, 0, 1)),
+        # A free call without a completion is no cost row.
+        ([0], None, ("0", 0, 0, 0)),
+        ([2], None, ("0.02", 0, 0, 1)),
+    ],
+)
+def test_every_cost_reader_charges_what_the_search_events_say_was_billed(
+    billed: list[int], completion: str | None, expected: tuple[str, int, int, int]
+) -> None:
+    identity = {"provider_name": "example", "model": "m", "model_attempt_id": "attempt_1"}
+    events = [
+        Event(
+            type=EventType.MODEL_HOSTED_TOOL_CALL,
+            session_id="session_1",
+            payload={
+                **identity,
+                "tool_type": "web_search",
+                "call_id": f"search_{index}",
+                "status": "completed" if count else "failed",
+                "billed_searches": count,
+            },
+        )
+        for index, count in enumerate(billed)
+    ]
+    if completion is not None:
+        metrics = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+        usage = {"usage_metrics": {"provider_name": "example", "model": "m", **metrics}}
+        hosted = {"web_search_calls": len(billed), "web_search_outcome_unknown": 0}
+        events.append(
+            Event(
+                type=EventType.MODEL_COMPLETED,
+                session_id="session_1",
+                payload={
+                    **identity,
+                    "requested_model": "m",
+                    **({**usage, "hosted_tool_usage": hosted} if completion == "usage" else {}),
+                    **({"hosted_tool_usage": hosted} if completion == "searches only" else {}),
+                },
+            )
+        )
+    pricing = PriceBook(
+        prices=(
+            ModelPrice.fixed(
+                provider_name="example",
+                model="m",
+                input_per_million=Decimal("1"),
+                output_per_million=Decimal("1"),
+                web_search_per_thousand=Decimal("10"),
+            ),
+        )
+    )
+    cost, *counts = expected
+    assert _cost_by_every_reader(events, pricing) == [(Decimal(cost), *counts)] * 3
+
+
+@pytest.mark.parametrize(
+    ("completion", "evidence", "expected"),
+    [
+        # The completion names the model that ran; the search event names the one asked for.
+        (
+            {"hosted_tool_usage": {"web_search_calls": 1, "web_search_outcome_unknown": 0}},
+            True,
+            ("0.01", 1, 0, 1),
+        ),
+        ({}, True, ("0.01", 1, 0, 1)),
+        # Usage that is there but can't be read is missing, whatever the searches cost.
+        ({"usage_metrics": "unreadable"}, True, ("0", 0, 1, 1)),
+        (
+            {"usage_metrics": "unreadable", "hosted_tool_usage": {"web_search_calls": 1}},
+            False,
+            ("0", 0, 1, 1),
+        ),
+        # A completion's own count of nothing is no usage either.
+        (
+            {"hosted_tool_usage": {"web_search_calls": 0, "web_search_outcome_unknown": 0}},
+            False,
+            ("0", 0, 1, 1),
+        ),
+    ],
+)
+def test_every_cost_reader_prices_a_completion_by_its_own_identity_and_usage(
+    completion: dict[str, object], evidence: bool, expected: tuple[str, int, int, int]
+) -> None:
+    attempt = {"provider_name": "example", "model_attempt_id": "attempt_1"}
+    events = [
+        Event(
+            type=EventType.MODEL_HOSTED_TOOL_CALL,
+            session_id="session_1",
+            payload={
+                **attempt,
+                "model": "alias",
+                "tool_type": "web_search",
+                "call_id": "search_1",
+                "status": "completed",
+            },
+        )
+    ] * evidence
+    events.append(
+        Event(
+            type=EventType.MODEL_COMPLETED,
+            session_id="session_1",
+            payload={**attempt, "requested_model": "alias", "model": "resolved", **completion},
+        )
+    )
+    pricing = PriceBook(
+        prices=tuple(
+            ModelPrice.fixed(
+                provider_name="example",
+                model=model,
+                input_per_million=Decimal("1"),
+                output_per_million=Decimal("1"),
+                web_search_per_thousand=Decimal(rate),
+            )
+            for model, rate in (("resolved", "10"), ("alias", "20"))
+        )
+    )
+    cost, *counts = expected
+    assert _cost_by_every_reader(events, pricing) == [(Decimal(cost), *counts)] * 3
+
+
 def test_terminal_search_remains_priceable_when_completion_has_no_token_usage() -> None:
     events = [
         Event(

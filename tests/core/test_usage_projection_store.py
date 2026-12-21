@@ -28,7 +28,10 @@ from cayu.sessions.records import SessionIdentity
 from cayu.sessions.tool_usage import ToolUsageReader
 from cayu.sessions.usage import UsageRollupQuery
 from cayu.sessions.usage_recompute import recompute_usage
+from cayu.storage._sqlite_session_queries import SQL_DIALECT
+from cayu.storage._tool_usage_sql import tool_call_heads_sql
 from cayu.storage._usage_projection_schema import (
+    HOSTED_SEARCH_BILLING_REVISION,
     POSTGRES_PENDING_TABLES,
     PROJECTION_TABLES,
     USAGE_PROJECTION_REVISION,
@@ -43,12 +46,12 @@ TOOLS = ("exec_command", "read_file", "write_file", "rare_tool")
 
 
 class _Backend:
-    def __init__(self, name: str, tmp_path, request) -> None:
+    def __init__(self, name: str, tmp_path, request, dsn: str = "postgres_dsn") -> None:
         self.name = name
         if name == "sqlite":
             self.path = tmp_path / "usage-projection.sqlite"
         else:
-            self.dsn = request.getfixturevalue("postgres_dsn")
+            self.dsn = request.getfixturevalue(dsn)
 
     async def open(self, schema_mode: SchemaMode = SchemaMode.CREATE):
         if self.name == "sqlite":
@@ -82,6 +85,13 @@ class _Backend:
 @pytest.fixture(params=["sqlite", "postgres"])
 def backend(request, tmp_path) -> _Backend:
     return _Backend(request.param, tmp_path, request)
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def own_backend(request, tmp_path) -> _Backend:
+    """A database for this test alone: tool totals cover every session in the store."""
+
+    return _Backend(request.param, tmp_path, request, dsn="postgres_test_dsn")
 
 
 def _metrics(rng: random.Random, provider: str, model: str) -> dict:
@@ -143,9 +153,13 @@ def _history(rng: random.Random, session_id: str, start: datetime) -> list[Event
             payload = {
                 "tool_type": rng.choice(("web_search", "web_search", "file_search")),
                 "status": rng.choice(("completed", "failed", "outcome_unknown", "in_progress")),
-                "provider_name": "openai",
-                "model": "gpt-x",
+                "provider_name": provider,
+                "model": model,
             }
+            if rng.random() < 0.6:
+                payload["billed_searches"] = rng.choice((0, 0, 1, 2, 7, -1, 1.5, "3", True))
+            if rng.random() < 0.6:
+                payload["hosted_tool"] = rng.choice(("example_web_search", "other_search", 4))
         else:
             tool_name = rng.choice(TOOLS[:3]) if rng.random() < 0.95 else TOOLS[3]
             event_type = rng.choice(
@@ -632,3 +646,138 @@ async def test_postgres_concurrent_price_identities_keep_their_event_binding(
         await _assert_stored_equals_recompute(store, queries)
     finally:
         await store.close()
+
+
+def _hosted_call(index: int, status: str = "completed", **payload: object) -> Event:
+    return Event(
+        id=f"hosted-{index}",
+        session_id="hosted",
+        type=EventType.MODEL_HOSTED_TOOL_CALL,
+        timestamp=BASE + timedelta(seconds=index),
+        payload={
+            "tool_type": "web_search",
+            "call_id": f"call-{index}",
+            "status": status,
+            "provider_name": "anthropic",
+            "model": "claude-x",
+            **payload,
+        },
+    )
+
+
+async def _create_hosted_session(store) -> None:
+    await store.create(
+        RunRequest(
+            session_id="hosted", agent_name="assistant", messages=[Message.text("user", "x")]
+        ),
+        identity=SessionIdentity(provider_name="anthropic", model="claude-x"),
+    )
+
+
+def _window() -> UsageRollupQuery:
+    return UsageRollupQuery(start_at=BASE, end_at=BASE + timedelta(hours=1))
+
+
+async def test_hosted_searches_count_what_the_provider_billed(own_backend) -> None:
+    """A failed search can cost nothing, one call can cost several, and both are calls."""
+
+    store = await own_backend.open()
+    try:
+        await _create_hosted_session(store)
+        await store.append_events(
+            "hosted",
+            [
+                _hosted_call(0),
+                _hosted_call(1, "failed"),
+                _hosted_call(2, "failed", billed_searches=0, hosted_tool="example_web_search"),
+                _hosted_call(3, billed_searches=3, hosted_tool="example_web_search"),
+                _hosted_call(4, "outcome_unknown", hosted_tool="example_web_search"),
+            ],
+        )
+        usage = (await store.aggregate_usage(_window())).totals.usage.hosted_tools
+        assert (usage.web_search_calls, usage.web_search_outcome_unknown) == (5, 1)
+        reader = ToolUsageReader(
+            store,
+            names={name: name for name in ("openai_web_search", "example_web_search")},
+            project_event=lambda record: {
+                "session_id": record.event.session_id,
+                "id": record.event.id,
+            },
+        )
+        totals = {row["name"]: row for row in (await reader.totals())["tools"]}
+        assert {name: (row["calls"], row["failures"]) for name, row in totals.items()} == {
+            "openai_web_search": (2, 1),
+            "example_web_search": (3, 1),
+        }
+        listed = await reader.recent(name="example_web_search", cursor=None, limit=20)
+        assert [call["event_id"] for call in listed["calls"]] == [
+            "hosted-4",
+            "hosted-3",
+            "hosted-2",
+        ]
+        older = await reader.recent(name="openai_web_search", cursor=None, limit=20)
+        assert [call["event_id"] for call in older["calls"]] == ["hosted-1", "hosted-0"]
+    finally:
+        await store.close()
+
+
+async def test_migration_keeps_hosted_totals_and_counts_new_calls_by_bill(tmp_path) -> None:
+    path = tmp_path / "hosted.sqlite"
+    store = SQLiteSessionStore(path, schema_mode=SchemaMode.CREATE)
+    try:
+        await _create_hosted_session(store)
+        await store.append_events("hosted", [_hosted_call(0), _hosted_call(1, "failed")])
+    finally:
+        await store.close()
+    connection = sqlite3.connect(path)
+    try:
+        # Without the revision, nothing copies or counts a new hosted call.
+        triggers = [
+            name
+            for (name,) in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' "
+                "AND (name LIKE 'cayu_usage_events_%' OR name LIKE 'cayu_usage_projection_%')"
+            )
+        ]
+        assert len(triggers) == 7
+        for name in triggers:
+            connection.execute(f"DROP TRIGGER {name}")
+        connection.execute("DROP INDEX idx_cayu_usage_events_hosted_tool")
+        connection.execute(
+            "DELETE FROM cayu_schema_migrations WHERE revision >= ?",
+            (HOSTED_SEARCH_BILLING_REVISION,),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    store = SQLiteSessionStore(path, schema_mode=SchemaMode.MIGRATE)
+    try:
+        before = await store.aggregate_usage(_window())
+        assert before.totals.usage.hosted_tools.web_search_calls == 2
+        await store.append_events(
+            "hosted", [_hosted_call(2, billed_searches=4), _hosted_call(3, billed_searches=0)]
+        )
+        after = await store.aggregate_usage(_window())
+        assert after.totals.usage.hosted_tools.web_search_calls == 6
+    finally:
+        await store.close()
+
+
+async def test_hosted_calls_by_tool_read_their_index(tmp_path) -> None:
+    path = tmp_path / "plan.sqlite"
+    store = SQLiteSessionStore(path, schema_mode=SchemaMode.CREATE)
+    await store.close()
+    sql, params = tool_call_heads_sql(
+        dialect=SQL_DIALECT,
+        raw_names=("example_web_search",),
+        before_sequence=None,
+        limit=5,
+        payload_text=lambda key: f"json_extract(payload_json, '$.{key}')",
+        payload_is_string=lambda key: f"json_type(payload_json, '$.{key}') = 'text'",
+    )
+    connection = sqlite3.connect(path)
+    try:
+        plan = " ".join(row[3] for row in connection.execute(f"EXPLAIN QUERY PLAN {sql}", params))
+    finally:
+        connection.close()
+    assert "idx_cayu_usage_events_hosted_tool" in plan
