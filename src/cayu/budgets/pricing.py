@@ -1202,6 +1202,12 @@ class SessionCostTotals(BaseModel):
     missing_usage_model_steps: StrictInt = Field(default=0, ge=0)
     missing_pricing_model_steps: StrictInt = Field(default=0, ge=0)
     unsupported_pricing_model_steps: StrictInt = Field(default=0, ge=0)
+    #: The model steps and auxiliary attempts that had no price, by the provider that
+    #: served them, so an enforcer can tell whose prices are missing (a Gateway's
+    #: catalog prices only its own models). It is enforcement state: left out of every
+    #: dump, since line items already name each one's provider, and a detailed summary
+    #: counts it from its line items.
+    missing_pricing_by_provider: dict[str, StrictInt] = Field(default_factory=dict, exclude=True)
 
     total_cost: Decimal = Field(ge=0)
 
@@ -1210,8 +1216,21 @@ class SessionCostTotals(BaseModel):
     def validate_identity(cls, value: str, info) -> str:
         return require_clean_nonblank(value, info.field_name)
 
+    @field_validator("missing_pricing_by_provider")
+    @classmethod
+    def validate_missing_pricing_by_provider(cls, value: dict[str, int]) -> dict[str, int]:
+        for provider_name, count in value.items():
+            require_clean_nonblank(provider_name, "provider name")
+            if count < 1:
+                raise ValueError("A provider's missing-pricing count must be positive.")
+        return dict(sorted(value.items()))
+
     @model_validator(mode="after")
     def validate_step_totals(self) -> SessionCostTotals:
+        self._check_step_totals()
+        return self
+
+    def _check_step_totals(self) -> None:
         if self.unpriced_auxiliary_attempts > self.auxiliary_attempts:
             raise ValueError("Unpriced auxiliary attempts cannot exceed auxiliary_attempts.")
         if self.priced_model_steps + self.unpriced_model_steps != self.model_steps:
@@ -1223,9 +1242,13 @@ class SessionCostTotals(BaseModel):
             > self.unpriced_model_steps
         ):
             raise ValueError("Unpriced categories cannot exceed unpriced_model_steps.")
+        if (
+            sum(self.missing_pricing_by_provider.values())
+            > self.missing_pricing_model_steps + self.unpriced_auxiliary_attempts
+        ):
+            raise ValueError("Missing pricing by provider cannot exceed the unpriced counts.")
         if not self.total_cost.is_finite():
             raise ValueError("total_cost must be finite.")
-        return self
 
 
 class SessionCostSummary(SessionCostTotals):
@@ -1252,7 +1275,49 @@ class SessionCostSummary(SessionCostTotals):
         completed_steps = [item.model_step for item in self.line_items if item.model_step > 0]
         if completed_steps != list(range(1, self.model_steps + 1)):
             raise ValueError("Completion cost line items must cover each model step exactly once.")
+        counted = missing_pricing_by_provider(self.line_items)
+        if (
+            "missing_pricing_by_provider" in self.model_fields_set
+            and self.missing_pricing_by_provider != counted
+        ):
+            raise ValueError("Missing pricing by provider must match the line items.")
+        # A dump leaves it out, so a summary read back counts it again, and the totals'
+        # own rules are checked again with it.
+        self.missing_pricing_by_provider = counted
+        self._check_step_totals()
         return self
+
+
+def missing_pricing_counted(item: CostLineItem) -> str | None:
+    """The provider ``item`` counts under in ``missing_pricing_by_provider``, or ``None``.
+
+    A model step or auxiliary attempt that had no price, under the provider whose prices
+    would price it: its billing identity's provider when it has one, as price books
+    match, else the provider that served it, normalized as price books match names.
+    One without a provider name can't be told apart, so it counts under none.
+    """
+
+    if (
+        item.priced
+        or item.unpriced_reason != "missing_pricing"
+        or not (item.model_step or item.auxiliary_attempt)
+    ):
+        return None
+    provider_name = (
+        item.billing_identity.provider_name
+        if item.billing_identity is not None
+        else item.provider_name
+    )
+    return None if provider_name is None else _normalize_provider(provider_name)
+
+
+def missing_pricing_by_provider(items: Iterable[CostLineItem]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for item in items:
+        provider_name = missing_pricing_counted(item)
+        if provider_name is not None:
+            counts[provider_name] = counts.get(provider_name, 0) + 1
+    return dict(sorted(counts.items()))
 
 
 def session_cost_totals(summary: SessionCostTotals) -> SessionCostTotals:

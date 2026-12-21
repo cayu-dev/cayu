@@ -7,7 +7,11 @@ import secrets
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
-from cayu._validation import canonical_durable_json_bytes, require_clean_nonblank
+from cayu._validation import (
+    canonical_durable_json_bytes,
+    require_clean_nonblank,
+    revalidate_model_input,
+)
 from cayu.budgets.pricing import PriceBook, SessionCostTotals, add_cost_amounts, copy_price_book
 from cayu.events import Event
 from cayu.runtime._cost_accounting import (
@@ -37,6 +41,8 @@ class CostAccountingAuthority:
             "cursor": snapshot.cursor.model_dump(mode="json", exclude={"signature"}),
             "through_sequence": snapshot.through_sequence,
             "durable_totals": snapshot.durable_totals.model_dump(mode="json"),
+            # Left out of a dump, so bound here.
+            "missing_pricing_by_provider": snapshot.durable_totals.missing_pricing_by_provider,
         }
         return hmac.new(
             self._key, canonical_durable_json_bytes(message, "cost cursor"), sha256
@@ -97,8 +103,22 @@ def _apply_delta(
         unsupported_pricing_model_steps=total.unsupported_pricing_model_steps
         + new.unsupported_pricing_model_steps
         - old.unsupported_pricing_model_steps,
+        missing_pricing_by_provider=_count_delta(
+            total.missing_pricing_by_provider,
+            new.missing_pricing_by_provider,
+            old.missing_pricing_by_provider,
+        ),
         total_cost=add_cost_amounts(total.total_cost, new.total_cost, old.total_cost.copy_negate()),
     )
+
+
+def _count_delta(total: dict[str, int], new: dict[str, int], old: dict[str, int]) -> dict[str, int]:
+    counts = {
+        key: total.get(key, 0) + new.get(key, 0) - old.get(key, 0) for key in {*total, *new, *old}
+    }
+    # A provider whose last gap was repriced leaves the count; a negative one is refused
+    # by the totals' own validation.
+    return {key: count for key, count in counts.items() if count != 0}
 
 
 class CostAccountingRead:
@@ -187,9 +207,8 @@ class CostAccountingRead:
         else:
             assert self.previous.cursor is not None
             assert self.previous.durable_totals is not None
-            self._total = SessionCostTotals.model_validate(
-                self.previous.durable_totals.model_dump()
-            )
+            # Revalidated with its excluded fields, which a plain dump leaves out.
+            self._total = revalidate_model_input(self.previous.durable_totals, SessionCostTotals)
             self._durable_total = self._total
             self._through = max(self.previous.through_sequence, through_sequence)
             self.old_query = copy_event_query(

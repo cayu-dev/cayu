@@ -210,6 +210,38 @@ def test_a_run_on_another_provider_never_waits_for_a_gateway_that_is_down(clock)
     asyncio.run(scenario())
 
 
+def test_spend_another_provider_has_no_price_for_never_asks_the_gateway() -> None:
+    async def scenario() -> None:
+        # An earlier run on a model no price book lists, outside any ceiling.
+        usage = {"input_tokens": 10, "output_tokens": 2}
+        earlier = CayuApp(enable_logging=False)
+        earlier.register_provider(
+            ScriptedModelProvider(
+                response_factory=lambda request: [
+                    ModelStreamEvent.text_delta("ok"),
+                    ModelStreamEvent.completed({"finish_reason": "stop", "usage": usage}),
+                ],
+                name="unlisted",
+            ),
+            default=True,
+        )
+        earlier.register_agent(AgentSpec(name="assistant", model="mystery/model"))
+        assert _completed(await _run(earlier, "unpriced"))
+
+        upstream = Gateway()
+        upstream.status = 503
+        app = _app(upstream, session_store=earlier.session_store, budget_store=earlier.budget_store)
+        events = await _run(app, "beside", OPENAI)
+        # Only that provider's prices could count it, so the Gateway isn't asked, and the
+        # refusal names the step without a price, not the Gateway.
+        assert upstream.reads == 0
+        [check, *_] = _checks(events)
+        assert check["unpriced_model_steps"] == 1 and check["limit_reached"]
+        assert "prices could not be read" not in check["message"]
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("status", [200, 503])
 def test_a_new_process_reads_the_catalog_once_to_count_gateway_spend(status: int) -> None:
     async def scenario() -> None:
@@ -296,6 +328,7 @@ def _totals(book: PriceBook) -> SessionCostTotals:
         priced_model_steps=priced,
         unpriced_model_steps=1 - priced,
         missing_pricing_model_steps=1 - priced,
+        missing_pricing_by_provider={} if priced else {"cayu_gateway": 1},
         total_cost=STEP if priced else Decimal(0),
     )
 

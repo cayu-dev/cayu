@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -31,6 +31,7 @@ from cayu.budgets.pricing import (
     _unpriced_line_item,
     add_cost_amounts,
     copy_price_book,
+    missing_pricing_counted,
 )
 from cayu.budgets.usage import UsageMetrics
 from cayu.events import Event, EventType
@@ -168,10 +169,15 @@ class _Totals:
     missing_usage_model_steps: int = 0
     missing_pricing_model_steps: int = 0
     unsupported_pricing_model_steps: int = 0
+    missing_pricing_by_provider: dict[str, int] = field(default_factory=dict)
 
     total_cost: Decimal = Decimal(0)
 
     def add(self, item: CostLineItem) -> None:
+        provider_name = missing_pricing_counted(item)
+        if provider_name is not None:
+            counts = self.missing_pricing_by_provider
+            counts[provider_name] = counts.get(provider_name, 0) + 1
         self.auxiliary_attempts += int(item.auxiliary_attempt)
         self.unpriced_auxiliary_attempts += int(item.auxiliary_attempt and not item.priced)
         if item.model_step:
@@ -202,6 +208,7 @@ class _Totals:
             missing_usage_model_steps=self.missing_usage_model_steps,
             missing_pricing_model_steps=self.missing_pricing_model_steps,
             unsupported_pricing_model_steps=self.unsupported_pricing_model_steps,
+            missing_pricing_by_provider=self.missing_pricing_by_provider,
             total_cost=self.total_cost,
         )
 

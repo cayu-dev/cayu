@@ -29,7 +29,7 @@ from cayu.budgets.base import (
     budget_check_from_totals,
 )
 from cayu.budgets.billing import BillingIdentityState
-from cayu.budgets.pricing import PriceBook, SessionCostTotals
+from cayu.budgets.pricing import PriceBook, SessionCostTotals, _normalize_provider
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -112,8 +112,9 @@ class PolicyPrices:
 
         A step on a Gateway's model needs its price from the current catalog, and waits
         for it as the model call itself would. A run on another provider needs the
-        catalog only to count Gateway spend this process has no price for. It asks once
-        and never waits for a Gateway that is down.
+        catalog only to count Gateway spend this process has no price for, which the
+        totals count by provider (``missing_pricing_by_provider``). It asks only the
+        Gateways with such spend, once each, and never waits for one that is down.
         """
 
         own = limit.pricing
@@ -146,15 +147,17 @@ class PolicyPrices:
         # run may learn newer prices meanwhile, and these totals must be priced again.
         seen = self._seen
         summary = await read_cost(self._with_seen(limit_id, own, seen))
-        if _lacks_prices(summary):
-            # Spend this process has no price for. One attempt each, never retried, so a
-            # run that doesn't use a Gateway never waits for one that is down; a Gateway
-            # that just failed this check isn't asked again.
-            others = {
-                name: prices
-                for name, prices in registered.items()
-                if name != provider_name or error is None
-            }
+        # Spend through a Gateway this process has no price for: only that Gateway's
+        # catalog can price it, so a gap on another provider asks none. One attempt
+        # each, never retried, so a run that doesn't use a Gateway never waits for one
+        # that is down; a Gateway that just failed this check isn't asked again.
+        others = {
+            name: prices
+            for name, prices in registered.items()
+            if summary.missing_pricing_by_provider.get(_normalize_provider(name))
+            and (name != provider_name or error is None)
+        }
+        if others:
             _, failed = await self._read_each(others, retry=False)
             error = error or failed
             if self._seen is not seen:
@@ -243,10 +246,6 @@ def _takes_gateway_prices(limit: BudgetLimit) -> bool:
     if limit.reservation is not None or limit.pricing._own_prices is None:
         return False
     return price_book_for_identity(limit.pricing) is not limit.pricing
-
-
-def _lacks_prices(summary: SessionCostTotals) -> bool:
-    return summary.missing_pricing_model_steps + summary.unpriced_auxiliary_attempts > 0
 
 
 def _extended(book: PriceBook, added: PriceBook | None) -> PriceBook:

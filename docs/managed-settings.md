@@ -259,6 +259,8 @@ one of those prices, at most once every 300 seconds while it can be read:
   spent through the Gateway, and only when this process hasn't read those prices yet. It
   asks once, without retrying. If that fails, the ceiling can't count the spend and
   refuses the step.
+  Spend without a price on any other provider doesn't ask the Gateway, since only
+  that provider's prices could count it: the cost totals count such steps by provider.
 
 Spend counts at the prices the process read last, also for a model that has since left
 the catalog. Limits your code sets are priced the same way when they have no book of
