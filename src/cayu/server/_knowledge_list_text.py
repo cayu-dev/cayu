@@ -21,7 +21,7 @@ from typing import Any, cast
 
 from fastapi import HTTPException
 
-from cayu.knowledge._list_text import fit_texts, text_fields
+from cayu.knowledge._list_text import MAX_TEXT_PAGE_ROWS, fit_texts, text_fields
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.records import KnowledgeEntry
 from cayu.knowledge.scopes import KnowledgeAccessScope
@@ -32,8 +32,6 @@ TEXT_QUERY = (
     "Add each entry's whole text, redacted, and what it rests on; the page ends before the "
     "entry whose text would pass max_bytes, and limit is at most 100."
 )
-#: The most rows a page with text may ask for, as the kept and archived lists allow.
-MAX_TEXT_PAGE_ROWS = 100
 #: The most bytes a page's rows may take without their text.
 _MAX_METADATA_BYTES = 1_048_576
 

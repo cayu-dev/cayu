@@ -2136,8 +2136,8 @@ raises its flag for the inbox, and can't-tell marks and withholding still apply.
 
 On a schedule, `knowledge_check_producer(checks, store, notices, namespace=...,
 access_scope=...)` is a producer for `KnowledgeFlagMaintenance`, so the same checks run
-from `run_knowledge_flag_maintenance_worker`. Each pass reads up to `max_entries` active
-entries (1,000) in its namespace, labels and access scope, and decides for each revision
+from `run_knowledge_flag_maintenance_worker`. Each pass reads the active entries in its
+namespace, labels and access scope (all of them, or up to `max_entries`), and decides for each revision
 as at use, except that a check with a flag of its own on the revision always reruns, to
 see whether the cause is gone. A wrong verdict becomes a `contradiction` finding with its
 evidence, which the router confirms against the current revision; a check that can't
@@ -2158,9 +2158,20 @@ the notice store decides in the transaction that resolves it
 by another pass, a check at use or a person, stands until the next pass, and one a check
 merely kept is never opened again after someone resolved it.
 
-Cayu sets no upper bound on `max_entries`: an application may derive it, for example from
-what is left of a budget divided by what one check costs. A pass holds that many entries in
-memory, and `pass_deadline_seconds` bounds how long it starts new ones.
+With `max_entries` left out, a pass reads every active entry a list page at a time, so it
+holds one page of entries (as many rows as a kept-knowledge list page with text: 100, each
+entry whole, since a store bounds a page's previews, not its entries' text), the ones its
+checks are on, its findings and the ids it covered. A pass that reads from the top to the
+end and has time to start every check is complete, and resolves flags as above. One cut
+short by `pass_deadline_seconds` remembers where it stopped, past exempt rows too, and the
+next pass of the same producer goes on from there to the end; that pass didn't read the
+top, so it is incomplete, and the one after it starts at the top again. A worker's passes
+so reach every entry in turn; a new process starts from the top.
+
+`max_entries` caps a pass for a person who wants one. Cayu sets no upper bound on it: an
+application may derive it, for example from what is left of a budget divided by what one
+check costs. A capped pass holds that many entries in memory, and `pass_deadline_seconds`
+bounds how long it starts new ones.
 
 ### Exemptions
 

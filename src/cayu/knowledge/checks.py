@@ -162,6 +162,7 @@ from cayu.knowledge.flag_maintenance import (
     KnowledgeFlagProducer,
     KnowledgeFlagScan,
     _active_entries,
+    _active_entries_query,
 )
 from cayu.knowledge.flags import (
     KnowledgeFlag,
@@ -193,6 +194,7 @@ from cayu.knowledge.scopes import (
     KnowledgeAccessScope,
     knowledge_review_scope,
 )
+from cayu.knowledge.search import encode_knowledge_list_cursor
 from cayu.notices import Notice, NoticeStore, bound_text_audience
 
 if TYPE_CHECKING:
@@ -4250,26 +4252,32 @@ def knowledge_check_producer(
     namespace: str,
     access_scope: KnowledgeAccessScope,
     labels: dict[str, str] | None = None,
-    max_entries: int = 1000,
+    max_entries: int | None = None,
     pass_deadline_seconds: float = DEFAULT_KNOWLEDGE_CHECK_PASS_DEADLINE_SECONDS,
     id: str = "cayu.knowledge-checks",
     version: str = "1",
 ) -> KnowledgeFlagProducer:
     """A producer for ``KnowledgeFlagMaintenance`` that runs the registered checks.
 
-    Each pass reads up to ``max_entries`` active entries in ``namespace`` and ``labels``,
+    Each pass reads the active entries in ``namespace`` and ``labels``,
     runs the checks that apply to each and are due (no confirmation within their
     freshness, or a flag of their own to recheck), records a confirmation when every check
     run on a revision finds it still correct, and finds each wrong verdict as a
     ``contradiction`` with its evidence. A check that can't tell, or wasn't due, keeps the
     flags it raised on that revision; the pass resolves the others it no longer finds.
-    ``max_entries`` is any positive number the application derives, such as what is left of
-    a budget divided by one check's cost: nothing Cayu or a store imposes bounds it, the
-    pass holds that many entries in memory, and ``pass_deadline_seconds`` bounds its time.
+    With ``max_entries`` left out it reads every one, a list page at a time, so it holds
+    one page of entries (rows, each entry whole), the ones its checks are on, its
+    findings and the ids it covered, and a pass from the top to the end with time to start
+    every check is complete. A pass cut short by its deadline remembers where it stopped,
+    and the next pass of this producer goes on from there to the end, incomplete, before
+    the one after starts at the top again, so later passes reach the rest.
+    ``max_entries`` caps a pass at that many entries, any positive number the application
+    derives, such as what is left of a budget divided by one check's cost: nothing Cayu or a
+    store imposes bounds it, and the pass then holds that many entries in memory.
     Past ``max_entries`` the scan is incomplete and resolves no flag on a current, active
     revision; flags on entries that are gone or on revisions no longer current or active
-    still settle. Register the checks
-    before building it: the producer owns the reasons they own then.
+    still settle. ``pass_deadline_seconds`` bounds a pass's time either way. Register the
+    checks before building it: the producer owns the reasons they own then.
 
     Its checks take at most half the registry's slots (the scheduled share; with one slot,
     that slot, shared with checks at use), so with two or more slots checks at use always
@@ -4279,7 +4287,7 @@ def knowledge_check_producer(
     cancellation isn't waited for. No entry is started after ``pass_deadline_seconds``
     (15 minutes by default): the scan is then incomplete, so no flag on a current, active
     revision is resolved on its strength, and each pass starts at a random point so the next one reaches what this
-    one missed. Slot waits are cut at the deadline, so a pass takes at most the deadline
+    one missed (with no ``max_entries``, where the last one stopped). Slot waits are cut at the deadline, so a pass takes at most the deadline
     plus one check timeout, beyond store calls in flight, which aren't timed here, as in
     any flag pass.
     """
@@ -4288,8 +4296,8 @@ def knowledge_check_producer(
         raise TypeError("checks must be KnowledgeChecks.")
     if not isinstance(notices, NoticeStore):
         raise TypeError("notices must be a NoticeStore.")
-    if type(max_entries) is not int or max_entries < 1:
-        raise ValueError("max_entries must be a positive int.")
+    if max_entries is not None and (type(max_entries) is not int or max_entries < 1):
+        raise ValueError("max_entries must be a positive int or None.")
     reasons = checks.reasons
     if not reasons:
         raise ValueError("Register at least one check before building its producer.")
@@ -4300,7 +4308,126 @@ def knowledge_check_producer(
     scope_labels = dict(labels or {})
     reader = scoped_knowledge_reader(store, access_scope)
 
+    # Where a pass with no cap that ran out of time stopped: the list position after the
+    # last entry it started, or after the last row of the last page it read through.
+    # Kept in memory only; a new process starts from the top.
+    resume: str | None = None
+
+    async def scan_every() -> KnowledgeFlagScan:
+        nonlocal resume
+        now = checks.now()
+        loop = asyncio.get_running_loop()
+        ends = loop.time() + pass_deadline
+        limit = asyncio.Semaphore(checks._scheduled_slots.limit)
+        turns = asyncio.Semaphore(checks.max_concurrency)
+        skip = functools.partial(checks.is_exempt, trigger="scheduled")
+        # A pass that goes on from where the last one stopped reads to the end of the list
+        # and is incomplete, since it didn't read the top; the next pass starts at the top.
+        # Only a pass from the top to the end that checks everything can be complete.
+        start = resume
+        position = start
+        covered: set[str] = set()
+        findings: list[KnowledgeFlagFinding] = []
+        running: set[asyncio.Task[None]] = set()
+
+        def left() -> float:
+            return ends - loop.time()
+
+        async def one(
+            entry: KnowledgeEntry,
+            existing: Mapping[KnowledgeRevisionRef, Mapping[str, KnowledgeFlag]],
+        ) -> None:
+            try:
+                findings.extend(
+                    await _scan_entry(
+                        checks, entry, reader, existing, now, ends, turns, notices=notices
+                    )
+                )
+            finally:
+                limit.release()
+
+        async def read() -> bool:
+            """Check each entry from ``position`` to the end of the list; whether it got
+            there with time to start every check."""
+            nonlocal position
+            while True:
+                # Below the floor no check could be started (MIN_KNOWLEDGE_CHECK_SECONDS).
+                if left() < MIN_KNOWLEDGE_CHECK_SECONDS:
+                    return False
+                result = await store.list_entries(
+                    _active_entries_query(namespace, scope_labels, position),
+                    access_scope=access_scope,
+                )
+                # An entry that moved in the list while the pass ran is checked once.
+                page = [
+                    item.entry
+                    for item in result.entries
+                    if item.entry.status == KnowledgeStatus.ACTIVE
+                    and item.entry.id not in covered
+                    and not skip(item.entry)
+                ]
+                existing = await _existing_flags(page)
+                for entry in page:
+                    await limit.acquire()
+                    if left() < MIN_KNOWLEDGE_CHECK_SECONDS:
+                        limit.release()
+                        return False
+                    # A check that raised fails the pass, as when entries are checked at once.
+                    for task in [task for task in running if task.done()]:
+                        running.discard(task)
+                        task.result()
+                    covered.add(entry.id)
+                    position = encode_knowledge_list_cursor(entry)
+                    running.add(asyncio.create_task(one(entry, existing)))
+                if not (result.truncated and result.entries):
+                    # A page cut short by its byte bound with no entry on it can't advance.
+                    return not result.truncated
+                # Read through, exempt rows included, so a later pass starts past them.
+                position = encode_knowledge_list_cursor(result.entries[-1].entry)
+
+        try:
+            reached_end = await read()
+            await asyncio.gather(*running)
+        except BaseException:
+            for task in running:
+                task.cancel()
+            await asyncio.gather(*running, return_exceptions=True)
+            raise
+        # A check refused for lack of time is refused within the floor of the deadline, so
+        # a pass whose checks all ended before that floor ran every check it started.
+        complete = start is None and reached_end and left() >= MIN_KNOWLEDGE_CHECK_SECONDS
+        if reached_end:
+            resume = None
+        else:
+            resume = position
+            _LOG.warning(
+                "The knowledge check pass stopped after %d entries; the next goes on from there.",
+                len(covered),
+            )
+        return KnowledgeFlagScan(
+            findings=tuple(findings), complete=complete, covered=frozenset(covered)
+        )
+
+    async def _existing_flags(
+        entries: list[KnowledgeEntry],
+    ) -> dict[KnowledgeRevisionRef, dict[str, KnowledgeFlag]]:
+        existing: dict[KnowledgeRevisionRef, dict[str, KnowledgeFlag]] = {}
+        if not entries:
+            return existing
+        found_flags = await current_knowledge_flags(
+            notices,
+            [KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision) for entry in entries],
+            statuses=("open", "acknowledged"),
+        )
+        for listed in found_flags.values():
+            for flag in listed:
+                if flag.reason in reasons:
+                    existing.setdefault(flag.ref, {})[flag.reason] = flag
+        return existing
+
     async def scan() -> KnowledgeFlagScan:
+        if max_entries is None:
+            return await scan_every()
         now = checks.now()
         loop = asyncio.get_running_loop()
         ends = loop.time() + pass_deadline
@@ -4315,16 +4442,7 @@ def knowledge_check_producer(
             skip=functools.partial(checks.is_exempt, trigger="scheduled"),
             ends=ends,
         )
-        existing: dict[KnowledgeRevisionRef, dict[str, KnowledgeFlag]] = {}
-        found_flags = await current_knowledge_flags(
-            notices,
-            [KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision) for entry in entries],
-            statuses=("open", "acknowledged"),
-        )
-        for listed in found_flags.values():
-            for flag in listed:
-                if flag.reason in reasons:
-                    existing.setdefault(flag.ref, {})[flag.reason] = flag
+        existing = await _existing_flags(entries)
         # As many entries at once as the scheduled share of the slots runs checks for.
         limit = asyncio.Semaphore(checks._scheduled_slots.limit)
         turns = asyncio.Semaphore(checks.max_concurrency)

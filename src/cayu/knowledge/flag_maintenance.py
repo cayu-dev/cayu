@@ -50,6 +50,7 @@ from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from cayu._resource_access_errors import ResourceAccessDenied
 from cayu.knowledge._cannot_tell_flags import RECHECK_CANNOT_TELL_REASON, publish_question
+from cayu.knowledge._list_text import MAX_TEXT_PAGE_BYTES, MAX_TEXT_PAGE_ROWS
 from cayu.knowledge._recheck_charge import KnowledgeRecheckCharge, recheck_charge_scope
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.flags import (
@@ -700,6 +701,24 @@ async def run_knowledge_flag_maintenance_worker(
             continue
 
 
+def _active_entries_query(
+    namespace: str, labels: dict[str, str], cursor: str | None = None
+) -> KnowledgeListQuery:
+    """One page of active entries in list order: as many rows as one page with whole text
+    holds on the server's kept and archived lists; the stores set no page bound of their
+    own. ``max_bytes`` bounds the page's previews only: each entry comes whole."""
+
+    return KnowledgeListQuery(
+        namespace=namespace,
+        labels=labels,
+        statuses=[KnowledgeStatus.ACTIVE],
+        cursor=cursor,
+        limit=MAX_TEXT_PAGE_ROWS,
+        max_bytes=MAX_TEXT_PAGE_BYTES,
+        count_total=False,
+    )
+
+
 async def _active_entries(
     store: KnowledgeStore,
     *,
@@ -719,14 +738,7 @@ async def _active_entries(
 
     entries: dict[str, KnowledgeEntry] = {}
     loop = asyncio.get_running_loop()
-    query = KnowledgeListQuery(
-        namespace=namespace,
-        labels=labels,
-        statuses=[KnowledgeStatus.ACTIVE],
-        limit=100,
-        max_bytes=1_000_000,
-        count_total=False,
-    )
+    query = _active_entries_query(namespace, labels)
     while True:
         result = await store.list_entries(query, access_scope=access_scope)
         for item in result.entries:

@@ -20,6 +20,8 @@ from cayu.knowledge.records import (
 
 #: The most text bytes one page carries, whatever its ``max_bytes`` asks for.
 MAX_TEXT_PAGE_BYTES = 1_048_576
+#: The most rows a page with text may ask for, as the kept and archived lists allow.
+MAX_TEXT_PAGE_ROWS = 100
 
 
 @dataclass(frozen=True)

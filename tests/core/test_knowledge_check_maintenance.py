@@ -665,7 +665,10 @@ async def test_a_pass_stops_at_its_deadline_and_later_passes_reach_the_rest(
             "slow_bad",
             "Found out of date before",
         )
-    first = await maintenance().run()
+    # One producer for every pass, as a worker keeps it: each goes on where the last
+    # stopped.
+    passes = maintenance()
+    first = await passes.run()
     # Cut short: incomplete, so nothing is resolved on its strength, reached or not.
     assert first.incomplete == ("cayu.knowledge-checks",) and first.resolved == ()
     assert len(await list_knowledge_flags(notices)) == 12
@@ -677,7 +680,7 @@ async def test_a_pass_stops_at_its_deadline_and_later_passes_reach_the_rest(
         ]
         if all(confirmed):
             break
-        await maintenance().run()
+        await passes.run()
     assert all(confirmed)
     assert set(ran) == {f"e{index}" for index in range(12)}
     with pytest.raises(ValueError, match="pass_deadline_seconds"):
@@ -895,3 +898,192 @@ async def test_an_incomplete_pass_still_settles_flags_that_dont_depend_on_its_re
     assert sorted(flag.ref.entry_id for flag in result.resolved) == ["acked", "current"]
     left = await list_knowledge_flags(notices, statuses=("open", "acknowledged"))
     assert sorted(flag.ref.entry_id for flag in left) == ["kept", "moved"]
+
+
+async def _flagged(knowledge, notices, count: int) -> None:
+    """``count`` entries, each with a flag a passing check would now clear."""
+
+    for index in range(count):
+        await knowledge.create_entry(_entry(f"e{index}", f"{index:04d}"), access_scope=SCOPE)
+        await raise_knowledge_flag(
+            notices,
+            KnowledgeRevisionRef(entry_id=f"e{index}", revision=1),
+            "catalog_row_removed",
+            "Found out of date before",
+        )
+
+
+async def test_with_no_cap_a_pass_checks_every_entry_a_page_at_a_time(
+    stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    knowledge, notices = stores
+    await _flagged(knowledge, notices, 7)
+    # Two entries a page, so seven take four pages.
+    monkeypatch.setattr(flag_maintenance_module, "MAX_TEXT_PAGE_ROWS", 2)
+    pages: list[int] = []
+    list_entries = knowledge.list_entries
+
+    async def listing(query, **options):
+        listed = await list_entries(query, **options)
+        pages.append(len(listed.entries))
+        return listed
+
+    monkeypatch.setattr(knowledge, "list_entries", listing)
+    catalog = Catalog({f"products/{index:04d}" for index in range(7)})
+    pages_read_at_first_check: list[int] = []
+    run = catalog.__call__
+
+    async def check(subject):
+        pages_read_at_first_check.append(len(pages))
+        return await run(subject)
+
+    checks = KnowledgeChecks(
+        [
+            KnowledgeCheck(
+                id="catalog-rows",
+                reasons=frozenset({"catalog_row_removed"}),
+                run=check,
+                basis_kinds=frozenset({"catalog_row"}),
+            )
+        ]
+    )
+    result = await _pass(knowledge, notices, checks).run()
+    assert catalog.calls == 7
+    assert pages == [2, 2, 2, 1]
+    # Checks start as pages are read, not once the whole list is held.
+    assert pages_read_at_first_check[0] < len(pages)
+    # Every entry was read, so the scan is complete and resolves what it no longer finds.
+    assert result.incomplete == ()
+    assert sorted(flag.ref.entry_id for flag in result.resolved) == [
+        f"e{index}" for index in range(7)
+    ]
+    assert await list_knowledge_flags(notices) == []
+
+
+async def test_a_capped_pass_still_stops_at_its_cap(stores) -> None:
+    knowledge, notices = stores
+    await _flagged(knowledge, notices, 7)
+    catalog = Catalog({f"products/{index:04d}" for index in range(7)})
+    result = await _pass(knowledge, notices, catalog.checks(), max_entries=3).run()
+    assert catalog.calls == 3
+    assert result.incomplete == ("cayu.knowledge-checks",) and result.resolved == ()
+    assert len(await list_knowledge_flags(notices)) == 7
+
+
+async def _list_order(knowledge) -> list[str]:
+    listed = await knowledge.list_entries(
+        flag_maintenance_module._active_entries_query(NAMESPACE, {}), access_scope=SCOPE
+    )
+    return [item.entry.id for item in listed.entries]
+
+
+def _clocked(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    clock = [0.0]
+    monkeypatch.setattr(knowledge_checks_module, "asyncio", _ClockedAsyncio(lambda: clock[0]))
+    return clock
+
+
+async def test_a_pass_with_no_cap_cut_short_goes_on_from_where_it_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    for index in range(6):
+        await knowledge.create_entry(_entry(f"e{index}", f"{index:04d}"), access_scope=SCOPE)
+    order = await _list_order(knowledge)
+    assert sorted(order) == [f"e{index}" for index in range(6)]
+    monkeypatch.setattr(flag_maintenance_module, "MAX_TEXT_PAGE_ROWS", 2)
+    clock = _clocked(monkeypatch)
+    ran: list[str] = []
+
+    async def unsure(subject):
+        ran.append(subject.entry.id)
+        clock[0] += 0.1
+        # Can't tell records nothing, so every pass runs it again wherever it starts.
+        return KnowledgeCheckVerdict.cannot_tell()
+
+    checks = KnowledgeChecks(
+        [KnowledgeCheck(id="unsure", reasons=frozenset({"unsure_bad"}), run=unsure)],
+        max_concurrency=2,  # one scheduled slot, so one entry at a time
+    )
+    # One producer for every pass, as a worker keeps it.
+    maintenance = _pass(knowledge, notices, checks, pass_deadline_seconds=0.3)
+    first = await maintenance.run()
+    assert first.incomplete == ("cayu.knowledge-checks",)
+    assert ran == order[:3]
+    ran.clear()
+    # It goes on to the end; having skipped the top, it is incomplete too.
+    second = await maintenance.run()
+    assert ran == order[3:] and second.incomplete == ("cayu.knowledge-checks",)
+    ran.clear()
+    await maintenance.run()
+    assert ran == order[:3]
+
+
+async def test_a_check_with_no_time_left_to_start_leaves_the_pass_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    for index in range(2):
+        await knowledge.create_entry(_entry(f"e{index}", f"{index:04d}"), access_scope=SCOPE)
+    order = await _list_order(knowledge)
+    clock = _clocked(monkeypatch)
+    ran: list[str] = []
+
+    async def slow_first(subject):
+        ran.append(subject.entry.id)
+        if subject.entry.id == order[0]:
+            clock[0] += 0.17  # too little left to start the next check
+        return KnowledgeCheckVerdict.cannot_tell()
+
+    checks = KnowledgeChecks(
+        [KnowledgeCheck(id="unsure", reasons=frozenset({"unsure_bad"}), run=slow_first)],
+        max_concurrency=2,
+    )
+    maintenance = _pass(knowledge, notices, checks, pass_deadline_seconds=0.2)
+    first = await maintenance.run()
+    assert ran == order[:1] and first.incomplete == ("cayu.knowledge-checks",)
+    ran.clear()
+    # The next pass starts with the entry that had no time, not the slow one again.
+    await maintenance.run()
+    assert ran == order[1:]
+
+
+async def test_a_pass_cut_short_in_exempt_rows_goes_on_past_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    # Created last, so listed first: four exempt rows ahead of two the check judges.
+    for name in ("n0", "n1", "x0", "x1", "x2", "x3"):
+        await knowledge.create_entry(_entry(name, "0001"), access_scope=SCOPE)
+    monkeypatch.setattr(flag_maintenance_module, "MAX_TEXT_PAGE_ROWS", 2)
+    clock = _clocked(monkeypatch)
+    list_entries = knowledge.list_entries
+
+    async def slow_listing(query, **options):
+        clock[0] += 0.2  # only reading the list takes time
+        return await list_entries(query, **options)
+
+    monkeypatch.setattr(knowledge, "list_entries", slow_listing)
+    ran: list[str] = []
+
+    async def correct(subject):
+        ran.append(subject.entry.id)
+        return KnowledgeCheckVerdict.still_correct()
+
+    checks = KnowledgeChecks(
+        [KnowledgeCheck(id="rows", reasons=frozenset({"rows_bad"}), run=correct)],
+        exempt=lambda entry: entry.id.startswith("x"),
+    )
+    maintenance = _pass(knowledge, notices, checks, pass_deadline_seconds=0.3)
+    first = await maintenance.run()
+    assert ran == [] and first.incomplete == ("cayu.knowledge-checks",)
+    await maintenance.run()
+    assert sorted(ran) == ["n0", "n1"]
+
+
+async def test_max_entries_may_be_left_out_or_none() -> None:
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    await _seed(knowledge)
+    catalog = Catalog({"products/4411", "products/5000"})
+    result = await _pass(knowledge, notices, catalog.checks(), max_entries=None).run()
+    assert catalog.calls == 2 and result.incomplete == ()
