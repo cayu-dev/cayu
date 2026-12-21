@@ -30,8 +30,10 @@ async def uneven_stream(self, request):
             await asyncio.sleep(.01)
     else:
         await asyncio.sleep(.05)
+    # Take the end time before the file appears: case-0 ends once it sees the files.
+    ended=time.monotonic()
     with Path(f"dispatch-{case_id}.json").open("x") as output:
-        json.dump({"pid":os.getpid(),"started":started,"ended":time.monotonic()},output)
+        json.dump({"pid":os.getpid(),"started":started,"ended":ended},output)
     yield ModelStreamEvent.text_delta("done")
     yield ModelStreamEvent.completed({"finish_reason":"stop"})
 Provider.stream=uneven_stream
