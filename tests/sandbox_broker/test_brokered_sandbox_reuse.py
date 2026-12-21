@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import shutil
 from pathlib import Path
 
+import httpx
 import pytest
 from pydantic import SecretStr
 from tests.core.test_human_review import identity
 from tests.core.test_workspace_mutation_receipts import _SingleToolProvider
-from tests.sandbox_broker.fake_broker import API_URL, APPLICATION, FakeBroker
+from tests.sandbox_broker.fake_broker import API_URL, APPLICATION, FakeBroker, FakeSandbox
 from tests.sandbox_broker.test_brokered_sandbox import _project
 
 from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest
@@ -995,6 +997,284 @@ def test_observer_failure_does_not_prevent_disposal(tmp_path, monkeypatch):
     asyncio.run(scenario())
     assert not broker.live()
     assert broker.calls.count(("POST", "/")) == 1
+
+
+@pytest.mark.parametrize(
+    "answer", [200, 404, 405, 409, "timeout", "cancel", "transient", "slow", None]
+)
+def test_pool_delivery_is_optional_and_precedes_delete(tmp_path, monkeypatch, answer):
+    broker = FakeBroker(tmp_path / "cloud")
+    record = FakeSandbox.record
+    if answer is not None:
+        monkeypatch.setattr(
+            FakeSandbox, "record", lambda self: {**record(self), "pool_events": True}
+        )
+    seen = []
+    handle = broker.handle
+
+    async def intercept(request):
+        if request.url.path.endswith("/events"):
+            seen.append(json.loads(request.content))
+            if answer == "transient":
+                if len(seen) == 1:
+                    return httpx.Response(503)
+                return httpx.Response(200, json={})
+            if answer == "slow":
+                if len(seen) == 1:
+                    await asyncio.sleep(0.25)
+                return httpx.Response(200, json={})
+            if answer == "timeout":
+                await asyncio.sleep(5)
+            if answer == "cancel":
+                raise asyncio.CancelledError
+            return httpx.Response(answer, json={})
+        if request.method == "DELETE":
+            seen.append(dict(kind="DELETE"))
+        return await handle(request)
+
+    monkeypatch.setattr(broker, "handle", intercept)
+
+    async def scenario():
+        factory = _factory(broker, _project(tmp_path))
+        await _session(factory, "one")
+        await _session(factory, "two")
+        await factory.close_idle_resources()
+
+    asyncio.run(scenario())
+    assert not broker.live()
+    assert broker.calls.count(("POST", "/")) == 1
+    if answer is None:
+        assert seen == [dict(kind="DELETE")]
+    elif answer == "timeout":
+        # Some stays may be missing once the delivery deadline is exhausted.
+        assert seen[0]["kind"] == "pool_returned"
+        assert seen[-1] == dict(kind="DELETE")
+        assert len(seen) <= 2 * 4 + 1
+    else:
+        if answer == "transient":
+            assert seen[0] == seen[1]
+            seen.pop(0)
+        assert [m["kind"] for m in seen] == [
+            "pool_returned",
+            "pool_taken",
+            "pool_returned",
+            "pool_left",
+            "DELETE",
+        ]
+        assert seen[3]["detail"]["reason"] == "closed"
+        assert seen[0]["detail"]["stay"] == seen[1]["detail"]["stay"] != seen[2]["detail"]["stay"]
+
+
+@pytest.mark.parametrize("offer", [None, 1, "yes", {}, False, True])
+def test_unknown_pool_capability_does_not_invalidate_record(offer):
+    from cayu.sandbox_broker.client import SandboxRecord
+
+    record = SandboxRecord.model_validate(
+        dict(
+            id="one",
+            application_id="app",
+            image="test",
+            egress={"mode": "none"},
+            status="ready",
+            pool_events=offer,
+        )
+    )
+    assert record.pool_events is (offer is True)
+
+
+def test_failed_pool_report_scheduling_still_deletes(tmp_path, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="cayu.sandbox_broker.coding")
+    broker = FakeBroker(tmp_path / "cloud")
+    record = FakeSandbox.record
+    monkeypatch.setattr(FakeSandbox, "record", lambda self: {**record(self), "pool_events": True})
+    rejected = []
+
+    async def scenario():
+        factory = _factory(broker, _project(tmp_path))
+        await _session(factory, "one")
+        loop = asyncio.get_running_loop()
+        schedule = loop.create_task
+
+        def reject_report(coro, **kwargs):
+            if coro.__name__ == "send":
+                rejected.append(coro)
+                raise RuntimeError("report scheduling failed")
+            return schedule(coro, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "create_task", reject_report)
+            await factory.close_idle_resources()
+
+    asyncio.run(scenario())
+    assert not broker.live()
+    assert len(rejected) == 1 and rejected[0].cr_frame is None
+    assert any(getattr(r, "sandbox_pool", {}).get("kind") == "pool_left" for r in caplog.records)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_failed_setup_drains_checkout_before_delete(tmp_path, monkeypatch, cancel):
+    broker = FakeBroker(tmp_path / "cloud")
+    record = FakeSandbox.record
+    monkeypatch.setattr(FakeSandbox, "record", lambda self: {**record(self), "pool_events": True})
+    seen = []
+    handle = broker.handle
+    release_return = asyncio.Event()
+
+    async def intercept(request):
+        if request.url.path.endswith("/events"):
+            kind = json.loads(request.content)["kind"]
+            if kind == "pool_returned":
+                await release_return.wait()
+            seen.append(kind)
+            return httpx.Response(200, json={})
+        if request.method == "DELETE":
+            seen.append("DELETE")
+        return await handle(request)
+
+    monkeypatch.setattr(broker, "handle", intercept)
+
+    async def scenario():
+        factory = _factory(broker, _project(tmp_path))
+        await _session(factory, "one")
+        result = await factory.create(_request("two"))
+        assert result.metadata["sandbox_reused"] is True
+        release = asyncio.create_task(result.release(EnvironmentFactoryReleaseAction.PRESERVE))
+        if cancel:
+            asyncio.get_running_loop().call_later(0.03, release.cancel)
+            with pytest.raises(asyncio.CancelledError):
+                await release
+            release_return.set()
+            await asyncio.sleep(0)
+            assert seen == ["DELETE"]
+        else:
+            asyncio.get_running_loop().call_later(0.03, release_return.set)
+            await release
+            assert seen == ["pool_returned", "pool_taken", "DELETE"]
+
+    asyncio.run(scenario())
+    assert not broker.live()
+
+
+def test_unanswered_pool_reports_delay_disposal_only_to_their_deadline(tmp_path, monkeypatch):
+    broker = FakeBroker(tmp_path / "cloud")
+    record = FakeSandbox.record
+    monkeypatch.setattr(FakeSandbox, "record", lambda self: {**record(self), "pool_events": True})
+    handle = broker.handle
+    hanging = []
+
+    async def intercept(request):
+        if request.url.path.endswith("/events"):
+            hanging.append(request)
+            await asyncio.sleep(30)
+        return await handle(request)
+
+    monkeypatch.setattr(broker, "handle", intercept)
+    elapsed = []
+
+    async def scenario():
+        factory = _factory(broker, _project(tmp_path))
+        await _session(factory, "one")
+        loop = asyncio.get_running_loop()
+        # The return's report is past its deadline, so only the departure's can delay.
+        await asyncio.sleep(1.1)
+        started = loop.time()
+        await factory.close_idle_resources()
+        elapsed.append(loop.time() - started)
+        assert not [task for task in asyncio.all_tasks() if "send" in repr(task.get_coro())]
+
+    asyncio.run(scenario())
+    assert hanging and not broker.live()
+    assert elapsed[0] < 1.3
+
+
+def test_cancelled_pool_shutdown_stays_cancelled_when_delete_fails(tmp_path, monkeypatch):
+    from cayu.sandbox_broker.client import SandboxBrokerUnavailableError
+
+    broker = FakeBroker(tmp_path / "cloud")
+    record = FakeSandbox.record
+    monkeypatch.setattr(FakeSandbox, "record", lambda self: {**record(self), "pool_events": True})
+    handle = broker.handle
+    waiting = asyncio.Event()
+    deletes = []
+
+    async def intercept(request):
+        if request.url.path.endswith("/events"):
+            if json.loads(request.content)["kind"] == "pool_left":
+                waiting.set()
+                await asyncio.sleep(30)
+            return httpx.Response(200, json={})
+        return await handle(request)
+
+    monkeypatch.setattr(broker, "handle", intercept)
+
+    async def scenario():
+        factory = _factory(broker, _project(tmp_path))
+        await _session(factory, "one")
+
+        async def unavailable(sandbox_id):
+            deletes.append(sandbox_id)
+            raise SandboxBrokerUnavailableError("broker is down")
+
+        monkeypatch.setattr(factory.broker, "destroy", unavailable)
+        closing = asyncio.create_task(factory.close_idle_resources())
+        await asyncio.wait_for(waiting.wait(), 5)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+
+    asyncio.run(scenario())
+    assert len(deletes) == 1
+
+
+@pytest.mark.parametrize("delete_fails", [False, True])
+def test_cancelled_checked_out_release_stays_cancelled(tmp_path, monkeypatch, delete_fails):
+    from cayu.sandbox_broker.client import SandboxBrokerClient, SandboxBrokerUnavailableError
+    from cayu.sandbox_broker.runner import BrokeredSandboxRunner
+
+    broker = FakeBroker(tmp_path / "cloud")
+    record = FakeSandbox.record
+    monkeypatch.setattr(FakeSandbox, "record", lambda self: {**record(self), "pool_events": True})
+    handle = broker.handle
+    release_return = asyncio.Event()
+    closed = []
+
+    async def intercept(request):
+        if request.url.path.endswith("/events"):
+            if json.loads(request.content)["kind"] == "pool_returned":
+                await release_return.wait()
+            return httpx.Response(200, json={})
+        return await handle(request)
+
+    monkeypatch.setattr(broker, "handle", intercept)
+    close = BrokeredSandboxRunner.close
+
+    async def watched(self):
+        try:
+            await close(self)
+        finally:
+            closed.append(self.is_closed)
+
+    monkeypatch.setattr(BrokeredSandboxRunner, "close", watched)
+
+    async def scenario():
+        factory = _factory(broker, _project(tmp_path))
+        await _session(factory, "one")
+        result = await factory.create(_request("two"))
+        if delete_fails:
+
+            async def offline(self, sandbox_id):
+                raise SandboxBrokerUnavailableError("offline")
+
+            monkeypatch.setattr(SandboxBrokerClient, "destroy", offline)
+        release = asyncio.create_task(result.release(EnvironmentFactoryReleaseAction.PRESERVE))
+        asyncio.get_running_loop().call_later(0.03, release.cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await release
+        release_return.set()
+
+    asyncio.run(scenario())
+    # Closed once the sandbox is gone; left open for another try when deletion failed.
+    assert closed and closed[-1] is (not delete_fails)
 
 
 @pytest.mark.parametrize("gap", [40, 90])

@@ -301,9 +301,14 @@ class _IdleSandbox:
         # Use the broker application as scope. A reuse key can include a credential
         # fingerprint, and the allocation's original provenance is not the next session.
         with contextlib.suppress(Exception, asyncio.CancelledError):
+            event_id = uuid4().hex
+            if self.sandbox.pool_events and kind in ("pool_returned", "pool_taken", "pool_left"):
+                # Even constructing the task can fail. Keep the local record independent.
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    self._schedule_report(event_id, kind, reason)
             observation = dict(
                 kind=kind,
-                event_id=uuid4().hex,
+                event_id=event_id,
                 stay=self.stay,
                 sandbox_id=self.sandbox.id,
                 application_id=self.sandbox.application_id,
@@ -312,6 +317,36 @@ class _IdleSandbox:
                 reason=reason,
             )
             _LOGGER.info("Sandbox pool %s", observation, extra={"sandbox_pool": observation})
+
+    def _schedule_report(self, event_id: str, kind: str, reason: str | None) -> None:
+        deliveries = self.keeper._pool_deliveries
+        previous = next(reversed(deliveries), None)
+        deadline = self.loop.time() + 1
+        detail = {"stay": self.stay}
+        if reason:
+            detail["reason"] = reason
+
+        async def send() -> None:
+            # One return and one exit per stay. A session never waits for a report.
+            # Only disposal does (SandboxLeaseKeeper.stop), and no longer than this
+            # deadline. A cancellation ends the report; it is not swallowed.
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout_at(deadline):
+                    if previous is not None:
+                        # wait() neither cancels the earlier report nor raises its outcome.
+                        await asyncio.wait((previous,))
+                    await self.broker._report_pool_event(
+                        self.sandbox.id, dict(kind=kind, event_id=event_id, detail=detail)
+                    )
+
+        report = send()
+        try:
+            task = self.loop.create_task(report)
+        except BaseException:
+            report.close()
+            raise
+        deliveries[task] = deadline
+        task.add_done_callback(deliveries.pop)
 
 
 class BrokeredSandboxPool:
@@ -1393,29 +1428,48 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     async def _destroy_idle(self, entry: _IdleSandbox, *, propagate: bool = False) -> None:
         self._cancel_expiry(entry)
         entry.observe("pool_left", entry.reason)
+        failure: Exception | None = None
         try:
-            await entry.keeper.stop()
-            with contextlib.suppress(SandboxNotFoundError):
-                # The broker that allocated it, which in a shared pool may be another factory's.
-                record = await entry.broker.destroy(entry.sandbox.id)
-                entry.observe(
-                    "pool_disposal", "destroyed" if record.status == "destroyed" else "requested"
-                )
-                return
+            try:
+                await entry.keeper.stop()
+            finally:
+                # Stopping can be cancelled while it waits for a pool report, and deletion
+                # still follows. A failed deletion is kept here, not raised, so it cannot
+                # replace that cancellation on its way out.
+                failure = await self._delete_idle(entry)
+        except Exception as error:
+            failure = failure or error
+        if failure is None:
+            return
+        if propagate:
+            raise failure
+        # Renewal has stopped, so the broker destroys it when its lease lapses.
+        _LOGGER.warning(
+            "Destroying idle brokered sandbox %s failed (%s); its lease will lapse.",
+            entry.sandbox.id,
+            type(failure).__name__,
+        )
+
+    @staticmethod
+    async def _delete_idle(entry: _IdleSandbox) -> Exception | None:
+        """Delete the sandbox and record the disposal. Returns the failure, if it failed."""
+
+        try:
+            # The broker that allocated it, which in a shared pool may be another factory's.
+            record = await entry.broker.destroy(entry.sandbox.id)
+        except SandboxNotFoundError:
             entry.observe("pool_disposal", "not_found")
         except asyncio.CancelledError:
             entry.observe("pool_disposal", "unconfirmed")
             raise
         except Exception as error:
             entry.observe("pool_disposal", "unconfirmed")
-            if propagate:
-                raise
-            # Renewal has stopped, so the broker destroys it when its lease lapses.
-            _LOGGER.warning(
-                "Destroying idle brokered sandbox %s failed (%s); its lease will lapse.",
-                entry.sandbox.id,
-                type(error).__name__,
+            return error
+        else:
+            entry.observe(
+                "pool_disposal", "destroyed" if record.status == "destroyed" else "requested"
             )
+        return None
 
     def _releaser(
         self, key: tuple[str, str, str]
@@ -1536,9 +1590,11 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             if runner is not None:
                 await runner.close()
             else:
-                if keeper is not None:
-                    await keeper.stop()
-                await self.broker.destroy(sandbox.id)
+                try:
+                    if keeper is not None:
+                        await keeper.stop()
+                finally:
+                    await self.broker.destroy(sandbox.id)
         except (Exception, asyncio.CancelledError) as cleanup_error:
             original.add_note(
                 f"Destroying sandbox {sandbox.id} also failed ({type(cleanup_error).__name__}); "

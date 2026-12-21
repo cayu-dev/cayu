@@ -60,6 +60,9 @@ class SandboxLeaseKeeper:
             raise TypeError("SandboxLeaseKeeper requires the sandbox's SandboxRecord.")
         self._client = client
         self.sandbox_id = sandbox.id
+        # The keeper follows one allocation through successive idle entries.
+        # Each pending pool report with its delivery deadline on the loop's clock.
+        self._pool_deliveries: dict[asyncio.Task[None], float] = {}
         self.lease_seconds = validate_lease_seconds(lease_seconds)
         interval = self.lease_seconds / 3 if renew_every_s is None else renew_every_s
         if type(interval) not in {int, float} or not 0 < interval < self.lease_seconds:
@@ -96,11 +99,22 @@ class SandboxLeaseKeeper:
 
     async def stop(self) -> None:
         task, self._task = self._task, None
-        if task is None or task.done():
-            return
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        # Stopping renewal ends the allocation, including after a failed checkout.
+        # The broker refuses a report once the sandbox is no longer ready, so disposal
+        # waits for the pending ones, but never past the last report's own deadline.
+        pending = dict(self._pool_deliveries)
+        if pending:
+            remaining = max(pending.values()) - asyncio.get_running_loop().time()
+            try:
+                await asyncio.wait(pending, timeout=max(0.0, remaining))
+            finally:
+                for report in pending:
+                    if not report.done():
+                        report.cancel()
 
     async def renew_now(self) -> SandboxRecord:
         """Renew once, outside the schedule. Raises ``SandboxLeaseLostError`` on refusal."""

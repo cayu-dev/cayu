@@ -619,13 +619,27 @@ class BrokeredSandboxRunner(Runner):
         if self._closed:
             return
         self._close_exec("BrokeredSandboxRunner is closed")
-        if self.lease_keeper is not None:
-            await self.lease_keeper.stop()
-        if self.destroy_on_close and not self._destroyed:
-            with contextlib.suppress(SandboxNotFoundError):
-                self.sandbox = await self._client.destroy(self.sandbox.id)
-            self._destroyed = True
-        self._closed = True
+        failure: Exception | None = None
+        try:
+            if self.lease_keeper is not None:
+                await self.lease_keeper.stop()
+        finally:
+            # Stopping can be cancelled while it waits for a pool report, and deletion
+            # still follows. A failed deletion is kept, not raised here, so it cannot
+            # replace that cancellation, and it leaves the runner open for another try.
+            if self.destroy_on_close and not self._destroyed:
+                try:
+                    with contextlib.suppress(SandboxNotFoundError):
+                        self.sandbox = await self._client.destroy(self.sandbox.id)
+                    self._destroyed = True
+                except Exception as error:
+                    failure = error
+            if failure is None:
+                # Closed before a cancellation goes on, so detach() cannot hand out
+                # the stopped keeper of a destroyed sandbox.
+                self._closed = True
+        if failure is not None:
+            raise failure
 
     def detach(self) -> SandboxLeaseKeeper | None:
         """Close this runner without destroying its sandbox, and return its lease keeper.

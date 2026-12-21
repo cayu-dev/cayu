@@ -599,6 +599,7 @@ class SandboxRecord(BaseModel):
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     id: str = Field(min_length=1)
+    pool_events: bool = False
     application_id: str | None = None
     image: str
     egress: SandboxEgress
@@ -664,6 +665,11 @@ class SandboxRecord(BaseModel):
             return SandboxImageIdentity.model_validate(dict(value))
         except ValidationError:
             return None
+
+    @field_validator("pool_events", mode="before")
+    @classmethod
+    def _pool_events_offered(cls, value: Any) -> bool:
+        return value is True
 
     @field_validator("interactive_commands", mode="before")
     @classmethod
@@ -1629,6 +1635,27 @@ class SandboxBrokerClient:
             payload={"lease_seconds": validate_lease_seconds(lease_seconds)},
         )
         return self._model(SandboxRecord, body)
+
+    async def _report_pool_event(self, sandbox_id: str, payload: dict[str, Any]) -> None:
+        """Retry a transient failure with the same ID within the caller's delivery deadline."""
+        # Two attempts and a short backoff fit inside the one-second observation budget
+        # when the previous observation has already finished.
+        for attempt in range(2):
+            try:
+                async with asyncio.timeout(0.4):
+                    await self._json(
+                        "POST",
+                        f"{self._sandbox_url(sandbox_id)}/events",
+                        payload=payload,
+                        max_bytes=8192,
+                        retry=False,
+                        timeout_s=0.4,
+                    )
+                return
+            except (SandboxBrokerUnavailableError, TimeoutError):
+                if attempt:
+                    raise
+                await asyncio.sleep(0.05)
 
     async def destroy(self, sandbox_id: str) -> SandboxRecord:
         """Destroy the sandbox. Idempotent; an unknown sandbox raises ``SandboxNotFoundError``."""
