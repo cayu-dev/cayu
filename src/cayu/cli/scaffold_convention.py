@@ -453,6 +453,17 @@ def configured_public_authority_alias_codec() -> PublicAuthorityAliasCodec | Non
     return public_authority_alias_codec_from_environment()
 
 
+def configured_data_volume() -> Path | None:
+    """Return the persistent directory the host gives this application, if any.
+
+    Cayu Cloud sets CAYU_DATA_VOLUME to /data in the web process, the worker and every
+    schedule run. Files kept in the project folder are lost at the next deploy.
+    """
+
+    volume = os.environ.get("CAYU_DATA_VOLUME", "").strip()
+    return Path(volume) if volume else None
+
+
 def configured_memory_evidence_key() -> str:
     """Resolve private memory-key material at the configuration boundary.
 
@@ -1484,6 +1495,8 @@ from cayu.environments import Environment, EnvironmentSpec
 from cayu.runtime import ExecutionProfileBehaviorIdentity
 from cayu.storage import KnowledgeAccessScope, KnowledgeStore
 
+from configuration.settings import configured_data_volume
+
 _PROJECT_ROOT = Path(__file__).parents[1]
 _LOCAL_ENVIRONMENT_IDENTITY = (
     ExecutionProfileBehaviorIdentity(
@@ -1511,7 +1524,7 @@ def build_local_environment(
         raise ValueError("knowledge collaborators require the knowledge capability")
     if __ARTIFACTS_ENABLED__ and selected_artifacts is None:
         selected_artifacts = LocalArtifactStore(
-            _PROJECT_ROOT / "data" / "artifacts",
+            (configured_data_volume() or _PROJECT_ROOT / "data") / "artifacts",
             store_id="standard-local-artifacts",
         )
     if selected_artifacts is None and knowledge_store is None:
@@ -2430,13 +2443,18 @@ database as the app.
 __APPLICATION_TABLES__- `data/` locally and `/data` in a deployment hold files: artifacts, uploads,
   and fixtures. Do not open SQLite files there for durable application state; a
   deployment's `/data` may be a network filesystem.
-- Deployments set `CAYU_DATABASE_URL` to a migrated PostgreSQL database
+__ARTIFACT_FILES__- Deployments set `CAYU_DATABASE_URL` to a migrated PostgreSQL database
   (`cayu storage migrate` is a deploy step; running apps only validate the
   schema) and set `CAYU_REQUIRE_POSTGRES=1`, which makes every Cayu SQLite store
   refuse to open instead of silently writing local files.
 - `CAYU_DATABASE_POOL_MAX` (default 5) bounds the shared connection pool. Behind
   a transaction-pooling proxy such as PgBouncer, set `CAYU_DATABASE_DIRECT_URL`
   to a direct server address for the task-admission `LISTEN` connection.
+"""
+
+_ARTIFACT_FILES_GUIDANCE = """- The generated artifact store keeps its files in `__ARTIFACT_ROOT__` under the
+  directory `CAYU_DATA_VOLUME` names (`/data` on Cayu Cloud), which deploys keep and
+  the web and worker processes share, and in `__LOCAL_ARTIFACT_ROOT__` when it is unset.
 """
 
 _MEMORY_KEY_GUIDANCE = """- A deployment needs `CAYU_MEMORY_EVIDENCE_KEY`, because the local
@@ -2803,6 +2821,13 @@ def application_guidance(plan: ApplicationPlan) -> str:
     storage = storage.replace(
         "__APPLICATION_TABLES__",
         APP_DATABASE_TABLES if APP_DATABASE in plan.capabilities else _APPLICATION_TABLES,
+    )
+    coding = plan.preset == "coding"
+    artifact_files = _ARTIFACT_FILES_GUIDANCE.replace(
+        "__ARTIFACT_ROOT__", ".cayu/runtime/artifacts" if coding else "artifacts"
+    ).replace("__LOCAL_ARTIFACT_ROOT__", ".cayu/runtime/artifacts" if coding else "data/artifacts")
+    storage = storage.replace(
+        "__ARTIFACT_FILES__", artifact_files if "artifacts" in plan.capabilities else ""
     )
     if "memory" in plan.capabilities:
         storage += _MEMORY_KEY_GUIDANCE

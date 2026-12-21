@@ -276,7 +276,10 @@ from cayu.tasks import TaskStore
 from agents.registration import register_coding_agents
 from configuration.coding_storage import build_coding_stores
 from configuration.runtime import build_runtime_options
-from configuration.settings import configured_coding_command_environment
+from configuration.settings import (
+    configured_coding_command_environment,
+    configured_data_volume,
+)
 from environments.coding import workspace_candidate
 from environments.command_probe import (
     BoundedCommandOutputOverflowError,
@@ -412,6 +415,25 @@ def _subagent_result_tool_identity(
     """Recovery identity for subagent results; needs the generated session store."""
 
     return _SUBAGENT_RESULT_TOOL_IDENTITY if generated_session_store else None
+
+
+def _build_artifact_store() -> LocalArtifactStore:
+    """Keep artifacts on the host's data volume when it gives one.
+
+    The volume keeps the `.cayu` folder name, which coding tools may not open, so
+    artifacts stay out of their reach even when the workspace is on the volume.
+    """
+
+    volume = configured_data_volume()
+    state = _STATE_ROOT if volume is None else volume / ".cayu" / "runtime"
+    store = LocalArtifactStore(state / "artifacts", store_id="coding-artifacts")
+    if volume is not None:
+        # The volume can be a Git checkout that doesn't ignore `.cayu` as this project
+        # does; untracked artifacts would then make the workspace look changed.
+        ignore = volume / ".cayu" / ".gitignore"
+        if not ignore.exists():
+            ignore.write_text("*\n", encoding="utf-8")
+    return store
 
 
 def _command_environment() -> dict[str, str]:
@@ -1336,9 +1358,7 @@ def build_coding_app(
             )
         selected_artifact_store = artifact_store
         if __CODING_ARTIFACTS_ENABLED__ and selected_artifact_store is None:
-            selected_artifact_store = LocalArtifactStore(
-                _STATE_ROOT / "artifacts", store_id="coding-artifacts"
-            )
+            selected_artifact_store = _build_artifact_store()
         environment_identity = _coding_environment_identity(
             root=root,
             artifact_store=selected_artifact_store,
@@ -4149,9 +4169,7 @@ def build_coding_composition(
             )
         selected_artifact_store = artifact_store
         if __CODING_ARTIFACTS_ENABLED__ and selected_artifact_store is None:
-            selected_artifact_store = LocalArtifactStore(
-                _STATE_ROOT / "artifacts", store_id="coding-artifacts"
-            )
+            selected_artifact_store = _build_artifact_store()
         store_identity = _coding_environment_identity(
             root=root,
             artifact_store=selected_artifact_store,

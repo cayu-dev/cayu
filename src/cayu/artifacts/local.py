@@ -724,7 +724,12 @@ def _root_pending_marker_payload(root: Path) -> bytes:
 
 
 def _initialize_durable_store_root(root: Path) -> tuple[int, int]:
-    """Finish a recoverable root creation without burdening pre-existing roots."""
+    """Finish a recoverable root creation without burdening pre-existing roots.
+
+    The lock excludes only processes on this machine. A container that shares the volume
+    can create the same marker and root at any point here, so each step accepts the
+    other's result and then synchronizes it itself.
+    """
 
     _create_durable_directory_ancestry(root.parent)
     lock_anchor = Path(root.anchor)
@@ -737,31 +742,37 @@ def _initialize_durable_store_root(root: Path) -> tuple[int, int]:
         marker_exists = marker.exists()
         with _open_artifact_directory(root.parent) as (parent_fd, parent_identity):
             marker_name = marker.name
+            if not marker_exists:
+                try:
+                    _create_pending_root_marker(
+                        parent_fd,
+                        root.parent,
+                        parent_identity,
+                        marker_name,
+                        root,
+                    )
+                except FileExistsError:
+                    marker_exists = True
             if marker_exists:
-                _validate_pending_root_marker(
-                    parent_fd,
-                    root.parent,
-                    parent_identity,
-                    marker_name,
-                    root,
-                )
-            else:
-                _create_pending_root_marker(
-                    parent_fd,
-                    root.parent,
-                    parent_identity,
-                    marker_name,
-                    root,
-                )
+                # Gone means the other container finished; the root is checked below.
+                with suppress(FileNotFoundError):
+                    _validate_pending_root_marker(
+                        parent_fd,
+                        root.parent,
+                        parent_identity,
+                        marker_name,
+                        root,
+                    )
             _sync_open_directory(parent_fd, root.parent, parent_identity)
 
             try:
                 root_stat = _stat_directory_entry(root, parent_fd=parent_fd)
             except FileNotFoundError:
-                if parent_fd is None:
-                    root.mkdir()
-                else:
-                    os.mkdir(root.name, dir_fd=parent_fd)
+                with suppress(FileExistsError):
+                    if parent_fd is None:
+                        root.mkdir()
+                    else:
+                        os.mkdir(root.name, dir_fd=parent_fd)
                 root_stat = _stat_directory_entry(root, parent_fd=parent_fd)
             if _is_windows_reparse_point(root_stat) or not stat.S_ISDIR(root_stat.st_mode):
                 raise NotADirectoryError(f"Artifact store root is not a directory: {root}")
@@ -776,10 +787,11 @@ def _initialize_durable_store_root(root: Path) -> tuple[int, int]:
                     )
                 _sync_open_directory(root_fd, root, opened_root_identity)
             _sync_open_directory(parent_fd, root.parent, parent_identity)
-            if parent_fd is None:
-                marker.unlink()
-            else:
-                os.unlink(marker_name, dir_fd=parent_fd)
+            with suppress(FileNotFoundError):
+                if parent_fd is None:
+                    marker.unlink()
+                else:
+                    os.unlink(marker_name, dir_fd=parent_fd)
             _sync_open_directory(parent_fd, root.parent, parent_identity)
             return root_identity
 

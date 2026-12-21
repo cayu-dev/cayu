@@ -433,6 +433,52 @@ def test_local_artifact_store_rejects_root_replaced_after_durable_initialization
     assert root.is_dir()
 
 
+@pytest.mark.parametrize(
+    "step",
+    [
+        "_create_pending_root_marker",
+        "_validate_pending_root_marker",
+        "_stat_directory_entry",
+        "_sync_open_directory",
+    ],
+)
+@pytest.mark.parametrize("finishes", [True, False])
+def test_root_initialization_accepts_another_containers_work(monkeypatch, tmp_path, step, finishes):
+    """A container with its own temporary directory doesn't see this one's lock."""
+
+    root = tmp_path / "artifacts"
+    marker = local_module._root_pending_marker(root)
+    real = getattr(local_module, step)
+    raced = []
+
+    def other_container():
+        marker.write_bytes(local_module._root_pending_marker_payload(root))
+        root.mkdir(exist_ok=True)
+        if finishes:
+            marker.unlink()
+
+    def race(*args, **kwargs):
+        if step == "_stat_directory_entry" and not raced:
+            raced.append(True)
+            try:
+                return real(*args, **kwargs)
+            finally:
+                other_container()
+        if not raced:
+            raced.append(True)
+            other_container()
+        return real(*args, **kwargs)
+
+    if step == "_validate_pending_root_marker":
+        marker.write_bytes(local_module._root_pending_marker_payload(root))
+    monkeypatch.setattr(local_module, step, race)
+
+    store = LocalArtifactStore(root)
+
+    assert raced and store.root.is_dir()
+    assert not marker.exists()
+
+
 def test_malformed_local_artifact_root_pending_marker_fails_closed(tmp_path):
     root = tmp_path / "artifacts"
     marker = local_module._root_pending_marker(root)

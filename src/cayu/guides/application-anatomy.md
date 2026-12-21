@@ -267,6 +267,33 @@ automatic memory need `CAYU_MEMORY_EVIDENCE_KEY`, because the local
 `data/memory-evidence.key` is git-ignored and never reaches a deployment. Cayu Cloud
 sets it for each deployed Agent; any other deployment must set it to a stable secret.
 
+### Where artifacts live
+
+A generated project with the `artifacts` capability keeps them in a
+`LocalArtifactStore`, whose folder depends on the host:
+
+| Host | Agent and B2B presets | Coding preset |
+| --- | --- | --- |
+| `CAYU_DATA_VOLUME` is unset (a laptop, CI) | `data/artifacts` in the project | `.cayu/runtime/artifacts` in the project |
+| `CAYU_DATA_VOLUME` names a persistent directory | `artifacts` in that directory | `.cayu/runtime/artifacts` in that directory |
+
+Cayu Cloud sets `CAYU_DATA_VOLUME` to `/data` in the web process, the worker and
+every schedule run, so they read the same artifacts and a deploy keeps them;
+`cayu cloud data ls --application NAME artifacts` lists the files (for the coding
+preset, `.cayu/runtime/artifacts`). Without a data volume a deployment's
+artifacts stay inside its image's project folder: the next deploy starts without
+them, and separate containers don't see each other's. The choice is
+`configured_data_volume()` in `configuration/settings.py`, read when the app is
+built. A volume the process can't write to fails the build of the app; it never
+falls back to the project folder, where the next deploy would lose the files. Pass `build_app(artifact_store=...)` a store of your own, such as
+`S3ArtifactStore`, to keep them elsewhere.
+
+Sharing the folder does not share its locks. `LocalArtifactStore` orders
+publication, pins, deletion and session closure only between processes on one
+machine. When separate containers publish artifacts or delete sessions at the same
+time, use a store whose exclusion spans them; `cayu check --deploy` names the case
+(`cayu guide diagnostics#local-artifact-store-across-machines`).
+
 ## What the application database should not copy
 
 Cayu already records how approvals, tasks, steps, deliveries, knowledge reviews

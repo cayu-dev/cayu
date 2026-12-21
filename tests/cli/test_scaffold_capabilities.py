@@ -15,6 +15,7 @@ from tests.coding_scaffold_fixtures import admit_fixture_image
 
 from cayu import EventType, Message, RunRequest, run_to_completion
 from cayu.approvals import PendingToolApprovalEventView, ToolApprovalDecision, ToolApprovalRequest
+from cayu.artifacts import ArtifactScope, ArtifactStoreUnavailableError
 from cayu.cli import main
 from cayu.cli.project import project_context
 from cayu.cli.scaffold import project_files
@@ -221,6 +222,87 @@ def test_coding_local_capability_matrix(tmp_path, monkeypatch, database, exclude
         if "tasks" in excluded:
             with pytest.raises(ValueError, match="tasks capability"):
                 importlib.import_module("app").build_app(task_store=InMemoryTaskStore())
+
+
+@pytest.mark.parametrize("volume", (None, " ", "volume"))
+@pytest.mark.parametrize(
+    "preset,options,local,shared",
+    (
+        ("agent", {}, "data/artifacts", "artifacts"),
+        ("b2b", {}, "data/artifacts", "artifacts"),
+        ("coding", {}, ".cayu/runtime/artifacts", ".cayu/runtime/artifacts"),
+        (
+            "coding",
+            {"execution": "docker"},
+            ".cayu/runtime/artifacts",
+            ".cayu/runtime/artifacts",
+        ),
+    ),
+)
+def test_generated_artifact_store_uses_the_hosts_data_volume(
+    tmp_path, monkeypatch, volume, preset, options, local, shared
+):
+    _select_database(monkeypatch, "sqlite")
+    project = _write_project(tmp_path / "profile", preset=preset, **options)
+    expected = project / local
+    if volume is None:
+        monkeypatch.delenv("CAYU_DATA_VOLUME", raising=False)
+    elif volume.strip():
+        monkeypatch.setenv("CAYU_DATA_VOLUME", str(tmp_path / volume))
+        expected = tmp_path / volume / shared
+    else:
+        monkeypatch.setenv("CAYU_DATA_VOLUME", volume)
+    with project_context(project):
+        assert _generated_artifact_store(preset).root == expected
+
+
+def _generated_artifact_store(preset):
+    if preset == "coding":
+        # Both generated application builders, local and Docker, use this store.
+        return importlib.import_module("operations.coding")._build_artifact_store()
+    return (
+        importlib.import_module("environments.local")
+        .build_local_environment(artifact_store=None, knowledge_store=None, knowledge_scope=None)
+        .artifact_store
+    )
+
+
+@pytest.mark.parametrize("preset", ("agent", "b2b", "coding"))
+def test_an_unusable_data_volume_fails_instead_of_using_the_project_folder(
+    tmp_path, monkeypatch, preset
+):
+    _select_database(monkeypatch, "sqlite")
+    project = _write_project(tmp_path / "profile", preset=preset)
+    # A file in the volume's place: unlike a read-only folder, it stops root too.
+    volume = tmp_path / "volume"
+    volume.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("CAYU_DATA_VOLUME", str(volume))
+    with project_context(project), pytest.raises(ArtifactStoreUnavailableError):
+        _generated_artifact_store(preset)
+    assert not (project / "data" / "artifacts").exists()
+    assert not (project / ".cayu" / "runtime" / "artifacts").exists()
+
+
+def test_coding_artifacts_leave_a_checkout_on_the_volume_clean(tmp_path, monkeypatch):
+    _select_database(monkeypatch, "sqlite")
+    project = _write_project(tmp_path / "profile", preset="coding")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    monkeypatch.setenv("CAYU_DATA_VOLUME", str(checkout))
+    with project_context(project):
+        store = _generated_artifact_store("coding")
+        asyncio.run(
+            store.put_bytes(
+                b"kept", filename="note.txt", scope=ArtifactScope.SESSION, session_id="s"
+            )
+        )
+    status = subprocess.run(
+        ["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=all"],
+        check=True,
+        capture_output=True,
+    )
+    assert status.stdout == b""
 
 
 @pytest.mark.parametrize("database", ("sqlite", "postgres"))
