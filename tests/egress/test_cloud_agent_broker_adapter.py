@@ -428,6 +428,10 @@ def test_the_virtual_egress_factory_composes_the_adapter_with_its_broker(tmp_pat
             environment = resolution.registered_environment.environment
             assert environment.runner is not None
             managed = environment.runner
+            # The managed runner names the sandbox, so it can be looked up later.
+            assert managed.sandbox_id == sandbox.id
+            assert managed.sandbox.id == sandbox.id
+            assert managed.sandbox.egress.mode == "agent_broker"
             base = managed.execution_admission_candidate()
             assert _claim(base.evidence, "brokered_egress").state == "live_verified"
             # A probe of required executables after materialization reports the candidate

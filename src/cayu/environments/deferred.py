@@ -694,6 +694,13 @@ class DeferredRunner(Runner):
             await live.close()
         self._closed = True
 
+    async def egress_events_settled(self) -> None:
+        """Wait for the materialized runner's request events; there are none before then."""
+
+        live = self._live()
+        if live is not None:
+            await live.egress_events_settled()
+
     async def await_pending_command_settlement(self) -> bool:
         live = self._live()
         return True if live is None else await live.await_pending_command_settlement()

@@ -1462,6 +1462,25 @@ class Runner(ABC):
 
         return False
 
+    async def egress_events_settled(self) -> None:
+        """Wait until the request events of the egress requests completed so far are emitted.
+
+        A runner under virtual egress records each request its broker handled
+        before the response reaches the sandbox, and emits the event in the
+        background. Await this after a command returns, then read the session's
+        events: they include every such request whose response the command received
+        in full. Two kinds have no event yet, or at all: a request still in flight
+        (a background process's, or a streamed response the command stopped reading
+        before its end), and one the proxy refused itself, such as plain HTTP or a
+        port other than 443.
+
+        Raises ``EgressError`` when an event could not be emitted, since the
+        session's events then lack it. The default does nothing, for a runner
+        whose requests aren't recorded. Runner wrappers must forward it.
+        """
+
+        return None
+
     async def refresh_execution_admission(self) -> None:
         """Re-probe live admission evidence when supported by this runner.
 

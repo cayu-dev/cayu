@@ -223,6 +223,13 @@ def _local_exec(root: Path) -> Any:
     return exec_command
 
 
+def _public_values(value: object) -> dict[str, Any]:
+    """Every public attribute that can be read, by name."""
+
+    names = [name for name in dir(value) if not name.startswith("_")]
+    return {name: getattr(value, name) for name in names if hasattr(value, name)}
+
+
 @pytest.mark.parametrize("observation_mode", ["default", "deterministic"])
 def test_factory_composes_provider_workspace_without_unwrapping(
     tmp_path: Path,
@@ -230,8 +237,9 @@ def test_factory_composes_provider_workspace_without_unwrapping(
 ) -> None:
     order: list[str] = []
     provider = "e2b"
+    sandbox = _LocalE2BSandbox()
     inner = E2BRunner(
-        _LocalE2BSandbox(),
+        sandbox,
         default_cwd=str(tmp_path),
         close_action="none",
         e2b_module=object(),
@@ -266,7 +274,13 @@ def test_factory_composes_provider_workspace_without_unwrapping(
         assert isinstance(capability, capability_type)
         assert not hasattr(capability, "close")
         assert not hasattr(capability, "filesystem")
-        assert not hasattr(managed, "sandbox_id")
+        # The id names the sandbox, as the capability's does; nothing public on the
+        # managed runner reaches around it to the provider's runner or live handle.
+        assert managed.sandbox_id == capability.sandbox_id == inner.sandbox_id
+        assert not isinstance(managed, E2BRunner)
+        reachable = _public_values(managed)
+        assert "sandbox_id" in reachable and "sandbox" not in reachable
+        assert not any(value is inner or value is sandbox for value in reachable.values())
 
         with pytest.raises(ValueError, match="escapes the workspace root"):
             await workspace.read_bytes("../escape.txt")

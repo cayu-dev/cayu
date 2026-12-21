@@ -880,6 +880,11 @@ binding (the normal `CayuApp` lifecycle); direct runner close waits only for
 that binding-owned synchronization and cannot replace it. Applications must
 not retain or close a raw provider runner.
 
+The managed runner names the sandbox behind it, so an application can record which one
+ran a command: `runner.sandbox_id` is the backend's id for it, and for a Cayu Cloud
+sandbox `runner.sandbox` is Cloud's record (`SandboxRecord`), as last read. A backend
+without one raises `AttributeError`; a Docker container has `runner.name` instead.
+
 ### Governed authority changes between invocations
 
 An egress policy is now a versioned execution-profile component, not just a
@@ -1349,7 +1354,8 @@ and `egress.grant.minted` at start, `egress.request.authorized` /
 teardown. Request events include `authorization_kind`, which is
 `virtual_credential`, `credentialless`, or `transport`; `transport` identifies
 a CONNECT refusal before HTTP credential or path authority exists, and it and
-credentialless records have a null `grant_id`. They are emitted best-effort from the proxy path and can lag
+credentialless records have a null `grant_id`.
+They are emitted best-effort from the proxy path and can lag
 or reorder around terminal session events; the enforcement decision itself is
 still synchronous inside the broker. Payloads carry grant id, destination,
 method, path, policy name, and decision/status, plus `request_bytes` (the request
@@ -1360,6 +1366,23 @@ streamed response it is counted to the stream's end, where the event is recorded
 An `aws_sigv4` request adds `aws_service`, `aws_region` and, where it names one,
 `aws_operation`. Each field is left out where it has no value.
 The grant events carry the grant's `destinations`, sorted.
+
+To read a command's requests right after it returns, wait for their events first:
+
+```python
+result = await runner.exec(command)
+await runner.egress_events_settled()  # then read the session's events
+```
+
+With `event_emitter` wired, each request the broker handled is recorded before its
+response reaches the sandbox, so the events then include every such request whose
+response the command received in full. Two kinds are not covered. A request still in
+flight isn't waited for: a background process's, or a streamed response the command
+stopped reading before its end. And a request the proxy refuses itself, before the
+broker, has no event: plain HTTP, for example, or a port other than 443. The call
+raises `EgressError` when an event could not be emitted, because the session's events
+then lack it. Every runner has the method; one without virtual egress has nothing to
+wait for.
 
 ## Scope: what virtual egress does and does not cover
 

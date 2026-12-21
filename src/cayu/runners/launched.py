@@ -291,6 +291,11 @@ class LaunchedRunner(Runner):
             (runner._runner, action) for runner, action in entries if isinstance(runner, cls)
         )
 
+    async def egress_events_settled(self) -> None:
+        """Wait for the wrapped runner's request events."""
+
+        await self._runner.egress_events_settled()
+
     async def await_pending_command_settlement(self) -> bool:
         """Delegate to the wrapped runner's waiter only when it is cancellation-safe."""
 

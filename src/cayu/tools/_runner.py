@@ -357,6 +357,11 @@ class InvocationRunnerHandle:
             raise TypeError("Runner browser_recording_supported() must return bool.")
         return supported
 
+    async def egress_events_settled(self) -> None:
+        """Wait until the events of the egress requests completed so far are emitted."""
+
+        await self.__runner.egress_events_settled()
+
     def durable_resource_identity(self) -> str | None:
         """Return a privacy-safe identity for the exact hidden runner allocation."""
 
