@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 
 import pytest
 
@@ -584,3 +585,36 @@ def test_finish_round_recovers_lost_publication_acknowledgement_without_another_
         )
 
     asyncio.run(scenario())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("strategy", ["native", "tool"])
+@pytest.mark.parametrize("close_at", [EventType.INTERACTION_INTERRUPTED, EventType.TURN_COMPLETED])
+async def test_close_during_finish_publishes_the_model_step_stop_once(strategy, close_at):
+    provider = ScriptedModelProvider(answer(strategy), supports_native_structured_output=True)
+    request = RunRequest(
+        agent_name="assistant",
+        session_id="finish-close",
+        messages=[Message.text("user", "Answer")],
+        max_steps=1,
+        limits=RunLimits(on_limit="finish"),
+        structured_output=spec(strategy),
+    )
+    async with CayuApp(enable_logging=False) as app:
+        app.register_provider(provider, default=True)
+        app.register_agent(AgentSpec(name="assistant", model="fake"))
+        async with aclosing(app.run(request)) as stream:
+            async for event in stream:
+                if event.type is close_at:
+                    break
+            else:
+                pytest.fail(f"Missing {close_at}")
+        events = await app.session_store.load_events("finish-close")
+        types = [event.type for event in events]
+        assert types.count(EventType.STRUCTURED_OUTPUT_VALIDATED) == 1
+        assert types.count(EventType.INTERACTION_INTERRUPTED) == 1
+        assert types.count(EventType.TURN_COMPLETED) == 1
+        (terminal,) = [event for event in events if event.type is EventType.SESSION_INTERRUPTED]
+        assert terminal.payload["limit"] == "model_steps"
+        assert terminal.payload["finish_up"] is True
+        assert terminal.payload["structured_output_pending"] is False

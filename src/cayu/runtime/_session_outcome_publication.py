@@ -231,7 +231,7 @@ class SessionOutcomeContext:
     task_handoff_id: str | None
     request_loop_policies: tuple[LoopPolicy, ...]
     on_outcome_decided: Callable[[], None] | None = None
-    """Called once a failure or pause transition commits, before its first yield."""
+    """Called once a failure or interruption transition commits, before its first yield."""
 
 
 class SessionOutcomePublication:
@@ -611,12 +611,12 @@ class SessionOutcomePublication:
             },
         )
         async with contextlib.aclosing(
-            self._publish_interrupted_outcome(context, terminal_event, enclosed=True)
+            self.publish_interrupted_outcome(context, terminal_event, enclosed=True)
         ) as outcome_events:
             async for event in outcome_events:
                 yield event
 
-    async def _publish_interrupted_outcome(
+    async def publish_interrupted_outcome(
         self,
         context: SessionOutcomeContext,
         terminal_event: Event,
@@ -698,7 +698,8 @@ class SessionOutcomePublication:
                     yield event
                 return
         decision = _decided_by(state, interaction_event)
-        if context.on_outcome_decided is not None:
+        # A transition installing its own decision already retained the publisher.
+        if decision is None and context.on_outcome_decided is not None:
             context.on_outcome_decided()
         if interaction_event is not None:
             yield interaction_event
@@ -811,7 +812,7 @@ class SessionOutcomePublication:
             exc.approval,
         )
         async with contextlib.aclosing(
-            self._publish_interrupted_outcome(context, terminal_event)
+            self.publish_interrupted_outcome(context, terminal_event)
         ) as outcome_events:
             async for event in outcome_events:
                 yield event
@@ -844,7 +845,7 @@ class SessionOutcomePublication:
             exc.pending,
         )
         async with contextlib.aclosing(
-            self._publish_interrupted_outcome(context, terminal_event)
+            self.publish_interrupted_outcome(context, terminal_event)
         ) as outcome_events:
             async for event in outcome_events:
                 yield event
@@ -894,7 +895,7 @@ class SessionOutcomePublication:
             "execution_profile_fingerprint",
         )
         async with contextlib.aclosing(
-            self._publish_interrupted_outcome(context, terminal_event)
+            self.publish_interrupted_outcome(context, terminal_event)
         ) as outcome_events:
             async for event in outcome_events:
                 yield event
@@ -925,7 +926,7 @@ class SessionOutcomePublication:
             exc.wait,
         )
         async with contextlib.aclosing(
-            self._publish_interrupted_outcome(context, terminal_event, foreground_child=True)
+            self.publish_interrupted_outcome(context, terminal_event, foreground_child=True)
         ) as outcome_events:
             async for event in outcome_events:
                 yield event

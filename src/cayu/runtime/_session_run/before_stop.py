@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -99,6 +99,7 @@ class BeforeStopPolicies:
         active_run: ActiveSessionRun[SessionUsageTracker] | None,
         execution_profile: ExecutionProfileIdentity | None,
         invocation_context: InvocationContext | None = None,
+        publish_interruption: Callable[[Event, bool], AsyncGenerator[Event, None]] | None = None,
     ) -> AsyncGenerator[Event, None]:
         if max_steps is None:
             raise RuntimeError("An unlimited invocation cannot exhaust model steps.")
@@ -129,6 +130,7 @@ class BeforeStopPolicies:
             execution_profile=execution_profile,
             invocation_context=invocation_context,
             reconcile_transition_cancellation=False,
+            publish_interruption=publish_interruption,
         ):
             yield event
 

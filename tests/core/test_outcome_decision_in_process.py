@@ -353,3 +353,78 @@ def test_answering_a_pause_whose_process_stopped_finishes_it_first(
                 await store.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("finish", [False, True])
+async def test_model_step_stop_survives_cancellation_during_transition(
+    backend, finish, monkeypatch, sqlite_resources
+):
+    from tests.core.test_run_limit_finish import ReadTool, answer, spec
+
+    from cayu.budgets.run_limits import RunLimits
+    from cayu.sessions._paired_writes import unsettled_owed_decision
+
+    async with sqlite_resources as resources:
+        store = (
+            InMemorySessionStore()
+            if backend == "memory"
+            else resources.own(SQLiteSessionStore(resources.path()))
+        )
+        app = CayuApp(session_store=store, enable_logging=False)
+        response = (
+            answer("tool")
+            if finish
+            else [
+                ModelStreamEvent.tool_call(id="read-1", name="read", arguments={}),
+                ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+            ]
+        )
+        app.register_provider(ScriptedModelProvider(response), default=True)
+        app.register_agent(AgentSpec(name="assistant", model="fake"), tools=[ReadTool()])
+        request = RunRequest(
+            agent_name="assistant",
+            session_id=_SESSION,
+            messages=[Message.text("user", "Answer")],
+            max_steps=1,
+            limits=RunLimits(on_limit="finish") if finish else RunLimits(),
+            structured_output=spec("tool") if finish else None,
+        )
+        settle = type(store).settle_session_invocation
+        decision = None
+
+        async def cancel_during_transition(self, command):
+            nonlocal decision
+            if command.transition.event.type is not EventType.INTERACTION_INTERRUPTED:
+                return await settle(self, command)
+            # Cancel the consumer, not the shielded store write that commits the stop.
+            consumer.cancel("cancel during limit stop")
+            result = await settle(self, command)
+            decision = unsettled_owed_decision(await self.load_checkpoint(_SESSION))
+            return result
+
+        async def consume():
+            async for _ in app.run(request):
+                pass
+
+        try:
+            monkeypatch.setattr(type(store), "settle_session_invocation", cancel_during_transition)
+            consumer = resources.task(consume())
+            with pytest.raises(asyncio.CancelledError, match="cancel during limit stop"):
+                await consumer
+            assert await app.drain_recovery_cleanups(timeout_s=5)
+            assert (await store.load(_SESSION)).status is SessionStatus.INTERRUPTED
+            events = await store.load_events(_SESSION)
+            types = [event.type for event in events]
+            assert types.count(EventType.SESSION_LIMIT_REACHED) == 1
+            assert types.count(EventType.INTERACTION_INTERRUPTED) == 1
+            assert types.count(EventType.TURN_COMPLETED) == 1
+            (terminal,) = [event for event in events if event.type is EventType.SESSION_INTERRUPTED]
+            assert terminal.payload["interruption_type"] == "limit_reached"
+            assert terminal.payload["limit"] == "model_steps"
+            assert terminal.payload.get("finish_up", False) is finish
+            assert decision is not None and decision.terminal_event_id == terminal.id
+            assert unsettled_owed_decision(await store.load_checkpoint(_SESSION)) is None
+        finally:
+            await app.aclose()

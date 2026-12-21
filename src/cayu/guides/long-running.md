@@ -42,16 +42,10 @@ and `cayu guide tool-effects`.
 
 ## Approval without a model turn
 
-```python
-async def propose_payment(app, invoice_id):
-    """Workflow code that already knows the exact call asks a person to approve it."""
-    return await app.propose_tool_call(  # .status is "pending_approval" until decided.
-        "invoices", "pay_invoice", {"invoice_id": invoice_id}, session_id=f"pay-{invoice_id}")
-```
-
-No model is called, so the text can't drift. The agent's tool policy decides
-as for a model-raised call (guards apply, including to an approver's edits),
-and the pause is an ordinary approval: the Pending page or
+When workflow code already knows the exact call, use `app.propose_tool_call(...)`
+to ask for approval. No model is called, so the text can't drift. The agent's
+policy decides as for a model-raised call (guards apply, including to an
+approver's edits), and the pause is an ordinary approval: the Pending page or
 `app.resolve_tool_approval(...)` settles it, a restarted worker resumes it, and
 `ToolCallProposalOutcome.from_events(...)` reads where it stands. Pass
 `task_id`, `task_worker_id` and `task_lease_expires_at` to attach a task, or
@@ -86,6 +80,14 @@ under an ID derived from the first one:
 from cayu.approvals import ResolutionActor, ToolCallProposalStatus
 
 PROPOSER = ResolutionActor(subject="invoice-proposals")
+
+
+async def propose_payment(app, invoice_id):
+    async def propose(session_id):
+        return await app.propose_tool_call(  # .status is "pending_approval" until decided.
+            "invoices", "pay_invoice", {"invoice_id": invoice_id}, session_id=session_id)
+
+    return await current_proposal(app, f"pay-{invoice_id}", propose)
 
 
 async def current_proposal(app, session_id, propose):
@@ -523,8 +525,7 @@ import asyncio
 from cayu import Message, RunRequest, run_to_completion
 from cayu.deadlines import ExecutionDeadline
 from cayu.sessions import SessionStatus
-from cayu.tasks import TaskCreate, TaskQuery, TaskRetryBudgetExhausted
-from cayu.tasks import complete_managed_task, run_task_worker
+from cayu.tasks import TaskQuery, complete_managed_task, run_task_worker
 
 JOB_TIMEOUT_S = 300  # The longest one handler call may take: retries and grace included.
 JOB_GRACE_S = 30  # Its last 30 seconds, kept for finishing a delivery.
@@ -552,9 +553,17 @@ async def run_jobs(app, stop=None):
     await run_task_worker(app, app.task_store, handle_job, worker_id="jobs-1",
                           query=TaskQuery(type="invoice-job"), stop=stop,
                           execution_timeout_s=JOB_TIMEOUT_S, execution_grace_s=JOB_GRACE_S)
+```
+
+If your application resubmits failed jobs, use the same `event_id` from the first
+submission onward. Increment `attempt` so each task has its own ID but shares the
+same retry budget:
+
+```python
+from cayu.tasks import TaskCreate, TaskRetryBudgetExhausted
 
 
-async def retry_job(app, event_id, attempt, request):  # Your sweeper, after a failed task.
+async def retry_job(app, event_id, attempt, request):
     try:  # Choose TaskRetryBudget(...) on the first admission and keep it on every retry.
         await app.create_task(TaskCreate(task_id=f"invoice-{event_id}-{attempt}",
             type="invoice-job", input={"request": request}, retry_key=f"invoice-{event_id}"))

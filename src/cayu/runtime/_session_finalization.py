@@ -2524,6 +2524,7 @@ class SessionFinalization:
                 )
             return transitioned, None, True
 
+        on_interruption_decided = None
         if to_status is SessionStatus.COMPLETED:
             outcome_checkpoint = completion_checkpoint
         if (
@@ -2541,6 +2542,8 @@ class SessionFinalization:
                 owed=owed_outcome,
                 interaction_event=event,
             )
+            if to_status is SessionStatus.INTERRUPTED:
+                on_interruption_decided = owed_outcome.context.on_outcome_decided
         replay_event = copy_event(event)
         from cayu.runtime._session_steering import SessionSteeringBoundaryReached
 
@@ -2778,6 +2781,10 @@ class SessionFinalization:
             result.event.interaction_id,
             replay_transition,
         )
+        if on_interruption_decided is not None:
+            # Keep the fence for settlement even if cancellation or fan-out
+            # ends the publisher before it can yield the committed transition.
+            on_interruption_decided()
         if result.event.type in INTERACTION_TERMINAL_EVENT_TYPES:
             _close_session_interaction(session.id)
             self._foreground_gate_policy_owner.release_interaction(
@@ -3787,6 +3794,7 @@ class SessionFinalization:
         reconcile_transition_cancellation: bool,
         structured_output_pending: bool | None = None,
         finish_up: bool = False,
+        publish_interruption: Callable[[Event, bool], AsyncGenerator[Event, None]] | None = None,
     ) -> AsyncGenerator[Event, None]:
         if type(reconcile_transition_cancellation) is not bool:
             raise TypeError("reconcile_transition_cancellation must be a bool.")
@@ -3854,6 +3862,36 @@ class SessionFinalization:
             ):
                 yield event
 
+        def terminal_event() -> Event:
+            terminal_payload = {
+                "interruption_type": _INTERRUPTION_TYPE_LIMIT_REACHED,
+                **limit_payload,
+                # The transition can advance the stored epoch. Correlate the stop
+                # with the executing session, never the post-transition snapshot.
+                "failure_evidence": FailureEvidence(
+                    classification="interruption",
+                    session_id=session.id,
+                    run_epoch=session.run_epoch,
+                ).model_dump(mode="json"),
+            }
+            if tool_round_identity is not None:
+                terminal_payload.update(tool_round_identity.payload())
+            return Event(
+                type=EventType.SESSION_INTERRUPTED,
+                session_id=session.id,
+                agent_name=registered_agent.spec.name,
+                environment_name=environment_name,
+                payload=terminal_payload,
+            )
+
+        if publish_interruption is not None:
+            async with contextlib.aclosing(
+                publish_interruption(terminal_event(), reconcile_transition_cancellation)
+            ) as outcome_events:
+                async for event in outcome_events:
+                    yield event
+            return
+
         if reconcile_transition_cancellation:
             (
                 interrupted_session,
@@ -3883,19 +3921,6 @@ class SessionFinalization:
             )
         if interaction_interrupted_event is not None:
             yield interaction_interrupted_event
-        terminal_payload = {
-            "interruption_type": _INTERRUPTION_TYPE_LIMIT_REACHED,
-            **limit_payload,
-            # The transition can advance the stored epoch. Correlate the stop
-            # with the executing session, never the post-transition snapshot.
-            "failure_evidence": FailureEvidence(
-                classification="interruption",
-                session_id=session.id,
-                run_epoch=session.run_epoch,
-            ).model_dump(mode="json"),
-        }
-        if tool_round_identity is not None:
-            terminal_payload.update(tool_round_identity.payload())
         if run_started_at is not None and turn_usage_tracker is not None:
             for event in await self.emit_turn_completed_once(
                 session=interrupted_session,
@@ -3909,13 +3934,7 @@ class SessionFinalization:
             ):
                 yield event
         async for event in self._terminal_event_publication.emit(
-            event=Event(
-                type=EventType.SESSION_INTERRUPTED,
-                session_id=interrupted_session.id,
-                agent_name=registered_agent.spec.name,
-                environment_name=environment_name,
-                payload=terminal_payload,
-            ),
+            event=terminal_event(),
             phase=RuntimeHookPhase.AFTER_SESSION_INTERRUPTED,
             session=interrupted_session,
             registered_agent=registered_agent,

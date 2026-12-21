@@ -6314,8 +6314,8 @@ class SessionEngine(BeforeStopPolicies):
 
         What happens at an exit depends on whether an outcome was already
         decided. ``owe_completion`` and ``retain_decided_outcome`` put the exact
-        publication generator of a committed completion, failure or pause into
-        ``run_ledger`` before its first event is yielded; pause publishers call
+        publication generator of a committed completion, failure, pause or
+        model-step stop into ``run_ledger``. Pause and limit publishers call
         ``on_outcome_decided`` after committing the transition and before
         yielding the interaction event. While that remainder is owed, this
         function's own finalizer leaves environment and fence release to
@@ -6339,9 +6339,8 @@ class SessionEngine(BeforeStopPolicies):
         local_outcome_ledger: RunLedger | None = None
 
         def retain_decided_outcome() -> None:
-            # A committed failure or pause (an approval pause from its start)
-            # owes the rest of its publication: after any exit, settlement
-            # finishes it.
+            # A committed outcome (an approval pause from its start) owes the
+            # rest of its publication: after any exit, settlement finishes it.
             nonlocal run_ledger, local_outcome_ledger
             if decided_outcome is None:
                 return
@@ -6725,6 +6724,22 @@ class SessionEngine(BeforeStopPolicies):
                     invocation_context, self._event_writer, event
                 )
             return await self._event_writer.emit(event)
+
+        async def publish_limit_interruption(
+            terminal_event: Event, reconcile_transition_cancellation: bool
+        ) -> AsyncGenerator[Event, None]:
+            # Retain the interruption publisher itself, not the limit events
+            # and tool-round closure that preceded the transition.
+            nonlocal decided_outcome
+            decided_outcome = self._session_outcomes.publish_interrupted_outcome(
+                outcome_context(), terminal_event, enclosed=not reconcile_transition_cancellation
+            )
+            try:
+                async for event in decided_outcome:
+                    yield event
+                decided_outcome_published()
+            finally:
+                await close_undecided_outcome(decided_outcome)
 
         async def park_whole_turn_completion() -> AsyncIterator[Event]:
             # Successful structured/final-tool outcomes are whole-turn boundaries,
@@ -7198,6 +7213,7 @@ class SessionEngine(BeforeStopPolicies):
                     reconcile_transition_cancellation=True,
                     structured_output_pending=pending,
                     finish_up=True,
+                    publish_interruption=publish_limit_interruption,
                 ):
                     yield event
 
@@ -8970,22 +8986,9 @@ class SessionEngine(BeforeStopPolicies):
                     if before_stop_decision is not None:
                         if before_stop_decision.action == BeforeStopAction.CONTINUE:
                             if max_steps is not None and step >= max_steps:
-                                async for event in self._stop_session_for_model_step_limit(
-                                    session=outcome_state.session,
-                                    registered_agent=registered_agent,
-                                    registered_environment=registered_environment,
-                                    environment_name=environment_name,
-                                    messages=messages,
-                                    step=step,
-                                    max_steps=max_steps,
-                                    run_started_at=run_started_at,
-                                    turn_usage_tracker=turn_usage_tracker,
-                                    active_run=active_run,
-                                    execution_profile=execution_profile,
-                                    invocation_context=invocation_context,
-                                ):
-                                    yield event
-                                return
+                                # Exhaust the loop without persisting a continuation
+                                # that cannot run. Its else publishes the limit stop.
+                                continue
                             if before_stop_decision.message is None:
                                 raise RuntimeError(
                                     "Before-stop continue decision requires a message."
@@ -9228,6 +9231,7 @@ class SessionEngine(BeforeStopPolicies):
                         active_run=active_run,
                         execution_profile=execution_profile,
                         invocation_context=invocation_context,
+                        publish_interruption=publish_limit_interruption,
                     ):
                         yield event
                     return
