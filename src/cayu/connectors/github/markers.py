@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from cayu.connectors.github._errors import (
     GitHubConflict,
@@ -62,7 +62,12 @@ _ZERO_WIDTH_SPACE = "\u200b"
 #: pull request.
 _PULL_PERMISSIONS = {"contents": "write", "pull_requests": "write"}
 _FILE_MODE = "100644"
-_EXECUTABLE_MODE = "100755"
+#: The modes a file's tree entry may have: a file, an executable and a symlink.
+_BLOB_MODES = frozenset({_FILE_MODE, "100755", "120000"})
+#: What ``open_pull_request_once`` may do with a branch an earlier run left.
+_LEFTOVER = frozenset({"refuse", "continue", "reset"})
+#: GitHub's account for the commits it makes for a person, such as a merge from the web.
+_WEB_FLOW = "web-flow"
 _sleep = asyncio.sleep
 
 
@@ -134,7 +139,7 @@ class WrittenOnce:
     ``assignment_error`` is the error that stopped a new issue's assignment, which leaves it
     filed but not ``assigned``: the issue and its ``number`` stand, to be kept for ``known=``,
     and assigning it is left to the caller to retry. ``state`` is a pull request's: open, closed
-    or merged."""
+    or merged, and ``draft`` whether it is a draft."""
 
     outcome: WriteOutcome
     id: int | None
@@ -145,6 +150,7 @@ class WrittenOnce:
     assigned: bool = True
     assignment_error: GitHubError | None = None
     state: PullState | None = None
+    draft: bool | None = None
 
 
 #: Reads an application's earlier marker format from a body, while it moves to this one.
@@ -436,25 +442,45 @@ async def open_pull_request_once(
     title: str,
     body: str,
     files: Mapping[str, str | None],
-    executable: Iterable[str] = (),
+    modes: Mapping[str, str] | None = None,
+    keep_modes: bool = False,
+    leftover: Literal["refuse", "continue", "reset"] = "refuse",
+    draft: bool = False,
     message: str | None = None,
     parent: str | None = None,
 ) -> WrittenOnce:
     """Open a pull request from ``branch`` into ``base`` once: one commit on ``parent`` (the
-    base's head when None) setting ``files``, each path's text, or None to delete it, with the
-    paths in ``executable`` as executable files; its message is ``message``, else ``title``.
+    base's head when None) setting ``files``, each path's text, or None to delete it; its
+    message is ``message``, else ``title``. ``draft`` opens it as a draft.
+
+    A path's mode is the one ``modes`` gives it (``100644`` a file, ``100755`` an executable,
+    ``120000`` a symlink whose text is its target); any other path is ``100644`` unless
+    ``keep_modes`` keeps the mode it has in the tree the commit goes on, read one directory at
+    a time along the paths. A new path, or one that was a directory, is ``100644``.
 
     The branch is the key. Its pull requests are looked for first, open, closed or merged: the
-    open one, else the newest, is the answer (``FOUND``, with its ``state``), never reopened,
-    and the rest are ``duplicates``. Else the commit is made through the Git Data API, the
-    branch created at it and the pull request opened (``CREATED``). A change already in the
-    parent writes nothing (``UNCHANGED``). The branch is never moved: one left by an earlier
-    run, whose newest commit puts ``files`` on its one parent, is opened as it is (what lies
-    below that parent isn't checked), and any other raises ``GitHubConflict``, as does
-    deleting a path the parent lacks. A pull request another writer opened first, into any
-    base, is found again: the branch's pull requests are looked for again when its creation
-    is refused or lost, before the branch is judged, and a refused pull request is looked for
-    again for about 20 seconds before its error is raised. A listing that stopped at its page limit raises
+    open one, else the newest, is the answer (``FOUND``, with its ``state`` and ``draft``),
+    never reopened, and the rest are ``duplicates``. Else the commit is made through the Git
+    Data API, the branch created at it and the pull request opened (``CREATED``). A change
+    already in the parent writes nothing (``UNCHANGED``). A branch an earlier run left with no
+    pull request, whose newest commit puts ``files`` on its one parent, is opened as it is
+    (what lies below that parent isn't checked). Any other is ``leftover``'s: ``refuse``
+    raises ``GitHubConflict`` and opens nothing; ``continue`` puts ``files`` on the branch's
+    head in a commit of its own, keeping what the branch holds (a path to delete that the head
+    lacks is deleted already); ``reset`` gives the branch
+    exactly the tree ``files`` make on the parent, in a commit whose parents are the branch's
+    head and, when the branch doesn't hold it, the parent, and only when every commit the
+    branch has beyond the parent is by this client's login (GitHub's ``web-flow`` may have
+    committed it); else it raises ``GitHubConflict``. Either moves the branch by a fast-forward,
+    never forced, so a push made meanwhile is never lost: GitHub refuses the move, and the
+    branch is read again and opened only when it holds the tree that was to be written.
+    Deleting a path the parent lacks raises ``GitHubConflict``, and a ``branch`` that is the
+    ``base`` raises ``ValueError`` before any call.
+
+    A pull request another writer opened first, into any base, is found again: the branch's
+    pull requests are looked for again when its creation is refused or lost, before the branch
+    is judged, and a refused pull request is looked for again for about 20 seconds before its
+    error is raised. A listing that stopped at its page limit raises
     ``GitHubLookupIncomplete``. A write whose answer was lost is never resent: the branch is
     read back, the pull request looked for again for about 20 seconds; a lost tree or commit
     is raised, and a rerun makes it again, as nothing on GitHub names it yet.
@@ -467,30 +493,34 @@ async def open_pull_request_once(
 
     if not branch.strip() or not base.strip():
         raise ValueError("branch and base name branches of the repository.")
+    if branch == base:
+        raise ValueError("A pull request's branch is another than its base.")
     if not title.strip():
         raise ValueError("A pull request has a title.")
     if not files:
         raise ValueError("files holds at least one path to set or delete.")
-    executable = frozenset(executable)
-    stray = executable - {path for path, text in files.items() if text is not None}
+    if leftover not in _LEFTOVER:
+        raise ValueError(f"leftover is one of {sorted(_LEFTOVER)}, not {leftover!r}.")
+    given = dict(modes or {})
+    unknown = sorted(path for path, mode in given.items() if mode not in _BLOB_MODES)
+    if unknown:
+        raise ValueError(f"A path's mode is one of {sorted(_BLOB_MODES)}: {unknown}.")
+    stray = set(given) - {path for path, text in files.items() if text is not None}
     if stray:
-        raise ValueError(f"Executable paths must be text files in files: {sorted(stray)}.")
+        raise ValueError(f"Modes are given only to text files in files: {sorted(stray)}.")
     writer = gh if gh.permissions is not None else gh.with_permissions(_PULL_PERMISSIONS)
     path = f"/repos/{repository}/pulls"
     git = f"/repos/{repository}/git"
     owner = repository.partition("/")[0]
     query = {"head": f"{owner}:{branch}", "state": "all"}
-    entries = [
-        {"path": name, "mode": _FILE_MODE, "type": "blob", "sha": None}
-        if text is None
-        else {
-            "path": name,
-            "mode": _EXECUTABLE_MODE if name in executable else _FILE_MODE,
-            "type": "blob",
-            "content": text,
-        }
-        for name, text in files.items()
-    ]
+    unnamed = [name for name, text in files.items() if text is not None and name not in given]
+
+    def conflict(why: str) -> GitHubConflict:
+        return GitHubConflict(
+            f"Branch {branch} of {repository} {why} and no pull request; nothing was opened.",
+            method="POST",
+            path=f"{git}/refs",
+        )
 
     async def lookup() -> tuple[list[Mapping[str, Any]], bool]:
         page = await gh.list(path, query=query)
@@ -498,15 +528,33 @@ async def open_pull_request_once(
         pulls = [item for item in page.items if _head(item) == (owner.casefold(), branch)]
         return sorted(pulls, key=_open_then_newest), page.complete
 
-    async def tree_on(commit: str) -> tuple[str, str]:
-        """``commit``'s tree, and the tree ``files`` make on it."""
+    async def tree_on(commit: str, *, gone_is_deleted: bool = False) -> tuple[str, str]:
+        """``commit``'s tree, and the tree ``files`` make on it. With ``gone_is_deleted``, a
+        deletion of a path the tree lacks is done already, and left out."""
 
         based = (await gh.get(f"{git}/commits/{commit}"))["tree"]["sha"]
+        kept = await _modes_in(gh, git, based, unnamed) if keep_modes and unnamed else {}
+        deleted = [name for name, text in files.items() if text is None]
+        there = await _entries_in(gh, git, based, deleted) if gone_is_deleted else {}
+        entries = [
+            {"path": name, "mode": _FILE_MODE, "type": "blob", "sha": None}
+            if text is None
+            else {
+                "path": name,
+                "mode": given.get(name) or kept.get(name, _FILE_MODE),
+                "type": "blob",
+                "content": text,
+            }
+            for name, text in files.items()
+            if text is not None or not gone_is_deleted or name in there
+        ]
+        if not entries:
+            return based, based
         made = await writer.post(f"{git}/trees", json={"base_tree": based, "tree": entries})
         return based, made["sha"]
 
-    async def check_ours(head: str, tree: str) -> None:
-        """Raise unless the branch's ``head`` is one commit putting ``files`` on its parent:
+    async def ours(head: str, tree: str) -> bool:
+        """Whether the branch's ``head`` is one commit putting ``files`` on its parent:
         ``tree`` on ours, or the tree they make on an older one."""
 
         commit = await gh.get(f"{git}/commits/{head}")
@@ -517,13 +565,61 @@ async def open_pull_request_once(
                 expected = (await tree_on(parents[0]))[1]
             except GitHubConflict:
                 expected = None
-        if len(parents) != 1 or commit["tree"]["sha"] != expected:
-            raise GitHubConflict(
-                f"Branch {branch} of {repository} has other changes and no pull request; "
-                "nothing was opened.",
-                method="POST",
-                path=f"{git}/refs",
-            )
+        return len(parents) == 1 and commit["tree"]["sha"] == expected
+
+    async def holds(head: str, on: str) -> bool:
+        """Whether ``head`` holds the parent ``on``, after checking every commit it has beyond
+        ``on`` is by this client's login: else ``GitHubConflict``."""
+
+        compare = f"/repos/{repository}/compare/{on}...{head}"
+        compared = await gh.get(compare)
+        commits = list(compared.get("commits") or [])
+        if (compared.get("total_commits") or 0) > len(commits):
+            page = await gh.list(compare, item_key="commits")
+            if not page.complete:
+                raise GitHubLookupIncomplete(
+                    f"The commits of {branch} beyond its parent were read up to the page "
+                    "limit; it was not reset and no pull request was opened.",
+                    method="GET",
+                    path=compare,
+                )
+            commits = list(page.items)
+        login = _login(await gh.login())
+        others = sorted({who for item in commits for who in _by(item)} - {login})
+        if others:
+            raise conflict(f"has commits by {', '.join(others)}")
+        return not compared.get("behind_by")
+
+    async def build_on(head: str, tree: str, on: str) -> None:
+        """Put ``files`` on a branch an earlier run left, as ``leftover`` says: ``tree`` is
+        what they make on the parent ``on``."""
+
+        if leftover == "reset":
+            parents = [head] if await holds(head, on) else [head, on]
+            held, wanted = (await gh.get(f"{git}/commits/{head}"))["tree"]["sha"], tree
+        else:
+            parents = [head]
+            held, wanted = await tree_on(head, gone_is_deleted=True)
+        # A reset onto a parent the branch lacks writes its commit even when the tree is the
+        # wanted one already: without the parent in its history, the pull request's diff
+        # would not be the change alone.
+        if held == wanted and len(parents) == 1:
+            return
+        moved = await writer.post(
+            f"{git}/commits",
+            json={"message": message or title, "tree": wanted, "parents": parents},
+        )
+        try:
+            await writer.patch(f"{git}/refs/heads/{branch}", json={"sha": moved["sha"]})
+        except GitHubError as error:
+            # Refused, someone moved the branch first; lost, it may have moved.
+            if not isinstance(error, GitHubConflict) and not error.ambiguous:
+                raise
+            now = (await gh.get(f"{git}/ref/heads/{branch}"))["object"]["sha"]
+            if now != moved["sha"] and (
+                (await gh.get(f"{git}/commits/{now}"))["tree"]["sha"] != wanted
+            ):
+                raise conflict("moved while it was being written") from None
 
     async def complete_lookup() -> list[Mapping[str, Any]]:
         found, complete = await lookup()
@@ -566,9 +662,13 @@ async def open_pull_request_once(
             found = await complete_lookup()
             if found:
                 return _pull_written(WriteOutcome.FOUND, found[0], found[1:])
-            if head != commit["sha"]:
-                await check_ours(head, tree)
-        pull = {"title": title, "head": branch, "base": base, "body": body}
+            if head != commit["sha"] and not await ours(head, tree):
+                if leftover == "refuse":
+                    raise conflict("has other changes") from None
+                await build_on(head, tree, parent)
+        pull: dict[str, Any] = {"title": title, "head": branch, "base": base, "body": body}
+        if draft:
+            pull["draft"] = True
         try:
             written = await writer.post(path, json=pull)
         except GitHubError as error:
@@ -579,6 +679,62 @@ async def open_pull_request_once(
             outcome = WriteOutcome.CREATED if error.ambiguous else WriteOutcome.FOUND
             return _pull_written(outcome, found[0], found[1:])
     return _pull_written(WriteOutcome.CREATED, written, ())
+
+
+async def _modes_in(gh: GitHubClient, git: str, tree: str, paths: Iterable[str]) -> dict[str, str]:
+    """The mode each of ``paths`` has as a file in ``tree``; a path that isn't a file there is
+    left out."""
+
+    found = await _entries_in(gh, git, tree, paths)
+    return {
+        path: entry["mode"]
+        for path, entry in found.items()
+        if entry.get("type") == "blob" and entry.get("mode") in _BLOB_MODES
+    }
+
+
+async def _entries_in(
+    gh: GitHubClient, git: str, tree: str, paths: Iterable[str]
+) -> dict[str, Mapping[str, Any]]:
+    """The entry each of ``paths`` has in ``tree`` (a file's or a directory's), read one
+    directory at a time along the paths, so a tree too large for GitHub to list whole is read
+    as well; a path that isn't there is left out."""
+
+    listed: dict[str, dict[str, Mapping[str, Any]]] = {}
+
+    async def directory(name: str) -> dict[str, Mapping[str, Any]]:
+        if name not in listed:
+            above, _, last = name.rpartition("/")
+            sha: str | None = tree
+            if name:
+                entry = (await directory(above)).get(last)
+                sha = entry.get("sha") if entry and entry.get("type") == "tree" else None
+            items = [] if sha is None else (await gh.get(f"{git}/trees/{sha}")).get("tree") or []
+            listed[name] = {item["path"]: item for item in items}
+        return listed[name]
+
+    found = {}
+    for path in paths:
+        above, _, name = path.rpartition("/")
+        entry = (await directory(above)).get(name)
+        if entry:
+            found[path] = entry
+    return found
+
+
+def _by(commit: Mapping[str, Any]) -> set[str]:
+    """Who made a listed commit: its author's and committer's logins, in lower case (the
+    committer left out when it is GitHub's ``web-flow``), or a name with no account."""
+
+    made = commit.get("commit") or {}
+    found = set()
+    for role in ("author", "committer"):
+        login = (commit.get(role) or {}).get("login")
+        if role == "committer" and login == _WEB_FLOW:
+            continue
+        name = (made.get(role) or {}).get("name") or "someone"
+        found.add(login.casefold() if isinstance(login, str) else f"{name} (no account)")
+    return found
 
 
 def _head(pull: Mapping[str, Any]) -> tuple[str, object] | None:
@@ -604,7 +760,14 @@ def _pull_written(
         if pull.get("state") == "open"
         else PullState.CLOSED
     )
-    return _written(outcome, pull, _ids(others, "number"), state=state)
+    draft = pull.get("draft")
+    return _written(
+        outcome,
+        pull,
+        _ids(others, "number"),
+        state=state,
+        draft=draft if isinstance(draft, bool) else None,
+    )
 
 
 async def _reread(gh: GitHubClient, path: str, error: GitHubError) -> Mapping[str, Any] | None:
@@ -776,6 +939,7 @@ def _written(
     assigned: bool = True,
     assignment_error: GitHubError | None = None,
     state: PullState | None = None,
+    draft: bool | None = None,
 ) -> WrittenOnce:
     number = item.get("number")
     return WrittenOnce(
@@ -788,6 +952,7 @@ def _written(
         assigned=assigned,
         assignment_error=assignment_error,
         state=state,
+        draft=draft,
     )
 
 

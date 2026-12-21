@@ -846,7 +846,7 @@ def _head(fake: FakeGitHub, branch: str) -> str:
 def _open(fake: FakeGitHub, **kwargs: Any) -> Any:
     gh = kwargs.pop("gh", None) or fake.client(read_retries=0)
     kwargs.setdefault("files", FIX)
-    kwargs.setdefault("executable", {"bin/check.sh"})
+    kwargs.setdefault("modes", {"bin/check.sh": "100755"})
     return run(
         github.open_pull_request_once(
             gh, REPO, branch=BRANCH, base="main", title="Fix it", body="Why.", **kwargs
@@ -894,6 +894,7 @@ def test_a_pull_request_is_opened_from_one_new_commit(fakes: Fakes) -> None:
         f"https://github.com/{REPO}/pull/{pull.number}",
         number=pull.number,
         state=github.PullState.OPEN,
+        draft=False,
     )
     assert (pull.title, pull.body, pull.head_ref, pull.base) == ("Fix it", "Why.", BRANCH, "main")
     assert _files(fake, BRANCH) == {
@@ -909,7 +910,7 @@ def test_a_pull_request_is_opened_from_one_new_commit(fakes: Fakes) -> None:
 def test_a_pull_request_takes_its_parent_and_message_when_given(fakes: Fakes) -> None:
     fake = fakes(BOT)
     _, older = _base(fake)
-    opened = _open(fake, files={"notes.txt": "hi\n"}, executable=(), parent=older, message="m")
+    opened = _open(fake, files={"notes.txt": "hi\n"}, modes={}, parent=older, message="m")
     assert opened.outcome is github.WriteOutcome.CREATED
     commit = _commit(fake, _head(fake, BRANCH))
     assert (commit.parents, commit.message) == ([older], "m")
@@ -971,7 +972,7 @@ def test_the_open_pull_request_else_the_newest_is_found_and_the_rest_reported(
 def test_a_change_already_in_the_parent_writes_nothing(fakes: Fakes) -> None:
     fake = fakes(BOT)
     _base(fake)
-    unchanged = _open(fake, files={"README.md": "old\n"}, executable=())
+    unchanged = _open(fake, files={"README.md": "old\n"}, modes={})
     assert unchanged == github.WrittenOnce(github.WriteOutcome.UNCHANGED, None, None)
     assert _written_paths(fake) == ["git/trees"]
     assert BRANCH not in fake.repository(REPO).branches
@@ -1180,7 +1181,7 @@ def test_the_writes_ask_for_contents_and_pull_requests_only(fakes: Fakes) -> Non
     _base(wider)
     workflows = {**NARROWED, "workflows": "write"}
     gh = wider.client(read_retries=0).with_permissions(workflows)
-    _open(wider, gh=gh, files={".github/workflows/ci.yml": "on: push\n"}, executable=())
+    _open(wider, gh=gh, files={".github/workflows/ci.yml": "on: push\n"}, modes={})
     assert [call.permissions for call in wider.writes()] == [workflows] * 4
 
 
@@ -1198,8 +1199,11 @@ def test_a_pull_request_lookup_fails_closed_at_its_page_limit(fakes: Fakes) -> N
     ("settings", "message"),
     [
         ({"files": {}}, "at least one path"),
-        ({"executable": {"old.cfg"}}, "Executable paths"),
-        ({"executable": {"missing.sh"}}, "Executable paths"),
+        ({"modes": {"old.cfg": "100755"}}, "only to text files"),
+        ({"modes": {"missing.sh": "100755"}}, "only to text files"),
+        ({"modes": {"README.md": "040000"}}, "mode is one of"),
+        ({"leftover": "force"}, "leftover is one of"),
+        ({"branch": "main"}, "another than its base"),
         ({"branch": " "}, "branch and base"),
         ({"base": ""}, "branch and base"),
         ({"title": " "}, "title"),
@@ -1213,7 +1217,6 @@ def test_a_pull_request_that_cant_be_made_is_refused_before_any_call(
     base = settings.pop("base", "main")
     title = settings.pop("title", "t")
     settings.setdefault("files", FIX)
-    settings.setdefault("executable", ())
     with pytest.raises(ValueError, match=message):
         run(
             github.open_pull_request_once(
@@ -1227,7 +1230,7 @@ def test_deleting_a_path_the_parent_lacks_raises_and_opens_nothing(fakes: Fakes)
     fake = fakes(BOT)
     _base(fake)
     with pytest.raises(github.GitHubConflict):
-        _open(fake, files={"missing.cfg": None}, executable=())
+        _open(fake, files={"missing.cfg": None}, modes={})
     assert _written_paths(fake) == ["git/trees"]
     assert BRANCH not in fake.repository(REPO).branches
 
@@ -1253,3 +1256,234 @@ def test_one_clients_concurrent_calls_open_one_pull_request(fakes: Fakes) -> Non
         github.WriteOutcome.FOUND,
     )
     assert first.number == second.number == pull.number
+
+
+def test_a_draft_is_opened_as_one_and_found_as_one(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    opened = _open(fake, draft=True)
+    [pull] = fake.repository(REPO).pulls
+    assert (opened.outcome, opened.draft, pull.draft) == (github.WriteOutcome.CREATED, True, True)
+    [sent] = [call for call in fake.writes() if call.path == PULLS]
+    assert sent.json()["draft"] is True
+    found = _open(fake)
+    assert (found.outcome, found.draft) == (github.WriteOutcome.FOUND, True)
+    # Without draft the request names none, as before.
+    other = fakes(BOT)
+    _base(other)
+    _open(other)
+    [plain] = [call for call in other.writes() if call.path == PULLS]
+    assert "draft" not in plain.json()
+
+
+def _with_modes(fake: FakeGitHub, files: dict[str, tuple[str, str]]) -> str:
+    """A commit on ``main`` adding ``files``, each with its mode, through the Git Data API."""
+
+    gh = fake.client()
+    head = _head(fake, "main")
+    based = run(gh.get(f"{GIT}/commits/{head}"))["tree"]["sha"]
+    entries = [
+        {"path": path, "mode": mode, "type": "blob", "content": text}
+        for path, (mode, text) in files.items()
+    ]
+    tree = run(gh.post(f"{GIT}/trees", json={"base_tree": based, "tree": entries}))["sha"]
+    return fake.add_commit(REPO, branch="main", tree=tree).sha
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_keep_modes_keeps_each_replaced_files_mode(fakes: Fakes, keep: bool) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    _with_modes(
+        fake,
+        {
+            "bin/check.sh": ("100755", "#!/bin/sh\n"),
+            "tools/deep/run.sh": ("100755", "#!/bin/sh\n"),
+            "latest": ("120000", "v1"),
+        },
+    )
+    files = {"bin/check.sh": "a\n", "tools/deep/run.sh": "b\n", "latest": "v2", "new.txt": "c\n"}
+    _open(fake, files=files, modes={}, keep_modes=keep)
+    reads = [call for call in fake.requests if "/git/trees/" in call.path]
+    # Read one directory at a time along the paths (the top, bin, tools, tools/deep), never
+    # the whole tree.
+    assert len(reads) == (4 if keep else 0)
+    assert all(not call.query or "recursive" not in call.query for call in reads)
+    kept = {path: mode for path, (mode, _) in _files(fake, BRANCH).items() if path in files}
+    if keep:
+        assert kept == {
+            "bin/check.sh": "100755",
+            "tools/deep/run.sh": "100755",
+            "latest": "120000",
+            "new.txt": "100644",
+        }
+    else:
+        assert set(kept.values()) == {"100644"}
+
+
+def test_modes_name_an_executable_or_a_symlink(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    _with_modes(fake, {"run.sh": ("100755", "#!/bin/sh\n")})
+    files = {"run.sh": "a\n", "current": "releases/2"}
+    _open(fake, files=files, modes={"run.sh": "100644", "current": "120000"}, keep_modes=True)
+    found = _files(fake, BRANCH)
+    assert (found["run.sh"][0], found["current"]) == ("100644", ("120000", "releases/2"))
+
+
+def _left_by(fake: FakeGitHub, on: str, login: str | None) -> str:
+    """A branch an earlier run (``login``'s, or someone with no account's) left on ``on``, with
+    another README than ``FIX``'s."""
+
+    fake.add_branch(REPO, BRANCH, [on])
+    sha = fake.add_commit(
+        REPO, branch=BRANCH, author_login=login, committer_login=login, message="earlier"
+    ).sha
+    fake.set_file(REPO, "README.md", b"an earlier revision\n", ref=BRANCH)
+    fake.set_file(REPO, "earlier.txt", b"kept by continue\n", ref=BRANCH)
+    return sha
+
+
+def test_continue_puts_the_files_on_the_branch_it_finds(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    head, _ = _base(fake)
+    left = _left_by(fake, head, None)
+    opened = _open(fake, leftover="continue")
+    assert opened.outcome is github.WriteOutcome.CREATED
+    moved = _head(fake, BRANCH)
+    assert _commit(fake, moved).parents == [left]
+    found = _files(fake, BRANCH)
+    assert (found["README.md"], found["earlier.txt"]) == (
+        ("100644", "new\n"),
+        ("100644", "kept by continue\n"),
+    )
+    assert "old.cfg" not in found
+    [move] = [call for call in fake.writes() if call.method == "PATCH"]
+    assert "force" not in move.json()
+
+
+def test_continue_after_a_stop_before_the_pull_request_opens_writes_no_second_commit(
+    fakes: Fakes,
+) -> None:
+    fake = fakes(BOT)
+    head, _ = _base(fake)
+    _left_by(fake, head, None)
+    _interrupted(fake, leftover="continue")
+    moved = _head(fake, BRANCH)
+    opened = _open(fake, leftover="continue")
+    assert (opened.outcome, _head(fake, BRANCH)) == (github.WriteOutcome.CREATED, moved)
+    assert fake.repository(REPO).pulls[0].head_ref == BRANCH
+
+
+@pytest.mark.parametrize(
+    ("login", "message"),
+    [("octocat", "has commits by octocat"), (None, r"octocat \(no account\)")],
+)
+def test_reset_never_moves_a_branch_with_anyone_elses_commits(
+    fakes: Fakes, login: str | None, message: str
+) -> None:
+    fake = fakes(BOT)
+    head, _ = _base(fake)
+    left = _left_by(fake, head, login)
+    with pytest.raises(github.GitHubConflict, match=message):
+        _open(fake, leftover="reset")
+    assert not fake.repository(REPO).pulls
+    assert not any(call.method == "PATCH" for call in fake.requests)
+    assert _head(fake, BRANCH) == left
+
+
+@pytest.mark.parametrize("base_moved", [False, True])
+def test_reset_gives_an_own_branch_the_files_on_the_parent_by_a_fast_forward(
+    fakes: Fakes, base_moved: bool
+) -> None:
+    fake = fakes(BOT)
+    head, _ = _base(fake)
+    left = _left_by(fake, head, BOT)
+    if base_moved:
+        head = fake.add_commit(REPO, branch="main").sha
+        fake.set_file(REPO, "later.txt", b"on main\n", ref="main")
+    opened = _open(fake, leftover="reset")
+    assert opened.outcome is github.WriteOutcome.CREATED
+    reset = _commit(fake, _head(fake, BRANCH))
+    assert reset.parents == ([left, head] if base_moved else [left])
+    wanted = {
+        "README.md": ("100644", "new\n"),
+        "bin/check.sh": ("100755", "#!/bin/sh\nexit 0\n"),
+        **({"later.txt": ("100644", "on main\n")} if base_moved else {}),
+    }
+    assert _files(fake, BRANCH) == wanted
+    [move] = [call for call in fake.writes() if call.method == "PATCH"]
+    assert "force" not in move.json()
+
+
+def test_reset_after_a_stop_before_the_pull_request_opens_writes_no_second_commit(
+    fakes: Fakes,
+) -> None:
+    fake = fakes(BOT)
+    head, _ = _base(fake)
+    _left_by(fake, head, BOT)
+    _interrupted(fake, leftover="reset")
+    moved = _head(fake, BRANCH)
+    rerun = _open(fake, leftover="reset")
+    assert (rerun.outcome, _head(fake, BRANCH)) == (github.WriteOutcome.CREATED, moved)
+
+
+def test_reset_puts_the_parent_under_a_branch_that_has_the_tree_but_not_the_parent(
+    fakes: Fakes,
+) -> None:
+    fake = fakes(BOT)
+    head, older = _base(fake)
+    gh = fake.client()
+    # Our earlier commit holds the wanted tree, but on ``older``, which lacks old.cfg.
+    wanted = run(gh.get(f"{GIT}/commits/{head}"))["tree"]["sha"]
+    entries = [
+        {"path": "README.md", "mode": "100644", "type": "blob", "content": "new\n"},
+        {"path": "bin/check.sh", "mode": "100755", "type": "blob", "content": FIX["bin/check.sh"]},
+        {"path": "old.cfg", "mode": "100644", "type": "blob", "sha": None},
+    ]
+    tree = run(gh.post(f"{GIT}/trees", json={"base_tree": wanted, "tree": entries}))["sha"]
+    left = fake.add_commit(
+        REPO, parents=[older], tree=tree, author_login=BOT, committer_login=BOT
+    ).sha
+    fake.add_branch(REPO, BRANCH, [left])
+    opened = _open(fake, leftover="reset")
+    assert opened.outcome is github.WriteOutcome.CREATED
+    reset = _commit(fake, _head(fake, BRANCH))
+    assert (reset.parents, reset.tree) == ([left, head], tree)
+
+
+def test_continue_counts_a_path_the_head_lacks_as_deleted(fakes: Fakes) -> None:
+    fake = fakes(BOT)
+    _base(fake)
+    _interrupted(fake)
+    left = _head(fake, BRANCH)
+    # The branch has deleted old.cfg already; this run changes the README again.
+    opened = _open(fake, files={**FIX, "README.md": "newer\n"}, leftover="continue")
+    assert opened.outcome is github.WriteOutcome.CREATED
+    assert _commit(fake, _head(fake, BRANCH)).parents == [left]
+    found = _files(fake, BRANCH)
+    assert (found["README.md"], "old.cfg" in found) == (("100644", "newer\n"), False)
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_a_branch_moved_while_it_was_reset_is_opened_only_with_the_same_tree(
+    fakes: Fakes, same: bool
+) -> None:
+    fake = fakes(BOT)
+    head, _ = _base(fake)
+    left = _left_by(fake, head, BOT)
+
+    def moved_first(call: Call, groups: Any) -> ConnectionResponse:
+        ours = _commit(fake, call.json()["sha"])
+        tree = ours.tree if same else _commit(fake, head).tree
+        fake.add_commit(REPO, branch=BRANCH, parents=[left], tree=tree)
+        return reply(422, {"message": "Update is not a fast forward"})
+
+    fake.route("PATCH", r"git/refs/heads/(.+)", moved_first)
+    if not same:
+        with pytest.raises(github.GitHubConflict, match="moved while it was being written"):
+            _open(fake, leftover="reset")
+        assert not fake.repository(REPO).pulls
+        return
+    opened = _open(fake, leftover="reset")
+    assert opened.outcome is github.WriteOutcome.CREATED

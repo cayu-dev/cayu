@@ -840,14 +840,19 @@ such as a digest of what it fixes, in the branch name.
 opened = await github.open_pull_request_once(
     gh, repo, branch=f"fixes/{digest}", base="main", title="Fix the flaky test", body=text,
     files={"tests/test_sync.py": fixed, "scripts/check.sh": script, "old.cfg": None},
-    executable={"scripts/check.sh"},
+    modes={"scripts/check.sh": "100755"}, keep_modes=True, draft=True,
 )
 ```
 
-- **Files.** Each path's text, or None to delete it; paths in `executable` are executable
-  (`100755`), the rest `100644`. The commit's parent is `parent=`, else the base's head, and
-  its message `message=`, else the title. Binary files, labels, reviewers and drafts aren't
-  covered: add labels once it is opened.
+- **Files.** Each path's text, or None to delete it. A path's mode is the one `modes` gives
+  it: `100644` a file, `100755` an executable, `120000` a symlink whose text is its target.
+  Any other path is `100644`, unless `keep_modes=True` keeps the mode it has in the tree the
+  commit goes on (read one directory at a time along the paths, so a tree too large for
+  GitHub to list whole is no matter); a new path is `100644`. The commit's parent is
+  `parent=`, else the base's head, and its message `message=`, else the title.
+  `draft=True` opens a draft where GitHub offers drafts (public repositories, and private ones
+  on GitHub Team and Enterprise Cloud), and the answer's `draft` says whether it is one now.
+  Binary files, labels and reviewers aren't covered: add labels once it is opened.
 - **Lookup.** The branch's pull requests are listed first, open, closed and merged, even when
   the branch was deleted. The open one, else the newest, is answered `found` with its
   `number`, `url` and `state` (`PullState`), and the rest are `duplicates`. A closed or merged
@@ -856,14 +861,25 @@ opened = await github.open_pull_request_once(
   `GitHubLookupIncomplete`.
 - **Writes.** Otherwise the Git Data API makes a tree and a commit on the parent, creates the
   branch at that commit and opens the pull request (`created`). A change already in the parent
-  writes nothing and answers `unchanged`, with no `number`. The branch is never moved or
+  writes nothing and answers `unchanged`, with no `number`. The branch is never
   force-pushed. When the branch already exists, its pull requests are looked for again, into
   any base: one a rival writer opened first is answered `found`. A branch that exists with no
   pull request is opened as it is only when its
   newest commit puts `files` on its one parent, as an interrupted run (or a rival writer)
   leaves it, on this parent or an older one (what lies below that parent isn't checked, so key
-  the branch name on the change); any other branch raises `GitHubConflict` and nothing is
-  opened, as does deleting a path the parent lacks. When GitHub refuses the pull request
+  the branch name on the change). Any other branch is `leftover=`'s: `"refuse"`, the default,
+  raises `GitHubConflict` and opens nothing; `"continue"` puts `files` on the branch's head in
+  a commit of its own and opens the branch with what it held (a path to delete that the head
+  lacks counts as deleted); `"reset"` gives the branch
+  exactly the tree `files` make on the parent, in a commit whose parents are the branch's head
+  and, when the branch doesn't hold the parent, the parent too, so the pull request's diff is
+  the change alone. A reset is made only when every commit the branch has beyond the parent
+  is by the client's own login (or committed by GitHub's `web-flow` for it), and raises
+  `GitHubConflict` otherwise, naming who else committed. Both move the branch by a
+  fast-forward, never forced, so a push made meanwhile is refused by GitHub rather than lost:
+  the branch is then read again and opened only when it holds the tree that was to be
+  written. Deleting a path the parent lacks raises `GitHubConflict` too, and a `branch` that
+  is the `base` raises `ValueError` before any call. When GitHub refuses the pull request
   (422), it is looked for again for about 20 seconds: one another writer opened first is
   answered `found`, and otherwise the refusal is raised.
   A write whose answer was lost is never resent: the branch is read back, and the pull request
