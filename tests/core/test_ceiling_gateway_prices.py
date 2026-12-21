@@ -396,6 +396,38 @@ def test_a_stalled_catalog_ends_at_the_runs_elapsed_limit() -> None:
     asyncio.run(asyncio.wait_for(scenario(), 30))
 
 
+def test_a_stalled_catalog_after_the_model_call_ends_at_the_runs_elapsed_limit(clock) -> None:
+    """The check after the step is bounded by max_elapsed_seconds too."""
+
+    async def scenario() -> None:
+        upstream = Gateway()
+        app = _app(upstream)
+        original = upstream.provider.stream
+
+        def stream(request):
+            # The book expires during the call, and the next catalog read stalls.
+            clock.now += 301
+            upstream.stalled = asyncio.Event()
+            return original(request)
+
+        upstream.provider.stream = stream
+        # Long enough for the model call to finish first on a loaded machine.
+        request = RunRequest(
+            session_id="s",
+            agent_name="assistant",
+            messages=[Message.text("user", "Hi")],
+            limits=RunLimits(max_elapsed_seconds=8),
+        )
+        events = [event async for event in app.run(request)]
+        assert events[-1].type is EventType.SESSION_INTERRUPTED
+        assert "elapsed_seconds" in json.dumps(events[-1].payload)
+        assert upstream.posts == 1 and upstream.reads == 2
+        assert upstream.stalled is not None
+        upstream.stalled.set()
+
+    asyncio.run(asyncio.wait_for(scenario(), 30))
+
+
 def test_a_model_that_left_the_catalog_still_counts_but_is_not_admitted(clock) -> None:
     async def scenario() -> None:
         upstream = Gateway()

@@ -8546,14 +8546,22 @@ class SessionEngine(BeforeStopPolicies):
                         yield event
                     if limit_evaluation.decision is not None:
                         return
-                budget_evaluation = await limit_gate.evaluate_budget(
+                (
+                    budget_evaluation,
+                    elapsed_stop,
+                ) = await limit_gate.evaluate_budget_within_elapsed_limit(
                     budget_policy,
                     execution_identity=completed_model_attempt_identity,
+                    pending_tool_calls=_user_tool_call_count(tool_calls),
                 )
                 if finish_decision is not None:
-                    for event in budget_evaluation.events:
+                    for event in (
+                        budget_evaluation if elapsed_stop is None else elapsed_stop
+                    ).events:
                         yield event
-                    if budget_evaluation.check is not None:
+                    if elapsed_stop is not None:
+                        finish_decision = elapsed_stop.decision
+                    elif budget_evaluation.check is not None:
                         check = budget_evaluation.check
                         finish_decision = StopDecision(
                             limit=StopLimit.ESTIMATED_COST,
@@ -8576,9 +8584,10 @@ class SessionEngine(BeforeStopPolicies):
                         active_run=active_run,
                         execution_profile=execution_profile,
                         invocation_context=invocation_context,
+                        elapsed_stop=elapsed_stop,
                     ):
                         yield event
-                    if budget_evaluation.check is not None:
+                    if budget_evaluation.check is not None or elapsed_stop is not None:
                         return
                 if (
                     finish_decision is None

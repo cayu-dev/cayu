@@ -5,7 +5,7 @@ import contextlib
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
@@ -6097,6 +6097,38 @@ class RunLimitGate:
             execution_identity=execution_identity,
             execution_profile_fingerprint=self._execution_profile_fingerprint,
         )
+
+    async def evaluate_budget_within_elapsed_limit(
+        self,
+        budget_policy: BudgetPolicy | None,
+        *,
+        execution_identity: ModelStepIdentity | ModelAttemptIdentity | None,
+        pending_tool_calls: int,
+    ) -> tuple[BudgetEvaluation, LimitEvaluation | None]:
+        """``evaluate_budget``, bounded by ``max_elapsed_seconds`` as a model call is.
+
+        A served limit's check may wait for a Gateway's catalog. When the limit passes
+        during it, the check is dropped and returned beside it is the run limits'
+        evaluation that stops the run at its elapsed limit. The timer fires at the limit,
+        and that evaluation reads the application's clock in whole seconds, so a stop it
+        doesn't see yet is ``elapsed_limit_decision()``.
+        """
+
+        from cayu.runtime._elapsed_limit import ElapsedLimitExpired, elapsed_limit_call
+
+        try:
+            evaluation = await elapsed_limit_call(
+                self.evaluate_budget(budget_policy, execution_identity=execution_identity),
+                self.elapsed_seconds_left,
+            )
+        except ElapsedLimitExpired:
+            stop = await self.evaluate_limits(
+                pending_tool_calls=pending_tool_calls, execution_identity=execution_identity
+            )
+            if stop.decision is None:
+                stop = replace(stop, decision=self.elapsed_limit_decision(), cost_summary=None)
+            return BudgetEvaluation(check=None), stop
+        return evaluation, None
 
     def has_run_limits(self) -> bool:
         """Return whether provider dispatches need per-call run-limit admission."""
