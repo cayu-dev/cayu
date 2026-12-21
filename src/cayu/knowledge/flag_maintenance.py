@@ -56,11 +56,8 @@ from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.flags import (
     KnowledgeFlag,
     NoticeWriter,
-    current_knowledge_flags,
+    StoreFlags,
     knowledge_flag_reason,
-    list_knowledge_flags,
-    raise_knowledge_flag,
-    resolve_knowledge_flag,
 )
 from cayu.knowledge.maintenance import (
     MAX_KNOWLEDGE_MAINTENANCE_ROUTING_BYTES,
@@ -315,10 +312,11 @@ class KnowledgeFlagMaintenance:
         found: list[tuple[KnowledgeFlagProducer, KnowledgeFlagFinding]] = []
         complete: list[KnowledgeFlagProducer] = []
         covered: dict[str, frozenset[str] | None] = {}
+        # The pass reads and writes only its store's flags: one that names another store is
+        # about an entry there, which this pass neither scans nor settles.
+        store_flags = await StoreFlags.of(self._notices, self._store, writer=self._writer)
         standing = (
-            await list_knowledge_flags(self._notices, statuses=("open", "acknowledged"))
-            if self._producers
-            else []
+            await store_flags.listed(statuses=("open", "acknowledged")) if self._producers else []
         )
         incomplete: list[str] = []
         for producer in self._producers:
@@ -348,7 +346,7 @@ class KnowledgeFlagMaintenance:
                 continue
             if f.reason == RECHECK_CANNOT_TELL_REASON:
                 question = await publish_question(
-                    self._writer, f, self._entry_state, self._review_entry
+                    store_flags, f, self._entry_state, self._review_entry
                 )
                 if question is None:
                     rejected.append(f)
@@ -356,8 +354,7 @@ class KnowledgeFlagMaintenance:
                 raised.append(question)
             else:
                 raised.append(
-                    await raise_knowledge_flag(
-                        self._writer,
+                    await store_flags.raise_flag(
                         f.ref,
                         f.reason,
                         f.title,
@@ -384,8 +381,8 @@ class KnowledgeFlagMaintenance:
         refused = {(f.ref, f.reason) for f in rejected}
         flags = {(flag.ref, flag.reason): flag for flag in standing}
         changed: set[tuple[KnowledgeRevisionRef, str]] = set()
-        reread = await current_knowledge_flags(
-            self._notices, [ref for ref, _ in refused], statuses=("open", "acknowledged")
+        reread = await store_flags.current(
+            [ref for ref, _ in refused], statuses=("open", "acknowledged")
         )
         for flag in (flag for listed in reread.values() for flag in listed):
             identity = (flag.ref, flag.reason)
@@ -451,9 +448,7 @@ class KnowledgeFlagMaintenance:
                 ]
             for flag in settle:
                 try:
-                    done = await resolve_knowledge_flag(
-                        self._writer, flag.ref, flag.reason, seen=flag
-                    )
+                    done = await store_flags.resolve(flag.ref, flag.reason, seen=flag)
                 except NoticeConflict:
                     # Changed or resolved by someone else since this pass read it.
                     continue

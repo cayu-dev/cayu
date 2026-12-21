@@ -22,8 +22,9 @@ from cayu._task_wait import (
 from cayu.knowledge.flags import (
     KnowledgeFlag,
     NoticeWriter,
-    knowledge_flag_key,
-    raise_knowledge_flag,
+    StoreFlags,
+    knowledge_flag,
+    knowledge_flag_store_id,
     resolve_knowledge_flag,
 )
 from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef, KnowledgeStatus
@@ -74,21 +75,28 @@ def cannot_tell_finding(ref: KnowledgeRevisionRef, verdict: Any) -> KnowledgeFla
 
 
 async def may_ask(
-    notices: NoticeStore, ref: KnowledgeRevisionRef, known: Iterable[KnowledgeFlag] | None
+    flags: StoreFlags,
+    ref: KnowledgeRevisionRef,
+    known: Iterable[KnowledgeFlag] | None,
 ) -> bool:
-    """Whether ``ref`` may be asked about: it has no such flag yet, or one that was
-    resolved without a person answering it. An open flag is asked already, and one a
-    person acknowledged stays their answer for the revision, resolved since or not.
-    ``known`` is the revision's open and acknowledged flags as just read, when they were."""
+    """Whether ``ref`` may be asked about in ``flags``' store: it has no such flag yet, or
+    one that was resolved without a person answering it. An open flag is asked already,
+    and one a person acknowledged stays their answer for the revision, resolved since or
+    not; the question raised before questions named their store counts too. ``known`` is
+    the revision's open and acknowledged flags as just read, when they were; another
+    store's are not this store's."""
 
-    if known is not None and any(flag.reason == RECHECK_CANNOT_TELL_REASON for flag in known):
+    if known is not None and any(
+        flag.reason == RECHECK_CANNOT_TELL_REASON and flags.owns(flag) for flag in known
+    ):
         return False
-    current = await notices.get_notice(knowledge_flag_key(ref, RECHECK_CANNOT_TELL_REASON))
-    return _askable(current)
+    return all(
+        _askable(current) for current in await flags.notices_for(ref, RECHECK_CANNOT_TELL_REASON)
+    )
 
 
-def _askable(current: Notice | None) -> bool:
-    return current is None or (current.status == "resolved" and current.acknowledged_at is None)
+def _askable(current: Notice) -> bool:
+    return current.status == "resolved" and current.acknowledged_at is None
 
 
 def reviewable(entry: object, ref: KnowledgeRevisionRef) -> bool:
@@ -101,7 +109,7 @@ def reviewable(entry: object, ref: KnowledgeRevisionRef) -> bool:
 
 
 async def publish_question(
-    writer: NoticeWriter,
+    flags: StoreFlags,
     finding: KnowledgeFlagFinding,
     read: Callable[[str], Awaitable[Any]],
     review: Callable[[str], Awaitable[Any]] | None = None,
@@ -125,7 +133,7 @@ async def publish_question(
         # An inaccessible entry isn't proof it changed. Don't settle another reader's
         # question on that evidence. The maintenance pass can also check for deletion.
         if not current and isinstance(entry, KnowledgeEntry) and entry.id == ref.entry_id:
-            await resolve_knowledge_flag(writer, ref, finding.reason)
+            await flags.resolve(ref, finding.reason)
         return current
 
     async def finish(write_error: BaseException | None = None) -> bool:
@@ -163,8 +171,7 @@ async def publish_question(
         return bool(outcome.result)
 
     try:
-        flag = await raise_knowledge_flag(
-            writer,
+        flag = await flags.raise_flag(
             ref,
             finding.reason,
             finding.title,
@@ -197,17 +204,23 @@ async def ask_about_cannot_tell(
     if notices is None:
         return None
     try:
-        listed = [flag for flag in known or () if flag.reason == RECHECK_CANNOT_TELL_REASON]
+        flags = await StoreFlags.of(notices, knowledge, writer=writer)
+        listed = [
+            flag
+            for flag in known or ()
+            if flag.reason == RECHECK_CANNOT_TELL_REASON and flags.owns(flag)
+        ]
         if listed:
             return listed[0] if listed[0].status == "open" else None
-        current = await notices.get_notice(knowledge_flag_key(ref, RECHECK_CANNOT_TELL_REASON))
-        if current is not None and current.status == "open":
-            # Asked by another use since this one read its flags: already open.
-            return KnowledgeFlag(ref=ref, reason=RECHECK_CANNOT_TELL_REASON, notice=current)
-        if not _askable(current):
+        questions = await flags.notices_for(ref, RECHECK_CANNOT_TELL_REASON)
+        for current in questions:
+            if current.status == "open":
+                # Asked by another use since this one read its flags: already open.
+                return knowledge_flag(current)
+        if not all(_askable(current) for current in questions):
             return None
         return await publish_question(
-            writer if writer is not None else notices,
+            flags,
             cannot_tell_finding(ref, verdict),
             knowledge.get_entry,
             getattr(knowledge, "get_review_entry", None),
@@ -234,16 +247,25 @@ class CannotTellSettlement:
     notices: NoticeStore
     writer: NoticeWriter
 
-    async def __call__(self, ref: KnowledgeRevisionRef) -> None:
-        """Call once the change is durable. One read, and a write only when there is a
-        question; never raises but for cancellation: the pass settles what this didn't."""
+    async def __call__(self, ref: KnowledgeRevisionRef, store: object) -> None:
+        """Call once the change is durable, with the store the entry changed in (or the
+        reader it changed through). A read per key, and a write only when there is a
+        question; never raises but for cancellation: the pass settles what this didn't.
+        The question raised in that store, and one raised before questions named their
+        store, are settled."""
 
         try:
-            current = await self.notices.get_notice(
-                knowledge_flag_key(ref, RECHECK_CANNOT_TELL_REASON)
-            )
-            if current is not None and current.status != "resolved":
-                await resolve_knowledge_flag(self.writer, ref, RECHECK_CANNOT_TELL_REASON)
+            flags = await StoreFlags.of(self.notices, store, writer=self.writer)
+            for current in await flags.notices_for(ref, RECHECK_CANNOT_TELL_REASON):
+                if current.status != "resolved":
+                    # Each key as it is: the unnamed question and this store's alike.
+                    await resolve_knowledge_flag(
+                        flags.writer,
+                        ref,
+                        RECHECK_CANNOT_TELL_REASON,
+                        store_id=knowledge_flag_store_id(current.key),
+                        reader=flags.notices,
+                    )
         except Exception as error:
             _LOG.warning(
                 "The question about %s@%d stays until the flag pass settles it: %s",

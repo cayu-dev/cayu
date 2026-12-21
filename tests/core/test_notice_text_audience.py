@@ -351,10 +351,10 @@ async def test_a_recheck_records_what_its_tools_and_context_read(stores, trigger
                 store, notices, namespace=NAMESPACE, access_scope=ALL, producers=[producer]
             )
             await maintenance.run()
-            first = await notices.get_notice(knowledge_flag_key(REF, "function_changed"))
+            first = await _flag_notice(notices, "function_changed")
             # The next pass keeps the flag it can't rerun for, and raises it again as it was.
             await maintenance.run()
-            kept = await notices.get_notice(knowledge_flag_key(REF, "function_changed"))
+            kept = await _flag_notice(notices, "function_changed")
             assert first is not None and kept is not None
             assert kept.text == first.text and notice_text_audience(kept) == _expected()
         else:
@@ -370,7 +370,7 @@ async def test_a_recheck_records_what_its_tools_and_context_read(stores, trigger
     finally:
         await app.aclose()
 
-    notice = await notices.get_notice(knowledge_flag_key(REF, "function_changed"))
+    notice = await _flag_notice(notices, "function_changed")
     assert notice is not None and notice.text is not None and "other note" in notice.text
     assert notice_text_audience(notice) == _expected()
 
@@ -407,7 +407,7 @@ async def test_a_proposal_keeps_its_own_runs_audience_and_none_survives_a_keep(s
     # A later run that reads less raises the flag again: the proposal, written once, keeps
     # the audience of the run that wrote it.
     await scheduled(_recheck_app(store, _wrong_with("Something else."), read=False))
-    flag = knowledge_flag(await notices.get_notice(knowledge_flag_key(REF, "function_changed")))
+    flag = knowledge_flag(await _flag_notice(notices, "function_changed"))
     assert flag is not None and knowledge_flag_audience(flag) != _expected()
     kept = await store.get_entry(proposal_id, access_scope=ALL)
     assert kept is not None and knowledge_correction_audience(kept) == _expected()
@@ -541,7 +541,7 @@ async def _answered(pair: Any, *, fast: bool, trigger: str, waiters: int = 1) ->
     finally:
         release.set()
         await app.aclose()
-    notice = await notices.get_notice(knowledge_flag_key(REF, "function_changed"))
+    notice = await _flag_notice(notices, "function_changed")
     proposal = await store.get_entry(
         knowledge_correction_id(REF, "function_changed"), access_scope=ALL
     )
@@ -568,3 +568,15 @@ async def test_a_verdict_in_hand_is_never_lost_to_working_out_its_audience(
     assert proposal is not None
     # A run that found the revision wrong holds nothing for the next one.
     assert not checks._inconclusive
+
+
+async def _flag_notice(notices, reason):
+    """The notice of the flag on ``REF`` for ``reason``, in whichever store it names."""
+
+    from cayu.knowledge.flags import current_knowledge_flags
+
+    found = await current_knowledge_flags(
+        notices, [REF], statuses=("open", "acknowledged", "resolved")
+    )
+    flags = [flag for flag in found.get(REF, ()) if flag.reason == reason]
+    return flags[0].notice if flags else None

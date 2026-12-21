@@ -30,7 +30,7 @@ from cayu.knowledge._revision_rules import (
     _copy_chunks_for_revision,
     _copy_evidence_for_revision,
 )
-from cayu.knowledge.flags import current_knowledge_flags, knowledge_flag_key
+from cayu.knowledge.flags import StoreFlags
 from cayu.knowledge.records import (
     KnowledgeActorType,
     KnowledgeBasisItem,
@@ -138,11 +138,12 @@ async def confirm_knowledge_entry(
 
     _require_current(entry, expected_revision, "confirmed")
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
+    store_flags = await StoreFlags.of(notices, knowledge)
     found = [
         flag
-        for flag in (
-            await current_knowledge_flags(notices, [ref], statuses=("open", "acknowledged"))
-        ).get(ref, [])
+        for flag in (await store_flags.current([ref], statuses=("open", "acknowledged"))).get(
+            ref, []
+        )
         if flag.reason != PERSON_CONFIRMED_REASON
     ]
     wanted = None if reasons is None else set(reasons)
@@ -157,7 +158,7 @@ async def confirm_knowledge_entry(
     # Every person's confirmation leaves the mark, flags or none: a flag acknowledged here
     # can be opened again later (more rejected work, a check), and a check's confirmation
     # replaces this one, but the mark stays.
-    await _remember_person_confirmed(notices, acknowledger, ref, by=by, reason=reason)
+    await _remember_person_confirmed(store_flags, acknowledger, ref, by=by, reason=reason)
     rows = []
     replayed = bool(chosen)
     for flag in chosen:
@@ -192,21 +193,25 @@ async def confirm_knowledge_entry(
 
 
 async def _remember_person_confirmed(
-    notices: NoticeStore,
+    store_flags: StoreFlags,
     acknowledger: NoticeAcknowledger,
     ref: KnowledgeRevisionRef,
     *,
     by: str,
     reason: str | None,
 ) -> None:
-    """Leave the acknowledged ``PERSON_CONFIRMED_REASON`` flag on ``ref``. Raised in the
-    notice store itself, not through the application, then acknowledged in the person's
-    name. If it can't be acknowledged it is resolved, so a mark is never left open; the
-    confirmation itself stands either way, but is then not kept past a check's."""
+    """Leave the acknowledged ``PERSON_CONFIRMED_REASON`` flag on ``ref`` in the store's
+    flags. Raised in the notice store itself, not through the application, then
+    acknowledged in the person's name. If it can't be acknowledged it is resolved, so a
+    mark is never left open; the confirmation itself stands either way, but is then not
+    kept past a check's."""
 
-    notice = await notices.raise_notice(
-        knowledge_flag_key(ref, PERSON_CONFIRMED_REASON), PERSON_CONFIRMED_TITLE, severity="info"
-    )
+    notices = store_flags.notices
+    notice = (
+        await store_flags.raise_flag(
+            ref, PERSON_CONFIRMED_REASON, PERSON_CONFIRMED_TITLE, severity="info"
+        )
+    ).notice
     if notice.status != "open":
         return
     try:
@@ -321,7 +326,9 @@ async def revise_knowledge_entry(
     )
     if _is_replay(entry, revised, expected_revision, by, patch):
         if settle is not None:
-            await settle(KnowledgeRevisionRef(entry_id=entry.id, revision=expected_revision))
+            await settle(
+                KnowledgeRevisionRef(entry_id=entry.id, revision=expected_revision), knowledge
+            )
         return _revision_response(
             entry, previous=expected_revision, replayed=True, redact=redact, patch=patch
         )
@@ -336,7 +343,7 @@ async def revise_knowledge_entry(
             changed=False,
         )
     if revised.chunks is None and notices is not None:
-        await _require_no_open_flag(notices, entry)
+        await _require_no_open_flag(await StoreFlags.of(notices, knowledge), entry)
     try:
         successor = _successor(entry, revised, by, basis=basis, correction=correction, patch=patch)
     except ValidationError as exc:
@@ -382,7 +389,7 @@ async def revise_knowledge_entry(
     except ValueError as exc:
         raise KnowledgeSettlementRefused("invalid", str(exc).splitlines()[0]) from None
     if settle is not None:
-        await settle(KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision))
+        await settle(KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision), knowledge)
     return _revision_response(
         saved, previous=entry.revision, replayed=False, redact=redact, patch=patch
     )
@@ -477,12 +484,13 @@ def _kept_text(entry: KnowledgeEntry, title: str | None, kind: str | None) -> _R
         raise KnowledgeSettlementRefused("invalid", str(exc).splitlines()[0]) from None
 
 
-async def _require_no_open_flag(notices: NoticeStore, entry: KnowledgeEntry) -> None:
+async def _require_no_open_flag(store_flags: StoreFlags, entry: KnowledgeEntry) -> None:
     """Refuse an edit that keeps the text while the current revision has an open flag: the
     new revision would settle the flag as edited, though nothing it questioned changed."""
 
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
-    found = (await current_knowledge_flags(notices, [ref], statuses=("open",))).get(ref, [])
+    # This store's open flags, the same ones a confirmation here answers.
+    found = (await store_flags.current([ref], statuses=("open",))).get(ref, [])
     if found:
         # Plain words only: a client drops a detail with an identifier-like token in it,
         # so the entry and the reason codes are left to `cayu knowledge flags show`.

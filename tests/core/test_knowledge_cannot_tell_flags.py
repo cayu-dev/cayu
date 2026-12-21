@@ -268,7 +268,8 @@ async def test_no_free_slot_a_closed_registry_or_a_held_recheck_asks_nobody() ->
     provider = _cannot_tell(2)
     checks = _registry(_app(provider))
     await _use(checks, knowledge, notices, "first")
-    await notices.resolve_notice(KEY)
+    [asked] = await _asked(notices)
+    await notices.resolve_notice(asked.notice.key)
     assert (await _use(checks, knowledge, notices, "held")).unchecked
     checks.close()
     assert (await _use(checks, knowledge, notices, "closed")).unchecked
@@ -359,7 +360,10 @@ async def test_the_pass_asks_through_its_writer_and_a_use_reads_the_flag_once() 
     app = _app(_cannot_tell(2))
     await _pass(knowledge, notices, _pass_checks(app), writer=writer).run()
     assert (await _asked(notices))[0].text == f"{AGENT} said: {NOT_FOUND} It says so."
-    assert writer.raised == [KEY] and notices.raised == 1
+    named = knowledge_flag_key(
+        REF, RECHECK_CANNOT_TELL_REASON, await knowledge.read_store_identity()
+    )
+    assert writer.raised == [named] and notices.raised == 1
     # A use whose own flag lookup found the flag reads no record a second time.
     reads = notices.reads
     await _use(_registry(app), knowledge, notices)

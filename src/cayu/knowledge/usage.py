@@ -161,6 +161,28 @@ async def record_knowledge_reads_before_delegating() -> None:
         await bound[0].record(bound[1])
 
 
+async def knowledge_reader_store_id(reader: object, *, strict: bool = False) -> str | None:
+    """The identity of the store ``reader`` reads: a wrapper that says what it wraps
+    (``knowledge_check_identity()``) names that store's; otherwise ``reader``'s own.
+    ``strict`` raises when the store has an identity it can't give now, rather than
+    answering ``None`` as for a store with none."""
+
+    identify = getattr(reader, "knowledge_check_identity", None)
+    store = identify()[0] if callable(identify) else reader
+    if not strict:
+        return await knowledge_store_identity(store)
+    read = getattr(store, "read_store_identity", None)
+    if not callable(read):
+        return None
+    try:
+        identity = await read()
+    except NotImplementedError:
+        return None
+    if type(identity) is not str or _STORE_IDENTITY.fullmatch(identity) is None:
+        raise ValueError("A knowledge store's identity must be 32 lowercase hex digits.")
+    return identity
+
+
 async def knowledge_store_identity(store: object) -> str | None:
     """``store``'s identity (``KnowledgeStore.read_store_identity``), or ``None`` for a
     store that has none or can't give it now."""

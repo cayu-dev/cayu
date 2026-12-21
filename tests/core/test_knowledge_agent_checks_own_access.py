@@ -43,7 +43,7 @@ from cayu.knowledge.checks import (
     scoped_knowledge_reader,
 )
 from cayu.knowledge.flag_maintenance import KnowledgeFlagMaintenance
-from cayu.knowledge.flags import knowledge_evidence_audience, knowledge_flag_key
+from cayu.knowledge.flags import knowledge_evidence_audience
 from cayu.knowledge.records import KnowledgeBasisItem, KnowledgeRevisionRef
 from cayu.knowledge.scopes import AgentKnowledgeScope, inherited_agent_knowledge_lineage
 from cayu.notices import InMemoryNoticeStore, notice_text_audience
@@ -192,7 +192,7 @@ async def test_a_narrowed_reader_starts_a_recheck_that_reads_with_its_agents_own
     # The run read the other note, which the reader's own reads could not reach, and so
     # found the entry wrong, as a scheduled pass would.
     assert tool.found == [["other-note"]]
-    notice = await notices.get_notice(knowledge_flag_key(REF, REASON))
+    notice = await _flag_notice(notices)
     assert notice is not None and notice.status == "open"
     # Its evidence is for readers of what the recheck agent's own scope read.
     audience = knowledge_evidence_audience([OWN.narrow(ALL, write=False)])
@@ -276,7 +276,7 @@ async def test_the_run_never_reads_outside_its_agents_scope_or_the_entrys_labels
         await app.aclose()
 
     assert tool.found == [[]]
-    assert await notices.get_notice(knowledge_flag_key(REF, REASON)) is None
+    assert await _flag_notice(notices) is None
     assert await store.read_confirmation(REF.entry_id, access_scope=ALL) is not None
 
 
@@ -447,7 +447,7 @@ async def test_under_a_binding_a_store_pinning_an_undeclared_key_is_refused() ->
 
     assert tool.found == []
     assert session.status is SessionStatus.FAILED
-    assert await notices.get_notice(knowledge_flag_key(REF, REASON)) is None
+    assert await _flag_notice(notices) is None
     assert await store.read_confirmation(REF.entry_id, access_scope=ALL) is None
 
 
@@ -494,7 +494,7 @@ async def test_a_scheduled_pass_reads_as_a_narrowed_readers_recheck_now_does(
         await app.aclose()
 
     assert tool.found == [["other-note"]]
-    notice = await notices.get_notice(knowledge_flag_key(REF, REASON))
+    notice = await _flag_notice(notices)
     assert notice is not None
     assert notice_text_audience(notice) == knowledge_evidence_audience(
         [OWN.narrow(ALL, write=False)]
@@ -713,7 +713,7 @@ async def test_an_open_flag_of_the_checks_own_wins_over_a_bound_verdict() -> Non
         [("alice", Z, None), (None, Z, None), ("alice", Z, None)], tool=ReadsUnbound
     )
 
-    notice = await notices.get_notice(knowledge_flag_key(REF, REASON))
+    notice = await _flag_notice(notices)
     assert notice is not None and notice.status == "open"
     assert counts == [1, 2, 2]
     [flag] = results[2].flags[REF]
@@ -786,7 +786,7 @@ async def test_a_bound_readers_wrong_verdict_is_flagged_for_every_reader_as_befo
     finally:
         await app.aclose()
 
-    notice = await notices.get_notice(knowledge_flag_key(REF, REASON))
+    notice = await _flag_notice(notices)
     assert notice is not None and notice.status == "open"
     [flag] = unbound.flags[REF]
     assert flag.reason == REASON
@@ -1061,3 +1061,15 @@ async def test_through_such_a_store_an_unbound_reader_still_stores_its_verdict()
 
     assert counts == [1, 1]
     assert confirmation is not None
+
+
+async def _flag_notice(notices):
+    """The notice of the flag on ``REF`` for ``REASON``, in whichever store it names."""
+
+    from cayu.knowledge.flags import current_knowledge_flags
+
+    found = await current_knowledge_flags(
+        notices, [REF], statuses=("open", "acknowledged", "resolved")
+    )
+    flags = [flag for flag in found.get(REF, ()) if flag.reason == REASON]
+    return flags[0].notice if flags else None

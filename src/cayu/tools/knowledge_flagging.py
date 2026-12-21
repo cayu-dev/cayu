@@ -54,10 +54,8 @@ from cayu.knowledge.corrections import (
 )
 from cayu.knowledge.flags import (
     NoticeWriter,
-    current_knowledge_flags,
+    StoreFlags,
     knowledge_flag_reason,
-    raise_knowledge_flag,
-    resolve_knowledge_flag,
 )
 from cayu.knowledge.governance import KnowledgeActivationPolicy
 from cayu.knowledge.maintenance import (
@@ -373,6 +371,9 @@ class FlagKnowledgeTool(Tool):
                 ref,
                 "Nothing was flagged: this application keeps no knowledge flags.",
             )
+        # Every flag this call reads or writes is the tool's store's, or names none.
+        store_flags = await StoreFlags.of(notices, store, writer=writer)
+        confirmation_flags = [StoreFlags(listed, store_flags.store_id) for listed in confirmations]
         session = _current_knowledge_session_reads()
         if session is None:
             return _refused(
@@ -406,7 +407,7 @@ class FlagKnowledgeTool(Tool):
             or entry.status is not KnowledgeStatus.ACTIVE
             or entry.revision != ref.revision
         ):
-            replayed = await self._replayed(store, notices, entry, ref, correction, archive)
+            replayed = await self._replayed(store, store_flags, entry, ref, correction, archive)
             if replayed is not None:
                 return replayed
             return _refused(
@@ -421,9 +422,9 @@ class FlagKnowledgeTool(Tool):
         refused = await _writes_refused(ref, "create", entry.labels)
         if refused is not None:
             return refused
-        flags = await current_knowledge_flags(notices, [ref], statuses=("open", "acknowledged"))
+        flags = await store_flags.current([ref], statuses=("open", "acknowledged"))
         mine = next((flag for flag in flags.get(ref, []) if flag.reason == self._reason), None)
-        person_confirmed = await _person_confirmed(confirmations, store, ref)
+        person_confirmed = await _person_confirmed(confirmation_flags, store, ref)
         if mine is None:
             now = _now(ctx)
             # Counted on the app's clock, the one each result records its time with.
@@ -442,8 +443,7 @@ class FlagKnowledgeTool(Tool):
                     f"flag again after {again.isoformat(timespec='seconds')}. Tell the user what "
                     "else looks wrong instead.",
                 )
-            raised = await raise_knowledge_flag(
-                writer,
+            raised = await store_flags.raise_flag(
                 ref,
                 self._reason,
                 _FLAG_TITLES[source],
@@ -460,7 +460,7 @@ class FlagKnowledgeTool(Tool):
             # Read again just before a direct change: a person may have confirmed the
             # revision, or the work lost its knowledge writes, since the checks above.
             return (
-                not await _person_confirmed(confirmations, store, ref)
+                not await _person_confirmed(confirmation_flags, store, ref)
                 and await _writes_refused(ref, "modify", entry.labels) is None
             )
 
@@ -490,13 +490,13 @@ class FlagKnowledgeTool(Tool):
         if outcome == "applied" or archived is True:
             # The revision it is about is no longer current: the change settled it, so it
             # asks no one anything more. It stays, resolved, as the record of why.
-            await resolve_knowledge_flag(writer, ref, self._reason)
+            await store_flags.resolve(ref, self._reason)
         if archived is True and binding is not None:
             # A published correction resolved the question a recheck asked about the
             # revision (``revise_knowledge_entry``); an archive resolves it here.
             settle = cannot_tell_settlement(binding.notices, binding.writer, binding.checks)
             if settle is not None:
-                await settle(ref)
+                await settle(ref, store)
         return _result(
             ref,
             self._reason,
@@ -553,7 +553,7 @@ class FlagKnowledgeTool(Tool):
     async def _replayed(
         self,
         store: Any,
-        notices: NoticeStore,
+        store_flags: StoreFlags,
         entry: KnowledgeEntry | None,
         ref: KnowledgeRevisionRef,
         correction: KnowledgeCorrection | None,
@@ -563,9 +563,7 @@ class FlagKnowledgeTool(Tool):
         ``ref``: the same correction published as the next revision, or an archive the
         call asked for. ``None`` for anything else, which the model must read again."""
 
-        flags = await current_knowledge_flags(
-            notices, [ref], statuses=("open", "acknowledged", "resolved")
-        )
+        flags = await store_flags.current([ref], statuses=("open", "acknowledged", "resolved"))
         mine = next((flag for flag in flags.get(ref, []) if flag.reason == self._reason), None)
         if mine is None:
             return None
@@ -652,14 +650,14 @@ async def _writes_refused(
 
 
 async def _person_confirmed(
-    notices: list[NoticeStore], store: Any, ref: KnowledgeRevisionRef
+    notices: list[StoreFlags], store: Any, ref: KnowledgeRevisionRef
 ) -> bool:
     """Whether a person confirmed the revision: any of its flags acknowledged in any of
     ``notices`` (the mark ``cayu knowledge confirm`` leaves among them), or its latest
     confirmation a person's."""
 
     for listed in notices:
-        flags = await current_knowledge_flags(listed, [ref], statuses=("acknowledged",))
+        flags = await listed.current([ref], statuses=("acknowledged",))
         if flags.get(ref):
             return True
     try:

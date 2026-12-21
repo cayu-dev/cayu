@@ -5,7 +5,6 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from tests.core.test_knowledge_cannot_tell_flags import (
-    KEY,
     REF,
     SCOPE,
     WAIT,
@@ -21,7 +20,7 @@ from tests.core.test_knowledge_flag_tool import stores as stores
 from tests.core.test_knowledge_review_settle import ASKS, _edit
 from tests.core.test_knowledge_review_wait import _ask
 
-from cayu.knowledge._cannot_tell_flags import cannot_tell_settlement
+from cayu.knowledge._cannot_tell_flags import RECHECK_CANNOT_TELL_REASON, cannot_tell_settlement
 from cayu.knowledge.at_use import knowledge_use_notes
 from cayu.knowledge.checks import (
     KnowledgeCheckBinding,
@@ -30,6 +29,7 @@ from cayu.knowledge.checks import (
     scoped_knowledge_reader,
 )
 from cayu.knowledge.corrections import knowledge_correction_id, propose_knowledge_correction
+from cayu.knowledge.flags import StoreFlags
 from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
 from cayu.storage import KnowledgeStatus
 from cayu.storage.knowledge_review import KnowledgeCorrectionKept, KnowledgeReviewWorkflow
@@ -73,7 +73,7 @@ async def _change(knowledge, notices, how):
             reviewer_version="1",
         )
         assert isinstance(kept, KnowledgeCorrectionKept) and kept.entry.revision == 2
-    await settle(REF)
+    await settle(REF, knowledge)
 
 
 @pytest.mark.parametrize("how", ["edit", "retire", "keep"])
@@ -114,12 +114,12 @@ async def test_change_during_recheck(stores, monkeypatch, how, when):
                 # A different use asked while this model was still answering.
                 await _ask(notices)
             if when == "written":
-                await notices.acknowledge_notice(KEY, 1, by="person")
+                await notices.acknowledge_notice((await _question(notices)).key, 1, by="person")
             await _change(knowledge, notices, how)
         finally:
             resume.set()
             notes = await task
-        question = await notices.get_notice(KEY)
+        question = await _question(notices)
         assert question is None or question.status == "resolved"
         if when == "model":
             assert question is None
@@ -150,7 +150,7 @@ async def test_a_pass_cannot_publish_a_question_after_its_routing_read(stores, m
         finally:
             resume.set()
             await task
-        question = await notices.get_notice(KEY)
+        question = await _question(notices)
         assert question is None or question.status == "resolved"
     finally:
         await app.aclose()
@@ -213,7 +213,7 @@ async def test_a_background_recheck_cannot_ask_across_an_edit(stores, monkeypatc
         finally:
             resume.set()
             await asyncio.gather(*writing)
-        question = await notices.get_notice(KEY)
+        question = await _question(notices)
         assert question is None or question.status == "resolved"
     finally:
         await app.aclose()
@@ -242,7 +242,7 @@ async def test_a_reader_limited_to_active_entries_can_settle_a_racing_retirement
             ),
         )
         assert REF not in notes.awaiting
-        assert (await notices.get_notice(KEY)).status == "resolved"
+        assert (await _question(notices)).status == "resolved"
     finally:
         await app.aclose()
 
@@ -256,7 +256,7 @@ async def test_cancelling_the_publisher_after_commit_cannot_skip_settlement(stor
     finding = KnowledgeFlagFinding(ref=REF, reason=RECHECK_CANNOT_TELL_REASON, title="Asked")
 
     async def read(entry_id):
-        if await notices.get_notice(KEY) is not None:
+        if await _question(notices) is not None:
             checking.set()
             await release.wait()
         return await knowledge.get_entry(entry_id, access_scope=SCOPE)
@@ -269,7 +269,13 @@ async def test_cancelling_the_publisher_after_commit_cannot_skip_settlement(stor
         async def resolve_notice(self, key, *, seen=None):
             return await notices.resolve_notice(key, seen=seen)
 
-    task = asyncio.create_task(publish_question(Writer(), finding, read))
+    task = asyncio.create_task(
+        publish_question(
+            StoreFlags(notices, await knowledge.read_store_identity(), writer=Writer()),
+            finding,
+            read,
+        )
+    )
     try:
         await asyncio.wait_for(checking.wait(), WAIT)
         task.cancel()
@@ -277,7 +283,7 @@ async def test_cancelling_the_publisher_after_commit_cannot_skip_settlement(stor
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-    assert (await notices.get_notice(KEY)).status == "resolved"
+    assert (await _question(notices)).status == "resolved"
 
 
 @pytest.mark.parametrize("via", ["cancel", "deadline"])
@@ -328,7 +334,7 @@ async def test_cancel_while_the_writer_is_parked_after_commit(stores, via, read_
             await task
     assert checked.is_set()
     if not read_fails:
-        assert (await notices.get_notice(KEY)).status == "resolved"
+        assert (await _question(notices)).status == "resolved"
 
 
 @pytest.mark.parametrize("cancel_at", ["write", "read"])
@@ -358,7 +364,13 @@ async def test_a_cancelled_publisher_stops_waiting_for_a_stuck_read(stores, canc
                 await release.wait()
             return notice
 
-    task = asyncio.create_task(publish_question(Writer(), finding, read))
+    task = asyncio.create_task(
+        publish_question(
+            StoreFlags(notices, await knowledge.read_store_identity(), writer=Writer()),
+            finding,
+            read,
+        )
+    )
     try:
         parked = committed if cancel_at == "write" else checking
         await asyncio.wait_for(parked.wait(), WAIT)
@@ -372,3 +384,15 @@ async def test_a_cancelled_publisher_stops_waiting_for_a_stuck_read(stores, canc
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def _question(notices):
+    """The question asked about ``REF``, under the key without a store or its store's."""
+
+    from cayu.knowledge.flags import current_knowledge_flags
+
+    found = await current_knowledge_flags(
+        notices, [REF], statuses=("open", "acknowledged", "resolved")
+    )
+    asked = [flag for flag in found.get(REF, ()) if flag.reason == RECHECK_CANNOT_TELL_REASON]
+    return asked[0].notice if asked else None

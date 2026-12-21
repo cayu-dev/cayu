@@ -289,10 +289,19 @@ def test_several_reviews_wake_only_once_every_question_settles(tmp_path) -> None
             reads = world.notices.reads
             await session_wakes.reconcile_session_wakes(world.app)
             assert world.notices.reads == reads
-            # One point read per question the stored call names.
+            # One read for every question the stored call names: their flags, in any store.
+            listed = world.notices.list_notices_with_prefixes
+            queries: list[list[str]] = []
+
+            async def counted(prefixes, **options):
+                queries.append(list(prefixes))
+                return await listed(prefixes, **options)
+
+            world.notices.list_notices_with_prefixes = counted
             reads, tool = world.notices.reads, KnowledgeReviewWaitTool(world.checks)
             assert await tool.may_wake_early(stored["arguments"], app=world.app)
-            assert world.notices.reads - reads == 2
+            assert world.notices.reads == reads and len(queries) == 1
+            world.notices.list_notices_with_prefixes = listed
             assert await world.wake_ids() == ["1", _EARLY_ID]
             assert await world.work() == 1
             await world.woke()

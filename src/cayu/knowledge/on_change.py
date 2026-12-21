@@ -67,6 +67,7 @@ from cayu.knowledge.records import (
 )
 from cayu.knowledge.scopes import KnowledgeAccessDenied, KnowledgeAccessScope
 from cayu.knowledge.search import KnowledgeListQuery, encode_knowledge_list_cursor
+from cayu.knowledge.usage import knowledge_reader_store_id
 
 _LOG = logging.getLogger(__name__)
 
@@ -347,6 +348,7 @@ class _ChangeRun:
                 settled = False
             elif verdict.outcome == "wrong":
                 finding = _finding(check, subject.ref, verdict)
+                # The writer may be the application, which reads through its notice store.
                 flag = await raise_knowledge_flag(
                     self.notices,
                     finding.ref,
@@ -355,6 +357,7 @@ class _ChangeRun:
                     text=finding.flag_text,
                     severity=finding.severity,
                     audience=finding.audience,
+                    store_id=await knowledge_reader_store_id(self.reader, strict=True),
                 )
                 # A person's "still correct" on this reason counts as the check saying so.
                 if flag.status != "acknowledged":

@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from cayu.knowledge._cannot_tell_flags import RECHECK_CANNOT_TELL_REASON
-from cayu.knowledge.flags import KnowledgeFlag, knowledge_flag_key, parse_knowledge_flag_key
+from cayu.knowledge.flags import KnowledgeFlag, current_knowledge_flags, parse_knowledge_flag_key
 from cayu.knowledge.records import MAX_KNOWLEDGE_ENTRY_ID_BYTES, KnowledgeRevisionRef
 from cayu.notices import NoticeStore
 
@@ -133,7 +133,7 @@ async def reviews_answered(checks: Any, notices: NoticeStore | None, reviews: ob
     person answered it or confirmed the entry) or resolved, or replaced by a question
     asked after the review's window ended. A review's end is its question's raise plus
     the ``ask_wait`` it was sealed under, so an open flag raised before that end is the
-    question it named, whatever ``ask_wait`` is now. One point read per question; false
+    question it named, whatever ``ask_wait`` is now. One read for all of them; false
     if a review can't be verified, as for the wait tool, or there is no notice store."""
 
     if notices is None or type(reviews) is not list or not reviews:
@@ -144,11 +144,13 @@ async def reviews_answered(checks: Any, notices: NoticeStore | None, reviews: ob
         if read is None:
             return False
         asked.add(read)
-    for ref, end in asked:
-        notice = await notices.get_notice(knowledge_flag_key(ref, RECHECK_CANNOT_TELL_REASON))
-        if notice is not None and notice.status == "open" and notice.raised_at < end:
-            return False
-    return True
+    # The question in any store, in one read: a review names an entry and revision.
+    standing = await current_knowledge_flags(notices, [ref for ref, _ in asked])
+    return not any(
+        flag.reason == RECHECK_CANNOT_TELL_REASON and flag.notice.raised_at < end
+        for ref, end in asked
+        for flag in standing.get(ref, ())
+    )
 
 
 def asks_for_review(notice_key: str) -> bool:
@@ -171,7 +173,10 @@ def awaiting_review(
         for ref, listed in source.items():
             for flag in listed:
                 if flag.reason == RECHECK_CANNOT_TELL_REASON and flag.status == "open":
-                    ends[ref] = later(flag.notice.raised_at, checks.ask_wait)
+                    # Several questions can stand on one revision (one per store): the
+                    # latest window holds it.
+                    end = later(flag.notice.raised_at, checks.ask_wait)
+                    ends[ref] = end if ref not in ends else max(ends[ref], end)
     return {
         ref: review_token(checks._review_key, ref, end) for ref, end in ends.items() if end > now
     }

@@ -2102,3 +2102,38 @@ def test_wrong_and_undecided_together_on_every_tool() -> None:
         assert "May be out of date" not in result.content  # flags are off
         assert KNOWLEDGE_WITHHELD_LINE in result.content
         assert "30 days" not in result.content
+
+
+def test_a_wrong_verdict_stands_when_the_stores_identity_fails_after_the_check() -> None:
+    class FlakyIdentity(InMemoryKnowledgeStore):
+        """Gives its identity once, then fails as a store briefly unreachable does."""
+
+        def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
+            self.identity_reads = 0
+
+        async def read_store_identity(self) -> str:
+            self.identity_reads += 1
+            if self.identity_reads > 1:
+                raise ConnectionError("unreachable for a moment")
+            return "c" * 32
+
+    async def run():
+        store = FlakyIdentity(access_scope=_SCOPE)
+        refs = await _index_rows(store, ["gone"])
+        notices = InMemoryNoticeStore()
+        catalog = Catalog(_GONE)
+        found = await check_knowledge_at_use(
+            KnowledgeCheckBinding(_checks(catalog), notices=notices),
+            refs,
+            knowledge=scoped_knowledge_reader(store, _SCOPE),
+            session_id="s",
+        )
+        return found, refs, catalog
+
+    found, refs, catalog = asyncio.run(run())
+    # The check ran and found the entry wrong: the use still shows that, unrecorded,
+    # rather than dropping the verdict and marking the revision unchecked.
+    assert len(catalog.calls) == 1
+    assert [flag.reason for flag in found.flags[refs[0]]] == ["catalog_row_removed"]
+    assert refs[0] not in found.unchecked

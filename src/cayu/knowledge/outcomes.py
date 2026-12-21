@@ -70,9 +70,8 @@ from cayu.knowledge.flag_maintenance import (
 from cayu.knowledge.flags import (
     KnowledgeFlag,
     NoticeWriter,
-    current_knowledge_flags,
+    StoreFlags,
     knowledge_flag_reason,
-    raise_knowledge_flag,
 )
 from cayu.knowledge.records import KnowledgeRevisionRef, KnowledgeStatus
 from cayu.knowledge.scopes import KnowledgeAccessDenied, KnowledgeAccessScope
@@ -578,6 +577,8 @@ class _Decision:
     #: The acknowledged occurrence to ask about again: the flag was confirmed still correct,
     #: and enough outcomes came after it. ``None`` to raise or update as usual.
     reopen: int | None
+    #: The store's flags, which the flag is raised in.
+    flags: StoreFlags | None = None
 
 
 class RejectedWorkFlags:
@@ -684,12 +685,22 @@ class RejectedWorkFlags:
                 due[ref] = tuple(o for o in counted[ref] if o.reported_at >= since)
         if not due:
             return []
-        flags = await current_knowledge_flags(
-            self._notices, list(due), statuses=("open", "acknowledged")
-        )
+        store_flags = await StoreFlags.of(self._notices, self._knowledge, writer=self._writer)
+        flags = await store_flags.current(list(due), statuses=("open", "acknowledged"))
         decisions = []
         for ref, outcomes in due.items():
-            mine = next((flag for flag in flags.get(ref, []) if flag.reason == self.reason), None)
+            # One raised before flags named their store comes first: raising again keeps its
+            # key, and with it a person's answer, so its occurrence is the one to reopen.
+            mine = next(
+                (
+                    flag
+                    for flag in sorted(
+                        flags.get(ref, []), key=lambda flag: flag.store_id is not None
+                    )
+                    if flag.reason == self.reason
+                ),
+                None,
+            )
             confirmed_at = (
                 mine.notice.acknowledged_at
                 if mine is not None and mine.status == "acknowledged"
@@ -703,7 +714,7 @@ class RejectedWorkFlags:
                 is not None
                 else None
             )
-            decisions.append(_Decision(ref, outcomes, reopen=reopen))
+            decisions.append(_Decision(ref, outcomes, reopen=reopen, flags=store_flags))
         return decisions
 
     def _due_since(self, outcomes: Collection[KnowledgeOutcome]) -> datetime | None:
@@ -726,13 +737,9 @@ class RejectedWorkFlags:
         # the notice's own transaction: of two callers that both decided to ask again, the
         # second finds the occurrence the first opened and only updates it.
         finding = self._finding(decision)
-        return await raise_knowledge_flag(
-            self._writer,
-            finding.ref,
-            finding.reason,
-            finding.title,
-            text=finding.text,
-            reopen=decision.reopen,
+        assert decision.flags is not None
+        return await decision.flags.raise_flag(
+            finding.ref, finding.reason, finding.title, text=finding.text, reopen=decision.reopen
         )
 
     def _finding(self, decision: _Decision) -> KnowledgeFlagFinding:

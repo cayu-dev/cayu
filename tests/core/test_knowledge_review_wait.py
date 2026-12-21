@@ -58,7 +58,11 @@ from cayu.knowledge.checks import (
     KnowledgeCheckVerdict,
     knowledge_checks_scope,
 )
-from cayu.knowledge.flags import knowledge_evidence_audience, raise_knowledge_flag
+from cayu.knowledge.flags import (
+    knowledge_evidence_audience,
+    list_knowledge_flags,
+    raise_knowledge_flag,
+)
 from cayu.knowledge.records import KnowledgeRevisionRef
 from cayu.notices import InMemoryNoticeStore
 from cayu.providers.base import ModelStreamEvent
@@ -203,7 +207,7 @@ def test_the_use_that_asks_and_one_racing_it_are_withheld_as_later_uses_are(unch
             uses.append(await _use(first, knowledge, notices, "later"))
         finally:
             await app.aclose()
-        flag = await notices.get_notice(KEY)
+        flag = await notices.get_notice(await _asked_key(notices))
         assert flag is not None and flag.status == "open" and flag.occurrence == 1
         for notes, checks in zip(uses, (first, other, first, first), strict=True):
             assert REF in notes.withheld and REF not in notes.unchecked
@@ -255,7 +259,7 @@ def test_a_use_whose_recheck_another_use_held_and_asked_is_withheld() -> None:
             knowledge.release.set()
             assert REF in (await first).awaiting
             # Or its recheck found no free slot while another process asked.
-            await notices.resolve_notice(KEY)
+            await notices.resolve_notice(await _asked_key(notices))
             full = _registry(app, ask_wait=WAIT, max_concurrency=1)
             assert full._scheduled_slots.try_acquire() and full._slots.try_acquire()
             knowledge.waiting.clear()
@@ -559,3 +563,14 @@ def test_the_tool_is_exported_opt_in_and_not_replayable() -> None:
     with pytest.raises(_ReplayUnavailable) as refused:
         _require_candidate_boundary(app, "reader", provider_name="scripted")
     assert refused.value.reason is RuntimeReplayReason.CANDIDATE_TOOL_LIFECYCLE_UNSUPPORTED
+
+
+async def _asked_key(notices) -> str:
+    """The key of the question asked about ``REF``, in whichever store it names."""
+
+    [asked] = [
+        flag
+        for flag in await list_knowledge_flags(notices, statuses=("open", "acknowledged"))
+        if flag.ref == REF and flag.reason == RECHECK_CANNOT_TELL_REASON
+    ]
+    return asked.notice.key

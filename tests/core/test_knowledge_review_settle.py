@@ -139,7 +139,8 @@ async def test_without_a_question_or_with_the_option_off_nothing_more_is_written
     await knowledge.create_entry(_entry(), access_scope=SCOPE)
     writer = Writer(notices)
     await _edit(knowledge, cannot_tell_settlement(notices, writer, ASKS))
-    assert (notices.reads, writer.resolved) == (1, [])
+    # The question raised before questions named their store, and the one naming it.
+    assert (notices.reads, writer.resolved) == (2, [])
     # Off, or without a notice store: no settlement, so not even that read.
     assert cannot_tell_settlement(notices, writer, KnowledgeChecks()) is None
     assert cannot_tell_settlement(None, writer, ASKS) is None
@@ -207,7 +208,7 @@ async def test_a_waiting_session_wakes_once_the_entry_is_edited_or_archived(
                 from_status=KnowledgeStatus.ACTIVE,
                 to_status=KnowledgeStatus.ARCHIVED,
             )
-            await settle(REF)
+            await settle(REF, world.knowledge)
         else:
             await _edit(world.knowledge, settle)
         await _swept(world.app)

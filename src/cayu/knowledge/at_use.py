@@ -83,6 +83,7 @@ from cayu.knowledge.corrections import (
 )
 from cayu.knowledge.flags import (
     KnowledgeFlag,
+    StoreFlags,
     current_knowledge_flags,
     knowledge_evidence_shown,
     knowledge_flag_audience,
@@ -429,13 +430,19 @@ KNOWLEDGE_USE_NOTE_TEXTS = frozenset(
 
 
 async def _open_flags(
-    flags: NoticeStore, wanted: list[KnowledgeRevisionRef], timeout_seconds: float
+    flags: NoticeStore,
+    wanted: list[KnowledgeRevisionRef],
+    timeout_seconds: float,
+    knowledge: object | None = None,
 ) -> dict[KnowledgeRevisionRef, list[KnowledgeFlag]] | None:
-    """The open flags on ``wanted``, or ``None`` when the store failed or was too slow."""
+    """The open flags on ``wanted`` that are ``knowledge``'s store's (or every store's,
+    when the store read isn't known), or ``None`` when a store failed or was too slow."""
 
     try:
         async with asyncio.timeout(timeout_seconds):
-            return await current_knowledge_flags(flags, wanted)
+            if knowledge is None:
+                return await current_knowledge_flags(flags, wanted)
+            return await (await StoreFlags.of(flags, knowledge)).current(wanted)
     except Exception as error:
         _LOG.warning(
             "Knowledge flags could not be read for %d revisions; showing them unmarked: %s",
@@ -503,7 +510,7 @@ async def knowledge_use_notes(
             )
         if flags is None or not wanted:
             return NO_KNOWLEDGE_USE_NOTES
-        found = await _open_flags(flags, wanted, timeout_seconds)
+        found = await _open_flags(flags, wanted, timeout_seconds, knowledge)
         if found is None:
             return KnowledgeUseNotes(flags_unavailable=True)
         reader = _ReaderScope(reader_scope, knowledge, timeout_seconds)
@@ -523,7 +530,7 @@ async def knowledge_use_notes(
     # so the result waits at most the binding's flag read plus the longer of the checks'
     # deadline and this read.
     own_read = (
-        asyncio.ensure_future(_open_flags(flags, wanted, timeout_seconds))
+        asyncio.ensure_future(_open_flags(flags, wanted, timeout_seconds, knowledge))
         if showing and flags is not None and flags is not binding.notices
         else None
     )
@@ -642,11 +649,11 @@ async def _asked_without_checks(
     asked, read beside the flags shown (once when they are the same store)."""
 
     if flags is None or flags is asking:
-        asked = found = await _open_flags(asking, wanted, timeout_seconds)
+        asked = found = await _open_flags(asking, wanted, timeout_seconds, knowledge)
     else:
         asked, found = await asyncio.gather(
-            _open_flags(asking, wanted, timeout_seconds),
-            _open_flags(flags, wanted, timeout_seconds),
+            _open_flags(asking, wanted, timeout_seconds, knowledge),
+            _open_flags(flags, wanted, timeout_seconds, knowledge),
         )
     if flags is None:
         notes = NO_KNOWLEDGE_USE_NOTES

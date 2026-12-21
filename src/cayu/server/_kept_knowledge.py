@@ -847,7 +847,9 @@ async def settle_question(app: CayuApp, entry_id: str, revision: int) -> None:
 
     settle = cannot_tell_settlement(app.notice_store, app, app.knowledge_checks)
     if settle is not None:
-        await settle(KnowledgeRevisionRef(entry_id=entry_id, revision=revision))
+        await settle(
+            KnowledgeRevisionRef(entry_id=entry_id, revision=revision), app.knowledge_store
+        )
 
 
 async def settle_kept_correction(app: CayuApp, kept: object) -> None:

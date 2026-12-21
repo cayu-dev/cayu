@@ -1090,6 +1090,24 @@ await raise_knowledge_flag(
 flags = await current_knowledge_flags(app.notice_store, [ref])  # open flags by revision
 ```
 
+A flag also names the store its entry is in: the identity the store keeps in its database
+(`await store.read_store_identity()`, the same `store_id` lookups name), at the end of the
+key (`knowledge-flag:<entry>@<revision>:<reason>/<store_id>`). One store's flags are read
+and written through `StoreFlags` (`cayu.knowledge.flags`): `await StoreFlags.of(notices,
+store)` gives them, its `current(refs)` and `listed(...)` return the flags that name that
+store or none, and its `raise_flag(...)` and `resolve(...)` name it. Cayu's checks, flag
+passes, change rechecks, rejected-work flags, `flag_knowledge`, questions, confirmations
+and the flags shown with what the model reads all go through it, so the same entry and
+revision in two stores sharing one notice store are told apart, and a flag pass settles
+only its own store's flags. `StoreFlags.of` raises when the store has an identity it can't
+give at that moment, rather than reading every store's flags in its place. A flag raised
+before flags named their store, or on a store with no identity, names none
+(`KnowledgeFlag.store_id` is `None`): it matches the entry and revision in any store, and
+a reader that has to know the store treats it as possibly another store's. Raising a flag
+again while such an unnamed flag is open or acknowledged updates that one, so a person's
+answer on it stands. `current_knowledge_flags` and `list_knowledge_flags` read every
+store's flags, as the inbox does.
+
 A person answers a flag in one of three ways:
 
 - confirming the entry is still correct (`cayu knowledge confirm ENTRY_ID --revision N`)

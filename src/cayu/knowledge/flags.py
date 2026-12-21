@@ -16,7 +16,8 @@ answers it::
     )
 
 A flag is an inbox notice (``cayu.notices``) whose key names the entry, its revision and
-the reason, so it needs no storage of its own and shows wherever notices do: the inbox,
+the reason, and the store the entry is in (``store_id``, the identity
+``KnowledgeStore.read_store_identity`` gives), so it needs no storage of its own and shows wherever notices do: the inbox,
 ``cayu inbox``, and the human-attention handoff. The answers are the notice's:
 
 - the person keeps the entry as it is by acknowledging the flag (``cayu inbox
@@ -67,7 +68,10 @@ _QUOTED_MAX = 256
 _PAGE = 200
 _REASON = re.compile(r"[a-z0-9][a-z0-9_.-]*\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-_KEY = re.compile(r"knowledge-flag:([^@:]+)@([1-9][0-9]*):([a-z0-9][a-z0-9_.-]*)\Z")
+_KEY = re.compile(
+    r"knowledge-flag:([^@:]+)@([1-9][0-9]*):([a-z0-9][a-z0-9_.-]*)(?:/([0-9a-f]{32}))?\Z"
+)
+_STORE_ID = re.compile(r"[0-9a-f]{32}")
 
 
 class KnowledgeFlag(BaseModel):
@@ -78,6 +82,10 @@ class KnowledgeFlag(BaseModel):
     ref: KnowledgeRevisionRef
     reason: str
     notice: Notice
+    #: The store the entry is in, or ``None`` for a flag raised without one (before flags
+    #: named their store, or on a store with no identity): it matches the entry and
+    #: revision in any store.
+    store_id: str | None = None
 
     @property
     def status(self) -> NoticeStatus:
@@ -150,34 +158,62 @@ def _entry_prefix(entry_id: str) -> str:
     return f"{KNOWLEDGE_FLAG_KEY_PREFIX}{_entry_part(entry_id)}@"
 
 
-def knowledge_flag_key(ref: KnowledgeRevisionRef, reason: str) -> str:
-    """The notice key of the flag on ``ref`` for ``reason``."""
+def knowledge_flag_key(ref: KnowledgeRevisionRef, reason: str, store_id: str | None = None) -> str:
+    """The notice key of the flag on ``ref`` in the store ``store_id`` names, for ``reason``.
 
-    return f"{_entry_prefix(ref.entry_id)}{ref.revision}:{knowledge_flag_reason(reason)}"
+    Without ``store_id`` the key names no store, as keys did before flags named theirs.
+    """
+
+    key = f"{_entry_prefix(ref.entry_id)}{ref.revision}:{knowledge_flag_reason(reason)}"
+    if store_id is None:
+        return key
+    if type(store_id) is not str or _STORE_ID.fullmatch(store_id) is None:
+        raise ValueError("store_id must be 32 lowercase hex digits.")
+    return f"{key}/{store_id}"
 
 
 def parse_knowledge_flag_key(key: str) -> tuple[KnowledgeRevisionRef, str] | None:
     """The revision and reason a notice key flags, or ``None`` for any other notice."""
 
+    parsed = _parsed_key(key)
+    return None if parsed is None else parsed[:2]
+
+
+def knowledge_flag_store_id(key: str) -> str | None:
+    """The store a flag's notice key names, or ``None`` when it names none."""
+
+    parsed = _parsed_key(key)
+    return None if parsed is None else parsed[2]
+
+
+def _parsed_key(key: str) -> tuple[KnowledgeRevisionRef, str, str | None] | None:
     match = _KEY.match(key)
     if match is None:
         return None
-    entry_id, revision, reason = match.groups()
+    entry_id, revision, reason, store_id = match.groups()
     try:
-        return KnowledgeRevisionRef(entry_id=_entry_id(entry_id), revision=int(revision)), reason
+        ref = KnowledgeRevisionRef(entry_id=_entry_id(entry_id), revision=int(revision))
     except ValueError:
         # Not a key this module wrote, such as a malformed entry part.
         return None
+    return ref, reason, store_id
 
 
 def knowledge_flag(notice: Notice) -> KnowledgeFlag | None:
     """The flag a notice carries, or ``None`` when it is some other notice."""
 
-    parsed = parse_knowledge_flag_key(notice.key)
+    parsed = _parsed_key(notice.key)
     if parsed is None:
         return None
-    ref, reason = parsed
-    return KnowledgeFlag(ref=ref, reason=reason, notice=notice)
+    ref, reason, store_id = parsed
+    return KnowledgeFlag(ref=ref, reason=reason, notice=notice, store_id=store_id)
+
+
+def _in_store(flag: KnowledgeFlag, store_id: str | None) -> bool:
+    """Whether ``flag`` can be about an entry of the store ``store_id`` names: it names that
+    store or none. For a store with no identity, only a flag that names none is."""
+
+    return flag.store_id is None or flag.store_id == store_id
 
 
 async def raise_knowledge_flag(
@@ -190,16 +226,31 @@ async def raise_knowledge_flag(
     severity: NoticeSeverity = "warning",
     reopen: int | None = None,
     audience: str | None = None,
+    store_id: str | None = None,
+    reader: NoticeStore | None = None,
 ) -> KnowledgeFlag:
     """Flag ``ref`` for ``reason``. Idempotent: an open or acknowledged flag is updated.
+
+    ``store_id`` names the store the entry is in (``knowledge_store_identity``), so a
+    reader can tell this entry and revision apart from the same ones in another store. A
+    flag on ``ref`` for ``reason`` raised before flags named their store, still open or
+    acknowledged, keeps its key: it is updated, and a person's answer on it stands.
 
     ``reopen`` names an acknowledged occurrence to ask about again: while the flag is
     still that occurrence, it opens as a new one (``NoticeStore.raise_notice``).
     ``audience`` (:func:`knowledge_evidence_audience`) says who the text may be shown to;
-    it is written with the text every time, so raising again replaces both.
+    it is written with the text every time, so raising again replaces both. ``reader``
+    is the notice store to look in, when ``notices`` only writes (an application's writer
+    reads through its ``notice_store``).
     """
 
-    key = knowledge_flag_key(ref, reason)
+    key = knowledge_flag_key(ref, reason, store_id)
+    if (
+        store_id is not None
+        and await _standing(reader or notices, knowledge_flag_key(ref, reason)) is not None
+    ):
+        store_id = None
+        key = knowledge_flag_key(ref, reason)
     if audience is None:
         notice = await notices.raise_notice(key, title, text=text, severity=severity, reopen=reopen)
     else:
@@ -211,7 +262,20 @@ async def raise_knowledge_flag(
             reopen=reopen,
             text_audience=audience,
         )
-    return KnowledgeFlag(ref=ref, reason=reason, notice=notice)
+    return KnowledgeFlag(ref=ref, reason=reason, notice=notice, store_id=store_id)
+
+
+async def _standing(notices: Any, key: str) -> Notice | None:
+    """The open or acknowledged notice under ``key``, read through ``notices`` or the notice
+    store it raises into (an application's); ``None`` when there is none or no way to read."""
+
+    get = getattr(notices, "get_notice", None)
+    if not callable(get):
+        get = getattr(getattr(notices, "notice_store", None), "get_notice", None)
+    if not callable(get):
+        return None
+    notice = await get(key)
+    return notice if notice is not None and notice.status != "resolved" else None
 
 
 _AUDIENCE_VERSION = 1
@@ -376,17 +440,30 @@ async def resolve_knowledge_flag(
     reason: str,
     *,
     seen: KnowledgeFlag | None = None,
+    store_id: str | None = None,
+    reader: NoticeStore | None = None,
 ) -> KnowledgeFlag | None:
     """Resolve the flag, once the revision is no longer current or the cause is gone. With
     ``seen``, only while it is still the flag the caller judged; otherwise raises
-    ``NoticeConflict`` (``NoticeStore.resolve_notice``)."""
+    ``NoticeConflict`` (``NoticeStore.resolve_notice``). ``store_id`` names the store, as
+    for :func:`raise_knowledge_flag`; with ``seen``, it is the store ``seen`` names."""
 
-    key = knowledge_flag_key(ref, reason)
+    if seen is not None:
+        store_id = seen.store_id
+    elif store_id is not None:
+        look = reader or notices
+        named = await _standing(look, knowledge_flag_key(ref, reason, store_id))
+        if named is None and await _standing(look, knowledge_flag_key(ref, reason)) is not None:
+            # Raised before flags named their store, so it keeps the key without one.
+            store_id = None
+    key = knowledge_flag_key(ref, reason, store_id)
     if seen is None:
         notice = await notices.resolve_notice(key)
     else:
         notice = await notices.resolve_notice(key, seen=seen.notice)
-    return None if notice is None else KnowledgeFlag(ref=ref, reason=reason, notice=notice)
+    if notice is None:
+        return None
+    return KnowledgeFlag(ref=ref, reason=reason, notice=notice, store_id=store_id)
 
 
 async def _listed(
@@ -415,7 +492,8 @@ async def list_knowledge_flags(
     entry_ids: list[str] | None = None,
     statuses: tuple[NoticeStatus, ...] = ("open",),
 ) -> list[KnowledgeFlag]:
-    """Flags in ``statuses``, on any revision of ``entry_ids`` or on every entry.
+    """Flags in ``statuses``, on any revision of ``entry_ids`` or on every entry, in every
+    store. One store's flags are :meth:`StoreFlags.listed`.
 
     The default, ``open``, is what still needs a person; add ``acknowledged`` for the flags
     people confirmed. To read the flags on the revisions you are about to show, use
@@ -423,11 +501,12 @@ async def list_knowledge_flags(
     """
 
     if entry_ids is None:
-        return await _listed(store, KNOWLEDGE_FLAG_KEY_PREFIX, statuses)
-    found: list[KnowledgeFlag] = []
-    for entry_id in dict.fromkeys(entry_ids):
-        found.extend(await _listed(store, _entry_prefix(entry_id), statuses))
-    return found
+        listed = await _listed(store, KNOWLEDGE_FLAG_KEY_PREFIX, statuses)
+    else:
+        listed = []
+        for entry_id in dict.fromkeys(entry_ids):
+            listed.extend(await _listed(store, _entry_prefix(entry_id), statuses))
+    return listed
 
 
 async def current_knowledge_flags(
@@ -436,7 +515,8 @@ async def current_knowledge_flags(
     *,
     statuses: tuple[NoticeStatus, ...] = ("open",),
 ) -> dict[KnowledgeRevisionRef, list[KnowledgeFlag]]:
-    """The flags on exactly these revisions, by revision. Revisions with none are left out.
+    """The flags on exactly these revisions, by revision, in every store. Revisions with
+    none are left out. One store's flags are :meth:`StoreFlags.current`.
 
     Each revision's flags share one key prefix, so the stores Cayu ships read them for up
     to ``MAX_NOTICE_KEY_PREFIXES`` revisions in one query per page.
@@ -463,11 +543,114 @@ async def current_knowledge_flags(
     return found
 
 
+class StoreFlags:
+    """One knowledge store's flags in a notice store: what every reader and writer of a
+    store's flags goes through, so none can forget the store.
+
+    Reads return the flags that name this store, and those that name none (raised before
+    flags named their store); raises and resolves name it, and keep the key of an unnamed
+    flag that is still open or acknowledged, so a person's answer on it stands. A store
+    with no identity sees only unnamed flags, and raises them. Build one with :meth:`of`,
+    which raises when the store has an identity it can't give now: reading every store's
+    flags in its place could settle another store's.
+    """
+
+    def __init__(
+        self,
+        notices: NoticeStore,
+        store_id: str | None,
+        *,
+        writer: NoticeWriter | None = None,
+    ) -> None:
+        if store_id is not None and (
+            type(store_id) is not str or not _STORE_ID.fullmatch(store_id)
+        ):
+            raise ValueError("store_id must be 32 lowercase hex digits.")
+        self.notices = notices
+        self.store_id = store_id
+        self.writer: NoticeWriter = notices if writer is None else writer
+
+    @classmethod
+    async def of(
+        cls, notices: NoticeStore, store: object, *, writer: NoticeWriter | None = None
+    ) -> StoreFlags:
+        """The flags of ``store`` (a knowledge store, or a reader that says what it wraps)."""
+
+        from cayu.knowledge.usage import knowledge_reader_store_id
+
+        return cls(notices, await knowledge_reader_store_id(store, strict=True), writer=writer)
+
+    def owns(self, flag: KnowledgeFlag) -> bool:
+        """Whether ``flag`` can be about this store's entry: it names this store or none."""
+
+        return _in_store(flag, self.store_id)
+
+    async def current(
+        self, refs: list[KnowledgeRevisionRef], *, statuses: tuple[NoticeStatus, ...] = ("open",)
+    ) -> dict[KnowledgeRevisionRef, list[KnowledgeFlag]]:
+        found = await current_knowledge_flags(self.notices, refs, statuses=statuses)
+        kept = {ref: [flag for flag in flags if self.owns(flag)] for ref, flags in found.items()}
+        return {ref: flags for ref, flags in kept.items() if flags}
+
+    async def listed(
+        self,
+        *,
+        entry_ids: list[str] | None = None,
+        statuses: tuple[NoticeStatus, ...] = ("open",),
+    ) -> list[KnowledgeFlag]:
+        listed = await list_knowledge_flags(self.notices, entry_ids=entry_ids, statuses=statuses)
+        return [flag for flag in listed if self.owns(flag)]
+
+    async def notices_for(self, ref: KnowledgeRevisionRef, reason: str) -> list[Notice]:
+        """The notices for ``ref`` and ``reason`` under the unnamed key and this store's,
+        whatever their status, unnamed first."""
+
+        keys = dict.fromkeys(
+            (knowledge_flag_key(ref, reason), knowledge_flag_key(ref, reason, self.store_id))
+        )
+        found = [await self.notices.get_notice(key) for key in keys]
+        return [notice for notice in found if notice is not None]
+
+    async def raise_flag(
+        self,
+        ref: KnowledgeRevisionRef,
+        reason: str,
+        title: str,
+        *,
+        text: str | None = None,
+        severity: NoticeSeverity = "warning",
+        reopen: int | None = None,
+        audience: str | None = None,
+    ) -> KnowledgeFlag:
+        return await raise_knowledge_flag(
+            self.writer,
+            ref,
+            reason,
+            title,
+            text=text,
+            severity=severity,
+            reopen=reopen,
+            audience=audience,
+            store_id=self.store_id,
+            reader=self.notices,
+        )
+
+    async def resolve(
+        self, ref: KnowledgeRevisionRef, reason: str, *, seen: KnowledgeFlag | None = None
+    ) -> KnowledgeFlag | None:
+        if seen is not None and not self.owns(seen):
+            raise ValueError("That flag is about another store's entry.")
+        return await resolve_knowledge_flag(
+            self.writer, ref, reason, seen=seen, store_id=self.store_id, reader=self.notices
+        )
+
+
 __all__ = [
     "KNOWLEDGE_FLAG_KEY_PREFIX",
     "KNOWLEDGE_FLAG_REASON_MAX_CHARS",
     "KnowledgeFlag",
     "NoticeWriter",
+    "StoreFlags",
     "current_knowledge_flags",
     "knowledge_evidence_audience",
     "knowledge_evidence_shown",
@@ -476,6 +659,7 @@ __all__ = [
     "knowledge_flag_for_reader",
     "knowledge_flag_key",
     "knowledge_flag_reason",
+    "knowledge_flag_store_id",
     "list_knowledge_flags",
     "parse_knowledge_flag_key",
     "raise_knowledge_flag",

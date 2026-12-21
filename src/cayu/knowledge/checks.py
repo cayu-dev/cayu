@@ -167,8 +167,8 @@ from cayu.knowledge.flag_maintenance import (
 from cayu.knowledge.flags import (
     KnowledgeFlag,
     NoticeWriter,
+    StoreFlags,
     _checked_knowledge_evidence_audience,
-    current_knowledge_flags,
     knowledge_flag_audience,
     knowledge_flag_key,
     knowledge_flag_reason,
@@ -195,6 +195,7 @@ from cayu.knowledge.scopes import (
     knowledge_review_scope,
 )
 from cayu.knowledge.search import encode_knowledge_list_cursor
+from cayu.knowledge.usage import knowledge_reader_store_id
 from cayu.notices import Notice, NoticeStore, bound_text_audience
 
 if TYPE_CHECKING:
@@ -1971,6 +1972,13 @@ class _LimitedReader:
         self._limit = limit
         self._raises = raises
 
+    async def read_store_identity(self) -> str:
+        async with self._limit:
+            identity = await knowledge_reader_store_id(self._knowledge, strict=True)
+        if identity is None:
+            raise NotImplementedError("This knowledge store has no store identity.")
+        return identity
+
     def turn(self) -> asyncio.Semaphore:
         """The turns a flag the result raises takes: a limit of its own, as wide as
         ``limit``, so a slow notice store never holds up the result's knowledge-store
@@ -3098,11 +3106,13 @@ def _unchanged(
     return all(stored.get((item.kind, item.reference)) == item.fingerprint for item in basis or ())
 
 
-def _unrecorded_flag(finding: KnowledgeFlagFinding, at: datetime) -> KnowledgeFlag:
+def _unrecorded_flag(
+    finding: KnowledgeFlagFinding, at: datetime, store_id: str | None
+) -> KnowledgeFlag:
     """The flag a wrong verdict shows when there is no notice store to keep it in."""
 
     notice = Notice(
-        key=knowledge_flag_key(finding.ref, finding.reason),
+        key=knowledge_flag_key(finding.ref, finding.reason, store_id),
         occurrence=1,
         status="open",
         severity=finding.severity,
@@ -3112,7 +3122,7 @@ def _unrecorded_flag(finding: KnowledgeFlagFinding, at: datetime) -> KnowledgeFl
         updated_at=at,
         text_audience=bound_text_audience(finding.audience, finding.flag_text),
     )
-    return KnowledgeFlag(ref=finding.ref, reason=finding.reason, notice=notice)
+    return KnowledgeFlag(ref=finding.ref, reason=finding.reason, notice=notice, store_id=store_id)
 
 
 async def _raise(
@@ -3120,18 +3130,28 @@ async def _raise(
     finding: KnowledgeFlagFinding,
     at: datetime,
     knowledge: Any = None,
+    *,
+    store: object,
 ) -> KnowledgeFlag:
-    """Raise ``finding``'s flag. Given a result's ``_LimitedReader``, the raise takes
-    turns with that result's other raises, so a result with many wrong verdicts makes no
-    more notice writes at once than its ``max_concurrency``."""
+    """Raise ``finding``'s flag on the revision in the store ``store`` reads (a knowledge
+    store, or a reader that says what it wraps). Given a result's ``_LimitedReader``, the
+    raise takes turns with that result's other raises, so a result with many wrong
+    verdicts makes no more notice writes at once than its ``max_concurrency``. The
+    verdict is never lost: when the store's identity or the write fails, the flag is
+    returned unrecorded, and the use still shows it."""
 
     writer = binding.writer if binding.writer is not None else binding.notices
     if writer is None:
-        return _unrecorded_flag(finding, at)
+        # Shown only in this session: no identity is needed to keep it apart.
+        return _unrecorded_flag(finding, at, None)
     turn: contextlib.AbstractAsyncContextManager[Any] = (
         knowledge.turn() if isinstance(knowledge, _LimitedReader) else contextlib.nullcontext()
     )
+    store_id: str | None = None
     try:
+        # Strict: an identity the store can't give now must not raise a flag naming none,
+        # which every store would see.
+        store_id = await knowledge_reader_store_id(store, strict=True)
         async with turn:
             return await raise_knowledge_flag(
                 writer,
@@ -3141,6 +3161,8 @@ async def _raise(
                 text=finding.flag_text,
                 severity=finding.severity,
                 audience=finding.audience,
+                store_id=store_id,
+                reader=binding.notices,
             )
     except asyncio.CancelledError:
         raise
@@ -3151,7 +3173,7 @@ async def _raise(
             finding.ref.revision,
             type(error).__name__,
         )
-        return _unrecorded_flag(finding, at)
+        return _unrecorded_flag(finding, at, store_id)
 
 
 async def _propose(
@@ -3303,7 +3325,9 @@ async def _correction_route(
     return "propose", None
 
 
-async def _record(notices: NoticeStore, finding: KnowledgeFlagFinding) -> None:
+async def _record(
+    notices: NoticeStore, finding: KnowledgeFlagFinding, store_id: str | None
+) -> None:
     """Raise ``finding``'s flag; one that can't be raised is logged, and nothing more."""
 
     try:
@@ -3315,6 +3339,7 @@ async def _record(notices: NoticeStore, finding: KnowledgeFlagFinding) -> None:
             text=finding.flag_text,
             severity=finding.severity,
             audience=finding.audience,
+            store_id=store_id,
         )
     except asyncio.CancelledError:
         raise
@@ -3662,7 +3687,9 @@ async def _check_one_at_use(
             if verdict.outcome == "wrong":
                 news = True
                 wrong_by.add(check.id)
-                flag = await _raise(binding, _finding(check, ref, verdict), now, knowledge)
+                flag = await _raise(
+                    binding, _finding(check, ref, verdict), now, knowledge, store=knowledge
+                )
                 checks._remember(
                     session_id, check, ref, _Remembered(now, flag, basis), reader=knowledge
                 )
@@ -4031,7 +4058,7 @@ async def _record_recheck(
             # A recheck's verdict is tied to the fingerprints its use saw, as when waited.
             seen = basis if checks._fresh_for(check) == UNTIL_CHANGED else None
             if verdict.outcome == "wrong":
-                flag = await _raise(binding, _finding(check, ref, verdict), now)
+                flag = await _raise(binding, _finding(check, ref, verdict), now, store=knowledge)
                 checks._remember(
                     session_id, check, ref, _Remembered(now, flag, seen), reader=knowledge
                 )
@@ -4148,9 +4175,11 @@ async def check_knowledge_at_use(
     if binding.notices is not None:
         try:
             async with asyncio.timeout(flag_timeout_seconds):
-                existing = await current_knowledge_flags(
-                    binding.notices, wanted, statuses=("open", "acknowledged")
-                )
+                # This store's flags and unnamed ones, not another store's on the same ids.
+                # An identity the store can't give now is a failed read, not a store
+                # with none: that would hide its own flags and still say they were read.
+                store_flags = await StoreFlags.of(binding.notices, knowledge)
+                existing = await store_flags.current(wanted, statuses=("open", "acknowledged"))
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -4432,8 +4461,8 @@ def knowledge_check_producer(
         existing: dict[KnowledgeRevisionRef, dict[str, KnowledgeFlag]] = {}
         if not entries:
             return existing
-        found_flags = await current_knowledge_flags(
-            notices,
+        store_flags = await StoreFlags.of(notices, store)
+        found_flags = await store_flags.current(
             [KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision) for entry in entries],
             statuses=("open", "acknowledged"),
         )
@@ -4630,7 +4659,11 @@ async def _scan_entry(
                 if (
                     asks(checks, check, verdict)
                     and notices is not None
-                    and await may_ask(notices, ref, flagged.values())
+                    and await may_ask(
+                        await StoreFlags.of(notices, reader),
+                        ref,
+                        flagged.values(),
+                    )
                 ):
                     findings.append(cannot_tell_finding(ref, verdict))
 
@@ -4739,8 +4772,9 @@ async def _scan_entry(
             # The pass raises flags only on current revisions: before a correction replaces
             # this one, every wrong verdict on it is recorded as its flag.
             assert notices is not None
+            store_id = await knowledge_reader_store_id(reader, strict=True)
             for finding in wrong_findings:
-                await _record(notices, finding)
+                await _record(notices, finding, store_id)
 
         await _settle_corrections(
             checks, reader, entry, wrong, now, flag=None if notices is None else record_all
