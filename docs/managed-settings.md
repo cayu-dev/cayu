@@ -245,6 +245,24 @@ the lower amount wins. They apply at `restart`. Changing the application's
 budget limits changes the execution profile, so a session started before the
 change is refused on resume like after any other budget policy change.
 
+A budget ceiling uses Cayu's default price book, and the prices in the Cayu Gateway's
+catalog for models served through it. The catalog is read when a ceiling's check needs
+one of those prices, at most once every 300 seconds while it can be read:
+
+- A step on a Gateway model needs its price from the current catalog. If the catalog
+  can't be read, the step waits through the same retries as a call to the Gateway, and
+  then the ceiling refuses it. Resume the session once the Gateway is back.
+  A failure the Gateway call wouldn't retry, such as HTTP 403, refuses the step at
+  once, and a `Retry-After` is waited out. A run's `max_elapsed_seconds` bounds the
+  wait before each step, and the run stops at that limit as it does during a model call.
+- A run on another provider needs the catalog only to count what the application already
+  spent through the Gateway, and only when this process hasn't read those prices yet. It
+  asks once, without retrying. If that fails, the ceiling can't count the spend and
+  refuses the step.
+
+Spend counts at the prices the process read last, also for a model that has since left
+the catalog. Limits your code sets keep their own price books.
+
 ### When a setting applies
 
 - `restart`: read when the application is built. Cloud republishes the service

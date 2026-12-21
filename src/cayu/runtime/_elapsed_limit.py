@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from typing import TypeVar
 
 _T = TypeVar("_T")
@@ -69,3 +69,29 @@ async def elapsed_limit_stream(
         close = getattr(iterator, "aclose", None)
         if close is not None:
             await close()
+
+
+async def elapsed_limit_call(work: Awaitable[_T], seconds_left: Callable[[], float | None]) -> _T:
+    """Await ``work``, cut off when the run's time runs out, as ``elapsed_limit_stream``
+    cuts a stream.
+
+    ``seconds_left`` is read once, before the work starts; ``None`` means no elapsed-time
+    limit. A run already past its limit is cut at the work's first wait. A cancellation
+    someone else also requested keeps its identity.
+    """
+
+    task = asyncio.current_task()
+    if task is None:
+        raise RuntimeError("An elapsed-time limit requires an asyncio task.")
+    remaining = seconds_left()
+    if remaining is None:
+        return await work
+    cancellation_baseline = task.cancelling()
+    timer = asyncio.timeout(max(remaining, 0.0))
+    try:
+        async with timer:
+            return await work
+    except TimeoutError as stopped:
+        if timer.expired() and task.cancelling() <= cancellation_baseline:
+            raise ElapsedLimitExpired() from stopped
+        raise

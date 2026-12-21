@@ -348,7 +348,11 @@ from cayu.runtime._durable_subagents import (
     durable_subagent_worker_incompatible,
     is_durable_subagent_submission_unsettled,
 )
-from cayu.runtime._elapsed_limit import ElapsedLimitExpired, elapsed_limit_stream
+from cayu.runtime._elapsed_limit import (
+    ElapsedLimitExpired,
+    elapsed_limit_call,
+    elapsed_limit_stream,
+)
 from cayu.runtime._environment_lifecycle import (
     EnvironmentLifecycle,
     exception_failure_payload,
@@ -8246,10 +8250,20 @@ class SessionEngine(BeforeStopPolicies):
                         assistant_step_result=replayed_step
                     )
                 else:
-                    budget_evaluation = await limit_gate.evaluate_budget(
-                        budget_policy,
-                        execution_identity=model_step_identity,
-                    )
+                    # A ceiling's check may wait for a Gateway's prices; max_elapsed_seconds
+                    # bounds that wait as it bounds the model call.
+                    try:
+                        budget_evaluation = await elapsed_limit_call(
+                            limit_gate.evaluate_budget(
+                                budget_policy,
+                                execution_identity=model_step_identity,
+                            ),
+                            limit_gate.elapsed_seconds_left,
+                        )
+                    except ElapsedLimitExpired:
+                        async for event in elapsed_limit_interruption():
+                            yield event
+                        return
                     async for event in self._session_finalization.apply_budget_evaluation(
                         evaluation=budget_evaluation,
                         session=outcome_state.session,

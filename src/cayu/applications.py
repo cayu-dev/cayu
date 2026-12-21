@@ -62,6 +62,7 @@ from cayu._application_session_forks import SessionForkEntrances
 from cayu._application_session_rollover import SessionRolloverEntrances
 from cayu._application_task_types import ApplicationTaskTypes
 from cayu._application_workflow_entrances import WorkflowEntrances
+from cayu._ceiling_prices import CeilingPrices
 from cayu._event_schema import private_event_linkage_value
 from cayu._store_notices import resolve_notice_store
 from cayu._store_task_steps import resolve_task_step_store
@@ -1388,6 +1389,7 @@ class CayuApp(
             LexicalKnowledgeSimilarity() if knowledge_similarity is None else knowledge_similarity
         )
         self.dispatcher = dispatcher if dispatcher is not None else InlineDispatcher()
+        self._ceiling_prices = CeilingPrices(self)
         self.budget_policy = budget_policy
         self.budget_store = (
             budget_store if budget_store is not None else SessionBudgetStore(self.session_store)
@@ -1479,6 +1481,7 @@ class CayuApp(
             fork_cap_pricing=lambda owner: self._agent_registry.price_fork_controller_caps(owner),
             session_caps=self.knowledge_recheck_caps.limits,
             fork_tool_call_limits=lambda: self._agent_registry.fork_tool_call_limits,
+            ceiling_prices=self._ceiling_prices,
         )
         self._agent_registry = ApplicationAgentRegistry(
             session_store=self.session_store,

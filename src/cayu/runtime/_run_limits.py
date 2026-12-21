@@ -8,11 +8,13 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapp
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
+from functools import partial
 from hashlib import sha256
 from typing import Any, Generic, Literal, TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
+from cayu._ceiling_prices import CeilingPrices, PricedCost
 from cayu._exception_groups import add_exception_note_safely, exception_cause
 from cayu._exception_state import exception_state, set_exception_state
 from cayu._fork_controller_errors import ForkControllerDenied
@@ -59,7 +61,6 @@ from cayu.budgets.base import (
     _UnpricedCost,
     budget_actual_cost_for_event,
     budget_check_from_events,
-    budget_check_from_totals,
     budget_check_payload,
     budget_limits_for_session,
     budget_price,
@@ -89,6 +90,7 @@ from cayu.budgets.billing import (
 )
 from cayu.budgets.binding import BudgetBinding, BudgetBindingReceiver, copy_budget_binding
 from cayu.budgets.pricing import (
+    PriceBook,
     SessionCostSummary,
     SessionCostTotals,
     estimate_session_cost,
@@ -1448,8 +1450,11 @@ class RunLimitController:
         fork_cap_pricing: Callable[[str], Awaitable[None]] | None = None,
         session_caps: Callable[[Session], tuple[_EffectiveBudgetLimit, ...]] | None = None,
         fork_tool_call_limits: Callable[[], Mapping[str, int]] | None = None,
+        ceiling_prices: CeilingPrices | None = None,
     ) -> None:
         self._session_store = session_store
+        # The Gateways' prices, for the managed ceilings alone.
+        self._ceiling_prices = ceiling_prices
         # Each enrolled controller's tool-call limit, by name; outside every profile, like the caps.
         self._fork_tool_call_limits = fork_tool_call_limits
         # Other caps the host builds for one session, such as a knowledge recheck's.
@@ -2333,7 +2338,10 @@ class RunLimitController:
         operation_parent_model_step_id: str | None = None,
         tracker: SessionUsageTracker | None = None,
         cache_namespace: str = "request",
+        pricing: PriceBook | None = None,
     ) -> SessionCostTotals:
+        """Total a limit's window, with ``pricing`` in place of the limit's own prices."""
+
         from cayu.runtime._cost_accounting import (
             COST_ACCOUNTING_MAX_PENDING_EVENTS,
             COST_EVENT_TYPES,
@@ -2357,6 +2365,7 @@ class RunLimitController:
         pending = tuple(unresolved.values())
 
         lineage_owner = fork_controller_total_owner(limit)
+        prices = limit.pricing if pricing is None else pricing
 
         async def read(previous: CostAccountingSnapshot | None) -> CostAccountingSnapshot:
             if lineage_owner is not None and fork_controller_total_epoch(limit) is not None:
@@ -2367,7 +2376,7 @@ class RunLimitController:
                 since, until = limit.window.bounds(now)
                 snapshot = await self._session_store.read_cost_accounting(
                     EventQuery(since=since, until=until),
-                    limit.pricing,
+                    prices,
                     currency=limit.currency,
                     fork_lineage_owner=lineage_owner,
                     reserved_for=_effective_budget_limit_id(limit),
@@ -2378,7 +2387,7 @@ class RunLimitController:
                 since, until = limit.window.bounds(now)
                 snapshot = await self._session_store.read_cost_accounting(
                     EventQuery(since=since, until=until),
-                    limit.pricing,
+                    prices,
                     currency=limit.currency,
                     additional_events=pending,
                     fork_lineage_owner=lineage_owner,
@@ -2388,7 +2397,7 @@ class RunLimitController:
                     scope=limit.scope,
                     key=limit.key,
                     window=limit.window,
-                    pricing=limit.pricing,
+                    pricing=prices,
                     currency=limit.currency,
                     now=now,
                     additional_events=pending,
@@ -2416,7 +2425,7 @@ class RunLimitController:
                     )
                 snapshot = await self._session_store.read_cost_accounting(
                     query,
-                    limit.pricing,
+                    prices,
                     currency=limit.currency,
                     additional_events=pending,
                     previous=previous,
@@ -2431,6 +2440,32 @@ class RunLimitController:
             else await read(None)
         )
         return snapshot.totals.model_copy(update={"session_id": session_id}, deep=True)
+
+    async def _cost_at(self, pricing: PriceBook, **scope: Any) -> SessionCostTotals:
+        return await self._cost_for_budget(pricing=pricing, **scope)
+
+    async def _priced_cost(
+        self,
+        limit: BudgetLimit,
+        read_cost: Callable[[PriceBook], Awaitable[SessionCostTotals]],
+        *,
+        provider_name: str | None,
+        model: str | None,
+        billing_identity_state: BillingIdentityState,
+        effective_at: datetime,
+    ) -> PricedCost:
+        """Total an application limit, with a Gateway's prices where a ceiling needs them."""
+
+        if self._ceiling_prices is None:
+            return PricedCost(await read_cost(limit.pricing))
+        return await self._ceiling_prices.cost(
+            limit,
+            read_cost,
+            provider_name=provider_name,
+            model=model,
+            billing_identity_state=billing_identity_state,
+            effective_at=effective_at,
+        )
 
     async def evaluate_operation_budgets(
         self,
@@ -2454,19 +2489,29 @@ class RunLimitController:
         )
         checks: list[OperationBudgetCheck] = []
         for limit in budget_limits:
-            summary = await self._cost_for_budget(
-                session_id=session.id,
-                limit=limit,
-                additional_events=operation_events,
-                now=self._clock(),
-                operation_only=limit.scope == "run",
-                operation_model_step_id=operation_model_step_id,
-                operation_attempt_id=operation_attempt_id,
-                operation_parent_model_step_id=operation_parent_model_step_id,
-            )
             event_provider_name, event_model = _latest_model_event_identity(operation_events)
             effective_provider_name = event_provider_name or provider_name
             effective_model = event_model or model
+            now = self._clock()
+            cost = await self._priced_cost(
+                limit,
+                partial(
+                    self._cost_at,
+                    session_id=session.id,
+                    limit=limit,
+                    additional_events=operation_events,
+                    now=now,
+                    operation_only=limit.scope == "run",
+                    operation_model_step_id=operation_model_step_id,
+                    operation_attempt_id=operation_attempt_id,
+                    operation_parent_model_step_id=operation_parent_model_step_id,
+                ),
+                provider_name=effective_provider_name,
+                model=effective_model,
+                billing_identity_state=billing_identity_state,
+                effective_at=now,
+            )
+            summary = cost.summary
             if (
                 (effective_provider_name is None or effective_model is None)
                 and summary.unpriced_model_steps == 0
@@ -2474,9 +2519,8 @@ class RunLimitController:
                 and summary.total_cost < limit.max_estimated_cost
             ):
                 continue
-            check = budget_check_from_totals(
-                limit=limit,
-                summary=summary,
+            check = cost.check(
+                limit,
                 provider_name=effective_provider_name,
                 model=effective_model,
                 billing_identity_state=billing_identity_state,
@@ -2712,17 +2756,26 @@ class RunLimitController:
             event.model_copy(deep=True) for event in (additional_usage_events or [])
         ]
         for limit in limits:
-            summary = await self._cost_for_budget(
-                session_id=session.id,
-                limit=limit,
-                additional_events=additional_events,
-                now=self._clock(),
-                tracker=usage_tracker,
-                cache_namespace="policy",
+            now = self._clock()
+            cost = await self._priced_cost(
+                limit,
+                partial(
+                    self._cost_at,
+                    session_id=session.id,
+                    limit=limit,
+                    additional_events=additional_events,
+                    now=now,
+                    tracker=usage_tracker,
+                    cache_namespace="policy",
+                ),
+                provider_name=effective_provider_name,
+                model=effective_model,
+                billing_identity_state=billing_identity_state,
+                effective_at=now,
             )
-            check = budget_check_from_totals(
-                limit=limit,
-                summary=summary,
+            summary = cost.summary
+            check = cost.check(
+                limit,
                 provider_name=effective_provider_name,
                 model=effective_model,
                 billing_identity_state=billing_identity_state,

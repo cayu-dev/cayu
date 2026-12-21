@@ -3662,8 +3662,13 @@ def budget_check_from_totals(
     model: str | None = None,
     billing_identity_state: BillingIdentityState = UNRESOLVED_BILLING_IDENTITY,
     effective_at: datetime | None = None,
+    pricing: PriceBook | None = None,
 ) -> BudgetCheck:
-    """Evaluate exact store totals without retaining historical pricing line items."""
+    """Evaluate exact store totals without retaining historical pricing line items.
+
+    ``pricing`` replaces the limit's own prices for the next step, when the totals were
+    priced with more than those.
+    """
     if type(limit) not in {BudgetLimit, _EffectiveBudgetLimit}:
         raise TypeError("limit must be a BudgetLimit.")
     limit = _ensure_effective_budget_limit(limit, identity_namespace="app_policy")
@@ -3690,6 +3695,7 @@ def budget_check_from_totals(
                 model,
                 billing_identity_state=billing_identity_state,
                 effective_at=effective_at,
+                pricing=pricing,
             )
         )
         is not None
@@ -4035,9 +4041,10 @@ def _budget_preflight_error(
     *,
     billing_identity_state: BillingIdentityState,
     effective_at: datetime | None,
+    pricing: PriceBook | None = None,
 ) -> str | None:
     return _budget_pricing_preflight_error(
-        pricing=limit.pricing,
+        pricing=limit.pricing if pricing is None else pricing,
         currency=limit.currency,
         provider_name=provider_name,
         model=model,

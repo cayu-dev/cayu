@@ -8,6 +8,7 @@ import json
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing, suppress
 from dataclasses import replace
+from functools import partial
 from hashlib import sha256
 from typing import Any
 from uuid import uuid4
@@ -18,11 +19,18 @@ from cayu._resource_access_errors import ResourceAccessDenied
 from cayu._validation import extract_durable_value_error
 from cayu.applications import CayuApp
 from cayu.budgets.base import (
-    budget_check_from_events,
+    BudgetLimit,
     budget_check_payload,
     budget_limits_for_session,
     events_for_budget_window,
     request_budget_limits_for_session,
+)
+from cayu.budgets.billing import UNRESOLVED_BILLING_IDENTITY
+from cayu.budgets.pricing import (
+    PriceBook,
+    SessionCostTotals,
+    estimate_session_cost,
+    session_cost_totals,
 )
 from cayu.budgets.usage import normalize_usage_metrics, usage_metrics_payload
 from cayu.deadlines import (
@@ -146,6 +154,18 @@ class ExternalAgentRecorder:
         ):
             await require_dispatch()
 
+    async def _cost(
+        self, limit: BudgetLimit, events: list[Event], pricing: PriceBook
+    ) -> SessionCostTotals:
+        return session_cost_totals(
+            estimate_session_cost(
+                session_id=self.session.id,
+                events=events,
+                pricing=pricing,
+                currency=limit.currency,
+            )
+        )
+
     async def check_budget(self) -> None:
         async with self.usage_lock:
             await self.require_access()
@@ -173,11 +193,19 @@ class ExternalAgentRecorder:
                     events = await self.app.budget_store.load_events_for_budget(
                         scope=limit.scope, key=limit.key, window=limit.window
                     )
-                check = budget_check_from_events(
-                    limit=limit,
-                    events=events,
+                cost = await self.app._ceiling_prices.cost(
+                    limit,
+                    partial(self._cost, limit, events),
                     provider_name=self.session.provider_name,
                     model=self.model,
+                    billing_identity_state=UNRESOLVED_BILLING_IDENTITY,
+                    effective_at=budget_now,
+                )
+                check = cost.check(
+                    limit,
+                    provider_name=self.session.provider_name,
+                    model=self.model,
+                    billing_identity_state=UNRESOLVED_BILLING_IDENTITY,
                     effective_at=budget_now,
                 )
                 await self.emit(EventType.BUDGET_CHECKED, budget_check_payload(check))

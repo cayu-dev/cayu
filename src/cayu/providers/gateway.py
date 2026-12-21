@@ -336,7 +336,9 @@ class GatewayProvider(ChatCompletionsProvider):
             )
         # The catalog lookup in flight for each Gateway URL and credential, shared by the
         # price book and the served model limits.
-        self._catalog_lookups: dict[tuple[str, str], asyncio.Future[list[dict[str, Any]]]] = {}
+        self._catalog_lookups: dict[
+            tuple[str, str, bool], asyncio.Future[list[dict[str, Any]]]
+        ] = {}
         # The served model limits, kept once a lookup has read them (None if it found none).
         self._served_limits: ModelCatalog | None = None
         self._served_limits_read = False
@@ -493,9 +495,14 @@ class GatewayProvider(ChatCompletionsProvider):
         lookup, attempts and waits included. A shared lookup retries once for all
         of its callers.
         """
+        return await self._price_book(retry=True)
+
+    @detach_provider_call_traceback
+    async def _price_book(self, *, retry: bool) -> PriceBook:
+        """``price_book()``, or one attempt of it for a caller that can't wait."""
         from cayu.providers._gateway_pricing import catalog_price_book
 
-        models = await self._catalog_models()
+        models = await self._catalog_models(retry=retry)
         return catalog_price_book(models, url=f"{self.base_url.rstrip('/')}/models")
 
     @detach_provider_call_traceback
@@ -536,23 +543,24 @@ class GatewayProvider(ChatCompletionsProvider):
         if not self._served_limits_read:
             self._served_limits, self._served_limits_read = served, True
 
-    async def _catalog_models(self) -> list[dict[str, Any]]:
+    async def _catalog_models(self, *, retry: bool = True) -> list[dict[str, Any]]:
         """The Gateway's ``/v1/models`` rows, from a lookup shared with concurrent callers.
 
         One caller's cancellation leaves the lookup running for the others. A finished
         lookup is never reused, because the Gateway serves its catalog with
-        ``Cache-Control: no-store``; a failure reaches every current caller.
+        ``Cache-Control: no-store``; a failure reaches every current caller. Without
+        ``retry`` it is one attempt, shared only with others like it.
         """
-        key = (self.base_url, self.api_key)
+        key = (self.base_url, self.api_key, retry)
         lookup = self._catalog_lookups.get(key)
         # A done lookup awaits its removal callback; it is finished, so it is not joined.
         if lookup is None or lookup.done() or lookup.get_loop() is not asyncio.get_running_loop():
-            lookup = asyncio.ensure_future(self._lookup_catalog())
+            lookup = asyncio.ensure_future(self._lookup_catalog(retry=retry))
             self._catalog_lookups[key] = lookup
             lookup.add_done_callback(partial(self._end_catalog_lookup, key))
         return await asyncio.shield(lookup)
 
-    async def _lookup_catalog(self) -> list[dict[str, Any]]:
+    async def _lookup_catalog(self, *, retry: bool) -> list[dict[str, Any]]:
         from cayu.providers._gateway_pricing import catalog_model_limits
         from cayu.runtime.retry_policy import retry_decision
 
@@ -579,8 +587,10 @@ class GatewayProvider(ChatCompletionsProvider):
                     elapsed_s=elapsed_s,
                 )
                 # Another attempt needs time left after the wait.
-                if not decision.retry or (
-                    budget_s is not None and elapsed_s + decision.delay_seconds >= budget_s
+                if (
+                    not retry
+                    or not decision.retry
+                    or (budget_s is not None and elapsed_s + decision.delay_seconds >= budget_s)
                 ):
                     raise
             else:
@@ -593,7 +603,7 @@ class GatewayProvider(ChatCompletionsProvider):
             attempt += 1
 
     def _end_catalog_lookup(
-        self, key: tuple[str, str], lookup: asyncio.Future[list[dict[str, Any]]]
+        self, key: tuple[str, str, bool], lookup: asyncio.Future[list[dict[str, Any]]]
     ) -> None:
         if self._catalog_lookups.get(key) is lookup:
             del self._catalog_lookups[key]
@@ -642,12 +652,17 @@ class GatewayPrices:
 
     async def price_book(self) -> PriceBook:
         """The Gateway's prices, read at most once per ``refresh_after_s``."""
+        return await self._price_book(retry=True)
+
+    async def _price_book(self, *, retry: bool) -> PriceBook:
         cached = self._cached
         if cached is not None and self._clock() - cached[0] < self.refresh_after_s:
             return cached[1]
         url = f"{self.provider.base_url.rstrip('/')}/models"
         try:
-            book = await self.provider.price_book()
+            book = await (
+                self.provider.price_book() if retry else self.provider._price_book(retry=False)
+            )
         except ModelProviderError as exc:
             # The provider's lookup errors carry fixed messages and never an upstream body.
             detail = str(exc).rstrip(".")
