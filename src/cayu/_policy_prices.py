@@ -29,6 +29,7 @@ from cayu.budgets.base import (
     _budget_preflight_error,
     _effective_budget_limit_id,
     budget_check_from_totals,
+    has_deferred_contextual_price,
 )
 from cayu.budgets.billing import BillingIdentityState
 from cayu.budgets.pricing import PriceBook, SessionCostTotals, _normalize_provider
@@ -88,6 +89,9 @@ class PolicyPrices:
         # Every catalog price this process has read, newest first. It counts spend
         # already made, also for a model that has left the catalog since.
         self._seen: PriceBook | None = None
+        # The newest catalog each Gateway served, by provider name: what a step on it is
+        # admitted by, unlike ``_seen``, which also keeps prices withdrawn since.
+        self._current: dict[str, PriceBook] = {}
         # Each served limit's book with ``_seen`` added, by limit id, and the ``_seen``
         # it was built from: a check reuses it until the process reads newer prices.
         self._books: dict[str, tuple[PriceBook, PriceBook]] = {}
@@ -166,6 +170,24 @@ class PolicyPrices:
                 summary = await read_cost(self._with_seen(limit_id, own, self._seen))
         return PricedCost(summary, admission, None if error is None else type(error).__name__)
 
+    def defers(self, limit_ids: Iterable[str], *, provider_name: str, model: str) -> bool:
+        """Whether the newest catalog of the Gateway ``provider_name`` prices ``model`` only
+        in a pricing context, for a step under any of these limits that take the Gateways'
+        prices.
+
+        Such a step's price waits for the provider's billing identity, so the step is checked
+        again once that is resolved, and refused before dispatch when it resolves none. The
+        catalog is the one the step is admitted by: a price it withdrew, still kept for
+        spend already made, admits nothing.
+        """
+
+        catalog = self._current.get(provider_name)
+        return (
+            catalog is not None
+            and not self._served.isdisjoint(limit_ids)
+            and has_deferred_contextual_price(catalog, provider_name=provider_name, model=model)
+        )
+
     @property
     def seen(self) -> PriceBook | None:
         """Every catalog price this process has read, newest first; None before any."""
@@ -212,10 +234,12 @@ class PolicyPrices:
 
         catalog: PriceBook | None = None
         error: Exception | None = None
-        for result in await asyncio.gather(*map(read, gateways.values())):
+        results = await asyncio.gather(*map(read, gateways.values()))
+        for name, result in zip(gateways, results, strict=True):
             if isinstance(result, Exception):
                 error = error or result
             else:
+                self._current[name] = result
                 catalog = result if catalog is None else _extended(catalog, result)
         if catalog is not None:
             seen = catalog

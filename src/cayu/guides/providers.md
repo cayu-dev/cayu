@@ -624,6 +624,26 @@ authoritative timestamp. Unchanged catalog pricing retains the same book and bud
 identity across refresh and restart. Applications may log fetch time separately;
 it is not a promised price-validity window or part of pricing identity.
 
+A catalog row may also price the Gateway's service tiers, `flex` and `priority`, each
+on its own token dimensions (`priority_input_tokens`, `priority_output_tokens` and so
+on). Each tier with both an input and an output rate becomes one more price for the
+model, in the `service_tier` pricing context of that tier, beside the default tier's
+uncontexted price; a tier without both is left out and the rest of the row stays. A
+request that asks for a tier through its options
+(`{"cayu_gateway": {"service_tier": "priority"}}`, or `flex`, or `fast` for priority)
+carries that pricing context, so a budget reserves and settles it at the tier's rates.
+When the book has no price for that tier, the budget refuses it as unpriced
+instead of counting it at the default rate.
+Any other request is priced at the default tier.
+The estimate follows the tier the request asked for, while the Gateway charges the tier
+its response names, so the two differ when the upstream serves another tier than the
+one asked for. A one-hour cache-write rate
+(`cache_write_1h_tokens`) is kept as the price's `cache_write_1h_per_million`;
+Chat Completions requests through the Gateway write only five-minute cache entries.
+The book has no batch tier and no tier reasoning rate, so a row with any other
+dimension, such as a tier's reasoning tokens, is still left out whole.
+`usage_price_book()` reads the prices of retired IDs the same way, tiers included.
+
 Models with nonzero request/tool-call charges, unknown dimensions, unsupported
 currency/version, malformed or duplicate components, or missing input/output rates
 are omitted. Absent cache rates remain absent. Explicit zero token rates remain valid

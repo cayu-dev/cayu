@@ -630,18 +630,18 @@ class PriceBook(BaseModel):
 
         This book wins: a fallback price is added only when none of its model
         identities (model, aliases, prefixes) could match a model this book already
-        prices under the same provider, so every model this book priced resolves to
-        the same entry afterwards. Contextual requirements and resource mappings are
+        prices under the same provider in a pricing context that can match the same
+        step, so every model this book priced resolves to the same entry afterwards. Contextual requirements and resource mappings are
         taken from ``fallback`` only for providers and resources this book does not
         configure or price. Neither book is changed.
         """
 
         if type(fallback) is not PriceBook:
             raise TypeError("with_fallback accepts a PriceBook.")
-        own: dict[str, list[_PriceMatchRule]] = {}
+        own: dict[str, list[tuple[_PriceMatchRule, PricingContextSelector | None]]] = {}
         for price in self.prices:
             own.setdefault(_normalize_provider(price.provider_name), []).extend(
-                price._match_rules()
+                (rule, price.pricing_context) for rule in price._match_rules()
             )
 
         def overlaps(left: _PriceMatchRule, right: _PriceMatchRule) -> bool:
@@ -654,13 +654,22 @@ class PriceBook(BaseModel):
                 return b.startswith(a)
             return a.startswith(b) or b.startswith(a)
 
+        def same_context(
+            left: PricingContextSelector | None, right: PricingContextSelector | None
+        ) -> bool:
+            # A step resolves among the prices of its own pricing context only, so
+            # prices in contexts that can't both match one step never compete.
+            if left is None or right is None:
+                return left is right
+            return _pricing_context_selectors_overlap(left, right)
+
         added = tuple(
             price
             for price in fallback.prices
             if not any(
-                overlaps(rule, existing)
+                overlaps(rule, existing) and same_context(price.pricing_context, context)
                 for rule in price._match_rules()
-                for existing in own.get(_normalize_provider(price.provider_name), ())
+                for existing, context in own.get(_normalize_provider(price.provider_name), ())
             )
         )
         requirements = {
@@ -698,7 +707,7 @@ class PriceBook(BaseModel):
                     # this book prices directly would replace that price.
                     and not any(
                         overlaps(_PriceMatchRule(mapping.resource_id, "exact"), existing)
-                        for existing in own.get(_normalize_provider(mapping.provider_name), ())
+                        for existing, _ in own.get(_normalize_provider(mapping.provider_name), ())
                     )
                 ),
             ),

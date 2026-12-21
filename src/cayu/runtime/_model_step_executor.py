@@ -2857,6 +2857,7 @@ class ModelStepRun:
             *fork_lineage_limits,
             *self._request_budget_limits,
         )
+        self._contextual_limits = contextual_limits
         self._deferred_contextual_price = any(
             has_deferred_contextual_price(
                 limit.pricing,
@@ -5361,7 +5362,17 @@ class ModelStepRun:
         yield None, limit_evaluation.decision is not None
 
     def _has_deferred_contextual_price(self) -> bool:
-        return self._deferred_contextual_price
+        # A limit that takes a Gateway's prices has them only once its first check has
+        # read the catalog, so they are asked here, after that check, not when the step
+        # was set up.
+        return self._deferred_contextual_price or self._limit_gate.defers_policy_price(
+            self._contextual_limits,
+            provider_name=(
+                self._request_provider.billing_provider_name
+                or self._request_registered_provider.name
+            ),
+            model=self._request_model,
+        )
 
     async def _stop_for_budget_reservation_failure(
         self,

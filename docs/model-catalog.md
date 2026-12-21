@@ -98,6 +98,9 @@ for the refresh bound and how catalog prices map onto a `PriceBook`.
 Any two books compose the same way: `book.with_fallback(other)` adds `other`'s prices
 only for models `book` does not already price under the same provider (by model,
 alias or prefix), so every model `book` priced resolves to the same entry afterwards.
+A price in a pricing context, such as a Gateway service tier, counts only against
+`book`'s prices in a context that can match the same step: `other`'s priority price
+for a model is added beside `book`'s default one.
 
 Provider names are part of both model and price identity. Model aliases never alias a
 provider name. Account discounts, regional premiums, negotiated rates, taxes, invoice

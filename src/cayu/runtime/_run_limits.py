@@ -6144,6 +6144,17 @@ class RunLimitGate:
             else 0
         )
 
+    def defers_policy_price(
+        self, limits: Iterable[BudgetLimit], *, provider_name: str, model: str
+    ) -> bool:
+        """Whether the Gateways' prices these limits take price ``model`` only in a pricing
+        context (``PolicyPrices.defers``)."""
+
+        prices = self._controller._policy_prices
+        return prices is not None and prices.defers(
+            map(_effective_budget_limit_id, limits), provider_name=provider_name, model=model
+        )
+
     def set_pricing_target(self, *, pricing_provider_name: str, model: str) -> None:
         """Keep shared loop and tool checks on the selected model target."""
 

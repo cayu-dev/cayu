@@ -21,6 +21,7 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 
 from cayu._validation import copy_json_value, require_clean_nonblank
+from cayu.budgets.billing import BillingIdentity, PricingContext
 from cayu.budgets.pricing import ModelCatalog, PriceBook, default_price_book
 from cayu.providers._credential_boundary import (
     aclosing_provider_stream,
@@ -77,6 +78,10 @@ _RETRYABLE_GATEWAY_CODES = frozenset({"rate_limited", "gateway_unavailable", "up
 # a model step gets when its run sets none: the same attempts, backoff and time budget
 # (`max_retry_elapsed_s`).
 _LOOKUP_RETRY_POLICY = RetryPolicy()
+# The ``service_tier`` values that ask the Gateway for a tier it prices apart, with the
+# tier each asks for: "fast" is its other name for priority. "auto" and "default" ask
+# for the default tier, and the Gateway refuses any other value.
+_PRICED_SERVICE_TIERS = {"flex": "flex", "priority": "priority", "fast": "priority"}
 _Read = TypeVar("_Read")
 _RESPONSE_UNAVAILABLE_MESSAGE = (
     "Gateway already ran this request under the same Idempotency-Key and cannot return "
@@ -382,6 +387,26 @@ class GatewayProvider(ChatCompletionsProvider):
             }
         options[self.name] = gateway
         return options
+
+    async def billing_identity_for_request(self, request: ModelRequest) -> BillingIdentity | None:
+        """The service tier ``request`` asks for, when the Gateway prices it apart.
+
+        A request whose ``service_tier`` option asks for ``flex`` or ``priority`` (also
+        named ``fast``) is charged at that tier's rates, so it is priced by the book's
+        price for its model in the ``service_tier`` pricing context of that tier, which
+        ``price_book()`` reads from the catalog. Any other request is priced at the
+        default tier's rates, as one without an identity.
+        """
+        options = request.options.get(self.name)
+        asked = options.get("service_tier") if type(options) is dict else None
+        tier = _PRICED_SERVICE_TIERS.get(asked) if type(asked) is str else None
+        if tier is None:
+            return None
+        return BillingIdentity(
+            provider_name=self.name,
+            resource_id=request.model,
+            pricing_contexts=(PricingContext(dimensions={"service_tier": tier}),),
+        )
 
     def _request_headers(self, request: ModelRequest, payload: Mapping[str, Any]) -> dict[str, str]:
         headers = super()._request_headers(request, payload)
