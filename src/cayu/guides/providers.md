@@ -584,6 +584,16 @@ catalog fallback is installed. An omitted model fails ordinary reserving-budget
 admission before dispatch. Keep those budgets configured; omitting a budget is not a
 substitute for handling a failed price lookup.
 
+A model with a request or tool-call charge is left out because a `PriceBook` can't
+carry that charge in full, and pricing only its tokens would count less than the
+Gateway charges. A price has rates per token and, for a provider's own web search,
+`web_search_per_thousand`, but no rate per request. The catalog's tool-call charge
+counts every provider-hosted tool call the route makes, while a book prices hosted web
+searches alone, from the hosted calls a provider's own response reports; a Gateway
+Chat Completions response reports none, so there is nothing to count them by. A budget
+refuses such a model like any other unpriced one; a budget without a reservation can
+set `allow_unpriced=True` to admit it without counting its cost.
+
 To refresh, explicitly call `await provider.price_book()` again, then install a
 complete replacement `BudgetPolicy` as above (preserving your other limits).
 Fetching does not mutate the old book, existing reservations, or application policy.
