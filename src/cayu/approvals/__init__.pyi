@@ -134,6 +134,12 @@ from cayu.approvals.business import (
     business_approval_routing_metadata as business_approval_routing_metadata,
 )
 from cayu.approvals.business import resolve_business_approval as resolve_business_approval
+from cayu.approvals.denials import DENIED_PROPOSAL_KIND as DENIED_PROPOSAL_KIND
+from cayu.approvals.denials import DENIED_SUBJECT_BASIS_KIND as DENIED_SUBJECT_BASIS_KIND
+from cayu.approvals.denials import DenialMemory as DenialMemory
+from cayu.approvals.denials import DenialRule as DenialRule
+from cayu.approvals.denials import ProposalDenial as ProposalDenial
+from cayu.approvals.denials import StandingDenial as StandingDenial
 from cayu.approvals.proposals import ToolCallPreview as ToolCallPreview
 from cayu.approvals.proposals import ToolCallProposalOutcome as ToolCallProposalOutcome
 from cayu.approvals.proposals import ToolCallProposalStatus as ToolCallProposalStatus

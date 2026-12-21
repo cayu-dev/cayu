@@ -1110,7 +1110,7 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
     assert main(["guide", "long-running"]) == 0
     guide = capsys.readouterr().out
     snippets = re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
-    assert len(snippets) == 13
+    assert len(snippets) == 14
     namespace: dict[str, Any] = {}
     for snippet in snippets:
         exec(compile(snippet, "long-running", "exec"), namespace)
@@ -1292,6 +1292,53 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
     session_id = asyncio.run(proposal_and_watcher())
     assert namespace["OUTCOMES"] == {session_id: "tool.call.approval_denied"}
     assert "INV-9" not in namespace["PAID"].values()
+
+    # A denial is remembered: the same invoice isn't proposed again until it changes.
+    async def denied_once() -> tuple[Any, Any, Any]:
+        from types import SimpleNamespace
+
+        from cayu.approvals import ResolutionActor, ToolApprovalDecision, ToolApprovalRequest
+        from cayu.evals.testing import ScriptedModelProvider
+        from cayu.knowledge.scopes import KnowledgeAccessScope
+        from cayu.sessions.memory import InMemorySessionStore
+        from cayu.storage import InMemoryKnowledgeStore
+
+        app = namespace["build_app"](
+            provider=ScriptedModelProvider([]),
+            session_store=InMemorySessionStore(),
+            task_store=None,
+        )
+        scope = KnowledgeAccessScope(allowed_namespaces=["denials"])
+        stores = SimpleNamespace(
+            knowledge_store=InMemoryKnowledgeStore(), knowledge_access_scope=scope
+        )
+        denials = namespace["denial_memory"](stores)
+        invoice = {"id": "INV-11", "sha256": "1"}
+        asked = await namespace["propose_once"](app, denials, "acme", invoice)
+        async for _event in app.resolve_tool_approval(
+            ToolApprovalRequest(
+                session_id=asked.session_id,
+                approval_id=asked.approval_id,
+                tool_round_id=asked.tool_round_id,
+                tool_call_id=asked.tool_call_id,
+                decision=ToolApprovalDecision.DENY,
+                reason="duplicate: 7",
+                resolved_by=ResolutionActor(subject="ada"),
+            )
+        ):
+            pass
+        denial = await namespace["remember_denial"](app, denials, asked.session_id, "acme", invoice)
+        same = await namespace["propose_once"](app, denials, "acme", invoice)
+        changed = await namespace["propose_once"](
+            app, denials, "acme", {"id": "INV-11", "sha256": "2"}
+        )
+        await app.aclose()
+        return denial, same, changed
+
+    denial, same, changed = asyncio.run(denied_once())
+    assert (denial.kind, denial.detail) == ("duplicate", "7")
+    assert same.startswith("Denied by ada on ") and same.endswith(": duplicate: 7")
+    assert changed.status == "pending_approval"
 
     # Worker time limit: the guide's retrying worker ends a hung job and fails it.
     async def hung_worker() -> None:

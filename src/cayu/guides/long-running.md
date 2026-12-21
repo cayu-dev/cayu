@@ -142,6 +142,48 @@ Otherwise pass `CayuApp(event_watcher_store=SQLiteEventWatcherStore(path))` or
 memory, so a restart delivers every old matching event again; the example keeps
 it only because its test app is too.
 
+## Remember what a person denied
+
+An agent that proposes the same thing after a person said no wastes that person's time.
+`DenialMemory` keeps each denial as a knowledge entry and finds it before the next proposal:
+
+```python
+from cayu.approvals import DenialMemory
+
+
+def denial_memory(app):
+    return DenialMemory(
+        app.knowledge_store, access_scope=app.knowledge_access_scope, namespace="denials",
+        kinds=["duplicate", "won't pay"], default_kind="won't pay")
+
+
+async def propose_once(app, denials, vendor, invoice):
+    standing = await denials.standing(vendor, fingerprint=invoice["sha256"])
+    if standing is not None:
+        return standing.why  # Report it: "Denied by ada on 2026-03-01: duplicate: 7".
+    return await app.propose_tool_call("invoices", "pay_invoice", {"invoice_id": invoice["id"]})
+
+
+async def remember_denial(app, denials, session_id, vendor, invoice):
+    outcome = await app.read_tool_call_proposal(session_id)
+    return await denials.record(outcome, subject=vendor, fingerprint=invoice["sha256"])
+```
+
+The subject is what a proposal is about and the fingerprint is the version of what it
+rested on, such as a hash of its evidence. A denial holds while the fingerprint is exactly
+the one denied. For any other rule pass `still_holds=`, a function of one `ProposalDenial`
+(its `kind`, `detail`, `fingerprint`, `denied_by`) that returns why it still holds, or
+`None`. `kinds` are the prefixes your people write in a reason (`duplicate: 7`), and a
+reason without one is the `default_kind`.
+
+Call `record` from a watcher of `tool.call.approval_denied` (above) or from the next pass.
+It writes one entry per denied proposal however often it runs, so a worker that dies
+first loses nothing: the denial is still in the session's events. It records only a
+person's denial. An expiry, and a request your application withdrew with
+`app.close_session(...)`, record nothing. People see the entries with `cayu knowledge list
+--namespace denials`, and archiving one lets the agent propose that subject again. The
+knowledge scope must allow the namespace.
+
 ## Remembered approvals
 
 A person approving a paused call can have it remembered as a tool authorization
