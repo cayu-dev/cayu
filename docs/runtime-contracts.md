@@ -8807,6 +8807,20 @@ cancellation intent wins a concurrent completion or failure. Expired-claim
 reclamation excludes a cancellation-requested task because lease expiry proves
 only owner loss, not handler quiescence or external-effect settlement.
 
+The built-in worker renews a running task's lease every third of the lease, or
+every second when that is sooner. A renewal that fails because the task store
+could not be reached (a connection the database closed, a timeout) is logged and
+tried again while the last acknowledged renewal still holds; the worker gives up
+when two thirds of that lease have passed, keeping the last third for its fence.
+When renewal ends for good, or the store refuses it because the claim moved on,
+the worker logs that it lost the lease and cancels the handler at once, without
+the grace period, since nothing the handler does from then on is covered by a
+lease (with `interrupt_on_cancel=False` it only requests the signal). It records
+a `task_worker_lease_authority_lost` cancellation request under the claim it
+still holds (or keeps the one expired-claim reclamation recorded), waits for the
+handler to stop, settles the task `cancelled` and stops. Store writes the
+handler makes under its old claim generation are refused.
+
 A cancellation-fenced task whose worker's lease has expired is "fenced after
 worker loss": it still lists as `claimed` or `running`, but nothing runs it
 until it is reconciled. So is an ordinary unattached `claimed` task with

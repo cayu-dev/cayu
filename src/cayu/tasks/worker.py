@@ -632,6 +632,14 @@ async def run_task_worker(
 
     - ``query`` scopes which tasks this worker claims (e.g. by type / assigned agent).
     - ``lease_seconds`` is the claim lease; the lease is re-extended at ~1/3 of it.
+      A renewal that fails because the task store could not be reached (the
+      same rule as below) is logged and tried again, on a fresh store call,
+      until the deadline the last acknowledged renewal set. Once a renewal
+      fails otherwise or that deadline passes, the worker logs it, fences the
+      task with a cancellation request (code ``task_worker_lease_authority_lost``)
+      and cancels the handler at once, without the grace period (with
+      ``interrupt_on_cancel=False`` it only signals it), then settles the task
+      once the handler has stopped.
     - ``poll_interval_s`` is the bounded dispatch-latency objective when idle.
     - ``minimum_idle_delay_s`` / ``maximum_idle_delay_s`` bound adaptive polling.
     - ``idle_backoff_multiplier`` and ``idle_jitter_ratio`` control empty-claim
@@ -1920,6 +1928,7 @@ async def _handle_with_heartbeat_owned(
         # Fixed for the callback's lifetime: the claim this worker itself received.
         claim_generation=task.claim_generation,
         deadline_monotonic=claim_deadline_monotonic,
+        redact=app.redact_json,
     )
     heartbeat_task = asyncio.create_task(
         _heartbeat_until(
@@ -2603,32 +2612,55 @@ async def _await_task_handler(
             try:
                 heartbeat_result = heartbeat_task.result()
             except Exception as heartbeat_failure:
-                if task.retry_series is None:
-                    await _drain_ordinary_task_handler_under_cancellation_fence(
-                        task_store,
-                        task,
-                        worker_id,
-                        handler_task,
-                        heartbeat_task,
-                        stop_heartbeat,
-                        lease_authority=lease_authority,
-                        lease_seconds=lease_seconds,
-                        cancellation_error={"code": "task_worker_lease_authority_lost"},
-                        primary_failure=heartbeat_failure,
-                    )
-                else:
-                    await _drain_retry_task_handler_under_cancellation_fence(
-                        task_store,
-                        task,
-                        worker_id,
-                        handler_task,
-                        heartbeat_task,
-                        stop_heartbeat,
-                        lease_authority=lease_authority,
-                        lease_seconds=lease_seconds,
-                        cancellation_baseline=cancellation_baseline,
-                        primary_failure=heartbeat_failure,
-                    )
+                # Nothing the handler does from here is covered by a lease, so it
+                # is cancelled now, without the grace a cancelled task's handler
+                # gets while its worker keeps renewing; with
+                # interrupt_on_cancel=False it is only signalled. Then drained.
+                interrupt_handle = _ask_task_handler_to_stop(
+                    cancellation, handler_task, immediately=True
+                )
+                logger.warning(
+                    "Task %s worker lost its lease (%s); %s.",
+                    app.redact_json(task.id),
+                    type(heartbeat_failure).__name__,
+                    "its handler has already stopped"
+                    if handler_task.done()
+                    else "signalling its handler, which this worker does not interrupt"
+                    if cancellation.interrupt_after_s is None
+                    else "cancelling its handler",
+                )
+                try:
+                    if task.retry_series is None:
+                        await _drain_ordinary_task_handler_under_cancellation_fence(
+                            task_store,
+                            task,
+                            worker_id,
+                            handler_task,
+                            heartbeat_task,
+                            stop_heartbeat,
+                            lease_authority=lease_authority,
+                            lease_seconds=lease_seconds,
+                            cancellation_error={"code": "task_worker_lease_authority_lost"},
+                            primary_failure=heartbeat_failure,
+                            cancellation=cancellation,
+                        )
+                    else:
+                        await _drain_retry_task_handler_under_cancellation_fence(
+                            task_store,
+                            task,
+                            worker_id,
+                            handler_task,
+                            heartbeat_task,
+                            stop_heartbeat,
+                            lease_authority=lease_authority,
+                            lease_seconds=lease_seconds,
+                            cancellation_baseline=cancellation_baseline,
+                            primary_failure=heartbeat_failure,
+                            cancellation=cancellation,
+                        )
+                finally:
+                    if interrupt_handle is not None:
+                        interrupt_handle.cancel()
                 raise
         if handler_task in completed and heartbeat_result not in {
             _TaskHeartbeatOutcome.ELAPSED,
@@ -3583,6 +3615,7 @@ async def _drain_ordinary_task_handler_under_cancellation_fence(
     cancellation_error: dict[str, Any],
     primary_failure: BaseException,
     owner_cancellation: asyncio.CancelledError | None = None,
+    cancellation: _TaskCancellationDelivery | None = None,
 ) -> None:
     """Fence an ordinary task durably until its handler is positively quiescent."""
 
@@ -3616,12 +3649,13 @@ async def _drain_ordinary_task_handler_under_cancellation_fence(
         try:
             await handler_task
         except asyncio.CancelledError as exc:
-            failures.append(
-                unexpected_child_cancellation_error(
-                    exc,
-                    operation="Ordinary task handler drain",
+            if cancellation is None or not cancellation.signal.requested:
+                failures.append(
+                    unexpected_child_cancellation_error(
+                        exc,
+                        operation="Ordinary task handler drain",
+                    )
                 )
-            )
         except (GeneratorExit, KeyboardInterrupt, SystemExit):
             raise
         except BaseException as exc:
@@ -4039,6 +4073,43 @@ async def _settle_retry_task_cancellation_after_quiescence(
     )
 
 
+def _ask_task_handler_to_stop(
+    cancellation: _TaskCancellationDelivery,
+    handler_task: asyncio.Future[Any],
+    *,
+    immediately: bool = False,
+) -> asyncio.TimerHandle | None:
+    """Tell a running handler to stop, then cancel it once its grace period passes.
+
+    ``immediately`` cancels it without the grace period. Return the pending
+    interrupt, for the caller to cancel once the handler is done.
+    """
+
+    if handler_task.done():
+        return None
+
+    def interrupt_handler() -> None:
+        # Cancel once, as the handler time limit does. A handler
+        # that resists keeps the claim until it returns.
+        if not handler_task.done() and cancellation.may_interrupt():
+            # This stop owns the interrupt; a later hard deadline
+            # must not cancel the same handler again during cleanup.
+            if cancellation.time_limit is not None:
+                cancellation.time_limit._disarm_cancellation()
+            handler_task.cancel()
+
+    if immediately and cancellation.interrupt_after_s is not None:
+        # Cancel before setting the signal, in the same turn: a waiter woken by
+        # the signal first can finish an enclosing ``wait_for`` that then
+        # swallows the cancellation (Python 3.11).
+        interrupt_handler()
+    cancellation.signal.request()
+    if immediately or cancellation.interrupt_after_s is None:
+        return None
+    # A stalled renewal must not delay the handler's grace deadline.
+    return asyncio.get_running_loop().call_later(cancellation.interrupt_after_s, interrupt_handler)
+
+
 async def _quiesce_task_retry_handler_before_terminalization(
     task_store: TaskStore,
     task_id: str,
@@ -4063,25 +4134,9 @@ async def _quiesce_task_retry_handler_before_terminalization(
         raise RuntimeError("Task retry handler quiescence requires an owning task.")
     owner_cancellation: asyncio.CancelledError | None = None
     lease_maintenance_failure: BaseException | None = None
-    interrupt_handle: asyncio.TimerHandle | None = None
-    if cancellation is not None and not handler_task.done():
-        cancellation.signal.request()
-        if cancellation.interrupt_after_s is not None:
-
-            def interrupt_handler() -> None:
-                # Cancel once, as the handler time limit does. A handler
-                # that resists keeps the claim until it returns.
-                if not handler_task.done() and cancellation.may_interrupt():
-                    # The operator owns this interrupt; a later hard deadline
-                    # must not cancel the same handler again during cleanup.
-                    if cancellation.time_limit is not None:
-                        cancellation.time_limit._disarm_cancellation()
-                    handler_task.cancel()
-
-            # A stalled renewal must not delay the handler's grace deadline.
-            interrupt_handle = asyncio.get_running_loop().call_later(
-                cancellation.interrupt_after_s, interrupt_handler
-            )
+    interrupt_handle = (
+        None if cancellation is None else _ask_task_handler_to_stop(cancellation, handler_task)
+    )
     try:
         while not handler_task.done():
             try:
@@ -5655,15 +5710,28 @@ async def _heartbeat_until(
             lease_seconds,
         )
 
+    logged_task_id = task_id if lease_authority.redact is None else lease_authority.redact(task_id)
+    # Renewals that failed because the store could not be reached, since the
+    # last one that succeeded, and the last such error.
+    store_failures = 0
+    last_store_failure: Exception | None = None
+
     def current_deadline() -> float:
         assert claim_deadline_monotonic is not None
         return claim_deadline_monotonic
 
     def expired_lease() -> BaseException:
-        return TaskClaimLost("Task heartbeat acknowledgement expired before lease renewal.")
+        logger.warning(
+            "Task %s lease was not renewed before its deadline; its worker stops renewing it.",
+            logged_task_id,
+        )
+        error = TaskClaimLost("Task heartbeat acknowledgement expired before lease renewal.")
+        if last_store_failure is not None:
+            error.__cause__ = last_store_failure
+        return error
 
     async def heartbeat() -> Task | None:
-        nonlocal claim_deadline_monotonic
+        nonlocal claim_deadline_monotonic, store_failures, last_store_failure
         updated, claim_deadline_monotonic = await _renew_task_lease_before_deadline(
             task_store,
             task_id,
@@ -5672,6 +5740,14 @@ async def _heartbeat_until(
             lease_authority=lease_authority,
             claim_deadline_monotonic=current_deadline(),
         )
+        if store_failures:
+            logger.warning(
+                "Task %s lease renewed again after %d failed attempts.",
+                logged_task_id,
+                store_failures,
+            )
+            store_failures = 0
+            last_store_failure = None
         return updated
 
     async def inspect_heartbeat(updated: Task | None) -> _TaskHeartbeatOutcome | None:
@@ -5761,6 +5837,37 @@ async def _heartbeat_until(
             return _TaskHeartbeatOutcome.TERMINAL
         raise heartbeat_error
 
+    async def on_heartbeat_failure(
+        heartbeat_error: Exception,
+    ) -> _TaskHeartbeatOutcome | None:
+        nonlocal store_failures, last_store_failure
+        # Only the error's type is logged: a store's message can carry a host
+        # or request data.
+        if _task_store_unavailable(heartbeat_error):
+            # A lost connection says nothing about the claim, and a pool hands
+            # the next call another connection: retry until the deadline the
+            # last acknowledged renewal set, then give the claim up.
+            store_failures += 1
+            last_store_failure = heartbeat_error
+            logger.warning(
+                "Task %s lease renewal failed (%s, attempt %d); retrying for the %.1f "
+                "seconds left on its lease.",
+                logged_task_id,
+                type(heartbeat_error).__name__,
+                store_failures,
+                max(0.0, current_deadline() - monotonic()),
+            )
+            return None
+        try:
+            return await reconcile_heartbeat_failure(heartbeat_error)
+        except Exception as lost:
+            logger.warning(
+                "Task %s lease renewal failed (%s); its worker stops renewing it.",
+                logged_task_id,
+                type(lost).__name__,
+            )
+            raise
+
     return await run_durable_lease_heartbeat(
         heartbeat,
         lease_seconds=lease_seconds,
@@ -5768,7 +5875,7 @@ async def _heartbeat_until(
         stopped_outcome=_TaskHeartbeatOutcome.STOPPED,
         maximum_interval_s=1.0,
         after_heartbeat=inspect_heartbeat,
-        on_failure=reconcile_heartbeat_failure,
+        on_failure=on_heartbeat_failure,
         wait=_wait_or_stop,
         lease_deadline=current_deadline,
         deadline_failure=expired_lease,

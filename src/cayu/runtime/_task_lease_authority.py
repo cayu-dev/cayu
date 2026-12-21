@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 
 class TaskLeaseAuthority:
@@ -27,8 +28,11 @@ class TaskLeaseAuthority:
         task_id: str | None = None,
         worker_id: str | None = None,
         deadline_monotonic: float | None = None,
+        redact: Callable[[Any], Any] | None = None,
     ) -> None:
         self.task_id = task_id
+        # Removes workload secrets from what is logged about this claim.
+        self.redact = redact
         self.worker_id = worker_id
         self.claim_generation = claim_generation
         self.initial_lease_expires_at = lease_expires_at

@@ -646,6 +646,8 @@ def test_task_worker_stops_handler_when_heartbeat_stalls_past_lease() -> None:
                 poll_interval_s=0.001,
                 reclaim=False,
                 max_tasks=1,
+                # Cancelling the handler would not stop its thread.
+                interrupt_on_cancel=False,
             )
         )
         try:

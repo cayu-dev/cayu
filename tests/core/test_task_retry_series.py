@@ -3442,6 +3442,8 @@ def test_retry_worker_fences_replacement_while_lost_lease_handler_drains(
                 max_tasks=1,
                 poll_interval_s=0.01,
                 reclaim=False,
+                # The handler drains on its own; the worker only signals it.
+                interrupt_on_cancel=False,
             )
         )
         await asyncio.wait_for(handler_started.wait(), timeout=10)
@@ -3621,11 +3623,13 @@ def test_task_retry_worker_does_not_classify_heartbeat_failure_as_handler_failur
                 lease_seconds=1,
                 max_tasks=1,
                 poll_interval_s=0.01,
+                # Only signalled, so the handler's own outcome reaches the drain.
+                interrupt_on_cancel=False,
             )
         )
         await asyncio.wait_for(handler_started.wait(), timeout=10)
         await asyncio.wait_for(store.heartbeat_failed.wait(), timeout=2)
-        for _attempt in range(100):
+        for _attempt in range(300):
             draining = await store.load_task("retry-heartbeat-failure")
             if draining is not None and draining.status_reason == "retry_cancellation_requested":
                 break
@@ -3637,7 +3641,8 @@ def test_task_retry_worker_does_not_classify_heartbeat_failure_as_handler_failur
         assert handler_cancelled.is_set() is False
         assert await store.claim_task("replacement-worker") is None
         release_handler.set()
-        with pytest.raises(ConnectionError, match="transient task heartbeat failure"):
+        # Lost connections are retried until the lease's deadline, then the claim is given up.
+        with pytest.raises(TaskClaimLost, match="expired before lease renewal"):
             await worker
 
         assert store.heartbeat_failed.is_set()
@@ -3663,7 +3668,6 @@ def test_task_retry_worker_preserves_cancellation_when_heartbeat_fails_during_se
             self.settlement_started = asyncio.Event()
             self.heartbeat_failed = asyncio.Event()
             self.allow_settlement = asyncio.Event()
-            self.heartbeat_reconciliation_failed = False
 
         async def heartbeat(
             self,
@@ -3682,12 +3686,6 @@ def test_task_retry_worker_preserves_cancellation_when_heartbeat_fails_during_se
                 claim_generation=claim_generation,
                 extend_seconds=extend_seconds,
             )
-
-        async def load_task(self, task_id):
-            if self.heartbeat_failed.is_set() and not self.heartbeat_reconciliation_failed:
-                self.heartbeat_reconciliation_failed = True
-                raise ConnectionError("heartbeat reconciliation failure")
-            return await super().load_task(task_id)
 
         async def settle_task_retry_attempt(self, request):
             self.settlement_started.set()
@@ -3734,8 +3732,9 @@ def test_task_retry_worker_preserves_cancellation_when_heartbeat_fails_during_se
                 await asyncio.wait_for(worker, timeout=3)
 
             assert worker.cancelled()
-            assert isinstance(exc_info.value.__cause__, ConnectionError)
-            assert str(exc_info.value.__cause__) == "settlement heartbeat failure"
+            # Renewal retries the lost connection within the lease, so the settlement
+            # commits and the cancellation carries no heartbeat failure.
+            assert exc_info.value.__cause__ is None
             settled = await store.load_task("cancelled-with-settlement-heartbeat-failure")
             assert settled is not None
             assert settled.status is TaskStatus.COMPLETED

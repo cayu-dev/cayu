@@ -612,6 +612,11 @@ bounds a hung call. Which limit ends what:
   task settles `cancelled` with the operator's reason once the handler stops.
   Watch the signal (`await current_task_cancellation().wait()`) to stop a
   subprocess or thread; `run_task_worker(interrupt_on_cancel=False)` only signals.
+- A worker that can't renew a task's lease retries while the lease lasts and
+  logs each failure (`lease renewal failed`). If the lease runs out, or
+  another worker's maintenance fences the claim, it cancels the handler at once,
+  with no grace period (`interrupt_on_cancel=False` only signals), and the task
+  settles `cancelled` once the handler stops.
 
 A delivery still running at the limit is cancelled and may or may not have
 happened, so make it idempotent. Don't catch `asyncio.CancelledError`: a

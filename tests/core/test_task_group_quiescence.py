@@ -713,6 +713,9 @@ async def test_resumed_ordinary_callback_gets_fresh_execution_authority(store, m
             query=TaskQuery(type="b"),
             lease_seconds=lease_seconds,
             max_tasks=1,
+            # The resumed callback blocks in a thread, which cancelling the
+            # handler would not stop: the worker only signals it.
+            interrupt_on_cancel=False,
         )
 
     assert await run(30) == 1
