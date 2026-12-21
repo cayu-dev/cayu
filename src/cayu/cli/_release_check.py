@@ -1,11 +1,13 @@
 """Best-effort check for a newer Cayu release on PyPI.
 
 The check never blocks or fails the caller: a slow, offline, or malformed answer
-reads as "no newer release". PyPI is asked at most once a day; the answer (or
-the failure) is cached in the user's cache directory.
+reads as "no newer release". PyPI's answer is cached in the user's cache directory
+for as long as PyPI says it stays fresh (``Cache-Control: max-age``), then asked
+again with its ``ETag``, which costs an empty reply while nothing was released.
 
 :func:`print_newer_release_notice` is the notice every ``cayu`` command prints on
-stderr, at most once a day, with an update hint for the way Cayu is installed
+stderr, once a day in each session (:func:`notice_session`) and again when a
+newer release comes out, with an update hint for the way Cayu is installed
 (:func:`install_method`, :func:`upgrade_hint`). ``cayu new`` builds its own
 notice from :func:`newer_release` and :func:`describe_newer_release`.
 
@@ -21,6 +23,7 @@ gets the ``cayu_notice`` line, JSON Lines get nothing, text gets the sentence.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -41,9 +44,19 @@ NO_VERSION_CHECK_VARIABLE = "CAYU_NO_VERSION_CHECK"
 
 _PYPI_PROJECT_URL = "https://pypi.org/pypi/cayu/json"
 _FETCH_TIMEOUT_S = 2.0
-_CACHE_TTL_S = 24 * 60 * 60
+# The `Cache-Control: max-age` PyPI sends with this document. It stands in for an
+# answer that names none and for a failed lookup.
+_PYPI_MAX_AGE_S = 900
+_MAX_AGE = re.compile(r"(?:^|[\s,])max-age=(\d+)", flags=re.IGNORECASE)
+_NOTICE_INTERVAL_S = 24 * 60 * 60
 _CACHE_FILENAME = "release-check.json"
-_NOTICE_FILENAME = "release-notice.json"
+_NOTICE_FILENAME = "release-notices.json"
+# What coding agents set in the commands they run to name the session running them.
+_AGENT_SESSION_VARIABLES = (
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+)
 # A claim lock older than this was left by a process that died while holding it.
 _NOTICE_LOCK_STALE_S = 60.0
 _JSON_FORMATS = frozenset({"json", "jsonl"})
@@ -60,12 +73,43 @@ class NewerRelease:
     latest: str
 
 
+@dataclass(frozen=True)
+class ReleaseAnswer:
+    """PyPI's answer. ``latest`` is None when it still is what ``etag`` named."""
+
+    latest: str | None
+    etag: str | None = None
+    max_age_s: int = _PYPI_MAX_AGE_S
+
+
+@dataclass(frozen=True)
+class _CachedRelease:
+    latest: str | None
+    etag: str | None
+    fresh: bool
+
+
+_NOTHING_CACHED = _CachedRelease(latest=None, etag=None, fresh=False)
+
+
 def version_check_disabled(environ: Mapping[str, str] = os.environ) -> bool:
     return environ.get(NO_VERSION_CHECK_VARIABLE, "").strip() not in {"", "0"}
 
 
-def fetch_latest_release() -> str | None:
+def _max_age(headers: Mapping[str, str]) -> int:
+    """How much longer an answer stays fresh: its max-age less the time a proxy held it."""
+
+    match = _MAX_AGE.search(headers.get("Cache-Control", ""))
+    max_age_s = _PYPI_MAX_AGE_S if match is None else int(match[1])
+    age = headers.get("Age", "").strip()
+    return max(0, max_age_s - int(age)) if age.isascii() and age.isdecimal() else max_age_s
+
+
+def fetch_latest_release(etag: str | None = None) -> ReleaseAnswer | None:
     """Return within the total lookup budget, including response-body reads.
+
+    With the ``etag`` of an earlier answer, PyPI replies without a body while that
+    answer still holds. None means PyPI could not answer.
 
     The daemon worker is never joined: DNS or transport cleanup must not hold
     up scaffolding after the deadline. It stops between chunks once the caller
@@ -74,18 +118,25 @@ def fetch_latest_release() -> str | None:
 
     finished = threading.Event()
     abandoned = threading.Event()
-    result: list[str] = []
+    result: list[ReleaseAnswer] = []
 
     def fetch() -> None:
         try:
             import httpx
 
+            headers = {"Accept": "application/json"}
+            if etag is not None:
+                headers["If-None-Match"] = etag
             with httpx.stream(
                 "GET",
                 _PYPI_PROJECT_URL,
                 timeout=_FETCH_TIMEOUT_S,
-                headers={"Accept": "application/json"},
+                headers=headers,
             ) as response:
+                max_age_s = _max_age(response.headers)
+                if etag is not None and response.status_code == 304:
+                    result.append(ReleaseAnswer(latest=None, etag=etag, max_age_s=max_age_s))
+                    return
                 response.raise_for_status()
                 body = bytearray()
                 for chunk in response.iter_bytes():
@@ -96,7 +147,13 @@ def fetch_latest_release() -> str | None:
                     return
                 latest = json.loads(body)["info"]["version"]
                 if isinstance(latest, str):
-                    result.append(latest)
+                    result.append(
+                        ReleaseAnswer(
+                            latest=latest,
+                            etag=response.headers.get("ETag"),
+                            max_age_s=max_age_s,
+                        )
+                    )
         except Exception:
             pass
         finally:
@@ -160,22 +217,28 @@ def is_newer_release(latest: str, installed: str) -> bool:
     return bool(suffix) and not suffix.startswith(("post", "+"))
 
 
-def _read_cache(path: Path, *, now: float) -> tuple[bool, str | None]:
+def _read_cache(path: Path, *, now: float) -> _CachedRelease:
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
-        return False, None
+        return _NOTHING_CACHED
     if not isinstance(document, dict):
-        return False, None
-    checked_at = document.get("checked_at")
+        return _NOTHING_CACHED
     latest = document.get("latest")
-    if not isinstance(checked_at, int | float) or isinstance(checked_at, bool):
-        return False, None
-    if not 0 <= now - checked_at < _CACHE_TTL_S:
-        return False, None
     if latest is not None and not isinstance(latest, str):
-        return False, None
-    return True, latest
+        return _NOTHING_CACHED
+    etag = document.get("etag")
+    # An ETag vouches only for the release it came with.
+    known = etag if isinstance(etag, str) and latest is not None else None
+    checked_at, max_age_s = document.get("checked_at"), document.get("max_age_s")
+    fresh = (
+        isinstance(checked_at, int | float)
+        and not isinstance(checked_at, bool)
+        and isinstance(max_age_s, int)
+        and not isinstance(max_age_s, bool)
+        and 0 <= now - checked_at < max_age_s
+    )
+    return _CachedRelease(latest=latest, etag=known, fresh=fresh)
 
 
 def _write_json(path: Path, document: Mapping[str, object]) -> bool:
@@ -196,34 +259,44 @@ def _write_json(path: Path, document: Mapping[str, object]) -> bool:
     return True
 
 
-def _write_cache(path: Path, *, now: float, latest: str | None) -> None:
-    _write_json(path, {"checked_at": now, "latest": latest})
-
-
 def latest_release(
     *,
-    fetch: Callable[[], str | None] | None = None,
+    fetch: Callable[[str | None], ReleaseAnswer | None] | None = None,
     cache_path: Path | None = None,
     now: float | None = None,
 ) -> str | None:
-    """Return the latest Cayu release, from a day-old cache or one PyPI request."""
+    """Return the latest Cayu release, from a fresh cached answer or one PyPI request.
+
+    A failed lookup keeps the release an earlier one found, since a release that
+    was out stays out, and isn't repeated until an answer would have gone stale.
+    """
 
     current = time.time() if now is None else now
     path = release_cache_path() if cache_path is None else cache_path
+    cached = _NOTHING_CACHED if path is None else _read_cache(path, now=current)
+    if cached.fresh:
+        return cached.latest
+    answer = (fetch_latest_release if fetch is None else fetch)(cached.etag)
+    if answer is None:
+        answer = ReleaseAnswer(latest=None, etag=cached.etag)
+    latest = cached.latest if answer.latest is None else answer.latest
     if path is not None:
-        cached, latest = _read_cache(path, now=current)
-        if cached:
-            return latest
-    latest = fetch_latest_release() if fetch is None else fetch()
-    if path is not None:
-        _write_cache(path, now=current, latest=latest)
+        _write_json(
+            path,
+            {
+                "checked_at": current,
+                "latest": latest,
+                "etag": answer.etag,
+                "max_age_s": answer.max_age_s,
+            },
+        )
     return latest
 
 
 def newer_release(
     installed: str,
     *,
-    fetch: Callable[[], str | None] | None = None,
+    fetch: Callable[[str | None], ReleaseAnswer | None] | None = None,
     cache_path: Path | None = None,
     now: float | None = None,
     environ: Mapping[str, str] = os.environ,
@@ -540,24 +613,63 @@ def notice_cache_path() -> Path | None:
     return None if path is None else path.with_name(_NOTICE_FILENAME)
 
 
-def _notified_since(path: Path, *, now: float) -> bool:
+def notice_session(environ: Mapping[str, str] = os.environ, *, stream: TextIO | None = None) -> str:
+    """Name the session a command runs in, so each one is told of a release itself.
+
+    A coding agent's own session id decides, all of them where one agent runs
+    another. Without one it is the terminal session on a terminal, and otherwise the
+    working directory. The name is a digest: no session id or path is stored.
+    """
+
+    parts = [
+        f"{variable}={value}"
+        for variable in _AGENT_SESSION_VARIABLES
+        if (value := environ.get(variable, "").strip())
+    ]
+    if not parts and hasattr(os, "getsid") and _is_terminal(stream):
+        with contextlib.suppress(OSError):
+            parts = [f"terminal={os.getsid(0)}"]
+    if not parts:
+        try:
+            parts = [f"directory={os.getcwd()}"]
+        except OSError:
+            parts = ["directory="]
+    return hashlib.sha256("\n".join(parts).encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def _recent_notices(path: Path, *, now: float) -> dict[str, dict[str, object]]:
+    """The notices shown in the last day, by session; older ones no longer count."""
+
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
-        return False
-    notified_at = document.get("notified_at") if isinstance(document, dict) else None
-    if not isinstance(notified_at, int | float) or isinstance(notified_at, bool):
-        return False
-    return 0 <= now - notified_at < _CACHE_TTL_S
+        return {}
+    sessions = document.get("sessions") if isinstance(document, dict) else None
+    if not isinstance(sessions, dict):
+        return {}
+    recent: dict[str, dict[str, object]] = {}
+    for session, notice in sessions.items():
+        notified_at = notice.get("notified_at") if isinstance(notice, dict) else None
+        if not isinstance(notified_at, int | float) or isinstance(notified_at, bool):
+            continue
+        if 0 <= now - notified_at < _NOTICE_INTERVAL_S:
+            recent[session] = notice
+    return recent
 
 
-def claim_daily_notice(path: Path, *, latest: str, now: float | None = None) -> bool:
-    """Record that a notice is shown now, unless one was shown in the last day.
+def _notified(recent: Mapping[str, dict[str, object]], *, session: str, latest: str) -> bool:
+    notice = recent.get(session)
+    return notice is not None and notice.get("latest") == latest
+
+
+def claim_notice(path: Path, *, session: str, latest: str, now: float | None = None) -> bool:
+    """Record that ``session`` is told of ``latest`` now, unless it was in the last day.
 
     Only one process wins a claim: concurrent commands take an exclusive lock
     file, and a command that can't take it, read the record or write it shows
-    nothing. The claim's time is read once the lock is held, so a command whose
-    lookup finished later can't record an earlier time than the last winner.
+    nothing, which leaves the notice to its session's next command. The claim's
+    time is read once the lock is held, so a command whose lookup finished later
+    can't record an earlier time than the last winner.
     """
 
     lock = path.with_name(f"{path.name}.lock")
@@ -576,9 +688,11 @@ def claim_daily_notice(path: Path, *, latest: str, now: float | None = None) -> 
     try:
         os.close(descriptor)
         claimed_at = time.time() if now is None else now
-        if _notified_since(path, now=claimed_at):
+        recent = _recent_notices(path, now=claimed_at)
+        if _notified(recent, session=session, latest=latest):
             return False
-        return _write_json(path, {"notified_at": claimed_at, "latest": latest})
+        recent[session] = {"notified_at": claimed_at, "latest": latest}
+        return _write_json(path, {"sessions": recent})
     finally:
         with contextlib.suppress(OSError):
             lock.unlink(missing_ok=True)
@@ -591,7 +705,7 @@ def print_newer_release_notice(
     environ: Mapping[str, str] = os.environ,
     output: OutputKind | None = None,
 ) -> bool:
-    """Tell a person or an agent, once a day, that a newer Cayu release exists.
+    """Tell a person or an agent, once a day in each session, of a newer Cayu release.
 
     Prints on ``stream`` (stderr by default), never stdout, whether or not it is a
     terminal, so an agent or script running the CLI without one is told too. A text
@@ -628,14 +742,20 @@ def print_newer_release_notice(
         if found == "source":
             return False
         path = notice_cache_path()
-        if path is None or _notified_since(path, now=time.time()):
+        if path is None:
             return False
         if not _writable_directory(path.parent):
-            # Neither the daily answer nor the claim could be kept, so asking PyPI
+            # Neither the answer nor the claim could be kept, so asking PyPI
             # would cost every command a lookup and could never show a notice.
             return False
         newer = newer_release(installed_release(), environ=environ)
-        if newer is None or not claim_daily_notice(path, latest=newer.latest):
+        if newer is None:
+            return False
+        session = notice_session(environ, stream=target)
+        recent = _recent_notices(path, now=time.time())
+        if _notified(recent, session=session, latest=newer.latest):
+            return False
+        if not claim_notice(path, session=session, latest=newer.latest):
             return False
         if sys.stdout is not None:
             sys.stdout.flush()

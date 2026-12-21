@@ -30,7 +30,7 @@ def _run_version(args: argparse.Namespace) -> int:
     method = install_method()
     newer = None
     if method != "source":
-        # The same day-old cache the notice uses, or one bounded PyPI request; any
+        # The same cached answer the notice uses, or one bounded PyPI request; any
         # failure reads as "not known" and never fails the command.
         try:
             newer = newer_release(installed)
@@ -356,7 +356,7 @@ def _newer_release_notice(arguments: list[str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run one `cayu` command, then mention a newer release on stderr at most once a day."""
+    """Run one `cayu` command, then mention a newer release on stderr once a day per session."""
 
     arguments = sys.argv[1:] if argv is None else argv
     from cayu.cli._output import forget_output_kind

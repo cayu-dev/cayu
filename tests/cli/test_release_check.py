@@ -29,10 +29,10 @@ def pypi(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
 
     state: dict[str, object] = {"latest": "0.14.0", "fetches": 0}
 
-    def fetch() -> str | None:
+    def fetch(etag: str | None) -> release_check.ReleaseAnswer | None:
         state["fetches"] = int(state["fetches"]) + 1
         latest = state["latest"]
-        return latest if isinstance(latest, str) else None
+        return release_check.ReleaseAnswer(latest) if isinstance(latest, str) else None
 
     monkeypatch.delenv(release_check.NO_VERSION_CHECK_VARIABLE, raising=False)
     monkeypatch.setattr(release_check, "fetch_latest_release", fetch)
@@ -66,44 +66,75 @@ def test_only_final_releases_count_as_newer(latest: str, installed: str, newer: 
     assert release_check.is_newer_release(latest, installed) is newer
 
 
-def test_latest_release_asks_pypi_at_most_once_a_day(tmp_path: Path) -> None:
+def test_an_answer_is_reused_for_as_long_as_pypi_says(tmp_path: Path) -> None:
     cache = tmp_path / "cayu" / "release-check.json"
-    calls: list[str] = []
+    asked: list[str | None] = []
+    answers = [
+        release_check.ReleaseAnswer("0.14.0", etag='"a"', max_age_s=600),
+        release_check.ReleaseAnswer(None, etag='"a"', max_age_s=60),
+        release_check.ReleaseAnswer("0.15.0", etag='"b"', max_age_s=600),
+    ]
 
-    def fetch() -> str | None:
-        calls.append("fetch")
-        return "0.14.0"
+    def fetch(etag: str | None) -> release_check.ReleaseAnswer | None:
+        asked.append(etag)
+        return answers[len(asked) - 1]
 
-    assert release_check.latest_release(fetch=fetch, cache_path=cache, now=1000.0) == "0.14.0"
-    assert release_check.latest_release(fetch=fetch, cache_path=cache, now=1000.0 + 3600) == (
-        "0.14.0"
-    )
-    assert calls == ["fetch"]
-    assert json.loads(cache.read_text()) == {"checked_at": 1000.0, "latest": "0.14.0"}
+    def latest(now: float) -> str | None:
+        return release_check.latest_release(fetch=fetch, cache_path=cache, now=now)
 
-    release_check.latest_release(fetch=fetch, cache_path=cache, now=1000.0 + 24 * 3600)
-    assert calls == ["fetch", "fetch"]
+    assert latest(1000.0) == "0.14.0"
+    assert latest(1599.0) == "0.14.0"
+    assert asked == [None]
+    # Asked again with the answer's ETag; "not modified" keeps the release, freshly dated.
+    assert latest(1600.0) == "0.14.0"
+    assert latest(1659.0) == "0.14.0"
+    assert asked == [None, '"a"']
+    # A release that came out since is known as soon as the answer goes stale.
+    assert latest(1660.0) == "0.15.0"
+    assert asked == [None, '"a"', '"a"']
 
 
-def test_failed_check_is_cached_and_a_bad_cache_is_ignored(tmp_path: Path) -> None:
+def test_a_failed_check_is_not_repeated_at_once_and_keeps_what_was_known(tmp_path: Path) -> None:
     cache = tmp_path / "release-check.json"
-    calls: list[str] = []
+    fresh = release_check._PYPI_MAX_AGE_S
+    asked: list[str | None] = []
 
-    def failing() -> str | None:
-        calls.append("fetch")
+    def failing(etag: str | None) -> release_check.ReleaseAnswer | None:
+        asked.append(etag)
         return None
 
-    assert release_check.latest_release(fetch=failing, cache_path=cache, now=50.0) is None
-    assert release_check.latest_release(fetch=failing, cache_path=cache, now=60.0) is None
-    assert calls == ["fetch"]
+    def latest(now: float) -> str | None:
+        return release_check.latest_release(fetch=failing, cache_path=cache, now=now)
 
-    cache.write_text("{not json")
-    assert release_check.latest_release(fetch=lambda: "0.14.0", cache_path=cache, now=70.0) == (
-        "0.14.0"
-    )
-    # A cache stamped in the future (clock moved back) is stale.
-    cache.write_text(json.dumps({"checked_at": 10_000.0, "latest": "0.1.0"}))
-    assert release_check.latest_release(fetch=lambda: "0.14.0", cache_path=cache, now=80.0) == (
+    assert latest(50.0) is None
+    assert latest(60.0) is None
+    assert asked == [None]
+
+    known = release_check.ReleaseAnswer("0.14.0", etag='"a"')
+    release_check.latest_release(fetch=lambda _: known, cache_path=cache, now=50.0 + fresh)
+    assert latest(50.0 + 2 * fresh) == "0.14.0"
+    assert latest(60.0 + 2 * fresh) == "0.14.0"
+    # The ETag outlives the failure too, so the next lookup can stay an empty reply.
+    assert latest(50.0 + 3 * fresh) == "0.14.0"
+    assert asked == [None, '"a"', '"a"']
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        "{not json",
+        # Stamped in the future: the clock moved back.
+        json.dumps({"checked_at": 10_000.0, "latest": "0.1.0", "max_age_s": 900}),
+        # Written before answers recorded how long they stay fresh.
+        json.dumps({"checked_at": 60.0, "latest": "0.1.0"}),
+        json.dumps({"checked_at": 60.0, "latest": 14, "max_age_s": 900}),
+    ],
+)
+def test_a_cache_that_cannot_be_trusted_is_asked_again(tmp_path: Path, document: str) -> None:
+    cache = tmp_path / "release-check.json"
+    cache.write_text(document)
+    answer = release_check.ReleaseAnswer("0.14.0")
+    assert release_check.latest_release(fetch=lambda _: answer, cache_path=cache, now=80.0) == (
         "0.14.0"
     )
 
@@ -112,13 +143,13 @@ def test_unwritable_cache_still_answers(tmp_path: Path) -> None:
     blocker = tmp_path / "file"
     blocker.write_text("")
     cache = blocker / "cayu" / "release-check.json"
-    assert release_check.latest_release(fetch=lambda: "0.14.0", cache_path=cache, now=1.0) == (
-        "0.14.0"
-    )
+    assert release_check.latest_release(
+        fetch=lambda _: release_check.ReleaseAnswer("0.14.0"), cache_path=cache, now=1.0
+    ) == ("0.14.0")
 
 
 def test_opt_out_variable_skips_the_check(tmp_path: Path) -> None:
-    def fetch() -> str | None:
+    def fetch(etag: str | None) -> release_check.ReleaseAnswer | None:
         raise AssertionError("the opted-out check must not fetch")
 
     assert (
@@ -132,7 +163,7 @@ def test_opt_out_variable_skips_the_check(tmp_path: Path) -> None:
     )
     assert release_check.newer_release(
         "0.8.1",
-        fetch=lambda: "0.14.0",
+        fetch=lambda _: release_check.ReleaseAnswer("0.14.0"),
         cache_path=tmp_path / "cache.json",
         environ={release_check.NO_VERSION_CHECK_VARIABLE: "0"},
     ) == release_check.NewerRelease(installed="0.8.1", latest="0.14.0")
@@ -145,13 +176,50 @@ def test_fetch_reads_pypi_latest_with_a_short_timeout(monkeypatch: pytest.Monkey
     def stream(method: str, url: str, **kwargs: object):
         seen.update(url=url, **kwargs)
         yield httpx.Response(
-            200, json={"info": {"version": "0.14.0"}}, request=httpx.Request("GET", url)
+            200,
+            json={"info": {"version": "0.14.0"}},
+            headers={"ETag": '"a"', "Cache-Control": "max-age=600, public"},
+            request=httpx.Request("GET", url),
         )
 
     monkeypatch.setattr(httpx, "stream", stream)
-    assert _fetch_latest_release() == "0.14.0"
+    assert _fetch_latest_release() == release_check.ReleaseAnswer(
+        "0.14.0", etag='"a"', max_age_s=600
+    )
+    assert "If-None-Match" not in seen["headers"]
     assert seen["url"] == "https://pypi.org/pypi/cayu/json"
     assert seen["timeout"] == 2.0
+
+
+@pytest.mark.parametrize(
+    ("headers", "fresh_for"),
+    [
+        ({"Cache-Control": "max-age=600", "Age": "540"}, 60),
+        ({"Cache-Control": "max-age=600", "Age": "700"}, 0),
+        ({"Cache-Control": "max-age=600", "Age": "soon"}, 600),
+        ({"Cache-Control": "public"}, release_check._PYPI_MAX_AGE_S),
+        ({}, release_check._PYPI_MAX_AGE_S),
+    ],
+)
+def test_an_answer_a_proxy_held_is_fresh_for_what_is_left(
+    headers: dict[str, str], fresh_for: int
+) -> None:
+    assert release_check._max_age(httpx.Headers(headers)) == fresh_for
+
+
+def test_fetch_asks_whether_the_known_answer_still_holds(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    @contextmanager
+    def stream(method: str, url: str, **kwargs: object):
+        seen.update(kwargs)
+        yield httpx.Response(304, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    assert _fetch_latest_release('"a"') == release_check.ReleaseAnswer(
+        None, etag='"a"', max_age_s=release_check._PYPI_MAX_AGE_S
+    )
+    assert seen["headers"]["If-None-Match"] == '"a"'
 
 
 @pytest.mark.parametrize(
@@ -394,7 +462,7 @@ def test_slow_drip_lookup_returns_within_total_budget(monkeypatch, tmp_path) -> 
         # A timed-out lookup is cached; another scaffold does not launch it again.
         assert (
             release_check.latest_release(
-                fetch=lambda: pytest.fail("cache missed"), cache_path=cache
+                fetch=lambda _: pytest.fail("cache missed"), cache_path=cache
             )
             is None
         )

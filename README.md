@@ -172,7 +172,7 @@ asks before continuing; otherwise it warns on stderr and continues, and `--json`
 adds a `newer_release` field.
 
 Every other `cayu` command, `cayu cloud` included, prints one line on stderr after
-its output when a newer release exists, at most once a day, for example
+its output when a newer release exists, once a day in each session, for example
 `cayu 0.20.0 is available; you're running 0.16.1.`, followed by how to update for
 the way Cayu is installed: in a project that depends on Cayu, allow the release in
 `pyproject.toml` if its requirement excludes it (the pin stays yours to move), then
@@ -194,8 +194,14 @@ command's default: JSON (`cayu session list`, most `cayu cloud` commands) gets t
 `cayu_notice` line, a stream of JSON Lines (`cayu knowledge export`) gets nothing,
 and text gets the sentence.
 
-The check waits at most about two seconds, asks PyPI at most once a day, and stays
-silent when PyPI is unreachable. Set `CAYU_NO_VERSION_CHECK=1` to turn it off.
+A session is a coding agent's (Claude Code, Codex or Antigravity, by the session id it
+sets), otherwise the terminal, otherwise the working directory. Each one is told, so
+one agent seeing the notice doesn't hide it from the others, and a release that comes
+out later is announced again.
+
+The check waits at most about two seconds, reuses PyPI's answer for as long as PyPI
+says it is fresh (15 minutes). When PyPI is unreachable it goes by the last release it
+saw, and stays silent if it never saw one. Set `CAYU_NO_VERSION_CHECK=1` to turn it off.
 
 For a portable operator snapshot that performs no agent, tool, recovery, repair,
 or live-provider work, run `cayu doctor --bundle cayu-support.zip`. The

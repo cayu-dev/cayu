@@ -18,11 +18,13 @@ and prints the `uvx --from 'cayu==X.Y.Z' cayu new ...` command that scaffolds wi
 it. Attached to a terminal, it asks `Continue with <installed> anyway? [y/N]` and
 stops by default. Without a terminal it warns on stderr and continues; `--json`
 output then includes `newer_release` with `installed`, `latest` and `command`.
-The check runs at most once a day, gives up after about two seconds, and is
-silent when PyPI is unreachable. `CAYU_NO_VERSION_CHECK=1` turns it off.
+The check reuses PyPI's answer for as long as PyPI says it is fresh (15 minutes),
+and gives up after about two seconds. When PyPI is unreachable it goes by the last
+release it saw, and is silent if it never saw one.
+`CAYU_NO_VERSION_CHECK=1` turns it off.
 
 Other `cayu` commands print `cayu X.Y.Z is available; you're running A.B.C.` on
-stderr after their output, at most once a day, with the update command for the
+stderr after their output, once a day in each session, with the update command for the
 install: in a uv project that depends on Cayu, allow the release in
 `pyproject.toml` if its requirement excludes it (a scaffolded project pins an
 exact version), then `uv lock --upgrade-package cayu` and `uv sync`;
@@ -33,12 +35,15 @@ the notice as one line on stderr instead, `{"cayu_notice": {"kind": "newer_relea
 "installed", "latest", "install_method", "message", "upgrade"}}`, whether or not
 stderr is a terminal, so an agent or script driving the CLI is told too; stdout is
 unchanged. `cayu version --json` always reports `newer_release` (or `null`) from
-the same daily check. The notice is skipped for a stream of records (`--jsonl`,
+the same check. The notice is skipped for a stream of records (`--jsonl`,
 `--format jsonl`), when `CI` is set,
 and with `CAYU_NO_VERSION_CHECK=1`.
 Text output gets the notice whether or not stderr is a terminal, so an agent or
 script running the CLI without one is told too; a script that treats any stderr
 output as a failure sets `CAYU_NO_VERSION_CHECK=1`.
+A session is a coding agent's (Claude Code, Codex or Antigravity, by the session id
+it sets), otherwise the terminal, otherwise the working directory. A release that
+comes out later is announced again.
 `cayu serve` and `cayu worker` never print it and don't ask PyPI: they are the
 deployed application's own processes, their output goes to logs, and the
 project's lock fixes their release.

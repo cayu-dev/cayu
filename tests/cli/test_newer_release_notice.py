@@ -36,14 +36,16 @@ def pypi(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, object]:
 
     state: dict[str, object] = {"latest": "0.14.0", "fetches": 0, "now": 1_000_000.0}
 
-    def fetch() -> str | None:
+    def fetch(etag: str | None) -> release_check.ReleaseAnswer | None:
         state["fetches"] = int(state["fetches"]) + 1
         latest = state["latest"]
-        return latest if isinstance(latest, str) else None
+        return release_check.ReleaseAnswer(latest) if isinstance(latest, str) else None
 
     cache = tmp_path / "cache" / "release-check.json"
     monkeypatch.delenv(release_check.NO_VERSION_CHECK_VARIABLE, raising=False)
     monkeypatch.delenv("CI", raising=False)
+    for variable in release_check._AGENT_SESSION_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
     monkeypatch.setattr(release_check, "fetch_latest_release", fetch)
     monkeypatch.setattr(release_check, "release_cache_path", lambda: cache)
     monkeypatch.setattr(release_check, "installed_release", lambda: "0.8.1")
@@ -74,22 +76,78 @@ def _stderr(state: dict[str, object]) -> str:
     return stream.getvalue()
 
 
-def test_notice_follows_the_command_once_per_cache_day(
+def test_notice_follows_the_command_once_a_day_in_one_session(
     pypi: dict[str, object], capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert _run(pypi, ["version"]) == 0
     assert _stderr(pypi) == f"{NOTICE}\nTo update, run `uv tool upgrade cayu`.\n"
     assert _run(pypi, ["version"]) == 0
+    assert pypi["fetches"] == 1
     pypi["now"] = float(pypi["now"]) + DAY - 1
     assert _run(pypi, ["version"]) == 0
     assert _stderr(pypi).count(NOTICE) == 1
-    assert pypi["fetches"] == 1
 
     pypi["now"] = float(pypi["now"]) + 1
     assert _run(pypi, ["version"]) == 0
     assert _stderr(pypi).count(NOTICE) == 2
-    assert pypi["fetches"] == 2
     assert "available" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("variable", release_check._AGENT_SESSION_VARIABLES)
+def test_every_agent_session_is_told(
+    pypi: dict[str, object], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, variable: str
+) -> None:
+    for told, session in enumerate(["session-one", "session-two", "session-three"], start=1):
+        monkeypatch.setenv(variable, session)
+        for _ in range(2):
+            assert _run(pypi, ["version"]) == 0
+        assert _stderr(pypi).count(NOTICE) == told
+    monkeypatch.setenv(variable, "session-one")
+    assert _run(pypi, ["version"]) == 0
+    assert _stderr(pypi).count(NOTICE) == 3
+    # Every session read the one cached answer, and none left its id behind.
+    assert pypi["fetches"] == 1
+    assert "session-one" not in (tmp_path / "cache" / "release-notices.json").read_text()
+
+
+def test_a_session_hears_of_a_release_that_comes_out_while_it_runs(
+    pypi: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "session-one")
+    assert _run(pypi, ["version"]) == 0
+    pypi["latest"] = "0.15.0"
+    pypi["now"] = float(pypi["now"]) + release_check._PYPI_MAX_AGE_S
+    for _ in range(2):
+        assert _run(pypi, ["version"]) == 0
+    assert _stderr(pypi).count("cayu 0.15.0 is available") == 1
+
+
+def test_a_session_without_an_id_is_its_terminal_or_its_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def session(
+        stream: io.StringIO, environ: dict[str, str], *, terminal: int = 7, directory: str = "a"
+    ) -> str:
+        (tmp_path / directory).mkdir(exist_ok=True)
+        monkeypatch.chdir(tmp_path / directory)
+        monkeypatch.setattr(os, "getsid", lambda pid: terminal, raising=False)
+        return release_check.notice_session(environ, stream=stream)
+
+    screen, pipe = _Terminal(), io.StringIO()
+    assert session(screen, {}) == session(screen, {}, directory="b")
+    assert session(screen, {}) != session(screen, {}, terminal=8)
+    # A harness may start each command in a session of its own, so off a terminal the
+    # process session says nothing and the directory decides.
+    assert session(pipe, {}) == session(pipe, {}, terminal=8)
+    assert session(pipe, {}) != session(pipe, {}, directory="b")
+    # An agent's id wins over both, and an agent run by another is a session of its own.
+    outer = {"CLAUDE_CODE_SESSION_ID": "one"}
+    assert session(pipe, outer) == session(screen, outer, terminal=8, directory="b")
+    assert session(pipe, outer) != session(pipe, {**outer, "CODEX_THREAD_ID": "two"})
+    monkeypatch.delattr(os, "getsid", raising=False)
+    assert release_check.notice_session({}, stream=screen) == release_check.notice_session(
+        {}, stream=pipe
+    )
 
 
 def test_notice_never_goes_to_stdout(
@@ -333,12 +391,12 @@ from cayu.cli import _release_check as release_check
 
 release_check.install_method = lambda: "uv-tool"
 release_check.notice_cache_path = lambda: SimpleNamespace(parent=None)
-release_check._notified_since = lambda path, now: False
+release_check._recent_notices = lambda path, now: {}
 release_check._writable_directory = lambda directory: True
 release_check.newer_release = lambda installed, environ: release_check.NewerRelease(
     installed="0.8.1", latest="0.14.0"
 )
-release_check.claim_daily_notice = lambda path, latest: True
+release_check.claim_notice = lambda path, session, latest: True
 print("output", flush=True)
 sys.stdin.readline()  # The reader closes stderr before this line arrives.
 printed = release_check.print_newer_release_notice(["task", "list"], environ={})
@@ -409,7 +467,7 @@ def test_offline_or_on_the_latest_release_is_silent_and_retried_tomorrow(
 def test_a_failing_lookup_never_breaks_the_command(
     pypi: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def broken() -> str | None:
+    def broken(etag: str | None) -> release_check.ReleaseAnswer | None:
         raise RuntimeError("boom")
 
     monkeypatch.setattr(release_check, "fetch_latest_release", broken)
@@ -504,7 +562,7 @@ def test_version_json_always_reports_a_newer_release(
         assert document["schema_version"] == "1"
         assert document["install_method"] == "uv-tool"
         assert document["newer_release"]["latest"] == "0.14.0"
-    # Both answers came from one lookup and the daily cache, and nothing went to stderr.
+    # Both answers came from one lookup and the cached answer, and nothing went to stderr.
     assert pypi["fetches"] == 1
     assert _stderr(pypi) == ""
 
@@ -520,7 +578,7 @@ def test_version_json_on_the_latest_release_says_none(
 def test_version_json_never_fails_on_a_broken_lookup(
     pypi: dict[str, object], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def broken() -> str | None:
+    def broken(etag: str | None) -> release_check.ReleaseAnswer | None:
         raise RuntimeError("boom")
 
     monkeypatch.setattr(release_check, "fetch_latest_release", broken)
@@ -570,7 +628,7 @@ def test_a_source_checkout_does_not_ask_pypi(
 
 
 def test_another_command_holding_the_claim_wins(pypi: dict[str, object], tmp_path: Path) -> None:
-    lock = tmp_path / "cache" / "release-notice.json.lock"
+    lock = tmp_path / "cache" / "release-notices.json.lock"
     lock.parent.mkdir(parents=True)
     lock.touch()
     assert _run(pypi, ["version"]) == 0
@@ -581,7 +639,7 @@ def test_another_command_holding_the_claim_wins(pypi: dict[str, object], tmp_pat
 def test_a_stale_claim_is_cleared_for_the_next_command(
     pypi: dict[str, object], tmp_path: Path
 ) -> None:
-    lock = tmp_path / "cache" / "release-notice.json.lock"
+    lock = tmp_path / "cache" / "release-notices.json.lock"
     lock.parent.mkdir(parents=True)
     lock.touch()
     os.utime(lock, (0, 0))
@@ -593,14 +651,14 @@ def test_a_stale_claim_is_cleared_for_the_next_command(
 
 
 def test_racing_commands_win_one_claim(tmp_path: Path) -> None:
-    path = tmp_path / "release-notice.json"
+    path = tmp_path / "release-notices.json"
     racers = 16
     barrier = threading.Barrier(racers)
     won: list[bool] = []
 
     def claim() -> None:
         barrier.wait()
-        won.append(release_check.claim_daily_notice(path, latest="0.14.0", now=100.0))
+        won.append(release_check.claim_notice(path, session="s", latest="0.14.0", now=100.0))
 
     threads = [threading.Thread(target=claim) for _ in range(racers)]
     for thread in threads:
@@ -608,17 +666,26 @@ def test_racing_commands_win_one_claim(tmp_path: Path) -> None:
     for thread in threads:
         thread.join()
     assert won.count(True) == 1
-    assert not path.with_name("release-notice.json.lock").exists()
+    assert not path.with_name("release-notices.json.lock").exists()
 
 
-def test_a_claim_is_won_once_per_day(tmp_path: Path) -> None:
-    path = tmp_path / "release-notice.json"
-    assert release_check.claim_daily_notice(path, now=100.0, latest="0.14.0") is True
-    assert release_check.claim_daily_notice(path, now=100.0 + DAY - 1, latest="0.15.0") is False
-    assert release_check.claim_daily_notice(path, now=100.0 + DAY, latest="0.15.0") is True
+def test_a_claim_is_won_once_a_day_for_each_session_and_release(tmp_path: Path) -> None:
+    path = tmp_path / "release-notices.json"
+
+    def claim(session: str, latest: str, now: float) -> bool:
+        return release_check.claim_notice(path, session=session, latest=latest, now=now)
+
+    assert claim("one", "0.14.0", 100.0) is True
+    assert claim("two", "0.14.0", 200.0) is True
+    assert claim("one", "0.14.0", 100.0 + DAY - 1) is False
+    assert claim("one", "0.15.0", 100.0 + DAY - 1) is True
+    assert claim("two", "0.14.0", 200.0 + DAY) is True
+    # A notice older than a day is dropped, so the record doesn't grow with old sessions.
+    assert claim("three", "0.15.0", 300.0 + 2 * DAY) is True
+    assert list(json.loads(path.read_text())["sessions"]) == ["three"]
     path.write_text("not json")
-    assert release_check.claim_daily_notice(path, now=200.0, latest="0.15.0") is True
-    assert not path.with_name("release-notice.json.lock").exists()
+    assert claim("three", "0.15.0", 400.0 + 2 * DAY) is True
+    assert not path.with_name("release-notices.json.lock").exists()
 
 
 def test_an_unwritable_cache_shows_nothing(
@@ -760,9 +827,9 @@ def test_a_claim_reads_the_clock_once_it_holds_the_lock(
 ) -> None:
     # A command whose lookup started first but finished last must not record an
     # earlier time than the command that already showed the notice.
-    path = tmp_path / "release-notice.json"
+    path = tmp_path / "release-notices.json"
     clock = [100.1]
     monkeypatch.setattr(release_check, "time", SimpleNamespace(time=lambda: clock[0]))
-    assert release_check.claim_daily_notice(path, latest="0.14.0") is True
+    assert release_check.claim_notice(path, session="s", latest="0.14.0") is True
     clock[0] = 100.2
-    assert release_check.claim_daily_notice(path, latest="0.14.0") is False
+    assert release_check.claim_notice(path, session="s", latest="0.14.0") is False
