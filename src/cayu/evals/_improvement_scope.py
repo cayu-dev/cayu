@@ -44,16 +44,18 @@ def _imports(path: Path, package: str) -> Iterator[str]:
                 for item in node.names:
                     if item.name == "import_module" and module == "importlib":
                         raise ValueError("dynamic imports")
-                    if item.name != "*":
-                        # from package import name may load a submodule.
-                        yield f"{module}.{item.name}"
+                    if item.name == "*":
+                        # A package can choose more submodules at import time via __all__.
+                        raise ValueError("wildcard imports")
+                    # from package import name may load a submodule.
+                    yield f"{module}.{item.name}"
             elif (isinstance(node, ast.Name) and node.id == "__import__") or (
                 isinstance(node, ast.Attribute) and node.attr in {"import_module", "__import__"}
             ):
                 raise ValueError("dynamic imports")
     except (ImportError, OSError, SyntaxError, ValueError, RecursionError) as exc:
         raise ProjectImprovementError(
-            f"Cannot determine scorer imports in {path.name}. Use static imports in Python source."
+            f"Cannot determine scorer imports in {path.name}. Use explicit, static imports in Python source."
         ) from exc
 
 

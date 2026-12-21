@@ -923,7 +923,13 @@ def test_explicit_scope_reserves_the_scorer_import_graph_and_owner_exclusions(
 
 @pytest.mark.parametrize(
     "source",
-    ["import importlib\nimportlib.import_module('extra')", "from ... import helper", "bad syntax"],
+    [
+        "import importlib\nimportlib.import_module('extra')",
+        "from ... import helper",
+        "from grades import *",
+        "from . import *",
+        "bad syntax",
+    ],
 )
 def test_unverifiable_scorer_blocks_an_explicit_scope(tmp_path: Path, source: str) -> None:
     root = _scored_project(tmp_path)
