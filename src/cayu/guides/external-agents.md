@@ -593,7 +593,10 @@ adapter = ClaudeAgentAdapter(model=None, launch=launch, raw_events=True)
 The secrets Cayu knows (the app's redactor, the launcher's and the gateway's) are scrubbed
 from each raw event, also where they are escaped inside JSON text. A credential only the
 CLI knows, such as its own login, is not known to Cayu, and neither is a secret a model
-spells out in pieces across separate events. Everything else is stored: commands, file contents, tool arguments and results, including those of native
+spells out in pieces across separate events.
+A login given to `runner_agent_launch` as `guest_secret_env` or `guest_secret_files` is
+known, and is scrubbed like the others.
+Everything else is stored: commands, file contents, tool arguments and results, including those of native
 Cayu tools, without the tool's publication contract. Leave the option off when a tool's
 arguments are private.
 
@@ -640,8 +643,10 @@ path, plus the tools needed by the workload. Do not mount a host home, Docker
 socket, credentials or shared repository mirrors. The launcher's environment is
 explicit, and both adapters blank inherited host variables. The Docker and runner
 launchers refuse guest API keys and subscription tokens; `local_agent_launch`
-accepts them, because there is no guest boundary to keep them behind. A custom
-sandbox launcher must provide the same isolation
+accepts them, because there is no guest boundary to keep them behind.
+`runner_agent_launch` takes a CLI's own login by reference instead; see
+[The CLI's own login in a runner](#the-clis-own-login-in-a-runner).
+A custom sandbox launcher must provide the same isolation
 and process-tree cleanup contract through `ExternalAgentLaunch.close`.
 
 The gateway forwards only configured paths and models, refuses redirects, adds
@@ -737,6 +742,65 @@ async def launch(context):
 
 adapter = ClaudeAgentAdapter(model=model, launch=launch)
 ```
+
+### The CLI's own login in a runner
+
+Where the CLI should run on its own login (a Claude subscription token, a Codex
+ChatGPT sign-in) rather than through the gateway, give `runner_agent_launch` the
+login by reference. `environment` still refuses model credentials, so a login never
+travels in a task's input or a launch's plain settings:
+
+- `guest_secret_env` maps a guest variable, such as `CLAUDE_CODE_OAUTH_TOKEN`, to a
+  `SecretRef` or to a host file `Path` holding the value. A line ending after the
+  value is dropped.
+- `guest_secret_files` maps a path under the guest's `HOME`, such as
+  `.codex/auth.json`, to a `SecretRef` or a host file `Path`. The first start writes
+  the file, readable only by its owner; later starts of the same launch keep it, because
+  the CLI may have refreshed the login there.
+- `secret_resolver` (a `Vault`) resolves the `SecretRef`s.
+
+A launch with a login gets a guest `HOME` of its own, so another launch in the same
+runner can't run on its account, and setting `HOME` with a login is refused. Closing the
+launch removes that directory. If the runner can't run the removal, a warning is logged,
+and the login stays there until the runner is destroyed. A login the CLI refreshed goes
+with the directory: the next launch starts from your reference again. A runner that
+passes environment values as command arguments (`LaunchedRunner`) is refused, since other
+processes can read those.
+
+The values are resolved when the launch starts and reach only the guest's processes,
+never the SDK's host environment. Each value is a protected secret, and so is each
+string under a key naming a key, token or authorization in a JSON login file, so the
+recorder scrubs them from every event, raw ones included. A login file that isn't JSON
+is protected only as a whole, so a token quoted from inside it is not recognized. A value the CLI makes from
+its login later, such as a refreshed token, is not known to Cayu. A login is its
+holder's: use one only as the provider's terms allow for that account.
+
+```python
+from pathlib import Path
+
+from cayu.vaults import SecretRef
+
+async with runner_agent_launch(
+    runner=runner,
+    cli="/usr/local/bin/claude",
+    environment={},
+    guest_secret_env={"CLAUDE_CODE_OAUTH_TOKEN": SecretRef(name="claude-login")},
+    secret_resolver=vault,
+    timeout_s=timeout_s,
+) as prepared:
+    ...
+
+# Codex keeps its ChatGPT sign-in in a file.
+runner_agent_launch(
+    runner=runner,
+    cli="/usr/local/bin/codex",
+    environment={},
+    guest_secret_files={".codex/auth.json": Path("/run/secrets/codex-auth.json")},
+)
+```
+
+The CLI then reaches its provider over the runner's own egress, which must allow
+the provider's hosts.
 
 ### Model access from a runner
 

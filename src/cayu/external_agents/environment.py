@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
+import math
 import os
 import re
 import secrets
@@ -19,11 +21,19 @@ from typing import Any, TypeVar
 from uuid import uuid4
 
 from cayu._task_wait import await_shielded_task_outcome, restore_task_cancellation_requests
+from cayu.external_agents._guest_login import (
+    CREDENTIAL_WORDS,
+    LoginSource,
+    resolve_guest_login,
+    validate_guest_login,
+)
 from cayu.external_agents.base import ExternalAgentLaunch
 from cayu.runners.base import ExecCommand, Runner, RunnerInteractiveProcess, RunnerPortForward
 from cayu.runners.docker import DockerRunner
+from cayu.vaults.base import SecretResolver
 
 _T = TypeVar("_T")
+_LOGGER = logging.getLogger(__name__)
 
 
 async def join_cleanup(operation: Awaitable[_T]) -> _T | None:
@@ -67,7 +77,7 @@ def _guest_secret_values(environment: Mapping[str, str]) -> tuple[str, ...]:
     return tuple(
         value
         for key, value in environment.items()
-        if any(word in key.upper() for word in ("KEY", "TOKEN", "AUTHORIZATION"))
+        if any(word in key.upper() for word in CREDENTIAL_WORDS)
     )
 
 
@@ -189,7 +199,7 @@ _GUEST_HOME = "/tmp/cayu-agent"
 # environment's HOME (a brokered sandbox refuses it).
 _GUEST_ENTRY = (
     'HOME=$1 && export HOME && mkdir -p -- "$HOME" "$2" '
-    '&& { [ -e "$3" ] || ln -s -- "$PWD" "$3"; } && shift 3 && exec "$@"'
+    '&& { [ -e "$3" ] || ln -s -- "$PWD" "$3"; } && shift 3 && '
 )
 _MAX_SHIM_FRAME_BYTES = 4 * 1024 * 1024
 _SHIM_HELLO_TIMEOUT_SECONDS = 30.0
@@ -285,6 +295,9 @@ async def runner_agent_launch(
     max_processes: int = 4,
     mcp_servers: Mapping[str, Any] | None = None,
     codex_config_overrides: tuple[str, ...] = (),
+    guest_secret_env: Mapping[str, LoginSource] | None = None,
+    guest_secret_files: Mapping[str, LoginSource] | None = None,
+    secret_resolver: SecretResolver | None = None,
 ) -> AsyncIterator[ExternalAgentLaunch]:
     """Run the CLI inside any runner that can open interactive processes.
 
@@ -305,19 +318,48 @@ async def runner_agent_launch(
     ``mcp_servers`` (Claude) and ``codex_config_overrides`` (Codex) carry
     per-run settings that name guest addresses, such as a gateway reached
     through ``runner_port_forward``.
+
+    ``guest_secret_env`` and ``guest_secret_files`` give the CLI its own login
+    (a subscription token, or a login file such as Codex's ``.codex/auth.json``,
+    named relative to the guest's ``HOME``) by reference: a ``SecretRef``
+    resolved through ``secret_resolver``, or a host file ``Path``. Only these may
+    carry model credentials. They are resolved when the launch starts, reach
+    only the guest's processes, and are redacted from everything recorded. The
+    launch gets a guest ``HOME`` of its own, which its processes share, so a
+    login the CLI refreshes is kept between them; ``close`` removes it.
     """
     if not Path(cli).is_absolute():
         raise ValueError("The guest CLI path must be absolute.")
     guest_environment = _validated_guest_environment(environment)
+    login_env = dict(guest_secret_env or {})
+    login_files = dict(guest_secret_files or {})
+    validate_guest_login(guest_environment, login_env, login_files, secret_resolver)
     guest_home = guest_environment.pop("HOME", _GUEST_HOME)
     if type(max_processes) is not int or max_processes < 1:
         raise ValueError("max_processes must be a positive integer.")
     capability = runner.interactive_process_capability()
     if capability is None:
         raise ValueError(_no_interactive_processes(runner))
+    if (login_env or login_files) and capability.environment_in_arguments:
+        raise ValueError(
+            "This runner passes environment values as command arguments, which would "
+            "expose a guest login; use the runner it wraps."
+        )
+    login = await resolve_guest_login(
+        login_env, login_files, secret_resolver, home_prefix=_GUEST_HOME
+    )
+    guest_home = login.home or guest_home
+    process_environment = {**guest_environment, **login.process_environment()}
+    entry = _GUEST_ENTRY + login.file_writes() + 'exec "$@"'
     protect_secret: Callable[[str], None] | None = None
     declared_secrets = tuple(
-        dict.fromkeys((*_guest_secret_values(guest_environment), *capability.secret_values))
+        dict.fromkeys(
+            (
+                *_guest_secret_values(guest_environment),
+                *login.secret_values,
+                *capability.secret_values,
+            )
+        )
     )
 
     def bind_secret_protector(protector: Callable[[str], None]) -> None:
@@ -328,6 +370,7 @@ async def runner_agent_launch(
     processes: set[RunnerInteractiveProcess] = set()
     connections: set[asyncio.Task[None]] = set()
     closing = False
+    login_home: str | None = None
 
     async def relay(process: RunnerInteractiveProcess, writer: asyncio.StreamWriter) -> None:
         while data := await process.read():
@@ -352,7 +395,33 @@ async def runner_agent_launch(
                 # channel. Relay that channel through its real exit status.
                 return
 
+    async def start_guest(
+        command: ExecCommand, *, env: Mapping[str, str], timeout_s: int | None
+    ) -> RunnerInteractiveProcess:
+        """Start a guest process; the launch's close owns it from here, however it started."""
+        try:
+            process = await capability.open_interactive_process(
+                command, cwd=cwd, env=dict(env), timeout_s=timeout_s
+            )
+        except BaseException as error:
+            # Read the handle from this very error: a caller's timeout replaces it.
+            retained = capability.failed_start_process(error)
+            if retained is not None:
+                processes.add(retained)
+                await stop_guest(retained)
+            raise
+        processes.add(process)
+        return process
+
+    async def stop_guest(process: RunnerInteractiveProcess) -> None:
+        """Stop a process early; an unconfirmed stop keeps it for the launch's close."""
+        if not closing:
+            with suppress(Exception):
+                await join_cleanup(process.close())
+                processes.discard(process)
+
     async def connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal login_home
         task = asyncio.current_task()
         assert task is not None
         connections.add(task)
@@ -371,11 +440,13 @@ async def runner_agent_launch(
                 or any(type(argument) is not str for argument in hello["argv"])
             ):
                 return
-            process = await capability.open_interactive_process(
+            # From here the guest may hold the login, even if this start fails.
+            login_home = login.home
+            process = await start_guest(
                 ExecCommand.process(
                     "/bin/sh",
                     "-c",
-                    _GUEST_ENTRY,
+                    entry,
                     "cayu-agent",
                     guest_home,
                     directory,
@@ -383,11 +454,9 @@ async def runner_agent_launch(
                     cli,
                     *hello["argv"],
                 ),
-                cwd=cwd,
-                env=guest_environment,
+                env=process_environment,
                 timeout_s=timeout_s,
             )
-            processes.add(process)
             for secret in process.secret_values:
                 if not secret:
                     continue
@@ -411,22 +480,53 @@ async def runner_agent_launch(
                     pending.cancel()
                 await asyncio.gather(output, source, return_exceptions=True)
         except BaseException as error:
-            if process is None:
-                process = capability.failed_start_process(error)
-                if process is not None:
-                    processes.add(process)
-            # Keep the original cancellation while retaining any failed start's
-            # cleanup handle. Other failures make the stand-in exit non-zero.
+            # Keep the original cancellation. Other failures make the stand-in
+            # exit non-zero.
             if not isinstance(error, Exception):
                 raise
         finally:
             connections.discard(task)
             writer.close()
-            if process is not None and not closing:
-                # An unconfirmed stop keeps the process for the launch's close.
-                with suppress(Exception):
-                    await join_cleanup(process.close())
-                    processes.discard(process)
+            if process is not None:
+                await stop_guest(process)
+
+    async def stop_processes() -> list[Exception]:
+        failures = []
+        for process in tuple(processes):
+            try:
+                await process.close()
+            except Exception as error:
+                failures.append(error)
+            else:
+                processes.discard(process)
+        return failures
+
+    async def remove_login_home() -> None:
+        """Take the login out of the borrowed runner once no guest process is left.
+
+        A runner that is already gone can't do it, and no later launch reads this
+        home, so a failure is logged and doesn't replace the run's outcome.
+        """
+        nonlocal login_home
+        if login_home is None:
+            return
+        try:
+            async with asyncio.timeout(_SHIM_HELLO_TIMEOUT_SECONDS):
+                process = await start_guest(
+                    ExecCommand.process("/bin/rm", "-rf", "--", login_home),
+                    env={},
+                    timeout_s=math.ceil(_SHIM_HELLO_TIMEOUT_SECONDS),
+                )
+                while await process.read():
+                    pass
+                if await process.wait() != 0:
+                    raise RuntimeError("The guest could not remove the login home.")
+            login_home = None
+        except Exception as error:
+            _LOGGER.warning(
+                "A guest login may remain in the runner until it is destroyed (%s).",
+                type(error).__name__,
+            )
 
     async def close() -> None:
         nonlocal closing
@@ -437,14 +537,10 @@ async def runner_agent_launch(
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
         await server.wait_closed()
-        failures = []
-        for process in tuple(processes):
-            try:
-                await process.close()
-            except Exception as error:
-                failures.append(error)
-            else:
-                processes.discard(process)
+        failures = await stop_processes()
+        if not failures:
+            await remove_login_home()
+            failures = await stop_processes()
         if failures:
             raise ExceptionGroup("External guest processes were not confirmed stopped.", failures)
 

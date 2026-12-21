@@ -4806,6 +4806,10 @@ class _EgressInteractiveProcessCapability(RunnerInteractiveProcessCapability):
             )
         )
 
+    @property
+    def environment_in_arguments(self) -> bool:
+        return self._inner.environment_in_arguments
+
     async def open_interactive_process(
         self,
         command: ExecCommand,

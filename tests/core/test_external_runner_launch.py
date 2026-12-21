@@ -5,25 +5,29 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import socket
 import struct
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from tests.runners.lambda_microvm_harness import ConformanceLambdaClient
 from tests.runners.test_aws_lambda_microvm_interactive import InteractiveTransport
 
+from cayu.egress.runtime import _EgressInteractiveProcessCapability
 from cayu.external_agents import ExternalCleanupIncomplete, runner_agent_launch
 from cayu.external_agents.environment import scrub_external_environment
 from cayu.runners import (
     ExecCommand,
     LambdaMicroVMRunner,
+    LaunchedRunner,
     LocalRunner,
     RunnerInteractiveProcess,
     RunnerInteractiveProcessCapability,
 )
+from cayu.vaults import SecretRef, StaticVault
 
 _ECHO = (
     "import os, sys\n"
@@ -463,3 +467,291 @@ def test_lost_interactive_start_keeps_launch_cleanup_retryable(tmp_path):
                 await transport.cancel_command(command_id=command_id)
 
     asyncio.run(scenario())
+
+
+_LOGIN_SCRIPT = (
+    "import json, os, stat, sys\n"
+    "path = os.path.join(os.environ['HOME'], '.cli', 'auth.json')\n"
+    "print(json.dumps({'token': os.environ.get('CLAUDE_CODE_OAUTH_TOKEN'),"
+    " 'file': open(path).read(), 'mode': stat.S_IMODE(os.stat(path).st_mode),"
+    " 'siblings': os.listdir(os.path.dirname(path)),"
+    " 'carriers': sorted(k for k in os.environ if k.startswith('CAYU_GUEST_FILE_'))}),"
+    " flush=True)\n"
+)
+
+
+def test_guest_login_reaches_only_the_guest_and_is_redacted(tmp_path: Path) -> None:
+    capability = _LocalCapability()
+    login_file = tmp_path / "auth.json"
+    login = {"auth_mode": "chatgpt", "tokens": {"access_token": "fake-access", "id": "x"}}
+    login_file.write_text(json.dumps(login) + "\n", encoding="utf-8")
+    recorded: list[str] = []
+
+    async def scenario() -> None:
+        async with runner_agent_launch(
+            runner=_Runner(tmp_path, capability),
+            cli=sys.executable,
+            environment={},
+            guest_secret_env={"CLAUDE_CODE_OAUTH_TOKEN": SecretRef(name="cli-login")},
+            guest_secret_files={".cli/auth.json": login_file},
+            secret_resolver=StaticVault({"cli-login": "fake-login-token"}),
+        ) as launch:
+            # The SDK-facing environment never carries the login.
+            assert set(launch.environment) == {"PATH", "HOME"}
+            code, stdout = await _run_shim(
+                launch, "-c", _LOGIN_SCRIPT, stdin=b"", protect_secret=recorded.append
+            )
+            assert code == 0
+            assert json.loads(stdout) == {
+                "token": "fake-login-token",
+                "file": json.dumps(login) + "\n",
+                "mode": 0o600,
+                "carriers": [],
+                "siblings": ["auth.json"],
+            }
+            # A login the CLI refreshed is kept for the launch's next start.
+            home = _guest_home(capability)
+            (home / ".cli" / "auth.json").write_text("refreshed", encoding="utf-8")
+            code, stdout = await _run_shim(launch, "-c", _LOGIN_SCRIPT, stdin=b"")
+            assert code == 0 and json.loads(stdout)["file"] == "refreshed"
+        # Closing the launch takes the login out of the borrowed runner.
+        assert not home.exists()
+
+    asyncio.run(scenario())
+    # The whole file and each token in it are redacted; other values are not.
+    assert {"fake-login-token", json.dumps(login), "fake-access"} <= set(recorded)
+    assert not {"chatgpt", "x"} & set(recorded)
+    *starts, (removal, options) = capability.opened
+    for command, start in starts:
+        assert start["env"].keys() == {"CLAUDE_CODE_OAUTH_TOKEN", "CAYU_GUEST_FILE_0"}
+        assert not any("fake-" in argument for argument in command.argv or ())
+    assert removal.argv[:3] == ["/bin/rm", "-rf", "--"] and options["env"] == {}
+
+
+def _guest_home(capability: _LocalCapability, start: int = 0) -> Path:
+    argv = capability.opened[start][0].argv
+    assert argv is not None
+    return Path(argv[4])
+
+
+def test_a_later_launch_never_runs_on_an_earlier_login(tmp_path: Path) -> None:
+    capability = _LocalCapability()
+    runner = _Runner(tmp_path, capability)
+    vault = StaticVault({"first": "fake-first", "second": "fake-second"})
+
+    async def scenario() -> None:
+        async def launch(name: str):
+            launched = runner_agent_launch(
+                runner=runner,
+                cli=sys.executable,
+                environment={},
+                guest_secret_files={".cli/auth.json": SecretRef(name=name)},
+                secret_resolver=vault,
+            )
+            return launched, await launched.__aenter__()
+
+        # The first is still open, as after a worker was lost without closing it.
+        first, first_launch = await launch("first")
+        _, stdout = await _run_shim(first_launch, "-c", _LOGIN_SCRIPT, stdin=b"")
+        assert json.loads(stdout)["file"] == "fake-first"
+        second, second_launch = await launch("second")
+        _, stdout = await _run_shim(second_launch, "-c", _LOGIN_SCRIPT, stdin=b"")
+        assert json.loads(stdout)["file"] == "fake-second"
+        await second.__aexit__(None, None, None)
+        await first.__aexit__(None, None, None)
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_starts_never_see_a_partial_login_file(tmp_path: Path) -> None:
+    capability = _LocalCapability()
+    content = "fake-login " * 9000
+
+    async def scenario() -> None:
+        async with runner_agent_launch(
+            runner=_Runner(tmp_path, capability),
+            cli=sys.executable,
+            environment={},
+            guest_secret_files={".cli/auth.json": SecretRef(name="login")},
+            secret_resolver=StaticVault({"login": content}),
+        ) as launch:
+            results = await asyncio.gather(
+                *(_run_shim(launch, "-c", _LOGIN_SCRIPT, stdin=b"") for _ in range(4))
+            )
+            assert [json.loads(stdout)["file"] == content for _, stdout in results] == [True] * 4
+            # Every start read the one published file, and no part was left behind.
+            assert os.listdir(_guest_home(capability) / ".cli") == ["auth.json"]
+
+    asyncio.run(scenario())
+
+
+def test_a_token_file_line_ending_is_neither_delivered_nor_hides_the_token(tmp_path: Path) -> None:
+    capability = _LocalCapability()
+    token = tmp_path / "token"
+    token.write_text("fake-login-token\n", encoding="utf-8")
+
+    async def scenario() -> None:
+        async with runner_agent_launch(
+            runner=_Runner(tmp_path, capability),
+            cli=sys.executable,
+            environment={},
+            guest_secret_env={"CLAUDE_CODE_OAUTH_TOKEN": token},
+            guest_secret_files={".cli/auth.json": token},
+        ) as launch:
+            _, stdout = await _run_shim(launch, "-c", _LOGIN_SCRIPT, stdin=b"")
+            assert json.loads(stdout)["token"] == "fake-login-token"
+            # A login file keeps its exact text.
+            assert json.loads(stdout)["file"] == "fake-login-token\n"
+            assert "fake-login-token" in launch.secret_values
+
+    asyncio.run(scenario())
+
+
+def test_a_login_that_cannot_be_removed_is_logged_without_failing_the_run(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    capability = _LocalCapability()
+    original = capability.open_interactive_process
+
+    async def open_process(command, **options):
+        if command.argv[0] == "/bin/rm":
+            raise RuntimeError("the runner is gone: fake-login-token")
+        return await original(command, **options)
+
+    capability.open_interactive_process = open_process  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        async with runner_agent_launch(
+            runner=_Runner(tmp_path, capability),
+            cli=sys.executable,
+            environment={},
+            guest_secret_env={"CLAUDE_CODE_OAUTH_TOKEN": SecretRef(name="login")},
+            secret_resolver=StaticVault({"login": "fake-login-token"}),
+        ) as launch:
+            code, _ = await _run_shim(launch, "-c", "pass", stdin=b"")
+            assert code == 0
+
+    asyncio.run(scenario())
+    assert "may remain in the runner" in caplog.text
+    assert "fake-login-token" not in caplog.text
+    shutil.rmtree(_guest_home(capability))
+
+
+def test_a_removal_that_times_out_while_starting_is_still_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capability = _LocalCapability()
+    original = capability.open_interactive_process
+    unconfirmed: list[_LocalProcess] = []
+
+    async def open_process(command, **options):
+        if command.argv[0] != "/bin/rm":
+            return await original(command, **options)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as cancellation:
+            process = await original(ExecCommand.process("sleep", "60"), **options)
+            process.fail_close = 1
+            unconfirmed.append(process)
+            capability.retain_failed_start(cancellation, process)
+            raise
+
+    capability.open_interactive_process = open_process  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        launched = runner_agent_launch(
+            runner=_Runner(tmp_path, capability),
+            cli=sys.executable,
+            environment={},
+            guest_secret_env={"CLAUDE_CODE_OAUTH_TOKEN": SecretRef(name="login")},
+            secret_resolver=StaticVault({"login": "fake-login-token"}),
+        )
+        launch = await launched.__aenter__()
+        assert (await _run_shim(launch, "-c", "pass", stdin=b""))[0] == 0
+        monkeypatch.setattr("cayu.external_agents.environment._SHIM_HELLO_TIMEOUT_SECONDS", 0.05)
+        # The close can't report success while the start it gave up on may be running.
+        with pytest.raises(ExceptionGroup):
+            await launch.close()
+        capability.open_interactive_process = original  # type: ignore[method-assign]
+        monkeypatch.undo()
+        await launched.__aexit__(None, None, None)
+        assert unconfirmed[0].closed == 1
+        assert not _guest_home(capability).exists()
+
+    asyncio.run(scenario())
+
+
+def test_a_runner_that_puts_the_environment_in_arguments_is_refused_a_login(tmp_path: Path) -> None:
+    capability = _LocalCapability()
+    runner = LaunchedRunner(_Runner(tmp_path, capability), ("env", "--"))
+    launched = runner.interactive_process_capability()
+    assert launched is not None
+    # An egress-managed runner around it answers for the runner it wraps.
+    egress = _EgressInteractiveProcessCapability(cast("Any", None), launched)
+    assert egress.environment_in_arguments is True
+
+    async def scenario() -> None:
+        with pytest.raises(ValueError, match="command arguments"):
+            async with runner_agent_launch(
+                runner=runner,
+                cli=sys.executable,
+                environment={},
+                # Refused before it is read: this file doesn't exist.
+                guest_secret_env={"CLAUDE_CODE_OAUTH_TOKEN": tmp_path / "missing"},
+            ):
+                pass
+
+    asyncio.run(scenario())
+    assert capability.opened == []
+
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({"guest_secret_env": {"OPENAI_API_KEY": SecretRef(name="k")}}, "secret_resolver"),
+        ({"environment": {"HOME": "/h"}, "guest_secret_files": {"a": Path("x")}}, "HOME of its"),
+        ({"guest_secret_env": {"HOME": Path("x")}}, "already set"),
+        ({"environment": {"MODE": "a"}, "guest_secret_env": {"MODE": Path("x")}}, "already set"),
+        ({"guest_secret_env": {"BAD-NAME": Path("x")}}, "portable"),
+        ({"guest_secret_env": {"CAYU_GUEST_FILE_0": Path("x")}}, "reserved"),
+        ({"guest_secret_files": {"/etc/auth": Path("x")}}, "relative to HOME"),
+        ({"guest_secret_files": {"../auth": Path("x")}}, "relative to HOME"),
+        ({"guest_secret_files": {"a//b": Path("x")}}, "relative to HOME"),
+    ],
+)
+def test_guest_login_refuses_what_it_cannot_deliver(
+    tmp_path: Path, options: dict[str, Any], error: str
+) -> None:
+    capability = _LocalCapability()
+    arguments = {"cli": sys.executable, "environment": {}, **options}
+
+    async def scenario() -> None:
+        with pytest.raises(ValueError, match=error):
+            async with runner_agent_launch(runner=_Runner(tmp_path, capability), **arguments):
+                pass
+
+    asyncio.run(scenario())
+    assert capability.opened == []
+
+
+@pytest.mark.parametrize(("content", "error"), [(b"\n", "nonblank"), (b"fake\xff", "UTF-8")])
+def test_an_unusable_login_file_is_refused_before_any_start(
+    tmp_path: Path, content: bytes, error: str
+) -> None:
+    capability = _LocalCapability()
+    login = tmp_path / "login"
+    login.write_bytes(content)
+
+    async def scenario() -> None:
+        with pytest.raises(ValueError, match=error) as raised:
+            async with runner_agent_launch(
+                runner=_Runner(tmp_path, capability),
+                cli=sys.executable,
+                environment={},
+                guest_secret_files={".cli/auth.json": login},
+            ):
+                pass
+        assert type(raised.value) is ValueError and "fake" not in str(raised.value)
+
+    asyncio.run(scenario())
+    assert capability.opened == []

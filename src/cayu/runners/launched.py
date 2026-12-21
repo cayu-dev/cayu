@@ -705,6 +705,10 @@ class _LaunchedInteractiveProcessCapability(RunnerInteractiveProcessCapability):
     def secret_values(self) -> tuple[str, ...]:
         return self._inner.secret_values
 
+    @property
+    def environment_in_arguments(self) -> bool:
+        return True
+
     async def open_interactive_process(
         self,
         command: ExecCommand,

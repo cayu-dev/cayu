@@ -274,6 +274,12 @@ class RunnerInteractiveProcessCapability(ABC):
 
         return ()
 
+    @property
+    def environment_in_arguments(self) -> bool:
+        """Whether ``env`` values become command arguments, which other processes can read."""
+
+        return False
+
     @abstractmethod
     async def open_interactive_process(
         self,
