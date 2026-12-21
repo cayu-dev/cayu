@@ -276,7 +276,10 @@ settings, and Cayu keeps its occurrences:
   already queued.
 - `series_task_handler` publishes the next occurrence before it runs the current
   one, so the series goes on whether the handler completes, fails or its worker is
-  lost. To repair a series after anything that may have stopped it, call
+  lost. When a run ends and `series_for` returns another definition, the new one's
+  next occurrence after the run is published too. The one the run published under the
+  old definition is cancelled only if it isn't due yet and the new timetable doesn't
+  run its time; one already due runs, and so does one at a time both timetables have. To repair a series after anything that may have stopped it, call
   `publish_next_occurrence(task_store, series, after=now)` for each active series
   when the application starts; it converges on the occurrence already queued.
 - `misfire_policy` says what happens to occurrences missed while nothing published
@@ -344,6 +347,11 @@ await run_task_worker(
 - Without `series_for`, `series_task_handler` reads the stored series: an occurrence
   of a paused or deleted series completes as `series_paused`, and the wrapper
   publishes nothing itself.
+- With `series_for` on a series the store keeps (for example one that reads the stored
+  series and adds a pause setting of its own), the wrapper publishes nothing either: the
+  store queues the next occurrence when one ends, from the definition saved by then. So
+  `save_task_series(series, requeue=True)` or `reconcile_task_series` during a run leaves
+  no occurrence at the old time.
 - `TaskSeriesState.missed_occurrences` adds up the occurrences the series jumped
   over, and `last_missed_at` is the latest of them; `cayu task series show ID`
   prints both, with the retry policy's `max_attempts`.

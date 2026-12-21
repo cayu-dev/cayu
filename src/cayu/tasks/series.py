@@ -19,6 +19,7 @@ works on its own:
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -38,13 +39,18 @@ from cayu._clock import normalize_utc_datetime
 from cayu._validation import require_clean_nonblank
 from cayu.tasks.creation import TaskCreate, copy_task_create
 from cayu.tasks.records import Task, TaskRetryPolicy, TaskStatus
-from cayu.tasks.scheduling import TaskMisfirePolicy, TaskSchedulePolicy
+from cayu.tasks.scheduling import (
+    TaskMisfirePolicy,
+    TaskScheduleCancelRequest,
+    TaskSchedulePolicy,
+)
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.tasks.store import TaskStore
     from cayu.tasks.worker import TaskHandler
 
+_LOG = logging.getLogger(__name__)
 #: The task metadata key that records which series and occurrence a task is.
 SERIES_METADATA_KEY = "cayu_series"
 #: The top-level metadata key every occurrence carries, with its series id as the value,
@@ -557,6 +563,75 @@ async def reconcile_task_series(
 
 
 SeriesLookup = Callable[[Task], TaskSeries | None | Awaitable[TaskSeries | None]]
+#: One run cancels the occurrence it published at most once, so its operation is fixed.
+_REPLACE_OPERATION = "task-series-replace"
+
+
+async def _kept_by_store(task_store: TaskStore, series_id: str) -> bool:
+    """Whether the task store keeps this series (``save_task_series``), and so queues each
+    next occurrence itself when one ends."""
+
+    if not getattr(task_store, "supports_task_series", False):
+        return False
+    return await task_store.load_task_series(series_id) is not None
+
+
+async def _follow_change(
+    task_store: TaskStore,
+    task: Task,
+    series: TaskSeries,
+    series_for: SeriesLookup,
+    published: Task,
+    after: datetime,
+    admitted: datetime,
+) -> None:
+    """When the run ends, follow a change the application made to its series meanwhile.
+
+    If ``series_for`` now gives another definition and nothing has started the occurrence
+    this run published under the old one, publish the new definition's next after this
+    run when that is another time, and cancel the published one only if the new
+    timetable doesn't run its time. One that is already due runs, and so does one at a
+    time both timetables have. A failure here is logged, never raised over the run's outcome.
+    """
+
+    from cayu.tasks._series_store import _on_timetable, withdrawable
+
+    try:
+        current = series_for(task)
+        if inspect.isawaitable(current):
+            current = await current
+        if not isinstance(current, TaskSeries) or current == series:
+            return
+        fresh = await task_store.load_task(published.id)
+        own = None if fresh is None else task_occurrence(fresh)
+        if fresh is None or fresh.schedule is None or own is None:
+            return
+        now = datetime.now(UTC)
+        if not withdrawable(fresh, now=now):
+            return
+        planned, _ = planned_occurrence(current, after=after, now=admitted)
+        if own[1] == planned:
+            return
+        if not _on_timetable(current.recurrence, own[1], now=now):
+            # A time the new timetable doesn't run: it goes.
+            await task_store.cancel_scheduled_task(
+                TaskScheduleCancelRequest(
+                    task_id=fresh.id,
+                    operation_id=_REPLACE_OPERATION,
+                    expected_revision=fresh.schedule.revision,
+                )
+            )
+        # The new timetable's next after this run. When the published time is still on
+        # the new timetable it stays: this is an earlier time the new one added, and the
+        # run of it publishes onward and converges on the one kept.
+        await publish_next_occurrence(task_store, current, after=after, now=admitted)
+    except Exception:
+        _LOG.warning(
+            "Couldn't follow the changed series %s after %s.",
+            series.series_id,
+            task.id,
+            exc_info=True,
+        )
 
 
 def series_task_handler(
@@ -573,7 +648,14 @@ def series_task_handler(
     plans from when the store first admitted the occurrence (its
     ``schedule.admitted_at``), so they all converge on the same next occurrence and
     the same missed record, and one that follows an attempt lost before it published
-    still publishes. Either way, an occurrence of a paused or deleted series
+    still publishes. When the task store also keeps the series (``series_for`` reads it,
+    say, to add a setting of its own), the store queues the next occurrence as without
+    ``series_for`` and the wrapper publishes none, so a definition saved during a run
+    takes effect when it ends. When a run ends and ``series_for`` gives another
+    definition, the new one's next occurrence after the run is published too, and the
+    one it published under the old definition is cancelled only if nothing has started
+    it and the new timetable doesn't run its time; one already due runs.
+    Either way, an occurrence of a paused or deleted series
     (``series_for`` returns ``None``) is completed with ``{"series_paused": true}``
     without running ``handler``, and one first admitted more than
     ``misfire_grace_seconds`` late in a ``SKIP`` series with ``{"series_skipped":
@@ -621,12 +703,24 @@ def series_task_handler(
         admitted = None if first is None or first.schedule is None else first.schedule.admitted_at
         if admitted is None:
             admitted = datetime.now(UTC)
-        if series_for is not None:
-            await publish_next_occurrence(task_store, series, after=occurrence[1], now=admitted)
+        # A series the task store keeps gets its next occurrence from the transaction that
+        # ends this one, from the definition saved by then, so nothing is published ahead
+        # that a change during this run would leave at an old time.
+        published = None
+        if series_for is not None and not await _kept_by_store(task_store, occurrence[0]):
+            published = await publish_next_occurrence(
+                task_store, series, after=occurrence[1], now=admitted
+            )
         late = (admitted - occurrence[1]).total_seconds() > series.misfire_grace_seconds
         if late and series.misfire_policy is TaskMisfirePolicy.SKIP:
             return await settle(task, worker_id, "series_skipped")
-        return await handler(app, task, worker_id)
+        try:
+            return await handler(app, task, worker_id)
+        finally:
+            if published is not None and series_for is not None:
+                await _follow_change(
+                    task_store, task, series, series_for, published, occurrence[1], admitted
+                )
 
     return run
 
