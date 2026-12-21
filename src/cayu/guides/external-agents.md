@@ -827,6 +827,51 @@ runner_agent_launch(
 The CLI then reaches its provider over the runner's own egress, which must allow
 the provider's hosts.
 
+### Keep what the CLI built
+
+The workspace comes back through the runner's workspace, not raw archives.
+`BrokeredSandboxWorkspace` splits a tree into archives within the broker's bound, both
+ways, so you don't chunk it yourself. Its listing and per-file limits are yours to set
+for the project, and where the sandbox offers no staged copies, each file must fit in
+one archive.
+
+Before you store the tree or hand it on, pass it through `redact_tar_stream` from
+`cayu.vaults`. Each secret in a text file becomes `[REDACTED_SECRET]`. The archive is
+refused when a binary file, name or link target holds one, when a member is not a file,
+directory or link, and when it is damaged or cut short: cutting bytes out of a binary
+would break it without saying so. Extended attributes are left out. A secret is known
+with other line endings or accents composed another way, escaped as JSON or Python text
+does it, and in common encodings. Compressed, encrypted, base64-encoded or otherwise
+rewritten, it can't be recognized, so leave out what you don't need, such as archives and
+caches the CLI made.
+
+```python
+import asyncio
+import tempfile
+
+from cayu.sandbox_broker import BrokeredSandboxWorkspace
+from cayu.vaults import SecretRedactor, redact_tar_stream
+
+workspace = BrokeredSandboxWorkspace(runner)
+listing = await workspace.list(limit=max_files)
+if listing.truncated:
+    raise RuntimeError("The workspace has more files than max_files.")
+with tempfile.TemporaryFile() as tree, tempfile.TemporaryFile() as clean:
+    await workspace.read_tar_stream(listing.paths, tree, max_file_bytes=max_file_bytes)
+    tree.seek(0)
+    redactor = SecretRedactor([*prepared.secret_values, *other_secrets])
+    # It reads the whole tree, so keep it off the event loop.
+    result = await asyncio.to_thread(redact_tar_stream, tree, clean, redactor)
+    size = clean.tell()
+    clean.seek(0)
+    # Keep `clean`, or put it in another sandbox:
+    await BrokeredSandboxWorkspace(next_runner).write_tar_stream(clean, archive_bytes=size)
+```
+
+`result.redacted_paths` lists the files that changed. `prepared.secret_values` holds what
+the launch knows. It doesn't include credentials you gave a brokered runner in its
+`env_overlay`, so name those in `other_secrets`.
+
 ### Model access from a runner
 
 A CLI in a MicroVM has no route to your service, and you don't need to give it
