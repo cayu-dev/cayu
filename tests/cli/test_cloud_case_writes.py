@@ -5391,3 +5391,709 @@ def test_a_duration_back_takes_any_whole_number_the_clock_can_write() -> None:
     assert _cloud_case_writes._when("400000m") < datetime.now(UTC).isoformat()
     with pytest.raises(argparse.ArgumentTypeError, match="earliest time"):
         _cloud_case_writes._when("99999999999d")
+
+
+@pytest.mark.parametrize(
+    ("status", "cloud_outcome", "expected_outcome", "expected_exit", "expected_headline"),
+    [
+        (None, "unknown", "unknown", 0, "unknown"),
+        ("unknown", "unknown", "unknown", 0, "unknown"),
+        ("queued", "running", "running", 0, "queued"),
+        ("running", "running", "running", 0, "running"),
+        ("succeeded", "cases_proposed", "cases_proposed", 0, "finished, cases proposed for review"),
+        (
+            "succeeded",
+            "cases_waiting",
+            "cases_waiting",
+            0,
+            "finished, any unsent cases wait at Compass",
+        ),
+        ("succeeded", "no_cases", "no_cases", 1, "finished, but no case came of it"),
+        ("succeeded", "unknown", "unknown", 4, "finished, but its result couldn't be read"),
+        ("failed", "failed", "failed", 1, "failed"),
+        ("failed", "no_cases", "failed", 1, "failed"),
+        ("failed", "cases_proposed", "failed", 1, "failed"),
+        ("failed", "cases_waiting", "failed", 1, "failed"),
+        ("failed", "unknown", "failed", 1, "failed"),
+    ],
+)
+def test_cloud_outcome_matrix_across_status_outcome_and_agent_wide_counts(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    status: str | None,
+    cloud_outcome: str,
+    expected_outcome: str,
+    expected_exit: int,
+    expected_headline: str,
+) -> None:
+    proposals_shapes: list[tuple[str, dict[str, Any] | None]] = [
+        ("no-proposals", None),
+        ("null-cases", {"state": "proposed", "code": None, "message": None, "cases": None}),
+        (
+            "zero-cases",
+            {
+                "state": "proposed",
+                "code": None,
+                "message": None,
+                "cases": {"proposed": 0, "waiting": 0, "refused": 0},
+            },
+        ),
+        (
+            "agent-proposed",
+            {
+                "state": "proposed",
+                "code": None,
+                "message": None,
+                "cases": {"proposed": 7, "waiting": 0, "refused": 0},
+            },
+        ),
+        (
+            "agent-waiting",
+            {
+                "state": "proposed",
+                "code": None,
+                "message": None,
+                "cases": {"proposed": 0, "waiting": 5, "refused": 0},
+            },
+        ),
+    ]
+    jobs_by_shape: list[tuple[str, str, dict[str, Any] | None, dict[str, Any]]] = []
+    routes: dict[tuple[str, str], httpx.Response] = {}
+    for shape_idx, (shape_name, proposals_shape) in enumerate(proposals_shapes):
+        job_id = f"job-m-{shape_idx}"
+        sentence = f"Cloud sentence for {status}/{cloud_outcome} ({shape_name})."
+        job = _job(
+            job_id=job_id,
+            status=status,  # type: ignore[arg-type]
+            outcome=cloud_outcome,
+            outcome_message=sentence,
+            finished_at="2026-12-12T09:10:00Z" if status in {"succeeded", "failed"} else None,
+            case_proposals=proposals_shape,
+            error={"code": "job_error", "message": sentence} if status == "failed" else None,
+        )
+        routes[("GET", f"{_WRITES}/{job_id}")] = httpx.Response(
+            200, json={"application_id": "example-agent", "agent": "support", "job": job}
+        )
+        jobs_by_shape.append((job_id, sentence, proposals_shape, job))
+    cloud(routes)
+
+    for job_id, sentence, proposals_shape, job in jobs_by_shape:
+        code, out, _ = _text(["writes", "show", "--application", "example-agent", job_id], capsys)
+        assert code == expected_exit, (job_id, status, cloud_outcome)
+        lines = out.splitlines()
+        assert lines[0] == f"Case-writing job {job_id}: {expected_headline}"
+        if status == "succeeded":
+            assert f"  Result:            {sentence}" in lines
+            assert "Compass proposed no case and gave no reason." not in out
+            if proposals_shape and proposals_shape.get("cases"):
+                assert any(line.startswith("  Agent cases:") for line in lines)
+                assert not any(line.startswith("  Cases:") for line in lines)
+            if cloud_outcome in {"cases_proposed", "cases_waiting"}:
+                assert "7 proposed for review" not in lines[0]
+                assert "5 waiting to be proposed" not in lines[0]
+            if cloud_outcome == "unknown":
+                assert (
+                    "This job is finished, so running the command again won't change this job's "
+                    "answer; run `cayu cloud cases list --application example-agent` to see "
+                    "proposed cases waiting for review."
+                ) in out
+        elif status in {None, "unknown"} and cloud_outcome == "unknown":
+            assert f"  Status:            {sentence}" in lines
+        elif status == "failed":
+            assert f"  Failed:            {sentence} (job_error)" in lines
+            if proposals_shape and proposals_shape.get("cases"):
+                assert any(line.startswith("  Cases:") for line in lines)
+
+        code, payload = _json(["writes", "show", "--application", "example-agent", job_id], capsys)
+        assert code == expected_exit, (job_id, status, cloud_outcome)
+        assert payload["ok"] is True
+        assert payload["outcome"] == expected_outcome
+        assert payload["result"]["job"] == job
+        assert "_text_only" not in payload
+
+
+def test_succeeded_unknown_fallback_and_deduped_stop_message(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Missing outcome_message on succeeded + unknown still prints a clear Result line.
+    bare = _job(
+        job_id="job-bare",
+        status="succeeded",
+        outcome="unknown",
+        outcome_message=None,
+        case_proposals=None,
+    )
+    # Stopped job where Cloud repeats outcome_message as case_proposals.message prints it once.
+    stopped_text = "Cloud can't tell whether Compass offered the cases or keeps them."
+    stopped = _job(
+        job_id="job-stop",
+        status="succeeded",
+        outcome="unknown",
+        outcome_message=stopped_text,
+        case_proposals={
+            "state": "refused",
+            "code": "unplaced_stop",
+            "message": stopped_text,
+            "cases": {"proposed": 3, "waiting": 0, "refused": 0},
+        },
+    )
+    # Blank outcome_message with an unrelated case_proposals.message still shows the fallback.
+    unrelated = _job(
+        job_id="job-unrelated",
+        status="succeeded",
+        outcome="unknown",
+        outcome_message="",
+        case_proposals={
+            "state": "refused",
+            "code": "agent_refused",
+            "message": "The agent refused the request.",
+        },
+    )
+    cloud(
+        {
+            ("GET", f"{_WRITES}/job-bare"): httpx.Response(
+                200, json={"application_id": "example-agent", "agent": "support", "job": bare}
+            ),
+            ("GET", f"{_WRITES}/job-stop"): httpx.Response(
+                200, json={"application_id": "example-agent", "agent": "support", "job": stopped}
+            ),
+            ("GET", f"{_WRITES}/job-unrelated"): httpx.Response(
+                200, json={"application_id": "example-agent", "agent": "support", "job": unrelated}
+            ),
+        }
+    )
+    next_step = (
+        "This job is finished, so running the command again won't change this job's answer; "
+        "run `cayu cloud cases list --application example-agent` to see proposed cases waiting "
+        "for review."
+    )
+
+    code, out, _ = _text(["writes", "show", "--application", "example-agent", "job-bare"], capsys)
+    assert code == 4
+    assert out.splitlines()[0] == (
+        "Case-writing job job-bare: finished, but its result couldn't be read"
+    )
+    assert "  Result:            Cayu Cloud couldn't read what came of this job." in out
+    assert next_step in out
+
+    # Passing --organization preserves it in the suggested cases list command.
+    code = main(
+        [
+            "cloud",
+            "--organization",
+            "org_test",
+            "cases",
+            "writes",
+            "show",
+            "--application",
+            "example-agent",
+            "job-bare",
+        ]
+    )
+    scoped_out = capsys.readouterr().out
+    assert code == 4
+    assert (
+        "run `cayu cloud --organization org_test cases list --application example-agent` to see "
+        "proposed cases waiting for review."
+    ) in scoped_out
+
+    code, out, _ = _text(["writes", "show", "--application", "example-agent", "job-stop"], capsys)
+    assert code == 4
+    assert out.splitlines()[0] == (
+        "Case-writing job job-stop: finished, but its result couldn't be read"
+    )
+    assert out.count(stopped_text) == 1
+    assert f"  Why:               {stopped_text} (unplaced_stop)" in out
+    assert "  Result:" not in out
+    assert next_step in out
+
+    code, out, _ = _text(
+        ["writes", "show", "--application", "example-agent", "job-unrelated"], capsys
+    )
+    assert code == 4
+    assert "  Result:            Cayu Cloud couldn't read what came of this job." in out
+    assert "  Why:               The agent refused the request. (agent_refused)" in out
+    assert next_step in out
+
+
+def test_status_unknown_with_blank_outcome_message_keeps_legacy_status_line(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    legacy_empty = _job(job_id="job-e1", status="unknown", outcome_message="")
+    legacy_spaces = _job(job_id="job-e2", status="unknown", outcome_message="   ")
+    modern_empty = _job(job_id="job-e3", status="unknown", outcome="unknown", outcome_message="")
+    cloud(
+        {
+            ("GET", f"{_WRITES}/job-e1"): httpx.Response(
+                200,
+                json={"application_id": "example-agent", "agent": "support", "job": legacy_empty},
+            ),
+            ("GET", f"{_WRITES}/job-e2"): httpx.Response(
+                200,
+                json={"application_id": "example-agent", "agent": "support", "job": legacy_spaces},
+            ),
+            ("GET", f"{_WRITES}/job-e3"): httpx.Response(
+                200,
+                json={"application_id": "example-agent", "agent": "support", "job": modern_empty},
+            ),
+        }
+    )
+
+    for job_id, expected_status_line in (
+        ("job-e1", "  Status:            "),
+        ("job-e2", "  Status:               "),
+        ("job-e3", "  Status:            "),
+    ):
+        code, out, _ = _text(["writes", "show", "--application", "example-agent", job_id], capsys)
+        assert code == 0
+        assert out.splitlines()[0] == f"Case-writing job {job_id}: unknown"
+        assert expected_status_line in out.splitlines()
+
+
+def test_write_and_writes_show_help_document_exit_4(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as write_exit:
+        main(["cloud", "cases", "write", "--help"])
+    assert write_exit.value.code == 0
+    write_help = " ".join(capsys.readouterr().out.split())
+    assert "exits 1" in write_help
+    assert "exits 3" in write_help
+    assert "exits 4" in write_help
+
+    with pytest.raises(SystemExit) as show_exit:
+        main(["cloud", "cases", "writes", "show", "--help"])
+    assert show_exit.value.code == 0
+    show_help = " ".join(capsys.readouterr().out.split())
+    assert "exits 1" in show_help
+    assert "exits 4" in show_help
+
+
+@pytest.mark.parametrize("extra_outcome", [{}, {"outcome": "future_value"}, {"outcome": "running"}])
+def test_absent_or_unrecognized_cloud_outcome_matches_legacy_count_behaviour(
+    cloud, capsys: pytest.CaptureFixture[str], extra_outcome: dict[str, Any]
+) -> None:
+    cases_matrix = [
+        (
+            "job-prop",
+            _job(
+                job_id="job-prop",
+                status="succeeded",
+                case_proposals={
+                    "state": "proposed",
+                    "code": None,
+                    "message": None,
+                    "cases": {"proposed": 4, "waiting": 0, "refused": 0},
+                    "suite_id": "support",
+                },
+                **extra_outcome,
+            ),
+            0,
+            "cases_proposed",
+            "finished, 4 proposed for review",
+            "  Cases:             4 proposed, 0 waiting, 0 refused (suite support)",
+        ),
+        (
+            "job-wait",
+            _job(
+                job_id="job-wait",
+                status="succeeded",
+                case_proposals={
+                    "state": "waiting",
+                    "code": None,
+                    "message": None,
+                    "cases": {"proposed": 0, "waiting": 2, "refused": 0},
+                },
+                **extra_outcome,
+            ),
+            0,
+            "cases_waiting",
+            "finished, 2 waiting to be proposed",
+            "  Cases:             0 proposed, 2 waiting, 0 refused",
+        ),
+        (
+            "job-none",
+            _job(
+                job_id="job-none",
+                status="succeeded",
+                case_proposals={
+                    "state": "proposed",
+                    "code": None,
+                    "message": None,
+                    "cases": {"proposed": 0, "waiting": 0, "refused": 0},
+                },
+                **extra_outcome,
+            ),
+            1,
+            "no_cases",
+            "finished, but no case came of it",
+            "  Why:               Compass proposed no case and gave no reason.",
+        ),
+        (
+            "job-null",
+            _job(job_id="job-null", status="succeeded", case_proposals=None, **extra_outcome),
+            1,
+            "no_cases",
+            "finished, but no case came of it",
+            None,
+        ),
+    ]
+    routes = {
+        ("GET", f"{_WRITES}/{job_id}"): httpx.Response(
+            200, json={"application_id": "example-agent", "agent": "support", "job": job}
+        )
+        for job_id, job, *_ in cases_matrix
+    }
+    routes[("GET", f"{_WRITES}/job-null-status")] = httpx.Response(
+        200,
+        json={
+            "application_id": "example-agent",
+            "agent": "support",
+            "job": _job(job_id="job-null-status", status=None),  # type: ignore[arg-type]
+        },
+    )
+    cloud(routes)
+
+    for job_id, _job_data, expected_exit, expected_outcome, headline, expected_line in cases_matrix:
+        code, out, _ = _text(["writes", "show", "--application", "example-agent", job_id], capsys)
+        assert code == expected_exit
+        assert out.splitlines()[0] == f"Case-writing job {job_id}: {headline}"
+        assert "  Result:" not in out
+        assert "  Agent cases:" not in out
+        if expected_line is not None:
+            assert expected_line in out
+        code, payload = _json(["writes", "show", "--application", "example-agent", job_id], capsys)
+        assert code == expected_exit
+        assert payload["outcome"] == expected_outcome
+
+    # Absent outcome with status None stays identical to legacy behaviour ("running", headline "-").
+    code, out, _ = _text(
+        ["writes", "show", "--application", "example-agent", "job-null-status"], capsys
+    )
+    assert code == 0
+    assert out.splitlines()[0] == "Case-writing job job-null-status: -"
+    code, payload = _json(
+        ["writes", "show", "--application", "example-agent", "job-null-status"], capsys
+    )
+    assert code == 0
+    assert payload["outcome"] == "running"
+
+
+def test_wait_stops_with_zero_polls_on_finished_unknown_and_failed_jobs(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unreadable = _job(
+        job_id="job-u1",
+        status="succeeded",
+        outcome="unknown",
+        outcome_message="Compass finished this job without saying what came of it.",
+        finished_at="2026-12-12T09:10:00Z",
+        case_proposals=None,
+    )
+    failed_proposed = _job(
+        job_id="job-failed",
+        status="failed",
+        outcome="cases_proposed",
+        finished_at="2026-12-12T09:10:00Z",
+        error={"code": "job_error", "message": "Job failed."},
+    )
+    fake = cloud(
+        {
+            ("GET", _ESTIMATE): httpx.Response(200, json=_estimate()),
+            ("POST", _WRITES): httpx.Response(
+                200, json={**_estimate(), "replayed": True, "job": unreadable}
+            ),
+            ("GET", f"{_WRITES}/job-u1"): httpx.Response(
+                200, json={"application_id": "example-agent", "agent": "support", "job": unreadable}
+            ),
+            ("GET", f"{_WRITES}/job-failed"): httpx.Response(
+                200,
+                json={
+                    "application_id": "example-agent",
+                    "agent": "support",
+                    "job": failed_proposed,
+                },
+            ),
+        }
+    )
+
+    # 1. Already succeeded + unknown: 0 extra polls (1 GET total), exits 4.
+    code, out, err = _text(
+        ["writes", "show", "--application", "example-agent", "job-u1", "--wait"], capsys
+    )
+    assert code == 4
+    assert fake.sleeps == []
+    assert sum(1 for r in fake.requests if r.url.path == f"{_WRITES}/job-u1") == 1
+    assert err == ""
+    assert out.splitlines()[0] == (
+        "Case-writing job job-u1: finished, but its result couldn't be read"
+    )
+
+    # 2. Replayed start returning succeeded + unknown with --wait: 0 follow GETs, exits 4.
+    code, payload = _json([*_WRITE, "--at-most-usd", "10", "--yes", "--wait"], capsys)
+    assert code == 4
+    assert payload["ok"] is True
+    assert payload["replayed"] is True
+    assert payload["outcome"] == "unknown"
+    assert fake.sleeps == []
+    assert sum(1 for r in fake.requests if r.url.path == f"{_WRITES}/job-u1") == 1
+
+    # 3. Failed job with Cloud outcome cases_proposed: 0 extra polls, exits 1.
+    code, payload = _json(
+        ["writes", "show", "--application", "example-agent", "job-failed", "--wait"], capsys
+    )
+    assert code == 1
+    assert payload["outcome"] == "failed"
+    assert fake.sleeps == []
+    assert sum(1 for r in fake.requests if r.url.path == f"{_WRITES}/job-failed") == 1
+
+
+def test_wait_polls_null_and_unknown_status_until_finished_unknown(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    no_status = _job(
+        status=None,  # type: ignore[arg-type]
+        outcome="unknown",
+        outcome_message="Compass's answer gives no status Cloud can read.",
+    )
+    unknown_status = _job(
+        status="unknown",
+        outcome="unknown",
+        outcome_message="Cloud couldn't read the job's current status.",
+    )
+    unreadable = _job(
+        status="succeeded",
+        outcome="unknown",
+        outcome_message="Compass finished this job without saying what came of it.",
+        finished_at="2026-12-12T09:10:00Z",
+        case_proposals=None,
+    )
+    reads = iter(
+        [
+            httpx.Response(
+                200, json={"application_id": "example-agent", "agent": "support", "job": no_status}
+            ),
+            httpx.Response(
+                200,
+                json={"application_id": "example-agent", "agent": "support", "job": unknown_status},
+            ),
+            httpx.Response(
+                200, json={"application_id": "example-agent", "agent": "support", "job": unreadable}
+            ),
+        ]
+    )
+    fake = cloud({("GET", f"{_WRITES}/job-1"): lambda _request: next(reads)})
+
+    code, out, err = _text(
+        ["writes", "show", "--application", "example-agent", "job-1", "--wait"], capsys
+    )
+    assert code == 4
+    assert fake.sleeps == [3.0, 3.0]
+    assert sum(1 for r in fake.requests if r.url.path == f"{_WRITES}/job-1") == 3
+    assert err.count("job job-1: unknown.") == 1
+    assert "job job-1: finished, but its result couldn't be read." in err
+    assert "  Result:            Compass finished this job without saying what came of it." in out
+
+
+def test_writes_list_with_succeeded_unknown_job_exits_0_and_renders_truthfully(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unreadable = _job(
+        job_id="job-u1",
+        status="succeeded",
+        outcome="unknown",
+        outcome_message="Compass finished this job without saying what came of it.",
+        finished_at="2026-12-12T09:10:00Z",
+        case_proposals={
+            "state": "proposed",
+            "code": None,
+            "message": None,
+            "cases": {"proposed": 5, "waiting": 0, "refused": 0},
+        },
+    )
+    cloud(
+        {
+            ("GET", _ESTIMATE): httpx.Response(200, json=_estimate()),
+            ("POST", _WRITES): httpx.Response(
+                202, json={**_estimate(), "replayed": False, "job": unreadable}
+            ),
+            ("GET", f"{_WRITES}/job-u1"): httpx.Response(
+                200, json={"application_id": "example-agent", "agent": "support", "job": unreadable}
+            ),
+        }
+    )
+
+    assert _json([*_WRITE, "--at-most-usd", "10", "--yes"], capsys)[0] == 4
+    code, payload = _json(["writes", "list", "--application", "example-agent"], capsys)
+    assert code == 0
+    assert payload["result"]["items"][0]["outcome"] == "unknown"
+    code, out, _ = _text(["writes", "list", "--application", "example-agent"], capsys)
+    assert code == 0
+    assert "Case-writing job job-u1: finished, but its result couldn't be read" in out
+    assert "  Result:            Compass finished this job without saying what came of it." in out
+    assert "  Agent cases:       5 proposed, 0 waiting, 0 refused" in out
+    assert (
+        "This job is finished, so running the command again won't change this job's answer; "
+        "run `cayu cloud cases list --application example-agent` to see proposed cases waiting "
+        "for review."
+    ) in out
+
+
+def test_held_with_succeeded_unknown_blocking_job_keeps_exit_3(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unreadable = _job(
+        job_id="job-u1",
+        status="succeeded",
+        outcome="unknown",
+        outcome_message="Compass finished this job without saying what came of it.",
+        finished_at="2026-12-12T09:10:00Z",
+        case_proposals=None,
+    )
+    cloud(
+        {
+            ("GET", _ESTIMATE): httpx.Response(200, json=_guarded_estimate()),
+            ("POST", _WRITES): httpx.Response(
+                202,
+                json={
+                    **_guarded_estimate(),
+                    "cost": None,
+                    "started": False,
+                    "replayed": False,
+                    "held": True,
+                    "job": unreadable,
+                },
+            ),
+        }
+    )
+
+    code, payload = _json([*_WRITE, "--at-most-usd", "10", "--yes"], capsys)
+    assert code == 3
+    assert payload["held"] is True
+    assert payload["outcome"] == "unknown"
+    code, out, _ = _text([*_WRITE, "--at-most-usd", "10", "--yes"], capsys)
+    assert code == 3
+    assert "An unfinished job blocked this start." in out
+    assert "Case-writing job job-u1: finished, but its result couldn't be read" in out
+    assert (
+        "Run `cayu cloud cases list --application example-agent` to see proposed cases waiting "
+        "for review."
+    ) in out
+    assert "running the command again" not in out
+
+
+def test_checked_earlier_only_with_succeeded_unknown_keeps_exit_3(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unreadable = _job(
+        job_id="job-u1",
+        status="succeeded",
+        outcome="unknown",
+        outcome_message="Compass finished this job without saying what came of it.",
+        finished_at="2026-12-12T09:10:00Z",
+        case_proposals=None,
+    )
+    second_window = ("2026-12-01T09:00:00Z", "2026-12-12T09:00:00Z")
+    replayed = httpx.Response(
+        202,
+        json={
+            **_guarded_estimate(),
+            "cost": None,
+            "started": False,
+            "replayed": True,
+            "held": False,
+            "job": unreadable,
+        },
+    )
+    post_answers = iter(
+        [
+            httpx.Response(504, json={"detail": {"code": "compass_outcome_unknown"}}),
+            replayed,
+            httpx.Response(504, json={"detail": {"code": "compass_outcome_unknown"}}),
+            replayed,
+        ]
+    )
+    fake = cloud(
+        {
+            ("GET", _ESTIMATE): httpx.Response(200, json=_guarded_estimate()),
+            ("POST", _WRITES): lambda _request: next(post_answers),
+        }
+    )
+    second_args = [
+        "write",
+        "--application",
+        "example-agent",
+        "--since",
+        second_window[0],
+        "--until",
+        second_window[1],
+        "--at-most-usd",
+        "10",
+        "--yes",
+    ]
+
+    assert _json([*_WRITE, "--at-most-usd", "10", "--yes"], capsys)[0] == 2
+    code, payload = _json(second_args, capsys)
+    assert code == 3
+    assert payload["checked_earlier_only"] is True
+    assert payload["earlier_requests"][0]["outcome"] == "unknown"
+
+    assert _json([*_WRITE, "--at-most-usd", "10", "--yes"], capsys)[0] == 2
+    code, out, _ = _text(second_args, capsys)
+    assert code == 3
+    assert "Your new request was NOT started." in out
+    assert "Case-writing job job-u1: finished, but its result couldn't be read" in out
+    assert "  Result:            Compass finished this job without saying what came of it." in out
+    assert (
+        "Run `cayu cloud cases list --application example-agent` to see proposed cases waiting "
+        "for review."
+    ) in out
+    assert "running the command again" not in out
+    assert sum(1 for r in fake.requests if r.url.path == _WRITES) == 4
+
+
+def test_matched_recovery_of_succeeded_unknown_adopts_exit_4(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unreadable = _job(
+        job_id="job-u1",
+        status="succeeded",
+        outcome="unknown",
+        outcome_message="Compass finished this job without saying what came of it.",
+        finished_at="2026-12-12T09:10:00Z",
+        case_proposals=None,
+    )
+    post_answers = iter(
+        [
+            httpx.Response(504, json={"detail": {"code": "compass_outcome_unknown"}}),
+            httpx.Response(
+                202,
+                json={
+                    **_guarded_estimate(),
+                    "cost": None,
+                    "started": False,
+                    "replayed": True,
+                    "held": False,
+                    "job": unreadable,
+                },
+            ),
+        ]
+    )
+    fake = cloud(
+        {
+            ("GET", _ESTIMATE): httpx.Response(200, json=_guarded_estimate()),
+            ("POST", _WRITES): lambda _request: next(post_answers),
+        }
+    )
+
+    code, _ = _json([*_WRITE, "--at-most-usd", "10", "--yes"], capsys)
+    assert code == 2
+    code, out, err = _text([*_WRITE, "--at-most-usd", "10", "--yes"], capsys)
+    assert code == 4
+    assert "finished, but its result couldn't be read" in err
+    assert "Case-writing job job-u1: finished, but its result couldn't be read" in out
+    assert "  Result:            Compass finished this job without saying what came of it." in out
+    assert (
+        "Run `cayu cloud cases list --application example-agent` to see proposed cases waiting "
+        "for review."
+    ) in out
+    assert "running the command again" not in out
+    assert sum(1 for r in fake.requests if r.url.path == _WRITES) == 2

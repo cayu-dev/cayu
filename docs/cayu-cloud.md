@@ -4224,7 +4224,15 @@ answered (the newest 20); a job started in the portal or on another computer is 
 A job that failed, or finished with no case proposed or waiting, exits 1, as a job that achieved
 nothing (a held start or an earlier-only recovery run where the requested start was not sent exits
 3; on a hold, `result` and `outcome` belong to the blocking job, while on `checked_earlier_only`
-`result` is empty and the earlier job is under `earlier_requests` alone). `--json` prints the JSON
+`result` is empty and the earlier job is under `earlier_requests` alone). A finished job whose
+result Cayu Cloud couldn't read (`status` `succeeded`, `outcome` `unknown`) exits 4 and stops
+`--wait`: `outcome` `unknown` on a finished job is final (do not poll it again), whereas `outcome`
+`unknown` with `status` `unknown` or missing means Cayu Cloud couldn't read the status yet (exit 0,
+and `--wait` keeps polling). For a `succeeded` job, the CLI reads `outcome` from Cloud's own
+`job.outcome` (falling back to Agent-wide `case_proposals.cases` when the field is missing or
+isn't a recognized finished outcome); a
+`failed` job always reports `outcome` `failed` and exits 1 whatever `job.outcome` Cloud reports.
+`--json` prints the JSON
 envelope with Cloud's answer as `result` (empty when `checked_earlier_only` is true, with the
 earlier job under `earlier_requests` alone), the job's `outcome` (`unknown`, `running`, `failed`,
 `cases_proposed`, `cases_waiting` or `no_cases`), and for `write` whether this request `started` a
@@ -4236,10 +4244,11 @@ something.
 
 | Exit | `write`, `writes show`, `writes list` |
 | --- | --- |
-| 0 | A job proposed cases or has cases waiting; a job still under way (without `--wait`, or after Ctrl-C stopped the wait, with `stopped_waiting` true); a dry run (`started` false, no job); `--forget`; `writes list` |
-| 1 | The job failed or finished with no case proposed or waiting (`outcome` `failed` or `no_cases`); the JSON envelope is `ok` with the job as Cloud gave it |
+| 0 | A job proposed cases or has cases waiting; a job still under way (including `status` `unknown` or missing with `outcome` `unknown`, without `--wait`, or after Ctrl-C stopped the wait, with `stopped_waiting` true); a dry run (`started` false, no job); `--forget`; `writes list` |
+| 1 | The job failed (whatever `job.outcome` Cloud reports) or finished with no case proposed or waiting (`outcome` `failed` or `no_cases`); the JSON envelope is `ok` with the job as Cloud gave it |
 | 2 | A refusal, a usage error, `wait_timeout` (the job goes on), a lost answer (`case_writes_outcome_unknown`), unverified kept requests (`case_writes_unverified_pending`), an unknown start mode (`case_writes_mode_unknown`), an unreadable kept-state file (`case_review_state_unreadable`), an estimate above `--at-most-usd`; the error envelope, whose `category` tells them apart |
 | 3 | Your request was not started: an unfinished job blocked the start (`held` true; `result` and `outcome` belong to the blocking job), or the run only checked an earlier kept request (`checked_earlier_only` true; `result` is empty and the earlier job is under `earlier_requests`) |
+| 4 | The job finished (`status` `succeeded`), but Cayu Cloud couldn't read what came of it (`outcome` `unknown`, final; `--wait` stops); the JSON envelope is `ok` with the job as Cloud gave it |
 
 All three routes need a developer or admin signed in with `cayu cloud login`; Cloud refuses an API
 key with `person_required`. Cloud's other refusals come through with its sentence and code, and

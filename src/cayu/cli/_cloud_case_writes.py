@@ -36,7 +36,8 @@ allowance (`cayu cloud compass model-runs allow`), so it spends the Agent's mone
 All three routes need a developer or admin signed in with `cayu cloud login`; Cloud refuses an
 API key with `person_required`. A job that failed, or finished with no case proposed or waiting
 (`agent_refused`, `case_writers_failed` and the like), exits 1; a refusal or a usage error exits
-2; a held start or an earlier-only recovery run where the requested start was not sent exits 3.
+2; a held start or an earlier-only recovery run where the requested start was not sent exits 3; a
+finished job whose result Cloud couldn't read exits 4.
 """
 
 from __future__ import annotations
@@ -87,6 +88,12 @@ NOTHING_CAME_EXIT = 1
 #: the start with `held` true, or recovery settled an earlier kept confirmation instead): never
 #: adopts another job's outcome or exit status.
 HELD_EXIT = 3
+#: The exit status when a job finished (`status` is `succeeded`), but Cayu Cloud couldn't read
+#: what came of it (`outcome` is `unknown`). Distinct from `1` (`failed` / `no_cases`) and `3`
+#: (request not started).
+RESULT_UNKNOWN_EXIT = 4
+#: Finished outcomes Cayu Cloud reports directly on `job["outcome"]`.
+_FINISHED_OUTCOMES = frozenset({"cases_proposed", "cases_waiting", "no_cases", "unknown"})
 #: How often `--wait` says a job is still under way when nothing about it changed.
 _STILL_SECONDS = 60.0
 #: Transport errors before the request was sent (`_cloud_api._TRANSPORT_ERRORS`).
@@ -350,7 +357,9 @@ def add_write_parsers(
             "can spend, up to about, and asks before it starts, unless --yes with --at-most-usd. "
             "Needs case review on for the Agent, Compass watching it and allowed to propose "
             "its cases, and model runs allowed (`cayu cloud compass model-runs allow`); and a "
-            "developer or admin signed in with `cayu cloud login`."
+            "developer or admin signed in with `cayu cloud login`. A job that failed, or finished "
+            "with no case proposed or waiting, exits 1; a held or earlier-only run exits 3; a "
+            "finished job whose result Cloud couldn't read exits 4."
         ),
     )
     write.add_argument("--application", required=True, help=APPLICATION_HELP)
@@ -442,7 +451,7 @@ def add_write_parsers(
         description=(
             "One case-writing job: its status, who asked, its window, and once it finished "
             "what came of it or why it failed. A job that failed, or finished with no case "
-            "proposed or waiting, exits 1."
+            "proposed or waiting, exits 1; a finished job whose result Cloud couldn't read exits 4."
         ),
     )
     show.add_argument("--application", required=True, help=APPLICATION_HELP)
@@ -555,6 +564,7 @@ def write_command(
                 "checked_earlier_only": True,
                 "earlier_requests": earlier,
                 "_exit_status": HELD_EXIT,
+                "_text_only": {"cases_list_command": words.cases_list()},
             }
         chosen_entry, chosen = matched
         output = _started(
@@ -1354,7 +1364,11 @@ def writes_command(
                         },
                     }
                 )
-        return {"operation": "cases.writes.list", "result": {"items": items}}
+        return {
+            "operation": "cases.writes.list",
+            "result": {"items": items},
+            "_text_only": {"cases_list_command": words.cases_list()},
+        }
     if arguments.wait:
         _validate_wait(arguments.poll_seconds, arguments.wait_seconds)
     job_path = f"{path}/{quote(arguments.job_id, safe='')}"
@@ -1380,17 +1394,28 @@ def writes_command(
     return _with_outcome(output, read["job"], words)
 
 
+def _reported_outcome(job: Mapping[str, Any]) -> str | None:
+    """Cloud's own finished outcome on a `succeeded` job, or None when absent or unrecognized."""
+
+    if job.get("status") != "succeeded":
+        return None
+    reported = job.get("outcome")
+    return reported if isinstance(reported, str) and reported in _FINISHED_OUTCOMES else None
+
+
 def outcome(job: Mapping[str, Any]) -> str:
-    """What came of a job: `unknown` when Cloud couldn't read its status, `running` until it
-    finishes, `failed`, `cases_proposed`, `cases_waiting`, else `no_cases`."""
+    """What came of a job: `unknown` when Cloud couldn't read its status or result, `running`
+    until it finishes, `failed`, `cases_proposed`, `cases_waiting`, else `no_cases`."""
 
     status = job.get("status")
-    if status == "unknown":
+    if status == "unknown" or (status is None and job.get("outcome") == "unknown"):
         return "unknown"
     if status not in FINISHED:
         return "running"
     if status == "failed":
         return "failed"
+    if (reported := _reported_outcome(job)) is not None:
+        return reported
     cases = _mapping(_mapping(job.get("case_proposals")).get("cases"))
     if _count(cases.get("proposed")) > 0:
         return "cases_proposed"
@@ -1409,8 +1434,12 @@ def _with_outcome(
     output["outcome"] = outcome(job)
     output["retry_command"] = words.retry(job)
     output["retried_write_command"] = words.retried_write(job)
-    if adopt_exit and output["outcome"] in {"failed", "no_cases"}:
-        output["_exit_status"] = NOTHING_CAME_EXIT
+    output["_text_only"] = {"cases_list_command": words.cases_list()}
+    if adopt_exit:
+        if output["outcome"] in {"failed", "no_cases"}:
+            output["_exit_status"] = NOTHING_CAME_EXIT
+        elif job.get("status") == "succeeded" and output["outcome"] == "unknown":
+            output["_exit_status"] = RESULT_UNKNOWN_EXIT
     return output
 
 
@@ -1430,9 +1459,9 @@ def _follow(
 
     deadline = _monotonic() + wait
     delay = poll
-    status = job.get("status")
+    headline = _headline(job)
     said = _monotonic()
-    note(f"cayu cloud: job {job.get('job_id')}: {_headline(job)}.")
+    note(f"cayu cloud: job {job.get('job_id')}: {headline}.")
     try:
         while job.get("status") not in FINISHED:
             if _monotonic() >= deadline:
@@ -1455,13 +1484,14 @@ def _follow(
             if not isinstance(found, dict):
                 raise CloudApiError("api_response_invalid", "Cayu Cloud answered without the job.")
             job = found
-            if job.get("status") != status:
-                status = job.get("status")
+            current = _headline(job)
+            if current != headline:
+                headline = current
                 said = _monotonic()
-                note(f"cayu cloud: job {job.get('job_id')}: {_headline(job)}.")
+                note(f"cayu cloud: job {job.get('job_id')}: {headline}.")
             elif _monotonic() - said >= _STILL_SECONDS:
                 said = _monotonic()
-                note(f"cayu cloud: job {job.get('job_id')}: still {_headline(job)}.")
+                note(f"cayu cloud: job {job.get('job_id')}: still {headline}.")
     except KeyboardInterrupt:
         note(f"cayu cloud: stopped waiting; the job goes on. Follow it with `{show}`.")
         return job, True
@@ -1751,6 +1781,9 @@ class _Words:
     def forget(self) -> str:
         return self._cases("write", *option_words("--application", self.application), "--forget")
 
+    def cases_list(self) -> str:
+        return self._cases("list", *option_words("--application", self.application))
+
     def show(self, job_id: str) -> str:
         # A job id that could be read as an option comes last, after `--`.
         return self._cases(
@@ -1865,10 +1898,19 @@ def _bound(cost: Mapping[str, Any]) -> str:
 
 def _headline(job: Mapping[str, Any]) -> str:
     came = outcome(job)
+    if came == "unknown":
+        if job.get("status") == "succeeded":
+            return "finished, but its result couldn't be read"
+        return "unknown"
+    reported = _reported_outcome(job)
     cases = _mapping(_mapping(job.get("case_proposals")).get("cases"))
     if came == "cases_proposed":
+        if reported is not None:
+            return "finished, cases proposed for review"
         return f"finished, {_cell(cases.get('proposed'))} proposed for review"
     if came == "cases_waiting":
+        if reported is not None:
+            return "finished, any unsent cases wait at Compass"
         return f"finished, {_cell(cases.get('waiting'))} waiting to be proposed"
     if came == "no_cases":
         return "finished, but no case came of it"
@@ -1876,12 +1918,27 @@ def _headline(job: Mapping[str, Any]) -> str:
 
 
 def render_job(
-    job: Mapping[str, Any], retry_command: object = None, write_command: object = None
+    job: Mapping[str, Any],
+    retry_command: object = None,
+    write_command: object = None,
+    cases_list_command: object = None,
+    *,
+    reading_job: bool = False,
 ) -> list[str]:
     """A job's lines; ``retry_command`` is the `cases retry-writers` command its
     `retry_writers` action makes, offered after Cloud's sentence, and ``write_command`` the
     `cases write` over the job's own window that runs those writers once marked."""
 
+    came = outcome(job)
+    reported = _reported_outcome(job)
+    outcome_message = job.get("outcome_message")
+    note = outcome_message.strip() if isinstance(outcome_message, str) else ""
+    proposals = job.get("case_proposals")
+    proposals_message = (
+        proposals.get("message").strip()
+        if isinstance(proposals, dict) and isinstance(proposals.get("message"), str)
+        else ""
+    )
     lines = [f"Case-writing job {_cell(job.get('job_id'))}: {_headline(job)}"]
     fields: list[tuple[str, str]] = []
     if job.get("started_by") is not None:
@@ -1895,9 +1952,17 @@ def render_job(
         fields.append(("Asked at", utc_time(job.get("created_at"))))
     if job.get("finished_at") is not None:
         fields.append(("Finished", utc_time(job.get("finished_at"))))
-    if job.get("status") == "unknown" and isinstance(job.get("outcome_message"), str):
-        fields.append(("Status", _cell(job["outcome_message"], limit=1000)))
-    proposals = job.get("case_proposals")
+    if job.get("status") == "unknown" and isinstance(outcome_message, str):
+        fields.append(("Status", _cell(outcome_message, limit=1000)))
+    elif job.get("status") is None and came == "unknown" and note:
+        fields.append(("Status", _cell(note, limit=1000)))
+    shown_result = False
+    if reported is not None:
+        if came == "unknown" and not note:
+            note = "Cayu Cloud couldn't read what came of this job."
+        if note and note != proposals_message:
+            fields.append(("Result", _cell(note, limit=1000)))
+            shown_result = True
     if isinstance(proposals, dict):
         # Each part only when the job carries it: a job refused before its writers ran has none.
         writers, failed = proposals.get("writers"), proposals.get("writers_failed")
@@ -1920,7 +1985,7 @@ def render_job(
         if cases:
             fields.append(
                 (
-                    "Cases",
+                    "Agent cases" if reported is not None else "Cases",
                     f"{_cell(cases.get('proposed'))} proposed, {_cell(cases.get('waiting'))} "
                     f"waiting, {_cell(cases.get('refused'))} refused"
                     + ("" if not isinstance(suite, str) else f" (suite {_cell(suite)})"),
@@ -1935,7 +2000,7 @@ def render_job(
                     + ("" if code is None else f" ({_cell(code)})"),
                 )
             )
-        elif outcome(job) == "no_cases":
+        elif came == "no_cases" and not shown_result:
             fields.append(("Why", "Compass proposed no case and gave no reason."))
         retry = proposals.get("retry_writers")
         if isinstance(retry, dict) and retry.get("message") is not None:
@@ -1950,6 +2015,20 @@ def render_job(
             )
         )
     lines += [f"  {(label + ':').ljust(_LABEL_WIDTH)} {value}" for label, value in fields]
+    if job.get("status") == "succeeded" and came == "unknown":
+        check = (
+            f"run `{_cell(cases_list_command, limit=2000)}`"
+            if isinstance(cases_list_command, str)
+            else "run `cayu cloud cases list`"
+        )
+        if reading_job:
+            note_line = (
+                "This job is finished, so running the command again won't change this job's "
+                f"answer; {check} to see proposed cases waiting for review."
+            )
+        else:
+            note_line = f"{check[0].upper()}{check[1:]} to see proposed cases waiting for review."
+        lines += ["", note_line]
     if isinstance(retry_command, str):
         lines += [
             "",
@@ -1971,6 +2050,7 @@ def render_writes(output: Mapping[str, Any]) -> str:
 
     operation = output["operation"]
     result = output["result"]
+    cases_list_command = _mapping(output.get("_text_only")).get("cases_list_command")
     if operation == "cases.writes.list":
         items = result["items"]
         if not items:
@@ -1985,7 +2065,11 @@ def render_writes(output: Mapping[str, Any]) -> str:
                 blocks.append(
                     "\n".join(
                         render_job(
-                            job, item.get("retry_command"), item.get("retried_write_command")
+                            job,
+                            item.get("retry_command"),
+                            item.get("retried_write_command"),
+                            cases_list_command,
+                            reading_job=True,
                         )
                     )
                 )
@@ -1998,7 +2082,11 @@ def render_writes(output: Mapping[str, Any]) -> str:
         return "\n\n".join(blocks)
     if operation == "cases.writes.show":
         lines = render_job(
-            result["job"], output.get("retry_command"), output.get("retried_write_command")
+            result["job"],
+            output.get("retry_command"),
+            output.get("retried_write_command"),
+            cases_list_command,
+            reading_job=True,
         )
         if output.get("stopped_waiting"):
             lines += ["", "Stopped waiting; the job goes on."]
@@ -2038,7 +2126,12 @@ def render_writes(output: Mapping[str, Any]) -> str:
             f"{_cell(job.get('job_id'))} ({_cell(job.get('status'))}). Your new request was NOT "
             f"started. {next_step}",
             "",
-            *render_job(job, latest.get("retry_command"), latest.get("retried_write_command")),
+            *render_job(
+                job,
+                latest.get("retry_command"),
+                latest.get("retried_write_command"),
+                cases_list_command,
+            ),
         ]
         if job.get("status") not in FINISHED and isinstance(latest.get("follow_command"), str):
             lines += ["", f"Follow it with `{latest['follow_command']}`."]
@@ -2081,7 +2174,12 @@ def render_writes(output: Mapping[str, Any]) -> str:
             f"spending up to about {_cell(cost.get('at_most_usd'))} USD.",
             "",
         ]
-    lines += render_job(job, output.get("retry_command"), output.get("retried_write_command"))
+    lines += render_job(
+        job,
+        output.get("retry_command"),
+        output.get("retried_write_command"),
+        cases_list_command,
+    )
     if output.get("stopped_waiting"):
         lines += ["", "Stopped waiting; the job goes on."]
     if job.get("status") not in FINISHED and not output.get("held"):
