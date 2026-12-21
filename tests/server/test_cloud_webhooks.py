@@ -926,3 +926,54 @@ def test_cayu_serve_sees_a_router_targets_subscriptions(
         "/.cayu/webhooks/github-issues", content=GITHUB_BODY, headers=_headers(GITHUB_BODY)
     )
     assert response.status_code == 202
+
+
+_CODE_EVENT_ROUTES = """from fastapi import APIRouter
+from cayu.tasks.creation import TaskCreate
+
+
+def subscribe(app, development):
+    app.on_connection_event(
+        "code", events=["pull_request.opened"], task=TaskCreate(type="review")
+    )
+    return APIRouter()
+"""
+
+
+def test_a_router_targets_events_are_in_the_manifest_its_eval_targets_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cayu.cli import main
+
+    launched = _serve_project(
+        tmp_path,
+        monkeypatch,
+        "code_events_project",
+        "    from cayu.agents import AgentSpec\n"
+        "    from cayu.providers.demo import DemoModelProvider\n"
+        "    app.register_provider(DemoModelProvider())\n"
+        "    app.register_agent(AgentSpec(name='reviewer', provider_name='demo', model='demo'))\n"
+        "    app.require_connection('code')\n",
+    )
+    pyproject = tmp_path / "project" / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8")
+        + '\n[tool.cayu.serve]\nrouters = ["code_event_routes:subscribe"]\n'
+        + '\n[project]\nname = "code-events"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "project" / "code_event_routes.py").write_text(_CODE_EVENT_ROUTES, encoding="utf-8")
+    sys.modules.pop("code_event_routes", None)
+    _with_clouds_variables(monkeypatch)
+
+    assert main(["serve", "--dev"]) == 0
+    assert "slot code (pull_request.opened)" in capsys.readouterr().out
+    with TestClient(launched["server"]) as client:
+        catalog = client.get("/api/evals/targets")
+
+    # The generated target captured the manifest with the router target's events, so the
+    # application it runs on is still the one it published.
+    assert catalog.status_code == 200
+    [target] = catalog.json()["items"]
+    assert target["execution_profile_ready"] is True
+    assert target["execution_profile_diagnostics"] == []

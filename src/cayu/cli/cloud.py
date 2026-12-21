@@ -348,6 +348,8 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
             "decline",
         )
     },
+    # Pointing the GitHub App's webhook at Cloud, and replacing its destination or secret.
+    ("connections", "github-events", "enable"): "organization",
     ("connectors", "personal"): "organization",
     ("connections", "bind"): "agent",
     ("connections", "unbind"): "agent",

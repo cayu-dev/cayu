@@ -514,12 +514,15 @@ class ModelSlotManifest(_ManifestModel):
 
 
 class ConnectionSlotManifest(_ManifestModel):
-    """One declared connection slot: the connectors it expects and the scopes it needs."""
+    """One declared connection slot: the connectors it expects, the scopes it needs and the
+    events its handlers take."""
 
     name: str
     connectors: tuple[str, ...]
     scopes: tuple[str, ...]
     description: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Absent from slots without handlers, so their manifests and fingerprints don't change.
+    events: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
 class AppManifest(_ManifestModel):

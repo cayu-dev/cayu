@@ -6457,7 +6457,8 @@ export type ConfirmKnowledgeRequest = {
 /**
  * ConnectionSlotManifest
  *
- * One declared connection slot: the connectors it expects and the scopes it needs.
+ * One declared connection slot: the connectors it expects, the scopes it needs and the
+ * events its handlers take.
  */
 export type ConnectionSlotManifest = {
     /**
@@ -6468,6 +6469,10 @@ export type ConnectionSlotManifest = {
      * Description
      */
     description?: string | null;
+    /**
+     * Events
+     */
+    events?: Array<string>;
     /**
      * Name
      */

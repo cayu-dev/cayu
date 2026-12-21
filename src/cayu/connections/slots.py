@@ -8,7 +8,9 @@ description for its slot. Cayu Cloud receives the declarations when the
 Release registers and offers them when an admin binds the Agent's slots, so the admin picks the
 slot, sees which connectors it expects and the scopes it needs, and doesn't type its name. A
 declaration is a hint for people: the broker still serves whatever the slot is bound to, with the
-binding's scopes, and an undeclared slot can still be bound.
+binding's scopes, and an undeclared slot can still be bound. A slot's ``events`` are the ones the
+application's ``on_connection_event`` handlers take through it, which Cloud reads to send a
+connector's events (a GitHub App's) only to the Agents that handle them.
 """
 
 from __future__ import annotations
@@ -28,6 +30,11 @@ MAX_CONNECTION_SLOTS = 64
 MAX_SLOT_CONNECTORS = 16
 MAX_SLOT_SCOPES = 64
 MAX_CONNECTION_SLOT_DESCRIPTION_LENGTH = 200
+#: An event a slot takes: the sender's event (``app_mention``, ``push``), or an event and its
+#: action (``pull_request.opened``).
+CONNECTION_EVENT_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}(\.[a-z][a-z0-9_]{0,63})?")
+#: The most events one connection slot takes.
+MAX_SLOT_EVENTS = 32
 
 
 def _distinct(values: tuple[str, ...], what: str) -> tuple[str, ...]:
@@ -36,9 +43,19 @@ def _distinct(values: tuple[str, ...], what: str) -> tuple[str, ...]:
     return tuple(sorted(values))
 
 
+def event_matches(declared: str, event: str) -> bool:
+    """``pull_request`` takes every action of the event; ``pull_request.opened`` only that."""
+
+    return event == declared or event.startswith(declared + ".")
+
+
 class ConnectionSlot(BaseModel):
     """One declared connection slot: its name, the connectors it expects (none: any), the scopes
-    its calls need, and a line for people."""
+    its calls need, a line for people, and the events its ``on_connection_event`` handlers take.
+
+    ``CayuApp.connection_slots()`` fills ``events`` from those handlers alone and replaces any
+    given with a declaration, so the handlers are the one place an application names them.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
@@ -48,6 +65,7 @@ class ConnectionSlot(BaseModel):
     description: StrictStr | None = Field(
         default=None, max_length=MAX_CONNECTION_SLOT_DESCRIPTION_LENGTH
     )
+    events: tuple[StrictStr, ...] = Field(default=(), max_length=MAX_SLOT_EVENTS)
 
     @field_validator("name")
     @classmethod
@@ -81,9 +99,28 @@ class ConnectionSlot(BaseModel):
             raise ValueError("A connection slot's description is one non-blank line.")
         return value
 
+    @field_validator("events")
+    @classmethod
+    def _events(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not all(CONNECTION_EVENT_PATTERN.fullmatch(event) for event in value):
+            raise ValueError(
+                "An event is an event such as 'push', or an event and action such as "
+                "'pull_request.opened'."
+            )
+        events = _distinct(value, "event")
+        for event in events:
+            for other in events:
+                if other != event and event_matches(event, other):
+                    raise ValueError(
+                        f"A connection slot names {event}, which takes every action, and "
+                        f"{other}; name one."
+                    )
+        return events
+
     def declaration(self) -> dict[str, Any]:
         """The slot as the agent registry publishes it: ``{"name", "connectors", "scopes",
-        "description"?}``."""
+        "description"?, "events"?}``, with ``events`` only where a handler takes some, so a
+        Cloud from before them sees a slot without handlers as it always has."""
 
         declared: dict[str, Any] = {
             "name": self.name,
@@ -92,6 +129,8 @@ class ConnectionSlot(BaseModel):
         }
         if self.description is not None:
             declared["description"] = self.description
+        if self.events:
+            declared["events"] = list(self.events)
         return declared
 
 
@@ -148,11 +187,13 @@ def overridden_slot(toolkit: ConnectionSlot, explicit: ConnectionSlot) -> Connec
 
 
 __all__ = [
+    "CONNECTION_EVENT_PATTERN",
     "CONNECTION_SCOPE_PATTERN",
     "CONNECTION_SLOT_PATTERN",
     "MAX_CONNECTION_SLOTS",
     "MAX_CONNECTION_SLOT_DESCRIPTION_LENGTH",
     "MAX_SLOT_CONNECTORS",
+    "MAX_SLOT_EVENTS",
     "MAX_SLOT_SCOPES",
     "ConnectionSlot",
 ]

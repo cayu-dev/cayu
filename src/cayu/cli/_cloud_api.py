@@ -356,6 +356,12 @@ _REPORTED_API_REFUSALS = frozenset(
         (422, "repository_invalid"),
         (429, "too_many_calls"),
         (502, "upstream_failed"),
+        # `connections github-events enable`: why Cloud couldn't set the GitHub App's webhook;
+        # each message names the address it goes to now, or GitHub's answer and the next step.
+        (409, "github_webhook_in_use"),
+        (422, "github_events_unavailable"),
+        (422, "github_webhook_config_failed"),
+        (502, "github_webhook_config_failed"),
         # `bind --resource` and `approve`: why Cloud refused a binding's resources by kind, or
         # a Slack binding's channel claims; each message names the kind, channel or Agent.
         (409, "channel_changed_since_request"),

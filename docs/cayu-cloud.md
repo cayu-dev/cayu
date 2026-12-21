@@ -91,7 +91,7 @@ top-level commands are:
   `cases list|show|confirm|discard` to [review the cases proposed](#reviewing-proposed-cases);
 - `reach list|calls|grant|end|rotate` for [which of the Organization's Agents may reach which](#reach-between-agents)
   and the calls they made;
-- `connectors` and `connections list|show|add|connect|authorize|check|activity|repositories|agents|rotate|remove|bound|bind|unbind` for the
+- `connectors` and `connections list|show|add|connect|authorize|check|activity|repositories|github-events|agents|rotate|remove|bound|bind|unbind` for the
   Organization's [connections](#connections) and [people's own](#peoples-own-connections);
 - `models list` for an Agent's [model slots](#model-slots);
 - `agent routes` and `agent call` to list and
@@ -4603,6 +4603,10 @@ connection that isn't ready yet (such as one still `pending`), and `repositories
 for a connection that isn't a GitHub App. A Cayu Cloud from before this list fails with
 `repository_listing_unavailable`.
 
+`connections github-events enable NAME` (admins, as a person) sends the App's events, such as a
+pull request opened, to the Agents whose handlers take them; see
+[GitHub App events](#github-app-events).
+
 ```console
 $ cayu cloud connections repositories example-app
 NAME              PRIVATE
@@ -6346,6 +6350,82 @@ mention in a thread.
 
 To check a provider's signature yourself on a route of your own, without Cloud, use
 `cayu.webhooks.verify_webhook_signature`.
+
+### GitHub App events
+
+An Agent bound to a [GitHub App connection](#connections) can start a task for each pull request
+opened (or another event of the App's) in a repository its binding reaches. The handler is the
+only place it names its events:
+
+```python
+import json
+
+from cayu.server.cloud_webhooks import CloudWebhookDelivery
+from cayu.tasks.creation import TaskCreate
+
+app.require_connection("code", connectors=("github-app",), scopes=("pull_requests:read",))
+
+
+def review_task(delivery: CloudWebhookDelivery) -> TaskCreate:
+    pull = json.loads(delivery.body)["pull_request"]
+    if pull["head"]["repo"]["fork"] or pull["author_association"] not in {"OWNER", "MEMBER"}:
+        raise ValueError("Only the repository's own people's pull requests are reviewed.")
+    return TaskCreate(type="review", assigned_agent_name="reviewer", input=delivery.task_input())
+
+
+app.on_connection_event("code", events=["pull_request.opened"], task=review_task)
+```
+
+The Release declares each slot's events from its handlers (`events` in the slot's declaration,
+at most 32), so nothing else lists them. Cloud sends an event only to an Agent whose selected
+Release declares it on a slot bound to the App's connection, whose binding reaches the event's
+repository (`owner/name` or `owner/*`), and whose binding holds the scope that reads it:
+`pull_requests:read` for `pull_request`, `pull_request_review` and
+`pull_request_review_comment`, `issues:read` for `issues`, `contents:read` for `push`. No other
+event reaches an Agent yet, nor one the App's own bot caused (a pull request the Agent opened
+through the connection) or one without a repository. The portal's bind dialog, and
+`cayu cloud connections bound --application AGENT --json` under `result.declared`, show the events each slot takes.
+
+On a public repository anyone can open a pull request, and it wakes the Agent: treat its title,
+body and code as untrusted. A task function that raises, as `review_task` does for a fork or an
+outsider, makes the receiver answer `422`, and Cloud drops the delivery.
+
+A Cayu Cloud from before slot events refuses slots that carry them. The Agent then declares its
+slots without their events and logs a warning naming the slots whose events Cloud won't send;
+once the install is upgraded, restart or redeploy the Agent.
+
+An Organization admin turns the App's events on once, signed in as a person:
+
+```console
+$ cayu cloud connections github-events enable my-github-app
+The GitHub App of my-github-app now sends its webhook to https://api.cloud.example/v1/hooks/github/con_0123456789abcdef01234567.
+In the App's settings on GitHub, tick the webhook Active, grant the read permission each event needs and subscribe to those events; each installation's owner then accepts the new permissions.
+```
+
+Cloud sets the App's one webhook to that address with a new secret it keeps; nobody sees the
+secret. Then, in GitHub:
+
+1. In the App's settings, tick **Webhook: Active**; the URL is already Cloud's.
+2. Under **Permissions**, grant the read permission each event needs (Pull requests: Read for
+   `pull_request`), and under **Subscribe to events** tick the matching events (Pull request).
+3. The owner of each installation accepts the new permissions; until then GitHub sends those
+   events for that installation to nobody.
+
+Running `enable` again rotates the secret; deliveries signed with the one before still verify
+until the run after it. `--json` prints Cloud's answer, `{"connection", "url"}`. The command
+fails with:
+
+| Code | Meaning |
+| --- | --- |
+| `github_webhook_in_use` | The App's webhook goes elsewhere. Check its current destination in GitHub before using `--replace`: moving it to Cloud stops deliveries to the previous destination. |
+| `github_webhook_config_failed` | GitHub refused the webhook (422), or couldn't be reached or failed itself (502). The CLI shows GitHub's answer and the next step when possible, or a general explanation when the message contains an address. Fix the problem and run the command again. |
+| `github_events_unavailable` | The connection isn't a GitHub App's, or this install can't take its events. |
+| `connection_not_ready` | Cloud hasn't read the App yet: `cayu cloud connections check NAME`. |
+| `connection_not_found` | The Organization has no connection by that name: `cayu cloud connections list`. |
+| `person_required`, `admin_required` | Only an Organization admin signed in as a person turns events on, not an API key. |
+
+A Cayu Cloud from before GitHub App events fails with `github_events_unavailable` too, saying it
+predates them.
 
 ## Operator check
 

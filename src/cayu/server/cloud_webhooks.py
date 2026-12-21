@@ -57,7 +57,12 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from cayu._validation import require_clean_nonblank
-from cayu.connections.slots import CONNECTION_SLOT_PATTERN
+from cayu.connections.slots import (
+    CONNECTION_EVENT_PATTERN,
+    CONNECTION_SLOT_PATTERN,
+    MAX_SLOT_EVENTS,
+    event_matches,
+)
 from cayu.server._external_wait_delivery import _bounded_body
 from cayu.server.auth import AuthConfigurationError
 from cayu.server.oidc import (
@@ -126,12 +131,8 @@ _UNKEPT_HEADERS: Final = frozenset(
     }
 )
 _KINDS: Final = ("endpoint", "connector")
-#: An event (``app_mention``), or an event and its action (``pull_request.opened``).
-_EVENT_NAME: Final = re.compile(r"[a-z][a-z0-9_]{0,63}(\.[a-z][a-z0-9_]{0,63})?")
 #: A webhook endpoint's name, as Cayu Cloud allows one.
 _ENDPOINT_NAME: Final = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
-#: The most events one connection slot takes.
-MAX_SLOT_EVENTS: Final = 32
 
 
 @dataclass(frozen=True)
@@ -391,7 +392,7 @@ class CloudWebhookReceiver:
         if not named:
             raise ValueError(f"Name the events slot {slot} takes, such as 'app_mention'.")
         for event in named:
-            if type(event) is not str or _EVENT_NAME.fullmatch(event) is None:
+            if type(event) is not str or CONNECTION_EVENT_PATTERN.fullmatch(event) is None:
                 raise ValueError(
                     f"{event!r} isn't an event name: an event such as 'app_mention', or an "
                     "event and action such as 'pull_request.opened'."
@@ -406,6 +407,11 @@ class CloudWebhookReceiver:
             if any(_overlaps(event, other) for other in named - {event}):
                 raise ValueError(f"Slot {slot}'s events {sorted(named)} overlap.")
         self.slots[slot] = [*existing, _Subscription(_task(task), named)]
+
+    def events_by_slot(self) -> dict[str, tuple[str, ...]]:
+        """Each subscribed slot's events, which its declaration carries for Cloud's routing."""
+
+        return {slot: tuple(sorted(_events(items))) for slot, items in self.slots.items()}
 
     def describe(self) -> str:
         """The subscriptions, for ``cayu serve``'s startup line."""
@@ -447,7 +453,7 @@ class CloudWebhookReceiver:
             (
                 item
                 for item in subscriptions
-                if event is not None and any(_matches(name, event) for name in item.events)
+                if event is not None and any(event_matches(name, event) for name in item.events)
             ),
             None,
         )
@@ -641,14 +647,8 @@ def _events(subscriptions: Iterable[_Subscription]) -> set[str]:
     return {event for subscription in subscriptions for event in subscription.events}
 
 
-def _matches(declared: str, event: str) -> bool:
-    """``pull_request`` takes every action of the event; ``pull_request.opened`` only that."""
-
-    return event == declared or event.startswith(declared + ".")
-
-
 def _overlaps(first: str, second: str) -> bool:
-    return _matches(first, second) or _matches(second, first)
+    return event_matches(first, second) or event_matches(second, first)
 
 
 def _connection_event(sender: str, headers: Mapping[str, str], body: bytes) -> str | None:
@@ -670,4 +670,4 @@ def _connection_event(sender: str, headers: Mapping[str, str], body: bytes) -> s
             name = f"{name}.{action}"
     else:
         name = None
-    return name if type(name) is str and _EVENT_NAME.fullmatch(name) else None
+    return name if type(name) is str and CONNECTION_EVENT_PATTERN.fullmatch(name) else None

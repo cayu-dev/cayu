@@ -10430,7 +10430,7 @@
     },
     "ConnectionSlotManifest": {
       "additionalProperties": false,
-      "description": "One declared connection slot: the connectors it expects and the scopes it needs.",
+      "description": "One declared connection slot: the connectors it expects, the scopes it needs and the\nevents its handlers take.",
       "properties": {
         "connectors": {
           "items": {
@@ -10449,6 +10449,14 @@
             }
           ],
           "title": "Description"
+        },
+        "events": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Events",
+          "type": "array"
         },
         "name": {
           "title": "Name",

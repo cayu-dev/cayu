@@ -21,7 +21,10 @@ reaches. `bind --resource KIND=VALUE` names any kind of resource a binding reach
 (`_cloud_resources`): `repository=OWNER/NAME` is the same as `--repository`, and a Slack
 binding claims the channels whose mentions its Agent hears with `channel='#NAME'`.
 `connections bound` prints an Agent's bound slots and the ones its serving Release declares
-but nobody bound.
+but nobody bound. `connections github-events enable NAME` has Cloud point the GitHub App's one
+webhook at itself with a new secret, which nobody sees, so the App's events reach the Agents
+whose handlers take them; `--replace` moves a webhook that goes elsewhere, and running it again
+rotates the secret.
 
 A connector that signs in (Slack) takes no credential: an admin adds it without one, or starts
 its sign-in again with `connections authorize`, and Cloud answers the link where the person
@@ -193,6 +196,9 @@ APPROVALS_UNAVAILABLE = (
 BINDING_RULE_UNAVAILABLE = (
     "This Cayu Cloud doesn't take who may bind a connection: it predates binding approvals, and "
     "binds every connection at once. Leave out {flag}."
+)
+GITHUB_EVENTS_UNAVAILABLE = (
+    "This Cayu Cloud can't set a GitHub App's webhook: it predates GitHub App events."
 )
 ACTIVITY_PAGING_UNAVAILABLE = (
     "This Cayu Cloud doesn't page a connection's activity, so --cursor can't go on: list it "
@@ -551,6 +557,39 @@ def add_connections_parsers(
         "--json", action="store_true", help="Print the JSON envelope instead of a table."
     )
     repositories.set_defaults(_cloud_render=render_repositories)
+
+    github_events = actions.add_parser(
+        "github-events",
+        help="Send a GitHub App connection's events to the Agents that take them (admins).",
+        description=(
+            "Have Cayu Cloud set the GitHub App's webhook, so the App's events reach the "
+            "Agents whose on_connection_event handlers take them."
+        ),
+    )
+    github_events_actions = github_events.add_subparsers(
+        dest="github_events_command", required=True
+    )
+    enable = github_events_actions.add_parser(
+        "enable",
+        help="Point the App's webhook at Cayu Cloud with a new secret (admins, as a person).",
+        description=(
+            "Point the connection's GitHub App webhook at Cayu Cloud with a new secret, which "
+            "Cloud keeps and never shows. Running it again rotates the secret. Then, in the "
+            "App's settings on GitHub, tick the webhook Active, grant the read permission each "
+            "event needs and subscribe to those events; each installation's owner accepts the "
+            "new permissions."
+        ),
+    )
+    enable.add_argument("name", metavar="CONNECTION")
+    enable.add_argument(
+        "--replace",
+        action="store_true",
+        help="Point the App's webhook here even where it goes elsewhere now.",
+    )
+    enable.add_argument(
+        "--json", action="store_true", help="Print the JSON envelope instead of a sentence."
+    )
+    enable.set_defaults(_cloud_render=render_github_events)
 
     add_run_tool_parser(actions)
 
@@ -1024,6 +1063,23 @@ def render_repositories(outcome: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def render_github_events(outcome: Mapping[str, Any]) -> str | None:
+    """Where the App's webhook now goes, then the steps left in GitHub."""
+
+    result = outcome["result"]
+    connection, url = result.get("connection"), result.get("url")
+    if not (_printed(connection) and _printed(url)):
+        return None
+    return "\n".join(
+        (
+            f"The GitHub App of {connection} now sends its webhook to {url}.",
+            "In the App's settings on GitHub, tick the webhook Active, grant the read permission "
+            "each event needs and subscribe to those events; each installation's owner then "
+            "accepts the new permissions.",
+        )
+    )
+
+
 def render_bound(outcome: Mapping[str, Any]) -> str:
     """An Agent's bound slots as a table, then the slots its serving Release declares that
     aren't bound. A Cayu Cloud from before declared slots answers only the bound ones."""
@@ -1364,6 +1420,8 @@ def connections_command(
         predates = _OWN_PREDATES
     elif action in APPROVAL_ACTIONS:
         predates = _APPROVALS_PREDATE
+    elif action == "github-events":
+        predates = ("github_events_unavailable", GITHUB_EVENTS_UNAVAILABLE)
     return _connections_served(
         client,
         lambda: _connections_action(
@@ -1498,6 +1556,11 @@ def _connections_action(
             return _judged(arguments, {"operation": "connections.check", "result": result})
         elif action == "repositories":
             result = _repositories(client, arguments.name, path)
+        elif action == "github-events":
+            return {
+                "operation": "connections.github-events.enable",
+                "result": _github_events_enabled(arguments, client, path),
+            }
         elif action == "activity":
             result = _activity(arguments, client, path)
         elif action == "agents":
@@ -1831,6 +1894,48 @@ def _repositories(client: CloudApiClient, name: str, path: str) -> dict[str, Any
         raise _command_error(
             "repository_listing_unavailable", REPOSITORY_LISTING_UNAVAILABLE
         ) from None
+
+
+def _github_events_enabled(
+    arguments: argparse.Namespace, client: CloudApiClient, path: str
+) -> dict[str, Any]:
+    """Have Cloud set the App's webhook; a refusal says what to run next where Cloud's own
+    message doesn't."""
+
+    try:
+        return client.request(
+            "POST", f"{path}/github-events", payload={"replace": arguments.replace}
+        )
+    except CloudApiError as exc:
+        message = (exc.body or {}).get("message")
+        # Cloud's message names an address or GitHub's words, which the CLI may not repeat.
+        meaning = _GITHUB_EVENTS_REFUSED.get(exc.code or "")
+        said = (
+            None
+            if meaning is None or (isinstance(message, str) and message in str(exc))
+            else f"Cayu Cloud API returned HTTP {exc.status_code}: {meaning}"
+        )
+        if exc.code == "github_webhook_in_use":
+            raise _hinted(
+                exc,
+                f"`cayu cloud connections github-events enable {arguments.name} --replace` "
+                "moves it.",
+                said=said,
+            ) from None
+        if exc.code == "github_webhook_config_failed" and said is not None:
+            raise _hinted(exc, "Check the App on GitHub, then run this again.", said=said) from None
+        if exc.code == "connection_not_ready":
+            raise _hinted(
+                exc, f"`cayu cloud connections check {arguments.name}` reads the App."
+            ) from None
+        raise
+
+
+#: What Cloud's refusals of `github-events enable` mean, for when its message can't be shown.
+_GITHUB_EVENTS_REFUSED = {
+    "github_webhook_in_use": "The App's webhook goes to another address, and an App has one.",
+    "github_webhook_config_failed": "GitHub didn't set the App's webhook, or couldn't be reached.",
+}
 
 
 def _hinted(exc: CloudApiError, hint: str, *, said: str | None = None) -> CloudApiError:

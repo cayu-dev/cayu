@@ -417,6 +417,11 @@ def _build_serve_app(
         app = build_project_app(project.target, command="Serve")
         if args.dev:
             register_demo_provider(app)
+        # Built before the server, whose eval targets capture the application's manifest: a
+        # builder may subscribe to connection events, which the manifest declares.
+        project_routers = _build_project_routers(
+            app, settings.routers, development=args.dev, auth=auth
+        )
         lifecycle = server_module.ServerLifecycleConfig(
             startup_recovery_statuses=settings.startup_recovery_statuses,
             recovery_inactive_after_seconds=settings.recovery_inactive_after_seconds,
@@ -468,7 +473,7 @@ def _build_serve_app(
             tool_call_preauthorizations=preauthorization_server,
             inbox_access=_load_inbox_access(settings.inbox_access, app, development=args.dev),
         )
-        _include_project_routers(server, app, settings.routers, development=args.dev, auth=auth)
+        _include_project_routers(server, app, project_routers, development=args.dev)
         _include_data_moves(server, project.root, config.api.path, auth=None if args.dev else auth)
         if settings.ui is not None:
             # Last, so every route above answers first.
@@ -634,19 +639,15 @@ def _data_moves_service_notice(root: Path, server: Any) -> None:
     )
 
 
-def _include_project_routers(
-    server: Any,
+def _build_project_routers(
     app: Any,
     targets: tuple[str, ...],
     *,
     development: bool,
     auth: Any,
-) -> None:
-    """Serve the project's own routes next to Cayu's, never in place of one.
+) -> tuple[tuple[str, Any], ...]:
+    """Call the project's router targets, each with its ``fastapi.APIRouter``.
 
-    These routes, like the delivery route of ``app.host_external_waits`` served
-    first, are outside ``--auth`` and the Developer dashboard's access policy: they
-    authenticate their own callers (each ``ExternalEventSource`` does for its route).
     A router function that takes ``auth`` gets the dependency ``cayu serve`` resolved,
     adapted as for Cayu's routes to return an ``AuthContext`` (``None`` under
     ``--dev``), so it can protect its routes the same way. The adapter keeps the
@@ -656,17 +657,6 @@ def _include_project_routers(
 
     from fastapi import APIRouter
 
-    reserved = {
-        "/" + path.split("/")[1]
-        for path in (getattr(route, "path", "") for route in server.routes)
-        if path.startswith("/")
-    }
-    hosting = app._external_wait_hosting
-    delivery_path = None if hosting is None else hosting.delivery_path
-    if delivery_path is not None:
-        _include_router(
-            server, hosting.delivery_router(), reserved, None, label="External-wait delivery"
-        )
     built: list[tuple[str, APIRouter]] = []
     for target in targets:
         try:
@@ -686,6 +676,35 @@ def _include_project_routers(
         if not isinstance(router, APIRouter):
             raise ServeError(f"Serve router target {target} must return a fastapi.APIRouter.")
         built.append((target, router))
+    return tuple(built)
+
+
+def _include_project_routers(
+    server: Any,
+    app: Any,
+    built: tuple[tuple[str, Any], ...],
+    *,
+    development: bool,
+) -> None:
+    """Serve the project's own routes, built by ``_build_project_routers``, next to
+    Cayu's, never in place of one.
+
+    These routes, like the delivery route of ``app.host_external_waits`` served
+    first, are outside ``--auth`` and the Developer dashboard's access policy: they
+    authenticate their own callers (each ``ExternalEventSource`` does for its route).
+    """
+
+    reserved = {
+        "/" + path.split("/")[1]
+        for path in (getattr(route, "path", "") for route in server.routes)
+        if path.startswith("/")
+    }
+    hosting = app._external_wait_hosting
+    delivery_path = None if hosting is None else hosting.delivery_path
+    if delivery_path is not None:
+        _include_router(
+            server, hosting.delivery_router(), reserved, None, label="External-wait delivery"
+        )
     # After the router targets, which may subscribe to Cayu Cloud webhooks; none can after.
     from cayu.server.cloud_webhooks import CLOUD_WEBHOOK_PATH
 

@@ -4,6 +4,7 @@
 limit. See ``cayu.connections.slots`` for the slot type. A slot comes from the tools an agent is
 registered with (a connector toolkit's ``Tool.connection_slots``) or from
 ``require_connection``, which wins for the slot's connectors and description where it gives them.
+Its events come only from the application's ``on_connection_event`` handlers for it.
 """
 
 from __future__ import annotations
@@ -71,10 +72,16 @@ class ConnectionSlotEntrances:
         return declared
 
     def connection_slots(self: CayuApp) -> tuple[ConnectionSlot, ...]:
-        """Every declared connection slot, sorted by name."""
+        """Every declared connection slot, sorted by name, each with the events its
+        ``on_connection_event`` handlers take."""
 
-        return self._combined_connection_slots(
-            self._connection_slot_declarations, self._toolkit_connection_slots
+        receiver = self._cloud_webhook_receiver
+        handled = {} if receiver is None else receiver.events_by_slot()
+        return tuple(
+            _with_events(slot, handled.get(slot.name, ()))
+            for slot in self._combined_connection_slots(
+                self._connection_slot_declarations, self._toolkit_connection_slots
+            )
         )
 
     def _connection_slot_names(self: CayuApp) -> set[str]:
@@ -149,6 +156,14 @@ class ConnectionSlotEntrances:
         self._toolkit_connection_slots = toolkit
         if model_slot is not None:
             self._add_setting_model_slot(agent_name, model_slot)
+
+
+def _with_events(slot: ConnectionSlot, events: tuple[str, ...]) -> ConnectionSlot:
+    """``slot`` taking exactly ``events`` (sorted), the handlers' and nothing a declaration gave."""
+
+    if slot.events == events:
+        return slot
+    return ConnectionSlot.model_validate({**slot.model_dump(), "events": events})
 
 
 def _read_once(

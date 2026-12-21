@@ -99,10 +99,14 @@ slots first, then the settings schema. See [Model slots](cayu-cloud.md#model-slo
 
 When the Release declares connection slots (its agents' toolkit tools, or
 `CayuApp.require_connection`), the body
-carries `connection_slots`, `[{"name", "connectors", "scopes", "description"?}]`; it
-is left out when there are none. Cloud answers 422 `connection_slots_invalid` for
-slots it refuses (or names that refusal in another part's `detail.also`) and keeps the
-rest. A Cayu Cloud from before connection slots (or model slots) refuses the whole
+carries `connection_slots`, `[{"name", "connectors", "scopes", "description"?,
+"events"?}]`; it is left out when there are none. A slot's `events` are those its
+`on_connection_event` handlers take, and only a slot with handlers carries them. Cloud
+answers 422 `connection_slots_invalid` for slots it refuses (or names that refusal in
+another part's `detail.also`) and keeps the rest. A Cayu Cloud from before slot events
+refuses slots that carry them for that unknown field; the reporter then declares the
+slots without their events for the rest of the process's life and logs a warning naming
+the slots whose connector events that Cloud won't send. A Cayu Cloud from before connection slots (or model slots) refuses the whole
 registration for the unknown field, `registration_invalid` on `registration` with a
 message naming it; the reporter then registers again without the field it names, and
 raises such a refusal that names none it sent. Either way it
