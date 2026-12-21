@@ -25,6 +25,7 @@ from cayu.approvals.tools import (
     ToolPolicyEvidence,
     copy_pending_tool_approval,
 )
+from cayu.approvals.user_input import PendingUserInput
 from cayu.budgets._run_limit_accounting import (
     pause_run_limit_accounting_context,
 )
@@ -1162,7 +1163,7 @@ class ToolInvocationAdmission:
         request_metadata: dict[str, Any],
         taint_labels: Iterable[str] | None = None,
         tool_round_id: str | None = None,
-        recorded_scope: PendingToolApproval | None = None,
+        recorded_scope: PendingToolApproval | PendingUserInput | None = None,
         dry_run: bool = False,
         reauthorization: bool = False,
         approved_arguments: bool = False,
@@ -1220,7 +1221,7 @@ class ToolInvocationAdmission:
             ),
             workspace_id_explicit=(
                 _workspace_id_explicit(registered_environment)
-                if recorded_scope is None
+                if not isinstance(recorded_scope, PendingToolApproval)
                 else recorded_scope.workspace_id_explicit
             ),
             metadata=policy_metadata,

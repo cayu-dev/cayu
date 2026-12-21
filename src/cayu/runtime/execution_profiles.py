@@ -639,7 +639,9 @@ class ExecutionProfileMismatchError(RuntimeError):
             return [
                 "Next steps: this session has pending work (an approval, user input, tool "
                 "round or unfinished invocation) that must continue under the profile it "
-                "started with, so adoption is not available here, except for a tool approval.",
+                "started with, so adoption is not available here, except for a tool approval, "
+                "and for a question or wake when only Cayu changed and no "
+                "ExecutionProfilePolicy is configured.",
                 "- A pending tool approval can adopt the current profile as it is settled: "
                 "set the `profile_adoption` field of the ToolApprovalRequest (or of the "
                 "inbox settle or tool-approval resolve body), with an ExecutionProfilePolicy "

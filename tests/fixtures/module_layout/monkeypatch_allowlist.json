@@ -6,5 +6,6 @@
   "cayu.runtime._temporary_service_execution:datetime": "Patched with raising=False alongside cayu.deadlines so a clock the module may use stays consistent.",
   "cayu.server._knowledge_flags:ReviseKnowledgeRequest": "Read by FastAPI, not by a function: the route's body annotation resolves in the module's globals when a server is built, so a server built after the patch serves the previous request model.",
   "cayu.storage.postgres:datetime": "The test proves side-effect handoff eligibility uses database time, so the patched process clock must have no effect.",
-  "cayu.storage.tasks_postgres:datetime": "The test proves reclamation uses database time, so the patched process clock must have no effect."
+  "cayu.storage.tasks_postgres:datetime": "The test proves reclamation uses database time, so the patched process clock must have no effect.",
+  "cayu.tasks:deliver_session_wake": "Read at call time by _woken_fork in tests/core/test_fork_controller_simulated_calls.py (`from cayu.tasks import deliver_session_wake` inside the helper), which the upgrade test reuses."
 }

@@ -83,11 +83,7 @@ async def load_recorded_tool_completion_policy(
             if stage is None or stage.logical_step_id != pointer.logical_step_id:
                 raise RuntimeError("Tool completion policy lost its durable model-step evidence.")
             context = model_completion_recovery_context_from_stage(stage)
-    if (
-        context is None
-        or context.interaction_id != active.interaction_id
-        or context.execution_profile_fingerprint != execution_profile.fingerprint
-    ):
+    if context is None or context.interaction_id != active.interaction_id:
         return None
     recorded = _available_component(
         ExecutionProfileComponentClass.FINALIZATION,
@@ -100,6 +96,11 @@ async def load_recorded_tool_completion_policy(
         ),
     )
     if recorded != expected:
+        if context.execution_profile_fingerprint != execution_profile.fingerprint:
+            return None
+        # The step of an earlier profile of this interaction counts when its complete
+        # finalization is the admitted one: paused work can adopt a changed Cayu, which
+        # leaves that component as it was.
         raise RuntimeError("Tool completion policy conflicts with its admitted execution profile.")
     return context.tool_completion
 

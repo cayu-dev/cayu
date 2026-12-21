@@ -421,7 +421,11 @@ Developer dashboard offers the same decision under the update after a
 `profile_changed` refusal, and `cayu inbox approve|deny --adopt-profile --reason ...`
 sends it from a terminal. Use a new `idempotency_key` for each adoption.
 
-A question can't adopt a change the way an approval can: answering one after the
+A question asked before only Cayu changed is answered as usual when the application
+has no `ExecutionProfilePolicy`: the answer adopts the new Cayu version, as an
+approval does.
+
+A question can't adopt any other change the way an approval can: answering one after the
 application changed answers 409 `not_settleable`, naming the changed components.
 Answer it from a server running the configuration it was asked under, or dismiss it,
 which closes the session. A session started under a provider this server doesn't

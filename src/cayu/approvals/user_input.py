@@ -61,6 +61,7 @@ from cayu.tools.exposure import (
 from cayu.vaults.redaction import SecretRedactor
 
 if TYPE_CHECKING:
+    from cayu.sessions._execution_profile_checkpoint import ActiveInvocationExecutionProfile
     from cayu.sessions.records import Session
 
 PENDING_USER_INPUT_CHECKPOINT_KEY = "pending_user_input"
@@ -1283,6 +1284,27 @@ def pending_user_input_digest(pending: PendingUserInput) -> str:
             "pending_user_input",
         )
     ).hexdigest()
+
+
+def pause_belongs_to_invocation(
+    pending: PendingUserInput, active: ActiveInvocationExecutionProfile
+) -> bool:
+    """Whether ``active`` is the invocation that opened ``pending``.
+
+    The pause keeps the execution profile it opened under, which its receipts bind.
+    Within one interaction the active profile moves only by an admission that commits
+    its adoption and advances the run epoch, so a later epoch of the same interaction
+    may run under the profile it adopted.
+    """
+
+    return (
+        pending.session_id == active.session_id
+        and pending.source_interaction_id == active.interaction_id
+        and (
+            pending.execution_profile_fingerprint == active.profile.fingerprint
+            or pending.source_run_epoch < active.run_epoch
+        )
+    )
 
 
 def pending_user_input_identity(pending: PendingUserInput) -> dict[str, Any]:

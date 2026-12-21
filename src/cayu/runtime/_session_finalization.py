@@ -54,6 +54,7 @@ from cayu.approvals.user_input import (
     ambiguous_user_input_supersession_intent_for,
     event_with_ambiguous_user_input_supersession_authority,
     event_with_user_input_supersession_authority,
+    pause_belongs_to_invocation,
     pending_user_input_identity,
     user_input_lifecycle_authority_from_checkpoint,
     user_input_supersession_intent_for,
@@ -962,7 +963,9 @@ def _checkpoint_with_pending_session_interrupt(
             and pending_user_input.session_instance_id == session.instance_id
             and pending_user_input.input_id == expected_foreground_child_wait.parent_effect.pause_id
             and pending_user_input.source_interaction_id == terminal_decision.interaction_id
-            and pending_user_input.execution_profile_fingerprint
+            and active_profile is not None
+            and pause_belongs_to_invocation(pending_user_input, active_profile)
+            and active_profile.profile.fingerprint
             == expected_foreground_child_wait.parent_effect.execution_profile_fingerprint
         )
         # The exact wait was compared above under this transaction. Stopping
@@ -1017,10 +1020,11 @@ def _checkpoint_with_pending_session_interrupt(
                 pending_user_input.session_id != session.id
                 or pending_user_input.session_instance_id != session.instance_id
                 or not current_epoch_matches
-                or pending_user_input.execution_profile_fingerprint != stored_profile.fingerprint
                 or (
-                    active_profile is not None
-                    and active_profile.profile.fingerprint != stored_profile.fingerprint
+                    pending_user_input.execution_profile_fingerprint != stored_profile.fingerprint
+                    if active_profile is None
+                    else active_profile.profile.fingerprint != stored_profile.fingerprint
+                    or not pause_belongs_to_invocation(pending_user_input, active_profile)
                 )
             ):
                 raise RuntimeError(

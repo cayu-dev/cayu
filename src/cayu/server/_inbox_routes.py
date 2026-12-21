@@ -490,8 +490,8 @@ def _refused_settlement(
 
     Only an approval whose change can be adopted is offered ``profile_changed``,
     to be settled again with ``profile_adoption``. A refused adoption, or one
-    already requested, stays a plain conflict. A question can't adopt a change at
-    all, and a session whose provider this server doesn't have can't continue here.
+    already requested, stays a plain conflict. A question adopts a
+    change to Cayu alone by itself and no other, and a session whose provider this server doesn't have can't continue here.
     """
 
     cause = exc.__cause__

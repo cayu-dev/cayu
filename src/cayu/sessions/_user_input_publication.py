@@ -54,6 +54,7 @@ def _validate_user_input_checkpoint_mutation(
         USER_INPUT_SUPERSESSION_INTENT_KEY,
         PendingUserInput,
         UserInputResolutionIntent,
+        pause_belongs_to_invocation,
         pending_user_input_identity,
         require_resolution_intent_matches_pending,
     )
@@ -147,7 +148,12 @@ def _validate_user_input_checkpoint_mutation(
             run_epoch=current_run_epoch,
         )
         or active_profile.interaction_id != intent["source_interaction_id"]
-        or active_profile.profile.fingerprint != intent["execution_profile_fingerprint"]
+        # A pause closes under the profile it opened with, also when the invocation that
+        # answers has adopted another; ``pause_belongs_to_invocation`` checks that below.
+        or (
+            request.kind == "user-input-open"
+            and active_profile.profile.fingerprint != intent["execution_profile_fingerprint"]
+        )
     ):
         raise SessionRuntimePublicationConflict(
             "User-input publication has no exact active invocation authority."
@@ -305,6 +311,10 @@ def _validate_user_input_checkpoint_mutation(
                 "User-input closure has no exact active pause and answer claim."
             ) from exc
         require_resolution_intent_matches_pending(resolution_intent, pending=pending)
+        if not pause_belongs_to_invocation(pending, active_profile):
+            raise SessionRuntimePublicationConflict(
+                "User-input publication has no exact active invocation authority."
+            )
         if any(
             intent.get(key) != value for key, value in pending_user_input_identity(pending).items()
         ):

@@ -15,7 +15,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -83,6 +83,7 @@ from cayu.approvals.user_input import (
     checkpoint_without_exact_pending_user_input,
     event_with_pending_user_input_authority,
     event_with_user_input_supersession_authority,
+    pause_belongs_to_invocation,
     pending_user_input_digest,
     pending_user_input_identity,
     pending_user_input_interruption_payload,
@@ -232,6 +233,7 @@ from cayu.runtime._paused_tool_round import ApprovalRoundPause, PausedToolRound,
 from cayu.runtime._pending_profile_adoption import (
     CLOSED_APPROVAL_REPLAY_DEFERRED_CLASSES,
     PendingProfileAdoption,
+    adopted_pause_profile_fingerprints,
     approval_deferred_component_classes,
     decide_pending_profile_adoption,
     require_paused_round_exposure,
@@ -1042,6 +1044,9 @@ class RecoveryCoordinator:
         )
         pending_call_ids = {call.tool_call_id for call in pending.tool_calls}
         matches: list[Event] = []
+        profile_fingerprints = await adopted_pause_profile_fingerprints(
+            self._session_store, session, pending
+        )
         for event in await self._session_store.load_events(session.id):
             tool_call_id = event.payload.get("tool_call_id")
             if (
@@ -1059,8 +1064,7 @@ class RecoveryCoordinator:
                     tool_call_id=tool_call_id,
                     pause_id=pending.input_id,
                 )
-                or event.payload.get("execution_profile_fingerprint")
-                != pending.execution_profile_fingerprint
+                or event.payload.get("execution_profile_fingerprint") not in profile_fingerprints
                 or event.payload.get("resolution_request_digest")
                 != resolution_intent.resolution_request_digest
             ):
@@ -1272,6 +1276,28 @@ class RecoveryCoordinator:
         scope = await self._fork_workspace_scope(session_id, required=settled is None)
         return stream if scope is None else scoped_event_stream(stream, scope)
 
+    async def _require_no_unresolved_effect(
+        self, session: Session, *, tool_round_id: str, tool_call_ids: Iterable[str]
+    ) -> None:
+        """Refuse to continue a round under another profile with an external effect open.
+
+        Effect intents keep their original profile. Moving the round's authority would
+        make its unresolved calls impossible to reconcile, and under a changed profile
+        only the version that prepared them can.
+        """
+
+        effect_owner = ToolEffectStateOwner(self._session_store)
+        for tool_call_id in tool_call_ids:
+            effect = await effect_owner.resolve_call(
+                session, tool_round_id=tool_round_id, tool_call_id=tool_call_id
+            )
+            if effect is not None and effect.terminal is None:
+                raise ToolApprovalProfileAdoptionRefused(
+                    "The paused round has an unresolved external tool effect bound to "
+                    "the previous execution profile. Settle it with the application "
+                    "version that prepared it before continuing under a new profile."
+                )
+
     async def _prepare_gate_invocation(
         self,
         *,
@@ -1284,6 +1310,7 @@ class RecoveryCoordinator:
         approval: ToolApprovalRequest | None = None,
         paused_tool_exposure: ResolvedToolExposureAuthority | None = None,
         approved_round: PendingToolApproval | None = None,
+        adopts_cayu_change: bool = False,
     ) -> tuple[
         ActiveInvocationExecutionProfile,
         InvocationContext,
@@ -1296,6 +1323,8 @@ class RecoveryCoordinator:
         profile. Callers retain their exact claim, receipt and resolution checks.
         For an ``approval``, a changed profile that the execution-profile policy
         adopts replaces the checkpoint profile; the claim then commits the adoption.
+        ``adopts_cayu_change`` does the same for an answer or a wake, which can't carry
+        an adoption request: only the built-in rule for a changed Cayu can adopt then.
 
         Otherwise an ``approved_round`` runs its recorded calls under the checkpoint
         profile when only classes those calls never read changed, and the returned
@@ -1320,7 +1349,12 @@ class RecoveryCoordinator:
             "retry_policy": semantics.retry_policy,
             "invocation_semantics_available": True,
         }
-        adoptable = approval is not None and self._profile_classifier is not None
+        adoptable = self._profile_classifier is not None and (
+            approval is not None
+            # An application's policy could adopt more, such as narrower egress, which
+            # needs the cutover only an ordinary resume performs.
+            or (adopts_cayu_change and self._profile_classifier.policy_identity is None)
+        )
         deferred_classes = (
             frozenset()
             if approved_round is None
@@ -1335,8 +1369,9 @@ class RecoveryCoordinator:
         except ExecutionProfileMismatchError:
             if not (adoptable or deferred_classes):
                 raise
-            if approval is not None and self._profile_classifier is not None:
-                if approval.profile_adoption is not None:
+            if adoptable and self._profile_classifier is not None:
+                intent = None if approval is None else approval.profile_adoption
+                if intent is not None:
                     require_paused_round_exposure(paused_tool_exposure, registered_agent)
                 adoption = await decide_pending_profile_adoption(
                     session=session,
@@ -1344,9 +1379,13 @@ class RecoveryCoordinator:
                         **continuation_arguments
                     ),
                     classifier=self._profile_classifier,
-                    intent=approval.profile_adoption,
-                    adoption_request_fingerprint=tool_approval_adoption_request_fingerprint(
-                        approval, redactor=self._secret_redactor
+                    intent=intent,
+                    adoption_request_fingerprint=(
+                        None
+                        if approval is None
+                        else tool_approval_adoption_request_fingerprint(
+                            approval, redactor=self._secret_redactor
+                        )
                     ),
                     session_store=self._session_store,
                     event_writer=self._event_writer,
@@ -1548,7 +1587,7 @@ class RecoveryCoordinator:
             or pending.session_instance_id != loaded_session.instance_id
             or (
                 active_profile is not None
-                and pending.execution_profile_fingerprint != active_profile.profile.fingerprint
+                and not pause_belongs_to_invocation(pending, active_profile)
             )
         ):
             raise SessionRuntimePublicationConflict(
@@ -1618,7 +1657,12 @@ class RecoveryCoordinator:
             field_name="UserInputResponse.structured_output",
         )
 
-        execution_profile_snapshot, invocation_context, _, _ = await self._prepare_gate_invocation(
+        (
+            execution_profile_snapshot,
+            invocation_context,
+            profile_adoption,
+            _,
+        ) = await self._prepare_gate_invocation(
             session=loaded_session,
             checkpoint=checkpoint,
             semantics=invocation_semantics,
@@ -1627,7 +1671,12 @@ class RecoveryCoordinator:
             secret_resolution_scope="unknown"
             if pending.assistant_publication is None
             else pending.assistant_publication.secret_resolution_scope,
+            adopts_cayu_change=foreground_gate is None and effect_reconciliation is None,
         )
+        if profile_adoption is not None:
+            await self._revalidate_paused_input_round(
+                loaded_session, pending, response, invocation_context
+            )
         registered_agent = invocation_context.registered_agent
         registered_provider = invocation_context.registered_provider
         registered_environment = invocation_context.registered_environment
@@ -1714,10 +1763,16 @@ class RecoveryCoordinator:
             after_admission=after_admission,
             on_admitted=on_admitted,
             invocation_context=invocation_context,
+            profile_adoption=profile_adoption,
         )
         if claimed_intent is None:
             raise RuntimeError("User-input answer claim completed without durable intent.")
-        invocation_context = invocation_context.with_rebound_session(
+        rebind = (
+            invocation_context.with_rebound_session
+            if profile_adoption is None
+            else invocation_context.with_adopted_session
+        )
+        invocation_context = rebind(
             session,
             active_profile=execution_profile_snapshot.model_copy(
                 update={"run_epoch": session.run_epoch}
@@ -1745,6 +1800,10 @@ class RecoveryCoordinator:
         ledger = self._recovery_admission.ledger(invocation_context)
         authoritative_failure: BaseException | None = None
         try:
+            if profile_adoption is not None:
+                # Inside the cleanup boundary: the session is already claimed.
+                await self._event_writer.fan_out_persisted([profile_adoption.decision.event])
+                yield profile_adoption.decision.event
             if resumed_event is not None:
                 yield resumed_event
             async for event in continuation_stream:
@@ -1779,6 +1838,53 @@ class RecoveryCoordinator:
                         ),
                     ),
                 )
+
+    async def _revalidate_paused_input_round(
+        self,
+        session: Session,
+        pending: PendingUserInput,
+        response: UserInputResponse | UserInputRecoveryRequest,
+        invocation_context: InvocationContext,
+    ) -> None:
+        """Check the calls beside a question or wake before its round changes profile."""
+
+        await self._require_no_unresolved_effect(
+            session,
+            tool_round_id=pending.tool_round_id,
+            tool_call_ids=[call.tool_call_id for call in pending.tool_calls],
+        )
+        events = await self._session_store.load_events(session.id)
+        simulated = simulated_in(session, invocation_context.registered_agent)
+        recorded: dict[str, runtime_records.ToolCallOutcome] = {}
+        # The continuation repeats this inside its interruption boundary, where a call
+        # that started without a terminal result is handed to manual recovery.
+        with contextlib.suppress(Exception):
+            recorded = approval_support.recorded_round_tool_outcomes(
+                events=events,
+                pending_calls=pending.tool_calls,
+                input_id=pending.input_id,
+                tool_round_identity=ToolRoundIdentity(
+                    tool_round_id=pending.tool_round_id,
+                    model_step_id=pending.model_step_id,
+                    model_attempt_id=pending.model_attempt_id,
+                ),
+                staged_terminals=pending.staged_terminals,
+                answered_by_runtime=simulated,
+                started_again=set(),
+            )
+        await revalidate_paused_tool_calls(
+            approval=pending,
+            request_metadata=response.metadata,
+            # A simulated call runs nothing, so its policy is never asked.
+            recorded_call_ids=recorded.keys()
+            | {call.tool_call_id for call in pending.tool_calls if simulated(call)},
+            gating_arguments=None,
+            gating_reauthorized=True,
+            session=session,
+            invocation_context=invocation_context,
+            admission=self._tool_invocation.admission,
+            redactor=self._secret_redactor,
+        )
 
     async def recover_user_input_request(
         self,
@@ -1865,7 +1971,7 @@ class RecoveryCoordinator:
             or pending.session_instance_id != loaded_session.instance_id
             or (
                 active_profile is not None
-                and pending.execution_profile_fingerprint != active_profile.profile.fingerprint
+                and not pause_belongs_to_invocation(pending, active_profile)
             )
         ):
             raise SessionRuntimePublicationConflict(
@@ -2456,22 +2562,11 @@ class RecoveryCoordinator:
             ),
         )
         if profile_adoption is not None or model_continuation_check is not None:
-            # Effect intents keep their original profile. Moving the round's
-            # authority would make its unresolved calls impossible to reconcile,
-            # and under a changed profile only the version that prepared them can.
-            effect_owner = ToolEffectStateOwner(self._session_store)
-            for call in candidate_round.tool_calls:
-                effect = await effect_owner.resolve_call(
-                    loaded_session,
-                    tool_round_id=candidate_round.tool_round_id,
-                    tool_call_id=call.tool_call_id,
-                )
-                if effect is not None and effect.terminal is None:
-                    raise ToolApprovalProfileAdoptionRefused(
-                        "The paused round has an unresolved external tool effect bound to "
-                        "the previous execution profile. Settle it with the application "
-                        "version that prepared it before continuing under a new profile."
-                    )
+            await self._require_no_unresolved_effect(
+                loaded_session,
+                tool_round_id=candidate_round.tool_round_id,
+                tool_call_ids=[call.tool_call_id for call in candidate_round.tool_calls],
+            )
         registered_agent = invocation_context.registered_agent
         registered_provider = invocation_context.registered_provider
         registered_environment = invocation_context.registered_environment

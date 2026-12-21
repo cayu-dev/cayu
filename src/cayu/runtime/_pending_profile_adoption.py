@@ -1,8 +1,9 @@
-"""Let a pending tool approval settle after the application's execution profile changed.
+"""Let paused work continue after the application's execution profile changed.
 
 A paused invocation keeps the execution profile it started with. These parts let
 a pending tool approval adopt the current profile after an application upgrade
-(most often a new Cayu version):
+(most often a new Cayu version), and let an answered question or a due wake adopt
+a change to Cayu alone:
 
 - ``decide_pending_profile_adoption`` asks the application's
   ``ExecutionProfilePolicy`` (or the built-in rule for a Cayu-only change) whether
@@ -15,6 +16,8 @@ a pending tool approval adopt the current profile after an application upgrade
   call and arguments it was requested for.
 - ``prepare_adopting_continuation_command`` turns the claim into one typed
   admission that commits the adoption decision with the continued interaction.
+- ``adopted_pause_profile_fingerprints`` names the profiles a question or a wake has
+  moved to since it paused, whose own record keeps the profile it opened under.
 - ``approval_deferred_component_classes`` names the classes an approved round's
   calls never read, so approving it compares them only before the model continues.
 """
@@ -37,6 +40,8 @@ from cayu.approvals.tools import (
     ToolApprovalRequest,
     ToolPolicyEvidence,
 )
+from cayu.approvals.user_input import PendingUserInput
+from cayu.events import EventType
 from cayu.execution_profiles import (
     ExecutionProfileAdoptionIntent,
     ExecutionProfileComponentClass,
@@ -82,6 +87,7 @@ from cayu.sessions.checkpoints import (
     CHECKPOINT_SCHEMA_VERSION_KEY,
     INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY,
 )
+from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.records import Session, SessionRuntimeIdentity, SessionStatus, copy_session
 from cayu.sessions.store import SessionStore
 from cayu.sessions.transcript_input import DeferredInteractionInput
@@ -282,6 +288,42 @@ async def decide_pending_profile_adoption(
     )
 
 
+async def adopted_pause_profile_fingerprints(
+    session_store: SessionStore, session: Session, pending: PendingUserInput
+) -> frozenset[str]:
+    """Every profile ``pending``'s invocation has run under since it paused.
+
+    The pause's opening and closing receipts bind the profile it opened under, so
+    that record stays as it is when a continuation adopts another profile. The
+    adoption is the decision its claim committed in the same transaction: follow
+    those decisions back from the session's present profile. No turn starts while the
+    session waits, so they are its newest ones.
+    """
+
+    paused = pending.execution_profile_fingerprint
+    current = execution_profile_from_session_metadata(session.metadata).fingerprint
+    reached = {current}
+    query = EventQuery(
+        session_id=session.id,
+        event_type=EventType.SESSION_EXECUTION_PROFILE_DECIDED,
+        order_by=EventOrder.SEQUENCE_DESC,
+    )
+    while True:
+        records = await session_store.query_events(query)
+        for record in records:
+            payload = record.event.payload
+            if (
+                payload.get("decision") != ExecutionProfileDecisionKind.ADOPTED.value
+                or payload["candidate_profile"]["fingerprint"] != current
+            ):
+                return frozenset(reached) if paused in reached else frozenset({paused})
+            current = payload["expected_profile"]["fingerprint"]
+            reached.add(current)
+        if len(records) < query.limit:
+            return frozenset(reached) if paused in reached else frozenset({paused})
+        query = query.model_copy(update={"before_sequence": records[-1].sequence})
+
+
 def approval_deferred_component_classes(
     approval: PendingToolApproval,
     registered_agent: runtime_records.RegisteredAgentState,
@@ -341,7 +383,7 @@ def require_paused_round_exposure(
 
 async def revalidate_paused_tool_calls(
     *,
-    approval: PendingToolApproval,
+    approval: PendingToolApproval | PendingUserInput,
     request_metadata: dict[str, Any],
     recorded_call_ids: Collection[str],
     gating_arguments: dict[str, Any] | None,
@@ -362,7 +404,8 @@ async def revalidate_paused_tool_calls(
     ``gating_arguments`` are the arguments the approved call will actually run
     with when they differ from the proposal (an edit, possibly pinned by an
     earlier claim); ``gating_reauthorized`` says they were already checked
-    against the current tool and policy.
+    against the current tool and policy. A question or a wake (``approval`` is a
+    ``PendingUserInput``) passes it too: its gating call gets the answer and never runs.
     """
 
     registered_agent = invocation_context.registered_agent
@@ -514,6 +557,7 @@ def prepare_adopting_continuation_command(
 __all__ = [
     "CLOSED_APPROVAL_REPLAY_DEFERRED_CLASSES",
     "PendingProfileAdoption",
+    "adopted_pause_profile_fingerprints",
     "approval_deferred_component_classes",
     "decide_pending_profile_adoption",
     "prepare_adopting_continuation_command",

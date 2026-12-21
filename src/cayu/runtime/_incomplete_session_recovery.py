@@ -35,6 +35,7 @@ from cayu.approvals.user_input import (
     PendingUserInput,
     UserInputPauseState,
     ambiguous_pending_user_input_from_checkpoint,
+    pause_belongs_to_invocation,
     pending_user_input_interruption_payload,
     public_pending_user_input_event_payload,
     user_input_lifecycle_authority_from_checkpoint,
@@ -7268,8 +7269,19 @@ class IncompleteSessionRecovery:
         ):
             raise SessionStatusConflict("Lost session's retained work changed.")
         pending = approval or user_input or round_now
-        if pending is not None and (
-            pending.execution_profile_fingerprint != invocation_context.profile.fingerprint
+        active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        if (
+            pending is not None
+            and pending.execution_profile_fingerprint != invocation_context.profile.fingerprint
+            # A question or wake keeps the profile it opened under when its
+            # interrupted continuation adopted another.
+            and not (
+                active is not None
+                and active.profile == invocation_context.profile
+                and pending is user_input
+                and user_input is not None
+                and pause_belongs_to_invocation(user_input, active)
+            )
         ):
             raise SessionStatusConflict("Lost retained work lacks its exact invocation profile.")
         children = (

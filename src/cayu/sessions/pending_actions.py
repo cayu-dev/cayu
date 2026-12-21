@@ -27,6 +27,7 @@ from cayu.approvals.tools import (
 from cayu.approvals.user_input import (
     USER_INPUT_SUPERSESSION_INTENT_KEY,
     PendingUserInput,
+    pause_belongs_to_invocation,
     public_pending_user_input_prompt,
     user_input_lifecycle_authority_from_checkpoint,
 )
@@ -37,6 +38,9 @@ from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions import _staged_tool_terminal_reader as staged_terminal_reader
 from cayu.sessions import _tool_call_evidence as tool_call_evidence
+from cayu.sessions._execution_profile_checkpoint import (
+    active_invocation_execution_profile_from_checkpoint,
+)
 from cayu.sessions.pending_action_contracts import (
     _SOURCE_LINKAGE_FIELDS,
     MAX_PENDING_ACTION_LEDGER_EVENTS_PER_CALL,
@@ -160,7 +164,17 @@ def pending_action_evidence_round_from_checkpoint(
 
     if checkpoint is None:
         return None
-    return _pending_action_evidence_round(*_pending_checkpoint_candidates(checkpoint))
+    candidates = _pending_checkpoint_candidates(checkpoint)
+    evidence = _pending_action_evidence_round(*candidates)
+    pending_input = candidates[1]
+    if evidence is None or pending_input is None:
+        return evidence
+    active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+    if active is None or not pause_belongs_to_invocation(pending_input, active):
+        return evidence
+    # The pause keeps the profile it opened under, which its receipts bind. Its round
+    # runs under the one its invocation has since adopted, as an approval's does.
+    return evidence.model_copy(update={"execution_profile_fingerprint": active.profile.fingerprint})
 
 
 def _pending_checkpoint_candidates(
