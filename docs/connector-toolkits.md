@@ -910,7 +910,8 @@ assert not fake.unanswered
   `id` and a `node_id` every issue answer carries (a simplification: a pull's id is its
   issue's; GitHub's differ). A label given to an
   issue is added to the repository's `labels` (`Label`) unless it has one of that name,
-  ignoring case. An issue's `sub_issues` are its children's ids, in link order. A pull answers `mergeable: null` on its
+  ignoring case. An issue's `sub_issues` are its children's ids, in link order,
+  from any of its owner's repositories, as GitHub links them. A pull answers `mergeable: null` on its
   first `mergeable_unknown_reads` reads, and `mergeable_state: "behind"` only with
   `requires_up_to_date=True`, as under branch protection, when its compare with its base
   branch counts it behind. Its payload carries `base.sha` (its
@@ -961,8 +962,7 @@ assert not fake.unanswered
   changes on the base, not a path the base already had as the head has it.
 
   Symlinks' contents, a directory's but by GitHub's `object` media type, submodules, refs other than branches, a protected branch's ref update,
-  commit signatures, an author date other than the committer's and sub-issues from another
-  repository aren't modelled.
+  commit signatures and an author date other than the committer's aren't modelled.
 - **Routes.** The repository itself, pulls (open from a branch, list, read, edit, files, merge,
   update-branch, reviews), compare, commits (a branch's, one with its files, its git object, its pull
   requests, its check runs and combined status), branches, a branch's ref and its deletion,
@@ -1006,7 +1006,9 @@ assert not fake.unanswered
   with no entries, an unknown `base_tree` or entry `sha`, both `sha` and `content`, a path under
   a file or a deletion of a path its base lacks; a commit of an unknown tree or parent; a ref
   that exists or names an unknown commit, or a move that isn't a fast-forward; a sub-issue
-  under a pull, itself or its own sub-issue, linked already or with another parent; and a body
+  under a pull, itself or its own sub-issue, linked already or with another parent, or from
+  another owner's repository (the fake's own text: GitHub documents the rule, not its words);
+  and a body
   missing a required field (other than a blob's `content`). A `sub_issue_id` of no issue or of
   a pull is 404, as is the parent of an issue without one. A collaborator's permission is set on the
   repository; anyone else's is `read` on a public repository and `none` on a private one, and a

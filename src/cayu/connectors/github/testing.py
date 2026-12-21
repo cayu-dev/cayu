@@ -219,7 +219,7 @@ class Label:
 class Issue:
     """An issue; ``PullRequest`` is one too, as on GitHub, sharing its numbers. ``id`` is
     its numeric id (a pull's is its issue's), which ``sub_issues`` lists its children by, in
-    the order they were linked."""
+    the order they were linked; a child may be in any repository of the same owner."""
 
     number: int
     title: str = ""
@@ -1138,19 +1138,50 @@ def _label_body(repository: Repository, name: str) -> dict[str, Any]:
     }
 
 
-def _sub_issues(repository: Repository, issue: Issue) -> list[Issue]:
-    """An issue's sub-issues, in the order they were linked."""
+def _issue_of(fake: FakeGitHub, wanted: int) -> tuple[Repository, Issue] | None:
+    """The issue or pull whose ``id`` is ``wanted``, in whichever repository has it: ids are
+    unique across the fake, as across GitHub."""
 
-    if not issue.sub_issues:
-        return []
-    by_id = {item.id: item for item in repository.issues.values()}
-    return [by_id[child] for child in issue.sub_issues if child in by_id]
+    return next(
+        (
+            (repository, issue)
+            for repository in fake.repositories.values()
+            for issue in repository.issues.values()
+            if issue.id == wanted
+        ),
+        None,
+    )
 
 
-def _issue_body(repository: Repository, issue: Issue) -> dict[str, Any]:
-    kind = "pull" if isinstance(issue, PullRequest) else "issues"
-    children = _sub_issues(repository, issue)
+def _sub_issues(fake: FakeGitHub, issue: Issue) -> list[tuple[Repository, Issue]]:
+    """An issue's sub-issues, each with its repository, in the order they were linked."""
+
+    found = (_issue_of(fake, child) for child in issue.sub_issues)
+    return [item for item in found if item is not None]
+
+
+def _owner(repository: Repository) -> str:
+    return repository.full_name.partition("/")[0].casefold()
+
+
+def _issue_body(fake: FakeGitHub, repository: Repository, issue: Issue) -> dict[str, Any]:
+    """An issue, or a pull as the issues routes answer it, with its sub-issues' summary: its
+    children in any repository."""
+
+    children = [child for _, child in _sub_issues(fake, issue)]
     completed = sum(child.state == "closed" for child in children)
+    return {
+        **_item_body(repository, issue),
+        "sub_issues_summary": {
+            "total": len(children),
+            "completed": completed,
+            "percent_completed": completed * 100 // len(children) if children else 0,
+        },
+    }
+
+
+def _item_body(repository: Repository, issue: Issue) -> dict[str, Any]:
+    kind = "pull" if isinstance(issue, PullRequest) else "issues"
     node = base64.b64encode(f"{repository.id}:{issue.id}".encode()).decode().rstrip("=")
     body: dict[str, Any] = {
         "id": issue.id,
@@ -1168,11 +1199,6 @@ def _issue_body(repository: Repository, issue: Issue) -> dict[str, Any]:
         "html_url": _html(repository, kind, issue.number),
         "created_at": _iso(issue.created_at),
         "updated_at": _iso(issue.updated_at or issue.created_at),
-        "sub_issues_summary": {
-            "total": len(children),
-            "completed": completed,
-            "percent_completed": completed * 100 // len(children) if children else 0,
-        },
     }
     if isinstance(issue, PullRequest):
         body["pull_request"] = {"html_url": body["html_url"]}
@@ -1182,8 +1208,8 @@ def _issue_body(repository: Repository, issue: Issue) -> dict[str, Any]:
 def _pull_body(repository: Repository, pull: PullRequest, *, full: bool) -> dict[str, Any]:
     """A pull as a listing answers it, or (``full``) as its own read does, with mergeability."""
 
-    body = _issue_body(repository, pull)
-    del body["pull_request"], body["comments"], body["state_reason"], body["sub_issues_summary"]
+    body = _item_body(repository, pull)
+    del body["pull_request"], body["comments"], body["state_reason"]
     fork = pull.head_repository
     head_repository = (
         None
@@ -1561,7 +1587,7 @@ def _edit_issue(r: _Served) -> ConnectionResponse:
     issue.state_reason = change.get("state_reason", "reopened" if reopened else issue.state_reason)
     _relabel(r, issue, list(dict.fromkeys(change.get("labels", issue.labels))))
     issue.updated_at = r.fake.clock()
-    return reply(200, _issue_body(r.repository, issue))
+    return reply(200, _issue_body(r.fake, r.repository, issue))
 
 
 def _merge(r: _Served) -> ConnectionResponse:
@@ -2268,7 +2294,7 @@ def _list_issues(r: _Served) -> ConnectionResponse:
         and (since is None or (issue.updated_at or issue.created_at) >= since)
         and r.fake.listed(issue.created_at)
     ]
-    return r.page([_issue_body(r.repository, issue) for issue in _sorted(r, issues)])
+    return r.page([_issue_body(r.fake, r.repository, issue) for issue in _sorted(r, issues)])
 
 
 def _create_issue(r: _Served) -> ConnectionResponse:
@@ -2290,7 +2316,7 @@ def _create_issue(r: _Served) -> ConnectionResponse:
         author=r.fake.login,
     )
     _relabel(r, issue, list(dict.fromkeys(asked.get("labels", []))))
-    return reply(201, _issue_body(r.repository, issue))
+    return reply(201, _issue_body(r.fake, r.repository, issue))
 
 
 def _assignees(r: _Served) -> ConnectionResponse:
@@ -2309,7 +2335,7 @@ def _assignees(r: _Served) -> ConnectionResponse:
     else:
         issue.assignees = list(dict.fromkeys(issue.assignees + _assignable(r, asked)))
     issue.updated_at = r.fake.clock()
-    return reply(201 if r.call.method == "POST" else 200, _issue_body(r.repository, issue))
+    return reply(201 if r.call.method == "POST" else 200, _issue_body(r.fake, r.repository, issue))
 
 
 def _assignable(r: _Served, logins: Iterable[str]) -> list[str]:
@@ -2368,7 +2394,7 @@ def _events(r: _Served) -> ConnectionResponse:
 
 def _get_issue(r: _Served) -> ConnectionResponse:
     issue = r.item()
-    return _not_found() if issue is None else reply(200, _issue_body(r.repository, issue))
+    return _not_found() if issue is None else reply(200, _issue_body(r.fake, r.repository, issue))
 
 
 def _list_comments(r: _Served) -> ConnectionResponse:
@@ -2494,8 +2520,18 @@ def _create_label(r: _Served) -> ConnectionResponse:
     return reply(201, _label_body(r.repository, label.name))
 
 
-def _parent(repository: Repository, issue: Issue) -> Issue | None:
-    return next((item for item in repository.issues.values() if issue.id in item.sub_issues), None)
+def _parent(fake: FakeGitHub, issue: Issue) -> tuple[Repository, Issue] | None:
+    """The issue ``issue`` is a sub-issue of, with its repository: any of the owner's."""
+
+    return next(
+        (
+            (repository, item)
+            for repository in fake.repositories.values()
+            for item in repository.issues.values()
+            if issue.id in item.sub_issues
+        ),
+        None,
+    )
 
 
 def _unlinked(reason: str) -> ConnectionResponse:
@@ -2505,10 +2541,12 @@ def _unlinked(reason: str) -> ConnectionResponse:
 
 
 def _add_sub_issue(r: _Served) -> ConnectionResponse:
-    """Link an issue of the repository, by its ``id``, under this one, answering the parent,
-    with GitHub's errors: 404 for no such issue (a pull request is none); 422 for a pull as the
-    parent, the issue itself, one linked here already, one of its own ancestors, or one with
-    another parent, unless ``replace_parent`` moves it here."""
+    """Link an issue, by its ``id``, under this one, answering the parent: one of any
+    repository of the same owner, as GitHub's API takes it. GitHub's errors: 404 for no such
+    issue (a pull request is none); 422 for a pull as the parent, the issue itself, one of
+    another owner, one linked here already, one of its own ancestors, or one with another
+    parent, unless ``replace_parent`` moves it here. The text of the refusal across owners is
+    the fake's own: GitHub documents the rule, not its words."""
 
     parent = r.item()
     asked = r.asked("sub_issue_id", "replace_parent")
@@ -2521,33 +2559,33 @@ def _add_sub_issue(r: _Served) -> ConnectionResponse:
         return _unrequestable(
             f"Invalid property /sub_issue_id: `{json.dumps(wanted)}` is not of type `integer`."
         )
-    everywhere = (item for found in r.fake.repositories.values() for item in found.issues.values())
-    child = next((item for item in everywhere if item.id == wanted), None)
-    if child is not None and r.repository.issues.get(child.number) is not child:
-        raise r.fake.unanswerable(r.call, "FakeGitHub links sub-issues within one repository.")
-    if child is None or isinstance(child, PullRequest):
+    found = _issue_of(r.fake, wanted)
+    if found is None or isinstance(found[1], PullRequest):
         return _not_found()
+    home, child = found
     if isinstance(parent, PullRequest):
         return _unlinked("Parent may only be an issue")
     if child is parent:
         return _unlinked("Sub issue cannot be the same as the parent issue")
-    linked = _parent(r.repository, child)
-    if linked is parent:
+    if _owner(home) != _owner(r.repository):
+        return _unlinked("Sub issue must belong to the same repository owner as the parent issue")
+    linked = _parent(r.fake, child)
+    if linked is not None and linked[1] is parent:
         return _unlinked(
             "Issue may not contain duplicate sub-issues and Sub issue may only have one parent"
         )
-    above = _parent(r.repository, parent)
-    while above is not None and above is not child:
-        above = _parent(r.repository, above)
-    if above is child:
+    above = _parent(r.fake, parent)
+    while above is not None and above[1] is not child:
+        above = _parent(r.fake, above[1])
+    if above is not None:
         return _unlinked("Sub issue may not create a circular dependency")
     if linked is not None:
         if not asked.get("replace_parent"):
             return _unlinked("Sub issue may only have one parent")
-        linked.sub_issues.remove(child.id)
+        linked[1].sub_issues.remove(child.id)
     parent.sub_issues.append(child.id)
     parent.updated_at = r.fake.clock()
-    return reply(201, _issue_body(r.repository, parent))
+    return reply(201, _issue_body(r.fake, r.repository, parent))
 
 
 def _list_sub_issues(r: _Served) -> ConnectionResponse:
@@ -2555,17 +2593,18 @@ def _list_sub_issues(r: _Served) -> ConnectionResponse:
     if parent is None:
         return _not_found()
     r.filters()
-    return r.page([_issue_body(r.repository, child) for child in _sub_issues(r.repository, parent)])
+    children = _sub_issues(r.fake, parent)
+    return r.page([_issue_body(r.fake, home, child) for home, child in children])
 
 
 def _get_parent(r: _Served) -> ConnectionResponse:
     issue = r.item()
     if issue is None:
         return _not_found()
-    parent = _parent(r.repository, issue)
+    parent = _parent(r.fake, issue)
     if parent is None:
         return _error(404, "No parent issue found")
-    return reply(200, _issue_body(r.repository, parent))
+    return reply(200, _issue_body(r.fake, *parent))
 
 
 def _list_releases(r: _Served) -> ConnectionResponse:

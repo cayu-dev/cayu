@@ -2264,12 +2264,53 @@ def test_an_issue_answers_its_ids_and_a_sub_issue_link_is_refused_as_github_refu
     assert (tracker.sub_issues, child.sub_issues) == ([child.id], [])
 
 
+def test_a_sub_issue_links_across_an_owners_repositories_not_across_owners() -> None:
+    fake = _fake()
+    tracker, other = fake.add_issue(REPO, 1), fake.add_issue(REPO, 2)
+    child = fake.add_issue("acme/other", 5, title="Elsewhere")
+    stranger = fake.add_issue("mallory/widgets", 6)
+    gh = fake.client()
+
+    linked = run(github.link_sub_issue(gh, REPO, 1, child_id=child.id))
+    again = run(github.link_sub_issue(gh, REPO, 1, child_id=child.id))
+    [listed] = run(gh.get(f"/repos/{REPO}/issues/1/sub_issues"))
+    parent = run(gh.get("/repos/acme/other/issues/5/parent"))
+    read = run(gh.get(f"/repos/{REPO}/issues/1"))
+    assert (linked, again) == (github.WriteOutcome.CREATED, github.WriteOutcome.FOUND)
+    assert (listed["id"], listed["html_url"]) == (
+        child.id,
+        "https://github.com/acme/other/issues/5",
+    )
+    assert (parent["id"], parent["html_url"]) == (tracker.id, f"https://github.com/{REPO}/issues/1")
+    assert read["sub_issues_summary"]["total"] == 1
+
+    # One parent across repositories: a second is refused unless it replaces the first.
+    with pytest.raises(github.GitHubConflict):
+        run(github.link_sub_issue(gh, REPO, 2, child_id=child.id))
+    moved = run(github.link_sub_issue(gh, REPO, 2, child_id=child.id, replace_parent=True))
+    assert moved is github.WriteOutcome.CREATED
+    assert (tracker.sub_issues, other.sub_issues) == ([], [child.id])
+
+    # A circle through another repository is refused.
+    circle = _refused(
+        gh.post("/repos/acme/other/issues/5/sub_issues", json={"sub_issue_id": other.id})
+    )
+    assert circle.status == 422
+
+    # Another owner's issue is refused, and links nothing.
+    refused = _refused(
+        gh.post(f"/repos/{REPO}/issues/1/sub_issues", json={"sub_issue_id": stranger.id})
+    )
+    assert (refused.status, "same repository owner" in str(refused)) == (422, True)
+    assert tracker.sub_issues == []
+    with pytest.raises(github.GitHubNotFound):
+        run(gh.get("/repos/mallory/widgets/issues/6/parent"))
+    assert not fake.unanswered
+
+
 def test_git_data_writes_the_fake_doesnt_model_are_unanswered() -> None:
     fake = _fake()
     fake.add_branch(REPO, "main", ["c1"], protected=True)
-    fake.add_repository("acme/other")
-    elsewhere = fake.add_issue("acme/other", 1)
-    fake.add_issue(REPO, 1)
     tree = _tree(fake, [_file("src/a.py", "a")])["sha"]
     gh = fake.client()
     commit = run(
@@ -2290,7 +2331,6 @@ def test_git_data_writes_the_fake_doesnt_model_are_unanswered() -> None:
             },
         ),
         gh.get(f"/repos/{REPO}/contents/src", query={"ref": "x"}),
-        gh.post(f"/repos/{REPO}/issues/1/sub_issues", json={"sub_issue_id": elsewhere.id}),
         gh.post(f"/repos/{REPO}/git/blobs", json={"content": "x", "encoding": "latin-1"}),
     ]
 
