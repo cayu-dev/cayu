@@ -7,6 +7,7 @@ import contextvars
 import hashlib
 import importlib
 import json
+import logging
 import math
 import re
 import threading
@@ -51,6 +52,7 @@ from cayu.providers._http import (
     sanitize_provider_cancellation,
 )
 from cayu.providers._output_caps import (
+    bundled_model_catalog,
     catalog_max_output_tokens,
     older_claude_max_output_tokens,
 )
@@ -110,6 +112,8 @@ from cayu.providers.deadlines import (
 )
 from cayu.providers.request_controls import ModelRequestControls, request_controls_from_values
 
+logger = logging.getLogger(__name__)
+
 # Caps sent when neither the request nor the provider names one and the bundled catalog
 # does not know the model: Claude models take the larger one; other families on
 # Bedrock each have their own, often lower, ceiling and keep the conservative one.
@@ -142,6 +146,10 @@ BedrockResourceType = Literal[
 ]
 BedrockProfileScope = Literal["global", "geographic"]
 _BEDROCK_RESOURCE_TYPES = frozenset(get_args(BedrockResourceType))
+# ARNs whose resource ID names no model, so nothing says whether it caches.
+_BEDROCK_OPAQUE_RESOURCE_TYPES = frozenset(
+    {"application_inference_profile", "provisioned_model", "custom_model", "unknown"}
+)
 _BEDROCK_PROFILE_SCOPES = frozenset(get_args(BedrockProfileScope))
 _BEDROCK_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _BEDROCK_REASONING_PROVENANCE = ReasoningStateProvenance(
@@ -284,14 +292,25 @@ def completed_bedrock_billing_identity(
 BEDROCK_STREAM_QUEUE_SIZE = 32
 
 _RESERVED_BEDROCK_OPTIONS = frozenset({"modelId", "messages", "system", "toolConfig"})
-_BEDROCK_CROSS_REGION_PREFIXES = frozenset({"us", "eu", "apac", "jp", "au", "ca", "global"})
+_BEDROCK_CROSS_REGION_PREFIXES = frozenset(
+    {"us", "us-gov", "eu", "apac", "jp", "au", "ca", "global"}
+)
+# Claude families Bedrock documents with prompt caching, for a model the bundled
+# catalog does not know (Bedrock's prompt caching guide, "Supported models").
 _BEDROCK_PROMPT_CACHE_MODEL_PREFIXES = (
     "anthropic.claude-3-5-haiku",
     "anthropic.claude-3-7-sonnet",
     "anthropic.claude-sonnet-4",
     "anthropic.claude-opus-4",
     "anthropic.claude-haiku-4",
+    "anthropic.claude-sonnet-5",
+    "anthropic.claude-opus-5",
+    "anthropic.claude-haiku-5",
+    "anthropic.claude-fable-",
+    "anthropic.claude-mythos-",
 )
+# A Bedrock model ID's version suffix (``-v1:0``, ``-v1``) and release date.
+_BEDROCK_MODEL_VERSION_SUFFIX = re.compile(r"(?:-\d{8})?(?:-v\d+(?::\d+)?)?$")
 _STREAM_ERROR_STATUS = {
     "internalServerException": 500,
     "modelStreamErrorException": 424,
@@ -457,8 +476,21 @@ class BedrockProvider(ModelProvider):
         options: Mapping[str, Any],
     ) -> CachePolicy | None:
         default = self.cache_policy
-        if default is None and bedrock_model_supports_default_prompt_caching(model):
-            default = CachePolicy()
+        if default is None:
+            if bedrock_model_supports_default_prompt_caching(model):
+                default = CachePolicy()
+            elif (
+                options.get("cache_policy") is None
+                and model not in self._uncached_opaque_models
+                and _bedrock_resource_identity(model)[0] in _BEDROCK_OPAQUE_RESOURCE_TYPES
+            ):
+                self._uncached_opaque_models.add(model)
+                logger.info(
+                    "Bedrock model %s names no model, so its requests are not prompt-cached; "
+                    "pass BedrockProvider(cache_policy=CachePolicy()) if it is a model "
+                    "with prompt caching.",
+                    model,
+                )
         return resolve_cache_policy(default, options)
 
     def request_cache_policy(self, request: ModelRequest) -> CachePolicy | None:
@@ -529,6 +561,8 @@ class BedrockProvider(ModelProvider):
         # families; an explicit policy (CachePolicy(breakpoints=()) opts out)
         # applies to every model.
         self.cache_policy = cache_policy
+        # The opaque model ARNs already logged as uncached, so each is logged once.
+        self._uncached_opaque_models: set[str] = set()
         self.region_name = _optional_clean_string(region_name, "region_name")
         self.profile_name = _optional_clean_string(profile_name, "profile_name")
         self.endpoint_url = _optional_clean_string(endpoint_url, "endpoint_url")
@@ -1061,14 +1095,28 @@ def bedrock_model_supports_default_prompt_caching(model: str) -> bool:
     """Whether the default cache policy applies to this Bedrock model ID.
 
     Converse rejects ``cachePoint`` blocks for models without prompt caching, so the
-    default is limited to Claude families Bedrock documents as cacheable. Any
-    explicit ``cache_policy`` applies to every model.
+    default is limited to models known to cache: the bundled catalog's
+    ``prompt_caching`` for the Bedrock model, else for the Claude model it names
+    (Claude's prompt caching is the same on Bedrock), else the Claude families
+    Bedrock documents as cacheable. An ARN that names no model, such as an
+    application inference profile's, gets no default. Any explicit
+    ``cache_policy`` applies to every model.
     """
 
     base = model.rsplit("/", 1)[-1]
+    catalog = bundled_model_catalog()
+    for candidate in dict.fromkeys((model, base)):
+        info = catalog.resolve(provider_name="bedrock", model=candidate)
+        if info is not None:
+            return info.prompt_caching
     head, separator, rest = base.partition(".")
     if separator and head in _BEDROCK_CROSS_REGION_PREFIXES:
         base = rest
+    if base.startswith("anthropic.claude"):
+        name = _BEDROCK_MODEL_VERSION_SUFFIX.sub("", base.removeprefix("anthropic."))
+        info = catalog.resolve(provider_name="anthropic", model=name)
+        if info is not None:
+            return info.prompt_caching
     return base.startswith(_BEDROCK_PROMPT_CACHE_MODEL_PREFIXES)
 
 

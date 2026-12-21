@@ -10582,6 +10582,9 @@ message contract yet. Adapter-level `CachePolicy` markers are on by default:
 definitions and the conversation before the newest message, and
 `BedrockProvider` places the same Converse `cachePoint` blocks for the Claude
 families Bedrock documents as cacheable. `CachePolicy(breakpoints=())` opts out.
+It reads that from the bundled model catalog's `prompt_caching` for the Bedrock
+model or for the Claude model it names, and falls back to the documented
+families; an ARN that names no model gets no default and is logged once.
 
 `CayuApp.get_session_usage(session_id)` derives totals from durable session
 events. The optional FastAPI server exposes the same value at

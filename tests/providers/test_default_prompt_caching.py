@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from cayu import Message
@@ -165,6 +167,19 @@ def test_bedrock_places_cache_points_for_claude_by_default() -> None:
         ("anthropic.claude-3-haiku-20240307-v1:0", False),
         ("meta.llama3-70b-instruct-v1:0", False),
         ("us.amazon.nova-lite-v1:0", False),
+        # Claude 5: from the catalog's Bedrock entry, its Claude entry, or the families.
+        ("global.anthropic.claude-opus-5", True),
+        ("us.anthropic.claude-sonnet-5-5", True),
+        ("anthropic.claude-haiku-5-5", True),
+        ("global.anthropic.claude-fable-5-2", True),
+        ("anthropic.claude-mythos-5-1", True),
+        ("anthropic.claude-opus-4-6-v1", True),
+        (
+            "arn:aws:bedrock:region:account:foundation-model/anthropic.claude-opus-5-5",
+            True,
+        ),
+        ("arn:aws:bedrock:region:account:application-inference-profile/example", False),
+        ("us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0", True),
     ],
 )
 def test_bedrock_default_caching_is_limited_to_documented_claude_families(
@@ -174,6 +189,33 @@ def test_bedrock_default_caching_is_limited_to_documented_claude_families(
     provider = BedrockProvider(client=object(), region_name="us-east-1")
     expected = CachePolicy() if supported else None
     assert provider._resolved_cache_policy(model, {}) == expected
+
+
+def test_bedrock_says_once_that_an_arn_naming_no_model_is_not_cached(caplog) -> None:
+    profile = "arn:aws:bedrock:region:account:application-inference-profile/example"
+    other = "arn:aws:bedrock:region:account:application-inference-profile/other"
+    provider = BedrockProvider(client=object(), region_name="us-east-1")
+    with caplog.at_level(logging.INFO, logger="cayu.providers.bedrock"):
+        for model in (profile, profile, other, "us.anthropic.claude-sonnet-5-5"):
+            provider._resolved_cache_policy(model, {})
+    logged = [record.getMessage() for record in caplog.records]
+    assert len(logged) == 2
+    assert profile in logged[0] and "cache_policy=CachePolicy()" in logged[0]
+    assert other in logged[1]
+    # A request's own policy caches it, so it is not logged and doesn't use up the log.
+    caplog.clear()
+    fresh = BedrockProvider(client=object(), region_name="us-east-1")
+    with caplog.at_level(logging.INFO, logger="cayu.providers.bedrock"):
+        assert fresh._resolved_cache_policy(profile, {"cache_policy": {}}) == CachePolicy()
+        assert caplog.records == []
+        fresh._resolved_cache_policy(profile, {})
+    assert len(caplog.records) == 1
+    # An explicit provider policy caches it and says nothing.
+    caplog.clear()
+    explicit = BedrockProvider(client=object(), region_name="us-east-1", cache_policy=CachePolicy())
+    with caplog.at_level(logging.INFO, logger="cayu.providers.bedrock"):
+        assert explicit._resolved_cache_policy(profile, {}) == CachePolicy()
+    assert caplog.records == []
 
 
 def test_bedrock_explicit_policy_applies_to_any_model_and_can_opt_out() -> None:

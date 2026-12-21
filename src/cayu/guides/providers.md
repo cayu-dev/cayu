@@ -170,10 +170,15 @@ Prompt caching is on by default where the provider needs explicit markers.
 definitions and the conversation before the newest message with `cache_control`
 (three of Anthropic's four markers), so a growing conversation reuses its
 history. `BedrockProvider()` places the same three Converse `cachePoint` blocks
-for the Claude families Bedrock documents as cacheable (Claude 3.5 Haiku,
-3.7 Sonnet, and Sonnet, Opus and Haiku 4 and later); other Bedrock models get
+for models known to cache: what the bundled model catalog says of the Bedrock
+model or of the Claude model it names, else the Claude families Bedrock
+documents as cacheable (Claude 3.5 Haiku, 3.7 Sonnet, Sonnet, Opus and Haiku 4
+and 5, Fable and Mythos); other Bedrock models get
 no markers unless you pass `cache_policy=` explicitly, because Converse rejects
-cache points for models without prompt caching. Bedrock uses its default TTL;
+cache points for models without prompt caching. An ARN that names no model, such
+as an application inference profile's, gets none either, and the provider logs
+that once per ARN; pass `cache_policy=CachePolicy()` when it serves a Claude model.
+Bedrock uses its default TTL;
 `CachePolicy(ttl="extended")` is rejected there.
 
 Opt out with `cache_policy=CachePolicy(breakpoints=())`, or per request with
