@@ -4444,7 +4444,8 @@ def test_sqlite_worker_claim_loss_reclaims_same_durable_child(tmp_path) -> None:
         await asyncio.sleep(1.1)
         sessions = SQLiteSessionStore(session_path)
         tasks = SQLiteTaskStore(task_path)
-        dispatcher = TaskStoreDispatcher(tasks, lease_seconds=1)
+        # The default lease: only the lost worker's has to run out.
+        dispatcher = TaskStoreDispatcher(tasks)
         provider = _DurableSubagentProvider()
         app = CayuApp(
             session_store=sessions,
@@ -4464,6 +4465,7 @@ def test_sqlite_worker_claim_loss_reclaims_same_durable_child(tmp_path) -> None:
                 worker_id="replacement-durable-worker",
             )
             assert handle is not None
+            assert not handle.metadata.get("reclaimed")
             assert handle.status.value == "completed"
             child = await sessions.load(child_session_id)
             assert child is not None

@@ -738,7 +738,9 @@ async def test_sqlite_separate_store_instance_converges_through_polling(
         await asyncio.sleep(0.03)
         await producer.create_task(TaskCreate(task_id="sqlite-job", type="job"))
 
-        assert await asyncio.wait_for(worker, timeout=0.5) == 1
+        # Nothing wakes this worker but its polling, so without it the wait never ends.
+        # The limit only stops that hang; running the task may take a busy machine a while.
+        assert await asyncio.wait_for(worker, timeout=10) == 1
     finally:
         await producer.close()
         await consumer.close()

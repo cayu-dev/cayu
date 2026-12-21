@@ -10,6 +10,7 @@ import traceback
 from pathlib import Path
 
 import pytest
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 from tests.recovery.test_model_terminal_binding_recovery import _application, _database
 from tests.runtime.test_orphaned_session_reconciliation import database_url as database_url
 
@@ -119,7 +120,7 @@ def _crash_failure_with_cancellation(root: Path, cancellation: str) -> None:
                     app.task_store,
                     handler,
                     worker_id="original",
-                    lease_seconds=1,
+                    lease_seconds=LOST_WORKER_LEASE_SECONDS,
                     max_tasks=1,
                     reclaim=False,
                 )
@@ -209,6 +210,8 @@ def test_cancelled_task_recovers_after_failure_publication_process_loss(
         with pytest.MonkeyPatch.context() as patch:
             app, store, provider = _application(tmp_path, patch)
             try:
+                if cancellation == "requested":
+                    await expire_lost_worker_lease(app.task_store, "linked")
                 session = await store.load("cancelled-failure")
                 checkpoint = await store.load_checkpoint(session.id)
                 settled = settled_invocation_terminal_decision_from_checkpoint(checkpoint)

@@ -6,6 +6,7 @@ import asyncio
 import os
 
 import pytest
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 from tests.runtime.runtime_provider_support import VersionedFakeProvider
 from tests.runtime.test_orphaned_session_reconciliation import (
     _TOOL,
@@ -70,7 +71,7 @@ def _crash_attached_worker() -> None:
             stores.task_store,
             handler,
             worker_id="lost-worker",
-            lease_seconds=1,
+            lease_seconds=LOST_WORKER_LEASE_SECONDS,
             max_tasks=1,
             reclaim=False,
         )
@@ -114,6 +115,7 @@ def test_expired_attached_model_dispatch_settles_without_manual_recovery(
             stage = await stores.session_store.load_active_model_completion_stage("scan")
             assert (stage is not None) is (crash == "model")
             # Use real store-clock expiry, never a manually constructed lost-owner state.
+            await expire_lost_worker_lease(stores.task_store, "job")
             async with asyncio.timeout(10):
                 while (
                     await stores.task_store.load_expired_interrupted_task_handoff_candidate("job")
@@ -266,6 +268,7 @@ def test_expired_attached_dispatch_without_environment_is_not_left_running(
             budget_policy=_budget() if crash == "model" else None,
         )
         try:
+            await expire_lost_worker_lease(stores.task_store, "job")
             async with asyncio.timeout(10):
                 while (
                     await stores.task_store.load_expired_interrupted_task_handoff_candidate("job")

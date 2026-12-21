@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import pytest
+from tests.lost_worker_lease import (
+    LOST_WORKER_LEASE_SECONDS,
+    end_recovery_claim_soon,
+    expire_lost_worker_lease,
+)
 from tests.runtime.runtime_provider_support import VersionedFakeProvider
 from tests.runtime.test_orphaned_session_reconciliation import _orphan, _request, _slot
 from tests.runtime.test_orphaned_session_reconciliation import database_url as database_url
@@ -45,7 +50,7 @@ class _QueuedModel(VersionedFakeProvider):
 
 
 def _app(stores, *, crash=False):
-    dispatcher = TaskStoreDispatcher(stores.task_store, lease_seconds=1)
+    dispatcher = TaskStoreDispatcher(stores.task_store, lease_seconds=LOST_WORKER_LEASE_SECONDS)
     app = CayuApp(
         session_store=stores.session_store,
         task_store=stores.task_store,
@@ -84,11 +89,18 @@ def _crash_queued_model():
     asyncio.run(scenario())
 
 
+async def _expire_queued_lease(database_url, path):
+    stores = open_application_stores(database_url, sqlite_path=path, event_watchers=False)
+    try:
+        operation = _session_run_operation_from_checkpoint(
+            await stores.session_store.load_checkpoint("scan")
+        )
+        await expire_lost_worker_lease(stores.task_store, operation.queue_task_id)
+    finally:
+        await stores.close()
+
+
 def _crash_after_queued_model_settlement():
-    import cayu.runtime._recovery_ownership as recovery_ownership
-
-    recovery_ownership._INCOMPLETE_RECOVERY_CLAIM_LEASE = timedelta(seconds=1)
-
     async def scenario():
         stores = open_application_stores(
             os.environ["CAYU_ORPHAN_TEST_DATABASE_URL"],
@@ -102,6 +114,7 @@ def _crash_after_queued_model_settlement():
         async def die_after_commit(events, *args, **kwargs):
             if any(event.type is EventType.INTERACTION_INTERRUPTED for event in events):
                 assert (await stores.session_store.load("scan")).status is SessionStatus.INTERRUPTED
+                await end_recovery_claim_soon(app, "scan")
                 os._exit(137)
             return await fanout(events, *args, **kwargs)
 
@@ -126,6 +139,7 @@ def test_queued_model_worker_loss_retains_terminal_identity_and_acknowledges(
         module=__name__,
         entry="_crash_queued_model",
     )
+    asyncio.run(_expire_queued_lease(database_url, tmp_path / "cayu.db"))
 
     if failure == "restart":
         _orphan(
@@ -167,12 +181,7 @@ def test_queued_model_worker_loss_retains_terminal_identity_and_acknowledges(
                     if claim is None or claim[1] <= datetime.now(UTC):
                         break
                     await asyncio.sleep(0.02)
-            async with asyncio.timeout(10):
-                while True:
-                    task = await stores.task_store.load_task(operation.queue_task_id)
-                    if task.lease_expires_at <= datetime.now(UTC):
-                        break
-                    await asyncio.sleep(0.02)
+            task = await stores.task_store.load_task(operation.queue_task_id)
             envelope = _existing_queued_dispatch_envelope(task, task_type=task.type)
             assert envelope is not None
             # Dispatched work is conservatively cancellation-required on lease

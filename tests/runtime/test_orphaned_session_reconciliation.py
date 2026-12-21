@@ -27,6 +27,7 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
+from tests.lost_worker_lease import end_recovery_claim_soon
 
 pytest.importorskip("fastapi")
 
@@ -226,22 +227,20 @@ def _run_worker() -> None:
 def _run_abandoner() -> None:
     """A sweep without the environment that dies before it releases its recovery claim."""
 
-    import datetime
-
     import cayu.runtime._recovery_ownership as recovery_ownership
-
-    async def die(*args, **kwargs):
-        os._exit(137)
-
-    # The claim lapses soon after the process dies, as a real one does after minutes.
-    recovery_ownership._INCOMPLETE_RECOVERY_CLAIM_LEASE = datetime.timedelta(seconds=1)
-    recovery_ownership.RecoveryOwnership.cleanup_claim = die
 
     async def scenario() -> None:
         stores = _stores(
             os.environ["CAYU_ORPHAN_TEST_DATABASE_URL"], os.environ["CAYU_ORPHAN_TEST_STORE"]
         )
         app = _application(stores.session_store, budget_policy=_budget())
+
+        async def die(*args, **kwargs):
+            # The claim lapses soon after the process dies, as a real one does after minutes.
+            await end_recovery_claim_soon(app, os.environ["CAYU_ORPHAN_TEST_SESSION"])
+            os._exit(137)
+
+        recovery_ownership.RecoveryOwnership.cleanup_claim = die
         await app.reconcile_orphaned_sessions(inactive_for_seconds=0)
         raise AssertionError("The sweep did not die before releasing its claim.")
 

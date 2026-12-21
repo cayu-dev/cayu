@@ -1440,16 +1440,19 @@ def test_guest_browser_cleanup_timeout_still_attempts_later_owners() -> None:
     asyncio.run(exercise())
 
 
-def test_guest_browser_cleanup_uses_the_deadline_remaining_after_ca_setup(tmp_path: Path) -> None:
+@pytest.mark.parametrize("overrun", [False, True])
+def test_guest_browser_cleanup_uses_the_deadline_remaining_after_ca_setup(
+    tmp_path: Path, overrun: bool
+) -> None:
+    ca_seconds = 40.0
+
     async def exercise() -> None:
         request = guest._Request(
             url="https://example.com/",
             limits=guest._Limits(
                 max_response_bytes=100,
                 max_content_bytes=100,
-                # Room for a runner stall during CA setup to still leave the
-                # browser started, so cleanup runs after the deadline as intended.
-                timeout_seconds=1.0,
+                timeout_seconds=100.0,
                 max_redirects=1,
                 max_requests=4,
                 max_dom_nodes=100,
@@ -1459,7 +1462,19 @@ def test_guest_browser_cleanup_uses_the_deadline_remaining_after_ca_setup(tmp_pa
         observed_budgets: list[tuple[float, float]] = []
         cleanup_errors: list[BaseException] = []
         loop = asyncio.get_running_loop()
+        real_time = loop.time
+        skipped = 0.0
         ca_started_at: float | None = None
+        navigation_ended_at: float | None = None
+
+        def now() -> float:
+            return real_time() + skipped
+
+        def skip(seconds: float) -> None:
+            # The loop's timers see this at once, so nothing waits for real time and
+            # the machine's speed doesn't matter.
+            nonlocal skipped
+            skipped += seconds
 
         class FakePlaywrightError(Exception):
             pass
@@ -1468,11 +1483,20 @@ def test_guest_browser_cleanup_uses_the_deadline_remaining_after_ca_setup(tmp_pa
             pass
 
         async def blocked_navigation(*_args: Any, **_kwargs: Any) -> None:
+            nonlocal navigation_ended_at
+            budget = fetch.call_args.kwargs
+            # Navigation uses up the operation's time, or runs on past the moment
+            # cleanup had to be done by.
+            skip(budget["operation_timeout_ms"] / 1000)
+            if overrun:
+                skip(max(0.0, budget["cleanup_deadline"] - now()) + 0.001)
+            navigation_ended_at = now()
             await asyncio.Event().wait()
 
         async def blocked_cleanup(owner: str) -> None:
             cleanup_calls.append(owner)
             if owner == "context":
+                skip(observed_budgets[0][0])
                 await asyncio.Event().wait()
 
         def cleanup_stage(owner: str):
@@ -1482,7 +1506,8 @@ def test_guest_browser_cleanup_uses_the_deadline_remaining_after_ca_setup(tmp_pa
             return run
 
         cdp = Mock()
-        cdp.send = AsyncMock()
+        # Without a main frame the fetch ends before it navigates.
+        cdp.send = AsyncMock(return_value={"frameTree": {"frame": {"id": "main"}}})
         page = Mock()
         page.url = request.url
         page.main_frame = object()
@@ -1513,24 +1538,19 @@ def test_guest_browser_cleanup_uses_the_deadline_remaining_after_ca_setup(tmp_pa
         original_cleanup = guest._cleanup_browser_resources
 
         async def record_cleanup_budget(**kwargs: Any) -> tuple[BaseException, ...]:
-            assert ca_started_at is not None
-            cleanup_budget = kwargs["timeout_seconds"]
-            # This comparison is deliberately more generous than the real
-            # deadline, which starts before CA setup. Recomputing cleanup from
-            # the original timeout still exceeds it after the injected delay.
-            remaining_budget = max(
-                0.0,
-                ca_started_at + request.limits.timeout_seconds - loop.time(),
-            )
-            observed_budgets.append((cleanup_budget, remaining_budget))
+            assert ca_started_at is not None and navigation_ended_at is not None
+            # Measured before the budget was set, so it is never less than what was
+            # left then. The real deadline starts even earlier, before CA setup.
+            remaining = ca_started_at + request.limits.timeout_seconds - navigation_ended_at
+            observed_budgets.append((kwargs["timeout_seconds"], remaining))
             errors = await original_cleanup(**kwargs)
             cleanup_errors.extend(errors)
             return errors
 
         async def delayed_ca_install(_home: Path, _ca_path: Path) -> None:
             nonlocal ca_started_at
-            ca_started_at = loop.time()
-            await asyncio.sleep(0.3)
+            ca_started_at = now()
+            skip(ca_seconds)
 
         owner_uid = os.geteuid()
         admission_uid = iter((1000,))
@@ -1566,24 +1586,30 @@ def test_guest_browser_cleanup_uses_the_deadline_remaining_after_ca_setup(tmp_pa
             patch.object(guest, "_sanitize_environment"),
             patch.object(guest, "_install_browser_ca", side_effect=delayed_ca_install),
             patch.object(guest, "_cleanup_browser_resources", side_effect=record_cleanup_budget),
+            patch.object(guest, "_fetch_with_browser", wraps=guest._fetch_with_browser) as fetch,
+            patch.object(loop, "time", now),
             patch.object(guest.os, "chdir"),
             pytest.raises(guest._GuestFailure) as captured,
         ):
             await guest._run(request)
 
-        assert len(observed_budgets) == 1
-        cleanup_budget, remaining_budget = observed_budgets[0]
-        assert cleanup_budget <= remaining_budget + 0.015
-        # Shared-runner contention can exhaust the absolute deadline before the
-        # first cleanup coroutine starts. Ordering for any stages that do start
-        # remains stable; the preceding dedicated-reserve test proves that a
-        # blocked context does not prevent later owners from being attempted.
-        assert cleanup_calls == ["context", "browser", "playwright"][: len(cleanup_calls)]
-        # Whether a stage ran before the deadline ran out depends on the runner,
-        # and a stage can fail without running (its share of the budget is
-        # already gone, or it is cancelled before its first step), so the
-        # outcome follows the errors cleanup actually returned, not the calls.
-        assert captured.value.code == ("cleanup_failed" if cleanup_errors else "timeout")
+        # What CA setup used is gone from both the operation's time and cleanup's.
+        fetch.assert_called_once()
+        budget = fetch.call_args.kwargs
+        assert (
+            budget["operation_timeout_ms"] / 1000 + budget["cleanup_timeout_seconds"]
+            <= request.limits.timeout_seconds - ca_seconds
+        )
+        ((cleanup_budget, remaining_budget),) = observed_budgets
+        if overrun:
+            # The deadline has passed, so no stage starts.
+            assert cleanup_budget == 0.0
+            assert cleanup_calls == []
+        else:
+            assert 0.0 < cleanup_budget <= remaining_budget
+            assert cleanup_calls[0] == "context"
+        assert cleanup_errors
+        assert captured.value.code == "cleanup_failed"
 
     asyncio.run(exercise())
 
@@ -1880,21 +1906,26 @@ def test_guest_temporary_profile_helper_enforces_its_own_deadline() -> None:
     fake_stdin.buffer.read.return_value = b""
     fake_stdout = Mock()
 
-    def blocked_delete(_home: Path) -> None:
-        time.sleep(1)
+    finished: list[bool] = []
 
-    started_at = time.monotonic()
+    def blocked_delete(_home: Path) -> None:
+        # Far past the deadline, so only the deadline can end it, however slow the
+        # machine. Without one it finishes, which fails the test.
+        time.sleep(30)
+        finished.append(True)
+
     try:
         with (
             patch.object(guest.sys, "stdin", fake_stdin),
             patch.object(guest.sys, "stdout", fake_stdout),
+            patch.object(guest.signal, "setitimer", wraps=signal.setitimer) as timer,
             patch.object(guest.shutil, "rmtree", side_effect=blocked_delete),
         ):
             returncode = guest._temporary_profile_cleanup_main(str(home), "0.05")
-        elapsed = time.monotonic() - started_at
 
         assert returncode == 1
-        assert elapsed < 0.5
+        assert finished == []
+        assert all(call.args[1] <= 0.05 for call in timer.call_args_list)
         assert home.exists() is True
     finally:
         if home.exists():

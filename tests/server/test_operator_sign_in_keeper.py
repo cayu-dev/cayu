@@ -9,6 +9,7 @@ admitted, the same person. Only the wording of a refusal may differ.
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any
 
@@ -105,24 +106,31 @@ def _test(subject: str, **claims: str) -> dict[str, str]:
 _CROSS_SITE = {"sec-fetch-site": "cross-site"}
 _SAME_ORIGIN = {"sec-fetch-site": "same-origin"}
 
-_CLOUD_CALLERS: dict[str, dict[str, str]] = {
-    "admin": _PROXY.headers("ada", role="admin", name="Ada", email="ada@example.com"),
-    "developer": _PROXY.headers("dev", role="developer", name="Dev"),
-    "member": _PROXY.headers("mel", role="member", email="mel@example.com"),
-    "member, same-origin": {**_PROXY.headers("mel", role="member"), **_SAME_ORIGIN},
-    "member, cross-site": {**_PROXY.headers("mel", role="member"), **_CROSS_SITE},
-    "admin, token for another origin": _PROXY.headers(
-        "ada", role="admin", origin="https://elsewhere.example"
-    ),
-    "invalid identity": {_PROXY.header: "not-a-token"},
-    "operator login": _basic(),
-    "operator login, same-origin": {**_basic(), **_SAME_ORIGIN},
-    "operator login, cross-site": {**_basic(), **_CROSS_SITE},
-    "operator login, Origin elsewhere": {**_basic(), "origin": "https://evil.example"},
-    "operator login, Origin here": {**_basic(), "origin": _ORIGIN},
-    "wrong password": _basic(password="nope"),
-    "nobody": {},
-}
+
+def _cloud_callers() -> dict[str, dict[str, str]]:
+    """Signed afresh for each test: these identities last a minute, less than a run of the
+    tests, and once expired every caller would only be asked to sign in."""
+
+    return {
+        "admin": _PROXY.headers("ada", role="admin", name="Ada", email="ada@example.com"),
+        "developer": _PROXY.headers("dev", role="developer", name="Dev"),
+        "member": _PROXY.headers("mel", role="member", email="mel@example.com"),
+        "member, same-origin": {**_PROXY.headers("mel", role="member"), **_SAME_ORIGIN},
+        "member, cross-site": {**_PROXY.headers("mel", role="member"), **_CROSS_SITE},
+        "admin, token for another origin": _PROXY.headers(
+            "ada", role="admin", origin="https://elsewhere.example"
+        ),
+        "invalid identity": {_PROXY.header: "not-a-token"},
+        "operator login": _basic(),
+        "operator login, same-origin": {**_basic(), **_SAME_ORIGIN},
+        "operator login, cross-site": {**_basic(), **_CROSS_SITE},
+        "operator login, Origin elsewhere": {**_basic(), "origin": "https://evil.example"},
+        "operator login, Origin here": {**_basic(), "origin": _ORIGIN},
+        "wrong password": _basic(password="nope"),
+        "nobody": {},
+    }
+
+
 _CUSTOM_CALLERS: dict[str, dict[str, str]] = {
     "admin": _test("ada", role="admin", name="Ada"),
     "member": _test("mel", role="member"),
@@ -144,29 +152,35 @@ _PATHS = (("GET", "/whoami"), ("POST", "/inbox/decide"), ("POST", "/pulls/rechec
 def _cases() -> list[Any]:
     cases = []
     for setting, auth, callers in (
-        ("cloud", _cloud, _CLOUD_CALLERS),
-        ("operator login alone", lambda: _LOGIN, {**_CLOUD_CALLERS}),
-        ("custom auth", lambda: _claims_from_header, _CUSTOM_CALLERS),
-        ("cayu serve --dev", lambda: None, _DEV_CALLERS),
+        ("cloud", _cloud, _cloud_callers),
+        ("operator login alone", lambda: _LOGIN, _cloud_callers),
+        ("custom auth", lambda: _claims_from_header, lambda: _CUSTOM_CALLERS),
+        ("cayu serve --dev", lambda: None, lambda: _DEV_CALLERS),
     ):
-        for caller, headers in callers.items():
+        for caller in callers():
             for decisions_here in (True, False):
                 cases.append(
                     pytest.param(
                         auth,
                         setting == "cayu serve --dev",
                         decisions_here,
-                        headers,
+                        callers,
+                        caller,
                         id=f"{setting}-{caller}-{'decides' if decisions_here else 'no decisions'}",
                     )
                 )
     return cases
 
 
-@pytest.mark.parametrize(("auth", "development", "decisions_here", "headers"), _cases())
+@pytest.mark.parametrize(("auth", "development", "decisions_here", "callers", "caller"), _cases())
 def test_the_part_gives_the_keepers_people_the_same_access(
-    auth: Any, development: bool, decisions_here: bool, headers: dict[str, str]
+    auth: Any,
+    development: bool,
+    decisions_here: bool,
+    callers: Callable[[], dict[str, dict[str, str]]],
+    caller: str,
 ) -> None:
+    headers = callers()[caller]
     server = _server(auth(), development=development, decisions_here=decisions_here)
     # A loopback client addressing the server by a loopback name, as `cayu serve --dev` is.
     with TestClient(server, base_url=_ORIGIN, client=("127.0.0.1", 50000)) as client:
@@ -189,7 +203,8 @@ def test_the_comparison_covers_every_outcome() -> None:
 
     seen: set[tuple[str, int]] = set()
     for param in _cases():
-        auth, development, decisions_here, headers = param.values
+        auth, development, decisions_here, callers, caller = param.values
+        headers = callers()[caller]
         server = _server(auth(), development=development, decisions_here=decisions_here)
         with TestClient(server, base_url=_ORIGIN, client=("127.0.0.1", 50000)) as client:
             for method, path in _PATHS:

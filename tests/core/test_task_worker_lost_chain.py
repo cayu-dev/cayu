@@ -6,6 +6,7 @@ import asyncio
 import os
 
 import pytest
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 from tests.runtime.test_orphaned_session_fast_reconciliation import _foreground_application
 from tests.runtime.test_orphaned_session_reconciliation import _Crashing, _orphan, _request
 from tests.runtime.test_orphaned_session_reconciliation import database_url as database_url
@@ -42,7 +43,7 @@ def _crash_attached_foreground_worker():
             stores.task_store,
             handler,
             worker_id="lost-worker",
-            lease_seconds=1,
+            lease_seconds=LOST_WORKER_LEASE_SECONDS,
             max_tasks=1,
             reclaim=False,
         )
@@ -75,6 +76,7 @@ def test_cancelled_lost_foreground_task_interrupts_parent_before_chain_settlemen
 
         monkeypatch.setattr(_Crashing, "run", no_tool)
         try:
+            await expire_lost_worker_lease(stores.task_store, "job")
             before = (await stores.session_store.list_sessions(SessionQuery(limit=10))).sessions
             assert len(before) == 2 and all(item.status is SessionStatus.RUNNING for item in before)
             async with asyncio.timeout(10):

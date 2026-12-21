@@ -7,6 +7,7 @@ import os
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from tests.lost_worker_lease import end_recovery_claim_soon
 from tests.runtime.runtime_provider_support import VersionedFakeProvider
 from tests.runtime.test_orphaned_session_reconciliation import (
     _application,
@@ -22,11 +23,6 @@ from cayu.storage import open_application_stores
 
 
 def _crash_after_model_settlement():
-    import cayu.runtime._recovery_ownership as recovery_ownership
-
-    # A real short claim expires after this recoverer dies; no stored state is edited.
-    recovery_ownership._INCOMPLETE_RECOVERY_CLAIM_LEASE = timedelta(seconds=1)
-
     async def scenario():
         stores = open_application_stores(
             os.environ["CAYU_ORPHAN_TEST_DATABASE_URL"],
@@ -39,6 +35,8 @@ def _crash_after_model_settlement():
         async def die_after_native_commit(events, *args, **kwargs):
             if any(event.type is EventType.INTERACTION_INTERRUPTED for event in events):
                 assert (await stores.session_store.load("scan")).status is SessionStatus.INTERRUPTED
+                # The claim expires after this recoverer dies; no stored state is edited.
+                await end_recovery_claim_soon(app, "scan")
                 os._exit(137)
             return await fanout(events, *args, **kwargs)
 

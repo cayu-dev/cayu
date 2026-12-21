@@ -615,13 +615,22 @@ async def test_a_pass_whose_checks_outnumber_the_slots_many_times_settles_too(st
     assert checks.health().running == 0 and checks.health().waiting == 0
 
 
-async def test_a_pass_stops_at_its_deadline_and_later_passes_reach_the_rest(stores) -> None:
+async def test_a_pass_stops_at_its_deadline_and_later_passes_reach_the_rest(
+    stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
     knowledge, notices = stores
     for index in range(12):
         await knowledge.create_entry(_entry(f"e{index}", f"{index:04d}"), access_scope=SCOPE)
 
-    async def slow(_subject):
-        await asyncio.sleep(0.1)
+    clock = [0.0]
+    clocked = _ClockedAsyncio(lambda: clock[0])
+    monkeypatch.setattr(knowledge_checks_module, "asyncio", clocked)
+    monkeypatch.setattr(flag_maintenance_module, "asyncio", clocked)
+    ran: list[str] = []
+
+    async def slow(subject):
+        ran.append(subject.entry.id)
+        clock[0] += 0.1  # only a check takes time, however slow the store or the machine
         return KnowledgeCheckVerdict.still_correct()
 
     checks = KnowledgeChecks(
@@ -642,7 +651,7 @@ async def test_a_pass_stops_at_its_deadline_and_later_passes_reach_the_rest(stor
                     notices,
                     namespace=NAMESPACE,
                     access_scope=SCOPE,
-                    pass_deadline_seconds=0.3,  # about three of twelve 0.1 s entries
+                    pass_deadline_seconds=0.3,
                 )
             ],
         )
@@ -660,6 +669,7 @@ async def test_a_pass_stops_at_its_deadline_and_later_passes_reach_the_rest(stor
     # Cut short: incomplete, so nothing is resolved on its strength, reached or not.
     assert first.incomplete == ("cayu.knowledge-checks",) and first.resolved == ()
     assert len(await list_knowledge_flags(notices)) == 12
+    assert 0 < len(ran) < 12
     for _ in range(60):
         confirmed = [
             await knowledge.read_confirmation(f"e{index}", access_scope=SCOPE)
@@ -669,6 +679,7 @@ async def test_a_pass_stops_at_its_deadline_and_later_passes_reach_the_rest(stor
             break
         await maintenance().run()
     assert all(confirmed)
+    assert set(ran) == {f"e{index}" for index in range(12)}
     with pytest.raises(ValueError, match="pass_deadline_seconds"):
         knowledge_check_producer(
             checks,

@@ -6,9 +6,14 @@ import asyncio
 import os
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import pytest
+from tests.lost_worker_lease import (
+    LOST_WORKER_LEASE_SECONDS,
+    end_recovery_claim_soon,
+    expire_lost_worker_lease,
+)
 from tests.recovery.test_model_terminal_binding_recovery import (
     _application,
     _database,
@@ -92,7 +97,7 @@ def _crash_linked_failure(root):
                     app.task_store,
                     handler,
                     worker_id="original",
-                    lease_seconds=1,
+                    lease_seconds=LOST_WORKER_LEASE_SECONDS,
                     max_tasks=1,
                     reclaim=False,
                 )
@@ -137,10 +142,6 @@ def _crash_after_binding_disposal(root):
     """Recover the lost failure, then die after its allocation is disposed and retired but
     before the pending finalization marker is cleared."""
 
-    import cayu.runtime._recovery_ownership as recovery_ownership
-
-    recovery_ownership._INCOMPLETE_RECOVERY_CLAIM_LEASE = timedelta(seconds=1)
-
     async def scenario():
         with pytest.MonkeyPatch.context() as patch:
             app, _store, _provider = _application(root, patch)
@@ -148,6 +149,7 @@ def _crash_after_binding_disposal(root):
 
             async def die_after_disposal(**kwargs):
                 if (root / "disposed").exists():
+                    await end_recovery_claim_soon(app, "linked-failure")
                     os._exit(137)
                 return await clear(**kwargs)
 
@@ -205,6 +207,7 @@ def test_linked_failure_written_by_v0_19_1_settles_after_upgrade(tmp_path, datab
                     async def no_handler(*_args):
                         raise AssertionError("Failure recovery must not redispatch task work")
 
+                    await expire_lost_worker_lease(app.task_store, "linked")
                     async with asyncio.timeout(10):
                         while (
                             await app.task_store.load_expired_interrupted_task_handoff_candidate(
@@ -331,6 +334,7 @@ def test_linked_failure_recovery_disposes_saved_binding(tmp_path, database_url, 
                     async def no_handler(*_args):
                         raise AssertionError("Failure recovery must not redispatch task work")
 
+                    await expire_lost_worker_lease(app.task_store, "linked")
                     async with asyncio.timeout(10):
                         while (
                             await app.task_store.load_expired_interrupted_task_handoff_candidate(

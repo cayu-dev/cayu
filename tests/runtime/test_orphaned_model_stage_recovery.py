@@ -6,6 +6,7 @@ import asyncio
 import os
 
 import pytest
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 from tests.runtime.test_orphaned_model_work_reconciliation import (
     _application,
     _budget_settled_once,
@@ -108,7 +109,7 @@ def _crash_attached_nested_model() -> None:
             stores.task_store,
             handler,
             worker_id="lost-worker",
-            lease_seconds=1,
+            lease_seconds=LOST_WORKER_LEASE_SECONDS,
             max_tasks=1,
             reclaim=False,
         )
@@ -161,9 +162,8 @@ def test_expired_attached_nested_model_without_environment_is_interrupted(
             task = await stores.task_store.load_task("job")
             assert task is not None
             assert task.worker_id == "lost-worker"
-            # The short worker lease can expire while the child is still
-            # entering its crash point, leaving durable cancellation intent.
-            # Request against that exact claim; replay must preserve the fence.
+            # Request against the lost worker's exact claim; replay must preserve
+            # the fence.
             cancellation = await stores.task_store.request_claimed_task_cancellation(
                 "job", task.worker_id, claim_generation=task.claim_generation
             )
@@ -173,6 +173,7 @@ def test_expired_attached_nested_model_without_environment_is_interrupted(
                 )
                 == cancellation
             )
+            await expire_lost_worker_lease(stores.task_store, "job")
             async with asyncio.timeout(10):
                 while not await stores.task_store.list_expired_interrupted_task_handoff_candidates(
                     limit=10

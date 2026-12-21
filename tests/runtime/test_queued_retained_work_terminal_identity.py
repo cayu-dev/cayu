@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 from tests.runtime.runtime_provider_support import VersionedFakeProvider
 from tests.runtime.test_orphaned_session_reconciliation import _Crashing, _orphan, _request, _slot
 from tests.runtime.test_orphaned_session_reconciliation import database_url as database_url
@@ -91,7 +91,9 @@ def _app(
     stores, *, producing=False, fail=False, secret_redactor=None, inline=False, gate="approval"
 ):
     dispatcher = (
-        InlineDispatcher() if inline else TaskStoreDispatcher(stores.task_store, lease_seconds=1)
+        InlineDispatcher()
+        if inline
+        else TaskStoreDispatcher(stores.task_store, lease_seconds=LOST_WORKER_LEASE_SECONDS)
     )
     app = CayuApp(
         session_store=stores.session_store,
@@ -315,9 +317,7 @@ def test_queued_linked_task_failure_restart_keeps_terminal_identity(
             }
             assert settlement.terminal_status is DispatchStatus.FAILED
             if queue_task.lease_expires_at is not None:
-                async with asyncio.timeout(10):
-                    while queue_task.lease_expires_at > datetime.now(UTC):
-                        await asyncio.sleep(0.02)
+                await expire_lost_worker_lease(stores.task_store, queue_task.id)
             await stores.task_store.reclaim_expired()
             await reconcile_abandoned_tasks(
                 stores.task_store,
@@ -379,9 +379,7 @@ def test_queued_lost_gate_interruption_keeps_terminal_identity(tmp_path, databas
             assert settlement.state is _QueuedDispatchSettlementState.TERMINAL_EVIDENCE_DURABLE
             assert settlement.terminal_status is DispatchStatus.INTERRUPTED
             if task.lease_expires_at is not None:
-                async with asyncio.timeout(10):
-                    while task.lease_expires_at > datetime.now(UTC):
-                        await asyncio.sleep(0.02)
+                await expire_lost_worker_lease(stores.task_store, task.id)
             await stores.task_store.reclaim_expired()
             await reconcile_abandoned_tasks(
                 stores.task_store,
@@ -597,9 +595,7 @@ def test_cancelled_queued_linked_failure_releases_and_acknowledges(tmp_path, dat
             assert settlement.state is _QueuedDispatchSettlementState.TERMINAL_EVIDENCE_DURABLE
             assert settlement.terminal_status is DispatchStatus.FAILED
             if queued.lease_expires_at is not None:
-                async with asyncio.timeout(10):
-                    while queued.lease_expires_at > datetime.now(UTC):
-                        await asyncio.sleep(0.02)
+                await expire_lost_worker_lease(stores.task_store, queued.id)
             await stores.task_store.reclaim_expired()
             await reconcile_abandoned_tasks(
                 stores.task_store,
