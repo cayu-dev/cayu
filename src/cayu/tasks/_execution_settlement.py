@@ -14,6 +14,7 @@ from cayu.runtime._task_store_operation_boundary import (
     raise_task_store_operation_failure,
 )
 from cayu.tasks._cancellation import _cancellation_drain_holds
+from cayu.tasks.cancellation import _task_cancellation_requested, _task_retry_cancellation_requested
 from cayu.tasks.groups import TaskGroupConflict
 from cayu.tasks.records import Task, copy_task
 from cayu.tasks.store import TaskStore
@@ -171,11 +172,26 @@ class TaskExecutionSettlement:
                     error=claim.error,
                 )
                 assert claim.worker_id is not None
-                if _cancellation_drain_holds(
+                # A scheduled cancellation advances the revision, not the generation.
+                # Accepting both changes could settle a resumed successor.
+                schedule = claim.schedule
+                if (
+                    recorded.claim_generation == claim.claim_generation
+                    and schedule is not None
+                    and schedule.admitted_at is not None
+                    and (
+                        _task_cancellation_requested(recorded)
+                        or _task_retry_cancellation_requested(recorded)
+                    )
+                    and recorded.schedule
+                    == schedule.model_copy(update={"revision": schedule.revision + 1})
+                ):
+                    ignored["schedule"] = schedule
+                elif recorded.started_at is not None and _cancellation_drain_holds(
                     recorded, worker_id=claim.worker_id, claim_generation=claim.claim_generation
                 ):
-                    # Reclaim's cancellation fence of this same claim advances its
-                    # generation by one; a successor claim is never accepted.
+                    # Reclaim only fences a started claim. A cancelled successor
+                    # after pause and resume can also be one generation ahead.
                     ignored["claim_generation"] = claim.claim_generation
             if (
                 (readback and claim.started_at is not None)
@@ -183,6 +199,10 @@ class TaskExecutionSettlement:
                 or recorded.model_copy(update=ignored) != claim
             ):
                 raise TaskGroupConflict("Execution entry changed its exact task claim.")
+            if recorded.claim_generation != claim.claim_generation:
+                # Borrow only the start marker. Group settlement must match the
+                # original generation against the retained execution.
+                return claim.model_copy(update={"started_at": recorded.started_at})
             return recorded
 
         validated = capture_sensitive_result_validation(

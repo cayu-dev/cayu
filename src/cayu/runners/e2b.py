@@ -76,6 +76,9 @@ DEFAULT_E2B_HANDOFF_TIMEOUT_SECONDS = 120.0
 DEFAULT_E2B_HANDOFF_CLEANUP_TIMEOUT_SECONDS = 15.0
 DEFAULT_E2B_PROTECTED_FILE_MAX_BYTES = 64 * 1024 * 1024
 _E2B_GUEST_HANDOFF_METADATA_KEY = "cayu_guest_handoff_id"
+_E2B_HANDOFF_RECONCILIATION_TIMEOUT = (
+    "E2B guest handoff allocation reconciliation remained ambiguous."
+)
 _E2B_CONNECTION_OPTION_KEYS = frozenset(
     {
         "api_headers",
@@ -2181,7 +2184,9 @@ async def _cleanup_handoff_failure(
     )
     cleanup_error = outcome.error if outcome.result is None else outcome.result.error
     if outcome.timed_out:
-        cleanup_error = TimeoutError("E2B guest handoff rollback timed out.")
+        # The supervisor can expire before discovery reports its own deadline.
+        # Either way, the allocation is still unreconciled.
+        cleanup_error = TimeoutError(_E2B_HANDOFF_RECONCILIATION_TIMEOUT)
         # Stop discovery, not deletion: every observed allocation already has
         # an independent retained deletion owner.
         cleanup_task.cancel()
@@ -2323,7 +2328,7 @@ async def _kill_handoff_sandboxes_by_metadata(
             # treating an empty listing as proof that no allocation can appear
             # later. Exhausting the window must remain externally visible as
             # cleanup uncertainty rather than silently claiming success.
-            raise TimeoutError("E2B guest handoff allocation reconciliation remained ambiguous.")
+            raise TimeoutError(_E2B_HANDOFF_RECONCILIATION_TIMEOUT)
         request_options = dict(connection_options)
         request_timeout = request_options.get("request_timeout")
         if (
@@ -2387,7 +2392,7 @@ async def _kill_handoff_sandboxes_by_metadata(
             max(deadline - loop.time() - completion_margin, 0),
         )
         if sleep_seconds <= 0:
-            raise TimeoutError("E2B guest handoff allocation reconciliation remained ambiguous.")
+            raise TimeoutError(_E2B_HANDOFF_RECONCILIATION_TIMEOUT)
         await asyncio.sleep(sleep_seconds)
 
 
