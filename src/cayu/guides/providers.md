@@ -519,6 +519,34 @@ codes are retryable, never when the Gateway says not to retry.
 
 ### Optional catalog-priced local budgets
 
+The application's `BudgetPolicy` limits need no prices of their own for the Gateway's
+models. A limit built without `pricing=` uses Cayu's bundled `default_price_book()`,
+with or without your own prices added to it through `with_prices`, and its check asks
+the catalog of each registered Gateway provider for a price that book lacks, the way a
+managed spending ceiling does:
+
+```python
+from cayu.budgets import BudgetLimit, BudgetPolicy, BudgetWindow
+
+month = BudgetWindow.calendar(period="month")
+app.budget_policy = BudgetPolicy(limits=(BudgetLimit.usd(50, scope="app", window=month),))
+```
+
+The prices are kept beside the limit, never in it, so the limit's identity and the
+policy are the same with or without a Gateway. A step on a Gateway model reads its own
+Gateway's catalog under the lookup's retry policy below; a final failure, such as HTTP
+403, refuses the step after one read, and a `Retry-After` is waited out. The run's
+`max_elapsed_seconds` bounds that wait. A step on another provider reads a catalog only
+to count Gateway spend the process has no price for yet, with one attempt, and the
+limit refuses the step when it fails. Spend counts at the prices the process read last,
+also for a model that has since left the catalog.
+
+A limit with a book of its own, such as one read from `price_book()` below, loaded
+from a file, or built from `default_price_book()` and edited other than through
+`with_prices`, keeps that book. So does a limit with a `reservation`: the budget ledger
+reserves and settles each step at the limit's own prices, so a reserving limit needs
+the Gateway's prices in its book, as below.
+
 Load a price snapshot at application startup, before accepting work:
 
 ```python

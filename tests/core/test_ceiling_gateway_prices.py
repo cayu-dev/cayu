@@ -23,11 +23,11 @@ from tests.core.test_managed_settings_controller import RELEASE, FakeCloud, _con
 
 import cayu.providers.gateway as gateway_module
 from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest
-from cayu._ceiling_prices import CeilingPrices
+from cayu._policy_prices import PolicyPrices
 from cayu.budgets import BudgetLimit, BudgetWindow
 from cayu.budgets.base import _effective_budget_limits
 from cayu.budgets.billing import UNRESOLVED_BILLING_IDENTITY
-from cayu.budgets.pricing import PriceBook, SessionCostTotals
+from cayu.budgets.pricing import PriceBook, SessionCostTotals, default_price_book
 from cayu.budgets.run_limits import RunLimits
 from cayu.context import CheckpointCompactionContextPolicy, ModelCompactor
 from cayu.deadlines import ExecutionDeadline, ExecutionDeadlineExceeded
@@ -104,6 +104,12 @@ def _app(upstream: Gateway | None, *, context_policy: Any = None, **options: Any
         release_identity=ReleaseIdentity(id=RELEASE),
         **options,
     )
+    return register(app, upstream, context_policy=context_policy)
+
+
+def register(app: CayuApp, upstream: Gateway | None, *, context_policy: Any = None) -> CayuApp:
+    """Register the Gateway, a provider beside it and the agent on ``app``."""
+
     usage = {"input_tokens": 1_000, "output_tokens": 0}
     beside = ScriptedModelProvider(
         response_factory=lambda request: [
@@ -297,7 +303,7 @@ def _totals(book: PriceBook) -> SessionCostTotals:
 def test_totals_read_while_another_run_learns_the_prices_are_priced_again() -> None:
     async def scenario() -> None:
         upstream = Gateway()
-        prices = CeilingPrices(_app(upstream))
+        prices = PolicyPrices(_app(upstream))
         [limit] = _effective_budget_limits(
             (BudgetLimit.usd(5, scope="app"),), identity_namespace="app_policy"
         )
@@ -413,25 +419,27 @@ def test_the_policy_and_its_identity_stay_as_they_are_without_a_gateway() -> Non
         assert _checks(ran)[0]["budget_limit_id"] == _checks(without)[0]["budget_limit_id"]
 
         # Another app given a copy of the policy, as a replay's isolated app is, has a
-        # plain limit and not this app's Gateway.
+        # plain limit, priced from its own Gateways and never from this app's.
+        own = Gateway()
         copied = CayuApp(enable_logging=False, budget_policy=app.budget_policy)
-        copied.register_provider(Gateway().provider, default=True)
+        copied.register_provider(own.provider, default=True)
         copied.register_agent(AgentSpec(name="assistant", model=MODEL))
         reads = upstream.reads
-        assert (await _run(copied, "s"))[-1].type is EventType.SESSION_INTERRUPTED
-        assert upstream.reads == reads
+        assert _completed(await _run(copied, "s"))
+        assert upstream.reads == reads and own.reads == 1
 
     asyncio.run(scenario())
 
 
-def test_only_a_ceiling_gets_the_gateways_prices() -> None:
-    """The code's own limit keeps the book the code chose."""
+def test_a_code_limit_with_a_book_of_its_own_keeps_it() -> None:
+    """A book the code chose isn't extended with the Gateway's prices."""
 
     from cayu.budgets import BudgetPolicy
 
     async def scenario() -> None:
         upstream = Gateway()
-        code = BudgetPolicy(limits=(BudgetLimit.usd(1, scope="app"),))
+        own = PriceBook.model_validate_json(default_price_book().model_dump_json())
+        code = BudgetPolicy(limits=(BudgetLimit.usd(1, scope="app", pricing=own),))
         events = await _run(_app(upstream, budget_policy=code), "s")
         assert events[-1].type is EventType.SESSION_INTERRUPTED and upstream.posts == 0
         assert Decimal(_checks(events)[-1]["maximum"]) == 1

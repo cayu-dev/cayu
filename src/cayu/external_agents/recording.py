@@ -193,7 +193,7 @@ class ExternalAgentRecorder:
                     events = await self.app.budget_store.load_events_for_budget(
                         scope=limit.scope, key=limit.key, window=limit.window
                     )
-                cost = await self.app._ceiling_prices.cost(
+                cost = await self.app._policy_prices.cost(
                     limit,
                     partial(self._cost, limit, events),
                     provider_name=self.session.provider_name,

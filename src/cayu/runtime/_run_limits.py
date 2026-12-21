@@ -14,10 +14,10 @@ from typing import Any, Generic, Literal, TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
-from cayu._ceiling_prices import CeilingPrices, PricedCost
 from cayu._exception_groups import add_exception_note_safely, exception_cause
 from cayu._exception_state import exception_state, set_exception_state
 from cayu._fork_controller_errors import ForkControllerDenied
+from cayu._policy_prices import PolicyPrices, PricedCost
 from cayu._task_wait import (
     await_shielded_task_outcome,
     cancel_and_join,
@@ -1450,11 +1450,11 @@ class RunLimitController:
         fork_cap_pricing: Callable[[str], Awaitable[None]] | None = None,
         session_caps: Callable[[Session], tuple[_EffectiveBudgetLimit, ...]] | None = None,
         fork_tool_call_limits: Callable[[], Mapping[str, int]] | None = None,
-        ceiling_prices: CeilingPrices | None = None,
+        policy_prices: PolicyPrices | None = None,
     ) -> None:
         self._session_store = session_store
-        # The Gateways' prices, for the managed ceilings alone.
-        self._ceiling_prices = ceiling_prices
+        # The Gateways' prices, for the application limits that take them.
+        self._policy_prices = policy_prices
         # Each enrolled controller's tool-call limit, by name; outside every profile, like the caps.
         self._fork_tool_call_limits = fork_tool_call_limits
         # Other caps the host builds for one session, such as a knowledge recheck's.
@@ -2454,11 +2454,11 @@ class RunLimitController:
         billing_identity_state: BillingIdentityState,
         effective_at: datetime,
     ) -> PricedCost:
-        """Total an application limit, with a Gateway's prices where a ceiling needs them."""
+        """Total an application limit, with a Gateway's prices where it takes and needs them."""
 
-        if self._ceiling_prices is None:
+        if self._policy_prices is None:
             return PricedCost(await read_cost(limit.pricing))
-        return await self._ceiling_prices.cost(
+        return await self._policy_prices.cost(
             limit,
             read_cost,
             provider_name=provider_name,

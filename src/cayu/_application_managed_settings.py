@@ -369,6 +369,13 @@ def managed_budget_policy(
     return BudgetPolicy(limits=tuple(limits)), refused
 
 
+def _serve_gateway_prices(app: CayuApp, policy: BudgetPolicy | None) -> None:
+    if policy is not None:
+        app._policy_prices.cover(
+            _effective_budget_limits(policy.limits, identity_namespace="app_policy")
+        )
+
+
 class ManagedSettingsEntrances:
     """Managed-settings declarations for ``CayuApp`` and how Cloud's values apply."""
 
@@ -537,9 +544,13 @@ class ManagedSettingsEntrances:
         return apply(self._config)
 
     def _managed_budget(self: CayuApp, policy: BudgetPolicy | None) -> BudgetPolicy | None:
-        """Record the code's budget policy and apply Cloud's restart amounts to it."""
+        """Record the code's budget policy and apply Cloud's restart amounts to it.
+
+        The policy's limits that take the Gateways' prices get them (``PolicyPrices``).
+        """
 
         if self._managed_settings_controller is None:
+            _serve_gateway_prices(self, policy)
             return policy
         self._managed_code_budget = (policy,)
         managed, refused = managed_budget_policy(policy, self._managed_values(restart=True))
@@ -549,9 +560,7 @@ class ManagedSettingsEntrances:
                 **refused,
             }
         )
-        if managed is not None:
-            effective = _effective_budget_limits(managed.limits, identity_namespace="app_policy")
-            self._ceiling_prices.cover(effective[0 if policy is None else len(policy.limits) :])
+        _serve_gateway_prices(self, managed)
         return managed
 
     def managed_setting_value(self: CayuApp, key: str) -> Any:

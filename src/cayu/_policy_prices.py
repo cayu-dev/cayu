@@ -1,10 +1,14 @@
-"""Prices for managed spending ceilings on models a Cayu Gateway serves.
+"""Prices for an application's budget limits on models a Cayu Gateway serves.
 
-A ceiling has Cayu's default price book, which prices no Gateway model. The Gateway's
-catalog does, so the runtime asks it when a ceiling's own check meets a Gateway model,
-or spend already made, that the ceiling has no price for. The prices stay here, beside
-the limit and never in it: the limit, its identity and the application's policy are the
-same with or without a Gateway.
+A limit priced with Cayu's bundled book, as a managed ceiling and any ``BudgetLimit``
+built without ``pricing=`` are, prices no Gateway model. The Gateway's catalog does, so
+the runtime asks it when such a limit's own check meets a Gateway model, or spend
+already made, that the limit has no price for. The prices stay here, beside the limit
+and never in it: the limit, its identity and the application's policy are the same with
+or without a Gateway.
+
+A limit with a book of the application's own keeps that book. So does one with a
+``reservation``: the budget ledger reserves and settles at the limit's own prices.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from cayu.budgets._price_book_identity import price_book_for_identity
 from cayu.budgets.base import (
     BudgetCheck,
     BudgetLimit,
@@ -70,22 +75,28 @@ class PricedCost:
         return check.model_copy(update={"message": message})
 
 
-class CeilingPrices:
-    """The prices of every Gateway an application registers, for its ceilings alone."""
+class PolicyPrices:
+    """The prices of every Gateway an application registers, for the policy limits that
+    take them."""
 
     def __init__(self, app: CayuApp) -> None:
         self._app = app
-        self._ceilings: set[str] = set()
+        self._served: set[str] = set()
         self._gateways: dict[str, GatewayPrices] = {}
         # Every catalog price this process has read, newest first. It counts spend
         # already made, also for a model that has left the catalog since.
         self._seen: PriceBook | None = None
+        # Each served limit's book with ``_seen`` added, by limit id, and the ``_seen``
+        # it was built from: a check reuses it until the process reads newer prices.
+        self._books: dict[str, tuple[PriceBook, PriceBook]] = {}
 
-    def cover(self, ceilings: Iterable[BudgetLimit]) -> None:
-        """Serve these limits too. A run keeps the policy it started with, so earlier
-        ones stay."""
+    def cover(self, limits: Iterable[BudgetLimit]) -> None:
+        """Serve those of these effective limits that take the Gateways' prices. A run
+        keeps the policy it started with, so earlier ones stay."""
 
-        self._ceilings.update(_effective_budget_limit_id(limit) for limit in ceilings)
+        self._served.update(
+            _effective_budget_limit_id(limit) for limit in limits if _takes_gateway_prices(limit)
+        )
 
     async def cost(
         self,
@@ -106,7 +117,8 @@ class CeilingPrices:
         """
 
         own = limit.pricing
-        if _effective_budget_limit_id(limit) not in self._ceilings:
+        limit_id = _effective_budget_limit_id(limit)
+        if limit_id not in self._served:
             return PricedCost(await read_cost(own))
 
         def unpriced(pricing: PriceBook) -> bool:
@@ -133,7 +145,7 @@ class CeilingPrices:
         # The book the totals are priced with, taken before the read awaits: another
         # run may learn newer prices meanwhile, and these totals must be priced again.
         seen = self._seen
-        summary = await read_cost(_extended(own, seen))
+        summary = await read_cost(self._with_seen(limit_id, own, seen))
         if _lacks_prices(summary):
             # Spend this process has no price for. One attempt each, never retried, so a
             # run that doesn't use a Gateway never waits for one that is down; a Gateway
@@ -146,8 +158,21 @@ class CeilingPrices:
             _, failed = await self._read_each(others, retry=False)
             error = error or failed
             if self._seen is not seen:
-                summary = await read_cost(_extended(own, self._seen))
+                summary = await read_cost(self._with_seen(limit_id, own, self._seen))
         return PricedCost(summary, admission, None if error is None else type(error).__name__)
+
+    def _with_seen(self, limit_id: str, own: PriceBook, seen: PriceBook | None) -> PriceBook:
+        """``own`` with the prices this process has read added, built once per ``seen``.
+
+        A limit's id stands for its book: the same id has the same book in one process.
+        """
+
+        if seen is None:
+            return own
+        kept = self._books.get(limit_id)
+        if kept is None or kept[0] is not seen:
+            kept = self._books[limit_id] = (seen, _extended(own, seen))
+        return kept[1]
 
     async def _read_each(
         self, gateways: dict[str, GatewayPrices], *, retry: bool
@@ -180,7 +205,9 @@ class CeilingPrices:
             if seen != self._seen:
                 self._seen = seen
         if error is not None:
-            logger.warning("A Gateway's prices could not be read for a ceiling.", exc_info=error)
+            logger.warning(
+                "A Gateway's prices could not be read for a budget limit.", exc_info=error
+            )
         return catalog, error
 
     def _registered(self) -> dict[str, GatewayPrices]:
@@ -204,6 +231,20 @@ class CeilingPrices:
         return registered
 
 
+def _takes_gateway_prices(limit: BudgetLimit) -> bool:
+    """Whether a limit is priced with Cayu's bundled book, the application's own prices
+    on top of it or not, and reserves nothing.
+
+    A book counts as the bundled one exactly when the limit's identity counts it so
+    (``price_book_for_identity``): one built from ``default_price_book()`` and edited
+    since, such as one narrowed to approved models, is the application's own.
+    """
+
+    if limit.reservation is not None or limit.pricing._own_prices is None:
+        return False
+    return price_book_for_identity(limit.pricing) is not limit.pricing
+
+
 def _lacks_prices(summary: SessionCostTotals) -> bool:
     return summary.missing_pricing_model_steps + summary.unpriced_auxiliary_attempts > 0
 
@@ -214,4 +255,4 @@ def _extended(book: PriceBook, added: PriceBook | None) -> PriceBook:
     return book.with_fallback(added)
 
 
-__all__ = ["CeilingPrices", "PricedCost"]
+__all__ = ["PolicyPrices", "PricedCost"]
