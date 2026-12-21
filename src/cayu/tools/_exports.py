@@ -53,6 +53,8 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "CommandPolicyResult": ("cayu.tools.commands", "CommandPolicyResult"),
     "CommandRequest": ("cayu.tools.commands", "CommandRequest"),
     "CredentialProxyHandle": ("cayu.tools.base", "CredentialProxyHandle"),
+    "CurrentTimeTool": ("cayu.tools.clock", "CurrentTimeTool"),
+    "current_time_tool": ("cayu.tools.clock", "current_time_tool"),
     "DEFAULT_BROWSER_FETCH_MAX_DOM_NODES": (
         "cayu.tools.browser",
         "DEFAULT_BROWSER_FETCH_MAX_DOM_NODES",
@@ -515,6 +517,8 @@ PUBLIC_NAMES = [
     "CommandPolicyResult",
     "CommandRequest",
     "CredentialProxyHandle",
+    "CurrentTimeTool",
+    "current_time_tool",
     "DEFAULT_BROWSER_FETCH_MAX_DOM_NODES",
     "DEFAULT_BROWSER_FETCH_MAX_REQUESTS",
     "DEFAULT_BROWSER_FETCH_WORKER_COMMAND",

@@ -2663,3 +2663,45 @@ def test_only_the_wakes_own_subagent_replay_carries_its_authority() -> None:
         assert not _replays_wake_delivery(replay("input", asked.input_id), asked)
 
     asyncio.run(scenario())
+
+
+def test_the_spec_is_pinned_because_paused_sessions_hold_it() -> None:
+    # A tool's name, description, schema and flags are part of a session's execution
+    # profile (direct_tools). Changing any of them, the wording included, makes every
+    # session that started with this tool refuse to resume: sleeping ones, ones waiting
+    # for an approval, and finished ones that get a new message. Advice for the model
+    # belongs in another tool's description, such as current_time's.
+    # How the dashboard labels the call (display) is not part of it.
+    assert SleepUntilTool.spec.model_dump(mode="json", exclude={"display"}) == {
+        "name": "sleep_until",
+        "description": (
+            "Pause this session and continue it later. Pass exactly one of "
+            "duration_seconds (how long to wait) or until (an ISO 8601 timestamp with "
+            "a timezone offset, for example 2027-01-15T12:00:00Z). The session stops "
+            "using resources while it waits; when the time comes this call returns and "
+            "you continue from here."
+        ),
+        "parallel_safe": False,
+        "effect": "none",
+        "workspace_mutation": False,
+        "max_terminal_payload_bytes": None,
+        "execution_profile_identity": None,
+        "auxiliary_inference": None,
+        "execution_requirements": [],
+        "input_schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "duration_seconds": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "How many seconds to wait from now.",
+                },
+                "until": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "When to continue, as an ISO 8601 timestamp with an offset.",
+                },
+            },
+        },
+    }

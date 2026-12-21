@@ -692,3 +692,33 @@ provide observability and audit evidence.
 A `NONE` tool can still be expensive, sensitive, denied by policy, or heavily
 audited. An `IDEMPOTENT` tool is not automatically authorized. Classify replay
 semantics here, then configure those orthogonal controls explicitly.
+
+## The current time
+
+A model knows no date of its own. `current_time` tells it the time in UTC and in
+the Agent's timezone, when it asks. Projects from `cayu new` register it; anywhere
+else, `current_time_tool(app)` declares the `app.timezone` managed setting and
+returns the tool:
+
+```python
+from cayu import AgentSpec, CayuApp
+from cayu.tools import current_time_tool
+
+
+def build(clock=None) -> CayuApp:
+    app = CayuApp(clock=clock)
+    app.register_agent(
+        AgentSpec(name="assistant", model="your-model"),
+        tools=[current_time_tool(app, timezone="America/New_York")],
+    )
+    return app
+```
+
+Call it once per application and share the tool between agents.
+`CurrentTimeTool(timezone=...)` fixes the zone without a setting. The host's zone
+is never used. Do not put the date in a prompt: it changes every request, which
+defeats prompt caching, and goes stale in a session that pauses for days.
+
+In your own tool, read the time with `ctx.now()` rather than `datetime.now()`. It
+is the application's clock, so an eval or a test that builds the application with
+`CayuApp(clock=...)` gets the same answer on every run.

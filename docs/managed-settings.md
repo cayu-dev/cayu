@@ -205,6 +205,13 @@ execution profile fingerprints them: changing them between sessions would stop a
 resumed session from matching the profile it started with. Any other key is the
 application's own, and it reads the value itself.
 
+### The Agent's timezone
+
+`current_time_tool(app)` declares `app.timezone` (`timezone_setting()`), an IANA
+zone name with default `UTC`, and returns the tool that tells the model the time
+in it. The setting is `live`: the next call uses a changed value. A name that is
+not an available zone leaves the tool answering in UTC and saying so.
+
 ### Settings the framework declares
 
 Every application also declares, with owner `config`, these `CayuConfig`

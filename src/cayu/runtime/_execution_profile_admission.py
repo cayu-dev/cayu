@@ -1183,6 +1183,7 @@ def _cayu_tool_material_extractors() -> dict[type[object], _ExecutionProfileMate
     from cayu.mcp.tools import McpToolAdapter
     from cayu.tools.browser import ScreenshotPageTool
     from cayu.tools.browser_session import BrowserSessionTool
+    from cayu.tools.clock import CurrentTimeTool
     from cayu.tools.commands import ExecCommandTool
     from cayu.tools.files import (
         DeleteFileTool,
@@ -1233,6 +1234,7 @@ def _cayu_tool_material_extractors() -> dict[type[object], _ExecutionProfileMate
         ScreenshotPageTool,
         UserInputTool,
         SleepUntilTool,
+        CurrentTimeTool,
         KnowledgeReviewWaitTool,
         PlanTool,
         WebFetchTool,

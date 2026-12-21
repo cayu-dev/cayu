@@ -1541,7 +1541,7 @@ from cayu.context import (
     ModelCompactor,
 )
 from cayu.evals import ScriptedModelProvider
-from cayu.tools import AllRegisteredToolsExposurePolicy, ToolPolicy
+from cayu.tools import AllRegisteredToolsExposurePolicy, ToolPolicy, current_time_tool
 from cayu.environments import ExecutionRequirements
 from cayu.providers import ModelProvider
 
@@ -1621,6 +1621,9 @@ def register_coding_agents(
     if __CODING_DELEGATION_ENABLED__:
         app.register_agent(reviewer_agent, tools=())
     starter_tools = list(tools)
+    # Tells the model the time; the app.timezone managed setting names its people's
+    # timezone. Delete this line, and its import, to leave the tool out.
+    starter_tools.append(current_time_tool(app))
     # <cayu:generated-starter-tools>
     # </cayu:generated-starter-tools>
     if execution_requirements is None:
@@ -6096,7 +6099,8 @@ def test_reduced_coding_profile_matches_the_declared_capabilities(
         agent for agent in manifest.agents if agent.name == "__AGENT_NAME__"
     )
     from tools.coding import LOCAL_TOOL_NAMES
-    assert {tool.name for tool in primary.tools} == set(LOCAL_TOOL_NAMES)
+    # current_time is registered beside this inventory, in agents/registration.py.
+    assert {tool.name for tool in primary.tools} - {"current_time"} == set(LOCAL_TOOL_NAMES)
 
     outcome = asyncio.run(
         run_to_completion(
@@ -6141,7 +6145,8 @@ def test_reduced_docker_profile_matches_the_declared_capabilities(
     assert (manifest.stores.task is not None) is __CODING_TASKS_ENABLED__
     assert len(manifest.agents) == (2 if __CODING_DELEGATION_ENABLED__ else 1)
     primary = next(agent for agent in manifest.agents if agent.name == "__AGENT_NAME__")
-    assert {tool.name for tool in primary.tools} == set(DOCKER_TOOL_NAMES)
+    # current_time is registered beside this inventory, in agents/registration.py.
+    assert {tool.name for tool in primary.tools} - {"current_time"} == set(DOCKER_TOOL_NAMES)
     # Knowledge tools get their store from the environment, so the factory carries the app's.
     factory = app._environment_registry.registrations["coding"].factory
     assert factory.configured_knowledge_store is app.knowledge_store

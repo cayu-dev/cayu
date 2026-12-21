@@ -671,7 +671,7 @@ async def _person_confirmed(
 
 
 def _now(ctx: ToolContext) -> datetime:
-    now = ctx._runtime_now() or datetime.now(UTC)
+    now = ctx.now()
     return now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
 
 

@@ -134,12 +134,6 @@ def _wall_clock() -> datetime:
     return datetime.now(UTC)
 
 
-def _runtime_clock(ctx: ToolContext) -> Callable[[], datetime]:
-    """The application's clock in a tool call; the wall clock outside the runtime."""
-
-    return lambda: ctx._runtime_now() or datetime.now(UTC)
-
-
 class BackgroundSubagentTaskRegistry:
     """Strong-reference registry for background subagent drain tasks.
 
@@ -1227,7 +1221,7 @@ class SubagentResultTool(Tool):
             task_store=self._task_store,
             wait=wait,
             timeout_s=timeout_s,
-            clock=_runtime_clock(ctx),
+            clock=ctx.now,
         )
         summary = await _summarize_child_session(
             self._session_store,
@@ -1235,7 +1229,7 @@ class SubagentResultTool(Tool):
             max_chars=max_chars,
             background_failure=self._background_registry.failure(child.id),
             task_store=self._task_store,
-            clock=_runtime_clock(ctx),
+            clock=ctx.now,
         )
         return _tool_result_from_child_summary(summary)
 
@@ -1284,7 +1278,7 @@ class SubagentResultTool(Tool):
                 children,
                 task_store=self._task_store,
                 timeout_s=timeout_s,
-                clock=_runtime_clock(ctx),
+                clock=ctx.now,
             )
         # Return children in order while their results fit the declared bound,
         # and name where the rest begin instead of failing the whole call.
@@ -1309,7 +1303,7 @@ class SubagentResultTool(Tool):
                 max_chars=max_chars,
                 background_failure=self._background_registry.failure(child.id),
                 task_store=self._task_store,
-                clock=_runtime_clock(ctx),
+                clock=ctx.now,
             )
             line, rendered_is_error = _subagent_result_line(summary)
             cost = _published_bytes(redactor, summary, line)

@@ -135,7 +135,7 @@ class KnowledgeReviewWaitTool(Tool):
 
     async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         try:
-            plan = self.plan_wake(args, now=ctx._runtime_now() or datetime.now(UTC))
+            plan = self.plan_wake(args, now=ctx.now())
         except ValueError as exc:
             return ToolResult(
                 content=f"Invalid {KNOWLEDGE_REVIEW_WAIT_TOOL_NAME} arguments: {exc}",

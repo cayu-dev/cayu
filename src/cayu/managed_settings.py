@@ -597,6 +597,27 @@ def thinking_effort_setting(
     )
 
 
+def timezone_setting(
+    *,
+    default: str = "UTC",
+    label: str = "Timezone",
+    description: str | None = (
+        "The IANA time zone this Agent's people expect, such as America/New_York."
+    ),
+) -> ManagedSetting:
+    """Declare the Agent's timezone; a change applies to the next call that reads it."""
+
+    return ManagedSetting(
+        key="timezone",
+        type="string",
+        max_length=MAX_LABEL_LENGTH,
+        default=default,
+        applies="live",
+        label=label,
+        description=description,
+    )
+
+
 def provider_option_setting(
     name: str,
     *,
@@ -1338,4 +1359,5 @@ __all__ = [
     "settings_digest",
     "thinking_effort_choices",
     "thinking_effort_setting",
+    "timezone_setting",
 ]

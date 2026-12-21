@@ -81,6 +81,8 @@ from cayu.tools.catalogue import (
 )
 from cayu.tools.catalogue import validate_application_tool_name as validate_application_tool_name
 from cayu.tools.child_sessions import ChildSessionResultTool as ChildSessionResultTool
+from cayu.tools.clock import CurrentTimeTool as CurrentTimeTool
+from cayu.tools.clock import current_time_tool as current_time_tool
 from cayu.tools.command_policy import ProcessCommandPolicy as ProcessCommandPolicy
 from cayu.tools.commands import CommandPolicy as CommandPolicy
 from cayu.tools.commands import CommandPolicyDecision as CommandPolicyDecision

@@ -226,6 +226,7 @@ def test_cayu_new_creates_a_valid_importable_project(tmp_path: Path, capsys) -> 
     assert agent.tool_policy == "ParameterConstrainedToolPolicy"
     assert {tool.name for tool in agent.tools} == {
         "ask_user",
+        "current_time",
         "list_artifacts",
         "list_knowledge",
         "read_file",
@@ -536,6 +537,7 @@ def test_cayu_new_coding_emits_explicit_composition_and_clean_git_baseline(
         "subagent",
         "subagent_result",
         "ask_user",
+        "current_time",
     }
     assert manifest.defaults.environment == "coding"
     assert manifest.stores.knowledge == "SQLiteKnowledgeStore"

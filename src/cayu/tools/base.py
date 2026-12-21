@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
 from math import isfinite
@@ -1277,10 +1277,15 @@ class ToolContext(BaseModel):
             raise RuntimeError("Runtime clock is already bound.")
         self._runtime_clock = clock
 
-    def _runtime_now(self) -> datetime | None:
-        """The application's trusted clock for this call; ``None`` outside the runtime."""
+    def now(self) -> datetime:
+        """The current time in UTC, from the application's clock.
 
-        return None if self._runtime_clock is None else self._runtime_clock()
+        Use it instead of ``datetime.now()``: an application built with
+        ``CayuApp(clock=...)``, such as a scripted eval, then gives a tool the same
+        time on every run. Outside the runtime it is the wall clock.
+        """
+
+        return datetime.now(UTC) if self._runtime_clock is None else self._runtime_clock()
 
     def _bind_runtime_inference(self, inference: InferenceInvoker) -> None:
         if self._runtime_inference is not None:

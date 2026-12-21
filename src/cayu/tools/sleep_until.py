@@ -153,7 +153,7 @@ class SleepUntilTool(Tool):
         try:
             # The application's clock, the same one that decided this call does
             # not pause; the wall clock only when called outside the runtime.
-            now = ctx._runtime_now() or datetime.now(UTC)
+            now = ctx.now()
             plan = self.plan_wake(args, now=now)
         except ValueError as exc:
             return ToolResult(content=f"Invalid sleep_until arguments: {exc}", is_error=True)

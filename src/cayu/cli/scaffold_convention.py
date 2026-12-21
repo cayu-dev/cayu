@@ -801,6 +801,7 @@ from cayu.context import (
 )
 from cayu.evals import ScriptedModelProvider
 from cayu.connections import ModelSlot
+from cayu.tools import current_time_tool
 import warnings
 
 from agents.agent import AGENT
@@ -892,6 +893,9 @@ def register_agents(
     """Register every agent and its explicitly constructed capabilities."""
 
     starter_tools = list(build_agent_tools())
+    # Tells the model the time; the app.timezone managed setting names its people's
+    # timezone. Delete this line, and its import, to leave the tool out.
+    starter_tools.append(current_time_tool(app))
     # Every tool named here pauses for human approval before each call, or is
     # denied without the approvals capability (see policies/tools.py). Resolve
     # pauses on the Developer dashboard's Pending page.
