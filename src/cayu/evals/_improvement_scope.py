@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import stat
 import sys
 from collections.abc import Iterable, Iterator
@@ -136,7 +137,9 @@ def _check_tree(root: Path, name: str, label: str, *, skip_state: bool = False) 
         try:
             metadata = path.lstat()
             if stat.S_ISDIR(metadata.st_mode):
-                pending.extend(sorted(path.iterdir(), reverse=True))
+                # os.scandir on every Python: pathlib's iterdir reaches it only from 3.12.
+                with os.scandir(path) as entries:
+                    pending.extend(sorted((path / entry.name for entry in entries), reverse=True))
             elif stat.S_ISLNK(metadata.st_mode):
                 yield f"{prefix} contains a symbolic link at {shown}."
             elif not stat.S_ISREG(metadata.st_mode):
