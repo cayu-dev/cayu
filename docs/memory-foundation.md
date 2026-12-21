@@ -3299,6 +3299,20 @@ knowledge tools and automatic recall name their store; an application tool passe
 A lookup without `store_id` read a store that has no identity (a custom store that doesn't
 implement `read_store_identity`), or was recorded before lookups named their store.
 
+A session's lookups name everything it was shown only if every tool that read the store
+recorded what it showed. A tool says it does with `reports_knowledge_shown = True`, as
+Cayu's knowledge tools do (`remember_knowledge` and `flag_knowledge` read kept revisions
+only to write and show none of their text). When a tool without it takes
+`ctx.knowledge_store` during a call, the runtime records one more `knowledge.lookup` for
+that call as the tool's body ends, returning or raising, with `unreported: true` and the
+store's `store_id`. It is written as part of the call, once the tool's body and its
+invocation scopes have ended, so the result is published after it and a failed write fails
+the call without carrying anything the tool raised. From there on a reader of the session's lookups knows they may be
+missing revisions. A tool that never takes the store records nothing, so tools that don't
+use knowledge need no declaration. The runtime can't see a store a tool reaches some other
+way, such as one it was built with: such a tool records what it shows with
+`record_knowledge_lookup(..., shown=..., store=...)`, or reads through `ctx.knowledge_store`.
+
 A proposed correction is a pending entry, not current kept knowledge, so `RejectedWorkFlags`
 never flags it. Outcomes that count against it stay with it as evidence: `cayu knowledge
 outcomes list PROPOSAL_ID` shows the rejected work that used it to whoever reviews it, and

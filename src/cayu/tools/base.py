@@ -1251,6 +1251,33 @@ class ToolContext(BaseModel):
     _runtime_knowledge_publication_scope: KnowledgePublicationScope | None = PrivateAttr(
         default=None
     )
+    #: An ``UnreportedKnowledgeReads`` the runtime binds for a call of a tool that doesn't
+    #: declare ``reports_knowledge_shown``.
+    _runtime_knowledge_reads: Any = PrivateAttr(default=None)
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "knowledge_store":
+            private = object.__getattribute__(self, "__pydantic_private__")
+            reads = None if private is None else private.get("_runtime_knowledge_reads")
+            if reads is not None:
+                reads.reach()
+        return super().__getattribute__(name)
+
+    def _bind_runtime_knowledge_reads(self, reads: Any) -> None:
+        """Have ``reads.reach()`` called each time the tool takes ``knowledge_store``."""
+
+        if self._runtime_knowledge_reads is not None:
+            raise RuntimeError("Runtime knowledge reads are already bound.")
+        self._runtime_knowledge_reads = reads
+
+    async def _record_knowledge_reads(self) -> None:
+        """Record that the tool took the store without recording what it showed, if it did.
+
+        The runtime calls it once the tool's body has ended, so a failure here is the call's.
+        """
+
+        if self._runtime_knowledge_reads is not None:
+            await self._runtime_knowledge_reads.record(self.__dict__["knowledge_store"])
 
     @property
     def inference(self) -> InferenceInvoker | None:
@@ -1460,6 +1487,12 @@ class Tool(ABC):
     #: taint source protecting the agent's external-effect tools
     #: (``UNTRUSTED_SOURCE_UNTAINTED``). A declaration about the tool, not a policy decision.
     untrusted_content_source: bool = False
+    #: Whether every kept-knowledge revision the tool puts in front of the model is
+    #: recorded with ``record_knowledge_lookup(..., shown=...)``. Cayu's knowledge tools say
+    #: so. A tool that doesn't, and takes ``ctx.knowledge_store`` during a call, leaves a
+    #: ``knowledge.lookup`` marked ``unreported``, so a reader of what the session was shown
+    #: knows that it may be missing something. A declaration about the tool.
+    reports_knowledge_shown: bool = False
 
     def __init__(self, spec: ToolSpec | None = None) -> None:
         if spec is not None:

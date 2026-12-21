@@ -3208,7 +3208,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
 
     policies[EventType.KNOWLEDGE_LOOKUP] = _observed_policy(
         "namespace entry_ids revisions model_step_id execution_profile_fingerprint "
-        "shown_ids shown_revisions shown_as store_id",
+        "shown_ids shown_revisions shown_as store_id unreported",
         authority_keys={"execution_profile_fingerprint"},
         public_authority_keys=_EXECUTION_PROFILE_PUBLIC_AUTHORITY_KEYS,
         untrusted_container_keys={"entry_ids", "shown_ids"},

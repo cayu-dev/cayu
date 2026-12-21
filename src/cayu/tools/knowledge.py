@@ -501,6 +501,7 @@ def _copy_remember_knowledge_policy(
 
 
 class SearchKnowledgeTool(Tool):
+    reports_knowledge_shown = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Searched knowledge"),
         name="search_knowledge",
@@ -868,6 +869,8 @@ class SearchKnowledgeTool(Tool):
 
 
 class RememberKnowledgeTool(Tool):
+    # It reads kept revisions to write, and shows the model none of their text.
+    reports_knowledge_shown = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Proposed", noun="memory", plural="memories"),
         name="remember_knowledge",
@@ -3054,6 +3057,7 @@ def _optional_entry_id(args: dict, key: str) -> str | None:
 
 
 class ListKnowledgeTool(Tool):
+    reports_knowledge_shown = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Listed knowledge"),
         name="list_knowledge",
@@ -3361,6 +3365,7 @@ class ListKnowledgeTool(Tool):
 
 
 class ReadKnowledgeTool(Tool):
+    reports_knowledge_shown = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Read knowledge"),
         name="read_knowledge",

@@ -779,8 +779,19 @@ async def _run_tool(
                 # Knowledge the tool reads or writes is pinned to its session's labels
                 # (a scope's `session_label_keys`), with or without a member binding, and
                 # narrowed to its agent's knowledge scope.
-                if inference_scope is not None:
-                    async with inference_scope.lifetime():
+                failure: Exception | None = None
+                try:
+                    if inference_scope is not None:
+                        async with inference_scope.lifetime():
+                            with tool_invocation_lifetime(ctx, run_time_stops_at=run_time_stops_at):
+                                async with model_data_access():
+                                    with (
+                                        session_knowledge_labels(ctx.session_labels),
+                                        agent_knowledge_scope(ctx.agent_knowledge_scope),
+                                        phase_scope("execution"),
+                                    ):
+                                        result = await tool.run(ctx, arguments)
+                    else:
                         with tool_invocation_lifetime(ctx, run_time_stops_at=run_time_stops_at):
                             async with model_data_access():
                                 with (
@@ -788,15 +799,17 @@ async def _run_tool(
                                     agent_knowledge_scope(ctx.agent_knowledge_scope),
                                     phase_scope("execution"),
                                 ):
-                                    return await tool.run(ctx, arguments)
-                with tool_invocation_lifetime(ctx, run_time_stops_at=run_time_stops_at):
-                    async with model_data_access():
-                        with (
-                            session_knowledge_labels(ctx.session_labels),
-                            agent_knowledge_scope(ctx.agent_knowledge_scope),
-                            phase_scope("execution"),
-                        ):
-                            return await tool.run(ctx, arguments)
+                                    result = await tool.run(ctx, arguments)
+                except Exception as raised:
+                    failure = raised
+                # Whether the body took the knowledge store without recording what it
+                # showed, written once the body's scopes are closed and outside its error,
+                # so a failed write carries nothing the tool raised. A cancelled body showed
+                # nothing and records nothing.
+                await ctx._record_knowledge_reads()
+                if failure is not None:
+                    raise failure
+                return result
             if registered_schema is None:
                 raise IsolatedToolPreDispatchFailure("registered_schema_missing")
             if registered_execution_contract is None:

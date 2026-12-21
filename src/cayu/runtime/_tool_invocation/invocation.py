@@ -55,7 +55,7 @@ from cayu.knowledge.checks import (
     knowledge_reader_scope,
 )
 from cayu.knowledge.outcomes import _knowledge_session_scope, _KnowledgeSessionReads
-from cayu.knowledge.usage import knowledge_lookup_scope
+from cayu.knowledge.usage import UnreportedKnowledgeReads, knowledge_lookup_scope
 from cayu.mcp.tools import McpToolAdapter
 from cayu.notices import NoticeStore
 from cayu.runners._cleanup import (
@@ -2219,6 +2219,12 @@ class ToolInvocation:
                 close_workspace_mutation_window if workspace_window_id is not None else None
             ),
         )
+        if (
+            tool_context.knowledge_store is not None
+            and not registered_tool.tool.reports_knowledge_shown
+        ):
+            # The tool's body records whether it took the store (``_run_tool_body``).
+            tool_context._bind_runtime_knowledge_reads(UnreportedKnowledgeReads())
         dispatch_completed = False
         try:
             with (

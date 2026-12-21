@@ -13,6 +13,10 @@ what it admitted into the context is a lookup of its own.
 database (``KnowledgeStore.read_store_identity``), so a revision can be told apart from
 the same entry and revision in another store. A lookup without it read a store that has
 no identity, or was recorded before lookups named their store.
+
+``unreported`` marks a call of a tool that took the knowledge store handed to tools and
+doesn't declare that it records what it shows (``Tool.reports_knowledge_shown``): from
+there on, the revisions a session's lookups name may not be all it was shown.
 """
 
 from __future__ import annotations
@@ -91,6 +95,32 @@ async def record_knowledge_lookup(
 _STORE_IDENTITY = re.compile(r"[0-9a-f]{32}")
 
 
+class UnreportedKnowledgeReads:
+    """Notes whether a tool that doesn't record what it shows took the knowledge store.
+
+    The runtime binds one to the call's ``ToolContext``. As the tool's body ends, returning
+    or raising, it records one ``knowledge.lookup`` marked ``unreported`` if the store was
+    taken: what the session was shown may then be missing revisions, and readers say so.
+    A call that never takes the store records nothing. It is recorded once the body and
+    its invocation scopes have ended, outside any error the body raised, so a failed write
+    fails the call and carries nothing the tool raised.
+    """
+
+    def __init__(self) -> None:
+        self.reached = False
+
+    def reach(self) -> None:
+        self.reached = True
+
+    async def record(self, store: object) -> None:
+        observer = _LOOKUP_OBSERVER.get()
+        if self.reached and observer is not None:
+            store_id = await knowledge_store_identity(store)
+            await observer(
+                knowledge_lookup_payload(None, (), None, unreported=True, store_id=store_id)
+            )
+
+
 async def knowledge_store_identity(store: object) -> str | None:
     """``store``'s identity (``KnowledgeStore.read_store_identity``), or ``None`` for a
     store that has none or can't give it now."""
@@ -116,10 +146,12 @@ def knowledge_lookup_payload(
     shown: Iterable[KnowledgeShown] | None = None,
     *,
     store_id: str | None = None,
+    unreported: bool = False,
 ) -> dict[str, object]:
     """The ``knowledge.lookup`` payload: returned ids and revisions, and what was shown.
 
-    ``store_id`` is the identity of the store read (``knowledge_store_identity``)."""
+    ``store_id`` is the identity of the store read (``knowledge_store_identity``).
+    ``unreported`` says a tool read the store without recording what it showed."""
 
     if revisions is not None and len(revisions) != len(entry_ids):
         raise ValueError("revisions must give one revision for each entry id.")
@@ -144,6 +176,8 @@ def knowledge_lookup_payload(
         if type(store_id) is not str or _STORE_IDENTITY.fullmatch(store_id) is None:
             raise ValueError("store_id must be 32 lowercase hex digits.")
         payload["store_id"] = store_id
+    if unreported:
+        payload["unreported"] = True
     return payload
 
 
