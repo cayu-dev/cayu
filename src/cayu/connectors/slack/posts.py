@@ -40,6 +40,9 @@ class PostOutcome(StrEnum):
     CREATED = "created"
     FOUND = "found"
     UPDATED = "updated"
+    #: A message posted before these functions, named by ``adopt_ts``: given the call's content
+    #: and the metadata that finds it for the key from then on.
+    ADOPTED = "adopted"
 
 
 @dataclass(frozen=True)
@@ -194,6 +197,7 @@ async def post_once(
     update: bool = False,
     since: datetime | None = None,
     deadline: datetime | None = None,
+    adopt_ts: str | None = None,
     blocks: Iterable[Mapping[str, Any]] | None = None,
     mrkdwn: bool | None = None,
     unfurl_links: bool | None = None,
@@ -219,12 +223,21 @@ async def post_once(
 
     ``key`` is the application's own: every application on a shared Slack connection posts as
     the same bot, so start it with the application's name. Slack holds only a digest of it.
+
+    ``adopt_ts`` names a message posted before these functions, such as by an earlier version of
+    the application, in the same place: when no message carries the key, that one is read, and
+    if the slot's own bot posted it and it carries no write-once metadata, it is edited to the
+    call's content (its attachments removed) with the key's metadata (``ADOPTED``). From then on
+    the key finds it. A message that can't be adopted raises ``LookupError`` unwritten.
     """
 
     content = _content(text, blocks)
+    _check_adopt_ts(adopt_ts)
     waits = _Waits(slack, deadline)
     place = _Place(slack, await _resolve(slack, channel, waits), key, thread_ts, waits=waits)
     found, newest = await place.find(since=_ts(since))
+    if found is None and adopt_ts is not None:
+        found = await place.named(adopt_ts)
     options = {"mrkdwn": mrkdwn, "unfurl_links": unfurl_links, "unfurl_media": unfurl_media}
     return await place.settle(found, content, newest, update=update, options=options)
 
@@ -239,6 +252,7 @@ async def post_thread_once(
     retired_text: str | None = None,
     since: datetime | None = None,
     deadline: datetime | None = None,
+    adopt_ts: str | None = None,
     mrkdwn: bool | None = None,
     unfurl_links: bool | None = None,
     unfurl_media: bool | None = None,
@@ -256,28 +270,70 @@ async def post_thread_once(
     Writes are a second apart, as Slack asks, and wait out its rate limits; with ``deadline``, a
     wait that would end past it raises ``SlackDeadlineReached``. A failure raises and leaves
     what was written; call again to go on from there.
+
+    ``adopt_ts`` names a thread's parent posted before these functions, adopted as ``post_once``
+    adopts one. In that thread, the replies the slot's own bot posted without write-once metadata
+    are adopted too: they take the places after those the key's metadata names, oldest first,
+    and each is given its reply's content, or ``retired_text`` beyond them, which ``adopt_ts``
+    needs so that every adopted message shows this call's content.
     """
 
     if isinstance(replies, str):
         raise TypeError("replies is a sequence of texts, not one text.")
     contents = [_content(reply, None) for reply in replies]
     retired = None if retired_text is None else _content(retired_text, None)
+    _check_adopt_ts(adopt_ts)
+    if adopt_ts is not None and retired is None:
+        raise ValueError(
+            "adopt_ts needs retired_text: an adopted reply beyond replies is given it, so every "
+            "message adopted shows this call's content."
+        )
     content = _content(text, None)
     waits = _Waits(slack, deadline)
     channel = await _resolve(slack, channel, waits)
     place = _Place(slack, channel, key, None, waits=waits)
     found, newest = await place.find(since=_ts(since))
+    if found is None and adopt_ts is not None:
+        found = await place.named(adopt_ts)
     options = {"mrkdwn": mrkdwn, "unfurl_links": unfurl_links, "unfurl_media": unfurl_media}
     posted: dict[int, SlackPost] = {}
     last_reply = None
+    # An adoption is unfinished while the named parent carries no key: its replies are written
+    # first and the parent last, so once the parent is the key's, no later reply is adopted.
+    adopting = found is not None and found.ts == adopt_ts and place.adopted(found)
     if found is not None:
         # Read before the first write, so a thread that can't be read changes nothing.
-        posted, last_reply = await _Place(
-            slack, channel, key, found.ts, waits=waits, bot=place.bot
-        ).parts()
-    message = await place.settle(found, content, newest, update=True, options=options)
-    thread = _Place(slack, channel, key, message.ts, waits=waits, bot=place.bot, wrote=place.wrote)
-    newest = last_reply or message.ts
+        replies_of = _Place(slack, channel, key, found.ts, waits=waits, bot=place.bot)
+        posted, last_reply = await replies_of.parts(adopting=adopting)
+    if adopting:
+        assert found is not None
+        thread = _Place(slack, channel, key, found.ts, waits=waits, bot=place.bot)
+        settled, extra = await _settle_replies(
+            thread, posted, contents, retired, last_reply or found.ts, options
+        )
+        place.wrote = thread.wrote
+        message = await place.settle(found, content, newest, update=True, options=options)
+    else:
+        message = await place.settle(found, content, newest, update=True, options=options)
+        thread = _Place(
+            slack, channel, key, message.ts, waits=waits, bot=place.bot, wrote=place.wrote
+        )
+        settled, extra = await _settle_replies(
+            thread, posted, contents, retired, last_reply or message.ts, options
+        )
+    return PostedThread(message, tuple(settled), tuple(extra))
+
+
+async def _settle_replies(
+    thread: _Place,
+    posted: Mapping[int, SlackPost],
+    contents: Sequence[_Content],
+    retired: _Content | None,
+    newest: str,
+    options: Mapping[str, bool | None],
+) -> tuple[list[PostedOnce], list[PostedOnce]]:
+    """Each reply settled in its place, then those beyond the list retired or listed."""
+
     settled = [
         await thread.settle(
             posted.get(part), reply, newest, update=True, options=options, part=part
@@ -289,13 +345,20 @@ async def post_thread_once(
         beyond = posted[part]
         if retired is None:
             extra.append(
-                PostedOnce(PostOutcome.FOUND, channel, beyond.ts, beyond.thread_ts, current=False)
+                PostedOnce(
+                    PostOutcome.FOUND, thread.channel, beyond.ts, beyond.thread_ts, current=False
+                )
             )
         else:
             extra.append(
                 await thread.settle(beyond, retired, newest, update=True, options={}, part=part)
             )
-    return PostedThread(message, tuple(settled), tuple(extra))
+    return settled, extra
+
+
+def _check_adopt_ts(adopt_ts: str | None) -> None:
+    if adopt_ts is not None and (not isinstance(adopt_ts, str) or not adopt_ts.strip()):
+        raise ValueError("adopt_ts, when given, is the ts of a message posted before.")
 
 
 class _Waits:
@@ -385,18 +448,66 @@ class _Place:
                 return self._post(message), newest
         return None, newest
 
-    async def parts(self) -> tuple[dict[int, SlackPost], str | None]:
+    async def parts(self, *, adopting: bool = False) -> tuple[dict[int, SlackPost], str | None]:
         """The key's replies in the thread by their place, the earliest of each, and the newest
-        ``ts`` read."""
+        ``ts`` read. ``adopting``, the slot's own replies without write-once metadata follow,
+        oldest first: an adoption stopped partway left those it reached named."""
 
         found: dict[int, SlackPost] = {}
+        adopted: list[SlackPost] = []
         newest = self._thread_ts
         async for message in self._messages(None):
             newest = _later(newest, message["ts"])
             part = self._part(message)
             if part:
                 found.setdefault(part, self._post(message))
+            elif adopting and self._own(message) and not _write_once(message):
+                adopted.append(self._post(message))
+        for place, post in enumerate(adopted, start=max(found, default=0) + 1):
+            found[place] = post
         return found, newest
+
+    async def named(self, ts: str) -> SlackPost:
+        """The message at ``ts`` in this place, to adopt: the slot's own, with no write-once
+        metadata, or the key's own already. Else ``LookupError``, nothing written."""
+
+        await self._who()
+        query = {
+            "channel": self._channel,
+            "oldest": ts,
+            "latest": ts,
+            "inclusive": "true",
+            "include_all_metadata": "true",
+        }
+        if self._thread_ts is None:
+            method, what = "conversations.history", f"the message {ts} in {self._channel}"
+            query["limit"] = "1"
+        else:
+            method = "conversations.replies"
+            query["ts"] = self._thread_ts
+            what = f"the message {ts} in the thread {self._thread_ts} in {self._channel}"
+        answer = await self._lookup._get(method, query, what)
+        here = [
+            message
+            for message in answer.get("messages") or []
+            if isinstance(message, dict)
+            and message.get("ts") == ts
+            and (message.get("thread_ts") not in (None, ts)) is (self._thread_ts is not None)
+        ]
+        if not here:
+            raise LookupError(f"Slack doesn't show {what} to adopt; nothing was written.")
+        message = here[0]
+        if self._part(message) == 0:
+            return self._post(message)
+        if not self._own(message):
+            raise LookupError(
+                f"{what} isn't by the slot's own bot, so it can't be adopted; nothing was written."
+            )
+        if _write_once(message):
+            raise LookupError(
+                f"{what} is already another key's write-once post; nothing was written."
+            )
+        return self._post(message)
 
     async def settle(
         self,
@@ -415,16 +526,26 @@ class _Place:
             "event_payload": {"key": self._key, "part": part, "content": content.digest},
         }
         if found is not None:
-            current = found.message["metadata"]["event_payload"].get("content") == content.digest
+            # A message to adopt carries none of the key's metadata. What it shows can't be
+            # compared with the call's content (Slack rewrites text it stores), so it is given
+            # that content whatever ``update`` says.
+            adopted = self.adopted(found)
+            current = not adopted and (
+                found.message["metadata"]["event_payload"].get("content") == content.digest
+            )
             outcome = PostOutcome.FOUND
-            if update and not current:
+            if (update or adopted) and not current:
                 body: dict[str, Any] = {"channel": self._channel, "ts": found.ts}
                 body |= {"text": content.text, "metadata": metadata}
                 if content.blocks is not None:
                     body["blocks"] = content.blocks
+                if adopted:
+                    # Slack keeps attachments an edit leaves out; an empty list removes them.
+                    body["attachments"] = []
                 # Sending the same edit again changes nothing, so a lost answer is just raised.
                 await self._write(lambda: self._slack.call("chat.update", body=body))
-                outcome, current = PostOutcome.UPDATED, True
+                outcome = PostOutcome.ADOPTED if adopted else PostOutcome.UPDATED
+                current = True
             return PostedOnce(outcome, self._channel, found.ts, found.thread_ts, current)
         try:
             answer = await self._write(
@@ -505,10 +626,8 @@ class _Place:
         """The place in its thread of the key's ``message``; None for any other message. Any app
         in the workspace can read metadata and post its copy, so the author is checked too."""
 
-        assert self.bot is not None
-        name, own = self.bot
         metadata = message.get("metadata")
-        if message.get(name) != own or not isinstance(metadata, dict):
+        if not self._own(message) or not isinstance(metadata, dict):
             return None
         payload = metadata.get("event_payload")
         if metadata.get("event_type") != _EVENT_TYPE or not isinstance(payload, dict):
@@ -516,8 +635,31 @@ class _Place:
         part = payload.get("part")
         return part if payload.get("key") == self._key and type(part) is int else None
 
+    @property
+    def channel(self) -> str:
+        return self._channel
+
+    def adopted(self, found: SlackPost) -> bool:
+        """Whether ``found`` is a message to adopt: it carries none of the key's metadata."""
+
+        return self._part(found.message) is None
+
+    def _own(self, message: Mapping[str, Any]) -> bool:
+        """Whether the slot's own bot posted ``message``."""
+
+        assert self.bot is not None
+        name, own = self.bot
+        return message.get(name) == own
+
     def _post(self, message: Mapping[str, Any]) -> SlackPost:
         return SlackPost(self._channel, message["ts"], self._thread_ts, message)
+
+
+def _write_once(message: Mapping[str, Any]) -> bool:
+    """Whether ``message`` carries these functions' metadata, for any key."""
+
+    metadata = message.get("metadata")
+    return isinstance(metadata, dict) and metadata.get("event_type") == _EVENT_TYPE
 
 
 #: A message's field naming its author, and ``auth.test``'s naming the slot's own.

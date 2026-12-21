@@ -57,7 +57,7 @@ _POST_ARGUMENTS = frozenset(
         "metadata",
     }
 )
-_UPDATE_ARGUMENTS = frozenset({"channel", "ts", "text", "blocks", "metadata"})
+_UPDATE_ARGUMENTS = frozenset({"channel", "ts", "text", "blocks", "metadata", "attachments"})
 _DELETE_ARGUMENTS = frozenset({"channel", "ts"})
 _READ_ARGUMENTS = frozenset(
     {"channel", "limit", "cursor", "oldest", "latest", "inclusive", "include_all_metadata"}
@@ -455,7 +455,7 @@ def _auth_test(fake: FakeSlack, call: Call, arguments: Mapping[str, Any]) -> Con
 def _update(fake: FakeSlack, call: Call, arguments: Mapping[str, Any]) -> ConnectionResponse:
     """Edit a message the fake's bot posted, as Slack documents ``chat.update``: a ``text``
     without ``blocks`` removes the message's blocks, and ``metadata`` left out is kept (an empty
-    object removes it)."""
+    object removes it), as are ``attachments`` (an empty list removes them)."""
 
     channel = fake._resolve(arguments.get("channel"), names=False)
     if channel is None:
@@ -484,6 +484,11 @@ def _update(fake: FakeSlack, call: Call, arguments: Mapping[str, Any]) -> Connec
         message["metadata"] = copy.deepcopy(metadata)
     elif metadata is not None:
         message.pop("metadata", None)
+    attachments = arguments.get("attachments")
+    if attachments:
+        message["attachments"] = copy.deepcopy(attachments)
+    elif attachments is not None:
+        message.pop("attachments", None)
     return _ok(channel=channel.id, ts=ts, text=text, message=message)
 
 

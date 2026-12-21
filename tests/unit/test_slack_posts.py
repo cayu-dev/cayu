@@ -629,6 +629,155 @@ def test_a_slack_client_waits_with_the_sleep_and_clock_it_is_given() -> None:
         )
 
 
+# ---------------------------------------------------------------------- adopt
+
+OLD_TAG = {"event_type": "acme_daily", "event_payload": {"day": "2026-12-19"}}
+
+
+def _by_bot(fake: FakeSlack, channel: str, text: str, **fields: Any) -> dict[str, Any]:
+    return fake.add_message(
+        channel, text, user=fake.user_id, bot_id=fake.bot_id, metadata=OLD_TAG, **fields
+    )
+
+
+def _old_thread(fake: FakeSlack, channel: str, *replies: str) -> str:
+    old = _by_bot(fake, channel, "Day, the old way")
+    for text in replies:
+        _by_bot(fake, channel, text, thread_ts=old["ts"])
+    return old["ts"]
+
+
+def test_a_message_posted_before_is_adopted_not_posted_again() -> None:
+    fake, channel, client = _setup()
+    old = _by_bot(fake, channel, "Digest, the old way", attachments=[{"text": "Old details"}])
+
+    adopted = run(slack.post_once(client, channel, "Digest", key=KEY, adopt_ts=old["ts"]))
+
+    assert adopted.outcome == "adopted" and adopted.ts == old["ts"] and adopted.current
+    assert not fake.posts and _texts(fake, channel) == ["Digest"]
+    [message] = fake.channel(channel).messages
+    assert "attachments" not in message
+    # From then on the key finds it, with adopt_ts or without.
+    assert run(slack.find_post(client, channel, KEY)).ts == old["ts"]
+    again = run(slack.post_once(client, channel, "Digest", key=KEY, adopt_ts=old["ts"]))
+    assert again.outcome == "found" and "chat.update" in _methods(fake)
+    assert _methods(fake).count("chat.update") == 1
+
+
+def test_only_the_slots_own_unkeyed_message_is_adopted() -> None:
+    fake, channel, client = _setup()
+    persons = fake.add_message(channel, "A person's")
+    others = fake.add_message(channel, "Another app's", bot_id="B0OTHER")
+    another_key = run(slack.post_once(client, channel, "Other", key="acme-other"))
+
+    for ts, words in (
+        (persons["ts"], "slot's own"),
+        (others["ts"], "slot's own"),
+        (another_key.ts, "another key"),
+        ("1.000001", "doesn't show"),
+    ):
+        with pytest.raises(LookupError, match=words):
+            run(slack.post_once(client, channel, "Digest", key=KEY, adopt_ts=ts))
+    assert len(fake.posts) == 1 and "chat.update" not in _methods(fake)
+
+
+def test_a_message_carrying_the_key_wins_over_the_one_named() -> None:
+    fake, channel, client = _setup()
+    first = run(slack.post_once(client, channel, "Digest", key=KEY))
+    old = _by_bot(fake, channel, "Posted the old way after")
+
+    found = run(slack.post_once(client, channel, "Digest", key=KEY, adopt_ts=old["ts"]))
+
+    assert found.outcome == "found" and found.ts == first.ts
+    assert fake.channel(channel).message(old["ts"])["text"] == "Posted the old way after"
+
+
+def test_a_reply_posted_before_is_adopted_in_its_thread() -> None:
+    fake, channel, client = _setup()
+    parent = _old_thread(fake, channel, "one, old")
+    reply = fake.channel(channel).messages[-1]
+
+    adopted = run(
+        slack.post_once(client, channel, "one", key=KEY, thread_ts=parent, adopt_ts=reply["ts"])
+    )
+
+    assert adopted.outcome == "adopted" and adopted.thread_ts == parent
+    with pytest.raises(LookupError):
+        # A thread's parent isn't one of its replies.
+        run(slack.post_once(client, channel, "x", key="acme-x", thread_ts=parent, adopt_ts=parent))
+
+
+def test_a_thread_posted_before_is_adopted_with_its_replies() -> None:
+    fake, channel, client = _setup()
+    parent = _old_thread(fake, channel, "one, old", "two, old", "three, old")
+    fake.add_message(channel, "A person's reply", thread_ts=parent)
+    fake.add_message(channel, "Another app's", thread_ts=parent, bot_id="B0OTHER")
+
+    posted = _thread(client, channel, "Day", "one", "two", adopt_ts=parent, retired_text="Retired")
+
+    assert posted.message.outcome == "adopted" and posted.message.ts == parent
+    assert [reply.outcome for reply in posted.replies] == ["adopted", "adopted"]
+    assert [extra.outcome for extra in posted.extra] == ["adopted"]
+    assert not fake.posts
+    assert _texts(fake, channel) == [
+        "Day",
+        "one",
+        "two",
+        "Retired",
+        "A person's reply",
+        "Another app's",
+    ]
+    # Without adopt_ts it is found whole; the list growing back edits, never posts again.
+    grown = _thread(client, channel, "Day", "one", "two", "three", retired_text="Retired")
+    assert [reply.outcome for reply in grown.replies] == ["found", "found", "updated"]
+    assert not fake.posts and not grown.extra
+
+
+def test_an_adoption_stopped_partway_is_finished_in_order() -> None:
+    fake, channel, client = _setup(_Losing("chat.update", after=2))
+    parent = _old_thread(fake, channel, "one, old", "two, old", "three, old")
+
+    with pytest.raises(slack.SlackError):
+        _thread(client, channel, "Day", "one", "two", "three", adopt_ts=parent, retired_text="-")
+    # The replies go first: two were adopted, and the third's answer was lost.
+    assert _texts(fake, channel) == ["Day, the old way", "one", "two", "three"]
+    finished = _thread(
+        client, channel, "Day", "one", "two", "three", adopt_ts=parent, retired_text="-"
+    )
+
+    assert finished.message.outcome == "adopted"
+    assert [reply.outcome for reply in finished.replies] == ["found", "found", "found"]
+    assert _texts(fake, channel) == ["Day", "one", "two", "three"] and not fake.posts
+
+
+def test_a_finished_adoption_takes_no_later_reply() -> None:
+    fake, channel, client = _setup()
+    parent = _old_thread(fake, channel, "one, old")
+    _thread(client, channel, "Day", "one", adopt_ts=parent, retired_text="Retired")
+    fake.add_message(
+        channel,
+        "An answer by the same bot",
+        thread_ts=parent,
+        user=fake.user_id,
+        bot_id=fake.bot_id,
+    )
+
+    again = _thread(client, channel, "Day", "one", adopt_ts=parent, retired_text="Retired")
+
+    assert again.message.outcome == "found" and not again.extra
+    assert _texts(fake, channel) == ["Day", "one", "An answer by the same bot"]
+
+
+def test_adopting_a_thread_needs_retired_text_and_a_ts() -> None:
+    fake, channel, client = _setup()
+    parent = _old_thread(fake, channel, "one, old")
+    with pytest.raises(ValueError, match="retired_text"):
+        _thread(client, channel, "Day", "one", adopt_ts=parent)
+    with pytest.raises(ValueError, match="adopt_ts"):
+        run(slack.post_once(client, channel, "Digest", key=KEY, adopt_ts=" "))
+    assert not fake.requests
+
+
 def test_a_deadline_bounds_the_channel_list_read() -> None:
     fake, _, client = _setup()
     deadline = fake.now() + timedelta(seconds=60)
@@ -640,3 +789,17 @@ def test_a_deadline_bounds_the_channel_list_read() -> None:
     fake.fail("conversations.list", headers={"retry-after": "20"}, **LIMITED)
     run(slack.resolve_channel(client, "#digests", deadline=deadline))
     assert fake.waits == [20.0]
+
+
+def test_a_message_is_adopted_in_a_channel_named_by_name_within_a_deadline() -> None:
+    fake, channel, client = _setup()
+    old = _by_bot(fake, channel, "Digest, the old way")
+    deadline = fake.now() + timedelta(seconds=60)
+
+    adopted = run(
+        slack.post_once(
+            client, "#digests", "Digest", key=KEY, adopt_ts=old["ts"], deadline=deadline
+        )
+    )
+
+    assert adopted.outcome == "adopted" and adopted.channel == channel and not fake.posts

@@ -352,6 +352,30 @@ posted = await slack.post_thread_once(
   What differs is judged by the digest of the content these functions last wrote, as Slack rewrites
   the text it shows: an edit made another way, such as with `slack_update_message`, keeps that
   digest, so it is neither seen nor undone.
+- **Moving to these functions.** A message the application posted before it used them carries
+  none of their metadata, so it isn't found for its key, and the first call would post a second
+  one. `adopt_ts=` names it by its `ts`: when no message carries the key, that one is read, and
+  if the slot's own bot posted it and it carries no write-once metadata, it is edited to the
+  call's content with the key's metadata, whatever `update` says, as what it shows can't be
+  compared with the call's content; its attachments are removed, as Slack keeps them through an
+  edit otherwise. The outcome is `adopted`, and from then on the key finds it. A `ts` Slack
+  doesn't show, another author's message or another key's raises `LookupError` before anything
+  is written. In `post_thread_once`, `adopt_ts` names the thread's parent, and the replies the
+  slot's own bot posted in that thread without write-once metadata are adopted too: they take
+  the places after those the key names, oldest first, so an adoption stopped partway finishes
+  in order. Each gets its reply's content, or `retired_text` beyond the list, which `adopt_ts`
+  needs, so every adopted message shows this call's content. The replies are written before the
+  parent, and replies are adopted only while the parent carries no key, so once an adoption has
+  finished a later reply in the thread, even one by the same bot, is never taken:
+
+  ```python
+  posted = await slack.post_thread_once(
+      client, channel_id, summary, details, key=key, adopt_ts=old_ts,
+      retired_text="_No longer in this digest._",
+  )
+  ```
+
+  Passing `adopt_ts` on every call is safe: once adopted, the message carries the key.
 - **Length.** A text is at most `MAX_SINGLE_MESSAGE_CHARACTERS` (4,000): Slack may split a longer
   one into several messages, and refuses it in an edit. Put the rest in replies.
 - **A lost answer.** A post whose answer was lost is looked for again and never resent. When Slack
@@ -409,7 +433,8 @@ assert not fake.unanswered
   text with no blocks (`no_text`) and a text over 40,000 characters (`msg_too_long`).
   `auth.test` answers the fake's `user_id` and `bot_id`. `chat.update` edits a message the fake's
   bot posted, named by its channel's ID and `ts`: `text` without `blocks` removes its blocks, and
-  its `metadata` stays unless given (`{}` removes it). It refuses another author's message
+  its `metadata` stays unless given (`{}` removes it), as do its `attachments`
+  (`[]` removes them). It refuses another author's message
   (`cant_update_message`), an unknown one (`message_not_found`) and a text over the 4,000
   characters Slack's edit takes (`msg_too_long`).
   `chat.delete` deletes a message the fake's bot posted, named by its channel's ID and `ts`, and
