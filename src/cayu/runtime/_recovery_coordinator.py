@@ -3323,18 +3323,32 @@ class RecoveryCoordinator:
 
             if not await deadline_effect_settlement_completed(self._session_store, session, record):
                 return None
-        if record.intent.approval_id is not None or record.intent.pause_id is not None:
+        if record.intent.pause_id is not None:
+            await self._require_user_input_replay_authority(
+                session, request, record.intent.pause_id
+            )
+        elif record.intent.approval_id is not None:
             await self.require_human_review_resolution_authority(
                 session.id, request.review_reference
             )
-        if record.intent.pause_id is not None:
-            response = request.user_input_response
-            if response is None or response.input_id != record.intent.pause_id:
-                raise ToolEffectConflict("Receipt replay lacks its exact user-input response.")
-            await self.require_human_review_resolution_authority(
-                session.id, response.review_reference
-            )
         return copy_event(replay.terminal_event)
+
+    async def _require_user_input_replay_authority(
+        self, session: Session, request: ToolEffectReconciliationRequest, pause_id: str
+    ) -> None:
+        # A retry keeps its identity, not its permission: recheck current authority.
+        await self.require_human_review_resolution_authority(session.id, request.review_reference)
+        response = request.user_input_response
+        if response is None or response.input_id != pause_id:
+            raise ToolEffectConflict("Receipt replay lacks its exact user-input response.")
+        if self._human_review_policy is not None and response.review_reference is None:
+            # Only a durable wake handover proves the accepted answer came from a timer.
+            opening = await self._user_input_evidence.require_exact_user_input_open_receipt(
+                session=session, input_id=pause_id
+            )
+            if opening.kind == "wake-close":
+                return
+        await self.require_human_review_resolution_authority(session.id, response.review_reference)
 
     async def _load_reconciled_tool_effect_replay(
         self,
@@ -3504,9 +3518,9 @@ class RecoveryCoordinator:
                 tool_round_id=request.tool_round_id,
                 tool_call_id=request.tool_call_id,
             )
-            if request.user_input_response is not None and (
-                effect is None or effect.intent.pause_id is None
-            ):
+            response = request.user_input_response
+            pause_id = effect.intent.pause_id if effect is not None else None
+            if response is not None and pause_id is None:
                 raise ToolEffectConflict("Receipt call is not owned by a user-input pause.")
             if effect is not None and effect.intent.approval_id is not None:
                 async with _close_delegated_event_stream(
@@ -3520,38 +3534,37 @@ class RecoveryCoordinator:
                     async for event in approval_stream:
                         yield event
                 return
-            if effect is not None and effect.intent.pause_id is not None:
-                response = request.user_input_response
-                if response is None or (
-                    response.input_id != effect.intent.pause_id
-                    or response.session_id != request.session_id
-                    or response.task_worker_id != request.task_worker_id
-                    or response.task_handoff_id != request.task_handoff_id
-                ):
-                    raise ToolEffectConflict(
-                        "Receipt recovery requires the exact user-input response."
+            if pause_id is not None and (
+                response is None
+                or response.input_id != pause_id
+                or response.session_id != request.session_id
+                or response.task_worker_id != request.task_worker_id
+                or response.task_handoff_id != request.task_handoff_id
+            ):
+                raise ToolEffectConflict("Receipt recovery requires the exact user-input response.")
+            replay = await self._preflight_tool_effect_reconciliation(
+                session=loaded_session, request=request
+            )
+            if (
+                isinstance(replay, _ToolEffectObservationReplay)
+                and loaded_session.status is SessionStatus.INTERRUPTED
+            ) or (
+                isinstance(replay, _ReconciledToolEffectReplay)
+                and replay.consumption_receipt is not None
+            ):
+                if pause_id is not None:
+                    await self._require_user_input_replay_authority(
+                        loaded_session, request, pause_id
                     )
-                replay = await self._preflight_tool_effect_reconciliation(
-                    session=loaded_session, request=request
-                )
-                if (
-                    isinstance(replay, _ToolEffectObservationReplay)
-                    and loaded_session.status is SessionStatus.INTERRUPTED
-                ):
-                    # A retry keeps its identity, not its permission: recheck current authority.
-                    for ref in (request.review_reference, response.review_reference):
-                        await self.require_human_review_resolution_authority(loaded_session.id, ref)
-                    yield copy_event(replay.event)
-                    assert replay.record.observation is not None
-                    if replay.record.observation.result.outcome == "conflict":
-                        raise ToolEffectConflict("Application reconciliation rejected the receipt.")
-                    return
-                if (
-                    isinstance(replay, _ReconciledToolEffectReplay)
-                    and replay.consumption_receipt is not None
-                ):
+                if isinstance(replay, _ReconciledToolEffectReplay):
                     yield copy_event(replay.terminal_event)
                     return
+                yield copy_event(replay.event)
+                assert replay.record.observation is not None
+                if replay.record.observation.result.outcome == "conflict":
+                    raise ToolEffectConflict("Application reconciliation rejected the receipt.")
+                return
+            if response is not None:
                 async with _close_delegated_event_stream(
                     self.resolve_user_input(
                         response,
@@ -3564,24 +3577,6 @@ class RecoveryCoordinator:
                 ) as input_stream:
                     async for event in input_stream:
                         yield event
-                return
-            replay = await self._preflight_tool_effect_reconciliation(
-                session=loaded_session, request=request
-            )
-            if (
-                isinstance(replay, _ToolEffectObservationReplay)
-                and loaded_session.status is SessionStatus.INTERRUPTED
-            ):
-                yield copy_event(replay.event)
-                assert replay.record.observation is not None
-                if replay.record.observation.result.outcome == "conflict":
-                    raise ToolEffectConflict("Application reconciliation rejected the receipt.")
-                return
-            if (
-                isinstance(replay, _ReconciledToolEffectReplay)
-                and replay.consumption_receipt is not None
-            ):
-                yield copy_event(replay.terminal_event)
                 return
             if request.session_instance_id != loaded_session.instance_id or (
                 replay is None and request.expected_run_epoch != loaded_session.run_epoch
