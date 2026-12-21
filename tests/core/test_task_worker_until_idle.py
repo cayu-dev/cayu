@@ -452,6 +452,64 @@ def test_until_idle_reobserves_after_another_slot_finishes_work(monkeypatch):
     asyncio.run(run())
 
 
+def test_until_idle_rechecks_an_empty_claim_that_outlives_reclamation(monkeypatch):
+    async def run():
+        monkeypatch.setattr(task_worker, "_RECLAIM_BATCH_SIZE", 2)
+        now = datetime.now(UTC)
+        batches = 0
+        empty_claim = asyncio.Event()
+        release_claim = asyncio.Event()
+
+        class OverlappingStore(InMemoryTaskStore):
+            verified_work_mutations_are_cancellation_quiescent = True
+
+            async def reclaim_expired(self, **kwargs):
+                nonlocal batches
+                batches += 1
+                if batches == 2:
+                    await empty_claim.wait()
+                return await super().reclaim_expired(**kwargs)
+
+            async def claim_task(self, *args, **kwargs):
+                task = await super().claim_task(*args, **kwargs)
+                if task is None and batches == 2 and not empty_claim.is_set():
+                    empty_claim.set()
+                    await release_claim.wait()
+                return task
+
+        store = OverlappingStore(ownership_clock=lambda: now)
+        app = CayuApp(task_store=store, enable_logging=False)
+        # The first batch fences two started tasks. Only the second releases work.
+        for task_id in ("started-1", "started-2", "abandoned"):
+            await store.create_task(TaskCreate(task_id=task_id, type="lost"))
+            claim = await store.claim_task("dead", lease_seconds=30)
+            assert claim is not None and claim.id == task_id
+            if task_id != "abandoned":
+                await store.mark_claimed_task_execution_started(
+                    task_id, "dead", claim_generation=claim.claim_generation
+                )
+            now += timedelta(seconds=1)
+        now += timedelta(seconds=30)
+        run_worker_step = app._run_worker_step
+
+        async def release_after_reclaim(step):
+            result = await run_worker_step(step)
+            if empty_claim.is_set():
+                release_claim.set()
+            return result
+
+        monkeypatch.setattr(app, "_run_worker_step", release_after_reclaim)
+
+        async def handler(_app, task, worker_id):
+            await complete_managed_task(store, task, worker_id, {})
+
+        result = await _until_idle(app, store, handler, "lost", concurrency=2)
+        assert result.idle and result.handled == 1
+        assert (await store.load_task("abandoned")).status is TaskStatus.COMPLETED
+
+    asyncio.run(run())
+
+
 def test_until_idle_rescans_continuations_from_the_start_after_recovery(monkeypatch):
     """Recovery follows lease expiry; the scan follows creation, so it restarts."""
 

@@ -1122,6 +1122,7 @@ async def run_task_worker(
             # Maintenance otherwise waits for the claim loop, which a handler can
             # hold for hours: a task another worker lost would stay claimed and
             # unsettled meanwhile. So it keeps its cadence while the slot is busy.
+            nonlocal reclaim_backlog
             loop = asyncio.get_running_loop()
             while True:
                 wake_at = maintenance_wake_at()
@@ -1132,6 +1133,9 @@ async def run_task_worker(
                 try:
                     await maintain_expired_claims()
                 except Exception:
+                    if until_idle is not None and reclaim:
+                        reclaim_backlog = True
+                        until_idle.maintenance_settled = False
                     logger.exception(
                         "Reclaiming expired task claims failed while a handler was running; "
                         "retrying in %g seconds.",
@@ -1151,6 +1155,10 @@ async def run_task_worker(
                 await _stop_busy_slot_maintenance(maintenance, idle, failure)
                 raise
             await _stop_busy_slot_maintenance(maintenance, idle, None)
+            if until_idle is not None and reclaim_backlog:
+                # A failed pass advances the cadence too. Keep its backoff while
+                # busy, but retry before an empty claim can end the run.
+                reclaim_cadence.expedite()
 
         # A continuation can finish before a later claim-path call needs a retry.
         handled_this_step = 0
@@ -1323,9 +1331,10 @@ async def run_task_worker(
                 until_idle.maintenance_settled = True
             observation: TaskScheduleWakeup | None = None
             observed_after_steps = 0
+            observed_after_maintenance = False
 
             async def prepare_claim() -> None:
-                nonlocal observation, observed_after_steps
+                nonlocal observation, observed_after_steps, observed_after_maintenance
                 # Maintenance is a database poll too. Only the admitted worker may
                 # scan; otherwise an idle cohort fans out before claim admission.
                 await store_outage.call(
@@ -1335,6 +1344,8 @@ async def run_task_worker(
                 )
                 await store_outage.call(lambda: reconcile_task_event_deadlines(task_store))
                 if until_idle is not None:
+                    # Reclamation can release work without advancing handled_steps.
+                    observed_after_maintenance = until_idle.maintenance_settled
                     observed_after_steps = until_idle.handled_steps
                     observation = await observe_schedule_wakeup(task_store, query)
 
@@ -1401,7 +1412,9 @@ async def run_task_worker(
             del claim
             if task is None:
                 if until_idle is not None and poller.last_attempted and until_idle.may_return():
-                    if until_idle.claim_again(observation, observed_after_steps):
+                    if not observed_after_maintenance or until_idle.claim_again(
+                        observation, observed_after_steps
+                    ):
                         return DurableWorkerStep(
                             handled=handled_this_step,
                             continue_immediately=True,

@@ -42,12 +42,13 @@ and `cayu guide tool-effects`.
 
 ## Approval without a model turn
 
-When your workflow already knows the exact call, use `app.propose_tool_call(...)`
-to ask for approval. No model is called, so the text can't drift. The agent's
-tool policy decides as for a model-raised call (guards apply, including to an
-approver's edits), and the pause is an ordinary approval: the Pending page or
-`app.resolve_tool_approval(...)` settles it, a restarted worker resumes it, and
-`ToolCallProposalOutcome.from_events(...)` reads where it stands. Pass
+When your workflow already knows the exact call, use `app.propose_tool_call(...)`.
+No model is called, so the text can't drift. The agent's tool policy decides
+whether to ask for approval, just as for a model-raised call. Guards apply
+even to an approver's edits. If approval is required, the session pauses as
+usual. The Pending page or `app.resolve_tool_approval(...)` resolves the
+approval, and a restarted worker can resume the session. Use
+`ToolCallProposalOutcome.from_events(...)` to check the proposal's status. Pass
 `task_id`, `task_worker_id` and `task_lease_expires_at` to attach a task, or
 run `cayu.approvals.tool_call_proposal_request(...)` yourself. The arguments
 are stored with the session, so keep secrets out of them.
@@ -74,8 +75,10 @@ which is refused if a person answered first. It then reads `closed` with that `r
 and `closed_by`, so a withdrawal is not mistaken for a person's `denied` or for a lost
 worker's `unsettled`. After a deploy that changed the tool, a call can still wait while
 approving it would fail: `approval_refusal` then says why. Close it and propose it again
-under an ID derived from the first one. `current_proposal` handles retries with a
-callback that accepts a session ID:
+under an ID derived from the first one.
+
+For a single proposal, `propose_payment` can return `await propose(f"pay-{invoice_id}")`
+directly. For retries, pass the same `propose(session_id)` callback to `current_proposal`:
 
 ```python
 from cayu.approvals import ResolutionActor, ToolCallProposalStatus
