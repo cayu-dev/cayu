@@ -1671,6 +1671,9 @@ async def test_provider_conformance_leading_only_system_prompt_serializes_unchan
     field, expected = _LEADING_SYSTEM_FIELDS[registration.name]
     if caching == "default":
         expected = _DEFAULT_CACHED_SYSTEM_FIELDS.get(registration.name, expected)
+    if registration.name == "cayu-gateway":
+        # The Gateway's prompt cache key is a digest of the stable prefix, system prompt included.
+        assert with_system.pop("prompt_cache_key") != without_system.pop("prompt_cache_key")
     if field == "messages[0]":
         assert with_system["messages"][0] == expected
         assert with_system["messages"][1:] == without_system["messages"]

@@ -70,12 +70,15 @@ def _agent_key(key: str) -> dict[str, Any]:
 
 
 # Each case: the first app's provider setting and agent options, then the second's.
+_OFF = {"prompt_cache_key": False}
+_ON = {"prompt_cache_key": True}
 _CASES = {
-    "agent key": ({}, _agent_key("judge"), {}, _agent_key("judge")),
-    "agent key changed": ({}, _agent_key("judge"), {}, _agent_key("analyst")),
-    "provider setting": ({"prompt_cache_key": True}, {}, {"prompt_cache_key": True}, {}),
-    "provider setting turned on": ({}, {}, {"prompt_cache_key": True}, {}),
-    "provider setting turned off": ({"prompt_cache_key": True}, {}, {}, {}),
+    "agent key": (_OFF, _agent_key("judge"), _OFF, _agent_key("judge")),
+    "agent key changed": (_OFF, _agent_key("judge"), _OFF, _agent_key("analyst")),
+    "provider setting": (_ON, {}, _ON, {}),
+    "provider setting turned on": (_OFF, {}, _ON, {}),
+    "provider setting turned off": (_ON, {}, _OFF, {}),
+    "provider default": ({}, {}, {}, {}),
 }
 
 
@@ -117,7 +120,7 @@ def test_a_second_app_resumes_a_session_whatever_its_cache_key(tmp_path, case: s
                 agent_key = options.get("cayu_gateway", {}).get("prompt_cache_key")
                 if agent_key is not None:
                     assert body["prompt_cache_key"] == agent_key
-                elif setting:
+                elif setting.get("prompt_cache_key", True):
                     assert body["prompt_cache_key"]
                 else:
                     assert "prompt_cache_key" not in body

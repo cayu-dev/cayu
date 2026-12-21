@@ -41,6 +41,7 @@ from cayu.providers._http import (
 )
 from cayu.providers._limit_refusals import server_retry_verdict, should_retry_header
 from cayu.providers._policy_refusals import apply_refusal, policy_refusal
+from cayu.providers._system_messages import leading_system_text
 from cayu.providers.base import (
     ModelContextOverflowError,
     ModelProviderError,
@@ -315,7 +316,7 @@ class GatewayProvider(ChatCompletionsProvider):
         timeout_s: float = DEFAULT_CHAT_COMPLETIONS_TIMEOUT_SECONDS,
         stream_deadlines: ProviderStreamDeadlines | None = None,
         transport: GatewayTransport | None = None,
-        prompt_cache_key: bool = False,
+        prompt_cache_key: bool = True,
     ) -> None:
         self.gateway_transport = transport if transport is not None else HttpxGatewayTransport()
         super().__init__(
@@ -326,8 +327,9 @@ class GatewayProvider(ChatCompletionsProvider):
             timeout_s=timeout_s,
             stream_deadlines=stream_deadlines,
             transport=self.gateway_transport,
-            # Off by default: a Gateway that refuses unknown Chat Completions
-            # fields would refuse every request that carried it.
+            # On by default: the Cayu Gateway accepts the field, and on a Claude route
+            # the key adds the conversation to the cached prefix (``_prefix_cache_key``).
+            # Off also asks the Gateway for no prompt cache at all.
             prompt_cache_key=prompt_cache_key,
         )
         parts = urlsplit(self.base_url)
@@ -387,6 +389,26 @@ class GatewayProvider(ChatCompletionsProvider):
             }
         options[self.name] = gateway
         return options
+
+    def _prompt_cache_key(self, request: ModelRequest) -> str | None:
+        return _prefix_cache_key(request)
+
+    def _apply_prompt_cache(self, request: ModelRequest, payload: dict[str, Any]) -> None:
+        super()._apply_prompt_cache(request, payload)
+        if self.send_prompt_cache_key or "prompt_cache_key" in payload:
+            return
+        # The Gateway caches a Claude route's stable prefix even without a key, so
+        # turning the setting off also says so in its extension, unless the
+        # caller's options already chose.
+        extension = payload.get(_EXTENSION, {})
+        if type(extension) is not dict:
+            raise ValueError(f"The Gateway's {_EXTENSION} extension must be an object.")
+        if "prompt_cache" not in extension:
+            payload[_EXTENSION] = {
+                "schema_version": _EXTENSION_SCHEMA_VERSION,
+                **extension,
+                "prompt_cache": False,
+            }
 
     async def billing_identity_for_request(self, request: ModelRequest) -> BillingIdentity | None:
         """The service tier ``request`` asks for, when the Gateway prices it apart.
@@ -871,6 +893,32 @@ def _gateway_error_event(
         retryable = False
     payload["retryable"] = retryable
     return event.model_copy(update={"payload": payload})
+
+
+_PREFIX_CACHE_KEY_DOMAIN = b"cayu.gateway-prompt-cache-prefix.v1\x00"
+
+
+def _prefix_cache_key(request: ModelRequest) -> str:
+    """The ``prompt_cache_key`` a Gateway request is sent with: one per stable prefix.
+
+    A prompt cache matches a request's prefix from its first token, and the prefix
+    starts with the model's tools and leading system prompt. Requests that share
+    those share one key, whether they are the turns of one session or many one-call
+    sessions of one agent; requests that differ there get different keys even when
+    they share a shorter prefix, and can share one through the option. On a Claude
+    route the key adds the conversation to the cached prefix; on an OpenAI route
+    it groups the requests that can reuse each other's prefix. A
+    ``prompt_cache_key`` in the request's options still wins.
+    """
+
+    material = json.dumps(
+        [request.model, leading_system_text(request.messages), request.tools],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    digest = sha256(_PREFIX_CACHE_KEY_DOMAIN + material.encode("utf-8")).hexdigest()
+    return f"cayu-{digest[:32]}"
 
 
 def _execution_profile_material(provider: GatewayProvider) -> dict[str, Any] | None:

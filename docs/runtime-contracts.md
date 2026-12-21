@@ -10747,7 +10747,7 @@ completion verifiers send their own prompts and carry no key.
 | --- | --- |
 | OpenAI Responses (`OpenAIProvider`, including background, and `OpenAISubscriptionProvider`) | `prompt_cache_key`, unless the caller set `options["openai"]["prompt_cache_key"]` (or `AgentSpec.provider_options`), which always wins. The Responses token-count request omits it. |
 | Chat Completions (`ChatCompletionsProvider`) | `prompt_cache_key` when the provider's `prompt_cache_key` setting is on, unless the caller set it in the provider's options, which always wins. The setting defaults on for OpenAI's own API and off for every other endpoint, since many compatible servers refuse unknown fields. |
-| Gateway (`GatewayProvider`) | `prompt_cache_key` only with `GatewayProvider(prompt_cache_key=True)`, which needs a Gateway whose Chat Completions accepts the field; off by default. |
+| Gateway (`GatewayProvider`) | Not the lineage key: a `prompt_cache_key` per stable prefix (a digest of the model, the tool definitions and the leading system prompt), so the turns of a session and one-call sessions with the same instructions share it. On by default; `GatewayProvider(prompt_cache_key=False)` sends none and asks the Gateway for no prompt cache with `"cayu": {"schema_version": 1, "prompt_cache": false}`, unless the caller's options set `prompt_cache_key` or `cayu.prompt_cache`, which always win. |
 | Anthropic, Vertex, Bedrock | not sent; these adapters cache by prefix only and have no matching field |
 
 The key is a routing hint derived from session identity, like the session id,

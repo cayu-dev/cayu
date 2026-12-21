@@ -472,9 +472,25 @@ at startup, `resolve_agent_budget(agent, provider)` can't budget a Gateway model
 before then. The served limits are not part of the
 policy's identity, so a Gateway that changes them changes later budgets without
 stopping paused sessions from resuming.
-`GatewayProvider(..., prompt_cache_key=True)` sends the conversation's cache key as
-`prompt_cache_key`; leave it off unless the Gateway's Chat Completions accepts that
-field, because a Gateway that refuses unknown fields refuses the whole request.
+`GatewayProvider` sends a `prompt_cache_key` by default, one per stable prefix: a
+digest of the model, the tool definitions and the leading system prompt, which is
+where a prompt cache's match begins. Every turn of a session and every one-call
+session of an agent with the same instructions and tools therefore send the same
+key. Requests whose instructions or tools differ send different keys, even when
+they share a shorter cacheable prefix; give such requests one
+`prompt_cache_key` in their options when they should share a cache. On a Claude
+route the Gateway caches the tools and system prompt of every request, and the key
+adds the conversation before the last turn; on an OpenAI route it groups the requests that can reuse each other's
+prefix. A `prompt_cache_key` in the agent's or request's `cayu_gateway` options wins.
+A cache write costs more than plain input (1.25x for Claude's five-minute cache,
+with a read at a tenth or less, by the route's own prices) and a prefix below the
+model's minimum length is not cached at all, so the cache pays off from a
+prefix's first reuse within its lifetime. `GatewayProvider(prompt_cache_key=False)`
+sends no key and asks the Gateway for no prompt cache (`"cayu": {"schema_version": 1,
+"prompt_cache": false}`), for an agent whose calls never repeat a prefix; a
+Gateway too old to know that field refuses such a request. The setting and the
+key are not part of the execution profile, so changing either never stops a
+paused session from resuming.
 
 Completed model events retain the response `id` and raw `usage`, including token
 counters and Gateway-reported `cost`, `cost_currency`, and `cost_status`. Cost is

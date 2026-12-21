@@ -661,9 +661,14 @@ async def test_lookup_deadline_and_cancellation_close_response(caller_cancels):
         await provider.aclose()
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_gateway_sends_prompt_cache_key_only_when_enabled(enabled):
+_TOOL = {
+    "name": "lookup",
+    "description": "Look a thing up.",
+    "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+}
+
+
+async def _gateway_bodies(requests, **kwargs):
     from cayu.providers.gateway import _execution_profile_material
 
     bodies = []
@@ -678,22 +683,79 @@ async def test_gateway_sends_prompt_cache_key_only_when_enabled(enabled):
         base_url="https://gateway.example/v1",
         api_key="private-key-canary",
         transport=transport,
-        prompt_cache_key=enabled,
+        **kwargs,
     )
     try:
-        async for _ in provider.stream(
-            ModelRequest(
-                model="example/model",
-                messages=[Message.text("user", "Go")],
-                cache_affinity_key="cayu-lineage",
-            )
-        ):
-            pass
+        for request in requests:
+            async for _ in provider.stream(request):
+                pass
         material = _execution_profile_material(provider)
     finally:
         await provider.aclose()
-    assert bodies[0].get("prompt_cache_key") == ("cayu-lineage" if enabled else None)
     assert "prompt_cache_key" not in material["chat_completions"]
+    return [body.get("prompt_cache_key") for body in bodies]
+
+
+def _request(system, question, *, lineage, tools=(_TOOL,), model="example/model", **kwargs):
+    return ModelRequest(
+        model=model,
+        messages=[Message.text("system", system), Message.text("user", question)],
+        tools=list(tools),
+        cache_affinity_key=lineage,
+        **kwargs,
+    )
+
+
+@pytest.mark.anyio
+async def test_gateway_sends_one_prompt_cache_key_per_stable_prefix():
+    keys = await _gateway_bodies(
+        [
+            # Two one-call sessions of one agent: other lineages, other questions.
+            _request("Judge the answer.", "first answer", lineage="cayu-lineage-a"),
+            _request("Judge the answer.", "second answer", lineage="cayu-lineage-b"),
+            # What starts the prefix differs, so no cached prefix could be shared.
+            _request("Summarize the answer.", "first answer", lineage="cayu-lineage-a"),
+            _request("Judge the answer.", "first answer", lineage="cayu-lineage-a", tools=()),
+            _request(
+                "Judge the answer.", "first answer", lineage="cayu-lineage-a", model="other/model"
+            ),
+        ]
+    )
+    assert all(key is not None and key.startswith("cayu-") for key in keys)
+    assert keys[0] == keys[1]
+    assert len(set(keys)) == 4
+    # The key is a digest: neither the lineage nor the prompt reaches the wire through it.
+    assert "lineage" not in keys[0] and "Judge" not in keys[0]
+
+
+@pytest.mark.anyio
+async def test_gateway_turns_of_one_session_share_the_prefix_key():
+    first = _request("Judge the answer.", "first answer", lineage="cayu-lineage-a")
+    later = ModelRequest(
+        model="example/model",
+        messages=[
+            *first.messages,
+            Message.text("assistant", "A verdict."),
+            Message.text("user", "And this one?"),
+        ],
+        tools=[_TOOL],
+        cache_affinity_key="cayu-lineage-a",
+    )
+    keys = await _gateway_bodies([first, later])
+    assert keys[0] is not None and keys[0] == keys[1]
+
+
+@pytest.mark.anyio
+async def test_gateway_prompt_cache_key_option_wins_and_the_setting_turns_it_off():
+    explicit = _request(
+        "Judge the answer.",
+        "first answer",
+        lineage="cayu-lineage-a",
+        options={"cayu_gateway": {"prompt_cache_key": "judge"}},
+    )
+    plain = _request("Judge the answer.", "first answer", lineage="cayu-lineage-a")
+    assert await _gateway_bodies([explicit]) == ["judge"]
+    assert await _gateway_bodies([plain], prompt_cache_key=False) == [None]
 
 
 @pytest.mark.anyio
@@ -752,3 +814,81 @@ async def test_gateway_continuation_state_survives_a_new_gateway_url(tmp_path):
     # The Gateway's URL is operational, so the state recorded through the old one still replays.
     assistant = next(m for m in sent[0]["messages"] if m["role"] == "assistant")
     assert assistant["reasoning_details"] == details
+
+
+@pytest.mark.anyio
+async def test_gateway_prompt_cache_key_leaves_the_observed_request_unchanged():
+    # The runtime's peer-serialization observer requires the very request it handed over,
+    # serialized as it was; the cache key must be chosen without rewriting it.
+    request = _request("Judge the answer.", "first answer", lineage="cayu-lineage-a")
+    expected = request.model_dump_json()
+    seen = []
+
+    async def observe(actual):
+        seen.append((actual is request, actual.model_dump_json() == expected))
+
+    request._peer_serialization_observer = observe
+    keys = await _gateway_bodies([request])
+    assert seen == [(True, True)]
+    assert keys[0] is not None and keys[0] != "cayu-lineage-a"
+
+
+async def _gateway_payloads(requests, **kwargs):
+    bodies = []
+
+    def handle(request):
+        bodies.append(json.loads(request.content))
+        return ok_stream()
+
+    transport = HttpxGatewayTransport()
+    transport._client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    provider = GatewayProvider(
+        base_url="https://gateway.example/v1",
+        api_key="private-key-canary",
+        transport=transport,
+        **kwargs,
+    )
+    try:
+        for request in requests:
+            async for _ in provider.stream(request):
+                pass
+    finally:
+        await provider.aclose()
+    return bodies
+
+
+@pytest.mark.anyio
+async def test_gateway_asks_for_no_prompt_cache_when_the_setting_is_off():
+    plain = _request("Judge the answer.", "first answer", lineage="cayu-lineage-a")
+    slotted = _request(
+        "Judge the answer.", "first answer", lineage="cayu-lineage-a", model_slot="primary"
+    )
+    keyed = _request(
+        "Judge the answer.",
+        "first answer",
+        lineage="cayu-lineage-a",
+        options={"cayu_gateway": {"prompt_cache_key": "judge"}},
+    )
+    chosen = _request(
+        "Judge the answer.",
+        "first answer",
+        lineage="cayu-lineage-a",
+        options={"cayu_gateway": {"cayu": {"schema_version": 1, "prompt_cache": True}}},
+    )
+    off, with_slot, with_key, with_choice = await _gateway_payloads(
+        [plain, slotted, keyed, chosen], prompt_cache_key=False
+    )
+    assert off["cayu"] == {"schema_version": 1, "prompt_cache": False}
+    assert "prompt_cache_key" not in off
+    # The model slot and the cache choice share the one extension.
+    assert with_slot["cayu"] == {
+        "schema_version": 1,
+        "model_slot": "primary",
+        "prompt_cache": False,
+    }
+    # A caller that names a key or makes the choice itself is left alone.
+    assert with_key["prompt_cache_key"] == "judge" and "cayu" not in with_key
+    assert with_choice["cayu"] == {"schema_version": 1, "prompt_cache": True}
+    # On by default, the Gateway gets the key and no extension.
+    [default] = await _gateway_payloads([plain])
+    assert default["prompt_cache_key"].startswith("cayu-") and "cayu" not in default

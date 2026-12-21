@@ -626,6 +626,23 @@ class ChatCompletionsProvider(ModelProvider):
             prompt_cache_key_default if prompt_cache_key is None else prompt_cache_key
         )
 
+    def _prompt_cache_key(self, request: ModelRequest) -> str | None:
+        """The ``prompt_cache_key`` sent when the setting is on and no option sets one.
+
+        Chosen here, not by rewriting the request, so the request the runtime
+        observes is the one that is sent.
+        """
+
+        return request.cache_affinity_key
+
+    def _apply_prompt_cache(self, request: ModelRequest, payload: dict[str, Any]) -> None:
+        """Add the prompt cache fields to a built payload, in place."""
+
+        if self.send_prompt_cache_key and "prompt_cache_key" not in payload:
+            cache_key = self._prompt_cache_key(request)
+            if cache_key is not None:
+                payload["prompt_cache_key"] = cache_key
+
     def _request_options(self, request: ModelRequest) -> dict[str, Any]:
         """The options this provider sends ``request`` with.
 
@@ -687,9 +704,10 @@ class ChatCompletionsProvider(ModelProvider):
                 document_encoding=self.document_encoding,
                 include_usage=self.stream_include_usage,
                 provider_state_target_sha256=provider_state_target_sha256,
-                prompt_cache_key=self.send_prompt_cache_key,
+                prompt_cache_key=False,
                 options=self._request_options(request),
             )
+            self._apply_prompt_cache(request, payload)
             from cayu.providers.base import record_peer_serialization
 
             await record_peer_serialization(request)
