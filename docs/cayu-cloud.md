@@ -5876,6 +5876,18 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
   checked-out commit are refused (`unsafe_change_path`). An existing branch is never moved
   (`branch_exists`).
 
+Review mandatory controls before approving a change. `status` warns about
+possible effects on the controls in the plan. Plan approval covers the plan
+only. `changes show` reports verified changes to the Agent's approval policy,
+including the steps before and after and the reason for each change. Warnings
+appear on standard error. The JSON result retains the full evidence and diff.
+
+If you agree to the control changes too, add `--approve-controls FINGERPRINT`
+to `changes approve`. Use the exact `result.control_review.fingerprint` from
+the review. Cloud checks it against the current proposal. Review again when
+the proposal changes. Never use this flag to approve a particular action.
+The host still enforces each action's approval rules.
+
 Every command prints one JSON document. Writes (`start`, `approve-plan`, `steer`, `pause`,
 `resume`, `requests answer`, `changes approve`) take `--idempotency-key`; without one a fresh
 key is chosen and printed, on an error too, so a write whose answer was lost can be sent

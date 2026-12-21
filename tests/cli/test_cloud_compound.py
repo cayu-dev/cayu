@@ -1318,3 +1318,113 @@ def test_readiness_start_and_status_pass_mission_coverage_through(
     code, status_out = _run(["status", "mis_1"], capsys)
     assert code == 0
     assert status_out["result"]["mission_coverage"] == coverage
+
+
+def test_plan_warning_describes_possible_impact_before_any_candidate(cloud, capsys) -> None:
+    detail = _detail("waiting")
+    detail["compound"]["approval"] = {
+        "plan": {
+            "mutation_authority": {
+                "mandatory_controls": [
+                    {"tool_name": "publish", "approval_gate": None},
+                    {"tool_name": "send", "approval_gate": "external"},
+                ]
+            }
+        }
+    }
+    cloud({("GET", _MISSION): httpx.Response(200, json=detail)})
+    assert main(["cloud", "compound", "status", "mis_1"]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["result"] == detail
+    assert output.err.startswith("Warning: mandatory controls may change")
+    assert "publish (every gate)" in output.err
+    assert "send (external)" in output.err
+    assert "--approve-controls" not in output.err
+
+
+def test_change_review_explains_each_control_and_preserves_evidence(cloud, capsys) -> None:
+    review = {
+        "control_review": {
+            "fingerprint": _FINGERPRINT,
+            "changes": [
+                {
+                    "tool_name": "publish",
+                    "before": [{"step": "write", "policy_coverage": "approval_required"}],
+                    "after": [{"step": "publish", "policy_coverage": "allowed"}],
+                    "reason": "Move the final check.\nWatch the output.",
+                },
+                {
+                    "tool_name": "send",
+                    "approval_gate": "external",
+                    "before": [],
+                    "after": [
+                        {
+                            "step": "write",
+                            "policy_coverage": "conditional",
+                            "final_tools": [["send", "cancel"]],
+                            "approval_validity_rules": ["exact content"],
+                        }
+                    ],
+                    "reason": "Use the delivery policy.",
+                },
+            ],
+        },
+        "diff": "complete",
+    }
+    cloud({("GET", f"{_MISSION}/changes/draft"): httpx.Response(200, json=review)})
+    assert main(["cloud", "compound", "changes", "show", "mis_1", "draft"]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["result"] == review
+    assert output.err.startswith("Warning: verified mandatory control changes")
+    assert "Before: write asks a person" in output.err
+    assert "After: publish allows without asking" in output.err
+    assert r"Move the final check.\x0aWatch the output." in output.err
+    assert "send (external)" in output.err
+    assert "Before: no registered route" in output.err
+    assert "Must finish with send or cancel" in output.err
+    assert "Approval rules include exact content" in output.err
+    assert f"--approve-controls {_FINGERPRINT}" in output.err
+    assert "never authorizes an action" in output.err
+
+
+def test_only_explicit_control_approval_sends_the_reviewed_fingerprint(cloud, capsys) -> None:
+    path = f"{_MISSION}/changes/draft/approve"
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("POST", path): httpx.Response(200, json={"state": "approved"}),
+        }
+    )
+    command = [
+        "changes",
+        "approve",
+        "mis_1",
+        "draft",
+        "--approve-controls",
+        _FINGERPRINT,
+        "--idempotency-key",
+        "decision",
+    ]
+    for _ in range(2):
+        assert _run(command, capsys)[0] == 0
+    assert [body for body in _bodies(fake) if body[0] == "POST"] == [
+        ("POST", path, {"control_approval": _FINGERPRINT}, "decision")
+    ] * 2
+
+
+@pytest.mark.parametrize("value", ["", "a" * 63, "A" * 64, "g" * 64])
+def test_control_approval_requires_an_exact_fingerprint(value, capsys) -> None:
+    code, output = _run(["changes", "approve", "run", "draft", "--approve-controls", value], capsys)
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert "64 lowercase hex digits" in output["error"]["message"]
+
+
+def test_incomplete_control_evidence_never_suggests_approval(cloud, capsys) -> None:
+    review = {"control_review": {"changes": [{}], "fingerprint": _FINGERPRINT}}
+    cloud({("GET", f"{_MISSION}/changes/draft"): httpx.Response(200, json=review)})
+    assert main(["cloud", "compound", "changes", "show", "mis_1", "draft"]) == 0
+    output = capsys.readouterr()
+    assert "incomplete" in output.err
+    assert "--approve-controls" not in output.err

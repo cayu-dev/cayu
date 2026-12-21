@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import sys
 import time
@@ -337,6 +338,15 @@ def add_compound_parser(
         type=_positive,
         help="How long the candidate Release can be promoted (default 7 days).",
     )
+    change_approve.add_argument(
+        "--approve-controls",
+        type=_control_fingerprint,
+        metavar="FINGERPRINT",
+        help=(
+            "Also approve the exact mandatory control changes reviewed with changes show. "
+            "Use control_review.fingerprint. This never approves carrying out an action."
+        ),
+    )
     add_idempotency_key_argument(change_approve)
     change_reject = change_actions.add_parser("reject", description="Reject a kept change.")
     change_reject.add_argument("mission_id")
@@ -425,6 +435,7 @@ def compound_command(
     mission = _mission(arguments.mission_id)
     if action == "status":
         detail = client.request("GET", mission)
+        _warn_plan_controls(detail)
         failure = root_failure(detail)
         if failure is not None:
             print(_root_failure_line(arguments.mission_id, failure), file=sys.stderr)
@@ -479,7 +490,9 @@ def compound_command(
         return _answer(operation, client.request("GET", f"{mission}/changes"))
     change = f"{mission}/changes/{quote(arguments.change_id, safe='')}"
     if arguments.changes_command == "show":
-        return _answer(operation, client.request("GET", change))
+        review = client.request("GET", change)
+        _warn_control_changes(review)
+        return _answer(operation, review)
     if arguments.changes_command == "pull":
         return _answer(
             operation,
@@ -493,12 +506,127 @@ def compound_command(
         )
     if arguments.changes_command == "approve":
         approval: dict[str, object] = {}
+        if arguments.approve_controls is not None:
+            approval["control_approval"] = arguments.approve_controls
         if arguments.expires_in_seconds is not None:
             approval["expires_in_seconds"] = arguments.expires_in_seconds
         return _write(client, arguments, operation, "POST", f"{change}/approve", approval)
     return _answer(
         operation,
         client.request("POST", f"{change}/reject", payload={"reason": arguments.reason}),
+    )
+
+
+def _control_fingerprint(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise argparse.ArgumentTypeError("expected the 64 lowercase hex digits from changes show")
+    return value
+
+
+def _control_name(control: dict[str, Any]) -> str:
+    gate = control.get("approval_gate")
+    return f"{control.get('tool_name', '?')} ({gate if gate is not None else 'every gate'})"
+
+
+def _warn_plan_controls(detail: dict[str, Any]) -> None:
+    approval = _object(_object(detail.get("compound")).get("approval"))
+    plan = _object(approval.get("plan"))
+    controls = _object(plan.get("mutation_authority")).get("mandatory_controls")
+    if not controls:
+        return
+    print(
+        "Warning: mandatory controls may change. No change is verified at plan review. "
+        "Approving this plan cannot approve a control change or an action.",
+        file=sys.stderr,
+    )
+    if isinstance(controls, list):
+        for control in controls:
+            print(terminal_safe(f"  {_control_name(_object(control))}"), file=sys.stderr)
+
+
+def _route_summary(routes: list[Any]) -> str:
+    if not routes:
+        return "no registered route"
+    summaries = []
+    for item in routes:
+        route = _object(item)
+        policy = {
+            "approval_required": "asks a person",
+            "allowed": "allows without asking",
+            "denied": "denies the action",
+            "conditional": "depends on the request",
+        }.get(str(route.get("policy_coverage")), "approval unknown")
+        gate = route.get("approval_gate")
+        detail = f"{route.get('step', '?')} {policy}"
+        if gate is not None:
+            detail += f" at gate {gate}"
+        if route.get("exposed") is False:
+            detail += " (tool hidden)"
+        for tools in route.get("final_tools", []):
+            detail += f". Must finish with {' or '.join(tools)}"
+        if rules := route.get("approval_validity_rules"):
+            detail += f". Approval rules include {', '.join(rules)}"
+        summaries.append(detail)
+    return ", ".join(summaries)
+
+
+def _strings(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _has_control_details(item: object) -> bool:
+    change = _object(item)
+    for key in ("tool_name", "reason"):
+        if not isinstance(change.get(key), str) or not change[key].strip():
+            return False
+    for key in ("before", "after"):
+        routes = change.get(key)
+        if not isinstance(routes, list):
+            return False
+        for entry in routes:
+            route = _object(entry)
+            if not route.get("step") or not route.get("policy_coverage"):
+                return False
+            rules = route.get("approval_validity_rules", [])
+            final = route.get("final_tools", [])
+            if not _strings(rules) or not isinstance(final, list) or not all(map(_strings, final)):
+                return False
+    return True
+
+
+def _warn_control_changes(review: dict[str, Any]) -> None:
+    if "control_review" not in review:
+        return
+    evidence = _object(review.get("control_review"))
+    changes = evidence.get("changes")
+    fingerprint = evidence.get("fingerprint")
+    if not (
+        isinstance(changes, list)
+        and changes
+        and all(_has_control_details(change) for change in changes)
+        and isinstance(fingerprint, str)
+        and re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+    ):
+        print("Warning: mandatory control evidence is incomplete. Do not approve.", file=sys.stderr)
+        return
+    print(
+        "Warning: verified mandatory control changes. The Agent's policy is shown below. "
+        "The host still enforces approvals for each action.",
+        file=sys.stderr,
+    )
+    for item in changes:
+        change = _object(item)
+        for line in (
+            _control_name(change),
+            f"  Before: {_route_summary(change['before'])}",
+            f"  After: {_route_summary(change['after'])}",
+            f"  Reason: {change['reason']}",
+        ):
+            print(terminal_safe(line), file=sys.stderr)
+    print(
+        f"To approve these changes separately, include --approve-controls {fingerprint} "
+        "with changes approve. This never authorizes an action.",
+        file=sys.stderr,
     )
 
 
@@ -587,6 +715,7 @@ def _watch(
                         "a person.",
                         file=sys.stderr,
                     )
+                _warn_plan_controls(detail)
                 return {
                     "mission": detail,
                     "polls": polls,
