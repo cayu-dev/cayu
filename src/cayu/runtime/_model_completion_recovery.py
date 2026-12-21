@@ -103,6 +103,7 @@ from cayu.sessions._model_stage_rules import _model_completion_stage_promotion_s
 from cayu.sessions._runtime_publication import (
     RUNTIME_PUBLICATION_MAX_EVENT_BINDINGS,
     RuntimePublicationReceipt,
+    RuntimePublicationRequest,
 )
 from cayu.sessions._terminal_evidence import (
     _INTERRUPTION_TYPE_OPERATOR_REQUESTED,
@@ -2678,6 +2679,21 @@ def _retiring_stop_intent(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     return approval_intent
 
 
+def published_pending_tool_round(
+    publication: RuntimePublicationRequest,
+) -> pending_rounds.PendingToolRound | None:
+    """Read the original round set by a model step, even after its checkpoint was cleared."""
+
+    return pending_round_reader.pending_tool_round_from_checkpoint(
+        {
+            operation.key: operation.value
+            for operation in publication.mutation.operations
+            if operation.key == pending_rounds.PENDING_TOOL_ROUND_CHECKPOINT_KEY
+            and operation.action == "set"
+        }
+    )
+
+
 def _stop_retires_round(
     intent: Mapping[str, Any],
     *,
@@ -2690,14 +2706,7 @@ def _stop_retires_round(
     publication = completed_stage.publication
     if publication is None:
         return False
-    source_round = pending_round_reader.pending_tool_round_from_checkpoint(
-        {
-            operation.key: operation.value
-            for operation in publication.mutation.operations
-            if operation.key == pending_rounds.PENDING_TOOL_ROUND_CHECKPOINT_KEY
-            and operation.action == "set"
-        }
-    )
+    source_round = published_pending_tool_round(publication)
     return (
         source_round is not None
         and source_round.assistant_message_state == "quarantined"

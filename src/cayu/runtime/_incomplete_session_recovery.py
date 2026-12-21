@@ -131,7 +131,10 @@ from cayu.runtime._model_completion_contracts import (
     ModelCompletionManualRecoveryRequired,
     model_completion_recovery_context_from_stage,
 )
-from cayu.runtime._model_completion_recovery import ModelCompletionRecovery
+from cayu.runtime._model_completion_recovery import (
+    ModelCompletionRecovery,
+    published_pending_tool_round,
+)
 from cayu.runtime._pending_profile_adoption import CLOSED_APPROVAL_REPLAY_DEFERRED_CLASSES
 from cayu.runtime._pending_tool_round_recovery import (
     PendingToolRoundRecovery,
@@ -308,6 +311,7 @@ from cayu.sessions.recovery import (
     _incomplete_recovery_claim_from_checkpoint,
 )
 from cayu.sessions.store import SessionStore
+from cayu.tasks.cancellation import _task_cancellation_requested
 from cayu.tasks.dispatch import (
     _new_prepared_subagent_dispatch_envelope,
     _require_dispatch_task_authority,
@@ -387,6 +391,25 @@ class _ClosedApprovalAwaitingModel:
     close_sequence: int
     receipt: RuntimePublicationReceipt
     identity: ApprovalTaskFailureIdentity
+
+    def task_id(self, session: Session, stage: ModelCompletionStage | None) -> str | None:
+        """Recover the attachment from the round the model published before the pause."""
+
+        if stage is None or stage.publication is None:
+            return session_task_id(session)
+        # Closing clears the live round. Its original publication still names the
+        # task of this turn, which may have attached after session creation.
+        publication = stage.publication
+        source_round = published_pending_tool_round(publication)
+        if (
+            source_round is None
+            or publication.interaction_id != self.close_event.interaction_id
+            or not pending_rounds.pending_tool_round_identity(source_round).matches_payload(
+                self.receipt.intent
+            )
+        ):
+            raise RuntimeError("Closed approval conflicts with its published tool round.")
+        return source_round.task_id
 
 
 # The coordinator's closed-approval failure path (``_finish_closed_approval_failure``).
@@ -2534,6 +2557,7 @@ class IncompleteSessionRecovery:
         execution_profile_snapshot = None
         budget_policy_snapshot: BudgetPolicy | None = None
         closed_approval: _ClosedApprovalAwaitingModel | None = None
+        published_stage: ModelCompletionStage | None = None
         if requires_execution_profile:
             published_model = model_completion_publication.model_step_publication_from_checkpoint(
                 checkpoint
@@ -2547,7 +2571,10 @@ class IncompleteSessionRecovery:
                 # unadmitted, so subsequent writes still stop preflight.
                 # Real recovery settles first.
                 with contextlib.suppress(_RecoveryPreflightMutationRequired):
-                    await self._model_completion_recovery.reconcile_published_model_budget(
+                    (
+                        _,
+                        published_stage,
+                    ) = await self._model_completion_recovery.reconcile_published_model_budget(
                         session=session,
                         pointer=published_model,
                         before_mutation=admit_before_mutation,
@@ -2752,8 +2779,10 @@ class IncompleteSessionRecovery:
                     != pending_completion_finalization["execution_profile_fingerprint"]
                 ):
                     raise RuntimeError("Pending completion finalization execution profile changed.")
+        approval_task_id = None
         if closed_approval is not None:
-            approval_task = await self._closed_approval_task(session)
+            approval_task_id = closed_approval.task_id(session, published_stage)
+            approval_task = await self._closed_approval_task(session, approval_task_id)
             if (
                 approval_task is not None
                 and approval_task.status is TaskStatus.RUNNING
@@ -2899,6 +2928,7 @@ class IncompleteSessionRecovery:
                     return await self._settle_closed_approval_failure(
                         session=claim.session,
                         closed_approval=closed_approval,
+                        task_id=approval_task_id,
                         previous_status=previous_status,
                         registered_agent=registered_agent,
                         registered_environment=registered_environment,
@@ -3521,10 +3551,9 @@ class IncompleteSessionRecovery:
             )
         )
 
-    async def _closed_approval_task(self, session: Session) -> Task | None:
-        """The task this session incarnation runs attached to, if any."""
+    async def _closed_approval_task(self, session: Session, task_id: str | None) -> Task | None:
+        """Load the approval's task only while attached to this session incarnation."""
 
-        task_id = session_task_id(session)
         if self._task_store is None or task_id is None:
             return None
         task = await self._task_store.load_task(task_id)
@@ -3541,6 +3570,7 @@ class IncompleteSessionRecovery:
         *,
         session: Session,
         closed_approval: _ClosedApprovalAwaitingModel,
+        task_id: str | None,
         previous_status: SessionStatus,
         registered_agent: runtime_records.RegisteredAgentState,
         registered_environment: runtime_records.RegisteredEnvironment | None,
@@ -3560,9 +3590,12 @@ class IncompleteSessionRecovery:
         await self._deferred_input.materialize_for_receipt(closed_approval.receipt)
         identity = closed_approval.identity
         failure = approval_task_failure_payload(session_id=session.id, identity=identity)
-        task = await self._closed_approval_task(session)
-        if task is not None and task.status is not TaskStatus.RUNNING and task.error != failure:
-            # Settled some other way; only the session is left to fail.
+        task = await self._closed_approval_task(session, task_id)
+        if task is not None and (
+            _task_cancellation_requested(task)
+            or (task.status is not TaskStatus.RUNNING and task.error != failure)
+        ):
+            # Leave pending cancellation to the worker once the session has failed.
             task = None
 
         async def fail_task() -> Task:

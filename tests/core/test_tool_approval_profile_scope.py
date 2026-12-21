@@ -6,6 +6,7 @@ The rest of the execution profile is compared before the model continues.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from tests.core.test_approval_adoption_prior_effect import _LostAcknowledgement
@@ -59,11 +60,14 @@ _CONTEXT_CHANGES = {
 }
 
 
-def _app(store, *, context_policy, tool=None, profile_policy=None, task_store=None) -> CayuApp:
+def _app(
+    store, *, context_policy, tool=None, profile_policy=None, task_store=None, clock=None
+) -> CayuApp:
     app = CayuApp(
         session_store=store,
         task_store=task_store,
         execution_profile_policy=profile_policy,
+        clock=clock,
         enable_logging=False,
     )
     app.register_provider(_Reporter(), default=True)
@@ -307,7 +311,9 @@ def _validate_crashing_at_model_continuation(original, *, after_rejection: bool)
     return validate
 
 
-def _crash_after_close(monkeypatch, store, tasks, crash_point: str, *, task: bool):
+def _crash_after_close(
+    monkeypatch, store, tasks, crash_point: str, *, task: bool, worker_id: str | None = None
+):
     """Approve under a changed context and stop the process at ``crash_point``."""
 
     import cayu.runtime._execution_profile_continuation as continuation
@@ -318,12 +324,15 @@ def _crash_after_close(monkeypatch, store, tasks, crash_point: str, *, task: boo
     async def scenario() -> None:
         if task:
             await tasks.create_task(TaskCreate(task_id="file-bug", type="file"))
+        claim = await tasks.claim_task(worker_id) if worker_id is not None else None
         paused = await _collect(
             _app(store, context_policy=before, task_store=tasks).run(
                 RunRequest(
                     agent_name="reporter",
                     session_id="bug-report",
                     task_id="file-bug" if task else None,
+                    task_worker_id=worker_id,
+                    task_lease_expires_at=claim.lease_expires_at if claim else None,
                     messages=[Message.text("user", "Save crashes the editor.")],
                 )
             )
@@ -366,7 +375,7 @@ def _crash_after_close(monkeypatch, store, tasks, crash_point: str, *, task: boo
                 await _collect(
                     _app(
                         store, context_policy=after, tool=tool, task_store=tasks
-                    ).resolve_tool_approval(_approve(requested))
+                    ).resolve_tool_approval(_approve(requested, task_worker_id=worker_id))
                 )
 
     asyncio.run(scenario())
@@ -531,6 +540,44 @@ def test_recovery_leaves_a_closed_approval_to_its_live_owner(monkeypatch) -> Non
         EventType.TASK_FAILED: 0,
         EventType.SESSION_FAILED: 1,
     }
+
+
+def test_closed_approval_recovery_leaves_requested_cancellation_to_the_worker(monkeypatch) -> None:
+    from cayu.tasks.worker import _recover_expired_interrupted_task_handoffs
+
+    now = datetime.now(UTC)
+    store = InMemorySessionStore()
+    tasks = InMemoryTaskStore(ownership_clock=lambda: now)
+    tool = _crash_after_close(
+        monkeypatch, store, tasks, "after_rejection", task=True, worker_id="worker"
+    )
+    pending = asyncio.run(tasks.cancel_task("file-bug"))
+    assert pending.status_reason == "cancellation_requested"
+    recovering = _app(
+        store,
+        context_policy=_CONTEXT_CHANGES["context_selection"][1],
+        tool=tool,
+        task_store=tasks,
+        clock=lambda: now,
+    )
+    request = IncompleteSessionRecoveryRequest(session_id="bug-report")
+    live = asyncio.run(recovering.recover_incomplete_session(request))
+    assert live.actions == (IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,)
+
+    now = pending.lease_expires_at + timedelta(seconds=1)
+    recovered = asyncio.run(recovering.recover_incomplete_session(request))
+    assert recovered.status is SessionStatus.FAILED
+    assert asyncio.run(tasks.load_task(pending.id)) == pending
+    counts = _counts(store)
+    assert counts[EventType.SESSION_FAILED] == 1
+    assert counts[EventType.TASK_FAILED] == 0
+
+    asyncio.run(
+        _recover_expired_interrupted_task_handoffs(
+            recovering, tasks, worker_id="next-worker", after=None, limit=10, stop=None
+        )
+    )
+    assert asyncio.run(tasks.load_task(pending.id)).status is TaskStatus.CANCELLED
 
 
 def test_an_approval_retry_replays_the_task_failure_recovery_wrote() -> None:
