@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
 
-from cayu import Event, EventType
+from cayu import AgentSpec, CayuApp, Event, EventType, Message, RunRequest
 from cayu.budgets import (
     ModelCatalog,
     ModelInfo,
@@ -24,6 +25,8 @@ from cayu.budgets import (
     load_model_catalog,
     load_price_book,
 )
+from cayu.evals.testing import ScriptedModelProvider
+from cayu.providers import ModelStreamEvent, UsageDialect
 
 _PROVENANCE = Provenance(
     source="official",
@@ -69,6 +72,7 @@ def _completed(
     output_tokens: int = 0,
     cache_read_input_tokens: int = 0,
     cache_write_input_tokens: int = 0,
+    web_search_calls: int = 0,
 ) -> Event:
     return Event(
         type=EventType.MODEL_COMPLETED,
@@ -91,6 +95,7 @@ def _completed(
                         input_tokens - cache_read_input_tokens - cache_write_input_tokens
                     ),
                 },
+                "hosted_tools": {"web_search_calls": web_search_calls},
             }
         },
     )
@@ -557,15 +562,13 @@ def test_haiku_55_prices_total_prompt_at_context_boundary(provider, tokens, expe
     [("gpt-6-astra", "0.025"), ("gpt-6-sol", "0.013"), ("gpt-6-luna", "0.01015")],
 )
 def test_gpt6_hosted_search_prices_tokens_and_search_calls(model, expected):
-    event = _completed(provider_name="openai", model=model, input_tokens=1000, output_tokens=100)
-    payload = dict(event.payload)
-    payload["usage_metrics"] = {
-        **payload["usage_metrics"],
-        "hosted_tools": {"web_search_calls": 1},
-    }
-    event = event.model_copy(
-        update={"timestamp": datetime(2026, 9, 24, tzinfo=UTC), "payload": payload}
-    )
+    event = _completed(
+        provider_name="openai",
+        model=model,
+        input_tokens=1000,
+        output_tokens=100,
+        web_search_calls=1,
+    ).model_copy(update={"timestamp": datetime(2026, 9, 24, tzinfo=UTC)})
     summary = estimate_session_cost(
         session_id="session-1", events=[event], pricing=default_price_book()
     )
@@ -573,6 +576,79 @@ def test_gpt6_hosted_search_prices_tokens_and_search_calls(model, expected):
     assert summary.unpriced_model_steps == 0
     assert summary.line_items[0].web_search_cost == Decimal("0.01")
     assert summary.total_cost == Decimal(expected)
+
+
+def test_bundled_hosted_search_prices_cover_every_active_first_party_entry():
+    today = date(2026, 12, 20)
+    rates: dict[str, set[Decimal | None]] = {}
+    for price in default_price_book().prices:
+        schedule = price.schedule_on(today)
+        assert schedule is not None
+        rates.setdefault(price.provider_name, set()).add(schedule.pricing.web_search_per_thousand)
+
+    assert rates["anthropic"] == {Decimal("10")}
+    assert rates["google"] == {Decimal("14")}
+    # A first-party search price says nothing about what a cloud platform charges.
+    assert rates["vertex"] == rates["azure"] == rates["bedrock"] == {None}
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "search_cost", "expected"),
+    [
+        ("anthropic", "claude-opus-5-5", "0.03", "0.036"),
+        ("google", "gemini-4-neon", "0.042", "0.0465"),
+        ("google", "gemini-3.8-flash", "0.042", "0.043125"),
+    ],
+)
+def test_bundled_book_prices_anthropic_and_gemini_searches(provider, model, search_cost, expected):
+    event = _completed(
+        provider_name=provider,
+        model=model,
+        input_tokens=1000,
+        output_tokens=100,
+        web_search_calls=3,
+    ).model_copy(update={"timestamp": datetime(2026, 12, 20, tzinfo=UTC)})
+    summary = estimate_session_cost(
+        session_id="session-1", events=[event], pricing=default_price_book()
+    )
+    assert summary.priced_model_steps == 1
+    assert summary.line_items[0].web_search_cost == Decimal(search_cost)
+    assert summary.total_cost == Decimal(expected)
+
+
+@pytest.mark.parametrize(
+    ("hosted_count", "search_cost"),
+    [
+        ({"hosted_tool_usage": {"web_search_calls": 3}}, "0.03"),
+        # Beside raw usage, a supplied projection is replaced by the runtime's own.
+        ({"usage_metrics": {"hosted_tools": {"web_search_calls": 3}}}, "0"),
+    ],
+)
+def test_an_adapter_reports_billed_searches_beside_its_raw_usage(hosted_count, search_cost):
+    completed = ModelStreamEvent.completed(
+        payload={"usage": {"input_tokens": 1000, "output_tokens": 100}, **hosted_count}
+    )
+    app = CayuApp(enable_logging=False)
+    provider = ScriptedModelProvider(
+        [[completed]], billing_provider_name="anthropic", usage_dialect=UsageDialect.ANTHROPIC
+    )
+    app.register_provider(provider, default=True)
+    app.register_agent(AgentSpec(name="assistant", model="claude-opus-5-5"))
+
+    async def run() -> list[Event]:
+        request = RunRequest(agent_name="assistant", messages=[Message.text("user", "hello")])
+        return [event async for event in app.run(request)]
+
+    events = [
+        event.model_copy(update={"timestamp": datetime(2026, 12, 20, tzinfo=UTC)})
+        for event in asyncio.run(run())
+    ]
+    summary = estimate_session_cost(
+        session_id=events[0].session_id, events=events, pricing=default_price_book()
+    )
+    assert summary.priced_model_steps == 1
+    assert summary.line_items[0].web_search_cost == Decimal(search_cost)
+    assert summary.total_cost == Decimal("0.006") + Decimal(search_cost)
 
 
 @pytest.mark.parametrize(

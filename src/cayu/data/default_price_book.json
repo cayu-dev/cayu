@@ -1,7 +1,7 @@
 {
   "contextual_pricing_requirements": [],
-  "generated_at": "2026-12-16",
-  "price_book_version": "2026-12-16",
+  "generated_at": "2026-12-20",
+  "price_book_version": "2026-12-20",
   "prices": [
     {
       "aliases": [],
@@ -32,10 +32,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "50"
               }
-            ]
+            ],
+            "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-12-11",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -73,10 +74,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "5"
               }
-            ]
+            ],
+            "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-12-11",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -115,12 +117,13 @@
                 "max_input_tokens": null,
                 "output_per_million": "2.50"
               }
-            ]
+            ],
+            "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-12-09",
+            "as_of": "2026-12-20",
             "source": "official",
-            "url": "https://platform.claude.com/docs/en/models/haiku-5-5/overview.md"
+            "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
         }
       ]
@@ -156,10 +159,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "25"
               }
-            ]
+            ],
+            "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-12-11",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -195,10 +199,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "25"
               }
-            ]
+            ],
+            "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-12-11",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -234,10 +239,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "20"
               }
-            ]
+            ],
+            "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-12-11",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -275,10 +281,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "15"
               }
-            ]
+            ],
+            "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-12-11",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -316,10 +323,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "10"
               }
-            ]
+            ],
+            "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-12-11",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -383,10 +391,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "10"
               }
-            ]
+            ],
+            "web_search_per_thousand": "10"
           },
           "provenance": {
-            "as_of": "2026-12-11",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
           }
@@ -939,10 +948,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "1.5"
               }
-            ]
+            ],
+            "web_search_per_thousand": "14"
           },
           "provenance": {
-            "as_of": "2026-12-15",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://aistudio.google.com/docs/pricing.md"
           }
@@ -981,10 +991,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "18"
               }
-            ]
+            ],
+            "web_search_per_thousand": "14"
           },
           "provenance": {
-            "as_of": "2026-12-15",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://aistudio.google.com/docs/pricing.md"
           }
@@ -1048,10 +1059,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "2.50"
               }
-            ]
+            ],
+            "web_search_per_thousand": "14"
           },
           "provenance": {
-            "as_of": "2026-12-15",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://aistudio.google.com/docs/pricing.md"
           }
@@ -1087,10 +1099,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "3.75"
               }
-            ]
+            ],
+            "web_search_per_thousand": "14"
           },
           "provenance": {
-            "as_of": "2026-12-15",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://aistudio.google.com/docs/pricing.md"
           }
@@ -1115,12 +1128,13 @@
                 "max_input_tokens": null,
                 "output_per_million": "7.5"
               }
-            ]
+            ],
+            "web_search_per_thousand": "14"
           },
           "provenance": {
-            "as_of": "2026-10-27",
+            "as_of": "2026-12-20",
             "source": "official",
-            "url": "https://ai.google.dev/gemini-api/docs/pricing"
+            "url": "https://aistudio.google.com/docs/pricing.md"
           }
         }
       ]
@@ -1182,12 +1196,13 @@
                 "max_input_tokens": null,
                 "output_per_million": "20"
               }
-            ]
+            ],
+            "web_search_per_thousand": "14"
           },
           "provenance": {
-            "as_of": "2026-12-15",
+            "as_of": "2026-12-20",
             "source": "official",
-            "url": "https://aistudio.google.com/docs/pricing.md"
+            "url": "https://aistudio.google.com/docs/models/gemini-4-argon.md"
           }
         }
       ]
@@ -1221,10 +1236,11 @@
                 "max_input_tokens": null,
                 "output_per_million": "15"
               }
-            ]
+            ],
+            "web_search_per_thousand": "14"
           },
           "provenance": {
-            "as_of": "2026-12-15",
+            "as_of": "2026-12-20",
             "source": "official",
             "url": "https://aistudio.google.com/docs/pricing.md"
           }

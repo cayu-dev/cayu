@@ -228,6 +228,35 @@ snapshot to record. Its model page lists `web_search`, and preflight admits it w
 the active catalog has no record for it. A catalog that does define `chat-latest`
 decides for it like any other model.
 
+## Hosted search prices
+
+`web_search_per_thousand` on a schedule's pricing is the provider's price for 1,000 of its
+own hosted searches. A completed step that records searches is charged for them beside its
+tokens; a step that records searches on a model without this price stays unpriced. The
+count for per-attempt pricing goes in `hosted_tool_usage.web_search_calls`, beside raw
+`usage` in the completion's payload: the runtime normalizes raw usage itself and drops a
+supplied `usage_metrics` then. An adapter that sends no raw `usage` can put it in
+`usage_metrics.hosted_tools.web_search_calls` instead. Report the provider's billed units:
+successful searches for Anthropic, queries for Gemini.
+An adapter that also emits `model.hosted_tool_call` events is charged for one search per
+finished event instead, whatever the event's status or queries. Only Cayu's OpenAI
+adapter emits them; a custom adapter for another provider should report the count alone.
+The bundled book sets the price on `openai`, `anthropic` and `google` entries:
+
+- `anthropic`: $10 per 1,000 searches, from the
+  [pricing page](https://platform.claude.com/docs/en/about-claude/pricing). Each search is
+  one use whatever it returns, and a search that fails is not billed.
+- `google`: $14 per 1,000 search queries for Gemini 3 and newer models, from the
+  [pricing page](https://ai.google.dev/gemini-api/docs/pricing). One grounded request can
+  run several billed queries. Google gives each project a monthly allowance of free
+  queries shared by all of these models; a price book prices one call at a time and can't
+  see what is left of it, so calls inside the allowance are estimated at the full rate.
+  Google also bills queries that its response doesn't list, so a count taken from a
+  response can be lower than the billed one.
+
+The `vertex`, `azure` and `bedrock` entries carry no search price: the prices above are for
+the providers' own APIs and are not evidence of what a cloud platform charges.
+
 ## Amazon Bedrock billing identity
 
 Bedrock pricing resolves from the exact `modelId` sent to `ConverseStream`, the source
