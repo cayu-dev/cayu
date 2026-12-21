@@ -988,8 +988,8 @@ never persisted. Put OpenRouter routing controls such as `provider.order`,
 `provider.allow_fallbacks`, `provider.require_parameters`, `provider.zdr`, and
 `provider.data_collection` in `AgentSpec.provider_options["openrouter"]`.
 
-Cayu Gateway (explicit endpoint; the model is the `primary` model slot's default,
-`bedrock/claude-sonnet-4-5`, which Cayu Cloud can bind to another approved model):
+Cayu Gateway uses `author/model` IDs and defaults to `openai/gpt-6-luna` in new projects.
+To run locally with an explicit endpoint, set the Gateway address and key.
 
 ```bash
 export CAYU_PROVIDER=cayu-gateway
@@ -1020,15 +1020,13 @@ For production, use the OpenAI Platform API or another officially supported
 provider. Run `uv run --no-sync cayu guide providers#openai-subscription` for the local
 support boundary.
 
-Deployed to a Cayu Cloud that runs its Gateway, the project needs none of these
-settings: for an Agent that sets no provider of its own, Cloud sets
-`CAYU_PROVIDER=cayu-gateway` and the Gateway's address and key. The starter agent's
-model comes from its `primary` model
-slot (declared with `app.require_model` in `agents/registration.py`): bind it with
-`cayu cloud connections bind --application AGENT primary --model MODEL` and new
-sessions use that model. Run limits and retries are Agent settings: change them on
-the Agent's Settings page. `CAYU_MODEL` still sets the default model until the model
-slots replace it; set it in `agents/agent.py` instead.
+If your Cayu Cloud installation runs the Gateway and you deploy without a provider
+of your own, Cloud sets `CAYU_PROVIDER=cayu-gateway` and supplies the Gateway's
+address and key.
+
+__MODEL_SELECTION_README__
+
+Change run limits and retries on the Agent's Settings page.
 
 `--agent` is optional while this is the only registered specialist. The checked-in
 `AGENTS.md` is the local instruction surface for coding agents.
@@ -3274,6 +3272,16 @@ def _rendered_preset_files(
             # A public service owns its product and operator access policies; every
             # other preset protects `cayu serve` with environment operator credentials.
             "__SERVE_AUTH__": "" if plan.preset == "service" else _SERVE_AUTH,
+            "__MODEL_SELECTION_README__": (
+                "The coding agents use the configured model directly. Set `CAYU_MODEL` to\n"
+                "override their shared default. This preset declares no model slots."
+                if plan.preset == "coding"
+                else "The `primary` slot in `agents/registration.py` uses the configured model by default.\n"
+                "Set `CAYU_MODEL` to override that default. To select an approved model for new\n"
+                "sessions in Cayu Cloud, run\n"
+                "`cayu cloud connections bind primary --model MODEL --application AGENT`.\n"
+                "The binding takes precedence over the default."
+            ),
             "__SERVE_DEPLOYMENT_README__": (
                 "" if plan.preset == "service" else _SERVE_DEPLOYMENT_README
             ),

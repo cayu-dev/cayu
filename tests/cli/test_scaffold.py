@@ -409,6 +409,9 @@ def test_cayu_new_coding_emits_explicit_composition_and_clean_git_baseline(
     assert main(["new", "coder", "--preset", "coding", "--dir", str(tmp_path)]) == 0
     project = tmp_path / "coder"
     _assert_generated_configuration_boundary(project)
+    readme = (project / "README.md").read_text(encoding="utf-8")
+    assert "declares no model slots" in readme
+    assert "cayu cloud connections bind primary" not in readme
 
     for filename in (
         "environments/command_probe.py",
@@ -2624,15 +2627,30 @@ def test_scaffold_openai_refuses_plain_http_base_url_off_this_machine(tmp_path, 
             module.configured_provider()
 
 
+@pytest.mark.parametrize("preset", ["agent", "service"])
 @pytest.mark.parametrize(
-    ("model", "expected"), [(None, "bedrock/claude-sonnet-4-5"), ("example/model", "example/model")]
+    ("model", "expected"),
+    [(None, "openai/gpt-6-luna"), ("example/model", "example/model")],
 )
 def test_scaffold_gateway_uses_the_primary_slot_default_unless_cayu_model_is_set(
-    tmp_path, monkeypatch, model, expected
+    tmp_path, monkeypatch, preset, model, expected
 ):
-    assert main(["new", "myproj", "--dir", str(tmp_path), "--provider", "cayu-gateway"]) == 0
+    args = [
+        "new",
+        "myproj",
+        "--dir",
+        str(tmp_path),
+        "--preset",
+        preset,
+        "--provider",
+        "cayu-gateway",
+    ]
+    assert main(args) == 0
     project = tmp_path / "myproj"
-    monkeypatch.setenv("CAYU_PROVIDER", "cayu-gateway")
+    assert "cayu cloud connections bind primary" in (project / "README.md").read_text(
+        encoding="utf-8"
+    )
+    monkeypatch.delenv("CAYU_PROVIDER", raising=False)
     if model is None:
         monkeypatch.delenv("CAYU_MODEL", raising=False)
     else:
@@ -2684,7 +2702,7 @@ def test_scaffold_gateway_fails_before_dispatch_with_incomplete_configuration(
     with project_context(tmp_path / "myproj"):
         provider = importlib.import_module("configuration.providers").configured_provider()
         with pytest.raises(RuntimeError, match=f"requires .*{missing}"):
-            provider.preflight_model_target(model="bedrock/claude-sonnet-4-5")
+            provider.preflight_model_target(model="openai/gpt-6-luna")
 
 
 def test_scaffold_openrouter_builds_first_class_provider_with_explicit_model(

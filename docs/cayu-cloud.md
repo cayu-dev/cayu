@@ -5009,17 +5009,24 @@ code: `connection_unbound`, `connector_mismatch`, `tool_unavailable`, `scope_not
 
 ### Model slots
 
+Gateway model IDs use `author/model`. New Gateway projects default to
+`openai/gpt-6-luna`. The coding preset uses the configured model directly and declares
+no model slots. The other presets use it as the default for their `primary` slot.
+
+Upgrading the CLI leaves existing project files unchanged. Check any model IDs in
+your code and `CAYU_MODEL` against the models your Organization approves.
+
 An Agent declares the models it needs as named model slots, each with a default, and the
 Organization binds each slot to one of its approved models without a redeploy:
 
 ```python
-app.require_model("primary", default="bedrock/claude-sonnet-4-5", label="Primary model")
+app.require_model("primary", default="openai/gpt-6-luna", label="Primary model")
 app.register_agent(support_spec, model_slot="primary")
 ```
 
 ```console
 cayu cloud models list --application my-agent
-cayu cloud connections bind primary --model bedrock/claude-opus-4-1 --application my-agent
+cayu cloud connections bind primary --model anthropic/claude-opus-5-5 --application my-agent
 cayu cloud connections unbind primary --model --application my-agent
 ```
 

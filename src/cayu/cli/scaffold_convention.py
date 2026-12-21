@@ -331,8 +331,8 @@ _DEFAULT_MODELS = {
     "openai": "gpt-5.6-luna",
     "anthropic": "claude-sonnet-4-6",
     "openai-subscription": "gpt-6-luna",
-    # The "primary" model slot's default; Cayu Cloud binds the slot to an approved model.
-    "cayu-gateway": "bedrock/claude-sonnet-4-5",
+    # A Cloud model binding takes precedence when the agent declares a slot.
+    "cayu-gateway": "openai/gpt-6-luna",
 }
 
 
@@ -392,9 +392,8 @@ def resolve_configured_agent(agent: AgentSpec) -> AgentSpec:
 def configured_model_override() -> str:
     """Return CAYU_MODEL, a fallback default kept until the model slots replace it.
 
-    The starter agent's model is the default of its "primary" model slot, so a
-    deployed Agent's model is bound in Cayu Cloud, which overrides this default.
-    Locally, set the model in agents/agent.py.
+    A Cayu Cloud binding overrides this default for agents that use a model slot.
+    Agents without a slot use the configured model directly.
     """
 
     return (os.environ.get("CAYU_MODEL") or "").strip()
