@@ -286,7 +286,7 @@ def test_describe_returns_a_deterministic_public_application_manifest() -> None:
     manifest = _described_app().describe()
     reversed_manifest = _described_app(reverse=True).describe()
 
-    assert manifest.schema_version == "19"
+    assert manifest.schema_version == "20"
     assert manifest.defaults.provider == "primary"
     assert manifest.defaults.environment == "local"
     assert [agent.name for agent in manifest.agents] == ["reviewer", "writer"]
@@ -543,12 +543,14 @@ def test_hosted_web_search_authority_is_manifested_and_fingerprinted() -> None:
 
     assert low.describe().agents[0].hosted_tools[0].model_dump(mode="json") == {
         "type": "openai_web_search",
-        "search_context_size": "low",
-        "external_web_access": False,
-        "allowed_domains": ["openai.com"],
-        "blocked_domains": [],
-        "return_token_budget": "default",
-        "include_sources": True,
+        "settings": {
+            "search_context_size": "low",
+            "external_web_access": False,
+            "allowed_domains": ["openai.com"],
+            "blocked_domains": [],
+            "return_token_budget": "default",
+            "include_sources": True,
+        },
     }
     assert low.describe().fingerprint != high.describe().fingerprint
 
@@ -815,7 +817,7 @@ def test_manifest_is_public_versioned_redacted_and_deeply_read_only(tmp_path: Pa
     payload = manifest.model_dump_json()
     schema = AppManifest.model_json_schema(mode="serialization")
 
-    assert schema["properties"]["schema_version"]["enum"] == ["18", "19"]
+    assert schema["properties"]["schema_version"]["enum"] == ["18", "19", "20"]
     assert "manifest-secret" not in payload
     assert str(tmp_path) not in payload
     assert factory.called is False

@@ -11,6 +11,7 @@ import pytest
 from tests.core.test_cloud_inventory import RELEASE, _Cloud, _config, _usage_app
 
 from cayu.cloud_inventory import CloudInventoryPublisher
+from cayu.runtime.manifest import APP_MANIFEST_SCHEMA_VERSION
 
 
 async def _slotted_app():
@@ -45,7 +46,7 @@ def test_registration_and_manifest_carry_the_declared_slots():
         (body,) = _bodies(cloud)
         assert body["model_slots"] == _DECLARED
         manifest = app.describe()
-        assert manifest.schema_version == "19"
+        assert manifest.schema_version == APP_MANIFEST_SCHEMA_VERSION
         assert [slot.model_dump(mode="json") for slot in manifest.model_slots] == [
             _DECLARED[0],
             {"name": "review", "default": None},

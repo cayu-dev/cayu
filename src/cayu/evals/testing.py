@@ -26,6 +26,7 @@ from cayu.providers.base import (
     ModelStreamEvent,
     ModelStreamEventType,
     UsageDialect,
+    _detach_model_request,
     _preflight_provider_portable_messages,
     copy_model_stream_event,
     copy_usage_dialect,
@@ -572,7 +573,8 @@ def _require_model_event(value: object) -> ModelStreamEvent:
 def _copy_model_request(request: ModelRequest) -> ModelRequest:
     if type(request) is not ModelRequest:
         raise TypeError("ScriptedModelProvider requests must be ModelRequest values.")
-    return ModelRequest.model_validate(request.model_dump(mode="python"))
+    # Dumping a request would drop its session and step keys and its hosted tools' types.
+    return _detach_model_request(request)
 
 
 def _require_complete_batch(batch: tuple[ModelStreamEvent, ...]) -> tuple[ModelStreamEvent, ...]:

@@ -74,7 +74,7 @@ from cayu.providers.deadlines import (
     ProviderStreamDeadlines,
     _resolve_provider_stream_deadlines,
 )
-from cayu.providers.hosted import HostedToolCapabilityError, OpenAIWebSearch
+from cayu.providers.hosted import HostedTool, HostedToolCapabilityError
 from cayu.providers.openai import (
     DEFAULT_OPENAI_TIMEOUT_SECONDS,
     OPENAI_CONTEXT_PRESSURE_TOOL_SCHEMA_CHARS_PER_TOKEN,
@@ -706,7 +706,7 @@ class OpenAISubscriptionProvider(ModelProvider):
         self,
         *,
         model: str,
-        hosted_tools: tuple[OpenAIWebSearch, ...],
+        hosted_tools: tuple[HostedTool, ...],
         options: dict[str, Any],
     ) -> None:
         _preflight_openai_hosted_tools(

@@ -398,6 +398,8 @@ class _RecordingCountScriptedProvider(ScriptedModelProvider):
                 hosted_tools=request.hosted_tools,
                 options=request.options,
                 cache_affinity_key=request.cache_affinity_key,
+                session_key=request.session_key,
+                step_key=request.step_key,
             )
         )
         return None

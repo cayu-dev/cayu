@@ -7,12 +7,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     PlainSerializer,
     PlainValidator,
     PrivateAttr,
@@ -75,7 +76,7 @@ if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.runtime import _runtime_records as runtime_records
 
-APP_MANIFEST_SCHEMA_VERSION = "19"
+APP_MANIFEST_SCHEMA_VERSION = "20"
 _ABSOLUTE_PATH_PLACEHOLDER = "[ABSOLUTE_PATH]"
 _MEMORY_ADDRESS_PLACEHOLDER = "[MEMORY_ADDRESS]"
 _OBJECT_REPRESENTATION_PLACEHOLDER = "[OBJECT_REPRESENTATION]"
@@ -348,13 +349,9 @@ class ToolManifest(_ManifestModel):
 class HostedToolManifest(_ManifestModel):
     """Typed provider-hosted authority declared by one agent registration."""
 
-    type: Literal["openai_web_search"]
-    search_context_size: Literal["low", "medium", "high"]
-    external_web_access: bool
-    allowed_domains: tuple[str, ...]
-    blocked_domains: tuple[str, ...]
-    return_token_budget: Literal["default", "unlimited"]
-    include_sources: bool
+    type: str
+    #: The tool's own settings, as its provider's type declares them.
+    settings: dict[str, JsonValue] = Field(default_factory=dict)
 
 
 class AgentManifest(_ManifestModel):
@@ -526,8 +523,9 @@ class ConnectionSlotManifest(_ManifestModel):
 
 
 class AppManifest(_ManifestModel):
-    # 18 manifests, recorded before connection slots, still load; new ones are 19.
-    schema_version: Literal["18", "19"] = APP_MANIFEST_SCHEMA_VERSION
+    # 18 manifests, recorded before connection slots, and 19 ones, recorded before a
+    # hosted tool kept its settings under `settings`, load while they use neither.
+    schema_version: Literal["18", "19", "20"] = APP_MANIFEST_SCHEMA_VERSION
     fingerprint: str
     agents: tuple[AgentManifest, ...]
     # Booted runtime evidence only; JSON manifests cannot establish this fact.
@@ -549,6 +547,24 @@ class AppManifest(_ManifestModel):
     connection_slots: tuple[ConnectionSlotManifest, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _hosted_tools_need_schema_20(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        manifest = cast("dict[str, Any]", value)
+        if manifest.get("schema_version") in {"18", "19"}:
+            agents = manifest.get("agents")
+            if isinstance(agents, (list, tuple)) and any(
+                isinstance(agent, dict) and cast("dict[str, Any]", agent).get("hosted_tools")
+                for agent in agents
+            ):
+                raise ValueError(
+                    "A manifest with a hosted tool recorded before schema 20 can't be read; "
+                    "record it again."
+                )
+        return value
 
     @model_validator(mode="after")
     def _connection_slots_need_schema_19(self) -> AppManifest:
@@ -960,7 +976,9 @@ def _describe_agent(
             for tool_name, tool in sorted(registration.tools.items())
         ),
         hosted_tools=tuple(
-            HostedToolManifest.model_validate(tool.model_dump(mode="python"))
+            HostedToolManifest(
+                type=tool.type, settings=tool.model_dump(mode="json", exclude={"type"})
+            )
             for tool in registration.hosted_tools
         ),
         targeted_tool_mode=(

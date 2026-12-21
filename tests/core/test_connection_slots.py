@@ -233,7 +233,7 @@ def test_a_schema_18_manifest_still_loads_and_declares_no_connection_slots():
         app = await _declaring_app()
         recorded = app.describe().model_dump(mode="json")
         await app.aclose()
-        assert recorded["schema_version"] == "19"
+        assert recorded["schema_version"] == "20"
         older = {key: value for key, value in recorded.items() if key != "connection_slots"}
         assert AppManifest.model_validate({**older, "schema_version": "18"}).connection_slots == ()
         with pytest.raises(ValidationError, match="schema 18 manifest declares no connection"):

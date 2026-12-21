@@ -13,6 +13,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    SerializeAsAny,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -63,9 +64,9 @@ from cayu.providers.deadlines import (
     reset_provider_deadline_controller,
 )
 from cayu.providers.hosted import (
+    HostedTool,
     HostedToolCapabilityError,
-    OpenAIWebSearch,
-    copy_openai_web_search,
+    copy_hosted_tools,
 )
 from cayu.providers.operations import (
     ProviderOperationAdapter,
@@ -972,7 +973,8 @@ class ModelRequest(BaseModel):
     model: str
     messages: list[Message]
     tools: list[dict[str, Any]] = Field(default_factory=list)
-    hosted_tools: tuple[OpenAIWebSearch, ...] = ()
+    # Serialized as the provider's own type, so a request keeps every setting.
+    hosted_tools: tuple[SerializeAsAny[HostedTool], ...] = ()
     targeted_tool_projection: TargetedToolProjectionRequest | None = None
     tool_discovery_projection: ToolDiscoveryProjectionRequest | None = None
     options: dict[str, Any] = Field(default_factory=dict)
@@ -1084,18 +1086,8 @@ class ModelRequest(BaseModel):
 
     @field_validator("hosted_tools", mode="before")
     @classmethod
-    def copy_hosted_tools(cls, value: object) -> tuple[OpenAIWebSearch, ...]:
-        if not isinstance(value, (list, tuple)):
-            raise ValueError("hosted_tools must be a sequence of hosted tool instances.")
-        items = tuple(value)
-        if len(items) > 1:
-            raise ValueError("ModelRequest cannot contain duplicate OpenAI web search tools.")
-        copied: list[OpenAIWebSearch] = []
-        for item in items:
-            if not isinstance(item, OpenAIWebSearch):
-                raise TypeError("Hosted tools must be OpenAIWebSearch instances.")
-            copied.append(copy_openai_web_search(item))
-        return tuple(copied)
+    def validate_hosted_tools(cls, value: object) -> tuple[HostedTool, ...]:
+        return copy_hosted_tools(value)
 
     @field_validator("model")
     @classmethod
@@ -1797,7 +1789,7 @@ class ModelProvider(ABC):
         self,
         *,
         model: str,
-        hosted_tools: tuple[OpenAIWebSearch, ...],
+        hosted_tools: tuple[HostedTool, ...],
         options: dict[str, Any],
     ) -> None:
         """Reject provider-hosted authority this adapter cannot honor.
@@ -1809,14 +1801,15 @@ class ModelProvider(ABC):
 
         require_clean_nonblank(model, "model")
         if type(hosted_tools) is not tuple or any(
-            type(tool) is not OpenAIWebSearch for tool in hosted_tools
+            not isinstance(tool, HostedTool) for tool in hosted_tools
         ):
-            raise TypeError("hosted_tools must contain exact OpenAIWebSearch instances.")
+            raise TypeError("hosted_tools must contain HostedTool instances.")
         if type(options) is not dict:
             raise TypeError("Hosted-tool provider options must be a dictionary.")
         if hosted_tools:
             raise HostedToolCapabilityError(
-                f"Provider-hosted web search is not supported by provider {self.name!r}."
+                f"Provider-hosted tool {hosted_tools[0].type!r} is not supported by provider "
+                f"{self.name!r}."
             )
 
     def supports_targeted_tool_projection(self, *, model: str, protocol: str) -> bool:

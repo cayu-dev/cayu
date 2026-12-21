@@ -13156,6 +13156,12 @@ attempt and does not change the streaming parser's identity checks. Compatible
 endpoints must actually support non-streaming Responses; subscription-backend
 support is not implied.
 
+A tool a provider runs itself is a `HostedTool`: a frozen type with a `type` name and
+its own settings, one per agent. Each provider adapter accepts only the types it can
+send; every other adapter refuses the agent with `HostedToolCapabilityError` before a
+session is created. The application manifest lists a hosted tool as its `type` and
+`settings`.
+
 `OpenAIWebSearch` is immutable provider-hosted execution authority registered
 through `hosted_tools`, never a Cayu `Tool` or raw provider option. Its complete
 configuration participates in agent registration, execution-profile identity,

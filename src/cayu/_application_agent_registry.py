@@ -50,7 +50,7 @@ from cayu.mcp.tools import (
     mcp_toolset_manifest_diff,
 )
 from cayu.observability.hooks import RuntimeHook
-from cayu.providers.hosted import OpenAIWebSearch, copy_openai_web_search
+from cayu.providers.hosted import HostedTool, copy_hosted_tool
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime._execution_profile_identity_validation import (
     copy_secret_free_execution_profile_behavior_identity,
@@ -252,7 +252,7 @@ class ApplicationAgentRegistry:
         pause_check: Callable[[Tool], None] | None = None,
         tool_effect_reconcilers: Mapping[str, ToolEffectReconciliationRegistration] | None = None,
         mcp_toolsets: Iterable[McpToolset] | None = None,
-        hosted_tools: Iterable[OpenAIWebSearch] | None = None,
+        hosted_tools: Iterable[HostedTool] | None = None,
         context_policy: ContextPolicy | None = None,
         context_overflow_policy: ContextPolicy | None = None,
         child_session_context: ChildSessionContextContributor | None = None,
@@ -508,20 +508,20 @@ class ApplicationAgentRegistry:
             runtime_tools_by_name[search_tool.name] = search_tool
 
         if hosted_tools is None:
-            stored_hosted_tools: tuple[OpenAIWebSearch, ...] = ()
+            stored_hosted_tools: tuple[HostedTool, ...] = ()
         else:
             if isinstance(hosted_tools, str | bytes):
                 raise TypeError("Agent hosted_tools must be an iterable of hosted tool instances.")
             try:
                 copied_hosted_tools = tuple(
-                    copy_openai_web_search(hosted_tool) for hosted_tool in hosted_tools
+                    copy_hosted_tool(hosted_tool) for hosted_tool in hosted_tools
                 )
             except TypeError as exc:
                 raise TypeError(
                     "Agent hosted_tools must be an iterable of hosted tool instances."
                 ) from exc
             if len(copied_hosted_tools) > 1:
-                raise ValueError("Duplicate OpenAI web search hosted tool registered for agent.")
+                raise ValueError("An agent can register only one hosted tool.")
             stored_hosted_tools = copied_hosted_tools
 
         registration_source, registration_symbol = registration_site
@@ -1180,9 +1180,7 @@ class ApplicationAgentRegistry:
             tools={
                 name: _copy_registered_tool(tool) for name, tool in registered_agent.tools.items()
             },
-            hosted_tools=tuple(
-                copy_openai_web_search(tool) for tool in registered_agent.hosted_tools
-            ),
+            hosted_tools=tuple(copy_hosted_tool(tool) for tool in registered_agent.hosted_tools),
         )
 
     def list_agents(self) -> tuple[str, ...]:

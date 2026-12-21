@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Literal, TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
@@ -13,14 +13,58 @@ _DOMAIN_RE = re.compile(
 )
 
 
+_TYPE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+
+
 class HostedToolCapabilityError(ValueError):
     """A provider target cannot honor admitted provider-hosted authority."""
 
 
-class OpenAIWebSearch(BaseModel):
-    """Registration-time authority for OpenAI's hosted Responses web search."""
+class HostedTool(BaseModel):
+    """One tool a provider runs itself, registered as an agent's authority to use it.
+
+    Each provider's tool is a frozen subclass with its own ``type`` and settings,
+    both part of the agent's manifest and execution profile. A provider adapter
+    accepts exactly the types it can send (``ModelProvider.preflight_hosted_tools``);
+    every other adapter refuses the agent before a session is created.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    type: str
+
+    @field_validator("type")
+    @classmethod
+    def validate_type(cls, value: str) -> str:
+        if _TYPE_RE.fullmatch(value) is None:
+            raise ValueError("A hosted tool's type must be a lowercase name.")
+        return value
+
+
+_HostedToolT = TypeVar("_HostedToolT", bound=HostedTool)
+
+
+def copy_hosted_tool(value: _HostedToolT) -> _HostedToolT:
+    """Revalidate caller-owned hosted authority at a trust boundary."""
+
+    if not isinstance(value, HostedTool) or type(value) is HostedTool:
+        raise TypeError("Hosted tools must be instances of a provider's HostedTool type.")
+    return type(value).model_validate(value.model_dump(mode="python"), by_name=True)
+
+
+def copy_hosted_tools(value: object) -> tuple[HostedTool, ...]:
+    """Copy an agent's hosted tools, of which a request can carry one."""
+
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("hosted_tools must be a sequence of hosted tool instances.")
+    copied = tuple(copy_hosted_tool(cast("HostedTool", item)) for item in value)
+    if len(copied) > 1:
+        raise ValueError("An agent or request can carry only one hosted tool.")
+    return copied
+
+
+class OpenAIWebSearch(HostedTool):
+    """Registration-time authority for OpenAI's hosted Responses web search."""
 
     type: Literal["openai_web_search"] = "openai_web_search"
     search_context_size: Literal["low", "medium", "high"] = "medium"
@@ -59,11 +103,3 @@ class OpenAIWebSearch(BaseModel):
                 + ", ".join(sorted(overlap))
             )
         return self
-
-
-def copy_openai_web_search(value: OpenAIWebSearch) -> OpenAIWebSearch:
-    """Revalidate caller-owned hosted authority at a trust boundary."""
-
-    if type(value) is not OpenAIWebSearch:
-        raise TypeError("Hosted tools must be OpenAIWebSearch instances.")
-    return OpenAIWebSearch.model_validate(value.model_dump(mode="python"))

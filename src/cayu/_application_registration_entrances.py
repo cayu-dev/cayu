@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from cayu.mcp.tools import McpToolset
     from cayu.observability.hooks import RuntimeHook
     from cayu.providers.base import ModelProvider
-    from cayu.providers.hosted import OpenAIWebSearch
+    from cayu.providers.hosted import HostedTool
     from cayu.runtime.loop_policies import LoopPolicy
     from cayu.runtime.tool_effects import ToolEffectReconciliationRegistration
     from cayu.sessions.child_context import ChildSessionContextContributor
@@ -58,7 +58,7 @@ class RegistrationEntrances:
         proposal_tools: Iterable[Tool] | None = None,
         tool_effect_reconcilers: Mapping[str, ToolEffectReconciliationRegistration] | None = None,
         mcp_toolsets: Iterable[McpToolset] | None = None,
-        hosted_tools: Iterable[OpenAIWebSearch] | None = None,
+        hosted_tools: Iterable[HostedTool] | None = None,
         context_policy: ContextPolicy | None = None,
         context_overflow_policy: ContextPolicy | None = None,
         child_session_context: ChildSessionContextContributor | None = None,

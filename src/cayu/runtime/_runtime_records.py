@@ -15,7 +15,7 @@ from cayu.environments.bindings import BoundWorkspace
 from cayu.environments.factory import EnvironmentFactory, EnvironmentFactoryResult
 from cayu.observability.hooks import RuntimeHook
 from cayu.providers.base import ModelProvider, UsageDialect
-from cayu.providers.hosted import OpenAIWebSearch
+from cayu.providers.hosted import HostedTool
 from cayu.runners.base import RunnerExecutionAdmissionObserver
 from cayu.runtime._child_session_identity import ChildSessionRecoveryMatcher
 from cayu.runtime._environment_exposure import _EnvironmentExposure
@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 class RegisteredAgent:
     spec: AgentSpec
     tools: Mapping[str, RegisteredTool]
-    hosted_tools: tuple[OpenAIWebSearch, ...] = ()
+    hosted_tools: tuple[HostedTool, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -76,7 +76,7 @@ class RegisteredAgentState:
     tool_exposure_policy_execution_profile_identity: ExecutionProfileBehaviorIdentity | None
     targeted_tool_mode: TargetedToolMode | None
     tool_discovery_mode: ToolDiscoveryMode | None
-    hosted_tools: tuple[OpenAIWebSearch, ...]
+    hosted_tools: tuple[HostedTool, ...]
     context_policy: ContextPolicy
     context_policy_execution_profile_identity: ExecutionProfileBehaviorIdentity | None
     context_overflow_policy: ContextPolicy | None

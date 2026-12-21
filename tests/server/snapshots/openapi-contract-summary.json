@@ -8651,10 +8651,11 @@
           "$ref": "#/components/schemas/RuntimeManifest"
         },
         "schema_version": {
-          "default": "19",
+          "default": "20",
           "enum": [
             "18",
-            "19"
+            "19",
+            "20"
           ],
           "title": "Schema Version",
           "type": "string"
@@ -19284,59 +19285,20 @@
       "additionalProperties": false,
       "description": "Typed provider-hosted authority declared by one agent registration.",
       "properties": {
-        "allowed_domains": {
-          "items": {
-            "type": "string"
+        "settings": {
+          "additionalProperties": {
+            "$ref": "#/components/schemas/JsonValue"
           },
-          "title": "Allowed Domains",
-          "type": "array"
-        },
-        "blocked_domains": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Blocked Domains",
-          "type": "array"
-        },
-        "external_web_access": {
-          "title": "External Web Access",
-          "type": "boolean"
-        },
-        "include_sources": {
-          "title": "Include Sources",
-          "type": "boolean"
-        },
-        "return_token_budget": {
-          "enum": [
-            "default",
-            "unlimited"
-          ],
-          "title": "Return Token Budget",
-          "type": "string"
-        },
-        "search_context_size": {
-          "enum": [
-            "low",
-            "medium",
-            "high"
-          ],
-          "title": "Search Context Size",
-          "type": "string"
+          "title": "Settings",
+          "type": "object"
         },
         "type": {
-          "const": "openai_web_search",
           "title": "Type",
           "type": "string"
         }
       },
       "required": [
-        "type",
-        "search_context_size",
-        "external_web_access",
-        "allowed_domains",
-        "blocked_domains",
-        "return_token_budget",
-        "include_sources"
+        "type"
       ],
       "title": "HostedToolManifest",
       "type": "object"
@@ -29422,7 +29384,7 @@
           "$ref": "#/components/schemas/ClientGenerationContract"
         },
         "contract_version": {
-          "default": "94",
+          "default": "95",
           "title": "Contract Version",
           "type": "string"
         },
@@ -38664,7 +38626,7 @@
           "type": "string"
         },
         "contract_version": {
-          "default": "94",
+          "default": "95",
           "title": "Contract Version",
           "type": "string"
         }

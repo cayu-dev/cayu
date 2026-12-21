@@ -4467,7 +4467,7 @@ export type AppManifest = {
     /**
      * Schema Version
      */
-    schema_version?: '18' | '19';
+    schema_version?: '18' | '19' | '20';
     settings?: ManagedSettingsManifest | null;
     stores: StoreManifest;
 };
@@ -14397,33 +14397,15 @@ export type HostedToolCallPart = {
  */
 export type HostedToolManifest = {
     /**
-     * Allowed Domains
+     * Settings
      */
-    allowed_domains: Array<string>;
-    /**
-     * Blocked Domains
-     */
-    blocked_domains: Array<string>;
-    /**
-     * External Web Access
-     */
-    external_web_access: boolean;
-    /**
-     * Include Sources
-     */
-    include_sources: boolean;
-    /**
-     * Return Token Budget
-     */
-    return_token_budget: 'default' | 'unlimited';
-    /**
-     * Search Context Size
-     */
-    search_context_size: 'low' | 'medium' | 'high';
+    settings?: {
+        [key: string]: JsonValue;
+    };
     /**
      * Type
      */
-    type: 'openai_web_search';
+    type: string;
 };
 
 /**

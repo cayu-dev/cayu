@@ -172,7 +172,7 @@ from cayu.providers.deadlines import (
     observe_provider_semantic_progress,
     reset_provider_deadline_controller,
 )
-from cayu.providers.hosted import HostedToolCapabilityError, OpenAIWebSearch
+from cayu.providers.hosted import HostedTool, HostedToolCapabilityError, OpenAIWebSearch
 from cayu.providers.operations import (
     ProviderOperationAdapter,
     ProviderOperationCancellationSupport,
@@ -1284,7 +1284,7 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
         self,
         *,
         model: str,
-        hosted_tools: tuple[OpenAIWebSearch, ...],
+        hosted_tools: tuple[HostedTool, ...],
         options: dict[str, Any],
     ) -> None:
         _preflight_openai_hosted_tools(
@@ -2016,7 +2016,7 @@ def build_openai_payload(
     # models. Apps can still override via options.openai.
     if reasoning_state == "inline":
         payload["include"] = ["reasoning.encrypted_content"]
-    if any(tool.include_sources for tool in request.hosted_tools):
+    if any(type(tool) is OpenAIWebSearch and tool.include_sources for tool in request.hosted_tools):
         payload["include"] = [
             *payload.get("include", []),
             "web_search_call.action.sources",
@@ -7613,7 +7613,7 @@ def _openai_tool_name(tool: Mapping[str, Any]) -> str:
     return name
 
 
-def _openai_hosted_tool(tool: OpenAIWebSearch) -> dict[str, Any]:
+def _openai_hosted_tool(tool: HostedTool) -> dict[str, Any]:
     if type(tool) is not OpenAIWebSearch:
         raise TypeError("OpenAI hosted tools must be OpenAIWebSearch instances.")
     projected: dict[str, Any] = {
@@ -7636,20 +7636,21 @@ def _openai_hosted_tool(tool: OpenAIWebSearch) -> dict[str, Any]:
 def _preflight_openai_hosted_tools(
     *,
     model: str,
-    hosted_tools: tuple[OpenAIWebSearch, ...],
+    hosted_tools: tuple[HostedTool, ...],
     options: dict[str, Any],
     endpoint_supported: bool = True,
     model_catalog: ModelCatalog | None = None,
 ) -> None:
     require_clean_nonblank(model, "model")
-    if type(hosted_tools) is not tuple or any(
-        type(tool) is not OpenAIWebSearch for tool in hosted_tools
-    ):
-        raise TypeError("hosted_tools must contain exact OpenAIWebSearch instances.")
+    if type(hosted_tools) is not tuple:
+        raise TypeError("hosted_tools must be a tuple.")
     if type(options) is not dict:
         raise TypeError("Hosted-tool provider options must be a dictionary.")
     if not hosted_tools:
         return
+    searches = [tool for tool in hosted_tools if type(tool) is OpenAIWebSearch]
+    if len(searches) != len(hosted_tools):
+        raise HostedToolCapabilityError("OpenAI runs only the OpenAIWebSearch hosted tool.")
     if not endpoint_supported:
         raise HostedToolCapabilityError(
             "OpenAI hosted web search is not established for this custom endpoint; "
@@ -7665,7 +7666,7 @@ def _preflight_openai_hosted_tools(
         raise HostedToolCapabilityError(
             "OpenAI hosted web search does not support minimal reasoning effort."
         )
-    if any(tool.return_token_budget == "unlimited" for tool in hosted_tools) and not re.match(
+    if any(tool.return_token_budget == "unlimited" for tool in searches) and not re.match(
         r"^gpt-(?:[5-9]|[1-9]\d+)(?:[.-]|$)", model
     ):
         raise HostedToolCapabilityError(
