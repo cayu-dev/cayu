@@ -621,9 +621,9 @@ class ChatCompletionsProvider(ModelProvider):
             raise TypeError("prompt_cache_key must be a bool or None.")
         # Many compatible servers refuse unknown body fields, so the cache key is
         # sent by default only to OpenAI's own API, which documents it.
-        self._prompt_cache_key_default = _is_openai_api_host(urlsplit(effective_url).hostname)
+        prompt_cache_key_default = _is_openai_api_host(urlsplit(effective_url).hostname)
         self.send_prompt_cache_key = (
-            self._prompt_cache_key_default if prompt_cache_key is None else prompt_cache_key
+            prompt_cache_key_default if prompt_cache_key is None else prompt_cache_key
         )
 
     def _request_options(self, request: ModelRequest) -> dict[str, Any]:
@@ -2570,8 +2570,8 @@ def _configuration_material(provider: ChatCompletionsProvider) -> dict[str, Any]
     """Secret-free adapter configuration; the caller vouches for the transport.
 
     Leaves out the endpoint, which a caller pins when it names the service, and
-    what only decides how a call runs: the timeout, stream deadlines and the
-    variable the key is read from.
+    what only decides how a call runs: the timeout, stream deadlines, the
+    variable the key is read from and whether a prompt cache key is sent.
     """
     if provider.extra_headers:
         return None
@@ -2588,11 +2588,7 @@ def _configuration_material(provider: ChatCompletionsProvider) -> dict[str, Any]
         "openrouter_http_referer_configured": provider.openrouter_http_referer is not None,
         "openrouter_app_title_configured": provider.openrouter_app_title is not None,
         "openrouter_router_metadata": provider.openrouter_router_metadata,
-        # Present only when it differs from the endpoint's default, so providers
-        # built before the setting existed keep their material.
-        **(
-            {}
-            if provider.send_prompt_cache_key == provider._prompt_cache_key_default
-            else {"prompt_cache_key": provider.send_prompt_cache_key}
-        ),
+        # prompt_cache_key is left out: a cache key changes neither what the
+        # model is asked nor what it may do, so turning it on must not strand
+        # sessions started before.
     }

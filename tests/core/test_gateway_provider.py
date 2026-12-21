@@ -693,7 +693,7 @@ async def test_gateway_sends_prompt_cache_key_only_when_enabled(enabled):
     finally:
         await provider.aclose()
     assert bodies[0].get("prompt_cache_key") == ("cayu-lineage" if enabled else None)
-    assert ("prompt_cache_key" in material["chat_completions"]) is enabled
+    assert "prompt_cache_key" not in material["chat_completions"]
 
 
 @pytest.mark.anyio

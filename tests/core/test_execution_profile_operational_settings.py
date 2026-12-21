@@ -72,8 +72,9 @@ _PROVIDERS: dict[str, tuple[Any, dict[str, Any], dict[str, Any]]] = {
             "timeout_s": 5.0,
             "stream_deadlines": _DEADLINES,
             "base_url": "https://gateway-b.example.com/v1",
+            "prompt_cache_key": True,
         },
-        {"prompt_cache_key": True},
+        {},
     ),
     "bedrock": (
         lambda **kw: BedrockProvider(**{"region_name": "us-east-1", **kw}),

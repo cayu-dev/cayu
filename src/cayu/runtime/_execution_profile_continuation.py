@@ -40,7 +40,12 @@ from cayu.execution_profiles import (
     execution_profile_decision_payload,
     execution_profile_egress_authority_change,
 )
-from cayu.providers.base import ModelProvider, ModelRequest, privacy_safe_provider_option_projection
+from cayu.providers.base import (
+    CACHE_HINT_PROVIDER_OPTION_KEYS,
+    ModelProvider,
+    ModelRequest,
+    privacy_safe_provider_option_projection,
+)
 from cayu.providers.cache import CacheBreakpoint, CachePolicy
 from cayu.providers.retry_policy import RetryPolicy, copy_retry_policy
 from cayu.runtime import _execution_profile_admission as execution_profile_admission
@@ -101,7 +106,7 @@ def _execution_profile_provider_options(
     helper callers that do not yet have a resolved adapter.
     """
 
-    effective_options = options
+    effective_options = _without_cache_hints(options)
     cache_policy_material: dict[str, Any] | None = None
     private_options_material: dict[str, Any] = effective_options
     provider_defined_cache_policy = False
@@ -120,7 +125,7 @@ def _execution_profile_provider_options(
         )
         if type(copied_options) is not dict:  # pragma: no cover - copier invariant.
             raise TypeError("ModelProvider.request_fingerprint_options() must return a dict.")
-        effective_options = copied_options
+        effective_options = _without_cache_hints(copied_options)
         private_options_material = effective_options
         effective_cache_policy, cache_policy_is_authoritative = (
             _execution_profile_effective_cache_policy(
@@ -173,6 +178,19 @@ def _execution_profile_provider_options(
         },
         True,
     )
+
+
+def _without_cache_hints(options: dict[str, Any]) -> dict[str, Any]:
+    """Drop the options that only name a prompt cache, in every namespace."""
+
+    return {
+        namespace: (
+            {key: item for key, item in value.items() if key not in CACHE_HINT_PROVIDER_OPTION_KEYS}
+            if type(value) is dict
+            else value
+        )
+        for namespace, value in options.items()
+    }
 
 
 def _execution_profile_cache_policy(

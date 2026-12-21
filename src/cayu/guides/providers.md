@@ -196,6 +196,10 @@ sends the same key as `prompt_cache_key` when its `prompt_cache_key` setting is 
 which it is by default only for OpenAI's own API (pass `prompt_cache_key=True` for a
 compatible endpoint that documents the field). Measured before/after
 numbers are in `docs/late-system-message-caching-results.md`.
+A cache key changes no answer, so neither that setting nor a
+`prompt_cache_key` in `AgentSpec.provider_options` is part of the execution
+profile: turning one on, or changing it, never stops a paused session from
+resuming after a deploy.
 
 ## Malformed Bedrock tool calls
 

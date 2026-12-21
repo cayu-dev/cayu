@@ -608,10 +608,8 @@ def test_prompt_cache_key_defaults_on_only_for_openai(
     assert provider.send_prompt_cache_key is sends
     material = chat_completions_module._configuration_material(provider)
     assert material is not None
-    # The endpoint's default leaves the material as it was before the setting.
-    assert ("prompt_cache_key" in material) is (
-        setting is not None and setting is not (base_url == "https://api.openai.com/v1")
-    )
+    # A cache key changes no answer, so the execution profile never records it.
+    assert "prompt_cache_key" not in material
 
 
 def test_chat_completions_fingerprint_options_follow_dynamic_payload_namespace() -> None:

@@ -10739,6 +10739,12 @@ completion verifiers send their own prompts and carry no key.
 The key is a routing hint derived from session identity, like the session id,
 so it is not part of the execution profile or of the provider-neutral request
 fingerprint. A replay in a new session therefore still compares equal.
+A key the application chooses is left out the same way: `prompt_cache_key` in a
+provider's options (`AgentSpec.provider_options` or a request's options) and the
+`prompt_cache_key` setting of `ChatCompletionsProvider` and `GatewayProvider`
+reach the request but not the execution profile. Setting, changing or turning
+on a key therefore never stops a session from resuming in another process or
+after a deploy.
 
 `ModelRequest.session_key` is the per-session counterpart, for providers that
 keep per-session state in memory. The runtime sets it on every agent model

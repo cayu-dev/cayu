@@ -107,6 +107,11 @@ _REQUEST_FOOTPRINT_SAFE_PROVIDER_OPTION_KEYS = frozenset(
     }
 )
 
+# Provider options that only say where a provider may find a cached prompt
+# prefix. They change neither what the model is asked nor what it may do, so an
+# execution profile leaves them out, as it does timeouts.
+CACHE_HINT_PROVIDER_OPTION_KEYS = frozenset({"prompt_cache_key"})
+
 _DEFAULT_FINGERPRINT_RUNTIME_OPTION_KEYS = frozenset(
     {
         "agent_metadata",
