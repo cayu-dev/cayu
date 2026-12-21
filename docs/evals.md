@@ -578,7 +578,10 @@ For a smaller scope use `scope = "restricted"` and list one or more existing
 files or directories in `body_paths`. Omit `body_paths` for `whole_agent`.
 Both scopes accept `protected_paths`. Exclusions must exist. They take
 precedence even inside an editable directory. Replacing a parent of an
-excluded file is also forbidden.
+excluded file is also forbidden. Module names reserved by the evaluator
+include every source, bytecode and native extension suffix supported by
+the inspecting interpreter, for modules and package initializers. Python
+cache directories (`__pycache__`) are local state at any depth.
 
 Without `scope`, only the original `body_paths` are editable and they cannot
 overlap protected paths. Omitted or empty roots grant no edits. Upgrade all
@@ -633,9 +636,9 @@ Each part is usable on its own and exported from `cayu.evals`:
 
 The validator loads every corpus and benchmark package, requires evaluator-only
 and body paths to exist and each eval target's files to be inside the project,
-rejects a body path inside a protected path (ignoring letter case, Unicode
-normalization and trailing dots and spaces), rejects symbolic links and files
-with multiple hard links in either tree, and requires each correctness-floor
+applies the declared editing scope (ignoring letter case, Unicode
+normalization and trailing dots and spaces), rejects symbolic links, special
+files and files with multiple hard links in either tree, and requires each correctness-floor
 suite to appear in a declared corpus or package.
 It also requires withheld files to exist, each held-out split to be a file, and
 each host scorer's module to be found inside the project, as for eval targets.
@@ -702,7 +705,7 @@ file or omit `--output`.
 | Objectives, metrics and corpora | The named files. A report alongside them is allowed. If a corpus path names a directory by mistake, the whole directory is protected. |
 | Evaluator-only paths, held-out splits and withheld files | The whole evaluator-only tree and each named input in its own right, even if the enclosing directory was omitted. A split names a single file. A directory given as a withheld path protects its contents. |
 | Benchmark packages | The entire package directory, including `benchmark.json` and the files the manifest names. Naming the manifest directly or leaving it missing keeps the directory protected. A manifest at the project root prevents all file output. Move the package into its own directory or omit `--output`. |
-| Mutable bodies | Each named file. The validator checks directories for symbolic links, but does not read ordinary files in them as declaration inputs. A separate report inside a mutable directory is allowed. |
+| Mutable bodies | Each named file. The validator checks directories for symbolic links, multiple hard links and special files, but does not read ordinary files in them as declaration inputs. A separate report inside a mutable directory is allowed. |
 | Eval and scorer modules, including per-target keys and metric sources | Every module file and package initializer found, plus every import candidate at each step of the search described below. |
 
 For each part of a dotted name, the commands check all locations in that

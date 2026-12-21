@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 from collections.abc import Iterable, Iterator
+from importlib.machinery import all_suffixes
 from importlib.util import resolve_name
 from pathlib import Path
 
@@ -23,7 +24,7 @@ from cayu.evals.objectives import (
 
 # Local state and repository administration are never Agent implementation.
 # The host supplies any additional operator-only roots for its own checkout.
-_LOCAL_STATE = (".git", ".venv", "venv", ".tox", ".nox", ".cayu", "node_modules")
+_LOCAL_STATE = (".git", ".venv", "venv", ".tox", ".nox", ".cayu", "node_modules", "__pycache__")
 OPERATOR_PATHS = (*_LOCAL_STATE, ".github", ".env")
 
 
@@ -79,8 +80,13 @@ def _reserve_module(root: Path, roots: tuple[Path, ...], module: str, denied: se
     for stem in roots:
         for part in module.split("."):
             stem = stem / part
-            for candidate in (stem.with_suffix(".py"), stem / "__init__.py"):
-                denied.add(_project_path(candidate.relative_to(root).as_posix(), "module import"))
+            for suffix in all_suffixes():
+                for candidate in (stem.with_suffix(suffix), stem / f"__init__{suffix}"):
+                    relative = candidate.relative_to(root).as_posix()
+                    # Local state is excluded independently. A hypothetical
+                    # venv/__init__ is not an input of a scorer importing venv.
+                    if not local_state(relative):
+                        denied.add(_project_path(relative, "module import"))
 
 
 def scorer_dependencies(

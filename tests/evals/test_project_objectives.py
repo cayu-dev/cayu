@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import unicodedata
+from importlib.machinery import all_suffixes
 from pathlib import Path
 
 import pytest
@@ -888,7 +889,7 @@ def test_explicit_scope_reserves_the_scorer_import_graph_and_owner_exclusions(
     _rewrite(root / "cayu-objectives.toml", "execution_profile = true", "execution_profile = false")
     _rewrite(root / "cayu-objectives.toml", "model_per_step = true", "model_per_step = false")
     (root / "prompts/locked.md").write_text("fixed")
-    (root / "evals/answer_scorer.py").write_text("from prompts import verdict\n")
+    (root / "evals/answer_scorer.py").write_text("import venv\nfrom prompts import verdict\n")
     (root / "prompts/__init__.py").write_text("raise AssertionError('must never run')")
     (root / "prompts/verdict.py").write_text("from .helpers import answer\n")
     (root / "prompts/helpers.py").write_text("answer = 1\n")
@@ -900,6 +901,10 @@ def test_explicit_scope_reserves_the_scorer_import_graph_and_owner_exclusions(
         "prompts/helpers.py",
         "prompts/verdict.py",
     )
+    for suffix in all_suffixes():
+        for stem in ("prompts/helpers", "prompts/helpers/__init__", "prompts/__init__"):
+            assert not declaration.allows_body_path(stem + suffix), stem + suffix
+    assert not declaration.allows_body_path("prompts/__pycache__/generated.pyc")
     assert declaration.allows_body_path("prompts/new.py")
     assert declaration.allows_body_path("workflow/new.py") is (scope == "whole_agent")
     assert not declaration.objectives.mutable_surfaces.execution_profile
