@@ -260,6 +260,7 @@ from cayu.tasks.retry import (
     prepare_task_retry_settlement,
 )
 from cayu.tasks.retry_budgets import (
+    _UNSETTLED_TASK_STATUSES,
     TaskRetryKeyState,
     admit_task_retry_key,
     expire_task_retry_key,
@@ -1420,7 +1421,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
             await cur.execute(
                 """SELECT t.id FROM cayu_tasks t JOIN cayu_task_retry_keys k
                    ON t.invocation->>'event_retry_key' = k.retry_key
-                   WHERE t.status NOT IN ('completed', 'failed', 'cancelled')
+                   WHERE t.status = ANY(%s)
                    AND (t.status NOT IN ('claimed', 'running')
                        OR t.status_reason IS NULL OR t.status_reason NOT IN
                        ('cancellation_requested', 'retry_cancellation_requested'))
@@ -1429,7 +1430,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                        (k.state_json::jsonb->'budget'->>'max_elapsed_seconds')::double precision
                        * interval '1 second' <= %s)
                    ORDER BY t.created_at, t.id LIMIT %s""",
-                (now, limit),
+                (list(_UNSETTLED_TASK_STATUSES), now, limit),
             )
             return [row[0] for row in await cur.fetchall()]
 

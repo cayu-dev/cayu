@@ -855,3 +855,51 @@ def test_event_inspection_precedes_execution_entry(
                 await store.close()
 
     asyncio.run(scenario())
+
+
+def test_postgres_event_deadline_sweep_reads_only_unsettled_tasks(event_postgres_dsn, monkeypatch):
+    """Every idle worker poll sweeps for expired events, so the sweep must reach tasks through
+    the status index: excluding the finished ones instead reads every finished task."""
+    import psycopg
+
+    from cayu.storage.migrations import SchemaMode
+    from cayu.storage.tasks_postgres import PostgresTaskStore
+
+    sent: list[tuple[str, object]] = []
+    execute = psycopg.AsyncCursor.execute
+
+    async def recording(self, query, params=None, **kwargs):
+        if "JOIN cayu_task_retry_keys" in str(query):
+            sent.append((str(query), params))
+        return await execute(self, query, params, **kwargs)
+
+    async def scenario():
+        store = PostgresTaskStore(event_postgres_dsn, schema_mode=SchemaMode.CREATE)
+        try:
+            for number in range(3):
+                task = await store.create_task(TaskCreate(type="job", event_id=f"event-{number}"))
+                claimed = await store.claim_task("owner")
+                assert claimed is not None and claimed.id == task.id
+                await store.complete_task(
+                    task.id,
+                    {"ok": True},
+                    worker_id="owner",
+                    lease_expires_at=claimed.lease_expires_at,
+                    claim_generation=claimed.claim_generation,
+                )
+            monkeypatch.setattr(psycopg.AsyncCursor, "execute", recording)
+            assert await store.expired_task_event_ids() == []
+            monkeypatch.undo()
+        finally:
+            await store.close()
+        assert len(sent) == 1
+        statement, params = sent[0]
+        async with await psycopg.AsyncConnection.connect(event_postgres_dsn) as connection:
+            await connection.execute("ANALYZE cayu_tasks")
+            await connection.execute("SET enable_seqscan = off")
+            cursor = await connection.execute("EXPLAIN " + statement, params)
+            plan = "\n".join(row[0] for row in await cursor.fetchall())
+        assert "Seq Scan on cayu_tasks" not in plan, plan
+        assert "Index Cond: (status = ANY" in plan, plan
+
+    asyncio.run(scenario())

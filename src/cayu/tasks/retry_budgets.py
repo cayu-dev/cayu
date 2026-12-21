@@ -31,6 +31,12 @@ from cayu.tasks.records import TaskRetrySeriesDisposition, TaskStatus
 
 TASK_RETRY_KEY_MAX_BYTES = 256
 _TERMINAL_TASK_STATUSES = frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED})
+# Every other status: the tasks whose event deadline can still be enforced. Stores name
+# them in `expired_task_event_ids` rather than excluding the terminal ones, so their
+# status index serves the read instead of a scan over every finished task.
+_UNSETTLED_TASK_STATUSES = tuple(
+    sorted(str(status) for status in TaskStatus if status not in _TERMINAL_TASK_STATUSES)
+)
 
 __all__ = [
     "DEFAULT_TASK_RETRY_BUDGET",
