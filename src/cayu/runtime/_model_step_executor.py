@@ -3879,6 +3879,7 @@ class ModelStepRun:
             reservation_identity_guard=self._reservation_identity_guard,
             binding=resolved_budget_binding,
             _binding_provenance=_DISPATCH_RESOLVED_BINDING_PROVENANCE,
+            admitted_pricing=self._limit_gate.admitted_pricing,
         )
         budget_reservations = list(reservation_setup.reservations)
         try:
@@ -3996,6 +3997,7 @@ class ModelStepRun:
                 reservation_identity_guard=self._reservation_identity_guard,
                 binding=resolved_budget_binding,
                 _binding_provenance=_TRUSTED_BINDING_PROVENANCE,
+                admitted_pricing=self._limit_gate.admitted_pricing,
             )
             if retry_setup.error is not None:
                 return settlement_events + list(retry_setup.events), None, retry_setup.error

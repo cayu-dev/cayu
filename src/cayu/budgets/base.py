@@ -3817,6 +3817,14 @@ def _copy_effective_budget_limit(limit: _EffectiveBudgetLimit) -> _EffectiveBudg
     )
 
 
+def _budget_limit_with_pricing(limit: BudgetLimit, pricing: PriceBook) -> BudgetLimit:
+    """``limit``'s definition as a plain limit priced with ``pricing``."""
+
+    fields = _copy_budget_limit_fields(limit)
+    fields["pricing"] = pricing
+    return BudgetLimit(**fields)
+
+
 def _copy_budget_limit_fields(limit: BudgetLimit) -> dict[str, Any]:
     return {
         "scope": limit.scope,
@@ -4488,7 +4496,12 @@ class _BudgetActualCost(NamedTuple):
     line_item: CostLineItem
 
 
-def budget_actual_cost_for_event(*, limit: BudgetLimit, event: Event) -> _BudgetActualCost:
+def budget_actual_cost_for_event(
+    *, limit: BudgetLimit, event: Event, pricing: PriceBook | None = None
+) -> _BudgetActualCost:
+    """What ``event`` cost against ``limit``, at ``pricing`` when given (the book its
+    reservation was priced with) and else at the limit's own."""
+
     if type(limit) not in {BudgetLimit, _EffectiveBudgetLimit}:
         raise TypeError("limit must be a BudgetLimit.")
     if type(event) is not Event:
@@ -4496,7 +4509,7 @@ def budget_actual_cost_for_event(*, limit: BudgetLimit, event: Event) -> _Budget
     summary = estimate_session_cost(
         session_id=_budget_summary_id(limit),
         events=[event],
-        pricing=limit.pricing,
+        pricing=limit.pricing if pricing is None else pricing,
         currency=limit.currency,
     )
     if summary.unpriced_model_steps + summary.unpriced_auxiliary_attempts > 0:

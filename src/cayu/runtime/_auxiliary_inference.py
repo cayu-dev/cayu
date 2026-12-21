@@ -669,7 +669,7 @@ class AuxiliaryInferenceOwner:
                 BudgetReservationRecoveryContext(
                     reservation_id=item.record.reservation_id,
                     budget_limit_id=item.record.budget_limit_id,
-                    limit=item.limit,
+                    limit=item.priced_limit,
                     reservation_authority_sha256=budget_reservation_authority_sha256(item.record),
                 ).model_dump(mode="json")
                 for item in reservations

@@ -545,26 +545,27 @@ to count Gateway spend the process has no price for yet, with one attempt, and t
 limit refuses the step when it fails. Spend counts at the prices the process read last,
 also for a model that has since left the catalog.
 
-A limit with a book of its own, such as one read from `price_book()` below, loaded
-from a file, or built from `default_price_book()` and edited other than through
-`with_prices`, keeps that book. So does a limit with a `reservation`: the budget ledger
-reserves and settles each step at the limit's own prices, so a reserving limit needs
-the Gateway's prices in its book, as below.
-
-Load a price snapshot at application startup, before accepting work:
+A limit with a `reservation` takes them too. Each step reserves its worst case at the
+limit's book with the Gateway prices the step's check just read, and its settlement
+uses that same book, also when the catalog changes while the step runs; the ledger is
+given the reserved amount and never prices the step itself:
 
 ```python
-from decimal import Decimal
 from cayu.budgets import BudgetLimit, BudgetPolicy, BudgetReservation
 
-prices = await provider.price_book()
-app.budget_policy = BudgetPolicy(limits=(BudgetLimit(
+app.budget_policy = BudgetPolicy(limits=(BudgetLimit.usd(
+    "1.00",
     scope="app",
-    max_estimated_cost=Decimal("1.00"),
-    pricing=prices,
     reservation=BudgetReservation(max_input_tokens=8192, max_output_tokens=2048),
 ),))
 ```
+
+A limit keeps its own book when you load it from a file, narrow the bundled book to
+approved models, or take a fixed catalog snapshot with `pricing=await provider.price_book()`
+at startup, before accepting work. A book that adds prices to the bundled one, through
+`with_prices` or `with_fallback` (as `GatewayPrices.priced()` does), still counts as the
+bundled book, so an application limit priced with it also gets live Gateway prices for
+the models it lacks.
 
 To price per-session caps without managing refreshes yourself, compose the same
 provider into `GatewayPrices`. It reads the catalog once and reuses that book for
@@ -642,8 +643,8 @@ Chat Completions response reports none, so there is nothing to count them by. A 
 refuses such a model like any other unpriced one; a budget without a reservation can
 set `allow_unpriced=True` to admit it without counting its cost.
 
-To refresh, explicitly call `await provider.price_book()` again, then install a
-complete replacement `BudgetPolicy` as above (preserving your other limits).
+To refresh such a snapshot, explicitly call `await provider.price_book()` again, then
+install a complete replacement `BudgetPolicy` (preserving your other limits).
 Fetching does not mutate the old book, existing reservations, or application policy.
 Calls made while a lookup is in flight share it instead of each sending their own; a
 finished lookup is never reused, so the next call fetches the catalog again.

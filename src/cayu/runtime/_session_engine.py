@@ -7906,7 +7906,7 @@ class SessionEngine(BeforeStopPolicies):
                     BudgetReservationRecoveryContext(
                         reservation_id=reservation.record.reservation_id,
                         budget_limit_id=reservation.record.budget_limit_id,
-                        limit=(reservation.limit if background_provider_operation else None),
+                        limit=(reservation.priced_limit if background_provider_operation else None),
                         reservation_authority_sha256=(
                             budget_reservation_authority_sha256(reservation.record)
                         ),

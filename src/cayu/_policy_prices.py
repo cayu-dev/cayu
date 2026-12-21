@@ -7,8 +7,10 @@ already made, that the limit has no price for. The prices stay here, beside the 
 and never in it: the limit, its identity and the application's policy are the same with
 or without a Gateway.
 
-A limit with a book of the application's own keeps that book. So does one with a
-``reservation``: the budget ledger reserves and settles at the limit's own prices.
+A limit with a book of the application's own keeps that book. A limit with a
+``reservation`` reserves a step its book can't price at its book with the Gateway's
+prices beside it (``supplied``), and settles it at the same book: the runtime passes the
+reserved amount to the ledger, so the ledger never prices it from the limit.
 """
 
 from __future__ import annotations
@@ -164,6 +166,23 @@ class PolicyPrices:
                 summary = await read_cost(self._with_seen(limit_id, own, self._seen))
         return PricedCost(summary, admission, None if error is None else type(error).__name__)
 
+    @property
+    def seen(self) -> PriceBook | None:
+        """Every catalog price this process has read, newest first; None before any."""
+
+        return self._seen
+
+    def supplied(self, limit: BudgetLimit, seen: PriceBook | None) -> PriceBook | None:
+        """A served limit's book with ``seen`` (``self.seen`` when the caller took it) added,
+        for a reservation its own book can't price; None for a limit that isn't served or
+        before any catalog was read. It reads nothing.
+        """
+
+        limit_id = _effective_budget_limit_id(limit)
+        if limit_id not in self._served or seen is None:
+            return None
+        return self._with_seen(limit_id, limit.pricing, seen)
+
     def _with_seen(self, limit_id: str, own: PriceBook, seen: PriceBook | None) -> PriceBook:
         """``own`` with the prices this process has read added, built once per ``seen``.
 
@@ -236,14 +255,14 @@ class PolicyPrices:
 
 def _takes_gateway_prices(limit: BudgetLimit) -> bool:
     """Whether a limit is priced with Cayu's bundled book, the application's own prices
-    on top of it or not, and reserves nothing.
+    on top of it or not.
 
     A book counts as the bundled one exactly when the limit's identity counts it so
     (``price_book_for_identity``): one built from ``default_price_book()`` and edited
     since, such as one narrowed to approved models, is the application's own.
     """
 
-    if limit.reservation is not None or limit.pricing._own_prices is None:
+    if limit.pricing._own_prices is None:
         return False
     return price_book_for_identity(limit.pricing) is not limit.pricing
 

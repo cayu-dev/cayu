@@ -22,7 +22,7 @@ from tests.core.test_ceiling_gateway_prices import (
 )
 
 from cayu import CayuApp, EventType, Message, RunRequest
-from cayu.budgets import BudgetLimit, BudgetPolicy, BudgetReservation, BudgetWindow, ModelPrice
+from cayu.budgets import BudgetLimit, BudgetPolicy, BudgetWindow, ModelPrice
 from cayu.budgets.pricing import default_price_book
 from cayu.budgets.run_limits import RunLimits
 
@@ -75,24 +75,6 @@ def test_a_code_limit_without_a_book_of_its_own_prices_gateway_runs(limit: Budge
         assert app.budget_policy == before
         without = await _run(_app(None, limit), "s", OPENAI)
         assert _checks(again)[0]["budget_limit_id"] == _checks(without)[0]["budget_limit_id"]
-
-    asyncio.run(scenario())
-
-
-def test_a_reserving_code_limit_keeps_its_own_book() -> None:
-    """The ledger reserves at the limit's own prices, so the catalog isn't asked."""
-
-    async def scenario() -> None:
-        upstream = Gateway()
-        reserving = BudgetLimit.usd(
-            5,
-            scope="app",
-            reservation=BudgetReservation(max_input_tokens=64, max_output_tokens=32),
-        )
-        events = await _run(_app(upstream, reserving), "s")
-        assert events[-1].type is EventType.SESSION_INTERRUPTED
-        assert upstream.reads == 0 and upstream.posts == 0
-        assert _checks(events)[-1]["message"].endswith("no matching model pricing.")
 
     asyncio.run(scenario())
 

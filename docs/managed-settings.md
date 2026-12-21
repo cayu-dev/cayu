@@ -264,8 +264,8 @@ one of those prices, at most once every 300 seconds while it can be read:
 
 Spend counts at the prices the process read last, also for a model that has since left
 the catalog. Limits your code sets are priced the same way when they have no book of
-their own and no `reservation`; one with its own book or a reservation keeps its book
-(the providers guide, "Optional catalog-priced local budgets").
+their own, with a `reservation` or without; one with its own book keeps it (the
+providers guide, "Optional catalog-priced local budgets").
 
 ### When a setting applies
 

@@ -46,6 +46,7 @@ from cayu.budgets.base import (
     BudgetSettlementFallback,
     BudgetSettlementRecord,
     BudgetStore,
+    _budget_limit_with_pricing,
     _budget_reservation_amount,
     _budget_settlement_record,
     _copy_effective_budget_limit,
@@ -954,6 +955,17 @@ class BudgetStepReservation:
     limit: _EffectiveBudgetLimit
     record: BudgetReservationRecord
     request_billing_identity: BillingIdentity | None = field(default=None, repr=False)
+    #: The book the reservation was priced with and settles at, when it isn't the
+    #: limit's own: a Gateway's prices beside a limit that takes them (``PolicyPrices``).
+    pricing: PriceBook | None = field(default=None, repr=False)
+
+    @property
+    def priced_limit(self) -> BudgetLimit:
+        """The limit with the prices its reservation settles at, for a recovery record."""
+
+        if self.pricing is None:
+            return self.limit
+        return _budget_limit_with_pricing(self.limit, self.pricing)
 
 
 def _accounting_reservation_record(
@@ -1083,6 +1095,7 @@ def _model_completion_reconciliation(
         priced_actual = budget_actual_cost_for_event(
             limit=reservation.limit,
             event=event,
+            pricing=reservation.pricing,
         )
     except ValueError:
         actual_amount = reservation.record.reserved_amount
@@ -1240,6 +1253,9 @@ class BudgetEvaluation:
     check: BudgetCheck | None
     events: tuple[Event, ...] = ()
     finish: StopDecision | None = None
+    #: The book each reserving limit was admitted at when it isn't the limit's own (a
+    #: Gateway's prices beside it), by limit id: the step reserves and settles at it.
+    admitted_pricing: Mapping[str, PriceBook] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -2758,6 +2774,7 @@ class RunLimitController:
             return BudgetEvaluation(check=None)
         emitted_events: list[Event] = []
         finish: StopDecision | None = None
+        admitted_pricing: dict[str, PriceBook] = {}
         effective_provider_name = pricing_provider_name or session.provider_name
         effective_model = model or session.model
         additional_events = [
@@ -2781,6 +2798,8 @@ class RunLimitController:
                 billing_identity_state=billing_identity_state,
                 effective_at=now,
             )
+            if limit.reservation is not None and cost.pricing not in (None, limit.pricing):
+                admitted_pricing[_effective_budget_limit_id(limit)] = cost.pricing
             summary = cost.summary
             check = cost.check(
                 limit,
@@ -2838,7 +2857,12 @@ class RunLimitController:
                     )
                 continue
             return BudgetEvaluation(check=check, events=tuple(emitted_events))
-        return BudgetEvaluation(check=None, events=tuple(emitted_events), finish=finish)
+        return BudgetEvaluation(
+            check=None,
+            events=tuple(emitted_events),
+            finish=finish,
+            admitted_pricing=admitted_pricing,
+        )
 
     async def _budget_notify_already_emitted(
         self,
@@ -2903,6 +2927,65 @@ class RunLimitController:
             )
         )
 
+    def _reservation_amount(
+        self,
+        limit: _EffectiveBudgetLimit,
+        *,
+        provider_name: str,
+        model: str,
+        effective_at: datetime,
+        billing_identity: BillingIdentity | None,
+        admitted_pricing: Mapping[str, PriceBook] | None,
+        seen: PriceBook | None,
+    ) -> tuple[Decimal, PriceBook | None]:
+        """What ``limit`` reserves for one step, and the book it was priced with when that
+        isn't the limit's own.
+
+        A limit that takes a Gateway's prices (``PolicyPrices``) and whose own book can't
+        price the step reserves at the book its check before the step admitted it at
+        (``admitted_pricing``, from ``BudgetEvaluation``), so a catalog read by another
+        run in between changes nothing. A reservation with no such check, a compaction's
+        or an auxiliary call's, uses its book with ``seen``, the prices the process had
+        read when the reservation began, the same for every limit it reserves. It reads
+        nothing itself. The settlement uses the same book (``BudgetStepReservation.pricing``).
+        """
+
+        book = (
+            None
+            if admitted_pricing is None
+            else admitted_pricing.get(_effective_budget_limit_id(limit))
+        )
+        if book is None:
+            try:
+                amount = _budget_reservation_amount(
+                    limit=limit,
+                    provider_name=provider_name,
+                    model=model,
+                    effective_at=effective_at,
+                    billing_identity=billing_identity,
+                )
+            except ValueError:
+                book = (
+                    None
+                    if self._policy_prices is None
+                    else self._policy_prices.supplied(limit, seen)
+                )
+                if book is None:
+                    raise
+            else:
+                return amount, None
+        amount = _budget_reservation_amount(
+            limit=_budget_limit_with_pricing(limit, book),
+            provider_name=provider_name,
+            model=model,
+            effective_at=effective_at,
+            billing_identity=billing_identity,
+        )
+        return amount, book
+
+    def _seen_prices(self) -> PriceBook | None:
+        return None if self._policy_prices is None else self._policy_prices.seen
+
     async def reserve_for_model_step(
         self,
         *,
@@ -2920,8 +3003,11 @@ class RunLimitController:
         model: str | None = None,
         binding: BudgetBinding | None = None,
         _binding_provenance: object | None = None,
+        admitted_pricing: Mapping[str, PriceBook] | None = None,
     ) -> BudgetReservationSetup:
         effective_model = require_clean_nonblank(session.model if model is None else model, "model")
+        # One book of the prices read so far for every limit this step reserves.
+        seen_prices = self._seen_prices()
         binding = await self._binding_for_dispatch(
             request={"session_id": session.id, "agent_name": agent_name, "kind": "model"},
             binding=binding,
@@ -2977,6 +3063,7 @@ class RunLimitController:
                 reservation_identity_guard=reservation_identity_guard,
                 binding=binding,
                 _binding_provenance=_DISPATCH_RESOLVED_BINDING_PROVENANCE,
+                admitted_pricing=admitted_pricing,
             )
             try:
                 emitted_events = tuple(
@@ -3079,12 +3166,14 @@ class RunLimitController:
                 ledger_limit = _copy_effective_budget_limit(limit)
                 ledger_model_attempt_identity = copy_model_attempt_identity(model_attempt_identity)
                 reservation_effective_at = self._clock()
-                expected_requested_amount = _budget_reservation_amount(
-                    limit=expected_limit,
+                expected_requested_amount, reservation_pricing = self._reservation_amount(
+                    expected_limit,
                     provider_name=provider_name,
                     model=effective_model,
                     effective_at=reservation_effective_at,
                     billing_identity=expected_billing_identity,
+                    admitted_pricing=admitted_pricing,
+                    seen=seen_prices,
                 )
                 authority = _new_publishable_budget_reservation_authority(
                     self._event_writer,
@@ -3104,7 +3193,11 @@ class RunLimitController:
                 )
                 ledger_billing_identity = copy_billing_identity(authority.billing_identity)
                 try:
-                    if expected_billing_identity is None and ledger_billing_identity is None:
+                    if (
+                        expected_billing_identity is None
+                        and ledger_billing_identity is None
+                        and reservation_pricing is None
+                    ):
                         result = await self._budget_ledger.reserve(
                             reservation_id=authority.reservation_id,
                             limit=ledger_limit,
@@ -3171,6 +3264,7 @@ class RunLimitController:
                         limit=expected_limit,
                         record=accepted_record,
                         request_billing_identity=copy_billing_identity(expected_billing_identity),
+                        pricing=reservation_pricing,
                     )
                     # Once the ledger has accepted a fully validated record,
                     # retain it for pre-dispatch cleanup before constructing or
@@ -5233,7 +5327,9 @@ class RunLimitController:
                 for event in completed_events:
                     try:
                         priced_actuals.append(
-                            budget_actual_cost_for_event(limit=reservation.limit, event=event)
+                            budget_actual_cost_for_event(
+                                limit=reservation.limit, event=event, pricing=reservation.pricing
+                            )
                         )
                     except ValueError:
                         uncertain_completion_count += 1
@@ -5309,8 +5405,11 @@ class RunLimitController:
         reservation_identity_guard: BudgetReservationIdentityGuard | None = None,
         binding: BudgetBinding | None = None,
         _binding_provenance: object | None = None,
+        admitted_pricing: Mapping[str, PriceBook] | None = None,
     ) -> OperationReservationSetup:
         model_attempt_identity = copy_model_attempt_identity(model_attempt_identity)
+        # One book of the prices read so far for every limit this operation reserves.
+        seen_prices = self._seen_prices()
         binding = await self._binding_for_dispatch(
             request={"session_id": session_id, "agent_name": agent_name, "kind": "operation"},
             binding=binding,
@@ -5401,15 +5500,20 @@ class RunLimitController:
             authorities: list[
                 tuple[_EffectiveBudgetLimit, _PublishableBudgetReservationAuthority]
             ] = []
+            # The book each reservation is priced with, by reservation id, when it isn't
+            # its limit's own.
+            batch_pricing: dict[str, PriceBook | None] = {}
             for limit in limits:
                 expected_limit = _copy_effective_budget_limit(limit)
                 effective_at = self._clock()
-                requested = _budget_reservation_amount(
-                    limit=expected_limit,
+                requested, reservation_pricing = self._reservation_amount(
+                    expected_limit,
                     provider_name=provider_name,
                     model=model,
                     effective_at=effective_at,
                     billing_identity=expected_billing_identity,
+                    admitted_pricing=admitted_pricing,
+                    seen=seen_prices,
                 )
                 authority = _new_publishable_budget_reservation_authority(
                     self._event_writer,
@@ -5428,6 +5532,7 @@ class RunLimitController:
                     binding=binding,
                 )
                 authorities.append((expected_limit, authority))
+                batch_pricing[authority.reservation_id] = reservation_pricing
             members = tuple(
                 BudgetBatchMember(limit, authority.record) for limit, authority in authorities
             )
@@ -5457,6 +5562,7 @@ class RunLimitController:
                     limit=limit,
                     record=record,
                     request_billing_identity=copy_billing_identity(expected_billing_identity),
+                    pricing=batch_pricing[authority.reservation_id],
                 )
                 for (limit, authority), record in zip(authorities, batch.records, strict=True)
             ]
@@ -5580,12 +5686,14 @@ class RunLimitController:
                     "settlement_event_payload",
                 )
                 reservation_effective_at = self._clock()
-                expected_requested_amount = _budget_reservation_amount(
-                    limit=expected_limit,
+                expected_requested_amount, reservation_pricing = self._reservation_amount(
+                    expected_limit,
                     provider_name=provider_name,
                     model=model,
                     effective_at=reservation_effective_at,
                     billing_identity=expected_billing_identity,
+                    admitted_pricing=admitted_pricing,
+                    seen=seen_prices,
                 )
                 authority = _new_publishable_budget_reservation_authority(
                     self._event_writer,
@@ -5605,7 +5713,11 @@ class RunLimitController:
                 )
                 ledger_billing_identity = copy_billing_identity(authority.billing_identity)
                 try:
-                    if expected_billing_identity is None and ledger_billing_identity is None:
+                    if (
+                        expected_billing_identity is None
+                        and ledger_billing_identity is None
+                        and reservation_pricing is None
+                    ):
                         result = await self._budget_ledger.reserve(
                             reservation_id=authority.reservation_id,
                             limit=ledger_limit,
@@ -5666,6 +5778,7 @@ class RunLimitController:
                         limit=expected_limit,
                         record=accepted_record,
                         request_billing_identity=copy_billing_identity(expected_billing_identity),
+                        pricing=reservation_pricing,
                     )
                     # An accepted, validated record must remain reachable by
                     # caller-owned cleanup even if custom event construction or
@@ -5782,7 +5895,9 @@ class RunLimitController:
         priced_actuals = []
         try:
             priced_actuals = [
-                budget_actual_cost_for_event(limit=reservation.limit, event=event)
+                budget_actual_cost_for_event(
+                    limit=reservation.limit, event=event, pricing=reservation.pricing
+                )
                 for event in model_completed_events
             ]
             if not priced_actuals:
@@ -5938,6 +6053,8 @@ class RunLimitGate:
         self._pricing_model: str | None = None
         self._execution_profile_fingerprint = execution_profile_fingerprint
         self._usage_tracker = controller.usage_tracker(session.id)
+        #: The books the last budget check admitted reserving limits at (``BudgetEvaluation``).
+        self.admitted_pricing: Mapping[str, PriceBook] = {}
         # A run that finishes with a structured answer stops ordinary tool calls
         # finish_reserve_seconds before max_elapsed_seconds, so the finishing
         # model step keeps that time.
@@ -6084,7 +6201,7 @@ class RunLimitGate:
         additional_usage_events: list[Event] | None = None,
         execution_identity: ModelStepIdentity | ModelAttemptIdentity | None = None,
     ) -> BudgetEvaluation:
-        return await self._controller.evaluate_policy_budgets(
+        evaluation = await self._controller.evaluate_policy_budgets(
             session=self._session,
             agent_name=self._agent_name,
             environment_name=self._environment_name,
@@ -6097,6 +6214,9 @@ class RunLimitGate:
             execution_identity=execution_identity,
             execution_profile_fingerprint=self._execution_profile_fingerprint,
         )
+        # The next reservation of this run prices at what this check admitted.
+        self.admitted_pricing = evaluation.admitted_pricing
+        return evaluation
 
     async def evaluate_budget_within_elapsed_limit(
         self,
