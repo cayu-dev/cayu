@@ -3821,6 +3821,11 @@ until it is reconciled.
 
 ```console
 cayu cloud gateway models catalog
+cayu cloud gateway models providers --application my-agent
+cayu cloud gateway models providers --api openai_responses
+cayu cloud gateway models fallback openai off
+cayu cloud gateway models pin --application my-agent --model openai/gpt-6-luna --provider cayu
+cayu cloud gateway models pin --application my-agent --model openai/gpt-6-luna --provider auto
 cayu cloud gateway models show
 cayu cloud gateway models show --application my-agent
 cayu cloud gateway models set --model claude-sonnet --model claude-haiku --default claude-sonnet
@@ -3829,6 +3834,15 @@ cayu cloud gateway models set --follow-catalog
 cayu cloud gateway models set --application my-agent --follow-catalog
 cayu cloud gateway models status --application my-agent
 ```
+
+On installs with provider fallback enabled, `providers` previews the configured order.
+An Agent defaults to Chat Completions. A pin selects one enabled provider for that model.
+A pin applies across APIs to every call by this Agent for that exact model. Changing
+the default model leaves the pin in place for sessions still using the original model.
+Use `auto` to remove it. An own provider's `fallback` switch defaults to `on`. Turning it
+off prevents automatic paid Cayu backup for that provider's enabled models, even after
+quota exhaustion. Another own provider may still serve them. A pin to Cayu allows
+Cayu billing even when automatic backup is off.
 
 `catalog` lists the models the Gateway serves, with their prices. `show` reads the model policy
 at Organization scope, or for an Agent (`--application`) or key (`--key KEY_ID`) beside the

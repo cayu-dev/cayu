@@ -369,3 +369,37 @@ def test_a_fallback_adds_tier_prices_the_book_lacks_and_keeps_its_own():
     ]
     # A price in a context the book already prices is not added beside it.
     assert merged.with_fallback(catalog_price_book([tiered()], url=URL)).prices == merged.prices
+
+
+def test_paired_providers_only_price_shared_tiers_with_their_own_cache_rates():
+    first = dict(tiered()["cayu"], wire_apis=["chat_completions"])
+    second = dict(
+        model(
+            extra=[
+                component("priority_input_tokens", 7000),
+                component("priority_output_tokens", 3000),
+                component("flex_input_tokens", 9000),
+            ]
+        )["cayu"],
+        price_id="second",
+        wire_apis=["chat_completions"],
+    )
+    row = {
+        "id": "example/model",
+        "providers": ["bedrock-role", "cayu"],
+        "provider_capabilities": {"bedrock-role": first, "cayu": second},
+    }
+    book = catalog_price_book([row], url=URL)
+    assert [tier_of(price) for price in book.prices] == [None, ("priority",)]
+    priority = book.prices[1].schedules[0].pricing.base()
+    assert priority.input_per_million == Decimal(7)
+    assert priority.output_per_million == Decimal(4)
+    assert priority.cache_read_input_per_million == Decimal(7)
+    assert priority.cache_write_input_per_million == Decimal(7)
+    assert book.prices[0].schedules[0].pricing.cache_write_1h_per_million == Decimal(2)
+    # A provider with tier prices only must not acquire default prices from a peer.
+    second["components"] = [
+        component("priority_input_tokens", 1000),
+        component("priority_output_tokens", 2000),
+    ]
+    assert [tier_of(p) for p in catalog_price_book([row], url=URL).prices] == [("priority",)]

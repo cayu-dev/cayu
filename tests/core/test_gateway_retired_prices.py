@@ -19,7 +19,7 @@ from cayu.budgets import default_price_book
 from cayu.budgets.pricing import PriceBook, estimate_model_step_cost
 from cayu.budgets.usage import UsageMetrics
 from cayu.providers import GatewayPrices, GatewayPricesUnavailable, GatewayProvider
-from cayu.providers._gateway_pricing import catalog_price_book
+from cayu.providers._gateway_pricing import catalog_model_limits, catalog_price_book
 from cayu.providers.gateway import HttpxGatewayTransport
 
 SERVED = "example/model"
@@ -233,3 +233,40 @@ def test_retired_prices_change_the_book_identity_only_when_they_change() -> None
     assert with_retired.price_book_version != plain.price_book_version
     again = catalog_price_book([_served()], url=URL, retired=list(reversed(RETIRED)))
     assert again.price_book_version == with_retired.price_book_version
+
+
+def test_grouped_routes_plan_for_the_tightest_limits_and_dearest_chat_prices() -> None:
+    own = dict(_cayu(3000, 5000, "own"), wire_apis=["chat_completions"], max_output_tokens=80)
+    backup = dict(_cayu(1000, 8000, "backup"), wire_apis=["chat_completions"], max_input_tokens=800)
+    routes = {"bedrock-role": own, "cayu": backup}
+
+    def row(names: list[str]) -> dict[str, object]:
+        return {
+            "id": SERVED,
+            "providers": names,
+            "provider_capabilities": {n: routes[n] for n in names},
+        }
+
+    models = [row(list(routes))]
+    reverse = [row(list(reversed(routes)))]
+    assert catalog_price_book(models, url=URL) == catalog_price_book(reverse, url=URL)
+    assert catalog_model_limits(models) == catalog_model_limits(reverse)
+    expected = _cayu(3000, 8000, "expected")
+    assert (
+        catalog_price_book(models, url=URL).prices[0].schedules[0].pricing
+        == catalog_price_book([{"id": SERVED, "cayu": expected}], url=URL)
+        .prices[0]
+        .schedules[0]
+        .pricing
+    )
+    limits = catalog_model_limits(models)
+    assert limits is not None
+    assert (limits.models[0].context_window, limits.models[0].max_output_tokens) == (800, 80)
+    backup["components"] = []
+    with pytest.raises(ValueError, match="no supported"):
+        catalog_price_book(models, url=URL)
+    backup["wire_apis"] = ["openai_responses"]
+    selected = catalog_model_limits(models)
+    assert selected is not None and selected.models[0].context_window == 1000
+    own["wire_apis"] = ["anthropic_messages"]
+    assert catalog_model_limits(models) is None

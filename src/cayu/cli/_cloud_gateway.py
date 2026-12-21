@@ -397,6 +397,47 @@ def _add_models_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser
         help="List the models the Gateway serves, with prices.",
         description="List the install's Gateway model catalog, with each model's prices.",
     )
+    providers = actions.add_parser(
+        "providers",
+        help="Show the configured provider order for each model.",
+        description=(
+            "Show which providers can serve each model and in what order. "
+            "Use --application to see an Agent's pins and --api to check a specific API."
+        ),
+    )
+    _add_target_arguments(providers, key=False)
+    providers.add_argument(
+        "--api",
+        choices=["chat_completions", "openai_responses", "anthropic_messages"],
+        help="Only providers serving this API. Defaults to Chat for an Agent.",
+    )
+    _add_json_argument(providers)
+    providers.set_defaults(_cloud_render=render_providers)
+    fallback = actions.add_parser(
+        "fallback",
+        help="Allow or block paid Cayu backup for an own provider.",
+        description=(
+            "Allow or block paid Cayu backup for this Organization's provider. "
+            "Run cayu cloud gateway models providers to check the resulting order."
+        ),
+    )
+    fallback.add_argument("provider", choices=["openai", "bedrock-role"])
+    fallback.add_argument("setting", choices=["on", "off"])
+    _add_json_argument(fallback)
+    pin = actions.add_parser(
+        "pin",
+        help="Pin one Agent model to one provider or restore automatic selection.",
+        description=(
+            "Restrict an Agent's model to one provider with no backup. "
+            "Use --provider auto to restore the Organization's selection rules."
+        ),
+    )
+    pin.add_argument("--application", required=True)
+    pin.add_argument("--model", required=True)
+    pin.add_argument(
+        "--provider", choices=["openai", "bedrock-role", "cayu", "auto"], required=True
+    )
+    _add_json_argument(pin)
     show = actions.add_parser(
         "show",
         help="Show the models the Organization, an Agent or a key may use.",
@@ -1371,6 +1412,98 @@ def _catalog(_arguments: argparse.Namespace, client: CloudApiClient, _: str | No
     return client.request("GET", _CATALOG)
 
 
+def _providers(arguments: argparse.Namespace, client: CloudApiClient, agent: str | None) -> Any:
+    payload = {}
+    if agent is not None:
+        payload["agent_id"] = agent
+    if arguments.api or agent is not None:
+        payload["protocol"] = arguments.api or "chat_completions"
+    result = client.request("POST", "/v1/gateway/policies/preview-providers", payload=payload)
+    models = result.get("models")
+    if not isinstance(models, dict) or not all(
+        isinstance(names, list) and all(isinstance(name, str) for name in names)
+        for names in models.values()
+    ):
+        raise CloudApiError(
+            "api_response_invalid", "Cayu Cloud answered an invalid provider order."
+        )
+    return result
+
+
+def render_providers(outcome: Mapping[str, Any]) -> str:
+    labels = {
+        "bedrock-role": "Bedrock",
+        "cayu": "Cayu",
+        "openai": "OpenAI",
+        "openai-subscription": "ChatGPT",
+    }
+    lines = ["Configured provider order. Model permissions and connection checks still apply."]
+    for model, names in sorted(outcome["result"]["models"].items()):
+        order = ", then ".join(labels.get(n, n) for n in names) or "No provider enabled"
+        if len(names) == 1 and names[0] != "cayu":
+            order += " only"
+        lines.append(f"{_cell(model)}  {_cell(order)}")
+    return "\n".join(lines)
+
+
+def _provider_setting(
+    arguments: argparse.Namespace, client: CloudApiClient, agent: str | None
+) -> Any:
+    read = "/v1/gateway/policies/providers"
+    current = client.request("POST", read, payload={})
+    revision = current.get("revision")
+    if type(revision) is not int or revision < 0:
+        raise CloudApiError("api_response_invalid", "Invalid Gateway provider revision.")
+    # Send just this choice, never a rewritten copy of every Agent's pins.
+    provider = arguments.provider
+    payload: dict[str, Any] = {"expected_revision": revision}
+    if arguments.gateway_models_command == "pin":
+        if agent is None:
+            raise _error("invalid_input", "Choose an Agent with --application.")
+        operation = "set-pin"
+        payload.update(
+            agent_id=agent,
+            model=arguments.model,
+            provider=None if provider == "auto" else provider,
+        )
+    else:
+        operation = "set-fallback"
+        payload.update(provider=provider, fallback_to_cayu=arguments.setting == "on")
+    saved = client.request("POST", f"/v1/gateway/policies/{operation}", payload=payload)
+    confirmed = client.request("POST", read, payload={})
+    # A revision alone cannot confirm a spending control. Cloud omits an
+    # enabled fallback flag and the empty pin list from its wire format.
+    if operation == "set-pin":
+        pins = confirmed.get("pins", [])
+        applied = (
+            isinstance(pins, list)
+            and all(isinstance(p, dict) for p in pins)
+            and [
+                p.get("provider")
+                for p in pins
+                if p.get("agent_id") == agent and p.get("model") == arguments.model
+            ]
+            == ([] if provider == "auto" else [provider])
+        )
+    else:
+        rules = confirmed.get("rules")
+        matching = (
+            [r for r in rules if isinstance(r, dict) and r.get("provider") == provider]
+            if isinstance(rules, list)
+            else []
+        )
+        applied = (
+            len(matching) == 1
+            and matching[0].get("fallback_to_cayu", True) is payload["fallback_to_cayu"]
+        )
+    if not applied or confirmed != saved or saved.get("revision") != revision + 1:
+        raise CloudApiError(
+            "api_response_invalid",
+            "Could not confirm the Gateway settings. Check the provider order before trying again.",
+        )
+    return confirmed
+
+
 def _show_models(
     arguments: argparse.Namespace, client: CloudApiClient, agent: str | None
 ) -> dict[str, Any]:
@@ -2198,6 +2331,9 @@ _ACTIONS: dict[tuple[str, str], tuple[_Action, str]] = {
         for action in ("show", "grant", "revoke")
     },
     ("models", "catalog"): (_catalog, _CATALOG_FLAG),
+    ("models", "providers"): (_providers, _POLICY_FLAG),
+    ("models", "fallback"): (_provider_setting, _POLICY_FLAG),
+    ("models", "pin"): (_provider_setting, _POLICY_FLAG),
     ("models", "show"): (_show_models, _POLICY_FLAG),
     ("models", "set"): (_set_models, _POLICY_FLAG),
     ("models", "status"): (_model_status, _USAGE_FLAG),

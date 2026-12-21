@@ -3664,3 +3664,77 @@ def test_a_time_past_what_utc_holds_is_refused_as_an_argument() -> None:
 
     with pytest.raises(argparse.ArgumentTypeError, match="with its offset"):
         instant("9999-12-31T23:59:59-01:00")
+
+
+def test_provider_preview_uses_the_gateways_order(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = {
+        "schema_version": 1,
+        "revision": 2,
+        "models": {"example/model": ["bedrock-role", "cayu"]},
+    }
+    cloud({("POST", "/v1/gateway/policies/preview-providers"): httpx.Response(200, json=plan)})
+    assert main(["cloud", "gateway", "models", "providers"]) == 0
+    assert "Bedrock, then Cayu" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "action", ["fallback", "on", "pin", "auto", "stale", "ignored-pin", "ignored-fallback"]
+)
+def test_provider_settings_preserve_the_other_controls_and_verify_the_write(
+    cloud, capsys: pytest.CaptureFixture[str], action: str
+) -> None:
+    rules = [{"provider": "openai", "enabled": False, "disabled_models": ["other/model"]}]
+    pin = {"agent_id": "my-agent", "model": "example/model", "provider": "openai"}
+    old = {"revision": 3, "rules": rules, "pins": [pin]}
+    new = {**old, "revision": 4}
+    switch = action in ("fallback", "on", "stale", "ignored-fallback")
+    if switch:
+        command = ["fallback", "openai", "on" if action == "on" else "off"]
+        if action == "on":
+            old["rules"] = [{**rules[0], "fallback_to_cayu": False}]
+        elif action != "ignored-fallback":
+            new["rules"] = [{**rules[0], "fallback_to_cayu": False}]
+    else:
+        command = [
+            "pin",
+            "--application",
+            "my-agent",
+            "--model",
+            "example/model",
+            "--provider",
+            "auto" if action == "auto" else "cayu",
+        ]
+        if action == "auto":
+            del new["pins"]
+        elif action != "ignored-pin":
+            new["pins"] = [{**pin, "provider": "cayu"}]
+    reads = iter([old, old if action == "stale" else new])
+
+    if switch:
+        endpoint = "set-fallback"
+        choice = {"provider": "openai", "fallback_to_cayu": action == "on"}
+    else:
+        endpoint = "set-pin"
+        choice = {**pin, "provider": None if action == "auto" else "cayu"}
+
+    def save(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content) == {"expected_revision": 3, **choice}
+        return httpx.Response(200, json=new)
+
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", "/v1/gateway/policies/providers"): lambda _: httpx.Response(
+                200, json=next(reads)
+            ),
+            ("POST", f"/v1/gateway/policies/{endpoint}"): save,
+        }
+    )
+    code, output = _run(["models", *command], capsys)
+    if action == "stale" or action.startswith("ignored-"):
+        assert code == 2 and "Could not confirm" in output["error"]["message"]
+    else:
+        assert code == 0, output
+        assert output["result"] == new

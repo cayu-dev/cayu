@@ -6,6 +6,7 @@ import hashlib
 import re
 from collections import Counter
 from decimal import ROUND_CEILING, Decimal, localcontext
+from fractions import Fraction
 from typing import Any, TypeGuard, cast
 
 from cayu.budgets.pricing import (
@@ -143,6 +144,87 @@ def _prices(
     return tuple(prices)
 
 
+def _planning_row(row: dict[str, Any]) -> dict[str, Any]:
+    """A grouped model has no single route price. Plan for any eligible Chat route.
+
+    Validate each provider before combining it. Preserve the original row for
+    discovery and use the receipt for actual spend. Missing cache rates cost
+    ordinary input on that provider.
+    """
+    if "provider_capabilities" not in row:
+        return row
+    providers = row.get("providers")
+    grouped = row["provider_capabilities"]
+    invalid = {"id": row["id"]}
+    if (
+        row.get("cayu") is not None
+        or type(grouped) is not dict
+        or type(providers) is not list
+        or not 2 <= len(providers) <= 256
+        or not all(_identity(name) for name in providers)
+        or len(set(providers)) != len(providers)
+        or set(providers) != grouped.keys()
+    ):
+        return invalid
+    chat: list[dict[str, Any]] = []
+    for name in sorted(providers):
+        item = grouped[name]
+        if type(item) is not dict or not _version(item):
+            return invalid
+        apis = item.get("wire_apis")
+        if type(apis) is not list or not apis or not all(type(a) is str for a in apis):
+            return invalid
+        if "chat_completions" in apis:
+            chat.append(item)
+    if not chat:
+        return invalid
+    metadata: dict[str, Any] = {"protocol": "chat_completions", "currency": "USD"}
+    for field in ("max_input_tokens", "max_output_tokens"):
+        limits = [_limit(item.get(field)) for item in chat]
+        if None not in limits:
+            metadata[field] = min(value for value in limits if value is not None)
+    for field in ("capability_id", "price_id"):
+        ids = [item.get(field) for item in chat]
+        if all(_identity(value) for value in ids):
+            metadata[field] = (
+                "providers-"
+                + hashlib.sha256("\n".join(str(value) for value in ids).encode()).hexdigest()
+            )
+    if all(_prices({**row, "cayu": item}, url=_LIMITS_SOURCE_URL) for item in chat):
+        metadata["components"] = _planning_components(chat)
+    return {**row, "cayu": metadata}
+
+
+def _planning_components(chat: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Only price tiers complete on every eligible route. Never splice two partial tiers."""
+    rates = [{part["dimension"]: part for part in item["components"]} for item in chat]
+    components = []
+
+    def add(dimension: str, *, missing: str | None = None) -> None:
+        if not any(dimension in rate for rate in rates):
+            return
+        options = [
+            rate[dimension] if dimension in rate else rate[missing]
+            for rate in rates
+            if dimension in rate or missing is not None
+        ]
+        highest = max(options, key=lambda part: Fraction(part["nano_usd"], part["per_units"]))
+        components.append({**highest, "dimension": dimension})
+
+    for prefix in ("", *(tier + "_" for tier in SERVICE_TIERS)):
+        input_key, output_key = prefix + "input_tokens", prefix + "output_tokens"
+        if not all(input_key in rate and output_key in rate for rate in rates):
+            continue
+        add(input_key)
+        add(output_key)
+        for cache in ("cached_input_tokens", "cache_write_tokens"):
+            add(prefix + cache, missing=input_key)
+        if not prefix:
+            add("cache_write_1h_tokens", missing=input_key)
+    add("reasoning_tokens")
+    return components
+
+
 def _checked_rows(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if len(models) > 256:
         raise ValueError("Gateway catalog exceeds its model bound.")
@@ -152,7 +234,7 @@ def _checked_rows(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not _identity(model) or model in seen:
             raise ValueError("Gateway catalog has invalid or duplicate model identities.")
         seen.add(model)
-    return models
+    return [_planning_row(row) for row in models]
 
 
 def catalog_price_book(

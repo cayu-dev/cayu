@@ -312,6 +312,18 @@ def test_the_organization_variable_alone_never_moves_an_agent(
     "command",
     [
         ["env", "set", "LOG_LEVEL=debug", "--application", _AGENT],
+        [
+            "gateway",
+            "models",
+            "pin",
+            "--application",
+            _AGENT,
+            "--model",
+            "example/model",
+            "--provider",
+            "cayu",
+            "--json",
+        ],
         ["env", "unset", "LOG_LEVEL", "--application", _AGENT],
         ["rollback", "dep_earlier", "--application", _AGENT],
         ["schedule", "run", "nightly", "--application", _AGENT],
@@ -369,6 +381,29 @@ def test_a_change_to_the_agent_from_another_organization_is_refused(
     assert output["error"]["category"] == "agent_organization_mismatch"
     assert cloud.changes() == []
     assert err.startswith("cayu cloud: acting in Organization Cayu Demo (org_demo)")
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        ["fallback", "openai", "on"],
+        ["pin", "--application", _AGENT, "--model", "example/model", "--provider", "cayu"],
+    ],
+)
+def test_gateway_provider_edits_refuse_an_explicit_organization_mismatch(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    setting: list[str],
+) -> None:
+    cloud = _use(monkeypatch, _Cloud("org_demo"))
+    code, output, _ = _cloud(
+        capsys, tmp_path, "gateway", "models", *setting, "--organization", "org_acme", "--json"
+    )
+    assert code == 2
+    assert output["error"]["category"] == "organization_mismatch"
+    assert cloud.changes() == []
 
 
 def test_a_change_says_where_it_acts_and_records_nothing(
