@@ -6841,6 +6841,7 @@ class SessionEngine(BeforeStopPolicies):
 
             async def finalize_cancelled_session() -> None:
                 nonlocal terminal_event
+                await materialize_deferred_messages_after_failure()
                 terminal_event = await finalize_abandoned_run(
                     deadline_expired,
                     interaction_transition_failures=interaction_transition_failures,
