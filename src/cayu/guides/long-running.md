@@ -42,9 +42,9 @@ and `cayu guide tool-effects`.
 
 ## Approval without a model turn
 
-When workflow code already knows the exact call, use `app.propose_tool_call(...)`
+When your workflow already knows the exact call, use `app.propose_tool_call(...)`
 to ask for approval. No model is called, so the text can't drift. The agent's
-policy decides as for a model-raised call (guards apply, including to an
+tool policy decides as for a model-raised call (guards apply, including to an
 approver's edits), and the pause is an ordinary approval: the Pending page or
 `app.resolve_tool_approval(...)` settles it, a restarted worker resumes it, and
 `ToolCallProposalOutcome.from_events(...)` reads where it stands. Pass
@@ -74,7 +74,8 @@ which is refused if a person answered first. It then reads `closed` with that `r
 and `closed_by`, so a withdrawal is not mistaken for a person's `denied` or for a lost
 worker's `unsettled`. After a deploy that changed the tool, a call can still wait while
 approving it would fail: `approval_refusal` then says why. Close it and propose it again
-under an ID derived from the first one:
+under an ID derived from the first one. `current_proposal` handles retries with a
+callback that accepts a session ID:
 
 ```python
 from cayu.approvals import ResolutionActor, ToolCallProposalStatus

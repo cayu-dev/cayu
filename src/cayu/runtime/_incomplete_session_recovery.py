@@ -184,6 +184,7 @@ from cayu.runtime._session_finalization import (
 )
 from cayu.runtime._session_task_lifecycle import SessionTaskLifecycle
 from cayu.runtime._structured_output_tool_round import has_recoverable_structured_output_round
+from cayu.runtime._terminal_event_publication import _bind_terminal_event_to_run_operation
 from cayu.runtime._terminal_evidence_finalization import (
     _RECOVERY_RESUMABLE_SESSION_STATUSES,
     TerminalEvidenceFinalization,
@@ -274,6 +275,7 @@ from cayu.sessions._terminal_evidence import (
     _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
     _INTERRUPTION_TYPE_TOOL_APPROVAL_REQUIRED,
     _INTERRUPTION_TYPE_USER_INPUT_REQUIRED,
+    _session_run_operation_from_checkpoint,
 )
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.event_queries import EventOrder, EventQuery
@@ -4804,7 +4806,19 @@ class IncompleteSessionRecovery:
                     },
                 )
             )
+            run_operation = _session_run_operation_from_checkpoint(checkpoint)
+            if run_operation is not None:
+                interrupted_event = _bind_terminal_event_to_run_operation(
+                    interrupted_event, run_operation, expected_run_epoch=session.run_epoch
+                )
             persisted_interrupted = await self._event_writer.persist_exact_replay(interrupted_event)
+            if run_operation is not None:
+                await self.terminal_finalization.clear_run_operation(
+                    session_id=session.id,
+                    operation=run_operation,
+                    required_claim_id=claim_id,
+                    terminal_evidence_durable=True,
+                )
             [interrupted_event] = await self._event_writer.fan_out_persisted(
                 [persisted_interrupted]
             )

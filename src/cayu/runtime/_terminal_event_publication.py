@@ -73,6 +73,7 @@ from cayu.sessions._terminal_evidence import (
     _checkpoint_after_session_run_operation_cleanup,
     _event_with_session_run_operation,
     _session_run_operation_from_checkpoint,
+    _SessionRunOperation,
 )
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.records import (
@@ -346,6 +347,19 @@ def _terminal_runtime_hook_outcome_matches(
     return all(outcome.payload.get(key) == value for key, value in started.payload.items())
 
 
+def _bind_terminal_event_to_run_operation(
+    event: Event,
+    run_operation: _SessionRunOperation,
+    *,
+    expected_run_epoch: int,
+) -> Event:
+    if run_operation.run_epoch != expected_run_epoch:
+        raise RuntimeError(
+            "Terminal event session run operation does not match the active run epoch."
+        )
+    return _event_with_session_run_operation(event, run_operation)
+
+
 class TerminalEventPublication:
     """Publish and replay terminal events with exactly-once runtime hooks."""
 
@@ -385,11 +399,9 @@ class TerminalEventPublication:
             }:
                 raise RuntimeError("Terminal event cannot adopt an unrelated released run epoch.")
             expected_run_epoch = expected_run_operation_epoch
-        if run_operation.run_epoch != expected_run_epoch:
-            raise RuntimeError(
-                "Terminal event session run operation does not match the active run epoch."
-            )
-        return _event_with_session_run_operation(event, run_operation)
+        return _bind_terminal_event_to_run_operation(
+            event, run_operation, expected_run_epoch=expected_run_epoch
+        )
 
     async def clear_run_operation(
         self,
