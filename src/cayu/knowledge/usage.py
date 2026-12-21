@@ -109,15 +109,22 @@ class UnreportedKnowledgeReads:
 
     def __init__(self) -> None:
         self.reached = False
+        self.recorded = False
 
     def reach(self) -> None:
         self.reached = True
 
     async def record(self, store: object) -> None:
+        """Record the mark, once per call: a child the call started before it ended may
+        already have recorded it (``record_knowledge_reads_before_delegating``)."""
+
         observer = _LOOKUP_OBSERVER.get()
-        payload = None if observer is None else await self.payload(store)
-        if observer is not None and payload is not None:
+        if self.recorded or observer is None:
+            return
+        payload = await self.payload(store)
+        if payload is not None:
             await observer(payload)
+            self.recorded = True
 
     async def payload(self, store: object) -> dict[str, object] | None:
         """The mark's ``knowledge.lookup`` payload, or ``None`` when the store wasn't taken."""
@@ -126,6 +133,32 @@ class UnreportedKnowledgeReads:
             return None
         store_id = await knowledge_store_identity(store)
         return knowledge_lookup_payload(None, (), None, unreported=True, store_id=store_id)
+
+
+_CALL_READS: ContextVar[tuple[UnreportedKnowledgeReads, object] | None] = ContextVar(
+    "cayu_knowledge_call_reads", default=None
+)
+
+
+@contextmanager
+def knowledge_reads_scope(reads: UnreportedKnowledgeReads, store: object) -> Iterator[None]:
+    """Bind the running tool call's reads, for a child session it starts."""
+    token = _CALL_READS.set((reads, store))
+    try:
+        yield
+    finally:
+        _CALL_READS.reset(token)
+
+
+async def record_knowledge_reads_before_delegating() -> None:
+    """Record the running call's mark now, if it took the store, before a child session it
+    starts begins. A child's knowledge record counts its parent's lookups numbered before
+    the child's first event, so a read the call made before delegating, and maybe put into
+    the child's prompt, has to be recorded by then. Nothing outside a tool call."""
+
+    bound = _CALL_READS.get()
+    if bound is not None:
+        await bound[0].record(bound[1])
 
 
 async def knowledge_store_identity(store: object) -> str | None:

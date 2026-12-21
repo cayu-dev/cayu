@@ -17,8 +17,14 @@ without inferring it from records made for something else.
   it then), so its revisions can't be checked against a store;
 - ``revision_unnamed``: a lookup recorded before lookups named revisions returned entries,
   and nothing says which revision;
-- ``inherited``: the session is a fork or a child, so it may rest on what its source or
-  parent was shown, which this record doesn't hold.
+- ``inherited``: the session is a fork or a child whose parent is gone (deleted, or the
+  links loop), so what the parent was shown can't be read.
+
+A fork or a child rests on what its parent was shown before the child began, and on what
+the parent's parent was shown before the parent began, up the line. Those revisions are
+in the record too, each naming the session it was first shown in (``session_id``). A fork
+made at an earlier point of its source's transcript holds what the source was shown up to
+the fork's creation, which can be more than the copied transcript held.
 
 An environment without a knowledge store gets no record and no read.
 """
@@ -56,6 +62,8 @@ class KnowledgeReliedOn(BaseModel):
     #: The store's identity, or ``None`` when the lookup named none.
     store_id: str | None
     shown_as: tuple[KnowledgeShownAs, ...]
+    #: The session it was first shown in: this one, or a parent it rests on.
+    session_id: str
 
 
 class KnowledgeReliance(BaseModel):
@@ -76,64 +84,147 @@ class KnowledgeReliance(BaseModel):
 async def knowledge_reliance(
     sessions: Any,
     *,
-    session_id: str,
+    session: Any,
     approval_id: str,
     tool_call_id: str,
-    inherited: bool,
 ) -> KnowledgeReliance:
-    """The record for a call about to wait, from the session's lookups so far."""
+    """The record for a call of ``session`` about to wait: its own lookups so far and, for
+    a fork or a child, its parent's up to the child's creation, and so on up the line.
 
-    by_revision: dict[tuple[str | None, str, int], dict[KnowledgeShownAs, None]] = {}
-    gaps: dict[KnowledgeRelianceGap, None] = {}
-    if inherited:
-        gaps["inherited"] = None
+    A child's creation is its first event. Events are numbered in one sequence across a
+    store, so a parent's lookup numbered before it was recorded before the child existed.
+    """
+
+    collected = _Collected()
+    current, before = session, None
+    seen: set[str] = set()
     through: int | None = None
-    query = EventQuery(session_id=session_id, event_type=EventType.KNOWLEDGE_LOOKUP)
     while True:
-        page = await sessions.query_events(query)
-        for record in page:
-            through = record.sequence
-            payload = record.event.payload
-            if payload.get("unreported") is True:
-                gaps["unreported_read"] = None
-            items = knowledge_lookup_shown_items(payload)
-            if not items:
-                if "shown_ids" not in payload and payload.get("entry_ids"):
-                    # Recorded before lookups named revisions: something was read, and
-                    # nothing says which revision.
-                    gaps["revision_unnamed"] = None
-                continue
-            store_id = payload.get("store_id")
-            if type(store_id) is not str:
-                store_id = None
-                gaps["store_unnamed"] = None
-            for entry_id, revision, shown_as in items:
-                # A malformed item names no revision, as for outcomes.
-                if (
-                    type(entry_id) is not str
-                    or type(revision) is not int
-                    or revision < 1
-                    or shown_as not in KNOWLEDGE_SHOWN_AS
-                ):
-                    continue
-                way = cast("KnowledgeShownAs", shown_as)
-                by_revision.setdefault((store_id, entry_id, revision), {})[way] = None
-        if len(page) < query.limit:
+        seen.add(current.id)
+        last = await collected.read(sessions, current.id, before)
+        if current is session:
+            through = last
+        parent_id = current.parent_session_id or _agent_run_parent(current)
+        if parent_id is None:
+            if _detached(current) or _agent_run(current):
+                # It had a parent, now deleted: what the parent was shown can't be read.
+                collected.gaps["inherited"] = None
             break
-        query = query.model_copy(update={"after_sequence": page[-1].sequence})
+        first = await sessions.query_events(EventQuery(session_id=current.id, limit=1))
+        parent = None if parent_id in seen else await sessions.load(parent_id)
+        if parent is None or not first:
+            # The parent is gone, or nothing says when the child began.
+            collected.gaps["inherited"] = None
+            break
+        current, before = parent, first[0].sequence
     return KnowledgeReliance(
         approval_id=approval_id,
         tool_call_id=tool_call_id,
         revisions=tuple(
             KnowledgeReliedOn(
-                entry_id=entry_id, revision=revision, store_id=store_id, shown_as=tuple(ways)
+                entry_id=entry_id,
+                revision=revision,
+                store_id=store_id,
+                shown_as=tuple(ways),
+                session_id=collected.shown_in[(store_id, entry_id, revision)],
             )
-            for (store_id, entry_id, revision), ways in by_revision.items()
+            for (store_id, entry_id, revision), ways in collected.ways.items()
         ),
-        complete=not gaps,
-        incomplete_because=tuple(gaps),
+        complete=not collected.gaps,
+        incomplete_because=tuple(collected.gaps),
         through_sequence=through,
     )
+
+
+def _agent_run(session: Any) -> bool:
+    """Whether ``session`` is an agent a tool ran (``ToolContext.agents``)."""
+
+    from cayu.tools.agent_runs import AGENT_RUN_SESSION_PREFIX
+
+    return str(getattr(session, "id", "")).startswith(AGENT_RUN_SESSION_PREFIX)
+
+
+def _agent_run_parent(session: Any) -> str | None:
+    """The session whose tool ran ``session`` as an agent, as the run's metadata names it.
+    The run isn't a child session, but the tool that started it wrote its prompt, so it
+    rests on what that session was shown before it began. ``None`` for any other session,
+    or when the metadata no longer names it, which the walk counts as a lost parent."""
+
+    if not _agent_run(session):
+        return None
+    run = (getattr(session, "metadata", None) or {}).get("tool_agent_run")
+    parent = run.get("parent_session_id") if isinstance(run, dict) else None
+    return parent if type(parent) is str and parent != session.id else None
+
+
+def _detached(session: Any) -> bool:
+    """Whether ``session`` was made with a parent that has since been deleted, which leaves
+    its ``parent_session_id`` empty; its run lineage still says it isn't a root. A session
+    made before run lineage was recorded can't be told apart from a root."""
+
+    from cayu.sessions._run_identity import validated_run_lineage_metadata
+
+    try:
+        lineage = validated_run_lineage_metadata(getattr(session, "metadata", None) or {})
+    except ValueError:
+        return True
+    return lineage is not None and not lineage["is_root"]
+
+
+class _Collected:
+    """The revisions read so far, how each was shown and where first, and the gaps."""
+
+    def __init__(self) -> None:
+        self.ways: dict[tuple[str | None, str, int], dict[KnowledgeShownAs, None]] = {}
+        self.shown_in: dict[tuple[str | None, str, int], str] = {}
+        self.gaps: dict[KnowledgeRelianceGap, None] = {}
+
+    async def read(self, sessions: Any, session_id: str, before: int | None) -> int | None:
+        """Add ``session_id``'s lookups numbered before ``before``; the newest read."""
+
+        last: int | None = None
+        query = EventQuery(
+            session_id=session_id,
+            event_type=EventType.KNOWLEDGE_LOOKUP,
+            before_sequence=before,
+        )
+        while True:
+            page = await sessions.query_events(query)
+            for record in page:
+                last = record.sequence
+                self._add(session_id, record.event.payload)
+            if len(page) < query.limit:
+                return last
+            query = query.model_copy(update={"after_sequence": page[-1].sequence})
+
+    def _add(self, session_id: str, payload: Mapping[str, Any]) -> None:
+        if payload.get("unreported") is True:
+            self.gaps["unreported_read"] = None
+        items = knowledge_lookup_shown_items(payload)
+        if not items:
+            if "shown_ids" not in payload and payload.get("entry_ids"):
+                # Recorded before lookups named revisions: something was read, and nothing
+                # says which revision.
+                self.gaps["revision_unnamed"] = None
+            return
+        store_id = payload.get("store_id")
+        if type(store_id) is not str:
+            store_id = None
+            self.gaps["store_unnamed"] = None
+        for entry_id, revision, shown_as in items:
+            # A malformed item names no revision, as for outcomes.
+            if (
+                type(entry_id) is not str
+                or type(revision) is not int
+                or revision < 1
+                or shown_as not in KNOWLEDGE_SHOWN_AS
+            ):
+                continue
+            key = (store_id, entry_id, revision)
+            self.ways.setdefault(key, {})[cast("KnowledgeShownAs", shown_as)] = None
+            # Read from the session up its line, each ancestor's lookups before the one
+            # below it began: the last session read is the first that was shown it.
+            self.shown_in[key] = session_id
 
 
 def knowledge_reliance_from_checkpoint(

@@ -1472,10 +1472,9 @@ class ToolInvocationAdmission:
             else (
                 await knowledge_reliance(
                     self._session_store,
-                    session_id=session.id,
+                    session=session,
                     approval_id=approval.approval_id,
                     tool_call_id=approval.tool_call_id,
-                    inherited=session.parent_session_id is not None,
                 )
             ).model_dump(mode="json")
         )

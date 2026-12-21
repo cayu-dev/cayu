@@ -8,6 +8,7 @@ remain with their callers; low-level execution remains independently usable.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from copy import deepcopy
 from dataclasses import replace
@@ -55,7 +56,11 @@ from cayu.knowledge.checks import (
     knowledge_reader_scope,
 )
 from cayu.knowledge.outcomes import _knowledge_session_scope, _KnowledgeSessionReads
-from cayu.knowledge.usage import UnreportedKnowledgeReads, knowledge_lookup_scope
+from cayu.knowledge.usage import (
+    UnreportedKnowledgeReads,
+    knowledge_lookup_scope,
+    knowledge_reads_scope,
+)
 from cayu.mcp.tools import McpToolAdapter
 from cayu.notices import NoticeStore
 from cayu.runners._cleanup import (
@@ -2219,14 +2224,19 @@ class ToolInvocation:
                 close_workspace_mutation_window if workspace_window_id is not None else None
             ),
         )
+        call_reads = None
         if tool_context.reported_knowledge_store() is not None:
             # ``_run_tool`` records, once the body has ended, whether it took the store
             # without recording what it showed (``ToolContext.reported_knowledge_store``).
-            tool_context._bind_runtime_knowledge_reads(UnreportedKnowledgeReads())
+            call_reads = UnreportedKnowledgeReads()
+            tool_context._bind_runtime_knowledge_reads(call_reads)
         dispatch_completed = False
         try:
             with (
                 knowledge_lookup_scope(observe_knowledge_lookup),
+                contextlib.nullcontext()
+                if call_reads is None
+                else knowledge_reads_scope(call_reads, tool_context.reported_knowledge_store()),
                 _knowledge_session_scope(
                     _KnowledgeSessionReads(
                         self._session_store, session.id, effective_tool_call.name

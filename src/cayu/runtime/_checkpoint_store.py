@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast, overload
 
+from cayu.knowledge.usage import record_knowledge_reads_before_delegating
 from cayu.sessions import _checkpoint_publication as checkpoint_publication
 from cayu.sessions import _checkpoint_transforms as checkpoint_transforms
 from cayu.sessions import _page_reads as page_reads
@@ -233,6 +234,10 @@ class _RuntimeCheckpointSessionStore:
         result_checkpoint_transform: CheckpointTransform | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
     ) -> Session:
+        # A tool call starting a session (a child, or an agent it runs) records its
+        # unreported read first, so that session's knowledge record, cut at its first
+        # event, counts it. Nothing happens outside a tool call.
+        await record_knowledge_reads_before_delegating()
         versioned_result_transform = None
         if result_checkpoint_transform is not None:
 

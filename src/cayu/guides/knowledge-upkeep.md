@@ -542,14 +542,19 @@ says why:
   policy) is watched the same way, so no policy needs a declaration.
 - `store_unnamed`: a lookup named no store, so its revisions can't be checked.
 - `revision_unnamed`: a lookup recorded before lookups named revisions returned entries.
-- `inherited`: the session is a fork or a child and may rest on what its source or parent
-  was shown.
+- `inherited`: the session is a fork or a child whose parent is gone, so what the parent
+  was shown can't be read.
+
+A fork or a child rests on what its parent was shown before the child began (the parent's
+lookups numbered before the child's first event), and so on up the line, so those
+revisions are in its record too, each naming the session it was shown in. A fork made at
+an earlier point of its source's transcript holds what the source was shown up to the
+fork's creation, which can be more than the copied transcript held.
 
 An environment without a knowledge store gets no record.
 
-Not built yet: following a fork's source or a child's parent into the record, showing the
-record on the Inbox card and in `cayu inbox show`, and checking it when an approved call
-runs.
+Not built yet: showing the record on the Inbox card and in `cayu inbox show`, and checking
+it when an approved call runs.
 
 ## Defaults and the option that changes each
 
