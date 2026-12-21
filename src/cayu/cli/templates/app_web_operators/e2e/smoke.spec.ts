@@ -38,3 +38,13 @@ test("every area in the navigation opens without an error", async ({ page, reque
   }
   expect(failures).toEqual([]);
 });
+
+test("the Task runs page shows the Agent's schedules", async ({ page }) => {
+  await page.goto("/task-runs");
+  const schedules = page.getByRole("region", { name: "Schedules" });
+  await expect(schedules).toBeVisible();
+  await page.waitForLoadState("networkidle");
+  // Its task series, or that it keeps none yet: never a failed read.
+  await expect(schedules.getByText(/No task series|\d+ series/).first()).toBeVisible();
+  await expect(schedules.getByText("Couldn't load the task series.")).toHaveCount(0);
+});

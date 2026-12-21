@@ -357,6 +357,11 @@ await run_task_worker(
   task reads are scoped to labels is refused, since a series spans every task it
   queues. An Agent whose Cayu predates these routes answers with an error that points
   to `cayu task list --metadata cayu_series_id=ID`.
+- The web app `cayu new` writes for an Agent's operators shows the stored series on
+  its Task runs page, from `GET /app/task-series` in the project's generated routes:
+  each series' timetable, whether it is paused, its next occurrence with its task, and
+  its last run followed through its retries with how it ended. A role that may change
+  things pauses and resumes a series there.
 - Storage revision 161 adds the `cayu_task_series` table. It is breaking: an older
   worker could end an occurrence without queueing the next one, so stop older
   workers and run `cayu storage migrate --acknowledge-breaking 161` before starting

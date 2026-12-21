@@ -412,6 +412,8 @@ further missed ones instead of each.
 `show`, `pause`, `resume` and `delete` manage series from the command line. Each
 occurrence's metadata names its series (`task_occurrence(task)` reads it), so
 `cayu task list --metadata cayu_series_id=weekly-report` lists the runs.
+The web app's Task runs page lists the stored series with their next and last
+runs, and pauses and resumes them for `admin` and `developer`.
 
 The task store records each run's status and result and the next one queued. Do
 not keep a "last ran at" or run-history table of your own. Deep guide:

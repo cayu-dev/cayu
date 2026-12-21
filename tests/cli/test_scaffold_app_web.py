@@ -135,10 +135,15 @@ def test_the_operator_app_is_the_generic_app_with_the_operators_layer() -> None:
     from_layer = {
         path for path, source in composed.items() if Path(str(source)).is_relative_to(layer)
     }
-    # The layer replaces only the area registry, and adds Task runs and its smoke test. The
-    # smoke test's package and Playwright configuration are the generic app's.
+    # The layer replaces only the area registry, and adds Task runs, the TaskSeries block it
+    # shows and its smoke test. The smoke test's package and Playwright configuration are the
+    # generic app's.
     assert from_layer & app.keys() == {"src/agent/index.tsx"}
-    assert {"src/agent/task-runs.tsx", "e2e/smoke.spec.ts"} <= from_layer
+    assert {
+        "src/agent/task-runs.tsx",
+        "src/blocks/task-series.tsx",
+        "e2e/smoke.spec.ts",
+    } <= from_layer
     assert {
         "e2e/package.json",
         "e2e/package-lock.json",
@@ -160,6 +165,12 @@ def test_the_operator_app_is_the_generic_app_with_the_operators_layer() -> None:
             path for path in files if path.startswith("web/")
         }
         assert '"name": "web",' in files["web/package.json"]
+        # Its operators read the Agent's task series, and a role that may change things
+        # pauses and resumes them.
+        series = files["integrations/http/generated/task_series.py"]
+        assert series.startswith('"""GENERATED.')
+        assert "may_change_dependency(person)" in series
+        assert "task_series_router(app, person=person)" in files["integrations/http/__init__.py"]
 
 
 def test_the_agent_presets_app_adds_conversations_through_cayus_api() -> None:

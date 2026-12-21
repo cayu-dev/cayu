@@ -30,11 +30,12 @@ owns it and may rewrite it) or `THE AGENT'S OWN.` (yours).
 | `web/src/main.tsx`, `web/src/app/` | The shell: browser routes, the area type, the layout with its navigation and profile menu, the status pages, and the requester for `/app`. Generated. |
 | `web/src/generated/`, `web/src/api/` | The Overview and Settings areas, the Knowledge area when the Agent has knowledge, and typed clients for the generated routes. Generated. |
 | `web/src/blocks/task-runs.tsx` | TaskRuns, a building block: the Agent's Cayu tasks, one row per run (`GET /app/task-runs`). |
+| `web/src/blocks/task-series.tsx` | TaskSeries, a building block of an app whose people are the Agent's operators: the task series its task store keeps, each with its timetable, whether it is paused, its next occurrence and its last run (`GET /app/task-series`), and pause and resume for a role that may change things. The Task runs page shows it. |
 | `web/src/agent/` | The Agent's own areas, and `index.tsx`, which lists them. Yours. |
 | `web/src/kit/shadcn/` | The component kit every page imports through `@kit`. Generated. |
 | `web/e2e/` | The smoke test: `cayu serve --dev` serves the app, and every area opens in a browser. Yours. |
 | `integrations/http/__init__.py` | The routes under `/app`. The Agent's own go on its `router`, behind the same sign-in. Yours. |
-| `integrations/http/generated/` | The routes the generated pages read: `/app/whoami`, `/app/settings`, `/app/overview`, `/app/task-runs` and `/app/inbox`, and `/app/knowledge` when the Agent has knowledge. Generated. |
+| `integrations/http/generated/` | The routes the generated pages read: `/app/whoami`, `/app/settings`, `/app/overview`, `/app/task-runs` and `/app/inbox`, `/app/task-series` when the Agent's people are its operators, and `/app/knowledge` when the Agent has knowledge. Generated. |
 
 The Overview's "Waiting for a person" and `/app/inbox` cover the whole application:
 what waits in the sessions of every agent it registers (an approval a specialist asks

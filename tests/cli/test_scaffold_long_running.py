@@ -76,9 +76,20 @@ def test_long_running_project_passes_its_own_tests_eval_and_check(tmp_path: Path
     assert "default_price_book" in (project / "policies/budgets.py").read_text()
     assert "RestartHarness" in (project / "tests/test_restart.py").read_text()
 
-    tests = _run(project, "-m", "pytest", "-q", "-p", "no:cacheprovider")
+    tests = _run(project, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider")
     assert tests.returncode == 0, tests.stdout + tests.stderr
-    assert "20 passed" in tests.stdout
+    # No test failed, skipped or errored (the exit status alone allows skips), and the web
+    # app's task series tests are among those that passed. Not a count of every test: each
+    # generated test added elsewhere would change it.
+    summary = tests.stdout.strip().splitlines()[-1]
+    assert " passed" in summary, summary
+    assert not any(word in summary for word in ("failed", "skipped", "error", "xfail")), summary
+    for name in (
+        "test_task_series_show_their_next_and_last_runs",
+        "test_a_changed_timetable_and_task_keep_the_last_run",
+        "test_a_role_that_may_change_things_pauses_and_resumes_a_series",
+    ):
+        assert f"PASSED tests/test_web_app.py::{name}" in tests.stdout, name
 
     evaluation = _run(project, "-m", "cayu", "eval", "run")
     assert evaluation.returncode == 0, evaluation.stdout + evaluation.stderr

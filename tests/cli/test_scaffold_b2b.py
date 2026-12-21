@@ -88,6 +88,9 @@ def test_the_app_is_built_with_the_membership_policy() -> None:
     assert "MembershipAccessPolicy(memberships())" in files["policies/access.py"]
     assert "PostgresMemberships(" in files["database/memberships.py"]
     assert "domain/sharing.py" not in files
+    # A task series spans every task it queues, so members, whose task reads are scoped to
+    # their organizations, get no series routes.
+    assert "integrations/http/generated/task_series.py" not in files
     for path, text in files.items():
         if path.endswith(".py") and not path.startswith("migrations/"):
             assert "class MembershipAccessPolicy" not in text, path

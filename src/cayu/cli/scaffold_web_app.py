@@ -23,7 +23,11 @@ from __future__ import annotations
 
 from cayu._operator_credentials import ENVIRONMENT_OPERATOR_AUTH_TARGET
 from cayu.cli import scaffold_app_knowledge
-from cayu.cli.scaffold_app_routes import app_route_files, cloud_application_slug
+from cayu.cli.scaffold_app_routes import (
+    app_route_files,
+    cloud_application_slug,
+    task_series_route_files,
+)
 from cayu.cli.scaffold_app_web import CONVERSATIONS, KNOWLEDGE, OPERATORS, web_app_files
 from cayu.cli.scaffold_plan import ORGANIZATIONS, WEB_APP, ApplicationPlan
 
@@ -40,6 +44,9 @@ dashboard at /cayu/. The web app at / (web/, [tool.cayu.serve] ui) calls only th
   Agent's web app reads (integrations/http/generated/), given who this Agent's people are
   (`person` below), its overview metrics (`overview_metrics.py`) and the settings it reads
   from its environment (`fixed_settings.py`).
+- /app/task-series: the task series the Agent's task store keeps, which its operators
+  read and a role that may change things pauses and resumes
+  (integrations/http/generated/task_series.py).
 - The Agent's own routes go on `router` below, behind the same sign-in.
 
 Its people are its operators, who sign in as they do to the Developer dashboard: under
@@ -61,6 +68,7 @@ from configuration.settings import configured_cloud_application
 from integrations.http.fixed_settings import fixed_settings
 from integrations.http.generated import Person, build_generated_router
 from integrations.http.generated.task_runs import operator_tasks
+from integrations.http.generated.task_series import router as task_series_router
 from integrations.http.overview_metrics import overview_metrics
 
 # The agent the web app starts conversations with.
@@ -97,6 +105,9 @@ def build_router(app: CayuApp, *, development: bool, auth: Any = None) -> APIRou
             read_tasks=operator_tasks,
         )
     )
+    # Operators see every task series too, and pause and resume them where their role may
+    # change things.
+    router.include_router(task_series_router(app, person=person))
 
     @router.get("/agent")
     async def agent(signed_in: Person = Depends(person)) -> dict[str, str]:
@@ -224,6 +235,8 @@ the person each test signs in as.
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -234,7 +247,13 @@ from cayu.server import serve_web_app
 from cayu.server.auth import AuthContext
 from cayu.server.proxy_identity import ControlPlaneRoles
 from cayu.sessions import InMemorySessionStore
-from cayu.tasks import InMemoryTaskStore, TaskCreate
+from cayu.tasks import (
+    InMemoryTaskStore,
+    TaskCreate,
+    TaskQuery,
+    TaskRecurrence,
+    TaskSeries,
+)
 from integrations.http import AGENT_NAME, build_router
 
 # The built web app, `[tool.cayu.serve] ui` in pyproject.toml.
@@ -284,7 +303,7 @@ def _client(
 
 def test_every_route_needs_a_signed_in_operator() -> None:
     with _client(_app(), auth=_signed_in("nobody")) as client:
-        for path in ("whoami", "settings", "overview", "task-runs"):
+        for path in ("whoami", "settings", "overview", "task-runs", "task-series"):
             assert client.get(f"/app/{path}").status_code == 401, path
 
 
@@ -347,6 +366,96 @@ def test_the_overview_settings_and_task_runs_answer() -> None:
         assert client.get("/app/agent").json() == {"name": AGENT_NAME}
 
 
+def _hourly(start: datetime) -> TaskSeries:
+    return TaskSeries(
+        series_id="digest.hourly",
+        recurrence=TaskRecurrence(every_seconds=3600, start_at=start),
+        task=TaskCreate(type="digest", title="Hourly digest"),
+    )
+
+
+def _finish(client: TestClient, app: CayuApp, task_type: str) -> str:
+    """Run one queued task of `task_type` to completion, as a worker would."""
+
+    store = app.task_store
+    claimed = client.portal.call(store.claim_task, "worker", TaskQuery(type=task_type))
+    client.portal.call(
+        partial(
+            store.complete_task,
+            claimed.id,
+            {"ok": True},
+            worker_id="worker",
+            claim_generation=claimed.claim_generation,
+        )
+    )
+    return claimed.id
+
+
+def test_task_series_show_their_next_and_last_runs() -> None:
+    app = _app()
+    store = app.task_store
+    start = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=5)
+    with _client(app, auth=_signed_in("member")) as client:
+        assert client.get("/app/task-series").json() == []
+        client.portal.call(store.save_task_series, _hourly(start))
+        (row,) = client.get("/app/task-series").json()
+        assert (row["id"], row["title"], row["every_seconds"], row["paused"]) == (
+            "digest.hourly",
+            "Hourly digest",
+            3600,
+            False,
+        )
+        assert row["next"]["status"] == "pending" and row["last"] is None
+        # The first occurrence runs and ends, and the store queues the next one.
+        ran = _finish(client, app, "digest")
+        (row,) = client.get("/app/task-series").json()
+        assert row["last"]["task_id"] == ran
+        assert row["last"]["outcome"] == "completed"
+        assert row["next"]["at"] == (start + timedelta(hours=1)).isoformat()
+        assert row["next"]["outcome"] is None
+
+
+def test_a_changed_timetable_and_task_keep_the_last_run() -> None:
+    app = _app()
+    start = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=5)
+    with _client(app, auth=_signed_in("member")) as client:
+        client.portal.call(app.task_store.save_task_series, _hourly(start))
+        ran = _finish(client, app, "digest")
+        (before,) = client.get("/app/task-series").json()
+        # Every half hour, as another task type: the occurrence queued for the old
+        # timetable is withdrawn, and the run that ended stays the last one.
+        changed = TaskSeries(
+            series_id="digest.hourly",
+            recurrence=TaskRecurrence(every_seconds=1800, start_at=start),
+            task=TaskCreate(type="digest-v2", title="Hourly digest"),
+        )
+        client.portal.call(
+            partial(app.task_store.save_task_series, changed, requeue=True)
+        )
+        (row,) = client.get("/app/task-series").json()
+        assert row["last"]["task_id"] == ran
+        assert row["last"]["outcome"] == "completed"
+        assert row["next"]["task_id"] != before["next"]["task_id"]
+        assert row["next"]["at"] == (start + timedelta(minutes=30)).isoformat()
+
+
+def test_a_role_that_may_change_things_pauses_and_resumes_a_series() -> None:
+    start = datetime.now(UTC).replace(microsecond=0)
+    app = _app()
+    with _client(app, auth=_signed_in("member")) as client:
+        client.portal.call(app.task_store.save_task_series, _hourly(start))
+        assert client.post("/app/task-series/digest.hourly/pause").status_code == 403
+    app = _app()
+    with _client(app, auth=_signed_in("developer")) as client:
+        client.portal.call(app.task_store.save_task_series, _hourly(start))
+        paused = client.post("/app/task-series/digest.hourly/pause")
+        assert paused.status_code == 200 and paused.json()["paused"] is True
+        assert client.get("/app/task-series").json()[0]["paused"] is True
+        resumed = client.post("/app/task-series/digest.hourly/resume")
+        assert resumed.json()["paused"] is False
+        assert client.post("/app/task-series/missing/pause").status_code == 404
+
+
 def test_the_web_app_is_served_at_the_root_with_only_its_built_files() -> None:
     with _client(_app(), auth=_signed_in("admin")) as client:
         page = client.get("/")
@@ -380,6 +489,7 @@ may rewrite it) or `THE AGENT'S OWN.` (yours).
 | `web/src/main.tsx`, `web/src/app/` | The shell: browser routes at `/`, the area pattern, the layout with its navigation and profile menu, the status pages, the API requester | Generated |
 | `web/src/api/`, `web/src/generated/` | Typed clients for the generated routes, and the Overview and Settings areas | Generated |
 | `web/src/blocks/task-runs.tsx` | TaskRuns: the Agent's Cayu tasks, one row per run (`GET /app/task-runs`) | A Cayu building block |
+| `web/src/blocks/task-series.tsx` | TaskSeries: the task series the Agent's task store keeps, with their next and last runs (`GET /app/task-series`), shown on Task runs | A Cayu building block |
 | `web/src/agent/` | This Agent's own areas (__OWN_AREAS__) and `index.tsx`, which lists its areas | The Agent's |
 | `web/src/kit/shadcn/` | The component kit: stock shadcn (Base UI, base-nova) and the parts built from it | Generated |
 | `web/e2e/` | The smoke test: `cayu serve --dev` serves the app, and every area opens in a browser | The Agent's |
@@ -488,6 +598,7 @@ def web_app_project_files(*, files: dict[str, str], plan: ApplicationPlan) -> di
         "integrations/http/__init__.py": (
             scaffold_app_knowledge.with_operator_knowledge(router) if knowledge else router
         ),
+        **task_series_route_files(),
         "integrations/http/fixed_settings.py": _FIXED_SETTINGS_PY,
         "integrations/http/overview_metrics.py": _OVERVIEW_METRICS_PY,
         "tests/test_web_app.py": _TEST_WEB_APP_PY,
