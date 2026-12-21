@@ -626,9 +626,18 @@ class ChatCompletionsProvider(ModelProvider):
             self._prompt_cache_key_default if prompt_cache_key is None else prompt_cache_key
         )
 
+    def _request_options(self, request: ModelRequest) -> dict[str, Any]:
+        """The options this provider sends ``request`` with.
+
+        A subclass that adds its own returns a copy here, never a changed request: the
+        runtime checks that the request it serialized is the one it built.
+        """
+
+        return request.options
+
     def request_footprint_options(self, request: ModelRequest) -> dict[str, Any]:
         effective_options = _effective_chat_completions_request_options(
-            request.options,
+            self._request_options(request),
             model=request.model,
             options_key=self.name,
         )
@@ -637,7 +646,7 @@ class ChatCompletionsProvider(ModelProvider):
 
     def request_fingerprint_options(self, request: ModelRequest) -> dict[str, Any]:
         effective = _effective_chat_completions_request_options(
-            request.options,
+            self._request_options(request),
             model=request.model,
             options_key=self.name,
         )
@@ -679,6 +688,7 @@ class ChatCompletionsProvider(ModelProvider):
                 include_usage=self.stream_include_usage,
                 provider_state_target_sha256=provider_state_target_sha256,
                 prompt_cache_key=self.send_prompt_cache_key,
+                options=self._request_options(request),
             )
             from cayu.providers.base import record_peer_serialization
 
@@ -836,11 +846,14 @@ def build_chat_completions_payload(
     include_usage: bool = True,
     provider_state_target_sha256: str | None = None,
     prompt_cache_key: bool = False,
+    options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build one Chat Completions request body.
 
     With ``prompt_cache_key``, the request's ``cache_affinity_key`` is sent as
-    ``prompt_cache_key`` unless the caller's options already set one.
+    ``prompt_cache_key`` unless the caller's options already set one. ``options``
+    replaces the request's options when a provider adds its own (the default is
+    ``request.options``), so the request itself is sent as the caller built it.
     """
     if type(request) is not ModelRequest:
         raise TypeError("request must be a ModelRequest.")
@@ -857,12 +870,13 @@ def build_chat_completions_payload(
     )
     document_encoding = _validate_document_encoding(document_encoding)
 
+    request_options = request.options if options is None else options
     options = _effective_chat_completions_request_options(
-        request.options,
+        request_options,
         model=request.model,
         options_key=options_key,
     )
-    resolved_attachments = resolved_file_attachments_from_options(request.options)
+    resolved_attachments = resolved_file_attachments_from_options(request_options)
 
     messages: list[dict[str, Any]] = []
     # The leading system run is merged into one leading system message; later

@@ -349,12 +349,15 @@ class GatewayProvider(ChatCompletionsProvider):
 
         preflight_openai_native_structured_output_schema(json_schema)
 
-    def _gateway_request(self, request: ModelRequest) -> ModelRequest:
+    def _request_options(self, request: ModelRequest) -> dict[str, Any]:
+        """The request's options with the slot and native structured output in the
+        Gateway's own section, on a copy: the request stays the one the runtime built."""
+
         from cayu.providers.openai import _openai_structured_output_format
 
         output = _openai_structured_output_format(request.options)
         if output is None and request.model_slot is None:
-            return request
+            return request.options
         options = copy_json_value(request.options, "options")
         gateway = dict(options.get(self.name, {}))
         if output is not None:
@@ -376,20 +379,13 @@ class GatewayProvider(ChatCompletionsProvider):
                 "model_slot": request.model_slot,
             }
         options[self.name] = gateway
-        # model_copy retains the runtime's private peer serialization observer.
-        return request.model_copy(update={"options": options})
-
-    def request_footprint_options(self, request: ModelRequest) -> dict[str, Any]:
-        return super().request_footprint_options(self._gateway_request(request))
+        return options
 
     def _request_headers(self, request: ModelRequest, payload: Mapping[str, Any]) -> dict[str, str]:
         headers = super()._request_headers(request, payload)
         if request.step_key is not None:
             headers["Idempotency-Key"] = _gateway_idempotency_key(request.step_key, payload)
         return headers
-
-    def request_fingerprint_options(self, request: ModelRequest) -> dict[str, Any]:
-        return super().request_fingerprint_options(self._gateway_request(request))
 
     def _state_target_endpoint(self, endpoint: str) -> str:
         # The Gateway is one service reached at a deployment-specific URL, so
@@ -402,7 +398,7 @@ class GatewayProvider(ChatCompletionsProvider):
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
         keyed = request.step_key is not None
         started = False
-        events = super().stream(self._gateway_request(request))
+        events = super().stream(request)
         async with aclosing_provider_stream(events):
             async for event in events:
                 if event.type is ModelStreamEventType.ERROR:
