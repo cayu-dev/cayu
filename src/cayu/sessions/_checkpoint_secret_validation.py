@@ -258,6 +258,7 @@ _DURABLE_STRUCTURE_KEYS = (_DURABLE_STRUCTURE_STRING_FIELDS | _DURABLE_SHA256_ST
     "max_retry_elapsed_s",
     "max_steps",
     "max_steps_unbounded",
+    "max_web_search_calls",
     "on_limit",
     "finish_reserve_seconds",
     "finish_limit",

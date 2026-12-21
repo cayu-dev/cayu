@@ -5279,6 +5279,10 @@ export type BudgetLimit = {
  * BudgetReservation
  *
  * Conservative per-model-step reservation configured by the app.
+ *
+ * ``max_web_search_calls`` holds a provider's own hosted searches, at the price
+ * book's search price. A book without a search price for the model can't price
+ * such a reservation, so the step is refused.
  */
 export type BudgetReservation = {
     /**
@@ -5297,6 +5301,10 @@ export type BudgetReservation = {
      * Max Output Tokens
      */
     max_output_tokens: number;
+    /**
+     * Max Web Search Calls
+     */
+    max_web_search_calls?: number;
 };
 
 /**

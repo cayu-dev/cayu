@@ -10459,7 +10459,7 @@
       },
       "BudgetReservation": {
         "additionalProperties": false,
-        "description": "Conservative per-model-step reservation configured by the app.",
+        "description": "Conservative per-model-step reservation configured by the app.\n\n``max_web_search_calls`` holds a provider's own hosted searches, at the price\nbook's search price. A book without a search price for the model can't price\nsuch a reservation, so the step is refused.",
         "properties": {
           "max_cache_read_input_tokens": {
             "default": 0,
@@ -10485,6 +10485,13 @@
             "maximum": 9.223372036854776e+18,
             "minimum": 0.0,
             "title": "Max Output Tokens",
+            "type": "integer"
+          },
+          "max_web_search_calls": {
+            "default": 0,
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Max Web Search Calls",
             "type": "integer"
           }
         },

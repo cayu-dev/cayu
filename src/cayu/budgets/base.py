@@ -50,6 +50,7 @@ from cayu.budgets.billing import (
     copy_billing_identity,
 )
 from cayu.budgets.pricing import (
+    _CALLS_PER_THOUSAND,
     CostLineItem,
     ModelPrice,
     PriceBook,
@@ -1137,7 +1138,12 @@ class BudgetWindow(BaseModel):
 
 
 class BudgetReservation(BaseModel):
-    """Conservative per-model-step reservation configured by the app."""
+    """Conservative per-model-step reservation configured by the app.
+
+    ``max_web_search_calls`` holds a provider's own hosted searches, at the price
+    book's search price. A book without a search price for the model can't price
+    such a reservation, so the step is refused.
+    """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -1145,6 +1151,13 @@ class BudgetReservation(BaseModel):
     max_output_tokens: StrictInt = Field(ge=0, le=MAX_DURABLE_JSON_INTEGER)
     max_cache_read_input_tokens: StrictInt = Field(default=0, ge=0, le=MAX_DURABLE_JSON_INTEGER)
     max_cache_write_input_tokens: StrictInt = Field(default=0, ge=0, le=MAX_DURABLE_JSON_INTEGER)
+    # Left out when zero, so a limit without searches keeps its stored form and identity.
+    max_web_search_calls: StrictInt = Field(
+        default=0,
+        ge=0,
+        le=MAX_DURABLE_JSON_INTEGER,
+        exclude_if=lambda value: value == 0,
+    )
 
     @model_validator(mode="after")
     def validate_nonzero_reservation(self) -> BudgetReservation:
@@ -1153,9 +1166,10 @@ class BudgetReservation(BaseModel):
             + self.max_output_tokens
             + self.max_cache_read_input_tokens
             + self.max_cache_write_input_tokens
+            + self.max_web_search_calls
             <= 0
         ):
-            raise ValueError("Budget reservation must reserve at least one token.")
+            raise ValueError("Budget reservation must reserve at least one token or search.")
         return self
 
 
@@ -3164,6 +3178,7 @@ def copy_budget_reservation(reservation: BudgetReservation) -> BudgetReservation
         max_output_tokens=reservation.max_output_tokens,
         max_cache_read_input_tokens=reservation.max_cache_read_input_tokens,
         max_cache_write_input_tokens=reservation.max_cache_write_input_tokens,
+        max_web_search_calls=reservation.max_web_search_calls,
     )
 
 
@@ -4050,6 +4065,9 @@ def _budget_preflight_error(
         model=model,
         billing_identity_state=billing_identity_state,
         effective_at=effective_at,
+        web_search_calls=(
+            0 if limit.reservation is None else limit.reservation.max_web_search_calls
+        ),
     )
 
 
@@ -4061,6 +4079,7 @@ def _budget_pricing_preflight_error(
     model: str | None,
     billing_identity_state: BillingIdentityState,
     effective_at: datetime | None,
+    web_search_calls: int = 0,
 ) -> str | None:
     billing_identity = billing_identity_value(billing_identity_state)
     reference = (
@@ -4118,6 +4137,11 @@ def _budget_pricing_preflight_error(
                 "Budget cannot be verified because "
                 f"{provider_name}/{model} pricing currency {price.currency} "
                 f"does not match requested {currency}."
+            )
+        if web_search_calls and price.web_search_per_thousand is None:
+            return (
+                "Budget cannot be verified because "
+                f"{provider_name}/{model}: no hosted web-search price."
             )
     return None
 
@@ -4535,9 +4559,9 @@ def _budget_reservation_amount(
     effective_at: datetime,
     billing_identity: BillingIdentity | None = None,
 ) -> Decimal:
-    if limit.reservation is None:
-        raise ValueError("Budget limit does not define a reservation policy.")
     reservation = limit.reservation
+    if reservation is None:
+        raise ValueError("Budget limit does not define a reservation policy.")
     reserved_input_tokens = (
         reservation.max_input_tokens
         + reservation.max_cache_read_input_tokens
@@ -4590,6 +4614,7 @@ def _budget_reservation_amount(
             + _token_cost(reservation.max_output_tokens, price.output_per_million)
             + _token_cost(reservation.max_cache_read_input_tokens, cache_read_price)
             + _token_cost(reservation.max_cache_write_input_tokens, cache_write_price)
+            + _web_search_cost(reservation.max_web_search_calls, price.web_search_per_thousand)
         )
     return max(amounts)
 
@@ -4602,6 +4627,14 @@ def _budget_pricing_contexts(
     if billing_identity is None:
         return (None,)
     return billing_identity.pricing_contexts or (None,)
+
+
+def _web_search_cost(calls: int, price_per_thousand: Decimal | None) -> Decimal:
+    if not calls:
+        return Decimal("0")
+    if price_per_thousand is None:
+        raise ValueError("Budget reservation cannot price hosted web searches for this model.")
+    return Decimal(calls) * price_per_thousand / _CALLS_PER_THOUSAND
 
 
 def _token_cost(tokens: int, price_per_million: Decimal) -> Decimal:

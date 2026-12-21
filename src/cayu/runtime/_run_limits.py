@@ -6371,6 +6371,15 @@ def _budget_limit_preflight_error(
                 f"{effective_provider_name}/{effective_model} pricing currency {price.currency} "
                 f"does not match requested {limit.currency}."
             )
+        if (
+            limit.reservation is not None
+            and limit.reservation.max_web_search_calls
+            and price.web_search_per_thousand is None
+        ):
+            return (
+                "Estimated cost budget cannot be verified because "
+                f"{effective_provider_name}/{effective_model} has no hosted web-search price."
+            )
         return None
     check = budget_check_from_events(
         limit=limit,

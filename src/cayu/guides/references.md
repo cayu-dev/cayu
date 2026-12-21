@@ -449,6 +449,8 @@ BudgetLimit.usd(5, scope="causal", key=session_id,
 A call whose reservation would pass the cap is refused before dispatch with
 `budget.reservation_failed`. Size the reservation for the largest call; a call
 that uses more than it reserved is still charged in full.
+`max_web_search_calls` also holds that many of the provider's own hosted searches, at
+the book's search price; a model the book gives no search price is then refused.
 
 Resume: resuming with the same cap stops again without a provider call. The cap
 and its prices are part of the session's execution profile, so a raised cap
