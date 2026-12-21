@@ -555,14 +555,43 @@ autonomy_grant = "person"
 - `targets` are optional goals, not limits. Cost is a canonical decimal amount and
   currency, time is whole seconds, and human attention counts human-attention
   requests (approvals and questions) per verified completion.
-- `mutable_surfaces` lists the body paths a candidate may edit and whether it may
-  change the execution profile or the model used for each step. Nothing is
-  mutable by default.
+- `mutable_surfaces` requests a file scope. The `execution_profile` and
+  `model_per_step` switches are independent and default to false.
 - `approval_rules` says who approves each kind of change. Schema version 1 requires
   a person for all of them, which is also the default.
 - `sampled_review_rate_bps` (required) is the share of autonomously granted
   decisions a person still reviews, as an integer from 0 to 10000 basis points,
   so the document never holds a float.
+
+### Requesting an editing scope
+
+A project can opt in to editing its implementation, including new modules.
+The owner may reserve additional files or directories within it.
+
+```toml
+[mutable_surfaces]
+scope = "whole_agent"
+protected_paths = ["policy/approved.txt"]
+```
+
+For a smaller scope use `scope = "restricted"` and list one or more existing
+files or directories in `body_paths`. Omit `body_paths` for `whole_agent`.
+Both scopes accept `protected_paths`. Exclusions must exist. They take
+precedence even inside an editable directory. Replacing a parent of an
+excluded file is also forbidden.
+
+Without `scope`, only the original `body_paths` are editable and they cannot
+overlap protected paths. Omitted or empty roots grant no edits. Upgrade all
+readers before adding an explicit scope. Existing missions keep their sealed
+permissions. Use a fresh mission for a changed declaration.
+
+Run `cayu objectives validate --json` to inspect `editing_scope` before
+launch. After validation, `declaration.allows_body_path(path)` checks a
+project-relative filename against the declaration. Neither grants access.
+The host must check the actual checkout and proposed changes, seal evaluator
+inputs and operator exclusions, and independently enforce every mandatory
+control for the selected Agent and release before authorizing whole-Agent
+editing. File scope grants no access to credentials, spend or production.
 
 `project_objectives_fingerprint(objectives)` returns the `sha256:` content
 revision of the validated document in canonical JSON, the same content
@@ -604,15 +633,26 @@ Each part is usable on its own and exported from `cayu.evals`:
 
 The validator loads every corpus and benchmark package, requires evaluator-only
 and body paths to exist and each eval target's files to be inside the project,
-rejects a body path that overlaps a protected path (ignoring letter case, Unicode
-normalization and, as Windows does, trailing dots and spaces), rejects symbolic
-links inside body and protected directories, and requires each correctness-floor
+rejects a body path inside a protected path (ignoring letter case, Unicode
+normalization and trailing dots and spaces), rejects symbolic links and files
+with multiple hard links in either tree, and requires each correctness-floor
 suite to appear in a declared corpus or package.
 It also requires withheld files to exist, each held-out split to be a file, and
 each host scorer's module to be found inside the project, as for eval targets.
 It never imports project code, so when `eval_targets` are declared, floor suites
 missing from the static evals are assumed to come from those targets. Project
 paths may not contain symbolic links or leave the project.
+
+Explicit scopes reserve repository administration and local state
+(`.git`, `.github`, `.venv`, `venv`, `.tox`, `.nox`, `.cayu`, `.env`, `node_modules`). Local installations
+stay outside the candidate tree even under a nested web project. They must
+never be supplied to the evaluator. Explicit scopes also protect project-local
+Python sources reached through static imports from host scorers. The
+declaration lists these files in `evaluator_dependency_paths`. Use ordinary
+imports and declare data files separately. Static inspection cannot prove
+what arbitrary code loads. Run scoring with the sealed files and trusted
+dependencies in an isolated import environment, outside the candidate tree.
+Refuse launch when these boundaries cannot be verified.
 
 ```bash
 cayu objectives validate              # search upward from the working directory

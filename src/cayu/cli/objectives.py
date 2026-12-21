@@ -243,6 +243,15 @@ def _report(
             f"Valid improvement declaration {declaration.declaration_fingerprint}\n"
             f"Objectives {declaration.objectives_fingerprint} ({terminal_safe(declaration.config.objectives)})\n"
         )
+    surface = declaration.objectives.mutable_surfaces
+    if surface.scope:
+        roots = "project" if surface.scope == "whole_agent" else ", ".join(surface.body_paths)
+        report += (
+            f"Requested file scope {surface.scope} ({roots})\n"
+            f"Protected paths {', '.join(declaration.protected_paths)}\n"
+            "The host must authorize edits. File scope grants no model, execution profile, "
+            "credential, spend or production access.\n"
+        )
     if declaration.metrics:
         report += f"Metrics {declaration.metrics_fingerprint} ({terminal_safe(declaration.config.metrics or '')})\n"
         if checks:
@@ -328,6 +337,14 @@ def _readiness(
                 "invalid_improvement_declaration",
                 "The improvement declaration has problems.",
                 "Fix each problem listed, then run `cayu objectives validate` again.",
+            )
+        )
+    if declaration.objectives.mutable_surfaces.scope == "whole_agent":
+        missing.append(
+            _missing(
+                "host_verification_required",
+                "Local validation cannot authorize whole-Agent editing.",
+                "Have the host verify the project boundary and enforcement of every mandatory control for this release.",
             )
         )
     if not config.eval_targets:

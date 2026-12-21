@@ -118,6 +118,10 @@ def _path_key(value: str) -> str:
     return unicodedata.normalize("NFD", unicodedata.normalize("NFD", trimmed).casefold())
 
 
+def _has_ambiguous_suffix(path: str) -> bool:
+    return any(part.endswith((" ", ".")) for part in path.split("/"))
+
+
 def _unique_paths(values: tuple[str, ...], field_name: str) -> tuple[str, ...]:
     for value in values:
         _project_path(value, field_name)
@@ -243,21 +247,41 @@ class ObjectiveTargetsV1(_PortableModel):
 
 
 class MutableSurfacesV1(_PortableModel):
-    """What a candidate change may touch. Everything not listed stays fixed."""
+    """Requested file scope, independent of permission to change models or execution."""
 
+    scope: Literal["restricted", "whole_agent"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    protected_paths: tuple[StrictStr, ...] = Field(
+        default=(), max_length=_MAX_ENTRIES, exclude_if=lambda value: not value
+    )
     body_paths: tuple[StrictStr, ...] = Field(default=(), max_length=_MAX_ENTRIES)
     execution_profile: StrictBool = False
     model_per_step: StrictBool = False
 
-    @field_validator("body_paths", mode="before")
+    @field_validator("body_paths", "protected_paths", mode="before")
     @classmethod
     def validate_body_paths_order(cls, value: object, info) -> object:
         return _ordered_sequence_input(value, info.field_name)
 
-    @field_validator("body_paths")
+    @field_validator("body_paths", "protected_paths")
     @classmethod
     def validate_body_paths(cls, value: tuple[str, ...], info) -> tuple[str, ...]:
         return tuple(sorted(_unique_paths(value, info.field_name)))
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> MutableSurfacesV1:
+        if self.scope is not None and any(
+            _has_ambiguous_suffix(path) for path in (*self.body_paths, *self.protected_paths)
+        ):
+            raise ValueError("Scope paths must not contain ambiguous trailing dots or spaces.")
+        if self.scope == "whole_agent" and self.body_paths:
+            raise ValueError("whole_agent scope must omit body_paths.")
+        if self.scope == "restricted" and not self.body_paths:
+            raise ValueError("restricted scope requires at least one body path.")
+        if self.scope is None and self.protected_paths:
+            raise ValueError("protected_paths requires an explicit scope.")
+        return self
 
 
 ApprovalRequirement = Literal["person"]
@@ -573,11 +597,20 @@ class _ModuleResolution:
 
 
 def _resolve_module(
-    root: Path, target: str, *, lookups: set[Path] | None = None
+    root: Path,
+    target: str,
+    *,
+    lookups: set[Path] | None = None,
+    import_roots: tuple[Path, ...] | None = None,
+    packages: dict[Path, str] | None = None,
 ) -> _ModuleResolution:
     """Locate an import without running it. Keep its inputs even if lookup stops early."""
     names = target.partition(":")[0].split(".")
-    search = [str(root), str(root / "src"), *sys.path]
+    search = (
+        [str(root), str(root / "src"), *sys.path]
+        if import_roots is None
+        else [str(path) for path in import_roots]
+    )
     files: list[Path] = []
     for index, name in enumerate(names):
         # Record the search before asking for the winner. Even a successful
@@ -595,6 +628,9 @@ def _resolve_module(
             spec = None
         if spec is not None and spec.has_location and spec.origin is not None:
             files.append(Path(spec.origin))
+            if packages is not None:
+                stop = index if spec.submodule_search_locations is None else index + 1
+                packages[files[-1]] = ".".join(names[:stop])
         locations = spec.submodule_search_locations if spec is not None else None
         if spec is None or (locations is None and index + 1 < len(names)):
             if lookups is not None and index + 1 < len(names):
@@ -607,19 +643,6 @@ def _resolve_module(
             if not spec.has_location and index + 1 == len(names):
                 return _ModuleResolution(tuple(files), False)
     return _ModuleResolution(tuple(files), True)
-
-
-def _symbolic_links(root: Path, relative: str) -> Iterator[str]:
-    """Symbolic links anywhere inside a project directory, as project-relative paths."""
-
-    directory = root / relative
-    if directory.is_symlink() or not directory.is_dir():
-        return
-    for current, directories, files in os.walk(directory):
-        directories.sort()
-        for name in (*directories, *sorted(files)):
-            if (entry := Path(current) / name).is_symlink():
-                yield entry.relative_to(root).as_posix()
 
 
 def _benchmark_package_directory(root: Path, relative: str) -> str:
@@ -673,7 +696,10 @@ _INPUT_POINTERS = {
         "host_scorers.*.withheld[]": "private",
         "held_out.*.split": "private",
     },
-    "objectives": {"mutable_surfaces.body_paths[]": "mutable"},
+    "objectives": {
+        "mutable_surfaces.body_paths[]": "mutable",
+        "mutable_surfaces.protected_paths[]": "path",
+    },
     "metrics": {"metrics[].source.eval_target": "module"},
 }
 
@@ -740,8 +766,9 @@ class ProjectImprovementDeclaration:
     ``protected_paths`` are the project-relative paths that must stay outside every
     mutable surface: ``pyproject.toml``, objectives and metrics files, every declared corpus,
     benchmark package directory and evaluator-only path, and the module file of each
-    eval target and host scorer found in the checkout. Modules a target imports are
-    not traced. Withheld files and held-out splits lie under an evaluator-only path.
+    eval target and host scorer found in the checkout. Explicit scopes also reserve
+    operator paths, owner exclusions and local imports of host scorers. Withheld
+    files and held-out splits lie under an evaluator-only path.
     """
 
     root: Path
@@ -753,6 +780,31 @@ class ProjectImprovementDeclaration:
     protected_paths: tuple[str, ...]
     metrics: ProjectMetricsV1 | None = None
     metrics_fingerprint: str | None = None
+    evaluator_dependency_paths: tuple[str, ...] = ()
+
+    def allows_body_path(self, path: str) -> bool:
+        """Test a proposed file path against the declaration after checkout validation.
+
+        This is a lexical test. The host must verify the launch and the proposed
+        tree separately. A parent cannot replace a directory holding a denial.
+        """
+        try:
+            _project_path(path, "candidate path")
+        except ValueError:
+            return False
+        if _has_ambiguous_suffix(path):
+            return False
+        if any(_paths_overlap(path, other) for other in self.protected_paths):
+            return False
+        surface = self.objectives.mutable_surfaces
+        if surface.scope is not None:
+            from cayu.evals._improvement_scope import local_state
+
+            if local_state(path):
+                return False
+        return surface.scope == "whole_agent" or any(
+            _path_within(path, body) for body in surface.body_paths
+        )
 
 
 def _contained(root: Path, relative: str) -> Path:
@@ -826,9 +878,13 @@ class _ImprovementSource:
         lookups: set[Path] = set()
         modules: set[str] = set()
         validated: set[str] = set()
-        documents = [("improvement", self.improvement)]
+        explicit_scope = False
+        documents: list[tuple[str, Any]] = [("improvement", self.improvement)]
         while documents:
             scope, table = documents.pop()
+            if scope == "objectives":
+                surface = table.get("mutable_surfaces")
+                explicit_scope = isinstance(surface, dict) and "scope" in surface
             for kind, value in _pointers(scope, table):
                 if kind == "module":
                     try:
@@ -884,6 +940,17 @@ class _ImprovementSource:
                         relative_paths[rel] = True
                         continue
                 paths[path] = True
+        if explicit_scope:
+            # Follow scorer pointers even if other fields fail model validation.
+            from cayu.evals._improvement_scope import OPERATOR_PATHS, scorer_dependencies
+
+            denied = set(OPERATOR_PATHS)
+            scorers = _pointer_values(
+                self.improvement, ["host_scorers", "*", "entry_point"], "scorer"
+            )
+            scorer_dependencies(root, scorers, modules, denied)
+            for relative in denied:
+                relative_paths[relative] = True
         return _ReportInputs(paths, lookups, root=root, relative_paths=relative_paths)
 
     def load(self) -> ProjectImprovementDeclaration:
@@ -916,6 +983,16 @@ def _declaration(root: Path, pyproject: Path, improvement: object) -> ProjectImp
         objectives = load_project_objectives(objectives_path)
     except (OSError, ValueError) as exc:
         raise ProjectImprovementError(f"{config.objectives}: {exc}") from exc
+    dependencies: tuple[str, ...] = ()
+    surface = objectives.mutable_surfaces
+    if surface.scope is not None:
+        from cayu.evals._improvement_scope import OPERATOR_PATHS, scorer_dependencies
+
+        denied = {*protected, *OPERATOR_PATHS, *surface.protected_paths}
+        dependencies = scorer_dependencies(
+            root, (s.entry_point for s in config.host_scorers.values()), config.eval_targets, denied
+        )
+        protected = tuple(sorted(denied))
     metrics = None
     if config.metrics:
         try:
@@ -955,6 +1032,7 @@ def _declaration(root: Path, pyproject: Path, improvement: object) -> ProjectImp
             config, objectives_fingerprint, metrics_fingerprint
         ),
         protected_paths=protected,
+        evaluator_dependency_paths=dependencies,
         metrics=metrics,
         metrics_fingerprint=metrics_fingerprint,
     )
@@ -1016,6 +1094,12 @@ def _problem_path(path: str) -> str:
     return path.replace("\n", r"\x0a")
 
 
+def _body_conflict(declaration: ProjectImprovementDeclaration, body: str, protected: str) -> bool:
+    if declaration.objectives.mutable_surfaces.scope == "restricted":
+        return _path_within(_path_key(body), _path_key(protected))
+    return _paths_overlap(body, protected)
+
+
 def metric_project_diagnostics(
     declaration: ProjectImprovementDeclaration,
 ) -> tuple[MetricDiagnosticV1, ...]:
@@ -1024,7 +1108,7 @@ def metric_project_diagnostics(
     diagnostics = []
     for body in declaration.objectives.mutable_surfaces.body_paths:
         path = declaration.config.metrics
-        if path and _paths_overlap(body, path):
+        if path and _body_conflict(declaration, body, path):
             diagnostics.append(
                 MetricDiagnosticV1(
                     code="metric_path_overlap",
@@ -1044,8 +1128,8 @@ def validate_project_improvement(declaration: ProjectImprovementDeclaration) -> 
     evaluator-only paths, body paths and withheld files must exist, each held-out
     split must be a file, each eval target's and host scorer's module and enclosing
     packages must be found inside the project so they can be protected, body paths
-    must not overlap protected paths, no body or protected directory may contain a
-    symbolic link, and each correctness-floor suite must appear in a declared corpus
+    must not fall inside protected paths, no file may cross the boundary by a
+    symbolic or hard link, and each correctness-floor suite must appear in a declared corpus
     or package.
     Python ``eval_targets`` are never imported, so when any are declared, floor
     suites missing from the static evals are assumed to come from those targets.
@@ -1121,24 +1205,20 @@ def validate_project_improvement(declaration: ProjectImprovementDeclaration) -> 
                 )
     existing(_PYPROJECT, "project file")
     protected = declaration.protected_paths
-    body_paths = declaration.objectives.mutable_surfaces.body_paths
+    surface = declaration.objectives.mutable_surfaces
+    body_paths = surface.body_paths
+    for relative in surface.protected_paths:
+        existing(relative, "owner-protected path")
     for relative in body_paths:
         existing(relative, "body path")
         problems.extend(
             f"body path {_problem_path(relative)} overlaps protected path {_problem_path(other)}."
             for other in protected
-            if other != config.metrics and _paths_overlap(relative, other)
+            if other != config.metrics and _body_conflict(declaration, relative, other)
         )
-    # A link inside a body or protected directory would cross the boundary between
-    # what a candidate may change and what only the evaluator may see.
-    for label, relative in (
-        *(("body path", path) for path in body_paths),
-        *(("protected path", path) for path in protected),
-    ):
-        problems.extend(
-            f"{label} {_problem_path(relative)} contains a symbolic link at {_problem_path(link)}."
-            for link in _symbolic_links(root, relative)
-        )
+    from cayu.evals._improvement_scope import boundary_problems
+
+    problems.extend(boundary_problems(declaration))
     if not config.eval_targets:
         problems.extend(
             f"correctness floor suite {entry.suite_id} is not in any declared corpus or "
@@ -1172,6 +1252,19 @@ def project_improvement_document(
         "objectives_fingerprint": declaration.objectives_fingerprint,
         "declaration_fingerprint": declaration.declaration_fingerprint,
         "protected_paths": list(declaration.protected_paths),
+        **(
+            {
+                "editing_scope": {
+                    "requested": declaration.objectives.mutable_surfaces.scope,
+                    "body_paths": list(declaration.objectives.mutable_surfaces.body_paths),
+                    "protected_paths": list(declaration.protected_paths),
+                    "evaluator_dependency_paths": list(declaration.evaluator_dependency_paths),
+                    "requires_host_verification": True,
+                }
+            }
+            if declaration.objectives.mutable_surfaces.scope is not None
+            else {}
+        ),
         "problems": list(problems),
     }
 

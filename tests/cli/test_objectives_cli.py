@@ -263,3 +263,38 @@ def test_objectives_validate_reports_a_project_ready_for_missions(tmp_path: Path
     assert _readiness(root, capsys) == (0, {"ready_for_missions": True, "missing": []})
     assert main(["objectives", "validate", str(root)]) == 0
     assert "Ready for improvement missions on Cayu Cloud." in capsys.readouterr().out
+
+
+def test_explicit_scope_is_a_request_pending_host_authorization(tmp_path: Path, capsys) -> None:
+    root = tmp_path / "project"
+    shutil.copytree(_EXAMPLE, root)
+    goals = root / "cayu-objectives.toml"
+    goals.write_text(goals.read_text().replace('body_paths = ["prompts"]', 'scope = "whole_agent"'))
+    command = ["objectives", "validate", str(root)]
+    assert main(command) == 0
+    report = capsys.readouterr().out
+    assert "Requested file scope whole_agent (project)" in report
+    assert "The host must authorize edits" in report
+    assert main([*command, "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["editing_scope"]["requested"] == "whole_agent"
+    assert "evals/reference" in document["editing_scope"]["protected_paths"]
+    assert document["improvement_readiness"]["missing"][0]["code"] == "host_verification_required"
+    (root / "alias").hardlink_to(root / "evals/improvement.json")
+    assert main(command) == 2
+    assert "hard link at alias" in capsys.readouterr().out
+
+
+def test_scope_report_survives_an_unrelated_schema_error(tmp_path, capsys) -> None:
+    root = tmp_path / "project"
+    shutil.copytree(_EXAMPLE, root)
+    goals = root / "cayu-objectives.toml"
+    goals.write_text(
+        goals.read_text()
+        .replace('body_paths = ["prompts"]', 'scope = "whole_agent"')
+        .replace("sampled_review_rate_bps = 500", "sampled_review_rate_bps = 10001")
+    )
+    report = tmp_path / "report.json"
+    report.write_text("old")
+    assert main(["objectives", "validate", str(root), "--json", "--output", str(report)]) == 2
+    assert "sampled_review_rate_bps" in json.loads(report.read_text())["error"]["message"]

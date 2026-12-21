@@ -858,3 +858,181 @@ def test_objectives_path_errors_keep_the_exact_message(tmp_path, monkeypatch):
     resolve = Path.resolve
     monkeypatch.setattr(Path, "resolve", lambda self: tmp_path if self == path else resolve(self))
     check("cayu-objectives.toml: path is outside the project.")
+
+
+@pytest.mark.parametrize(
+    "surface",
+    [
+        'scope = "restricted"',
+        'scope = "whole_agent"\nbody_paths = ["prompts"]',
+        'scope = "all"',
+        'protected_paths = ["prompts"]',
+        'scope = "whole_agent"\nprotected_paths = ["../other"]',
+        'scope = "restricted"\nbody_paths = ["."]',
+    ],
+)
+def test_ambiguous_or_unbounded_scope_is_invalid(surface: str) -> None:
+    with pytest.raises(ValueError):
+        project_objectives_from_toml(_MINIMAL + "\n[mutable_surfaces]\n" + surface)
+
+
+@pytest.mark.parametrize("scope", ["whole_agent", "restricted"])
+def test_explicit_scope_reserves_the_scorer_import_graph_and_owner_exclusions(
+    tmp_path: Path, scope: str
+) -> None:
+    root = _scored_project(tmp_path)
+    surface = f'scope = "{scope}"\nprotected_paths = ["prompts/locked.md"]'
+    if scope == "restricted":
+        surface += '\nbody_paths = ["prompts"]'
+    _rewrite(root / "cayu-objectives.toml", 'body_paths = ["prompts"]', surface)
+    _rewrite(root / "cayu-objectives.toml", "execution_profile = true", "execution_profile = false")
+    _rewrite(root / "cayu-objectives.toml", "model_per_step = true", "model_per_step = false")
+    (root / "prompts/locked.md").write_text("fixed")
+    (root / "evals/answer_scorer.py").write_text("from prompts import verdict\n")
+    (root / "prompts/__init__.py").write_text("raise AssertionError('must never run')")
+    (root / "prompts/verdict.py").write_text("from .helpers import answer\n")
+    (root / "prompts/helpers.py").write_text("answer = 1\n")
+    declaration = load_project_improvement(root)
+    assert validate_project_improvement(declaration) == ()
+    assert declaration.evaluator_dependency_paths == (
+        "evals/answer_scorer.py",
+        "prompts/__init__.py",
+        "prompts/helpers.py",
+        "prompts/verdict.py",
+    )
+    assert declaration.allows_body_path("prompts/new.py")
+    assert declaration.allows_body_path("workflow/new.py") is (scope == "whole_agent")
+    assert not declaration.objectives.mutable_surfaces.execution_profile
+    assert not declaration.objectives.mutable_surfaces.model_per_step
+    for path in (
+        *declaration.evaluator_dependency_paths,
+        "prompts",
+        "prompts/LOCKED.md",
+        "prompts/helpers.py.",
+        "prompts/helpers/__init__.py",
+        "evals/questions.py",
+        "evals/reference/x",
+        "pyproject.toml",
+        ".github/workflows/build.yml",
+        "../outside",
+        "/absolute",
+        ".",
+    ):
+        assert not declaration.allows_body_path(path), path
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["import importlib\nimportlib.import_module('extra')", "from ... import helper", "bad syntax"],
+)
+def test_unverifiable_scorer_blocks_an_explicit_scope(tmp_path: Path, source: str) -> None:
+    root = _scored_project(tmp_path)
+    _rewrite(root / "cayu-objectives.toml", 'body_paths = ["prompts"]', 'scope = "whole_agent"')
+    (root / "evals/answer_scorer.py").write_text(source)
+    with pytest.raises(ProjectImprovementError, match="Cannot determine scorer imports"):
+        load_project_improvement(root)
+
+
+@pytest.mark.parametrize(
+    "protected",
+    ["pyproject.toml", "evals/reference/answer", "evals/improvement.json", "bench/cases"],
+)
+def test_validation_rejects_hard_links_across_the_boundary(tmp_path: Path, protected: str) -> None:
+    root = _project(tmp_path)
+    if protected.startswith("bench/"):
+        (root / "bench").mkdir()
+        _rewrite(root / "pyproject.toml", "corpora =", 'benchmark_packages = ["bench"]\ncorpora =')
+    (root / protected).touch()
+    try:
+        (root / "prompts/alias").hardlink_to(root / protected)
+    except OSError:
+        pytest.skip("hard links unavailable")
+    problems = validate_project_improvement(load_project_improvement(root))
+    assert "body path prompts contains a hard link at prompts/alias." in problems
+    assert any(f"hard link at {protected}." in problem for problem in problems)
+
+
+def test_legacy_scope_keeps_its_restricted_fingerprint_and_permissions() -> None:
+    declaration = load_project_improvement(_EXAMPLE)
+    assert declaration.declaration_fingerprint == _EXAMPLE_DECLARATION_FINGERPRINT
+    assert declaration.objectives.mutable_surfaces.scope is None
+    assert declaration.allows_body_path("prompts/system.md")
+    assert not declaration.allows_body_path("agent.py")
+    assert "editing_scope" not in project_improvement_document(declaration, ())
+
+
+def test_local_dependencies_are_outside_the_implementation(tmp_path: Path) -> None:
+    root = _project(tmp_path)
+    _rewrite(root / "cayu-objectives.toml", 'body_paths = ["prompts"]', 'scope = "whole_agent"')
+    links = root / "web/node_modules/.bin"
+    links.mkdir(parents=True)
+    (links / "builder").symlink_to("../builder/bin.js")
+    (root / ".venv").symlink_to(tmp_path / "env", target_is_directory=True)
+    (root / "venv/bin").mkdir(parents=True)
+    (root / "venv/bin/python").symlink_to("python3")
+    declaration = load_project_improvement(root)
+    assert validate_project_improvement(declaration) == ()
+    assert not declaration.allows_body_path("web/node_modules/pkg/index.js")
+    assert declaration.allows_body_path("web/src/main.ts")
+    (root / "web/source").symlink_to("node_modules")
+    assert any(
+        "symbolic link at web/source" in problem
+        for problem in validate_project_improvement(declaration)
+    )
+
+
+def test_scorer_on_python_path_protects_its_imports(tmp_path: Path, monkeypatch) -> None:
+    root = _scored_project(tmp_path)
+    _rewrite(root / "cayu-objectives.toml", 'body_paths = ["prompts"]', 'scope = "whole_agent"')
+    _rewrite(root / "pyproject.toml", "evals.answer_scorer:build_scorer", "grading:build_scorer")
+    lib = root / "lib"
+    lib.mkdir()
+    (lib / "grading.py").write_text("import verdict\nfrom grades.rule import check")
+    (lib / "verdict.py").write_text("answer = True")
+    grades = root / "src/grades"
+    grades.mkdir(parents=True)
+    (grades / "rule.py").write_text("from . import helper")
+    (grades / "helper.py").write_text("answer = True")
+    monkeypatch.syspath_prepend(str(lib))
+    declaration = load_project_improvement(root)
+    assert validate_project_improvement(declaration) == ()
+    assert declaration.evaluator_dependency_paths == (
+        "lib/grading.py",
+        "lib/verdict.py",
+        "src/grades/helper.py",
+        "src/grades/rule.py",
+    )
+    for shadow in (
+        "verdict.py",
+        "grades/rule.py",
+        "grades/helper.py",
+        "evals/questions/__init__.py",
+        "src/evals/questions.py",
+        "lib/verdict.py",
+    ):
+        assert not declaration.allows_body_path(shadow), shadow
+
+
+@pytest.mark.parametrize("scope", ["restricted", "whole_agent"])
+@pytest.mark.parametrize("filename", ["answers.json", "held-out.toml"])
+def test_explicit_scope_rejects_private_inputs_inside_local_state(
+    tmp_path: Path, scope: str, filename: str
+) -> None:
+    root = _scored_project(tmp_path)
+    surface = f'scope = "{scope}"'
+    if scope == "restricted":
+        surface += '\nbody_paths = ["prompts"]'
+    _rewrite(root / "cayu-objectives.toml", 'body_paths = ["prompts"]', surface)
+    path = f"evals/reference/.cayu/{filename}"
+    # The split can be declared independently of the scorer's withheld files.
+    if filename == "held-out.toml":
+        _rewrite(root / "pyproject.toml", ', "evals/reference/held-out.toml"', "")
+    _rewrite(root / "pyproject.toml", f"evals/reference/{filename}", path)
+    hidden = root / path
+    hidden.parent.mkdir()
+    (root / "evals/reference" / filename).rename(hidden)
+    declaration = load_project_improvement(root)
+    expected = f"Path {path} lies in local state outside the Agent."
+    assert expected in validate_project_improvement(declaration)
+    (tmp_path / "outside").hardlink_to(hidden)
+    assert expected in validate_project_improvement(declaration)

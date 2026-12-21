@@ -46,7 +46,7 @@ def test_all_declaration_fields_are_classified_for_output_protection():
             approval_rules.execution_profile approval_rules.model_per_step
             correctness_floor.metrics correctness_floor.suite_id
             mandatory_controls.approval_gate mandatory_controls.tool_name
-            mutable_surfaces.execution_profile mutable_surfaces.model_per_step
+            mutable_surfaces.execution_profile mutable_surfaces.model_per_step mutable_surfaces.scope
             sampled_review_rate_bps schema_version targets.cost_per_verified_completion.amount
             targets.cost_per_verified_completion.currency
             targets.human_attention_requests_per_verified_completion
@@ -2205,3 +2205,13 @@ def test_report_inputs_preserves_tree_protection_across_overlapping_pointers(tmp
         ref = _reference_output_refusal(str(target), root, ref_inputs)
         act = _output_refusal(str(target), root, act_inputs)
         assert act == ref and act is not None and "must not overwrite" in act
+
+
+def test_report_output_cannot_change_a_scorer_dependency(checkout, capsys):
+    (checkout / "pyproject.toml").write_text(_CONFIG.replace('metrics = "measures.toml"', ""))
+    (checkout / "score.py").write_text("from body import verdict")
+    (checkout / "body/verdict.py").write_text("grade = 1")
+    (checkout / "goals.toml").write_text(
+        _GOALS.replace("[mutable_surfaces]", '[mutable_surfaces]\nscope = "restricted"')
+    )
+    _refuses(checkout, checkout / "body/verdict.py", capsys)
