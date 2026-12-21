@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
@@ -252,6 +253,12 @@ class _DispatchLeaseAuthority:
         self.lease_expires_at = lease_expires_at
         self.claim_generation = claim_generation
         self.lock = asyncio.Lock()
+        # Once this claim's terminal write has started, that fenced write
+        # decides whether the claim was lost: a renewal racing it can read the
+        # worker's own terminal row as "not claimed". After the write returns
+        # nothing is left to renew.
+        self.terminal_write_started = False
+        self.terminal_committed = False
 
 
 def _conservative_dispatch_lease_deadline(started: float, lease_seconds: int) -> float:
@@ -2138,7 +2145,7 @@ class TaskStoreDispatcher(Dispatcher):
             peer_terminalization_won = await self._commit_task_terminal(
                 task_id=task.id,
                 worker_id=worker_id,
-                claim_generation=lease_authority.claim_generation,
+                lease_authority=lease_authority,
                 kind=TaskTerminalKind.FAILED,
                 payload=failure_payload,
             )
@@ -2324,7 +2331,7 @@ class TaskStoreDispatcher(Dispatcher):
             reclaimed = await self._commit_task_terminal(
                 task_id=task.id,
                 worker_id=worker_id,
-                claim_generation=lease_authority.claim_generation,
+                lease_authority=lease_authority,
                 kind=kind,
                 payload=payload,
             )
@@ -2406,27 +2413,34 @@ class TaskStoreDispatcher(Dispatcher):
         *,
         task_id: str,
         worker_id: str,
-        claim_generation: int,
+        lease_authority: _DispatchLeaseAuthority,
         kind: TaskTerminalKind,
         payload: dict[str, Any],
     ) -> bool:
-        return await _terminalize_claimed_task_or_detect_peer_winner(
-            self._tasks,
-            TaskTerminalizationRequest(
-                task_id=task_id,
-                worker_id=worker_id,
-                claim_generation=claim_generation,
-                kind=kind,
-                result=payload if kind is TaskTerminalKind.COMPLETED else None,
-                error=payload if kind is TaskTerminalKind.FAILED else None,
-                idempotency_key=_dispatch_terminalization_key(
+        claim_generation = lease_authority.claim_generation
+        lease_authority.terminal_write_started = True
+        try:
+            peer_won = await _terminalize_claimed_task_or_detect_peer_winner(
+                self._tasks,
+                TaskTerminalizationRequest(
                     task_id=task_id,
                     worker_id=worker_id,
-                    kind=kind,
                     claim_generation=claim_generation,
+                    kind=kind,
+                    result=payload if kind is TaskTerminalKind.COMPLETED else None,
+                    error=payload if kind is TaskTerminalKind.FAILED else None,
+                    idempotency_key=_dispatch_terminalization_key(
+                        task_id=task_id,
+                        worker_id=worker_id,
+                        kind=kind,
+                        claim_generation=claim_generation,
+                    ),
                 ),
-            ),
-        )
+            )
+            lease_authority.terminal_committed = True
+        finally:
+            lease_authority.terminal_write_started = False
+        return peer_won
 
     async def _recover_stalled_session(
         self,
@@ -2488,14 +2502,19 @@ class TaskStoreDispatcher(Dispatcher):
         loop = asyncio.get_running_loop()
 
         def current_deadline() -> float:
+            if lease_authority.terminal_committed:
+                return math.inf
             return claim_deadline_monotonic
 
         def expired_lease() -> BaseException:
             return TaskClaimLost("Dispatch task heartbeat acknowledgement expired before renewal.")
 
-        async def heartbeat() -> Task:
+        async def heartbeat() -> Task | None:
             nonlocal claim_deadline_monotonic
             async with lease_authority.lock:
+                if lease_authority.terminal_committed:
+                    # Nothing is left to renew; the owner stops this heartbeat.
+                    return None
                 renewal_started = loop.time()
                 renewal_task = asyncio.create_task(
                     self._tasks.heartbeat(
@@ -2519,7 +2538,13 @@ class TaskStoreDispatcher(Dispatcher):
                         "Dispatch task heartbeat acknowledgement did not arrive before "
                         "the last positively known lease deadline."
                     )
-                renewed = renewal_task.result()
+                try:
+                    renewed = renewal_task.result()
+                except TaskClaimLost:
+                    if lease_authority.terminal_write_started or lease_authority.terminal_committed:
+                        # The fenced terminal write reports a real loss itself.
+                        return None
+                    raise
                 if renewed.lease_expires_at is None:  # pragma: no cover - store contract
                     raise TaskClaimLost("Dispatch heartbeat returned no worker lease.")
                 lease_authority.lease_expires_at = renewed.lease_expires_at

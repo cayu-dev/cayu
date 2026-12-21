@@ -5109,7 +5109,7 @@ def test_operator_cancellation_wins_terminal_race_and_restart_acknowledges_recei
             *,
             task_id: str,
             worker_id: str,
-            claim_generation: int,
+            lease_authority: Any,
             kind: TaskTerminalKind,
             payload: dict[str, Any],
         ) -> bool:
@@ -5118,7 +5118,7 @@ def test_operator_cancellation_wins_terminal_race_and_restart_acknowledges_recei
             return await original_commit(
                 task_id=task_id,
                 worker_id=worker_id,
-                claim_generation=claim_generation,
+                lease_authority=lease_authority,
                 kind=kind,
                 payload=payload,
             )
