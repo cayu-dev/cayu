@@ -350,11 +350,13 @@ async def knowledge_relied_on(
     if record is None:
         return None
     gaps: dict[str, None] = dict.fromkeys(record.incomplete_because)
-    stores: dict[str, tuple[Any, Any]] = {}
+    # Stores bound to different scopes over one database share its identity, and an
+    # entry may be readable through only one of them: keep every pair, in order.
+    stores: dict[str, list[tuple[Any, Any]]] = {}
     for store, scope in application_knowledge_sources(app, include_factories=True):
         identity = await knowledge_store_identity(store)
         if identity is not None:
-            stores.setdefault(identity, (store, scope))
+            stores.setdefault(identity, []).append((store, scope))
     by_store: dict[str | None, list[KnowledgeReliedOn]] = {}
     for relied in record.revisions:
         by_store.setdefault(relied.store_id, []).append(relied)
@@ -383,19 +385,23 @@ async def knowledge_relied_on(
             state: KnowledgeRevisionState = "store_unavailable"
             current: int | None = None
             if found is not None:
-                store, scope = found
-                unread = False
-                try:
-                    entry = await _reviewed_entry(store, scope, relied.entry_id)
-                except (KeyError, PermissionError):
-                    # Gone, or out of the store's scope here: either way not readable.
-                    entry = None
-                except Exception as error:
-                    _LOG.warning("A waiting call's knowledge unread: %s", type(error).__name__)
-                    entry, unread = None, True
-                if unread:
+                entry, unread = None, False
+                for store, scope in found:
+                    try:
+                        candidate = await _reviewed_entry(store, scope, relied.entry_id)
+                    except (KeyError, PermissionError):
+                        # Gone, or out of this scope: another scope may still read it.
+                        continue
+                    except Exception as error:
+                        _LOG.warning("A waiting call's knowledge unread: %s", type(error).__name__)
+                        unread = True
+                        continue
+                    if isinstance(candidate, KnowledgeEntry):
+                        entry = candidate
+                        break
+                if entry is None and unread:
                     gaps["store_unavailable"] = None
-                elif not isinstance(entry, KnowledgeEntry):
+                elif entry is None:
                     state = "not_found"
                 else:
                     current = entry.revision

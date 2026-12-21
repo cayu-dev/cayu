@@ -276,3 +276,25 @@ def test_a_store_configured_on_an_environment_factory_is_read_but_not_registered
     assert now is not None and now.complete and now.in_doubt
     [relied] = now.revisions
     assert (relied.state, relied.current_revision, relied.flags) == ("current", 1, ("wrong",))
+
+
+def test_an_entry_read_through_another_scope_on_the_same_database_is_found(
+    monkeypatch,
+) -> None:
+    from cayu import _knowledge_tool_supply
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+
+    # Stores the application built per scope over one database share its identity. The
+    # entry is in the call's namespace, and another namespace's store comes first.
+    elsewhere = KnowledgeAccessScope.for_namespace("elsewhere")
+    sources = _knowledge_tool_supply.application_knowledge_sources
+
+    def both_scopes(app, *, include_factories):
+        pairs = list(sources(app, include_factories=include_factories))
+        return [(store, elsewhere) for store, _ in pairs] + pairs
+
+    monkeypatch.setattr(_knowledge_tool_supply, "application_knowledge_sources", both_scopes)
+    now = _run(_work(), _read)
+    assert now is not None and now.complete and not now.in_doubt
+    [relied] = now.revisions
+    assert (relied.state, relied.current_revision) == ("current", 1)
