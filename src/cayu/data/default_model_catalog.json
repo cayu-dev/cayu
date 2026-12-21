@@ -1,6 +1,6 @@
 {
-  "catalog_version": "2026-12-20",
-  "generated_at": "2026-12-20",
+  "catalog_version": "2026-12-21",
+  "generated_at": "2026-12-21",
   "models": [
     {
       "aliases": [],
@@ -382,7 +382,7 @@
       "model": "gpt-5.5",
       "prompt_caching": true,
       "provenance": {
-        "as_of": "2026-12-05",
+        "as_of": "2026-12-21",
         "source": "official",
         "url": "https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure"
       },
