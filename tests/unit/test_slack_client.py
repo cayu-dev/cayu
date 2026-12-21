@@ -454,6 +454,53 @@ def test_the_fake_refuses_the_edits_slack_refuses() -> None:
     assert len(fake.unanswered) == 2
 
 
+def test_delete_message_deletes_the_bots_message_and_the_fake_its_reply() -> None:
+    fake = FakeSlack()
+    channel = _general(fake)
+    client = fake.client()
+    parent = run(client.post_message(channel, "parent"))["ts"]
+    first = run(client.post_message(channel, "first", thread_ts=parent))["ts"]
+    second = run(client.post_message(channel, "second", thread_ts=parent))["ts"]
+    alone = run(client.post_message(channel, "alone"))["ts"]
+
+    answered = run(client.delete_message(channel, second))
+    assert (answered["channel"], answered["ts"]) == (channel, second)
+    assert fake.requests[-1].json() == {"channel": channel, "ts": second}
+    kept = fake.channel(channel).message(parent)
+    assert kept is not None and (kept["reply_count"], kept["latest_reply"]) == (1, first)
+    run(client.delete_message(channel, first))
+    # Slack's parent keeps its thread_ts after its last reply is deleted.
+    assert (kept["thread_ts"], kept["reply_count"]) == (parent, 0)
+    assert "latest_reply" not in kept
+    run(client.delete_message(channel, alone))
+    assert [message["ts"] for message in fake.channel(channel).messages] == [parent]
+    assert not fake.unanswered
+
+
+def test_the_fake_refuses_the_deletes_slack_refuses() -> None:
+    fake = FakeSlack()
+    channel = _general(fake)
+    client = fake.client()
+    theirs = fake.add_message(channel, "a person's")["ts"]
+    parent = run(client.post_message(channel, "parent"))["ts"]
+    run(client.post_message(channel, "reply", thread_ts=parent))
+
+    for where, ts, error in (
+        (channel, theirs, "cant_delete_message"),
+        (channel, "9.000001", "message_not_found"),
+        ("#general", parent, "channel_not_found"),
+    ):
+        with pytest.raises(slack.SlackError) as refused:
+            run(client.delete_message(where, ts))
+        assert refused.value.slack_error == error
+    assert not fake.unanswered
+    with pytest.raises(NotImplementedError, match="thread's parent with replies"):
+        run(client.delete_message(channel, parent))
+    with pytest.raises(ValueError, match="ts must be a nonblank string"):
+        run(client.delete_message(channel, " "))
+    assert len(fake.channel(channel).messages) == 3
+
+
 def test_the_fake_answers_slacks_refusals() -> None:
     fake = FakeSlack()
     channel = _general(fake)

@@ -130,7 +130,7 @@ def test_cayu_check_accepts_the_slack_and_snowflake_write_tools_under_their_poli
         *slack.tools(local, include_writes=True),
         *snowflake.tools(local, include_writes=True),
     ]
-    writes = {"slack_post_message", "snowflake_execute"}
+    writes = {"slack_post_message", "slack_delete_message", "snowflake_execute"}
 
     entries, flagged = _described(tools, slack.approval_policy(snowflake.approval_policy()))
     assert flagged == {}

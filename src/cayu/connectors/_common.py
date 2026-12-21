@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from cayu.connections import (
@@ -16,6 +17,7 @@ from cayu.connections import (
     ConnectionSlot,
     retry_after_seconds,
 )
+from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.tools._errors import invalid_tool_arguments_result
 from cayu.tools.base import Tool, ToolResult
 from cayu.tools.policy import ApprovalFloorToolPolicy, ToolPolicy
@@ -49,6 +51,10 @@ _ADVICE = {
     ),
     "upstream_response_too_large": (
         "The answer was too large; ask for less (fewer rows or columns, or a smaller limit)."
+    ),
+    "message_not_own": (
+        "Cayu Cloud has no record that this Agent posted that message, so it can't edit or "
+        "delete it. Don't retry."
     ),
     "body_too_large": "The request is too large; send less.",
     "request_too_large": "The request is too large; send less.",
@@ -231,6 +237,26 @@ def reason_argument(value: object) -> str:
 
     text = "".join(character for character in str(value) if character.isprintable()).strip()
     return shortened(text, _REASON_ARGUMENT_CHARACTERS)[0] or "(none)"
+
+
+@dataclass(frozen=True)
+class IdentifiedReason:
+    """An approval reason function with a stable ``execution_profile_identity``, so an approval
+    floor that gives it keeps its sessions' execution profile across a restart, a pending
+    approval included. ``name`` names it; ``version`` changes with the reason's words."""
+
+    name: str
+    reason: Callable[[Mapping[str, Any]], str]
+    version: str = "1"
+
+    def __call__(self, arguments: Mapping[str, Any]) -> str:
+        return self.reason(arguments)
+
+    @property
+    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+        return ExecutionProfileBehaviorIdentity(
+            name=self.name, behavior_version=self.version, implementation_version=self.version
+        )
 
 
 def approval_policy(

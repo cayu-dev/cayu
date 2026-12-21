@@ -7,7 +7,7 @@ test sets up and may change; every call is recorded in ``requests``, and every m
 ``posts``.
 
 It answers ``auth.test``, ``chat.postMessage``, ``chat.update``, ``conversations.history`` and
-``conversations.replies``. Any
+``conversations.replies``, and ``chat.delete`` for a message without replies. Any
 other method, or an argument of these it doesn't know, raises ``NotImplementedError`` rather
 than being guessed or ignored, and is kept in ``unanswered``, which a test asserts is empty in
 case the application caught the error.
@@ -55,6 +55,7 @@ _POST_ARGUMENTS = frozenset(
     }
 )
 _UPDATE_ARGUMENTS = frozenset({"channel", "ts", "text", "blocks", "metadata"})
+_DELETE_ARGUMENTS = frozenset({"channel", "ts"})
 _READ_ARGUMENTS = frozenset(
     {"channel", "limit", "cursor", "oldest", "latest", "inclusive", "include_all_metadata"}
 )
@@ -453,6 +454,40 @@ def _update(fake: FakeSlack, call: Call, arguments: Mapping[str, Any]) -> Connec
     return _ok(channel=channel.id, ts=ts, text=text, message=message)
 
 
+def _delete(fake: FakeSlack, call: Call, arguments: Mapping[str, Any]) -> ConnectionResponse:
+    """Delete a message the fake's bot posted, as Slack documents ``chat.delete``; a reply
+    leaves its thread's count one less, and the parent keeps its ``thread_ts`` when the last
+    goes, as Slack's does. A thread's parent with replies isn't answered: Slack doesn't document
+    what it leaves of the thread."""
+
+    channel = fake._resolve(arguments.get("channel"), names=False)
+    if channel is None:
+        return _refused("channel_not_found")
+    ts = arguments.get("ts")
+    message = channel.message(ts) if isinstance(ts, str) else None
+    if message is None:
+        return _refused("message_not_found")
+    if message.get("bot_id") != fake.bot_id:
+        return _refused("cant_delete_message")
+    if message.get("reply_count"):
+        raise fake.unanswerable(call, "FakeSlack doesn't delete a thread's parent with replies.")
+    channel.messages.remove(message)
+    parent_ts = message.get("thread_ts")
+    parent = channel.message(parent_ts) if parent_ts not in (None, ts) else None
+    if parent is not None:
+        parent["reply_count"] -= 1
+        later = [
+            found["ts"]
+            for found in channel.messages
+            if found.get("thread_ts") == parent_ts and found["ts"] != parent_ts
+        ]
+        if later:
+            parent["latest_reply"] = max(later, key=_ts_key)
+        else:
+            parent.pop("latest_reply", None)
+    return _ok(channel=channel.id, ts=ts)
+
+
 def _history(fake: FakeSlack, call: Call, arguments: Mapping[str, Any]) -> ConnectionResponse:
     channel = fake._resolve(arguments.get("channel"), names=False)
     if channel is None:
@@ -550,6 +585,7 @@ def _cursor_ts(cursor: Any) -> Decimal | None:
 _Handler = Callable[[FakeSlack, Call, Mapping[str, Any]], ConnectionResponse]
 _METHODS: dict[str, tuple[frozenset[str], _Handler]] = {
     "auth.test": (frozenset(), _auth_test),
+    "chat.delete": (_DELETE_ARGUMENTS, _delete),
     "chat.postMessage": (_POST_ARGUMENTS, _post_message),
     "chat.update": (_UPDATE_ARGUMENTS, _update),
     "conversations.history": (_READ_ARGUMENTS, _history),

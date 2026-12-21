@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from cayu.connections import CloudConnectionBroker, ConnectionClient
-from cayu.connectors.slack.toolkit import DEFAULT_SLOT, call, post_body
+from cayu.connectors.slack.toolkit import DEFAULT_SLOT, call, delete_body, post_body
 
 #: Slack's Web API host; each method is under ``/api/``.
 API_URL = "https://slack.com"
@@ -20,7 +20,8 @@ class SlackClient:
     workflow or a task handler: the same calls, answers and ``SlackError`` as the Slack tools,
     without a model in between.
 
-    ``call(method, query=..., body=...)`` answers any Web API method; ``post_message`` posts.
+    ``call(method, query=..., body=...)`` answers any Web API method; ``post_message`` posts,
+    and ``delete_message`` deletes a message the slot's bot posted.
     On Cayu Cloud the broker attaches the bot token and checks each method against the
     binding's scopes; off it, give ``connections_from_environment()``."""
 
@@ -123,3 +124,16 @@ class SlackClient:
                 )
             body["metadata"] = dict(metadata)
         return await self.call("chat.postMessage", body=body)
+
+    async def delete_message(self, channel: str, ts: str) -> dict[str, Any]:
+        """Delete the message ``ts`` in ``channel`` (its ID); Slack's answer, with the
+        ``channel`` and ``ts`` it deleted.
+
+        On Cayu Cloud the broker deletes only a message this Agent posted through a slot while
+        the install keeps the call that posted it, and refuses any other unsent
+        (``message_not_own``). Slack answers ``message_not_found`` for one already deleted, so a
+        delete whose failure is ``ambiguous`` is settled by reading the channel, or for a reply
+        its thread (``conversations.replies``), not by sending it again. A blank ``channel`` or
+        ``ts`` raises ``ValueError`` unsent."""
+
+        return await self.call("chat.delete", body=delete_body({"channel": channel, "ts": ts}))

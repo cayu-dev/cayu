@@ -10,6 +10,7 @@ from typing import Any
 from cayu._validation import thaw_json_value
 from cayu.connections import ConnectionCallError, ConnectionClient, ConnectionResponse
 from cayu.connectors import _common
+from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.tools.policy import ToolPolicy
 
@@ -29,6 +30,10 @@ _TOPIC_LIMITS = (250, 80, 0)
 _JSON = {"content-type": "application/json; charset=utf-8"}
 #: How to tell whether a write that may have taken effect did, before sending it again.
 _CHECK_POSTED = "read the channel's latest messages"
+#: A reply isn't in the channel's history (``conversations.history``), only in its thread's.
+_CHECK_DELETED = (
+    "read the channel's latest messages, or for a reply its thread's (conversations.replies)"
+)
 #: Slack's errors for a call it failed partway, which may have taken effect before it failed.
 _SLACK_FAILURES = frozenset({"fatal_error", "internal_error"})
 #: The message metadata a post carries, naming the call that made it, so a lookup can find it.
@@ -37,6 +42,7 @@ _CALL_MARKER_NAMESPACE = b"cayu.connectors.slack.post_message:"
 
 POST_MESSAGE = "slack_post_message"
 UPDATE_MESSAGE = "slack_update_message"
+DELETE_MESSAGE = "slack_delete_message"
 LIST_CHANNELS = "slack_list_channels"
 READ_CHANNEL = "slack_read_channel"
 READ_THREAD = "slack_read_thread"
@@ -64,16 +70,16 @@ def tools(
     *,
     include_writes: bool = False,
 ) -> list[Tool]:
-    """The Slack read tools on ``slot``, and with ``include_writes=True`` the post and edit tools
-    too (pair them with ``approval_policy()``), calling through ``client`` (default: Cayu
-    Cloud's broker)."""
+    """The Slack read tools on ``slot``, and with ``include_writes=True`` the post, edit and
+    delete tools too (pair them with ``approval_policy()``), calling through ``client``
+    (default: Cayu Cloud's broker)."""
 
     from cayu.connectors.slack._reconciler import post_message_reconciler
 
     resolved = _common.resolved_client(client)
     kinds: tuple[type[_SlackTool], ...] = (_ListChannels, _ReadChannel, _ReadThread, _LookupUser)
     if include_writes is True:
-        kinds = (_PostMessage, _UpdateMessage, *kinds)
+        kinds = (_PostMessage, _UpdateMessage, _DeleteMessage, *kinds)
     made: list[Tool] = [
         _common.declaring(
             kind(resolved, slot),
@@ -91,8 +97,8 @@ def tools(
 
 
 def approval_policy(inner: ToolPolicy | None = None) -> ToolPolicy:
-    """Ask for approval before posting or editing a message, naming the channel; every other
-    decision is ``inner``'s (default: allow)."""
+    """Ask for approval before posting, editing or deleting a message, naming the channel;
+    every other decision is ``inner``'s (default: allow)."""
 
     return _common.approval_policy(inner, _REASONS)
 
@@ -103,6 +109,7 @@ def review_fields() -> dict[str, tuple[str, ...]]:
     return {
         POST_MESSAGE: ("channel", "thread_ts", "text"),
         UPDATE_MESSAGE: ("channel", "ts", "text"),
+        DELETE_MESSAGE: ("channel", "ts"),
     }
 
 
@@ -117,9 +124,15 @@ def _update_reason(arguments: Mapping[str, Any]) -> str:
     return f"Edit a Slack message in {_common.reason_argument(arguments.get('channel'))}."
 
 
+def _delete_reason(arguments: Mapping[str, Any]) -> str:
+    return f"Delete a Slack message in {_common.reason_argument(arguments.get('channel'))}."
+
+
+#: Each with a stable identity, so a pending approval continues after a restart.
 _REASONS: dict[str, Callable[[Mapping[str, Any]], str]] = {
-    POST_MESSAGE: _post_reason,
-    UPDATE_MESSAGE: _update_reason,
+    POST_MESSAGE: _common.IdentifiedReason("cayu:slack:post-message-reason", _post_reason),
+    UPDATE_MESSAGE: _common.IdentifiedReason("cayu:slack:update-message-reason", _update_reason),
+    DELETE_MESSAGE: _common.IdentifiedReason("cayu:slack:delete-message-reason", _delete_reason),
 }
 
 
@@ -210,6 +223,7 @@ async def call(
 
     if client is None:
         raise SlackError(_common.no_client_result())
+    check = _CHECK_DELETED if method == "chat.delete" else _CHECK_POSTED
     try:
         if body is None:
             response = await client.request(slot, "GET", f"/api/{method}", query=query)
@@ -223,9 +237,9 @@ async def call(
             )
     except ConnectionCallError as error:
         raise SlackError(
-            _common.call_error_result(error, slot, write=body is not None, check=_CHECK_POSTED)
+            _common.call_error_result(error, slot, write=body is not None, check=check)
         ) from None
-    return _answer(method, response, write=body is not None)
+    return _answer(method, response, write=body is not None, check=check)
 
 
 def call_metadata(idempotency_key: str) -> dict[str, Any]:
@@ -253,7 +267,9 @@ def _call_marker(idempotency_key: str) -> str:
     return hashlib.sha256(_CALL_MARKER_NAMESPACE + idempotency_key.encode()).hexdigest()
 
 
-def _answer(method: str, response: ConnectionResponse, *, write: bool) -> dict[str, Any]:
+def _answer(
+    method: str, response: ConnectionResponse, *, write: bool, check: str = _CHECK_POSTED
+) -> dict[str, Any]:
     """Slack's JSON answer when ``ok``, else ``SlackError``. A write answered with a 5xx, a
     200 that isn't Slack's JSON, or Slack's own ``fatal_error`` or ``internal_error`` may have
     taken effect: its error is ``ambiguous``."""
@@ -266,7 +282,7 @@ def _answer(method: str, response: ConnectionResponse, *, write: bool) -> dict[s
         failed = response.status >= 500 or response.status == 200
         raise SlackError(
             _common.ambiguous_write_result(
-                "upstream_status", message, _CHECK_POSTED, status=response.status
+                "upstream_status", message, check, status=response.status
             )
             if write and failed
             else _common.error_result(
@@ -282,7 +298,7 @@ def _answer(method: str, response: ConnectionResponse, *, write: bool) -> dict[s
         message = f"Slack refused {method}: {error}."
         failed = error in _SLACK_FAILURES
         raise SlackError(
-            _common.ambiguous_write_result("slack_error", message, _CHECK_POSTED, slack_error=error)
+            _common.ambiguous_write_result("slack_error", message, check, slack_error=error)
             if write and failed
             else _common.error_result(
                 "slack_error", message, _common.TEMPORARY if failed else None, slack_error=error
@@ -432,6 +448,35 @@ class _UpdateMessage(_SlackTool):
             },
         )
         return _common.answer_result({"channel": answer.get("channel"), "ts": answer.get("ts")})
+
+
+class _DeleteMessage(_SlackTool):
+    SCOPES = ("chat:write",)
+    spec = _spec(
+        DELETE_MESSAGE,
+        "Delete a message this app posted, in the channel given by its ID. It may need a "
+        "person's approval first.",
+        {"channel": _CHANNEL_ID, "ts": {"type": "string", "description": "The message's ts."}},
+        ["channel", "ts"],
+        # Sent again, a delete answers Slack's message_not_found: nothing makes the second call
+        # say the first one landed, so a delete whose outcome is unknown is never repeated.
+        effect=ToolEffect.EXTERNAL,
+        parallel_safe=False,
+        execution_profile_identity=ExecutionProfileBehaviorIdentity(
+            name="cayu:slack:delete-message", behavior_version="1", implementation_version="1"
+        ),
+    )
+
+    async def _run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+        answer = await self._call("chat.delete", body=delete_body(args))
+        return _common.answer_result({"channel": answer.get("channel"), "ts": answer.get("ts")})
+
+
+def delete_body(args: Mapping[str, Any]) -> dict[str, Any]:
+    """``chat.delete``'s body for ``args``' ``channel`` (its ID) and ``ts``; a ``ValueError``
+    names an argument that isn't one."""
+
+    return {"channel": _required(args, "channel"), "ts": _required(args, "ts")}
 
 
 def post_body(args: Mapping[str, Any]) -> dict[str, Any]:

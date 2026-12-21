@@ -19,7 +19,8 @@ from tests.connector_broker_support import (
 )
 
 from cayu.approvals import ToolArgumentReview
-from cayu.connections import LocalConnections, LocalSlot
+from cayu.connections import ConnectionCallError, LocalConnections, LocalSlot
+from cayu.connectors import _common as slack_common
 from cayu.connectors import slack
 from cayu.connectors._common import MAX_TERMINAL_PAYLOAD_BYTES
 from cayu.tools import (
@@ -56,6 +57,7 @@ def test_the_toolkit_has_read_tools_and_write_tools_only_when_asked() -> None:
     assert {tool.name: tool.spec.effect for tool in tools} == {
         "slack_post_message": ToolEffect.EXTERNAL,
         "slack_update_message": ToolEffect.IDEMPOTENT,
+        "slack_delete_message": ToolEffect.EXTERNAL,
         "slack_list_channels": ToolEffect.NONE,
         "slack_read_channel": ToolEffect.NONE,
         "slack_read_thread": ToolEffect.NONE,
@@ -68,9 +70,14 @@ def test_the_toolkit_has_read_tools_and_write_tools_only_when_asked() -> None:
         if "channel" in tool.schema["properties"]
     }
     assert "#general" in schemas["slack_post_message"]
-    for name in ("slack_update_message", "slack_read_channel", "slack_read_thread"):
+    for name in (
+        "slack_update_message",
+        "slack_delete_message",
+        "slack_read_channel",
+        "slack_read_thread",
+    ):
         assert "not its name" in schemas[name]
-    assert all("may need a person's approval" in tool.description for tool in tools[:2])
+    assert all("may need a person's approval" in tool.description for tool in tools[:3])
 
 
 def test_post_message_sends_json_to_chat_post_message() -> None:
@@ -94,6 +101,29 @@ def test_update_message_sends_json_to_chat_update() -> None:
     assert (sent.method, sent.path) == ("POST", "/api/chat.update")
     assert sent.json() == {"channel": "C1", "ts": "1700.1", "text": "Edited"}
     assert result.structured == {"channel": "C1", "ts": "1700.1"}
+
+
+def test_delete_message_sends_json_to_chat_delete_and_keeps_its_identity() -> None:
+    broker = FakeBroker(lambda _: _ok(channel="C1", ts="1700.1"))
+    tool = _tools(broker)["slack_delete_message"]
+    result = _run(tool, channel="C1", ts="1700.1")
+
+    [sent] = broker.sent
+    assert (sent.method, sent.path) == ("POST", "/api/chat.delete")
+    assert sent.json() == {"channel": "C1", "ts": "1700.1"}
+    assert result.structured == {"channel": "C1", "ts": "1700.1"}
+    identity = tool.spec.execution_profile_identity
+    assert identity is not None and identity.name == "cayu:slack:delete-message"
+    assert tool.spec.parallel_safe is False
+
+
+def test_a_delete_of_another_agents_message_says_not_to_retry() -> None:
+    refused = slack_common.call_error_result(
+        ConnectionCallError("Another Agent posted this message.", code="message_not_own"), "slack"
+    )
+    assert refused.structured is not None
+    assert refused.structured["error"] == "message_not_own"
+    assert "Don't retry" in refused.structured["advice"]
 
 
 def test_slack_ok_false_is_a_tool_error_with_slacks_error() -> None:
@@ -406,6 +436,7 @@ def test_approval_policy_asks_before_writes_naming_the_channel() -> None:
     post = decide("slack_post_message", channel="C123", text="hi")
     reply = decide("slack_post_message", channel="#ops", text="hi", thread_ts="1.0")
     edit = decide("slack_update_message", channel="C123", ts="1.0", text="hi")
+    delete = decide("slack_delete_message", channel="C123", ts="1.0")
     read = decide("slack_read_channel", channel="C123")
 
     assert post.decision == ToolPolicyDecision.REQUIRE_APPROVAL
@@ -413,9 +444,34 @@ def test_approval_policy_asks_before_writes_naming_the_channel() -> None:
     assert reply.reason == "Reply in a Slack thread in #ops."
     assert edit.decision == ToolPolicyDecision.REQUIRE_APPROVAL
     assert edit.reason == "Edit a Slack message in C123."
+    assert delete.decision == ToolPolicyDecision.REQUIRE_APPROVAL
+    assert delete.reason == "Delete a Slack message in C123."
     assert read.decision == ToolPolicyDecision.ALLOW
     long = decide("slack_post_message", channel="C1\n" + "C" * 500, text="hi")
     assert long.reason is not None and len(long.reason) < 120 and "\n" not in long.reason
+
+
+def test_approval_policy_has_a_stable_identity_so_a_pending_approval_survives_a_restart() -> None:
+    from cayu.runtime._execution_profile_admission import _cayu_policy_material
+
+    material = _cayu_policy_material(slack.approval_policy())
+    assert material is not None
+    assert material == _cayu_policy_material(slack.approval_policy())
+    assert material["floor"]["slack_delete_message"] == {
+        "identity": {
+            "name": "cayu:slack:delete-message-reason",
+            "behavior_version": "1",
+            "implementation_version": "1",
+        }
+    }
+
+
+def test_an_ambiguous_delete_says_to_read_the_thread_for_a_reply() -> None:
+    broker = FakeBroker(lambda _: Answer(body={"ok": False, "error": "internal_error"}))
+    result = _run(_tools(broker)["slack_delete_message"], channel="C1", ts="1700.1")
+
+    assert result.structured is not None and result.structured["ambiguous"] is True
+    assert "conversations.replies" in result.structured["advice"]
 
 
 def test_approval_policy_leaves_every_other_decision_to_inner() -> None:
@@ -442,6 +498,7 @@ def test_review_fields_show_the_channel_and_the_text() -> None:
     assert fields == {
         "slack_post_message": ("channel", "thread_ts", "text"),
         "slack_update_message": ("channel", "ts", "text"),
+        "slack_delete_message": ("channel", "ts"),
     }
     ToolArgumentReview(fields, binding_key=b"k" * 32)
 

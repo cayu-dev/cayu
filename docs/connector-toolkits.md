@@ -189,6 +189,7 @@ For Slack, `slack.connections_from_environment()` does the same from `SLACK_BOT_
 | --- | --- | --- | --- |
 | `slack_post_message` | Post to a public channel (its ID or `#name`), or reply in a thread (`thread_ts`) | external | Yes |
 | `slack_update_message` | Replace the text of a message the app posted (channel ID) | idempotent | Yes |
+| `slack_delete_message` | Delete a message the Agent posted (channel ID and `ts`) | external | Yes |
 | `slack_list_channels` | Public channels, paged | none | No |
 | `slack_read_channel` | A channel's messages (channel ID), newest first, paged; `oldest` and `latest` bound them | none | No |
 | `slack_read_thread` | A thread's parent and replies (channel ID), paged | none | No |
@@ -196,8 +197,18 @@ For Slack, `slack.connections_from_environment()` does the same from `SLACK_BOT_
 | `snowflake_query` | One read statement (`SELECT`, `SHOW`, `DESCRIBE`, or `WITH ... SELECT`), with its rows | none | No |
 | `snowflake_execute` | One statement of any kind | external | Yes |
 
-The write tools (`slack_post_message`, `slack_update_message`, `snowflake_execute`) come only
-with `include_writes=True`.
+The write tools (`slack_post_message`, `slack_update_message`, `slack_delete_message`,
+`snowflake_execute`) come only with `include_writes=True`.
+
+`slack_delete_message` calls `chat.delete`. On Cayu Cloud the broker deletes only a message
+this Agent posted through a slot while the install keeps the call that posted it (the
+connection activity's `retention_days`), and refuses any other before sending it to Slack
+(`message_not_own`). It is `external`: sent again, a delete answers Slack's
+`message_not_found`, so a delete whose outcome a restart left unknown is never sent again on
+its own; read the channel, or for a reply its thread, to see whether the message is gone. Its
+spec carries an `execution_profile_identity`, and so do the reasons of Slack's
+`approval_policy()`, so neither makes a session's execution profile process-local; a session
+continues after a restart only when the agent's other tools have identities too.
 
 Slack's posts and edits are JSON bodies (`application/json; charset=utf-8`); its reads are query
 parameters. A paged read answers up to 50 items by default (`limit`, at most 200) and the next
@@ -258,6 +269,9 @@ history = await client.call("conversations.history", query={"channel": posted["c
   `event_type` and an `event_payload` object). A blank channel or text, a text over 40,000 characters or a
   malformed option raises `ValueError` before anything is sent. A post is sent once and never
   resent.
+- **Deletes.** `delete_message(channel, ts)` deletes a message by its channel's ID and `ts`
+  through `chat.delete`, and answers Slack's answer. On Cayu Cloud only a message this Agent
+  posted is deleted, as for `slack_delete_message`; a blank argument raises `ValueError` unsent.
 - **Other methods.** `call(method, query=..., body=...)` answers any method's JSON when Slack
   says `ok`: a `body` goes as a JSON `POST`, as Slack's writes take it, and otherwise `query` as
   a `GET`'s parameters, as its reads take them, each value text (`"5"`, `"true"`). A `method`
@@ -374,6 +388,11 @@ assert not fake.unanswered
   its `metadata` stays unless given (`{}` removes it). It refuses another author's message
   (`cant_update_message`), an unknown one (`message_not_found`) and a text over the 4,000
   characters Slack's edit takes (`msg_too_long`).
+  `chat.delete` deletes a message the fake's bot posted, named by its channel's ID and `ts`, and
+  answers `ok` with them; a reply leaves its thread's count one less, and the parent keeps its
+  `thread_ts` when the last one goes, as Slack's does. It refuses another
+  author's message (`cant_delete_message`) and an unknown one (`message_not_found`), and doesn't
+  answer for a thread's parent that has replies.
   `conversations.history` answers a channel's top-level messages newest first and
   `conversations.replies` a thread's parent then its replies oldest first; both take a channel
   ID, `limit` (100 by default), `cursor`, `oldest`, `latest`, `inclusive` and
@@ -1110,6 +1129,7 @@ whether it was merged), whatever the table below says for its code:
 | Code | Advice |
 | --- | --- |
 | `connection_unbound`, `connection_not_ready`, `connection_unavailable`, `credential_invalid` | An admin must bind the slot or reconnect its connection |
+| `message_not_own` | Cayu Cloud has no record that this Agent posted the Slack message, so it can't edit or delete it; don't retry |
 | `scope_not_allowed`, `path_not_allowed`, `method_not_allowed`, `connector_not_brokered` | Not allowed for this Agent; don't retry |
 | `asker_required`, `asker_expired`, `asker_invalid`, `asker_not_member`, `own_connection_missing`, `connector_personal_off` | The slot uses the asking person's own connection and Cloud can't serve this person: nobody signed in is asking, their identity expired or isn't valid, they left the Organization, they haven't connected their own account, or an admin turned own connections to the connector off (see [People's own connections](cayu-cloud.md#peoples-own-connections)) |
 | `too_many_calls` | Retry after `retry_after_seconds` (the broker's or the connector's `Retry-After`) |
