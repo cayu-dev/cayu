@@ -617,6 +617,31 @@ session's `session.failed` event and the task's error carry the same `codes`:
 in the CLI's final event is content, so only `raw_events=True` keeps it. Text Claude Code
 writes as an answer is recorded as text either way, and that can be an error message.
 
+When a run ends because the login's quota window is used up, the codes also hold
+`quota_window` and `quota_resets_at` (Unix seconds), read from the last quota report the
+CLI wrote: Claude Code's `rate_limit_event` with `status` `rejected` and no overage
+allowed, or, when Codex's `error_info` is `usageLimitExceeded`, its
+`account/rateLimits/updated` windows at 100% (with several used up, the one that resets
+last). They need no `raw_events`. `ExternalAgentError.retry_at` gives the same time as a
+`datetime`, and is `None` for any other failure. A run's task is an ordinary task, so
+to try again then, create the next one for that time:
+
+```python
+from cayu.tasks import TaskCreate
+
+try:
+    await run_external_agent(app, request, adapter, prompt=prompt)
+except ExternalAgentError as error:
+    if error.retry_at is None:
+        raise
+    await app.create_task(
+        TaskCreate(type="coding-trial", input=trial_input, available_at=error.retry_at)
+    )
+```
+
+A worker that stops before it creates that task can read the time from the failed task's
+`error["codes"]`.
+
 ## Sandbox and credential gateway
 
 To contain the CLI, run the whole CLI in a sandbox, because its built-in tools

@@ -27,6 +27,7 @@ from cayu.external_agents.base import (
     ExternalAgentEvent,
     ExternalAgentLaunch,
     failure_codes,
+    used_up_quota,
 )
 from cayu.external_agents.environment import join_cleanup, scrub_external_environment
 
@@ -109,6 +110,17 @@ async def _owned_messages(client_type, options, prompt):
                 await owner
 
         await join_cleanup(close())
+
+
+def _quota_codes(info: Any) -> dict[str, Any]:
+    """The used-up window from Claude Code's latest ``rate_limit_event``, if any."""
+
+    if info is None:
+        return {}
+    # Past its window a login may go on at extra cost; then the quota didn't end the run.
+    if info.status != "rejected" or info.overage_status in {"allowed", "allowed_warning"}:
+        return {}
+    return used_up_quota([(info.rate_limit_type or "unknown", info.resets_at)])
 
 
 def _usage(value: dict[str, Any]) -> dict[str, int]:
@@ -245,6 +257,8 @@ class ClaudeAgentAdapter:
                 )
                 client_type = _raw_events_client(sdk) if self.raw_events else sdk.ClaudeSDKClient
                 model_reported = self.model is not None
+                # The latest quota state the CLI reported, for the reset time if it ends the run.
+                rate_limit: Any = None
                 sequence = 0
                 raw_sequence = 0
                 async with aclosing(_owned_messages(client_type, options, prompt())) as stream:
@@ -263,6 +277,8 @@ class ClaudeAgentAdapter:
                                 yield ExternalAgentEvent(
                                     "model", {"model": chosen}, "init:model", chosen
                                 )
+                        elif isinstance(message, sdk.RateLimitEvent):
+                            rate_limit = message.rate_limit_info
                         elif isinstance(message, ExternalAgentEvent):
                             yield message
                             require_successful_exit(message, enabled=self.fail_on_nonzero_exit)
@@ -418,6 +434,7 @@ class ClaudeAgentAdapter:
                                             "subtype": message.subtype,
                                             "terminal_reason": message.terminal_reason,
                                             "api_error_status": message.api_error_status,
+                                            **_quota_codes(rate_limit),
                                         },
                                     ),
                                 )

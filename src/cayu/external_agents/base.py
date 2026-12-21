@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 from cayu.deadlines import ExecutionDeadline
@@ -134,6 +135,16 @@ class ExternalAgentError(RuntimeError):
         super().__init__(*args)
         self.codes: dict[str, str | int] = dict(codes or {})
 
+    @property
+    def retry_at(self) -> datetime | None:
+        """When the login's used-up quota window resets, if that is why the run ended.
+
+        It is the CLI's own report (``quota_resets_at``, in Unix seconds): schedule
+        the next attempt for then, for example as a task's ``available_at``.
+        """
+
+        return _reset_time(self.codes.get("quota_resets_at"))
+
 
 def failure_codes(context: ExternalAgentContext, reported: Mapping[str, Any]) -> dict[str, Any]:
     """Keep the reported values that are codes: integers and identifier-shaped names.
@@ -147,6 +158,32 @@ def failure_codes(context: ExternalAgentContext, reported: Mapping[str, Any]) ->
         if (type(value) is int or (type(value) is str and value.isidentifier()))
         and not (context.contains_secret is not None and context.contains_secret(value))
     }
+
+
+def _reset_time(value: Any) -> datetime | None:
+    """A CLI's reset time, or None when it isn't one: the guest writes it."""
+
+    if type(value) is not int or value <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(value, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def used_up_quota(windows: Iterable[tuple[str, Any]]) -> dict[str, Any]:
+    """Codes for the used-up quota windows a CLI reported, each a name and a reset time.
+
+    With several used up, the run can go on only once the last of them resets.
+    """
+
+    resets = [
+        (resets_at, name) for name, resets_at in windows if _reset_time(resets_at) is not None
+    ]
+    if not resets:
+        return {}
+    resets_at, name = max(resets)
+    return {"quota_window": name, "quota_resets_at": resets_at}
 
 
 class ExternalAgentBudgetExceeded(ExternalAgentError):

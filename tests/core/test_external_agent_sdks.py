@@ -116,6 +116,7 @@ def test_claude_observations_deduplicate_usage_and_gate_every_tool(
         ClaudeAgentOptions=SimpleNamespace,
         HookMatcher=SimpleNamespace,
         AssistantMessage=Assistant,
+        RateLimitEvent=type("RateLimit", (), {}),
         ResultMessage=Result,
         TextBlock=Text,
         ToolUseBlock=type("ToolUse", (), {}),
@@ -320,6 +321,7 @@ def test_claude_stream_close_joins_sdk_disconnect_before_launcher_cleanup(monkey
             ClaudeAgentOptions=SimpleNamespace,
             HookMatcher=SimpleNamespace,
             AssistantMessage=Assistant,
+            RateLimitEvent=type("RateLimit", (), {}),
             TextBlock=Text,
             ToolUseBlock=type("ToolUse", (), {}),
         )

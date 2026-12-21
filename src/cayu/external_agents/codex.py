@@ -27,6 +27,7 @@ from cayu.external_agents.base import (
     ExternalAgentEvent,
     ExternalAgentLaunch,
     failure_codes,
+    used_up_quota,
 )
 from cayu.external_agents.environment import (
     CODEX_RUN_OVERRIDES,
@@ -47,6 +48,20 @@ def _turn_codes(turn: dict[str, Any]) -> dict[str, Any]:
         if isinstance(details, dict):
             status_code = details.get("httpStatusCode")
     return {"status": turn["status"], "error_info": info, "http_status_code": status_code}
+
+
+def _quota_codes(
+    codes: dict[str, Any], windows: dict[tuple[str | None, str], dict[str, Any]] | None
+) -> dict[str, Any]:
+    """The used-up window, when Codex says the usage limit is what ended the turn."""
+
+    if codes["error_info"] != "usageLimitExceeded":
+        return {}
+    return used_up_quota(
+        (name, window.get("resetsAt"))
+        for (_limit_id, name), window in (windows or {}).items()
+        if type(used := window.get("usedPercent")) is int and used >= 100
+    )
 
 
 class CodexAgentAdapter:
@@ -279,9 +294,11 @@ class CodexAgentAdapter:
                             )
                     elif method == "turn/completed":
                         if payload["turn"]["status"] != "completed":
+                            codes = _turn_codes(payload["turn"])
+                            codes |= _quota_codes(codes, client.quota_windows)
                             raise ExternalAgentError(
                                 "Codex turn did not complete.",
-                                codes=failure_codes(context, _turn_codes(payload["turn"])),
+                                codes=failure_codes(context, codes),
                             )
                         if not counters:
                             yield ExternalAgentEvent("usage", {}, "final:missing-usage", model)

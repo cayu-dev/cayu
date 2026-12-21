@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import shlex
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from cayu.external_agents import (
     local_agent_launch,
     run_external_agent,
 )
+from cayu.external_agents.base import used_up_quota
 from cayu.tasks import InMemoryTaskStore, TaskQuery
 
 # Its quote and backslash are escaped inside JSON text.
@@ -222,3 +224,55 @@ def test_prose_in_a_failure_code_is_dropped(tmp_path):
 def test_a_spend_cap_needs_a_named_model(tmp_path):
     with pytest.raises(ValueError, match="known price"):
         _run(tmp_path, "claude", model=None, budget_limits=(BudgetLimit.usd(1),))
+
+
+@pytest.mark.parametrize(
+    "vendor,codes",
+    [
+        (
+            "claude",
+            {
+                "subtype": "quota",
+                "terminal_reason": "max_turns",
+                "api_error_status": 529,
+                "quota_window": "seven_day",
+                "quota_resets_at": 1_900_000_000,
+            },
+        ),
+        (
+            "codex",
+            {
+                "status": "failed",
+                "error_info": "usageLimitExceeded",
+                "quota_window": "primary",
+                "quota_resets_at": 1_900_000_000,
+            },
+        ),
+    ],
+)
+def test_a_used_up_quota_says_when_to_try_again(tmp_path, vendor, codes):
+    error, _session, task, events = _run(tmp_path, vendor, failure="quota", model="named")
+    assert error is not None and error.codes == codes
+    assert error.retry_at == datetime.fromtimestamp(1_900_000_000, UTC)
+    # The record says it too, so a worker that died after the run can still defer.
+    assert task.error["codes"]["quota_resets_at"] == 1_900_000_000
+    assert events[-1].payload["codes"] == codes
+
+
+@pytest.mark.parametrize(
+    "vendor,failure",
+    # A login that goes on past its window at extra cost, and a full window that isn't why.
+    [("claude", "error_max_turns"), ("claude", "overage"), ("codex", "failed")],
+)
+def test_a_failure_the_quota_did_not_cause_has_no_retry_time(tmp_path, vendor, failure):
+    error, *_ = _run(tmp_path, vendor, failure=failure, model="named")
+    assert error is not None and error.retry_at is None
+    assert "quota_resets_at" not in error.codes
+
+
+def test_used_up_quota_waits_for_the_last_window_to_reset():
+    # A CLI writes these, so a time that isn't one is passed over.
+    windows = [("a", 5), ("b", 9), ("d", "soon"), ("e", 10**30), ("f", None), ("g", True)]
+    assert used_up_quota(windows) == {"quota_window": "b", "quota_resets_at": 9}
+    assert used_up_quota([]) == {}
+    assert ExternalAgentError(codes={"quota_resets_at": -1}).retry_at is None

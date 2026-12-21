@@ -34,6 +34,9 @@ class BoundedCodexTransport:
     _transport_messages: int = 0
     # Frames kept for `raw_events`, filled by the reader thread. None keeps nothing.
     raw_frames: deque[dict[str, Any]] | None = None
+    # The latest report of each metered limit's windows, by limit id and window name,
+    # kept for a used-up quota's reset time.
+    quota_windows: dict[tuple[str | None, str], dict[str, Any]] | None = None
 
     def stop_transport(self) -> None:
         """Unblock SDK writes even when guest cleanup reported a failure."""
@@ -65,9 +68,26 @@ class BoundedCodexTransport:
             raise ExternalAgentError("Codex returned an invalid transport frame.")
         # A delta is a piece of an item that `item/completed` carries whole. A secret
         # split across two deltas couldn't be recognized in either.
+        if message.get("method") == "account/rateLimits/updated":
+            self._keep_quota_windows(message.get("params"))
         if self.raw_frames is not None and not _is_delta(message):
             self.raw_frames.append(message)
         return message
+
+    def _keep_quota_windows(self, params: Any) -> None:
+        snapshot = params.get("rateLimits") if isinstance(params, dict) else None
+        if not isinstance(snapshot, dict):
+            return
+        limit_id = snapshot.get("limitId")
+        if not isinstance(limit_id, str):
+            limit_id = None
+        windows = dict(self.quota_windows or {})
+        for name in ("primary", "secondary"):
+            # An update leaves out (or nulls) the windows it says nothing about.
+            if isinstance(window := snapshot.get(name), dict):
+                windows[limit_id, name] = window
+        # Replaced whole: the adapter reads it from another thread.
+        self.quota_windows = windows
 
     def _start_stderr_drain_thread(self) -> None:
         if self._proc is None or self._proc.stderr is None:

@@ -7,6 +7,7 @@ import sys
 FAILURE = os.environ.get("CLI_FAILURE", "")
 HELD = os.environ.get("HELD_TOKEN", "")
 WHY = f"why it failed with {HELD}"
+QUOTA_RESET = 1_900_000_000
 
 
 def send(value):
@@ -23,6 +24,11 @@ def claude(message):
     ids = {"session_id": "test", "uuid": "event"}
     send({"type": "system", "subtype": "init", "model": "chosen-model", "tools": ["Read"], **ids})
     info = {"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.25, "resetsAt": 9}
+    if FAILURE in {"quota", "overage"}:
+        # The login's window is used up: this event ends the run, and says when it resets.
+        info = {"status": "rejected", "rateLimitType": "seven_day", "resetsAt": QUOTA_RESET}
+        if FAILURE == "overage":
+            info["overageStatus"] = "allowed"
     send({"type": "rate_limit_event", "rate_limit_info": info, **ids})
     if os.environ.get("CLI_UNSTORABLE"):
         send({"type": "newer_than_the_sdk", "note": "a\0b", **ids})
@@ -119,11 +125,24 @@ def codex(message):
             send({"method": "thread/tokenUsage/updated", "params": params})
         if FAILURE == "crash":
             sys.exit(3)
-        error = None
+        status, error = "completed", None
         if FAILURE:
-            info = {"httpConnectionFailed": {"httpStatusCode": 502}}
+            primary = {"usedPercent": 100, "resetsAt": QUOTA_RESET}
+            secondary = {"usedPercent": 40, "resetsAt": QUOTA_RESET + 1}
+            other = {"usedPercent": 10, "resetsAt": QUOTA_RESET + 2}
+            # An update can leave a window out, and another metered limit has its own.
+            for limits in (
+                {"limitId": "codex", "primary": primary},
+                {"limitId": "codex", "primary": None, "secondary": secondary},
+                {"limitId": "codex_other", "primary": other},
+            ):
+                send({"method": "account/rateLimits/updated", "params": {"rateLimits": limits}})
+            if FAILURE == "quota":
+                status, info = "failed", "usageLimitExceeded"
+            else:
+                status, info = FAILURE, {"httpConnectionFailed": {"httpStatusCode": 502}}
             error = {"message": WHY, "codexErrorInfo": info}
-        turn = {"id": "turn", "status": FAILURE or "completed", "items": [], "error": error}
+        turn = {"id": "turn", "status": status, "items": [], "error": error}
         send({"method": "turn/completed", "params": {"threadId": "thread", "turn": turn}})
         sys.exit(0)
 

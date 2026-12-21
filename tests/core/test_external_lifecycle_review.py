@@ -63,6 +63,7 @@ def _sdk(monkeypatch, receive, disconnect):
             ClaudeAgentOptions=SimpleNamespace,
             HookMatcher=SimpleNamespace,
             AssistantMessage=type("Assistant", (), {}),
+            RateLimitEvent=type("RateLimit", (), {}),
             UserMessage=type("User", (), {}),
             StreamEvent=type("Stream", (), {}),
             ResultMessage=_Result,
