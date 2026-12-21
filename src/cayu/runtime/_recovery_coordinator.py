@@ -115,6 +115,7 @@ from cayu.context.structured_output import (
     StructuredOutputSpec,
     require_secret_free_structured_output_spec,
 )
+from cayu.context.structured_output_checks import StructuredOutputChecks
 from cayu.environments.factory import EnvironmentFactoryOperation
 from cayu.events import (
     Event,
@@ -645,6 +646,7 @@ class RecoveryCoordinator:
         pending_tool_round_recovery: PendingToolRoundRecovery,
         deferred_input: DeferredInteractionInput,
         secret_redactor: SecretRedactor,
+        structured_output_checks: StructuredOutputChecks,
         clock: Callable[[], datetime],
         effective_retry_policy: EffectiveRetryPolicy,
         run_ceiling: Callable[[], RunCeiling],
@@ -691,6 +693,7 @@ class RecoveryCoordinator:
         self._deferred_input = deferred_input
         self._tool_invocation = tool_invocation
         self._secret_redactor = secret_redactor
+        self._structured_output_checks = structured_output_checks
         self._clock = clock
         self._effective_retry_policy = effective_retry_policy
         self._run_ceiling = run_ceiling
@@ -1413,6 +1416,7 @@ class RecoveryCoordinator:
                         }
                         await self._execution_profile_continuation.validate(**current)
 
+        self._structured_output_checks.require(structured_output)
         _require_native_structured_output_support(
             structured_output, registered_provider=registered_provider
         )
@@ -3652,6 +3656,7 @@ class RecoveryCoordinator:
             retry_policy=invocation_semantics.retry_policy,
             invocation_semantics_available=True,
         )
+        self._structured_output_checks.require(effective_structured_output)
         _require_native_structured_output_support(
             effective_structured_output, registered_provider=registered_provider
         )

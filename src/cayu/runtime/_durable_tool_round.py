@@ -629,6 +629,9 @@ class DurableToolRound:
         durable_validation = pending_round.structured_output_validation
         if durable_validation is None:
             raise RuntimeError("Structured-output tool round lost its authoritative validation.")
+        if spec.check is not None and validation.valid and not durable_validation.valid:
+            # The check refused what the schema accepts, or broke; the completion recorded it.
+            validation = durable_validation.model_copy(deep=True)
         if durable_validation != structured_output_tool_round._redact_structured_output_validation(
             validation,
             redactor,
@@ -937,7 +940,12 @@ class DurableToolRound:
         """Bind validation events and retry intent to the exact round publication."""
         session = self._session
         tool_round_identity = self._identity
-        retry_scheduled = not validation.valid and retry_allowed and attempt <= spec.max_retries
+        retry_scheduled = (
+            not validation.valid
+            and validation.repairable
+            and retry_allowed
+            and attempt <= spec.max_retries
+        )
         validating_event = structured_output_tool_round._structured_output_validating_event(
             session=session,
             registered_agent=registered_agent,

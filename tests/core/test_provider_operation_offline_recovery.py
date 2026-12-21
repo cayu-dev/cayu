@@ -8692,6 +8692,218 @@ def test_offline_recovery_restores_structured_output_tool_contract() -> None:
     asyncio.run(scenario())
 
 
+_CHECKED_SPEC = StructuredOutputSpec(
+    json_schema={
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+    },
+    check="cited",
+)
+
+
+def _broken_check(_output):
+    raise ZeroDivisionError("division by zero")
+
+
+async def _lose_a_budgeted_call(check, *, answer, cancellable=False, task_store=None, task=None):
+    """Run a priced background call, lose its worker, then let the provider finish it."""
+
+    provider = (
+        _CancellableBudgetedOfflineOperationProvider()
+        if cancellable
+        else _BudgetedOfflineOperationProvider()
+    )
+    ledger = InMemoryBudgetLedger(reservation_ttl_seconds=None)
+    store = InMemorySessionStore()
+
+    def application(*, registered=True) -> CayuApp:
+        app = CayuApp(
+            session_store=store,
+            task_store=task_store,
+            budget_ledger=ledger,
+            budget_policy=_budget_policy(provider.name),
+            enable_logging=False,
+        )
+        app.register_provider(provider, default=True)
+        app.register_agent(AgentSpec(name="assistant", model="fake-model"))
+        if registered:
+            app.register_structured_output_check("cited", check)
+        return app
+
+    with pytest.raises(_SimulatedProcessLoss):
+        async for _event in application().run(
+            RunRequest(
+                agent_name="assistant",
+                session_id="checked",
+                messages=[Message.text("user", "answer with a citation")],
+                structured_output=_CHECKED_SPEC,
+                **(
+                    {}
+                    if task is None
+                    else {
+                        "task_id": task.id,
+                        "task_worker_id": task.worker_id,
+                        "task_lease_expires_at": task.lease_expires_at,
+                    }
+                ),
+            )
+        ):
+            pass
+    provider.adapter.events = (
+        ModelStreamEvent.tool_call(
+            id="final", name=STRUCTURED_OUTPUT_TOOL_NAME, arguments={"output": answer}
+        ),
+        ModelStreamEvent.completed(
+            {
+                "finish_reason": "tool_calls",
+                "usage": {"input_tokens": 3, "output_tokens": 4},
+            }
+        ),
+    )
+    provider.adapter.status = ProviderOperationStatus.COMPLETED
+    stage = await store.load_active_model_completion_stage("checked")
+    assert stage is not None
+    [reservation_id] = stage.stage.reservation_ids
+    return application, store, ledger, reservation_id
+
+
+_RECOVER_CHECKED = IncompleteSessionRecoveryRequest(session_id="checked", inactive_for_seconds=0)
+
+
+def test_recovery_settles_every_verdict_as_it_settles_a_schema_failure() -> None:
+    """A check that refuses or breaks changes what is recorded, never how it is settled."""
+
+    async def settle(check, answer):
+        application, store, ledger, reservation_id = await _lose_a_budgeted_call(
+            check, answer=answer
+        )
+        app = application()
+        result = await app.recover_incomplete_session(_RECOVER_CHECKED)
+        again = await app.recover_incomplete_session(_RECOVER_CHECKED)
+        session = await store.load("checked")
+        assert session is not None
+        assert await store.load_active_model_completion_stage("checked") is None
+        reservation = await ledger.load_reservation(reservation_id)
+        events = await store.load_events("checked")
+        [failed] = [e for e in events if e.type is EventType.STRUCTURED_OUTPUT_FAILED]
+        return failed.payload["errors"][0]["message"], {
+            "session": session.status,
+            "actions": (result.actions, again.actions),
+            "events": [event.type for event in events],
+            "reservation": (reservation.status, reservation.actual_amount),
+        }
+
+    async def scenario() -> None:
+        invalid, expected = await settle(lambda _output: None, {"wrong": "shape"})
+        refused, refused_state = await settle(lambda _output: "cites nothing", {"answer": "x"})
+        broken, broken_state = await settle(_broken_check, {"answer": "x"})
+
+        assert "required property" in invalid
+        assert refused == "cites nothing"
+        assert broken == "Structured output check cited failed (ZeroDivisionError)."
+        assert refused_state == expected
+        assert broken_state == expected
+        # The paid call is priced, not left reserved, and the session isn't left running.
+        assert expected["reservation"][0] == "reconciled"
+        assert expected["reservation"][1] == Decimal("0.000011")
+        assert expected["session"] is SessionStatus.INTERRUPTED
+        assert EventType.STRUCTURED_OUTPUT_RETRY not in expected["events"]
+
+    asyncio.run(scenario())
+
+
+def test_a_broken_check_hands_an_expired_workers_task_to_the_next_one() -> None:
+    from cayu.tasks import run_task_worker
+
+    async def scenario() -> None:
+        now = [datetime.now(UTC)]
+        tasks = InMemoryTaskStore(ownership_clock=lambda: now[0])
+        await tasks.create_task(TaskCreate(task_id="checked-task", type="job"))
+        task = await tasks.claim_task("lost-worker", lease_seconds=30)
+        assert task is not None
+        application, _store, _ledger, _reservation = await _lose_a_budgeted_call(
+            _broken_check, answer={"answer": "x"}, task_store=tasks, task=task
+        )
+        app = application()
+        await app.recover_incomplete_session(_RECOVER_CHECKED)
+        held = await tasks.load_task("checked-task")
+        assert held is not None and held.worker_id == "lost-worker"
+
+        now[0] += timedelta(minutes=5)
+        continued = []
+
+        async def fresh(_app, task, _worker_id):
+            raise AssertionError(f"{task.id} already has a session")
+
+        async def continuation(_app, task, worker_id):
+            continued.append((task.id, task.session_id, worker_id))
+
+        await run_task_worker(
+            app,
+            tasks,
+            fresh,
+            worker_id="next-worker",
+            max_tasks=1,
+            poll_interval_s=0.01,
+            recovered_interrupted_task_handler=continuation,
+        )
+        assert continued == [("checked-task", "checked", "next-worker")]
+
+    asyncio.run(asyncio.wait_for(scenario(), 60))
+
+
+def test_recovery_leaves_the_answer_for_a_process_that_has_the_check() -> None:
+    async def scenario() -> None:
+        application, store, _ledger, _reservation = await _lose_a_budgeted_call(
+            lambda _output: None, answer={"answer": "x"}
+        )
+        before = await store.load("checked")
+        recorded = [event.id for event in await store.load_events("checked")]
+        with pytest.raises(ValueError, match="not registered: cited"):
+            await application(registered=False).recover_incomplete_session(_RECOVER_CHECKED)
+        # Refused before it fenced the session or asked the provider.
+        assert await store.load("checked") == before
+        assert [event.id for event in await store.load_events("checked")] == recorded
+
+        result = await application().recover_incomplete_session(_RECOVER_CHECKED)
+        assert EventType.STRUCTURED_OUTPUT_VALIDATED in {event.type for event in result.events}
+
+    asyncio.run(scenario())
+
+
+def test_interrupting_does_not_need_the_check() -> None:
+    """The provider finished before it could be cancelled, in a process without the check."""
+
+    async def scenario() -> None:
+        application, store, ledger, reservation_id = await _lose_a_budgeted_call(
+            lambda _output: None, answer={"answer": "x"}, cancellable=True
+        )
+        app = application(registered=False)
+        provider = app.get_provider(_CancellableBudgetedOfflineOperationProvider.name)
+
+        async def already_completed(state):
+            return ProviderOperationSnapshot(state=state, status=ProviderOperationStatus.COMPLETED)
+
+        provider.adapter.cancel = already_completed
+        async for _event in app.interrupt_session(
+            InterruptSessionRequest(session_id="checked", reason="stop")
+        ):
+            pass
+        await app.recover_incomplete_session(_RECOVER_CHECKED)
+        session = await store.load("checked")
+        assert session is not None and session.status is SessionStatus.INTERRUPTED
+        assert (await ledger.load_reservation(reservation_id)).status == "reconciled"
+        [failed] = [
+            event
+            for event in await store.load_events("checked")
+            if event.type is EventType.STRUCTURED_OUTPUT_FAILED
+        ]
+        assert "not registered in this process" in failed.payload["errors"][0]["message"]
+
+    asyncio.run(scenario())
+
+
 def test_offline_recovery_preserves_an_ordinary_tool_call_during_structured_output() -> None:
     async def scenario() -> None:
         store = InMemorySessionStore()

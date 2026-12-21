@@ -208,7 +208,8 @@ def _validate_durable_structured_output_validation(
 ) -> StructuredOutputValidation:
     if (
         type(value) is not dict
-        or set(value) != {"valid", "output", "errors"}
+        or set(value) - {"repairable"} != {"valid", "output", "errors"}
+        or value.get("repairable", False) is not False
         or type(value.get("valid")) is not bool
         or type(value.get("errors")) is not list
     ):
@@ -761,6 +762,10 @@ def _validate_structured_output_tool_round_marker(
         raise SessionRuntimePublicationConflict(
             "The durable structured-output validation is malformed."
         ) from exc
+    if auxiliary.retry_scheduled and not durable_validation.repairable:
+        raise SessionRuntimePublicationConflict(
+            "Structured-output auxiliary retry asks the model to repair a broken check."
+        )
     durable_errors = tuple(error.model_dump(mode="json") for error in durable_validation.errors)
     if (
         auxiliary.valid != durable_validation.valid

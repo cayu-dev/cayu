@@ -119,6 +119,7 @@ from cayu.context.structured_output import (
     structured_output_tool_instruction,
     structured_output_tool_spec,
 )
+from cayu.context.structured_output_checks import StructuredOutputChecks
 from cayu.context.thinking import ThinkingConfig, thinking_config_payload
 from cayu.deadlines import current_execution_deadline
 from cayu.events import (
@@ -944,6 +945,7 @@ class ModelStepExecutor:
         max_total_file_attachment_bytes: int,
         max_file_attachments_per_request: int,
         secret_redactor: SecretRedactor,
+        structured_output_checks: StructuredOutputChecks,
         clock: Callable[[], datetime],
         apply_budget_evaluation: BudgetEvaluationEventStream,
         apply_limit_evaluation: LimitEvaluationEventStream,
@@ -997,6 +999,7 @@ class ModelStepExecutor:
             run_limit_controller=run_limit_controller,
             cancellation=self._provider_operation_cancellation,
             secret_redactor=secret_redactor,
+            structured_output_checks=structured_output_checks,
             clock=clock,
         )
         self._live_model_attempt = LiveModelAttempt(
@@ -1004,6 +1007,7 @@ class ModelStepExecutor:
             event_writer=event_writer,
             session_control=session_control,
             secret_redactor=secret_redactor,
+            structured_output_checks=structured_output_checks,
             clock=clock,
             provider_operation_start=self._provider_operation_start,
             provider_operation_cancellation=self._provider_operation_cancellation,

@@ -293,6 +293,8 @@ _DURABLE_STRUCTURE_KEYS = (_DURABLE_STRUCTURE_STRING_FIELDS | _DURABLE_SHA256_ST
     "reason",
     "rank",
     "repair_prompt",
+    "repairable",
+    "check",
     "requires_cache_write_ttls",
     "reservation",
     "reserved_output_tokens",

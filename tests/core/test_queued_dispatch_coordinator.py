@@ -83,6 +83,7 @@ async def run():
         get_session_store=lambda: store,
         runtime_session_store=_RuntimeCheckpointSessionStore(store),
         engine=object(), subagents=object(), redactor=SecretRedactor(),
+        structured_output_checks=object(),
         resolve_session=resolve_session, get_agent=unexpected, get_provider=unexpected,
         get_environment=unexpected, redact_request=unexpected, project_event=project,
         load_model_completion=unexpected, run=unexpected, dispatch=unexpected,

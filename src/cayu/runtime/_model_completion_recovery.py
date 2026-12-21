@@ -1412,7 +1412,11 @@ class ModelCompletionRecovery:
         ):
             raise RuntimeError("Closed structured output has malformed validation authority.")
         retry = auxiliary["retry_scheduled"]
-        if retry and (validation.valid or pending.structured_output_attempt > spec.max_retries):
+        if retry and (
+            validation.valid
+            or not validation.repairable
+            or pending.structured_output_attempt > spec.max_retries
+        ):
             raise RuntimeError("Closed structured output retry conflicts with its policy.")
         identity = pending_rounds.pending_tool_round_identity(pending)
         expected: list[Event] = []

@@ -285,6 +285,7 @@ from cayu.context.footprints import (
     RequestFootprintConfig,
     copy_request_footprint_config,
 )
+from cayu.context.structured_output_checks import StructuredOutputCheck, StructuredOutputChecks
 from cayu.deadlines import (
     ExecutionDeadline,
     ExecutionDeadlineExceeded,
@@ -1493,6 +1494,7 @@ class CayuApp(
             admission=self._admission,
         )
         self._task_types = ApplicationTaskTypes(self._secret_redactor)
+        self._structured_output_checks = StructuredOutputChecks(self._secret_redactor)
         self._verified_task_handlers: dict[str, VerifiedTaskHandler] = {}
         self._knowledge_publication_scope = KnowledgePublicationScope()
         self._provider_registry = ApplicationProviderRegistry(secret_redactor=self._secret_redactor)
@@ -1695,6 +1697,7 @@ class CayuApp(
         )
 
         self._model_step_executor = ModelStepExecutor(
+            structured_output_checks=self._structured_output_checks,
             automatic_compaction=self._automatic_compaction,
             session_store=self._runtime_session_store,
             recovery_cleanup_supervisor=self._recovery_cleanup_supervisor,
@@ -1831,6 +1834,7 @@ class CayuApp(
         )
 
         self._session_preparation = SessionPreparation(
+            structured_output_checks=self._structured_output_checks,
             session_store=self._runtime_session_store,
             task_store=self.task_store,
             environment_lifecycle=self._environment_lifecycle,
@@ -1918,6 +1922,7 @@ class CayuApp(
         )
 
         self._session_engine = SessionEngine(
+            structured_output_checks=self._structured_output_checks,
             interruption_cleanup=self._interruption_cleanup,
             session_outcomes=self._session_outcomes,
             session_tasks=self._session_tasks,
@@ -1996,6 +2001,7 @@ class CayuApp(
         )
 
         self._incomplete_recovery = IncompleteSessionRecovery(
+            structured_output_checks=self._structured_output_checks,
             unregistered_fork_refusal=self._agent_registry.unregistered_fork_refusal,
             session_tasks=self._session_tasks,
             resource_access_policy=resource_access_policy,
@@ -2030,6 +2036,7 @@ class CayuApp(
         )
 
         self._recovery_coordinator = RecoveryCoordinator(
+            structured_output_checks=self._structured_output_checks,
             ensure_session_environment=partial(ensure_session_environment, self),
             fork_workspace_scope=self._fork_workspace_scope,
             recovery_admission=self._recovery_admission,
@@ -2176,6 +2183,7 @@ class CayuApp(
         )
 
         self._queued_dispatch_coordinator = QueuedDispatchCoordinator(
+            structured_output_checks=self._structured_output_checks,
             get_session_store=lambda: self.session_store,
             runtime_session_store=self._runtime_session_store,
             engine=self._session_engine,
@@ -6236,6 +6244,16 @@ class CayuApp(
     def list_task_types(self) -> list[TaskTypeSpec]:
         """Return detached public task declarations."""
         return self._task_types.list_types()
+
+    def register_structured_output_check(self, name: str, check: StructuredOutputCheck) -> None:
+        """Let ``StructuredOutputSpec(check=name)`` refuse an output its schema accepts.
+
+        ``check`` takes the output and returns why it is refused, or ``None`` to accept it;
+        it may be async. The refusal text goes to the model in the same repair turn as a
+        schema failure. Register it in every process that runs or resumes such sessions.
+        """
+
+        self._structured_output_checks.register(name, check)
 
     def register_completion_verifier(
         self,

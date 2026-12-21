@@ -24,6 +24,7 @@ from cayu._validation import (
 )
 from cayu.context.base import ContextInputCoverage
 from cayu.context.structured_output import STRUCTURED_OUTPUT_TOOL_NAME, StructuredOutputStrategy
+from cayu.context.structured_output_checks import StructuredOutputChecks
 from cayu.events import (
     Event,
     EventType,
@@ -611,6 +612,7 @@ class ProviderOperationRecoveryOwner:
         run_limit_controller: RunLimitController,
         cancellation: ProviderOperationCancellationOwner,
         secret_redactor: SecretRedactor,
+        structured_output_checks: StructuredOutputChecks,
         clock: Callable[[], datetime],
     ) -> None:
         self._session_store = session_store
@@ -618,6 +620,7 @@ class ProviderOperationRecoveryOwner:
         self._run_limit_controller = run_limit_controller
         self._provider_operation_cancellation = cancellation
         self._secret_redactor = secret_redactor
+        self._structured_output_checks = structured_output_checks
         self._clock = clock
 
     def progress_event(
@@ -2217,10 +2220,13 @@ class ProviderOperationRecoveryOwner:
             and any(call.name == STRUCTURED_OUTPUT_TOOL_NAME for call in tool_calls)
         ):
             try:
+                validation = _validate_structured_output_tool_round(
+                    tool_calls=tool_calls,
+                    spec=recovery_context.structured_output,
+                )
                 structured_output_validation = _redact_structured_output_validation(
-                    _validate_structured_output_tool_round(
-                        tool_calls=tool_calls,
-                        spec=recovery_context.structured_output,
+                    await self._structured_output_checks.apply(
+                        recovery_context.structured_output, validation
                     ),
                     self._secret_redactor,
                 )

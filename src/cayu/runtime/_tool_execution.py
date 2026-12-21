@@ -409,15 +409,7 @@ def _log_tool_exception(
     """
 
     try:
-        source_redactor = redactor.with_python_repr_forms()
-        # Group tracebacks prefix every line of a leaf's message with ``|``,
-        # which splits a multiline secret apart. Mask whole secrets first,
-        # then any line of a multiline secret that is still visible.
-        line_redactor = redactor.with_line_forms()
-
-        def mask(text: str) -> str:
-            return line_redactor.redact_text(source_redactor.redact_text(text))
-
+        mask = redactor.diagnostic_mask()
         try:
             rendered = mask("".join(traceback_module.format_exception(exception))).rstrip()
         except BaseException:

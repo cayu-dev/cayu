@@ -24957,8 +24957,18 @@ export type StructuredOutputPart = {
  * StructuredOutputSpec
  *
  * Provider-neutral JSON structured output requirement.
+ *
+ * ``check`` names a check registered with ``CayuApp.register_structured_output_check``.
+ * It judges an output the schema accepts, and its refusal takes the same repair turn and
+ * counts toward the same ``max_retries`` as a schema failure. It needs the ``tool``
+ * strategy: a native answer is recorded as plain text, with no place for a refusal that
+ * a resumed session could read back.
  */
 export type StructuredOutputSpec = {
+    /**
+     * Check
+     */
+    check?: string | null;
     /**
      * Json Schema
      */

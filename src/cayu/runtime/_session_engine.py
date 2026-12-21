@@ -68,6 +68,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from cayu.context.structured_output_checks import StructuredOutputCheckError, StructuredOutputChecks
 from cayu.releases import release_event_fields
 from cayu.resource_access import ResourceAccessPolicy, ResourceSessionStream, restore_session_stream
 from cayu.runtime import _execution_profile_continuation as execution_profile_continuation
@@ -702,6 +703,7 @@ class SessionEngine(BeforeStopPolicies):
         deferred_input: DeferredInteractionInput,
         recovery_cleanup_supervisor: RecoveryCleanupSupervisor,
         secret_redactor: SecretRedactor,
+        structured_output_checks: StructuredOutputChecks,
         clock: Callable[[], datetime],
         runtime_hooks: tuple[runtime_records.RegisteredRuntimeHook, ...],
         loop_policies: tuple[LoopPolicy, ...],
@@ -770,6 +772,7 @@ class SessionEngine(BeforeStopPolicies):
             raise TypeError("recovery_cleanup_supervisor must be a RecoveryCleanupSupervisor.")
         self._recovery_cleanup_supervisor = recovery_cleanup_supervisor
         self._secret_redactor = secret_redactor
+        self._structured_output_checks = structured_output_checks
         self._workflow_structured_output_handoff = WorkflowStructuredOutputHandoff()
         self._clock = clock
         self._runtime_hooks = runtime_hooks
@@ -4907,6 +4910,7 @@ class SessionEngine(BeforeStopPolicies):
                 if model_failover is None
                 else model_failover.registered_providers
             )
+            self._structured_output_checks.require(request.structured_output)
             for candidate_provider in candidate_providers:
                 _require_native_structured_output_support(
                     request.structured_output, registered_provider=candidate_provider
@@ -7650,12 +7654,22 @@ class SessionEngine(BeforeStopPolicies):
                 and finish_decision is None
             ):
                 recovered_attempt = recovered_structured_outcome.payload.get("attempt")
+                if (
+                    structured_output is not None
+                    and type(recovered_attempt) is int
+                    and recovered_attempt <= structured_output.max_retries
+                ):
+                    # Attempts were left, so the recorded verdict was one a repair can't fix.
+                    raise StructuredOutputCheckError(
+                        recovered_structured_outcome.payload["errors"][0]["message"]
+                    )
                 raise RuntimeError(
                     f"Structured output validation failed after {recovered_attempt} attempt(s)."
                 )
             # Typed backstop for a missed entrance: every entry point already
             # preflights this before touching persisted state. Here the session
             # is running, so a raise fails it cleanly instead of preventing it.
+            self._structured_output_checks.require(structured_output)
             _require_native_structured_output_support(
                 structured_output, registered_provider=registered_provider
             )
@@ -8703,6 +8717,8 @@ class SessionEngine(BeforeStopPolicies):
                         async for event in finish_interruption(pending=True):
                             yield event
                         return
+                    if not validation.repairable:
+                        raise StructuredOutputCheckError(validation.errors[0].message)
                     if structured_output_retries >= structured_output.max_retries:
                         raise RuntimeError(
                             "Structured output validation failed after "

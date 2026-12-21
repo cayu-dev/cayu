@@ -9,7 +9,15 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from cayu._validation import (
     DurableValueError,
@@ -157,7 +165,14 @@ class NativeStructuredOutputUnsupported(ValueError):
 
 
 class StructuredOutputSpec(BaseModel):
-    """Provider-neutral JSON structured output requirement."""
+    """Provider-neutral JSON structured output requirement.
+
+    ``check`` names a check registered with ``CayuApp.register_structured_output_check``.
+    It judges an output the schema accepts, and its refusal takes the same repair turn and
+    counts toward the same ``max_retries`` as a schema failure. It needs the ``tool``
+    strategy: a native answer is recorded as plain text, with no place for a refusal that
+    a resumed session could read back.
+    """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -166,6 +181,14 @@ class StructuredOutputSpec(BaseModel):
     max_retries: StrictInt = Field(default=2, ge=0, le=8)
     repair_prompt: str | None = None
     strategy: StructuredOutputStrategy = StructuredOutputStrategy.TOOL
+    # Stored only when set, so a spec without a check keeps its stored form.
+    check: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def require_tool_strategy_for_check(self) -> StructuredOutputSpec:
+        if self.check is not None and self.strategy is not StructuredOutputStrategy.TOOL:
+            raise ValueError("A structured output check requires strategy='tool'.")
+        return self
 
     @field_validator("strategy", mode="before")
     @classmethod
@@ -185,7 +208,7 @@ class StructuredOutputSpec(BaseModel):
         _check_json_schema(copied)
         return copied
 
-    @field_validator("name", "repair_prompt")
+    @field_validator("name", "repair_prompt", "check")
     @classmethod
     def validate_optional_nonblank_strings(
         cls,
@@ -237,6 +260,15 @@ class StructuredOutputValidation(BaseModel):
     valid: bool
     output: Any | None = None
     errors: list[StructuredOutputError] = Field(default_factory=list)
+    # False when asking the model again can't help, because the application's own check
+    # broke. Stored only then.
+    repairable: bool = Field(default=True, exclude_if=lambda value: value is True)
+
+    @model_validator(mode="after")
+    def require_errors_for_unrepairable_output(self) -> StructuredOutputValidation:
+        if not self.repairable and (self.valid or not self.errors):
+            raise ValueError("Only an invalid structured output with errors is unrepairable.")
+        return self
 
     @field_validator("output", mode="before")
     @classmethod
@@ -290,6 +322,7 @@ def copy_structured_output_spec(
         max_retries=spec.max_retries,
         repair_prompt=spec.repair_prompt,
         strategy=spec.strategy,
+        check=spec.check,
     )
 
 
@@ -424,6 +457,7 @@ def require_secret_free_structured_output_spec(
         raise TypeError("redactor must be a SecretRedactor.")
     payload = spec.model_dump(mode="json")
     public_structure = {
+        "check",
         "json_schema",
         "max_retries",
         "name",
@@ -432,6 +466,7 @@ def require_secret_free_structured_output_spec(
     }
     redactor.require_no_secret_keys(
         {
+            "check": payload.get("check"),
             "json_schema": None,
             "max_retries": payload["max_retries"],
             "name": payload["name"],
@@ -447,7 +482,7 @@ def require_secret_free_structured_output_spec(
         redactor=redactor,
         field_name=f"{field_name}.json_schema",
     )
-    for authority_field in ("name", "strategy"):
+    for authority_field in ("name", "strategy", "check"):
         value = payload.get(authority_field)
         if type(value) is str and redactor.redact_text(value) != value:
             raise ValueError(
@@ -456,7 +491,7 @@ def require_secret_free_structured_output_spec(
             )
     redacted_payload = redactor.redact_json_values(
         payload,
-        preserve_string_fields={"name", "strategy"},
+        preserve_string_fields={"name", "strategy", "check"},
     )
     if redacted_payload != payload:
         raise ValueError(

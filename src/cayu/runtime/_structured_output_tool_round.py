@@ -22,6 +22,7 @@ from cayu.context.structured_output import (
     structured_output_repair_lead,
     validate_structured_output_tool_arguments,
 )
+from cayu.context.structured_output_checks import StructuredOutputChecks
 from cayu.events import (
     Event,
     EventType,
@@ -107,6 +108,27 @@ def _validate_structured_output_tool_round(
     return validate_structured_output_tool_arguments(internal_calls[0].arguments, spec)
 
 
+async def check_structured_output_tool_round(
+    checks: StructuredOutputChecks,
+    *,
+    tool_calls: list[runtime_records.ToolCallRequest],
+    spec: StructuredOutputSpec,
+) -> StructuredOutputValidation | None:
+    """The round's validation after the spec's check; ``None`` when no check applies.
+
+    Also ``None`` for an output that can't be stored, which the caller's own validation
+    then reports.
+    """
+
+    if spec.check is None or not _has_structured_output_tool_call(tool_calls):
+        return None
+    try:
+        validation = _validate_structured_output_tool_round(tool_calls=tool_calls, spec=spec)
+    except (TypeError, ValueError):
+        return None
+    return await checks.apply(spec, validation)
+
+
 def _structured_output_tool_round_outcomes(
     *,
     tool_calls: list[runtime_records.ToolCallRequest],
@@ -129,7 +151,11 @@ def _structured_output_tool_round_outcomes(
     outcomes: list[runtime_records.ToolCallOutcome] = []
     for tool_call in tool_calls:
         if tool_call.name == STRUCTURED_OUTPUT_TOOL_NAME:
-            content = f"Structured output rejected: {error_summary}\n\n{repair_lead}"
+            content = (
+                f"Structured output rejected: {error_summary}\n\n{repair_lead}"
+                if validation.repairable
+                else f"Structured output was not accepted: {error_summary}"
+            )
         else:
             content = (
                 "Tool was not executed because the structured-output finalizer was "
@@ -392,6 +418,7 @@ def _redact_structured_output_validation(
             )
             for error in validation.errors
         ],
+        repairable=validation.repairable,
     )
 
 

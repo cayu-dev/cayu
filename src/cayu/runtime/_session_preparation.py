@@ -22,6 +22,7 @@ from cayu.context.structured_output import StructuredOutputSpec
 from cayu.context.structured_output import (
     _require_native_structured_output_support as _require_provider_native_output_support,
 )
+from cayu.context.structured_output_checks import StructuredOutputChecks
 from cayu.deadlines import (
     ExecutionDeadline,
     current_execution_deadline,
@@ -214,6 +215,7 @@ class SessionPreparation:
         execution_profile_continuation: ExecutionProfileContinuation,
         session_finalization: SessionFinalization,
         secret_redactor: SecretRedactor,
+        structured_output_checks: StructuredOutputChecks,
         runtime_hooks: tuple[runtime_records.RegisteredRuntimeHook, ...],
         loop_policies: tuple[LoopPolicy, ...],
         loop_policy_execution_profile_identities: tuple[
@@ -246,6 +248,7 @@ class SessionPreparation:
         self._execution_profile_continuation = execution_profile_continuation
         self._session_finalization = session_finalization
         self._secret_redactor = secret_redactor
+        self._structured_output_checks = structured_output_checks
         self._runtime_hooks = runtime_hooks
         self._loop_policies = loop_policies
         if len(loop_policies) != len(loop_policy_execution_profile_identities):
@@ -817,6 +820,7 @@ class SessionPreparation:
                 )
             )
         )
+        self._structured_output_checks.require(request.structured_output)
         for candidate_provider, candidate_model in candidate_configurations:
             if candidate_provider is not registered_provider or candidate_model != model:
                 candidate_provider.provider.preflight_model_target(model=candidate_model)

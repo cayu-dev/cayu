@@ -9,6 +9,7 @@ from cayu.context.structured_output import (
     StructuredOutputStrategy,
     _require_native_structured_output_support,
 )
+from cayu.context.structured_output_checks import StructuredOutputChecks
 from cayu.events import Event, EventType
 from cayu.execution_profiles import (
     ExecutionProfileIdentity,
@@ -134,6 +135,7 @@ class QueuedDispatchCoordinator:
         engine: QueuedDispatchEngine,
         subagents: QueuedDispatchSubagents,
         redactor: SecretRedactor,
+        structured_output_checks: StructuredOutputChecks,
         resolve_session: Callable[[str], Awaitable[tuple[str, str | None]]],
         get_agent: Callable[[str], runtime_records.RegisteredAgentState],
         get_provider: Callable[[str | None], runtime_records.RegisteredProvider],
@@ -149,6 +151,7 @@ class QueuedDispatchCoordinator:
         self._engine = engine
         self._subagents = subagents
         self._redactor = redactor
+        self._structured_output_checks = structured_output_checks
         self._resolve_session = resolve_session
         self._get_agent = get_agent
         self._get_provider = get_provider
@@ -307,6 +310,7 @@ class QueuedDispatchCoordinator:
                     for component in sorted(unavailable, key=lambda item: item.value)
                 )
             )
+        self._structured_output_checks.require(durable_request.structured_output)
         if (
             durable_request.structured_output is not None
             and durable_request.structured_output.strategy is StructuredOutputStrategy.NATIVE

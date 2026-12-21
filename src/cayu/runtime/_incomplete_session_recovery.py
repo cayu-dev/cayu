@@ -52,6 +52,7 @@ from cayu.budgets.base import (
     copy_budget_policy,
 )
 from cayu.collaboration.access import CollaborationAccessContext
+from cayu.context.structured_output_checks import StructuredOutputChecks
 from cayu.deadlines import (
     ExecutionDeadlineExceeded,
     task_event_deadline_from_metadata,
@@ -720,6 +721,7 @@ class IncompleteSessionRecovery:
         resolve_registered_provider: Callable[[str], runtime_records.RegisteredProvider],
         runtime_hooks: tuple[runtime_records.RegisteredRuntimeHook, ...],
         secret_redactor: SecretRedactor,
+        structured_output_checks: StructuredOutputChecks,
         session_control: SessionControl[SessionUsageTracker],
         session_finalization: SessionFinalization,
         session_store: SessionStore,
@@ -754,6 +756,7 @@ class IncompleteSessionRecovery:
         self._resolve_registered_provider = resolve_registered_provider
         self._runtime_hooks = runtime_hooks
         self._secret_redactor = secret_redactor
+        self._structured_output_checks = structured_output_checks
         self._session_control = session_control
         self._session_finalization = session_finalization
         self._session_store = session_store
@@ -2767,6 +2770,19 @@ class IncompleteSessionRecovery:
                         f"{approval_task.lease_expires_at.isoformat()}."
                     ),
                 )
+        if (
+            active_model_completion is not None
+            and session.status is not SessionStatus.INTERRUPTING
+            and (
+                pending_provider_disposition is None
+                or pending_provider_disposition[0].action
+                is not ProviderOperationResolutionAction.FAIL
+            )
+        ):
+            # Refuse before the claim fences the session or the provider is contacted: a
+            # process that has the check can still recover the answer. An interruption
+            # doesn't wait for one: it stops the session whatever the answer is.
+            await self._require_structured_output_check(active_model_completion.stage)
         claim: _IncompleteRecoveryClaim | None = None
         invocation_context: InvocationContext | None = None
         authoritative_failure: BaseException | None = None
@@ -3408,6 +3424,30 @@ class IncompleteSessionRecovery:
                     retain_open_interaction_invocation=(retain_open_interaction_invocation),
                     retain_invocation_context=retain_invocation_context,
                 )
+
+    async def _require_structured_output_check(self, stage: ModelCompletionStage) -> None:
+        """Refuse a background operation whose answer needs a check this process lacks.
+
+        A stage with a recorded completion has its verdict, and one that isn't a
+        background operation has no answer left to judge.
+        """
+
+        if stage.state != "in_flight":
+            return
+        context = model_completion_recovery_context_from_stage(stage)
+        if (
+            context is None
+            or context.structured_output is None
+            or context.structured_output.check is None
+        ):
+            return
+        if (
+            stage.intent.get("provider_operation_start") is not None
+            or await load_recoverable_provider_operation(self._session_store, stage) is not None
+            or await load_recoverable_provider_operation_start(self._session_store, stage)
+            is not None
+        ):
+            self._structured_output_checks.require(context.structured_output)
 
     async def _closed_approval_awaiting_model(
         self, session: Session, *, interaction_id: str

@@ -92,4 +92,5 @@ from cayu.context.structured_output import StructuredOutputError as StructuredOu
 from cayu.context.structured_output import StructuredOutputSpec as StructuredOutputSpec
 from cayu.context.structured_output import StructuredOutputStrategy as StructuredOutputStrategy
 from cayu.context.structured_output import StructuredOutputValidation as StructuredOutputValidation
+from cayu.context.structured_output_checks import StructuredOutputCheck as StructuredOutputCheck
 from cayu.context.thinking import ThinkingConfig as ThinkingConfig

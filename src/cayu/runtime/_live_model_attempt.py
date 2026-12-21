@@ -40,6 +40,7 @@ from cayu.context.structured_output import (
     StructuredOutputStrategy,
     validate_structured_output_text,
 )
+from cayu.context.structured_output_checks import StructuredOutputChecks
 from cayu.environments.admission import ExecutionAdmissionError
 from cayu.events import Event, EventType, copy_event, event_with_runtime_generated_id
 from cayu.execution_profiles import ExecutionProfileIdentity, event_with_execution_profile_authority
@@ -149,6 +150,7 @@ from cayu.runtime._stream_delta_buffer import (
 from cayu.runtime._structured_output_tool_round import (
     _redact_structured_output_validation,
     _validate_structured_output_tool_round,
+    check_structured_output_tool_round,
 )
 from cayu.runtime.model_steps import AssistantStepResult, classify_assistant_step
 from cayu.runtime.provider_operations import (
@@ -344,6 +346,7 @@ class LiveModelAttempt:
         event_writer: RuntimeEventWriter,
         session_control: SessionControl[SessionUsageTracker],
         secret_redactor: SecretRedactor,
+        structured_output_checks: StructuredOutputChecks,
         clock: Callable[[], datetime],
         provider_operation_start: ProviderOperationStartOwner,
         provider_operation_cancellation: ProviderOperationCancellationOwner,
@@ -353,6 +356,7 @@ class LiveModelAttempt:
         self._event_writer = event_writer
         self._session_control = session_control
         self._secret_redactor = secret_redactor
+        self._structured_output_checks = structured_output_checks
         self._clock = clock
         self._provider_operation_start = provider_operation_start
         self._provider_operation_cancellation = provider_operation_cancellation
@@ -2033,9 +2037,18 @@ class LiveModelAttempt:
             terminal_failure: BaseException | None = (
                 post_completion_failure or provider_control_failure or durable_stream_failure
             )
+            checked_validation = None
             if terminal_failure is None:
                 try:
                     await self._session_control.raise_if_interrupted(session.id)
+                    if structured_output is not None and step_result is not None:
+                        # Run before the completion commits, so it records the verdict and
+                        # recovery never judges the same answer twice.
+                        checked_validation = await check_structured_output_tool_round(
+                            self._structured_output_checks,
+                            tool_calls=step_result.tool_calls,
+                            spec=structured_output,
+                        )
                 except (SessionInterruptedByRequest, asyncio.CancelledError) as exc:
                     terminal_failure = exc
             publication_cancellation = _take_model_completion_cancellation(
@@ -2095,7 +2108,8 @@ class LiveModelAttempt:
                         )
                     ):
                         candidate_validation = _redact_structured_output_validation(
-                            _validate_structured_output_tool_round(
+                            checked_validation
+                            or _validate_structured_output_tool_round(
                                 tool_calls=step_result.tool_calls,
                                 spec=structured_output,
                             ),

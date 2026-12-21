@@ -5,7 +5,7 @@ import json
 import re
 from bisect import bisect_right
 from collections import deque
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -142,6 +142,24 @@ class SecretRedactor:
         if len(values) == len(self._values):
             return self
         return SecretRedactor._from_values(tuple(sorted(values, key=len, reverse=True)))
+
+    def diagnostic_mask(self) -> Callable[[str], str]:
+        """Return a mask for diagnostic text, such as a rendered traceback.
+
+        It masks each whole secret first, in its escaped forms too
+        (``with_python_repr_forms``), then any line of a multiline secret that
+        is still visible (``with_line_forms``): an exception-group traceback
+        prefixes every line of a leaf's message, nested groups included, so a
+        multiline secret is split apart there.
+        """
+
+        whole = self.with_python_repr_forms()
+        lines = self.with_line_forms()
+
+        def mask(text: str) -> str:
+            return lines.redact_text(whole.redact_text(text))
+
+        return mask
 
     def redact_cut_text(self, value: str, *, cut_head: bool = False, cut_tail: bool = False) -> str:
         """Redact text cut from a longer source, dropping what a cut may have split.

@@ -252,6 +252,11 @@ def _execution_profile_structured_output(
             if copied.repair_prompt is None
             else hashlib.sha256(copied.repair_prompt.encode("utf-8")).hexdigest()
         ),
+        **(
+            {}
+            if copied.check is None
+            else {"check_sha256": hashlib.sha256(copied.check.encode("utf-8")).hexdigest()}
+        ),
     }
 
 
