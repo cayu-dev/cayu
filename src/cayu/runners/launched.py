@@ -41,6 +41,8 @@ from cayu.runners.base import (
 )
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
     from cayu.environments.admission import (
         ExecutionAdmissionCandidate,
         ExecutionCapabilityClaim,
@@ -48,6 +50,7 @@ if TYPE_CHECKING:
         ExecutionExecutableEvidence,
         ExecutionRequirements,
     )
+    from cayu.events import Event
     from cayu.vaults.redaction import SecretRedactor
 
 CommandLauncher: TypeAlias = Sequence[str] | Callable[[ExecCommand], ExecCommand]
@@ -290,6 +293,11 @@ class LaunchedRunner(Runner):
         return close_runners_at_exit(
             (runner._runner, action) for runner, action in entries if isinstance(runner, cls)
         )
+
+    def observe_egress_requests(self) -> AbstractContextManager[list[Event]] | None:
+        """Collect the wrapped runner's requests."""
+
+        return self._runner.observe_egress_requests()
 
     async def egress_events_settled(self) -> None:
         """Wait for the wrapped runner's request events."""

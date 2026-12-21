@@ -202,6 +202,42 @@ Cloud with `select_coding_backend`, using one toolchain profile on both. See
 [Coding in a sandbox brokered by Cayu Cloud](https://github.com/cayu-dev/cayu/blob/main/docs/environment-factories.md#coding-in-a-sandbox-brokered-by-cayu-cloud)
 for leases, copy limits and toolchain profiles in brokered sandboxes.
 
+## Run a reviewed script and get its files back
+
+An Agent that reads a service through fixed scripts you reviewed, instead of
+code the model writes, can run one with `run_sandbox_script`:
+
+```python
+from cayu.workspaces import SandboxScript, run_sandbox_script
+
+script = SandboxScript(
+    source=(scripts / "list_invoices.py").read_text(),
+    name="list_invoices.py",
+    modules={"paging.py": (scripts / "paging.py").read_text()},
+)
+result = await run_sandbox_script(
+    runner, script, parameters={"account": "example", "days": 30}, timeout_s=300
+)
+```
+
+- The script runs as `list_invoices.py <parameters file> <output directory>`: it
+  reads its parameters from a JSON file and writes what it found to the directory.
+  It imports `modules` by name, so scripts share one copy of a helper.
+- `result.execution` is the exit code, stdout and stderr, and `result.files` every
+  file in the output directory, in full. A script that fails keeps its files and
+  raises nothing; one that timed out returns none.
+- `result.egress_requests` lists the request events that completed while it ran, when
+  `runner` is under virtual egress, and is `None` when the runner doesn't record
+  requests. Plain HTTP and ports other than 443 are refused without an event. Scripts running at the same time in one sandbox see each other's requests
+  there, so give each its own sandbox when that matters.
+- Each run has its own directory, removed afterwards. Runs in one sandbox still share
+  its processes and file system, so this separates their files, not their trust.
+
+`runner` is any `Runner`: the one a `VirtualEgressEnvironmentFactory` environment
+holds, a brokered sandbox's, or a Docker one, but not the handle a tool gets as
+`ctx.runner`. It needs Python 3 and `sh` in the image.
+Give the script its credential through virtual egress, not in `parameters`.
+
 ## Use the parts on their own
 
 The hardening and the egress are separate options:

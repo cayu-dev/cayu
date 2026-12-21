@@ -41,6 +41,9 @@ EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "RunnerBoundWorkspace": ("cayu.workspaces.base", "RunnerBoundWorkspace"),
     "RunnerWorkspace": ("cayu.workspaces.runner", "RunnerWorkspace"),
+    "SandboxScript": ("cayu.workspaces.scripts", "SandboxScript"),
+    "SandboxScriptOutputError": ("cayu.workspaces.scripts", "SandboxScriptOutputError"),
+    "SandboxScriptResult": ("cayu.workspaces.scripts", "SandboxScriptResult"),
     "SessionWorkspaceBranchStore": (
         "cayu.workspaces.branch_lifecycle",
         "SessionWorkspaceBranchStore",
@@ -227,6 +230,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "compare_workspace_revisions": ("cayu.workspaces.revisions", "compare_workspace_revisions"),
     "matches_list_pattern": ("cayu.workspaces.base", "matches_list_pattern"),
     "translate_list_pattern": ("cayu.workspaces.base", "translate_list_pattern"),
+    "run_sandbox_script": ("cayu.workspaces.scripts", "run_sandbox_script"),
     "validate_list_pattern": ("cayu.workspaces.base", "validate_list_pattern"),
 }
 
@@ -250,6 +254,9 @@ PUBLIC_NAMES = [
     "RemoteWorkspaceBranchAuthorityProvider",
     "RunnerBoundWorkspace",
     "RunnerWorkspace",
+    "SandboxScript",
+    "SandboxScriptOutputError",
+    "SandboxScriptResult",
     "SessionWorkspaceBranchStore",
     "TarStreamReadResult",
     "TarStreamWriter",
@@ -342,6 +349,7 @@ PUBLIC_NAMES = [
     "WorkspaceWriterIsolationStatus",
     "compare_workspace_revisions",
     "matches_list_pattern",
+    "run_sandbox_script",
     "translate_list_pattern",
     "validate_list_pattern",
 ]

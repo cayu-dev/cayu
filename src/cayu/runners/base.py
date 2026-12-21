@@ -7,6 +7,7 @@ import threading
 import traceback
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
         ExecutionEnvironmentAuthority,
         ExecutionRequirements,
     )
+    from cayu.events import Event
     from cayu.vaults.redaction import SecretRedactor
 
 DEFAULT_EXEC_OUTPUT_LIMIT_BYTES = 1024 * 1024
@@ -1477,6 +1479,19 @@ class Runner(ABC):
         Raises ``EgressError`` when an event could not be emitted, since the
         session's events then lack it. The default does nothing, for a runner
         whose requests aren't recorded. Runner wrappers must forward it.
+        """
+
+        return None
+
+    def observe_egress_requests(self) -> AbstractContextManager[list[Event]] | None:
+        """Collect the request events of the egress requests that complete meanwhile.
+
+        Entering the context returns a list that gains each request's event as the
+        request completes, before its response reaches the sandbox, whether or not
+        an event emitter stores it. Requests aren't attributed to a command: the
+        list holds every request of the sandbox that the broker handled, and none
+        the proxy refused itself (see ``egress_events_settled``). ``None`` means the runner doesn't
+        record its requests. Runner wrappers must forward it.
         """
 
         return None

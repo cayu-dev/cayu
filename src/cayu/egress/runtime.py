@@ -2555,6 +2555,11 @@ class _EgressManagedRunner(Runner):
             raise AttributeError(f"{type(self._runner).__name__} runners have no sandbox record.")
         return record
 
+    def observe_egress_requests(self) -> contextlib.AbstractContextManager[list[Event]] | None:
+        """Collect the events of the egress requests that complete meanwhile."""
+
+        return None if self._audit is None else self._audit.observe()
+
     async def egress_events_settled(self) -> None:
         """Wait until the events of the egress requests completed so far are emitted."""
 
@@ -5056,9 +5061,20 @@ class _EgressAuditBridge:
         self._scheduled = itertools.count()
         # The numbers of events that could not be emitted, until ``settled`` reports them.
         self._lost: set[int] = set()
+        # Open observations, by identity: lists of requests compare equal.
+        self._observers: dict[int, list[Event]] = {}
+
+    @contextlib.contextmanager
+    def observe(self) -> Iterator[list[Event]]:
+        observed: list[Event] = []
+        self._observers[id(observed)] = observed
+        try:
+            yield observed
+        finally:
+            del self._observers[id(observed)]
 
     def __call__(self, decision: EgressDecision) -> None:
-        if self._emitter is None:
+        if self._emitter is None and not self._observers:
             return
         event = event_with_execution_profile_fingerprint_authority(
             Event(
@@ -5089,7 +5105,11 @@ class _EgressAuditBridge:
             ),
             self._execution_profile_fingerprint,
         )
+        for observed in tuple(self._observers.values()):
+            observed.append(event)
         emitter = self._emitter
+        if emitter is None:
+            return
 
         async def _emit() -> Event:
             return await emitter(event)
