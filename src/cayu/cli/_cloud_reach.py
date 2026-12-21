@@ -1,4 +1,5 @@
-"""`cayu cloud reach list|grant|end|rotate`: which of the Organization's Agents may reach which.
+"""`cayu cloud reach list|calls|grant|end|rotate`: which of the Organization's Agents may reach
+which, and the calls they made.
 
 One Agent reaches another only through the reached Agent's fork controller, so each fork
 controller is a grant. `list` reads every grant on the Organization's active Agents in one
@@ -36,6 +37,8 @@ brings it back (`resume_command`, in the same Cloud and Organization like `end_c
 with the API key file); a Cloud from before pausing sends no `paused`, and a grant shows as
 before.
 
+`calls` lists the calls made under the grants (`_cloud_reach_calls`).
+
 Reading needs a developer or an admin, or an API key that can read. Nothing here is a
 credential: Cloud answers no token or digest. The commands print text, or the JSON envelope
 with `--json`.
@@ -50,9 +53,11 @@ from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_features import _reworded, resume_command
 from cayu.cli._cloud_gateway import _route_missing
 from cayu.cli._cloud_project import is_application_slug
+from cayu.cli._cloud_reach_calls import add_calls_parser, calls_refused, list_calls, render_calls
 from cayu.cli._cloud_reference import APPLICATION_HELP
 from cayu.cli._cloud_releases import add_output_argument
 from cayu.cli._cloud_settings import _cell
@@ -77,13 +82,13 @@ def add_reach_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
     group = commands.add_parser(
         "reach",
         help=(
-            "List which of the Organization's Agents may reach which, and make, end or rotate "
-            "a grant."
+            "List which of the Organization's Agents may reach which and the calls they made, "
+            "and make, end or rotate a grant."
         ),
         description=(
-            "List the grants by which one of the Organization's Agents may reach another, "
-            "make one, end one, or rotate its token. A Compass enrollment is ended with "
-            "`cayu cloud compass disable`."
+            "List the grants by which one of the Organization's Agents may reach another and "
+            "the calls made under them, make one, end one, or rotate its token. A Compass "
+            "enrollment is ended with `cayu cloud compass disable`."
         ),
     )
     actions = group.add_subparsers(dest="reach_command", required=True)
@@ -98,6 +103,7 @@ def add_reach_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         ),
     )
     add_output_argument(listed, render_reach)
+    add_output_argument(add_calls_parser(actions), render_reach)
 
     grant = actions.add_parser(
         "grant",
@@ -198,6 +204,8 @@ def reach_command(
     try:
         if action == "list":
             result = _list(client, recovery_arguments)
+        elif action == "calls":
+            result = list_calls(arguments, client, application_id)
         elif action == "grant":
             assert application_id is not None and caller_id is not None
             result = _grant(
@@ -334,12 +342,14 @@ def _rotate(client: CloudApiClient, application_id: str) -> dict[str, Any]:
 
 
 def _explained(exc: CloudApiError, action: str) -> CloudApiError:
-    """A Cloud older than the list in words. Cloud's own refusals keep their code and message:
+    """A Cloud older than the list or the calls in words. Cloud's own refusals keep their code and message:
     a Compass enrollment's (`fork_controller_conflict`) names `cayu cloud compass disable`, and
     an API key's (`person_required`) says to sign in."""
 
     if action == "list" and _route_missing(exc):
         return _reworded(exc, LIST_UNSUPPORTED, category="reach_grants_unsupported")
+    if action == "calls":
+        return calls_refused(exc) or _invalid_here(exc) or exc
     if action in WRITES and exc.status_code == 404 and exc.code is None:
         return _reworded(
             exc,
@@ -362,9 +372,11 @@ def _explained(exc: CloudApiError, action: str) -> CloudApiError:
 
 
 def render_reach(output: Mapping[str, Any]) -> str:
-    """What `list`, `grant`, `end` and `rotate` print without `--json`."""
+    """What `list`, `calls`, `grant`, `end` and `rotate` print without `--json`."""
 
     result = output["result"]
+    if output["operation"] == "reach.calls":
+        return render_calls(result)
     if output["operation"] == "reach.grant":
         return "\n".join([*_grant_lines(result), *_service_lines(result)])
     if output["operation"] == "reach.rotate":

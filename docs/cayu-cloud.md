@@ -89,7 +89,8 @@ top-level commands are:
   [write an Agent's cases](#writing-an-agents-cases-with-compass), `cases retry-writers` to
   [run its case writers again](#retrying-case-writers), and
   `cases list|show|confirm|discard` to [review the cases proposed](#reviewing-proposed-cases);
-- `reach list|grant|end|rotate` for [which of the Organization's Agents may reach which](#reach-between-agents);
+- `reach list|calls|grant|end|rotate` for [which of the Organization's Agents may reach which](#reach-between-agents)
+  and the calls they made;
 - `connectors` and `connections list|show|add|connect|authorize|check|activity|repositories|agents|rotate|remove|bound|bind|unbind` for the
   Organization's [connections](#connections) and [people's own](#peoples-own-connections);
 - `models list` for an Agent's [model slots](#model-slots);
@@ -4398,10 +4399,12 @@ paused, unconfigured or unavailable, or a decision's outcome is unknown
 One Agent reaches another of its Organization's Agents, to read and fork its sessions, only
 through the reached Agent's fork controller, a grant a signed-in person made. A Compass
 enrollment is one such grant; a grant made on Cloud's general fork controller route is the
-other kind. `cayu cloud reach` lists them all, makes one, ends one and rotates one's token:
+other kind. `cayu cloud reach` lists them all and the calls made under them, makes one, ends
+one and rotates one's token:
 
 ```console
 cayu cloud reach list
+cayu cloud reach calls --application month-end-close --since 7d
 cayu cloud reach grant --application my-agent --caller example-agent --name auditor --agent support
 cayu cloud reach end --application example-agent
 cayu cloud reach rotate --application example-agent
@@ -4427,6 +4430,32 @@ since only a signed-in Organization admin changes a feature, and `--json` gives 
 calling Agent's fetch of its token with `reach_paused`. `--json` passes each grant's `paused`
 through as Cloud gives it; a Cayu Cloud older than pausing sends none, and the grant is listed as
 before.
+
+`calls` lists the calls one Agent made to another under a grant, newest first: each request or
+WebSocket Cloud's Agent router routed to an Agent with a grant's token as its bearer. The table
+shows when, the calling and called Agents, the grant (its id and kind), the method and path
+(never its query), the status (`left` where the caller left before an answer, and `(router)`
+where the router answered itself), how long it took, and whether the router checked the calling
+Agent's pod and found the grant's caller. `--application` keeps the calls made by or to that
+Agent, or proposing its cases, and `--grant` those under one grant; `--since` and `--until` take
+a duration back from now (`7d`) or a time with its offset, and Cloud reads the 24 hours before
+`--until`, or before now, when `--since` is left out. A page holds at most `--limit` calls
+(Cloud's default 100, at most 500); where more follow, the command prints the whole command that
+reads the next page, with the same filters, the window as the instants Cloud read and the cursor,
+in the same Cloud and Organization: it names the context and API key file this command used by
+their absolute paths, even where `CAYU_CLOUD_CONTEXT`, `CAYU_CLOUD_API_KEY_FILE` or the
+persisted context chose them, and names the variables it still relies on, never their values:
+`CAYU_CLOUD_API_URL` or `CAYU_CLOUD_API_KEY`, and, where it names no context,
+`CAYU_CLOUD_CONFIG`, `CAYU_CLOUD_AUTH` or `XDG_CONFIG_HOME`.
+`--json` prints the JSON envelope with Cloud's page as it is (`items`, `next_cursor`, `since`,
+`until`, `retention_days`), that command as `next_command` and those variables' names as
+`next_command_relies_on`.
+Cloud keeps a call as long as its install keeps connections' activity, 30 days by default, and
+records only calls whose token it made: a call with a token a person or an older Compass
+enrollment minted isn't there. Reading needs a developer or an admin, or an API key that can
+read; Cloud refuses a member (`developer_required`). Against a Cayu Cloud older than these
+records, the command says that Cloud doesn't record them (`reach_calls_unsupported`). Nothing printed is a credential:
+Cloud answers no body, header, token or digest.
 
 `grant` lets the calling Agent (`--caller`, another active Agent of the Organization) reach the
 Agent (`--application`), to read and fork the sessions of the Cayu agents named with `--agent`
