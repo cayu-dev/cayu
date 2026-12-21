@@ -2,8 +2,10 @@ name: CI
 
 on:
   # A push to main verifies the merged result: PRs need not be current with main
-  # before merging. The concurrency group cancels an older main run, so a burst of
-  # merges runs CI once on its newest commit.
+  # before merging. A main run in progress finishes, and the concurrency group keeps
+  # only the newest waiting push, so a burst of merges runs CI on its first commit
+  # and its newest one. Cancelling the run in progress instead left main unverified
+  # whenever merges arrived faster than a run takes.
   push:
     branches: [main]
     tags: ["v*"]
@@ -21,7 +23,8 @@ env:
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer commit of a pull request replaces its run. Pushes wait their turn.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verification-scope:
@@ -51,8 +54,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          # Every main push verifies all gates, including work whose earlier
-          # run was cancelled by this push. This also covers rewritten history.
+          # Every main push verifies all gates, including the pushes whose
+          # waiting runs this one replaced. This also covers rewritten history.
           echo "release_candidate=$PRIVATE_RELEASE_PR" >> "$GITHUB_OUTPUT"
           if test "$EVENT_NAME" != "pull_request" || test "$PRIVATE_RELEASE_PR" = "true"; then
             {

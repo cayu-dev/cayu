@@ -508,7 +508,9 @@ def test_ci_triggers_cover_main_pushes_and_draft_transitions() -> None:
     )
     # Main pushes must not cancel manual runs, which cover every store.
     assert "group: ci-${{ github.event_name }}-${{ github.ref }}" in workflow
-    assert "cancel-in-progress: true" in workflow
+    # Only a pull request's newer commit cancels its run; a main run in progress
+    # finishes, so main is verified even while merges keep arriving.
+    assert "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in workflow
 
 
 def test_main_pushes_run_all_retained_gates() -> None:

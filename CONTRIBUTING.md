@@ -39,9 +39,10 @@ cancels its superseded run. New PR pushes also cancel older runs for that PR.
 
 Each push to `main`, including a merge, runs CI on the merged result, because a PR
 need not be current with `main` before it merges. It runs the pull request gate's
-SQLite store set, and the path selector compares the commits the push added. A newer
-push to `main` cancels the older run, so a burst of merges is verified once, on its
-newest commit. Main shards use dedicated workers, never the shared PR workers.
+SQLite store set, and the path selector compares the commits the push added. A run
+in progress finishes when a newer push arrives, and only the newest waiting push runs
+after it, so a burst of merges is verified on its first commit and on its newest one.
+Main shards use dedicated workers, never the shared PR workers.
 Maintainers can run `ci.yml` manually against a selected branch or tag from the Actions UI or
 with `gh workflow run ci.yml --ref <branch-or-tag>`. Manual runs validate without
 publishing. `v*` tag pushes retain release validation and gated publishing.
