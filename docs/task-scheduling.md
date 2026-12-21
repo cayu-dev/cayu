@@ -93,6 +93,9 @@ cancelled = await app.cancel_scheduled_task(TaskScheduleCancelRequest(
 ))
 ```
 
+From the command line, `cayu task series skip SERIES_ID` sends this cancellation for
+an occurrence of a stored series ([recurring series](#series-kept-by-the-task-store)).
+
 The revision rejects stale controllers. An operation ID binds the complete edit
 or cancellation request. Exact retries return the original receipt, even after
 another accepted transition; they never overwrite newer state. Changed content
@@ -347,6 +350,22 @@ await run_task_worker(
 - A paused series queues nothing when an occurrence ends. Resuming queues the next
   occurrence after now if nothing is queued, stepping over future occurrences that
   were cancelled. Deleting a series leaves its tasks.
+- To skip one occurrence, such as tomorrow's after a person ran this week's pass by
+  hand, run `cayu task series skip ID` (`--task TASK_ID` for an occurrence other than
+  the one queued now) on a local store, a running server (`--server-url`) or a Cloud
+  Agent (`--application`). `cayu task cancel` refuses a managed schedule; `skip`
+  reads the occurrence's schedule revision from the task and sends the
+  revision-fenced cancellation (`POST /api/tasks/schedule/cancel`, above). The
+  cancellation ends the occurrence, so the series queues its next one in the same
+  transaction, unless it is paused, and the skipped time is never queued again: saving
+  the series with `requeue=True` steps over it, unlike an occurrence the series
+  withdrew itself. An occurrence a worker is running is asked to stop, and the series
+  goes on once it has stopped. Only the occurrence queued now exists as a task, so
+  one further ahead can't be skipped until it is queued.
+  When an answer is lost, the error names the occurrence: rerun with `--task TASK_ID`,
+  which reads it as already cancelled, since a plain rerun would skip the next one.
+  An occurrence fenced after its worker was lost is refused, since settling it may
+  still run it again.
 - `list_task_series(limit=..., offset=...)` lists stored series by id. From the
   command line, `cayu task series list`, `show ID`, `pause ID`, `resume ID` and
   `delete ID` do the same on a local store (`--sqlite`, `--postgres` or the

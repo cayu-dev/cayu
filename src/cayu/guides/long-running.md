@@ -408,6 +408,8 @@ paused or deleted series without running the handler. With
 than `misfire_grace_seconds` late completes without running it. `FIRE_ONCE` runs
 an occurrence already queued however late it is, then queues the latest of any
 further missed ones instead of each.
+`cayu task series skip ID` cancels the occurrence queued now, with its schedule
+revision, and the series goes on with the next one.
 `set_task_series_paused(series_id, True)` pauses it, and `cayu task series list`,
 `show`, `pause`, `resume` and `delete` manage series from the command line. Each
 occurrence's metadata names its series (`task_occurrence(task)` reads it), so

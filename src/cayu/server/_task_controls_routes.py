@@ -14,6 +14,7 @@ from cayu.server._task_index import read_task_index
 from cayu.server.auth import AuthContext
 from cayu.server.contracts import ApiTaskDetail, ApiTaskIndex
 from cayu.tasks.bulk_cancellation import (
+    _MANAGED_SCHEDULE_REFUSAL,
     MAX_BULK_CANCELLATION_TASKS,
     TaskBulkCancellation,
     cancel_tasks,
@@ -135,9 +136,7 @@ def register_task_controls_routes(
         except KeyError:
             raise HTTPException(404, "Task was not found.") from None
         except TaskScheduleConflict:
-            raise HTTPException(
-                409, "Managed schedules require revision-fenced cancellation."
-            ) from None
+            raise HTTPException(409, _MANAGED_SCHEDULE_REFUSAL) from None
         except ValueError:
             raise HTTPException(
                 409, "Task cancellation conflicts with its current lifecycle."

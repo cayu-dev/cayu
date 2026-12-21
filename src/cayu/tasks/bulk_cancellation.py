@@ -28,6 +28,12 @@ MAX_BULK_CANCELLATION_WAIT_SECONDS = 3600.0
 _PAGE = 500
 _OFFSET_SCANS = 5
 _CANCELLATION_REQUESTED = frozenset({"cancellation_requested", "retry_cancellation_requested"})
+#: Why a task with a managed schedule isn't cancelled here, and what cancels it instead.
+_MANAGED_SCHEDULE_REFUSAL = (
+    "Managed schedules require revision-fenced cancellation: skip a series occurrence "
+    "with `cayu task series skip SERIES_ID`, or send POST /api/tasks/schedule/cancel "
+    "with the task's schedule revision."
+)
 
 
 class TaskCancellationRefusal(BaseModel):
@@ -154,7 +160,7 @@ async def cancel_tasks(
             refused.append(
                 TaskCancellationRefusal(
                     task_id=task_id,
-                    reason="Managed schedules require revision-fenced cancellation.",
+                    reason=_MANAGED_SCHEDULE_REFUSAL,
                 )
             )
             continue
