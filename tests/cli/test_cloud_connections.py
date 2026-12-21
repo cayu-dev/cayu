@@ -85,6 +85,8 @@ _CONNECTORS = {
     ]
 }
 _LIST_CONNECTORS = ("GET", "/v1/connectors")
+#: The catalog as a sign-in reads it: one that doesn't list the connector says nothing of it.
+_SIGNING_IN = httpx.Response(200, json=_CONNECTORS)
 
 
 def _sent(fake: Any) -> dict[str, Any]:
@@ -840,6 +842,7 @@ def test_add_waits_for_the_sign_in_and_completes_only_its_own_state(
 ) -> None:
     fake = cloud(
         {
+            _LIST_CONNECTORS: _SIGNING_IN,
             ("POST", "/v1/connections"): _returning,
             _COMPLETE: httpx.Response(200, json=_READY),
         }
@@ -855,7 +858,7 @@ def test_add_waits_for_the_sign_in_and_completes_only_its_own_state(
     code = main(["cloud", "connections", "add", "slack", "--name", "example-slack"])
 
     assert code == 0
-    started = json.loads(fake.requests[0].content)
+    started = json.loads(fake.requests[1].content)
     assert started == {
         "connector": "slack",
         "name": "example-slack",
@@ -1024,7 +1027,7 @@ def test_add_on_a_cloud_that_refuses_the_port_adds_it_again_for_the_portal(
             return httpx.Response(422, json={"detail": refusal})
         return httpx.Response(201, json=_SIGN_IN)
 
-    fake = cloud({("POST", "/v1/connections"): older})
+    fake = cloud({_LIST_CONNECTORS: _SIGNING_IN, ("POST", "/v1/connections"): older})
     _Browser(monkeypatch)
 
     code, output = _run(
@@ -1033,7 +1036,7 @@ def test_add_on_a_cloud_that_refuses_the_port_adds_it_again_for_the_portal(
 
     assert code == 0
     assert output["result"] == _SIGN_IN
-    assert [set(json.loads(request.content)) for request in fake.requests] == [
+    assert [set(json.loads(request.content)) for request in fake.requests[1:]] == [
         {"connector", "name", "return_port"},
         {"connector", "name"},
     ]
@@ -1047,14 +1050,19 @@ def test_another_invalid_request_is_not_taken_for_an_older_cloud(
         "message": "The request doesn't have the shape this route takes.",
         "errors": [{"loc": ["scopes", 0], "msg": "String should have at most 128 characters"}],
     }
-    fake = cloud({("POST", "/v1/connections"): httpx.Response(422, json={"detail": refusal})})
+    fake = cloud(
+        {
+            _LIST_CONNECTORS: _SIGNING_IN,
+            ("POST", "/v1/connections"): httpx.Response(422, json={"detail": refusal}),
+        }
+    )
     _Browser(monkeypatch)
 
     code, output = _run(["connections", "add", "slack", "--name", "example-slack"], capsys)
 
     assert code != 0
     assert output["error"]["code"] == "invalid_request"
-    assert len(fake.requests) == 1
+    assert [request.method for request in fake.requests] == ["GET", "POST"]
 
 
 def test_an_idle_connection_doesnt_hold_the_command_past_its_wait(
@@ -1742,6 +1750,7 @@ def test_add_polls_with_a_growing_pause_until_the_sign_in_is_ready(
 ) -> None:
     fake = cloud(
         {
+            _LIST_CONNECTORS: _SIGNING_IN,
             ("POST", "/v1/connections"): partial(_polling, status=201),
             _COMPLETE: _answers(*[_PENDING] * 6, _COMPLETED),
         }
@@ -1753,7 +1762,7 @@ def test_add_polls_with_a_growing_pause_until_the_sign_in_is_ready(
 
     assert code == 0
     assert pauses == [1, 2, 4, 5, 5, 5, 5]
-    port = json.loads(fake.requests[0].content)["return_port"]
+    port = json.loads(fake.requests[1].content)["return_port"]
     assert _completions(fake) == [{"state": f"{_STATE}.{port}"}] * 7
     assert opened == [_CHAT_LINK]
     printed = capsys.readouterr()
@@ -1929,6 +1938,48 @@ def test_no_wait_for_a_connector_that_completes_by_poll_starts_nothing(
     assert all(request.method == "GET" for request in fake.requests)
 
 
+@pytest.mark.parametrize("no_wait", [[], ["--no-wait"]])
+def test_add_for_a_connector_authorized_by_nothing_neither_signs_in_nor_waits(
+    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, no_wait: list[str]
+) -> None:
+    ready = {"name": "own-facts", "connector": "example-self", "status": "ready"}
+    fake = cloud(
+        {
+            _LIST_CONNECTORS: httpx.Response(
+                200, json={"items": [{"id": "example-self", "auth": "none", "fields": []}]}
+            ),
+            ("POST", "/v1/connections"): httpx.Response(201, json=ready),
+        }
+    )
+    opened: list[str] = []
+    monkeypatch.setattr(_cloud_connections.webbrowser, "open", opened.append)
+
+    code, output = _run(
+        [
+            "connections",
+            "add",
+            "example-self",
+            "--name",
+            "own-facts",
+            "--scope",
+            "address:read",
+            *no_wait,
+            "--json",
+        ],
+        capsys,
+    )
+
+    assert code == 0
+    assert output["result"] == ready
+    assert _sent(fake) == {
+        "connector": "example-self",
+        "name": "own-facts",
+        "scopes": ["address:read"],
+    }
+    assert [request.method for request in fake.requests] == ["GET", "POST"]
+    assert opened == []
+
+
 def test_no_wait_on_a_polled_sign_in_the_catalog_didnt_name_prints_no_link_nor_state(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1995,6 +2046,7 @@ def test_a_device_code_sign_in_prints_the_code_before_opening_the_page_and_polls
 ) -> None:
     fake = cloud(
         {
+            _LIST_CONNECTORS: _SIGNING_IN,
             ("POST", "/v1/connections"): partial(_device_code, status=201),
             _COMPLETE: _answers(_PENDING, _PENDING, _COMPLETED),
         }
@@ -2021,7 +2073,7 @@ def test_a_device_code_sign_in_prints_the_code_before_opening_the_page_and_polls
     if browser:
         assert f"Code: {_USER_CODE}" in seen_before_opening[0]
     assert printed.out == "example-chat is connected to Example Workspace.\n"
-    port = json.loads(fake.requests[0].content)["return_port"]
+    port = json.loads(fake.requests[1].content)["return_port"]
     assert _completions(fake) == [{"state": f"{_STATE}.{port}"}] * 3
     assert _STATE not in shown + printed.out
 
@@ -2151,6 +2203,8 @@ def test_a_busy_port_refuses_before_starting_unless_the_catalog_says_poll(
     printed = capsys.readouterr()
 
     started = [r for r in fake.requests if r.method == "POST" and r.url.path != _COMPLETE[1]]
+    # The catalog is read once: the busy port is judged by what the command already read.
+    assert [r.url.path for r in fake.requests].count(_LIST_CONNECTORS[1]) == 1
     if completion == "poll":
         assert code == 0
         assert "return_port" not in json.loads(started[0].content or b"{}")

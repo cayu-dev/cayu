@@ -14,6 +14,7 @@ from tests.cli.test_cloud_connections import (
     _APPS,
     _COMPLETE,
     _LIST_CONNECTORS,
+    _SIGNING_IN,
     _STATE,
     _answers,
     _AnyQuery,
@@ -129,6 +130,7 @@ def test_connect_own_signs_in_by_poll_and_completes_as_the_person(
     completed = {**_CHAT, "status": "ready", "account": {"id": "W1", "name": "Example Workspace"}}
     fake = cloud(
         {
+            _LIST_CONNECTORS: _SIGNING_IN,
             ("POST", _OWN): partial(_polling, status=201),
             _COMPLETE: _answers(
                 httpx.Response(202, json={**_CHAT, "sign_in": "pending"}),
@@ -142,7 +144,7 @@ def test_connect_own_signs_in_by_poll_and_completes_as_the_person(
     code = main(["cloud", "connections", "connect", "example-chat", "--own"])
 
     assert code == 0
-    started = json.loads(fake.requests[0].content)
+    started = json.loads(fake.requests[1].content)
     assert started == {"connector": "example-chat", "return_port": started["return_port"]}
     assert _completions(fake) == [{"state": f"{_STATE}.{started['return_port']}"}] * 2
     assert opened == [_CHAT_LINK]
@@ -154,6 +156,7 @@ def test_an_own_sign_in_that_times_out_says_how_to_start_it_again(
 ) -> None:
     cloud(
         {
+            _LIST_CONNECTORS: _SIGNING_IN,
             ("POST", _OWN): partial(_polling, status=201),
             _COMPLETE: httpx.Response(202, json={**_CHAT, "sign_in": "pending"}),
         }

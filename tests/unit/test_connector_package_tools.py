@@ -1059,3 +1059,26 @@ def test_each_asker_refusal_of_a_run_is_a_tool_error_with_clouds_reason(
     assert result.structured["message"] == f"Cloud's words for {code}."
     # Cloud sent nothing: a write it refused for who is asking is never ambiguous.
     assert "ambiguous" not in result.structured
+
+
+@pytest.mark.parametrize("code", ["message_not_own", "scope_not_offered"])
+def test_a_write_run_refused_for_one_of_its_calls_may_have_taken_effect(
+    cloud, in_cloud, code: str
+) -> None:
+    route = "/v1/agent-connections/sample/tools/sample_post_message"
+    cloud(
+        {
+            **_agent_catalog(),
+            ("POST", route): httpx.Response(
+                409, json={"detail": {"code": code, "message": "Refused."}}
+            ),
+        }
+    )
+    post = _by_name(tools("sample", writes=True))["sample_post_message"]
+
+    result = _served_run(post, channel="C1")
+
+    assert result.structured is not None
+    assert result.structured["error"] == code
+    # An earlier call of the run may have gone out before Cloud refused this one.
+    assert result.structured["ambiguous"] is True

@@ -4587,6 +4587,11 @@ the first five and counts the rest), and the command adds how to list those it r
 command prints its `repositories_warning` on standard error (`Warning: Bound, but the
 repositories weren't checked: ...`), beside the usual JSON envelope.
 
+A connector that `cayu cloud connectors` lists with `"auth": "none"`, such as one whose facts
+Cloud answers itself, takes neither a credential nor a sign-in: `add` reads that from the
+catalog and prints the connection ready, with no link, loopback port or wait, with or without
+`--no-wait`.
+
 A connector that signs in, such as Slack where the install has its Slack app, takes no
 credential: an admin adds it, and the command opens the link where the connection is approved
 and waits until it is connected.

@@ -306,8 +306,18 @@ def test_a_local_slot_never_takes_the_applications_host_header() -> None:
         ("body_too_large", False),
         ("request_too_large", False),
         ("too_many_calls", False),
+        # Answered by the host itself, before anything is sent on.
+        ("message_not_own", False),
+        ("fact_not_declared", False),
+        ("fact_unavailable", False),
+        ("scope_not_offered", False),
+        ("issue_review_required", False),
+        ("request_timed_out", False),
         # May follow the connector's carrying it out.
         (None, True),
+        # A filing's record that couldn't be confirmed, after the call may have gone out.
+        ("issue_review_unavailable", True),
+        ("connector_failed", True),
         ("upstream_failed", True),
         ("upstream_response_too_large", True),
         ("a_code_this_release_doesnt_know", True),

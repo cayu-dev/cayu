@@ -78,6 +78,12 @@ class ConnectionResponse:
 #: has come (Slack's email addresses), never a write's: a host refuses a call with an effect
 #: after sending it only with a code not in this set. Cloud refuses a connector package tool's
 #: run before running it with these too, and with the run's own (``tool_changed``, ...).
+#: Cloud also refuses unsent a fact about the calling Agent, which it answers itself, that the
+#: Agent doesn't declare or that it can't give (``fact_not_declared``, ``fact_unavailable``),
+#: a change to a message the Agent didn't post (``message_not_own``), a call needing a scope
+#: the install no longer offers (``scope_not_offered``), a write that needs a host's decision
+#: first (``issue_review_required``) and a request that didn't arrive whole in time
+#: (``request_timed_out``).
 _REFUSED_BEFORE_SENDING = frozenset(
     {
         "agent_credential_invalid",
@@ -94,22 +100,43 @@ _REFUSED_BEFORE_SENDING = frozenset(
         "connector_unavailable",
         "credential_invalid",
         "credential_unavailable",
+        "fact_not_declared",
+        "fact_unavailable",
         "header_not_allowed",
         "headers_invalid",
         "host_not_allowed",
         "invalid_request",
+        "issue_review_required",
+        "message_not_own",
         "method_not_allowed",
         "path_invalid",
         "path_not_allowed",
         "query_not_allowed",
         "request_too_large",
+        "request_timed_out",
         "scope_not_allowed",
+        "scope_not_offered",
         "slot_invalid",
         "token_url_unreachable",
         "too_many_calls",
         "tool_changed",
         "tool_unavailable",
         *ASKER_REFUSALS,
+    }
+)
+
+
+#: Those of the codes above that Cayu Cloud answers only for one call it was about to send,
+#: never for a connector package tool's run before it starts. A run makes several calls, so a
+#: write run refused with one of these may have carried out an earlier call, and so stays
+#: ambiguous (``cayu.connections._tools``).
+_REFUSED_ONLY_FOR_A_CALL = frozenset(
+    {
+        "fact_not_declared",
+        "fact_unavailable",
+        "issue_review_required",
+        "message_not_own",
+        "scope_not_offered",
     }
 )
 

@@ -31,6 +31,8 @@ signed in through the install's Nango (`completion: "poll"`) comes back to nobod
 asks Cloud to complete it until the person has approved it. One that signs in with a device code
 also answers the `user_code` the person enters on the linked page, which the command prints
 before it opens the page.
+A connector the catalog lists with `"auth": "none"` takes neither: `add` creates it ready, with
+no return port and no wait.
 
 `connections activity` lists the calls Agents made through a connection, newest first, since
 `--since` (a duration such as `7d` or a time with its offset; Cloud's default is the last 24
@@ -1480,7 +1482,7 @@ def _connections_action(
             return _signed_in(
                 arguments,
                 client,
-                lambda: client.request("GET", path).get("connector"),
+                lambda: _completes_by_poll(client, client.request("GET", path).get("connector")),
                 lambda port: client.request(
                     "POST",
                     f"{path}/authorize",
@@ -1488,7 +1490,8 @@ def _connections_action(
                 ),
             )
         elif action == "authorize":
-            _refuse_unwaited(client, client.request("GET", path).get("connector"))
+            connector = client.request("GET", path).get("connector")
+            _refuse_unwaited(connector, _catalog_entry(client, connector))
             result = _printable(client.request("POST", f"{path}/authorize"))
         elif action == "check":
             result = client.request("POST", f"{path}/check")
@@ -1723,19 +1726,24 @@ def _connect(
     if "credential" in payload:
         result = client.request("POST", route, payload=payload)
         return _judged(arguments, {"operation": operation, "result": result})
+    entry = _catalog_entry(client, arguments.connector)
+    if entry.get("auth") == "none":
+        # Authorized by nothing: Cloud adds it ready, and refuses a return port for it.
+        result = client.request("POST", route, payload=payload)
+        return _judged(arguments, {"operation": operation, "result": result})
     # None given: a connector that signs in, which Cloud answers with where to approve it.
     if not arguments.no_wait:
         return _signed_in(
             arguments,
             client,
-            lambda: arguments.connector,
+            lambda: entry.get("completion") == "poll",
             lambda port: client.request(
                 "POST",
                 route,
                 payload=payload if port is None else {**payload, "return_port": port},
             ),
         )
-    _refuse_unwaited(client, arguments.connector)
+    _refuse_unwaited(arguments.connector, entry)
     return {
         "operation": operation,
         "result": _printable(client.request("POST", route, payload=payload)),
@@ -1756,7 +1764,7 @@ def _own_action(arguments: argparse.Namespace, client: CloudApiClient) -> dict[s
         return _signed_in(
             arguments,
             client,
-            lambda: connector,
+            lambda: _completes_by_poll(client, connector),
             lambda port: client.request(
                 "POST",
                 f"{path}/authorize",
@@ -1764,7 +1772,7 @@ def _own_action(arguments: argparse.Namespace, client: CloudApiClient) -> dict[s
             ),
         )
     if action == "authorize":
-        _refuse_unwaited(client, connector)
+        _refuse_unwaited(connector, _catalog_entry(client, connector))
         return {
             "operation": operation,
             "result": _printable(client.request("POST", f"{path}/authorize")),
@@ -1843,7 +1851,7 @@ def _hinted(exc: CloudApiError, hint: str, *, said: str | None = None) -> CloudA
 def _signed_in(
     arguments: argparse.Namespace,
     client: CloudApiClient,
-    connector: Callable[[], object],
+    polled: Callable[[], bool],
     start: Callable[[int | None], dict[str, Any]],
 ) -> dict[str, Any]:
     """Start a sign-in that returns to this command (``start`` with its loopback port), wait for
@@ -1851,14 +1859,14 @@ def _signed_in(
 
     One that Cloud completes by poll (`completion: "poll"`) returns to nobody: it is asked for
     instead (`_polled`), and needs no port, so a port that can't be listened on refuses only
-    the others' (``connector``'s, as the catalog says), before anything starts. A Cayu Cloud from before command-line sign-ins either refuses the port
+    the others' (``polled``: whether the catalog says it completes by poll), before anything starts. A Cayu Cloud from before command-line sign-ins either refuses the port
     before creating anything (``start`` again without it) or ignores it: then the link it
     answered is printed to finish in the portal, as with --no-wait."""
 
     try:
         listener: SignInReturn | None = SignInReturn(arguments.port or 0)
     except OSError:
-        if not _completes_by_poll(client, connector()):
+        if not polled():
             raise _port_unavailable(arguments.port) from None
         listener = None
     with listener if listener is not None else contextlib.nullcontext():
@@ -2056,12 +2064,12 @@ def _stopped_waiting(started: Mapping[str, Any]) -> Exception:
     )
 
 
-def _refuse_unwaited(client: CloudApiClient, connector: object) -> None:
+def _refuse_unwaited(connector: object, entry: Mapping[str, Any]) -> None:
     """Refuse --no-wait, before anything starts, for a connector the catalog says completes
     by poll: only a waiting command completes its sign-in, and starting one replaces any other
     still waiting."""
 
-    if _completes_by_poll(client, connector):
+    if entry.get("completion") == "poll":
         raise _command_error(
             "sign_in_needs_wait",
             f"{connector} completes its sign-in while the command waits, so --no-wait can't "
@@ -2073,10 +2081,17 @@ def _completes_by_poll(client: CloudApiClient, connector: object) -> bool:
     """Whether the catalog says ``connector`` completes its sign-in by poll; False where it
     doesn't say."""
 
-    items = client.request("GET", "/v1/connectors").get("items")
-    return any(
-        isinstance(item, dict) and item.get("id") == connector and item.get("completion") == "poll"
-        for item in items or ()
+    return _catalog_entry(client, connector).get("completion") == "poll"
+
+
+def _catalog_entry(client: CloudApiClient, connector: object) -> Mapping[str, Any]:
+    """``connector``'s entry in the catalog; empty where the catalog doesn't list it."""
+
+    listed = client.request("GET", "/v1/connectors")
+    items = listed.get("items") if isinstance(listed, dict) else None
+    return next(
+        (item for item in items or () if isinstance(item, dict) and item.get("id") == connector),
+        {},
     )
 
 
@@ -2249,13 +2264,7 @@ def _credential_fields(client: CloudApiClient, connector: object) -> CredentialF
     """The fields ``connector`` takes, as Cloud describes them; the lists above where it
     doesn't (an older Cloud, or a connector it doesn't offer, which it then refuses)."""
 
-    listed = client.request("GET", "/v1/connectors")
-    items = listed.get("items") if isinstance(listed, dict) else None
-    spec = next(
-        (item for item in items or () if isinstance(item, dict) and item.get("id") == connector),
-        None,
-    )
-    fields = None if spec is None else spec.get("fields")
+    fields = _catalog_entry(client, connector).get("fields")
     if not isinstance(fields, list) or not all(
         isinstance(item, dict) and isinstance(item.get("name"), str) for item in fields
     ):
