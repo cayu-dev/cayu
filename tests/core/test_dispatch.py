@@ -4719,6 +4719,64 @@ def test_process_next_reconciles_terminalization_acknowledgement_loss() -> None:
     assert task.status is TaskStatus.COMPLETED
 
 
+@pytest.mark.parametrize("reclaim_after_read", [False, True])
+def test_expiry_before_dispatch_terminal_write_settles_before_redelivery(
+    reclaim_after_read: bool,
+) -> None:
+    now = datetime.now(UTC)
+
+    class ExpireBeforeTerminalWrite(InMemoryTaskStore):
+        verified_work_mutations_are_cancellation_quiescent = True
+        reclaim_on_read = False
+
+        async def terminalize_task(self, request: TaskTerminalizationRequest):
+            nonlocal now
+            if request.kind is TaskTerminalKind.COMPLETED:
+                claimed = await self.load_task(request.task_id)
+                assert claimed is not None and claimed.started_at is not None
+                assert claimed.lease_expires_at is not None
+                now = claimed.lease_expires_at + timedelta(seconds=1)
+                self.reclaim_on_read = reclaim_after_read
+            return await super().terminalize_task(request)
+
+        async def load_task(self, task_id: str) -> Task | None:
+            snapshot = await super().load_task(task_id)
+            if self.reclaim_on_read:
+                # The lost writer sees its original generation even though
+                # reclaim publishes the fence before it can act on that read.
+                self.reclaim_on_read = False
+                await self.reclaim_expired()
+                fenced = await super().load_task(task_id)
+                assert fenced is not None and _task_cancellation_requested(fenced)
+            return snapshot
+
+    tasks = ExpireBeforeTerminalWrite(ownership_clock=lambda: now)
+    h = _build([_batch("initial"), _batch("done")], task_store=tasks)
+    session_id = "sess_dispatch_terminal_expiry"
+    _create_resumable_session(h.app, session_id)
+
+    async def scenario() -> None:
+        try:
+            submitted = await h.app.dispatch(_dispatch_request(session_id, "terminal-expiry"))
+            handle = await h.dispatcher.process_next(h.app, worker_id="owner")
+            assert handle is not None and handle.status is DispatchStatus.CANCELLED
+            assert handle.metadata["reclaimed"] is True
+            task = await tasks.load_task(submitted.metadata["queue_task_id"])
+            assert task is not None and task.status is TaskStatus.CANCELLED
+            assert task.error == {"code": "task_worker_lease_expired_after_dispatch"}
+            checkpoint = await h.store.load_checkpoint(session_id)
+            assert checkpoint is None or "queued_dispatch_terminal_receipts" not in checkpoint
+
+            await tasks.reclaim_expired()
+            replacement = TaskStoreDispatcher(tasks)
+            assert await replacement.process_next(h.app, worker_id="other") is None
+            assert len(h.provider.requests) == 2
+        finally:
+            await h.app.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_dispatch_cancellation_reconciles_task_terminal_commit() -> None:
     class CommitThenBlockStore(InMemoryTaskStore):
         verified_work_mutations_are_cancellation_quiescent = True

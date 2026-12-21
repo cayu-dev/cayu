@@ -2314,64 +2314,92 @@ class TaskStoreDispatcher(Dispatcher):
             assert settlement.terminal_status is not None
             status = settlement.terminal_status
             payload = {**payload, "status": status.value}
+        kind = (
+            TaskTerminalKind.FAILED
+            if status is DispatchStatus.FAILED
+            else TaskTerminalKind.COMPLETED
+        )
+        self._arm_terminal_receipt_reconciliation()
         try:
-            kind = (
-                TaskTerminalKind.FAILED
-                if status is DispatchStatus.FAILED
-                else TaskTerminalKind.COMPLETED
-            )
-            self._arm_terminal_receipt_reconciliation()
-            peer_terminalization_won = await self._commit_task_terminal(
+            reclaimed = await self._commit_task_terminal(
                 task_id=task.id,
                 worker_id=worker_id,
                 claim_generation=lease_authority.claim_generation,
                 kind=kind,
                 payload=payload,
             )
-            terminal_task = await self._tasks.load_task(task.id)
-            if terminal_task is None:
-                raise RuntimeError(
-                    "Queued dispatch task disappeared after terminalization committed."
-                )
-            authoritative_status = await self._acknowledge_terminal_task(
-                runtime,
-                terminal_task,
-                envelope,
+        except TaskClaimLost:
+            logger.warning(
+                "dispatch %s (%s) lost its lease before terminalizing",
+                request.dispatch_id,
+                status.value,
             )
-            if peer_terminalization_won:
+            if not await self._settle_lost_terminal_claim(task, worker_id, lease_authority):
+                return await self._reclaimed_dispatch_handle(task, envelope)
+            reclaimed = True
+        else:
+            if reclaimed:
                 logger.warning(
                     "dispatch %s (%s) observed a peer terminalization winner",
                     request.dispatch_id,
                     status.value,
                 )
-                return self._handle(
-                    request,
-                    authoritative_status,
-                    queue_task_id=task.id,
-                    envelope=envelope,
-                    reclaimed=True,
-                )
-        except TaskClaimLost:
-            # The task is no longer ours (reclaimed / already terminalized elsewhere),
-            # so do not clobber its current owner.
-            logger.warning(
-                "dispatch %s (%s) lost its lease before terminalizing; another worker will re-run it",
-                request.dispatch_id,
-                status.value,
-            )
-            return self._handle(
-                request,
-                status,
-                queue_task_id=task.id,
-                envelope=envelope,
-                reclaimed=True,
-            )
+        terminal_task = await self._tasks.load_task(task.id)
+        if terminal_task is None:
+            raise RuntimeError("Queued dispatch task disappeared after terminalization committed.")
+        authoritative_status = await self._acknowledge_terminal_task(
+            runtime, terminal_task, envelope
+        )
         return self._handle(
             request,
             authoritative_status,
             queue_task_id=task.id,
             envelope=envelope,
+            reclaimed=reclaimed,
         )
+
+    async def _settle_lost_terminal_claim(
+        self,
+        task: Task,
+        worker_id: str,
+        lease_authority: _DispatchLeaseAuthority,
+    ) -> bool:
+        """Settle only the expired execution that returned under this claim."""
+
+        if task.started_at is None:
+            # A claim replaying session evidence has no execution to drain.
+            return False
+        current = await self._tasks.load_task(task.id)
+        generation = lease_authority.claim_generation
+        if (
+            current is None
+            or current.status is not TaskStatus.CLAIMED
+            or current.started_at != task.started_at
+            or current.lease_expires_at is None
+            or not _cancellation_drain_holds(
+                current, worker_id=worker_id, claim_generation=generation
+            )
+        ):
+            return False
+        if not _task_cancellation_requested(current):
+            # Leave a still-live claim available for redelivery. If expiry beat
+            # reclaim, publish the fence ourselves or observe reclaim winning
+            # the race against our generation-fenced request.
+            if (
+                self._tasks.supports_lease_clock
+                and await self._tasks.lease_clock() < current.lease_expires_at
+            ):
+                return False
+            await self._request_dispatch_cancellation_fence(
+                task,
+                worker_id,
+                {"code": "task_worker_lease_expired_after_dispatch"},
+                lease_authority=lease_authority,
+            )
+        await self._settle_dispatch_cancellation_after_quiescence(
+            task.id, worker_id, claim_generation=generation
+        )
+        return True
 
     async def _commit_task_terminal(
         self,
