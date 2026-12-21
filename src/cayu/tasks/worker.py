@@ -175,6 +175,7 @@ from cayu.tasks.continuation_claims import TaskContinuationExpectation, TaskCont
 from cayu.tasks.handler_cancellation import (
     TaskCancellationSignal,
     _enclosing_task_cancellation_requested,
+    current_task_cancellation,
 )
 from cayu.tasks.handoff import (
     InterruptedTaskContinuationClaimPage,
@@ -5413,6 +5414,10 @@ async def _run_bounded_interrupted_task_handler(
             return TaskHandlerOutcome.SESSION_INTERRUPTED
     if _worker_should_stop(app, stop):
         return TaskHandlerOutcome.SESSION_INTERRUPTED
+    # The heartbeat may have requested cancellation during history reads or backoff.
+    cancellation = current_task_cancellation()
+    if cancellation is not None and cancellation.requested:
+        return None
     return await handler(app, task, worker_id)
 
 
