@@ -47,7 +47,11 @@ from uuid import uuid4
 from cayu._validation import require_clean_nonblank
 from cayu.budgets.base import BudgetLimit, copy_budget_limit
 from cayu.context.structured_output import StructuredOutputSpec
-from cayu.knowledge._recheck_caps import KNOWLEDGE_RECHECK_METADATA_KEY, KnowledgeRecheckCaps
+from cayu.knowledge._recheck_caps import (
+    KNOWLEDGE_RECHECK_METADATA_KEY,
+    KnowledgeRecheckCapPricing,
+    KnowledgeRecheckCaps,
+)
 from cayu.knowledge._recheck_charge import KnowledgeRecheckCharge, current_recheck_charge
 from cayu.knowledge.access import context_without_agent_knowledge_lineage, recording_knowledge_reads
 from cayu.knowledge.checks import (
@@ -340,6 +344,7 @@ class AgentRecheck:
         read_fingerprints: KnowledgeFingerprintReader | None,
         pinned_label_keys: tuple[str, ...],
         at_use: KnowledgeRecheckPayer | None = None,
+        cap_pricing: KnowledgeRecheckCapPricing | None = None,
     ) -> None:
         self.check_id = check_id
         self.pinned_label_keys = pinned_label_keys
@@ -349,6 +354,7 @@ class AgentRecheck:
         self.agent_name = agent_name
         self.budget = budget
         self.cap = cap
+        self.cap_pricing = cap_pricing
         self.instructions = instructions
         self.read_fingerprints = read_fingerprints
         self.at_use = at_use
@@ -592,7 +598,9 @@ class AgentRecheck:
         from cayu.tools.subagents import SUBAGENT_CANCEL_CLEANUP_TIMEOUT_S, _interrupt_child_session
 
         request = self._request(subject, session_id, reader, authority)
-        release = self.app.knowledge_recheck_caps.hold(session_id, self.check_id, self.cap)
+        release = self.app.knowledge_recheck_caps.hold(
+            session_id, self.check_id, self.cap, self.cap_pricing
+        )
         # Any: run_to_completion types its app as CayuApp; this one only passes through.
         app: Any = _ModelAnswers(self.app, began)
         try:
@@ -845,6 +853,7 @@ def agent_knowledge_check(
     budget: str,
     timeout_seconds: float,
     cap: BudgetLimit | None = None,
+    cap_pricing: KnowledgeRecheckCapPricing | None = None,
     instructions: str = DEFAULT_AGENT_RECHECK_INSTRUCTIONS,
     read_fingerprints: KnowledgeFingerprintReader | None = None,
     title: str | None = None,
@@ -870,6 +879,10 @@ def agent_knowledge_check(
     ``BudgetLimit`` with a ``reservation``. Each model step reserves that against the cap
     before it is sent and is refused when it wouldn't fit, so a recheck never spends more
     than its cap.
+    ``cap_pricing`` prices the cap with a book that can change, such as a Cayu Gateway's
+    catalog (``gateway_fork_cap_pricing(...)``): an async function returning the
+    ``PriceBook`` the cap is checked, reserved and settled with, asked before each step,
+    as a fork controller's ``cap_pricing`` is. A step it can't price is refused.
     ``timeout_seconds`` bounds one recheck, at most the registry's
     ``MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS``; the agent's own run limits apply inside it.
 
@@ -913,6 +926,10 @@ def agent_knowledge_check(
     instructions = require_clean_nonblank(instructions, "instructions")
     if read_fingerprints is not None and not callable(read_fingerprints):
         raise TypeError("read_fingerprints must be callable or None.")
+    if cap_pricing is not None and not callable(cap_pricing):
+        raise TypeError("cap_pricing must be callable or None.")
+    if cap_pricing is not None and cap is None:
+        raise ValueError("cap_pricing prices the cap; give a cap.")
     for name in ("run", "interrupt_session", "close_session"):
         if not callable(getattr(app, name, None)):
             raise TypeError(f"app must provide {name}, as CayuApp does.")
@@ -945,6 +962,7 @@ def agent_knowledge_check(
         agent_name=agent_name,
         budget=budget,
         cap=_validated_cap(cap),
+        cap_pricing=cap_pricing,
         instructions=instructions,
         read_fingerprints=read_fingerprints,
         pinned_label_keys=tuple(dict.fromkeys(keys)),
@@ -985,6 +1003,7 @@ __all__ = [
     "AgentRecheck",
     "KnowledgeFingerprintReader",
     "KnowledgeRecheckApp",
+    "KnowledgeRecheckCapPricing",
     "KnowledgeRecheckCharge",
     "KnowledgeRecheckPayer",
     "agent_knowledge_check",

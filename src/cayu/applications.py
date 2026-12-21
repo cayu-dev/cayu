@@ -1481,6 +1481,7 @@ class CayuApp(
             fork_caps=lambda *key: self._agent_registry.fork_lineage_budget_limits(*key),
             fork_cap_pricing=lambda owner: self._agent_registry.price_fork_controller_caps(owner),
             session_caps=self.knowledge_recheck_caps.limits,
+            session_cap_pricing=self.knowledge_recheck_caps.price,
             fork_tool_call_limits=lambda: self._agent_registry.fork_tool_call_limits,
             policy_prices=self._policy_prices,
         )
@@ -7914,7 +7915,9 @@ class CayuApp(
         stored = await self.session_store.load(private_session_id)
         request = self._with_application_run_defaults(request, stored)
         if stored is not None:
-            await self._run_limit_controller.fork_lineage_budget_limits(stored)
+            await self._run_limit_controller.fork_lineage_budget_limits(
+                stored, price_session_caps=False
+            )
             resumed_execution_deadline(stored.execution_deadline).require_admission("dispatch")
         (
             contract_rejected,

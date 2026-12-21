@@ -6679,7 +6679,9 @@ class SessionEngine(BeforeStopPolicies):
         # first model step, which fails the session cleanly; raising here,
         # before the run's protected block, would leave it running.
         with contextlib.suppress(ForkControllerDenied):
-            await self._run_limit_controller.fork_lineage_budget_limits(outcome_state.session)
+            await self._run_limit_controller.fork_lineage_budget_limits(
+                outcome_state.session, price_session_caps=False
+            )
         hosted_search_budget_limits = (
             *budget_limits,
             *budget_limits_for_session(

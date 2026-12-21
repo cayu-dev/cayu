@@ -2833,6 +2833,19 @@ log names the session and the limit. The run, with its cap if it has one, is hel
 marked as a recheck that this process didn't start, as after a restart, is refused
 before any model step.
 
+A cap can be priced from prices that change, such as a Cayu Gateway's catalog, with
+`cap_pricing`: an async function returning the `PriceBook` the cap is checked, reserved
+and settled with, as a fork controller's `cap_pricing` is. For the Gateway pass
+`cap_pricing=gateway_fork_cap_pricing([GatewayPrices(provider)])` (from
+`cayu.fork_controllers` and `cayu.providers`), which reads the catalog at most once per
+`refresh_after_s` and adds its prices to the bundled book. It is asked before each model
+step, compaction or auxiliary call of the recheck. The cap's ledger identity doesn't
+depend on its book, so a refreshed catalog keeps what the run has reserved. The
+catalog's lookup waits out a `Retry-After` and doesn't retry a final failure such as
+HTTP 403; when the function fails, the step is refused and the recheck counts as can't
+tell. The wait counts against the check's `timeout_seconds` and the run's
+`max_elapsed_seconds`.
+
 How long. `timeout_seconds` is required too, at most `MAX_KNOWLEDGE_CHECK_TIMEOUT_SECONDS`,
 the registry's bound for one check; the agent's own run limits (`max_steps`, `limits`)
 apply inside it. When it runs out, or the pass running it is stopped, the run is

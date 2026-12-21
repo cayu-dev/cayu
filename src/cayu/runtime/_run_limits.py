@@ -1449,6 +1449,7 @@ class RunLimitController:
         | None = None,
         fork_cap_pricing: Callable[[str], Awaitable[None]] | None = None,
         session_caps: Callable[[Session], tuple[_EffectiveBudgetLimit, ...]] | None = None,
+        session_cap_pricing: Callable[[Session], Awaitable[None]] | None = None,
         fork_tool_call_limits: Callable[[], Mapping[str, int]] | None = None,
         policy_prices: PolicyPrices | None = None,
     ) -> None:
@@ -1459,6 +1460,8 @@ class RunLimitController:
         self._fork_tool_call_limits = fork_tool_call_limits
         # Other caps the host builds for one session, such as a knowledge recheck's.
         self._session_caps = session_caps
+        # Prices those caps before ``session_caps`` reads them on the async path.
+        self._session_cap_pricing = session_cap_pricing
         # The gate and per-fork cap for a session's lineage owner, id and instance id.
         self._fork_lineage_budget_limits = fork_caps
         # Prices an owner's caps before ``fork_caps`` reads them on the async path.
@@ -1482,7 +1485,7 @@ class RunLimitController:
         self._global_settlement_recovery_after: BudgetSettlementCursor | None = None
 
     async def fork_lineage_budget_limits(
-        self, session: Session
+        self, session: Session, *, price_session_caps: bool = True
     ) -> tuple[_EffectiveBudgetLimit, ...]:
         """Host limits for a session in a fork controller's lineage; raises when it may not run.
 
@@ -1495,9 +1498,14 @@ class RunLimitController:
         a controller whose caps follow live prices is checked, and its total's
         unreserved spend counted, at the current prices. Any other cap the host
         builds for this one session (``session_caps``, a knowledge recheck's) comes
-        after them, and is applied and reserved the same way.
+        after them, and is applied and reserved the same way; it is priced first too
+        (``session_cap_pricing``), except when ``price_session_caps`` is false: a caller
+        that only settles the lineage before the run's protected, time-bounded checks
+        leaves the price to them, so a failed price refuses the step that needed it.
         """
 
+        if price_session_caps and self._session_cap_pricing is not None:
+            await self._session_cap_pricing(session)
         caps = () if self._session_caps is None else self._session_caps(session)
         if self._fork_lineage_budget_limits is None:
             return caps
