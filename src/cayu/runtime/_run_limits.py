@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -38,6 +38,7 @@ from cayu.budgets.base import (
     BudgetPolicy,
     BudgetReconciliation,
     BudgetReconciliationPricing,
+    BudgetReservation,
     BudgetReservationIdentityConflict,
     BudgetReservationRecord,
     BudgetReservationRecoveryContext,
@@ -1256,6 +1257,51 @@ class BudgetEvaluation:
     #: The book each reserving limit was admitted at when it isn't the limit's own (a
     #: Gateway's prices beside it), by limit id: the step reserves and settles at it.
     admitted_pricing: Mapping[str, PriceBook] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class OperationAllowance:
+    """The most one operation can use, stated by the operation itself."""
+
+    reservation: BudgetReservation
+    #: The provider takes no bound on the operation's hosted searches.
+    unbounded_web_search: bool = False
+
+
+class OperationAllowanceRefused(ValueError):
+    """A limit that must price an operation's allowance can't."""
+
+
+def _require_priced_allowance(
+    allowance: OperationAllowance,
+    limits: Iterable[_EffectiveBudgetLimit],
+    *,
+    provider_name: str | None,
+    model: str | None,
+    price: Callable[[_EffectiveBudgetLimit, str, str], object],
+) -> None:
+    """Refuse the allowance unless every limit that stops work can price it.
+
+    ``price`` is how the reservation itself prices it, so a limit that takes a
+    Gateway's prices is checked with the same book it would reserve at.
+    """
+
+    for limit in limits:
+        if limit.action != "interrupt" or limit.allow_unpriced:
+            continue
+        if allowance.unbounded_web_search:
+            raise OperationAllowanceRefused(
+                "Budget cannot be verified because the provider gives no bound on the "
+                "call's web searches."
+            )
+        if provider_name is None or model is None:
+            raise OperationAllowanceRefused(
+                "Budget cannot be verified without the call's provider and model."
+            )
+        try:
+            price(limit, provider_name, model)
+        except ValueError as exc:
+            raise OperationAllowanceRefused(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -2937,6 +2983,7 @@ class RunLimitController:
         billing_identity: BillingIdentity | None,
         admitted_pricing: Mapping[str, PriceBook] | None,
         seen: PriceBook | None,
+        allowance: BudgetReservation | None = None,
     ) -> tuple[Decimal, PriceBook | None]:
         """What ``limit`` reserves for one step, and the book it was priced with when that
         isn't the limit's own.
@@ -2963,6 +3010,7 @@ class RunLimitController:
                     model=model,
                     effective_at=effective_at,
                     billing_identity=billing_identity,
+                    allowance=allowance,
                 )
             except ValueError:
                 book = (
@@ -2980,6 +3028,7 @@ class RunLimitController:
             model=model,
             effective_at=effective_at,
             billing_identity=billing_identity,
+            allowance=allowance,
         )
         return amount, book
 
@@ -5404,9 +5453,18 @@ class RunLimitController:
         billing_identity: BillingIdentity | None = None,
         reservation_identity_guard: BudgetReservationIdentityGuard | None = None,
         binding: BudgetBinding | None = None,
+        allowance: OperationAllowance | None = None,
         _binding_provenance: object | None = None,
         admitted_pricing: Mapping[str, PriceBook] | None = None,
     ) -> OperationReservationSetup:
+        """Reserve one operation against its limits, or release what it took and say why.
+
+        ``allowance`` is the operation's own worst case, reserved in place of each
+        limit's configured one. Every limit that stops work must then be able to price
+        it, whether or not it reserves; ``OperationAllowanceRefused`` says which can't,
+        before anything is reserved.
+        """
+
         model_attempt_identity = copy_model_attempt_identity(model_attempt_identity)
         # One book of the prices read so far for every limit this operation reserves.
         seen_prices = self._seen_prices()
@@ -5432,6 +5490,25 @@ class RunLimitController:
             preserve_effective=True,
         )
         limits = [limit for limit in effective_limits if limit.reservation is not None]
+        reserved_allowance = None if allowance is None else allowance.reservation
+        if allowance is not None:
+            checked_at = self._clock()
+            _require_priced_allowance(
+                allowance,
+                effective_limits,
+                provider_name=provider_name,
+                model=model,
+                price=lambda limit, provider, model: self._reservation_amount(
+                    limit,
+                    provider_name=provider,
+                    model=model,
+                    effective_at=checked_at,
+                    billing_identity=billing_identity,
+                    admitted_pricing=admitted_pricing,
+                    seen=seen_prices,
+                    allowance=reserved_allowance,
+                ),
+            )
         if not limits or provider_name is None or model is None:
             return OperationReservationSetup((), (), (), (), None, None)
 
@@ -5514,6 +5591,7 @@ class RunLimitController:
                     billing_identity=expected_billing_identity,
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
+                    allowance=reserved_allowance,
                 )
                 authority = _new_publishable_budget_reservation_authority(
                     self._event_writer,
@@ -5694,6 +5772,7 @@ class RunLimitController:
                     billing_identity=expected_billing_identity,
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
+                    allowance=reserved_allowance,
                 )
                 authority = _new_publishable_budget_reservation_authority(
                     self._event_writer,
@@ -5714,7 +5793,8 @@ class RunLimitController:
                 ledger_billing_identity = copy_billing_identity(authority.billing_identity)
                 try:
                     if (
-                        expected_billing_identity is None
+                        allowance is None
+                        and expected_billing_identity is None
                         and ledger_billing_identity is None
                         and reservation_pricing is None
                     ):

@@ -184,3 +184,30 @@ async def test_a_recovery_record_keeps_the_book_the_reservation_was_priced_with(
     assert budget_actual_cost_for_event(limit=context.limit, event=completed).amount == STEP
     with pytest.raises(ValueError, match="unpriced"):
         budget_actual_cost_for_event(limit=limit, event=completed)
+
+
+@pytest.mark.anyio
+async def test_a_budget_charge_is_held_and_settled_at_the_gateways_prices(store) -> None:
+    """A call made outside a provider, to a model the Gateway prices, under the same limit."""
+
+    from cayu.budgets import BudgetCharges, UsageMetrics
+
+    upstream = Gateway()
+    app = _app(upstream, RESERVING, session_store=store)
+    assert _completed(await _run(app, "s"))
+    charges = BudgetCharges(app)
+    charge = await charges.reserve(
+        "s",
+        "outside",
+        provider_name=upstream.provider.name,
+        model=MODEL,
+        allowance=RESERVATION,
+    )
+    [reservation_id] = charge.reservation_ids
+    held = await app.budget_ledger.load_reservation(reservation_id)
+    assert held is not None and held.reserved_amount == RESERVED
+    usage = UsageMetrics(input_tokens=10, output_tokens=2, total_tokens=12)
+    await charges.settle("s", "outside", usage)
+    settled = await app.budget_ledger.load_reservation(reservation_id)
+    assert settled is not None and settled.status == "reconciled"
+    assert settled.actual_amount == STEP

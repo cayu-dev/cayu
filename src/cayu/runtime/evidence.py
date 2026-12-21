@@ -2940,7 +2940,9 @@ def _project_attempts(
             try:
                 if attempt_id is None or model_step_id is None or ordinal is None:
                     raise ValueError("Auxiliary attempt identity is incomplete.")
-                auxiliary = _auxiliary_attribution(payload)
+                # A budget charge was made outside any tool round, so it has no parent call.
+                if "budget_charge" not in payload:
+                    auxiliary = _auxiliary_attribution(payload)
                 outcome = payload.get("auxiliary_outcome")
                 if type(outcome) is not str or outcome not in get_args(AuxiliaryInferenceOutcome):
                     raise ValueError("Auxiliary outcome is invalid.")

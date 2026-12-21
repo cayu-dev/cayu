@@ -4571,8 +4571,11 @@ def _budget_reservation_amount(
     model: str,
     effective_at: datetime,
     billing_identity: BillingIdentity | None = None,
+    allowance: BudgetReservation | None = None,
 ) -> Decimal:
-    reservation = limit.reservation
+    """Price one worst case by the limit's book: ``allowance``, or the limit's own reservation."""
+
+    reservation = limit.reservation if allowance is None else allowance
     if reservation is None:
         raise ValueError("Budget limit does not define a reservation policy.")
     reserved_input_tokens = (

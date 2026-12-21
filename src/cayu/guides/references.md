@@ -470,6 +470,54 @@ configure the identical limit, price book included, because the ledger counts
 spend per limit definition. Without a reservation, or with the default
 in-memory ledger, an app-scope limit is not a hard cap across processes.
 
+A call your code makes through a provider's own SDK spends the same money. Charge
+it to the same budgets with `BudgetCharges`: reserve its worst case before you send
+it, then settle what the provider reported:
+
+```python
+from cayu.budgets import BudgetCharges, BudgetReservation, normalize_usage_metrics
+
+charges = BudgetCharges(app)
+charge = await charges.reserve(
+    session_id,
+    "probe-42",
+    provider_name="openai",
+    model="gpt-6-luna",
+    allowance=BudgetReservation(max_input_tokens=20_000, max_output_tokens=2_000),
+)
+response = await send_request()  # with the same output cap as the allowance
+usage = normalize_usage_metrics(
+    provider_name="openai",
+    model="gpt-6-luna",
+    raw_usage=response.usage.model_dump(),  # a dict, not the SDK's own object
+)
+if usage is None:  # the usage can't be read, so the whole allowance is charged
+    await charges.abandon(session_id, charge.id, reason="unreadable usage")
+else:
+    await charges.settle(session_id, charge.id, usage)
+```
+
+- The charge meets the limits a model step of the session meets: the app's
+  `BudgetPolicy`, and any cap the host holds on the session. As for a model step, a
+  limit with a `reservation` holds the charge in the ledger, and is a hard cap across
+  processes that share it; a limit without one, such as a managed ceiling, is checked
+  before the call. `reserve` raises `BudgetChargeRefused` when a limit was reached, has
+  no room or can't price the call. A run's own `session` and `run` limits count the
+  charge once it is settled.
+- `max_web_search_calls` holds the provider's hosted searches, at the book's search
+  price. Use the bound the request sets. If the provider takes none, pass
+  `unbounded_web_search=True`: only limits with `allow_unpriced=True` admit it.
+- The amount stays held until you end the charge: `settle` with its usage, `abandon`
+  when the request may have run and its usage is lost (the whole allowance is
+  charged), or `release` when it was never sent. The first outcome recorded stands.
+- After a crash, `recover(session_id)` finishes every recorded outcome and returns the
+  charges that have none. Every call can be repeated. `reserve` for an id that exists
+  returns it with `replayed=True`, so you know an earlier attempt may have sent the
+  request.
+- A charge settles by the limits and prices it was admitted under, whatever changed
+  since. It is an auxiliary attempt on the session, in its cost and usage. Its searches
+  are priced everywhere, but usage totals count only searches a Cayu provider ran.
+
 Price a model call Cayu didn't run, such as a direct provider call or usage
 another service reports, with the same book rather than a price table of your
 own:
