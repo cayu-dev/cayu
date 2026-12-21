@@ -350,6 +350,7 @@ from cayu.runtime.provider_operations import (
     resolve_provider_operation_stage,
     validate_provider_operation_resolution_outcome_event,
 )
+from cayu.runtime.tool_completion import ToolCompletionPolicy
 from cayu.runtime.tool_effects import (
     ToolEffectReconciliationRequest,
     ToolEffectReconciliationTarget,
@@ -1375,6 +1376,7 @@ class RecoveryCoordinator:
                     require_paused_round_exposure(paused_tool_exposure, registered_agent)
                 adoption = await decide_pending_profile_adoption(
                     session=session,
+                    semantics=semantics,
                     plan=await self._execution_profile_continuation.inspect_plan(
                         **continuation_arguments
                     ),
@@ -2796,6 +2798,9 @@ class RecoveryCoordinator:
             invocation_context=invocation_context,
             foreground_gate=foreground_gate,
             model_continuation_check=model_continuation_check,
+            tool_completion=(
+                None if profile_adoption is None else profile_adoption.configuration.tool_completion
+            ),
         )
         ledger = self._recovery_admission.ledger(invocation_context)
         authoritative_failure: BaseException | None = None
@@ -4008,6 +4013,7 @@ class RecoveryCoordinator:
         budget_policy: BudgetPolicy | None,
         transcript: DurableTranscript,
         semantics: _RecoveryInvocationSemantics,
+        tool_completion: ToolCompletionPolicy | None = None,
         resolution: ToolApprovalRequest | UserInputResponse,
         task_id: str | None,
         model_step: int | None,
@@ -4030,6 +4036,7 @@ class RecoveryCoordinator:
                 budget_limits=semantics.budget_limits,
                 retry_policy=semantics.retry_policy,
                 structured_output=semantics.structured_output,
+                tool_completion=tool_completion,
                 thinking=semantics.thinking,
                 request_metadata=resolution.metadata,
                 participant_context=participant_context,
@@ -5040,6 +5047,7 @@ class RecoveryCoordinator:
         foreground_gate: GateReplay | None = None,
         participant_context: CollaborationAccessContext | None = None,
         model_continuation_check: Callable[[str], Awaitable[None]] | None = None,
+        tool_completion: ToolCompletionPolicy | None = None,
     ) -> AsyncGenerator[Event, None]:
         # Even closure-only approval recovery reconnects its environment before
         # publishing the round, so it must not borrow historical participant authority.
@@ -6014,6 +6022,7 @@ class RecoveryCoordinator:
                 budget_policy=budget_policy,
                 transcript=continued_transcript,
                 semantics=invocation_semantics,
+                tool_completion=tool_completion,
                 resolution=request,
                 task_id=pending_approval.task_id,
                 model_step=durable_round.model_step,

@@ -664,6 +664,8 @@ class ExecutionProfileContinuation:
                 retry_policy=copy_retry_policy(retry_policy),
                 context=model_completion_context,
             )
+        if tool_completion is not None and structured_output is not None:
+            raise ValueError("tool_completion and structured_output cannot be combined.")
         plan = execution_profile_admission.prepare_execution_profile_continuation(
             session=session,
             checkpoint=checkpoint,

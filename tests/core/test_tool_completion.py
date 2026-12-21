@@ -664,6 +664,68 @@ def test_structured_output_combination_is_rejected_before_provider_dispatch():
     asyncio.run(scenario())
 
 
+def test_approval_cannot_adopt_structured_output_with_retained_tool_completion():
+    from tests.core.test_require_final_tool import _ApprovalPolicy
+    from tests.core.test_tool_approval_profile_adoption import (
+        _AdoptExplicitRequests,
+        _approve,
+        _collect,
+        _intent,
+    )
+
+    from cayu.context import StructuredOutputSpec
+    from cayu.sessions import _pending_approval_reader as pending_approval_reader
+
+    async def scenario():
+        store = InMemorySessionStore()
+        provider = _TwoCallProvider([call()])
+        tool = FinalTool()
+        app = CayuApp(
+            session_store=store,
+            execution_profile_policy=_AdoptExplicitRequests(),
+            enable_logging=False,
+        )
+        app.register_provider(provider, default=True)
+        app.register_agent(
+            AgentSpec(name="support", model="scripted-model"),
+            tools=[tool],
+            tool_policy=_ApprovalPolicy(),
+        )
+        try:
+            events = await _collect(
+                app.run(
+                    request(
+                        session_id="bug-report", tool_completion={"tool_names": ["ask_customer"]}
+                    )
+                )
+            )
+            gate = next(
+                e.payload for e in events if e.type is EventType.TOOL_CALL_APPROVAL_REQUESTED
+            )
+            approval = _approve(
+                gate,
+                profile_adoption=_intent("add-structured-output"),
+                structured_output=StructuredOutputSpec(json_schema={"type": "object"}),
+            )
+            with pytest.raises(
+                ValueError, match="tool_completion and structured_output cannot be combined"
+            ):
+                await _collect(app.resolve_tool_approval(approval))
+
+            checkpoint = await store.load_checkpoint(approval.session_id)
+            assert pending_approval_reader.pending_approval_from_checkpoint(checkpoint) is not None
+            assert (
+                pending_approval_reader.approval_resolution_intent_from_checkpoint(checkpoint)
+                is None
+            )
+            assert tool.calls == 0
+            assert len(provider.requests) == 1
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_secret_names_are_rejected_before_provider_dispatch():
     from cayu.vaults import SecretRedactor
 

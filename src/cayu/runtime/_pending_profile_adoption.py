@@ -27,7 +27,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cayu._validation import (
     canonical_durable_json_bytes,
@@ -76,6 +76,7 @@ from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
     execution_profile_from_session_metadata,
 )
+from cayu.sessions._invocation_configuration import InvocationConfiguration
 from cayu.sessions._invocation_lifecycle import (
     AdmitInvocationCommand,
     InvocationCheckpointPatch,
@@ -98,6 +99,9 @@ from cayu.tools.exposure import (
 )
 from cayu.tools.policy import ToolPolicyDecision
 from cayu.vaults.redaction import SecretRedactor
+
+if TYPE_CHECKING:
+    from cayu.runtime._recovery_admission import _RecoveryInvocationSemantics
 
 # Adoption moves the paused invocation to the current profile. A model target is
 # changed only by an explicit ``ModelTarget`` resume at a clean boundary.
@@ -136,6 +140,7 @@ class PendingProfileAdoption:
     target: ActiveInvocationExecutionProfile
     decision: ExecutionProfileDecision
     adopted_runtime_identity: SessionRuntimeIdentity | None
+    configuration: InvocationConfiguration
 
     def at_run_epoch(self, run_epoch: int) -> PendingProfileAdoption:
         return replace(
@@ -179,6 +184,7 @@ async def decide_pending_profile_adoption(
     *,
     session: Session,
     plan: execution_profile_admission.ExecutionProfileContinuationPlan,
+    semantics: _RecoveryInvocationSemantics,
     classifier: ExecutionProfileClassifier,
     intent: ExecutionProfileAdoptionIntent | None,
     adoption_request_fingerprint: str | None,
@@ -285,6 +291,18 @@ async def decide_pending_profile_adoption(
         target=source.model_copy(update={"profile": plan.candidate_profile}),
         decision=decision,
         adopted_runtime_identity=adopted_runtime_identity,
+        # The published model step keeps its source fingerprint. Bind its authenticated
+        # policy and the effective approval settings to the profile we are admitting.
+        configuration=InvocationConfiguration(
+            session_id=session.id,
+            session_instance_id=session.instance_id,
+            execution_profile_fingerprint=plan.candidate_profile.fingerprint,
+            structured_output=semantics.structured_output,
+            max_steps=semantics.max_steps,
+            limits=semantics.limits,
+            retry_policy=semantics.retry_policy,
+            tool_completion=plan.tool_completion,
+        ),
     )
 
 
@@ -532,6 +550,7 @@ def prepare_adopting_continuation_command(
         expected_run_epoch=session.run_epoch,
         expected_checkpoint_sha256=invocation_checkpoint_state_sha256(source_checkpoint),
         target_active_profile=target,
+        configuration=adoption.configuration,
         checkpoint_patch=InvocationCheckpointPatch(
             mutation=RuntimePublicationMutation(
                 operations=tuple(
