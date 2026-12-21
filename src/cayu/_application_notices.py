@@ -65,10 +65,14 @@ class NoticeEntrances:
         return notice
 
     @_tracked_entrance
-    async def resolve_notice(self: CayuApp, key: str) -> Notice | None:
-        """Take the notice out of the inbox; ``None`` when it was never raised."""
+    async def resolve_notice(
+        self: CayuApp, key: str, *, seen: Notice | None = None
+    ) -> Notice | None:
+        """Take the notice out of the inbox; ``None`` when it was never raised. With
+        ``seen``, only while it is still the notice the caller read; otherwise raises
+        ``NoticeConflict`` (``NoticeStore``)."""
 
-        notice = await self._require_notice_store().resolve_notice(key)
+        notice = await self._require_notice_store().resolve_notice(key, seen=seen)
         self._notices_changed(settled=key)
         return notice
 

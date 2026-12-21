@@ -352,8 +352,8 @@ async def test_the_pass_asks_through_its_writer_and_a_use_reads_the_flag_once() 
             self.raised.append(key)
             return await notices.raise_notice(key, title, **options)
 
-        async def resolve_notice(self, key):
-            return await notices.resolve_notice(key)
+        async def resolve_notice(self, key, *, seen=None):
+            return await notices.resolve_notice(key, seen=seen)
 
     writer = Writer()
     app = _app(_cannot_tell(2))

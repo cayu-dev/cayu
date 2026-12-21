@@ -266,8 +266,8 @@ class _Together:
             key, title, text=text, severity=severity, reopen=reopen
         )
 
-    async def resolve_notice(self, key):
-        return await self.notices.resolve_notice(key)
+    async def resolve_notice(self, key, *, seen=None):
+        return await self.notices.resolve_notice(key, seen=seen)
 
 
 def test_two_callers_asking_again_at_once_open_one_occurrence() -> None:

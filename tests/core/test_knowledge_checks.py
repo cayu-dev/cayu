@@ -719,8 +719,8 @@ class _CountingWriter:
             self.now -= 1
             self.raised += 1
 
-    async def resolve_notice(self, key):
-        return await self.notices.resolve_notice(key)
+    async def resolve_notice(self, key, *, seen=None):
+        return await self.notices.resolve_notice(key, seen=seen)
 
 
 def _open_stores(backend, tmp_path, request):

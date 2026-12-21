@@ -38,11 +38,11 @@ class Writer:
     async def raise_notice(self, key, title, **options):
         return await self.notices.raise_notice(key, title, **options)
 
-    async def resolve_notice(self, key):
+    async def resolve_notice(self, key, *, seen=None):
         self.resolved.append(key)
         if self.fail:
             raise RuntimeError("notice store unavailable")
-        return await self.notices.resolve_notice(key)
+        return await self.notices.resolve_notice(key, seen=seen)
 
 
 async def _flagged(notices, acknowledged: bool = False) -> None:

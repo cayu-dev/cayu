@@ -266,8 +266,8 @@ async def test_cancelling_the_publisher_after_commit_cannot_skip_settlement(stor
             await _change(knowledge, notices, "edit")
             return await notices.raise_notice(key, title, **kwargs)
 
-        async def resolve_notice(self, key):
-            return await notices.resolve_notice(key)
+        async def resolve_notice(self, key, *, seen=None):
+            return await notices.resolve_notice(key, seen=seen)
 
     task = asyncio.create_task(publish_question(Writer(), finding, read))
     try:
@@ -306,8 +306,8 @@ async def test_cancel_while_the_writer_is_parked_after_commit(stores, via, read_
             committed.set()
             await asyncio.Event().wait()
 
-        async def resolve_notice(self, key):
-            return await notices.resolve_notice(key)
+        async def resolve_notice(self, key, *, seen=None):
+            return await notices.resolve_notice(key, seen=seen)
 
     publisher = Publisher()
     deadline = asyncio.timeout(None)

@@ -148,7 +148,8 @@ def notice_text_audience(notice: Notice) -> str | None:
 
 
 class NoticeConflict(RuntimeError):
-    """An acknowledgement named an occurrence that is no longer open."""
+    """An acknowledgement named an occurrence that is no longer open, or a resolution a
+    notice that changed since it was read."""
 
     def __init__(self, message: str, notice: Notice | None) -> None:
         super().__init__(message)
@@ -425,18 +426,30 @@ class NoticeStore(ABC):
         assert changed is not None
         return changed
 
-    async def resolve_notice(self, key: str) -> Notice | None:
-        """Resolve the notice; ``None`` when it was never raised."""
+    async def resolve_notice(self, key: str, *, seen: Notice | None = None) -> Notice | None:
+        """Resolve the notice; ``None`` when it was never raised.
+
+        ``seen`` is the notice as the caller read it when it decided to resolve it. One that
+        was raised again, updated, acknowledged or resolved since is left as it is, checked
+        in the same transaction, and :class:`NoticeConflict` raised with it as it now stands.
+        """
+
+        changed_since = False
 
         def change(current: Notice | None) -> Notice | None:
-            if current is None or current.status == "resolved":
+            nonlocal changed_since
+            changed_since = seen is not None and current != seen
+            if current is None or current.status == "resolved" or changed_since:
                 return None
             now = _now()
             return current.model_copy(
                 update={"status": "resolved", "resolved_at": now, "updated_at": now}
             )
 
-        return await self._change(notice_key(key), change)
+        notice = await self._change(notice_key(key), change)
+        if changed_since:
+            raise NoticeConflict("This notice changed since it was read.", notice)
+        return notice
 
     async def acknowledge_notice(
         self, key: str, occurrence: int, *, by: str | None = None, reason: str | None = None

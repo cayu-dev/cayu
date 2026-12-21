@@ -112,7 +112,7 @@ class NoticeWriter(Protocol):
         text_audience: str | None = None,
     ) -> Notice: ...
 
-    async def resolve_notice(self, key: str) -> Notice | None: ...
+    async def resolve_notice(self, key: str, *, seen: Notice | None = None) -> Notice | None: ...
 
 
 def knowledge_flag_reason(value: object) -> str:
@@ -371,11 +371,21 @@ def knowledge_flag_audience(flag: KnowledgeFlag) -> str | None:
 
 
 async def resolve_knowledge_flag(
-    notices: NoticeWriter, ref: KnowledgeRevisionRef, reason: str
+    notices: NoticeWriter,
+    ref: KnowledgeRevisionRef,
+    reason: str,
+    *,
+    seen: KnowledgeFlag | None = None,
 ) -> KnowledgeFlag | None:
-    """Resolve the flag, once the revision is no longer current or the cause is gone."""
+    """Resolve the flag, once the revision is no longer current or the cause is gone. With
+    ``seen``, only while it is still the flag the caller judged; otherwise raises
+    ``NoticeConflict`` (``NoticeStore.resolve_notice``)."""
 
-    notice = await notices.resolve_notice(knowledge_flag_key(ref, reason))
+    key = knowledge_flag_key(ref, reason)
+    if seen is None:
+        notice = await notices.resolve_notice(key)
+    else:
+        notice = await notices.resolve_notice(key, seen=seen.notice)
     return None if notice is None else KnowledgeFlag(ref=ref, reason=reason, notice=notice)
 
 
