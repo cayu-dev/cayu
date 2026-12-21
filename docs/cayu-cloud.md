@@ -5269,6 +5269,8 @@ destroys its sandboxes.
 ```sh
 cayu cloud sandboxes list --application my-agent                 # newest first
 cayu cloud sandboxes list --application my-agent --status ready --limit 200
+cayu cloud sandboxes list --application my-agent --timing --since 2h
+cayu cloud sandboxes list --application my-agent --window-start 2h --window-end 1h
 cayu cloud sandboxes list --application my-agent --session ses_41  # one session's
 cayu cloud sandboxes list --application my-agent --task task_7 --since 2h
 cayu cloud sandboxes list --application my-agent --label mission=m-17 --label role=builder
@@ -5288,6 +5290,16 @@ each command's program and outcome, renewals, egress hosts and its end. Both
 print a table, or the JSON envelope with `--json`. A sandbox created by an
 older Runtime, or without provenance, shows `-` for its Release, session and
 task.
+
+`show` reports timing for one sandbox. Use `list --timing` to include timing
+totals across all matches. This reads event history even for matches beyond
+`--limit`. Use filters to narrow the work. An ordinary list skips that scan.
+For allocations overlapping a time range, give both `--window-start` and
+`--window-end` instead of `--since`. This requests timing automatically and
+includes earlier sandboxes still open at the start. The end is exclusive.
+Older servers may lack this query, in which case the command refuses the
+window. Missing transfer starts leave exact gaps unknown. A gap means no
+recorded command or transfer and cannot prove safe disposal.
 
 `--session`, `--task`, `--label KEY=VALUE` (repeat it; all must match) and
 `--since` (`15m`, `2h`, `2d` or an ISO 8601 time) list only the sandboxes

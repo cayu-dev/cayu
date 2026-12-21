@@ -45,6 +45,7 @@ from cayu.cli._cloud_releases import _when, add_output_argument, render_failure
 from cayu.cli._cloud_sandbox_logs import add_sandbox_logs_arguments, render_logs, sandbox_logs
 from cayu.cli._cloud_service_logs import log_time
 from cayu.cli._cloud_settings import _cell, _table
+from cayu.cli._sandbox_timing import legacy_timing, timing_lines
 
 SCHEMA_VERSION = 1
 # How many `list` and `archives` print without --limit: the CLI's own count of rows, not a
@@ -172,6 +173,17 @@ def add_sandboxes_parser(commands: argparse._SubParsersAction[argparse.ArgumentP
         type=log_time,
         help="Only the sandboxes created at or after this time: 15m, 1h, 2d or ISO 8601.",
     )
+    listing.add_argument(
+        "--timing",
+        action="store_true",
+        help="Read event timing for all matches, even beyond --limit. An overlap window implies this.",
+    )
+    listing.add_argument(
+        "--window-start",
+        type=log_time,
+        help="Include allocations overlapping this start and --window-end, including earlier requests.",
+    )
+    listing.add_argument("--window-end", type=log_time, help="Exclusive end of the overlap window.")
     showing = actions.add_parser(
         "show",
         description="Show one sandbox, what it did, and its audit events, oldest first.",
@@ -226,7 +238,7 @@ def sandboxes_command(
     selected = _selected_release(client, base)
     if arguments.sandboxes_command == "show":
         path = f"{base}/sandboxes/{quote(arguments.sandbox_id, safe='')}"
-        sandbox = _read(client, path, query={"activity": "true"})
+        sandbox = _read(client, path, query={"activity": "true", "timing": "true"})
         events = _read(client, f"{path}/events").get("items")
         return {
             "operation": "sandboxes.show",
@@ -234,7 +246,10 @@ def sandboxes_command(
                 "schema_version": SCHEMA_VERSION,
                 "application_id": application_id,
                 "selected_release_id": selected,
-                "sandbox": sandbox_summary(sandbox, selected_release_id=selected),
+                "sandbox": {
+                    **sandbox_summary(sandbox, selected_release_id=selected),
+                    "timing": sandbox.get("timing") or legacy_timing(sandbox, events),
+                },
                 "events": [_event(item) for item in events if isinstance(item, Mapping)]
                 if isinstance(events, list)
                 else [],
@@ -242,7 +257,28 @@ def sandboxes_command(
         }
     filters = _filters(arguments)
     # The sandboxes the list and its totals mean.
-    matching: dict[str, str | Sequence[str]] = dict(filters)
+    # Totals span all matches, even for a one-row listing. Only scan audit
+    # histories when the user explicitly asks for timing or an overlap window.
+    with_timing = arguments.timing or arguments.window_start is not None
+    matching: dict[str, str | Sequence[str]] = {}
+    if with_timing:
+        matching["timing"] = "true"
+    matching.update(filters)
+    if arguments.window_start or arguments.window_end:
+        if (
+            not arguments.window_start
+            or not arguments.window_end
+            or arguments.since
+            or arguments.window_end <= arguments.window_start
+        ):
+            raise CloudApiError(
+                "invalid_input",
+                "Give an increasing --window-start and --window-end without --since.",
+            )
+        matching.update(
+            window_start=arguments.window_start.isoformat(),
+            window_end=arguments.window_end.isoformat(),
+        )
     if arguments.status is not None:
         matching["status"] = arguments.status
     items: list[Mapping[str, Any]] = []
@@ -269,6 +305,19 @@ def sandboxes_command(
                 "that needs a newer Cayu Cloud. Update the install, or list without "
                 "--session, --task, --label and --since.",
             )
+        timing = page.get("timing") if with_timing else None
+        if arguments.window_start and (
+            not isinstance(timing, Mapping)
+            or not applied
+            or not page["filters"].get("window_start")
+            # A page that ignores the exclusive end could fill the list with later sandboxes.
+            or not page["filters"].get("window_end")
+        ):
+            raise CloudApiError(
+                "sandbox_window_unsupported", "This Cloud does not support overlap windows."
+            )
+        if isinstance(timing, Mapping) and isinstance(timing.get("observed_at"), str):
+            matching.setdefault("observed_at", timing["observed_at"])
         found = page.get("items")
         if not isinstance(found, list):
             raise CloudApiError("api_response_invalid", "The sandbox list is invalid.")
@@ -289,7 +338,8 @@ def sandboxes_command(
             "schema_version": SCHEMA_VERSION,
             "application_id": application_id,
             "selected_release_id": selected,
-            "filters": _filters_dict(arguments),
+            "filters": page["filters"] if arguments.window_start else _filters_dict(arguments),
+            **({"timing_requested": True} if with_timing else {}),
             "capacity": _capacity(client, base),
             "items": [
                 sandbox_summary(item, selected_release_id=selected)
@@ -423,7 +473,24 @@ def _totals(
     count = _number(totals.get("sandboxes"))
     if activity is None or count is None:
         return None
-    return {"sandboxes": count, "activity": activity}
+    result = {"sandboxes": count, "activity": activity}
+    timing = totals.get("timing")
+    if "window_start" in matching:
+        # A Cloud can report timing here and still ignore the window. Its totals would
+        # then cover every sandbox beside rows of the window, so it must echo both bounds.
+        applied = totals.get("filters")
+        if (
+            not isinstance(timing, Mapping)
+            or not isinstance(applied, Mapping)
+            or not applied.get("window_start")
+            or not applied.get("window_end")
+        ):
+            raise CloudApiError(
+                "sandbox_window_unsupported", "This Cloud does not support overlap totals."
+            )
+    if isinstance(timing, Mapping):
+        result["timing"] = timing
+    return result
 
 
 def sandbox_summary(
@@ -434,6 +501,8 @@ def sandbox_summary(
     sandbox holds no place yet, so it is never marked."""
 
     summary = {name: sandbox.get(name) for name in _SANDBOX_FIELDS}
+    if "timing" in sandbox:
+        summary["timing"] = sandbox["timing"]
     summary["activity"] = _activity(sandbox.get("activity"))
     provenance = sandbox.get("provenance")
     summary["provenance"] = (
@@ -608,6 +677,26 @@ def render_sandboxes(result: Mapping[str, Any]) -> str:
     if listed.get("next_cursor") is not None:
         lines.append(f"Showing the newest {len(items)}; pass a larger --limit for more.")
     lines += ["", _totals_line(listed.get("totals"))]
+    summary = (listed.get("totals") or {}).get("timing")
+    if summary:
+        lines.append(
+            f"All matches at {_cell(summary['observed_at'])} · {summary['allocations']} allocations, {summary['requests']} new requests, {summary['incomplete']} incomplete, {summary['ongoing']} ongoing"
+        )
+        lines += _table(
+            ("SECONDS", "N", "SUM", "P50", "P95", "P99"),
+            [
+                (
+                    name.replace("_", " "),
+                    *(
+                        str(metric[key]) if isinstance(metric.get(key), (int, float)) else "—"
+                        for key in ("n", "sum", "p50", "p95", "p99")
+                    ),
+                )
+                for name, metric in summary["seconds"].items()
+            ],
+        )
+    elif listed.get("timing_requested"):
+        lines.insert(-1, "Aggregate timing unsupported by this Cloud.")
     return "\n".join(lines)
 
 
@@ -636,6 +725,7 @@ def render_sandbox(result: Mapping[str, Any]) -> str:
         f"  Session: {_cell(provenance.get('session_id'))}",
         f"  Task: {_cell(provenance.get('task_id'))}",
         *_activity_lines(sandbox.get("activity")),
+        *timing_lines(sandbox["timing"]),
     ]
     events = shown["events"]
     if not events:

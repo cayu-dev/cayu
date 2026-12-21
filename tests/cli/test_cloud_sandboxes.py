@@ -258,9 +258,10 @@ def test_list_pages_up_to_the_limit_and_filters_by_status(
             ("GET", f"{_SANDBOXES}?activity=true&status=ready&cursor=c1"): _listing(
                 *[_sandbox(f"sbx_{index}") for index in range(100, 200)], next_cursor="c3"
             ),
-            ("GET", f"{_SANDBOXES}?activity=true&status=ready&limit=20&cursor=c1"): _listing(
-                *[_sandbox(f"sbx_{index}") for index in range(100, 120)], next_cursor="c2"
-            ),
+            (
+                "GET",
+                f"{_SANDBOXES}?activity=true&status=ready&limit=20&cursor=c1",
+            ): _listing(*[_sandbox(f"sbx_{index}") for index in range(100, 120)], next_cursor="c2"),
             ("GET", f"{_SANDBOXES}/capacity"): httpx.Response(404, json={}),
         }
     )
@@ -343,7 +344,9 @@ def test_show_prints_the_sandbox_its_provenance_and_events(
     ]
     cloud(
         {
-            ("GET", f"{_SANDBOXES}/sbx_old?activity=true"): httpx.Response(200, json=_LEFTOVER),
+            ("GET", f"{_SANDBOXES}/sbx_old?activity=true&timing=true"): httpx.Response(
+                200, json=_LEFTOVER
+            ),
             ("GET", f"{_SANDBOXES}/sbx_old/events"): httpx.Response(200, json={"items": events}),
         }
     )
@@ -378,7 +381,7 @@ def test_a_refused_read_says_what_it_means(
 ) -> None:
     cloud(
         {
-            ("GET", f"{_SANDBOXES}/sbx_x?activity=true"): httpx.Response(
+            ("GET", f"{_SANDBOXES}/sbx_x?activity=true&timing=true"): httpx.Response(
                 status, json={"error": {"code": "x", "message": "x", "detail": {}}}
             ),
         }
@@ -565,7 +568,7 @@ def test_show_sums_what_the_sandbox_did(cloud, capsys: pytest.CaptureFixture[str
     activity = _activity(2, 850, put=(1, 2048, 3), got=(1, 512))
     cloud(
         {
-            ("GET", f"{_SANDBOXES}/sbx_new?activity=true"): httpx.Response(
+            ("GET", f"{_SANDBOXES}/sbx_new?activity=true&timing=true"): httpx.Response(
                 200, json=_sandbox("sbx_new", activity=activity)
             ),
             ("GET", f"{_SANDBOXES}/sbx_new/events"): httpx.Response(200, json={"items": []}),
@@ -588,7 +591,9 @@ def test_show_says_an_older_cloud_reports_no_activity(
 ) -> None:
     cloud(
         {
-            ("GET", f"{_SANDBOXES}/sbx_old?activity=true"): httpx.Response(200, json=_LEFTOVER),
+            ("GET", f"{_SANDBOXES}/sbx_old?activity=true&timing=true"): httpx.Response(
+                200, json=_LEFTOVER
+            ),
             ("GET", f"{_SANDBOXES}/sbx_old/events"): httpx.Response(200, json={"items": []}),
         }
     )
@@ -783,3 +788,187 @@ def test_archives_prints_a_long_cursor_whole(cloud, capsys: pytest.CaptureFixtur
 
     assert code == 0
     assert out.splitlines()[-1] == f"More: pass --cursor {cursor} for the next page."
+
+
+def test_show_timing_from_history(cloud, capsys):
+    def at(second):
+        return f"2026-01-01T00:00:{second:02d}Z"
+
+    events = [
+        {"at": at(t), "kind": kind, "detail": {"command_id": key}}
+        for t, kind, key in [
+            (0, "requested", ""),
+            (10, "ready", ""),
+            (12, "command_started", "a"),
+            (20, "command_started", "b"),
+            (25, "command_finished", "a"),
+            (30, "command_cancelled", "b"),
+            (50, "destroyed", ""),
+        ]
+    ]
+    cloud(
+        {
+            ("GET", f"{_SANDBOXES}/sbx_new?activity=true&timing=true"): httpx.Response(
+                200,
+                json=_sandbox(
+                    "sbx_new",
+                    status="destroyed",
+                    created_at=at(0),
+                    ready_at=at(10),
+                    destroyed_at=at(50),
+                ),
+            ),
+            ("GET", f"{_SANDBOXES}/sbx_new/events"): httpx.Response(200, json={"items": events}),
+        }
+    )
+    code, out = _run(["show", "sbx_new", "--json"], capsys)
+    assert code == 0
+    timing = json.loads(out)["result"]["sandbox"]["timing"]
+    assert timing["time_to_ready"] == 10 and timing["lifetime"] == 50
+    assert timing["gap_total"] == 22 and timing["gap_longest"] == 20
+    assert timing["command_union"] == 18
+    assert "Longest gap 20" in _run(["show", "sbx_new"], capsys)[1]
+
+
+def test_listing_reads_timing_only_when_requested(cloud, capsys):
+    fake = cloud(
+        {
+            ("GET", f"{_SANDBOXES}/capacity"): _CAPACITY,
+            **{
+                ("GET", f"{_SANDBOXES}?activity=true{suffix}"): _listing(
+                    _sandbox("sbx_one"), filters=_NO_FILTERS
+                )
+                for suffix in ("", "&timing=true")
+            },
+            **{
+                ("GET", f"{_SANDBOXES}/activity{suffix}"): httpx.Response(
+                    200, json=dict(sandboxes=1, activity=_activity())
+                )
+                for suffix in ("", "?timing=true")
+            },
+        }
+    )
+    assert "Aggregate timing unsupported" not in _run(["list"], capsys)[1]
+    assert not any("timing" in r.url.params for r in fake.requests)
+    assert "Aggregate timing unsupported" in _run(["list", "--timing"], capsys)[1]
+    assert [r.url.path for r in fake.requests if r.url.params.get("timing") == "true"] == [
+        _SANDBOXES,
+        f"{_SANDBOXES}/activity",
+    ]
+
+
+def test_overlap_timing_no_fanout(cloud, capsys):
+    start = "2026-10-29T00:00:00+00:00"
+    end = "2026-10-30T00:00:00+00:00"
+    args = ["list", "--window-start", start, "--window-end", end]
+    query = "timing=true&window_start=2026-10-29T00%3A00%3A00%2B00%3A00&window_end=2026-10-30T00%3A00%3A00%2B00%3A00"
+    listing = ("GET", f"{_SANDBOXES}?activity=true&{query}")
+    filters = {**_NO_FILTERS, "window_start": start, "window_end": end}
+    summary = dict(
+        observed_at="2026-11-01T00:00:00Z",
+        allocations=1,
+        requests=0,
+        incomplete=0,
+        ongoing=0,
+        seconds={"gap_total": dict(n=1, sum=17, p50=17, p95=17, p99=17)},
+    )
+    fake = cloud(
+        {
+            listing: httpx.Response(
+                200,
+                json=dict(
+                    filters=filters,
+                    timing=summary,
+                    items=[_sandbox("sbx_old", timing={"gap_total": 17})],
+                ),
+            ),
+            (
+                "GET",
+                f"{_SANDBOXES}/activity?{query}&observed_at=2026-11-01T00%3A00%3A00Z",
+            ): httpx.Response(
+                200, json=dict(filters=filters, sandboxes=1, activity=_activity(), timing=summary)
+            ),
+            ("GET", f"{_SANDBOXES}/capacity"): _CAPACITY,
+        }
+    )
+    assert "gap total" in _run(args, capsys)[1]
+    result = json.loads(_run([*args, "--json"], capsys)[1])["result"]
+    assert result["totals"]["timing"] == summary
+    assert result["items"][0]["timing"]["gap_total"] == 17
+    assert not any("/events" in str(r.url) for r in fake.requests)
+    totals = ("GET", f"{_SANDBOXES}/activity?{query}&observed_at=2026-11-01T00%3A00%3A00Z")
+    supported = fake.routes[totals]
+    # Totals with timing that ignore the window would cover every sandbox.
+    fake.routes[totals] = httpx.Response(
+        200, json=dict(filters=_NO_FILTERS, sandboxes=9, activity=_activity(), timing=summary)
+    )
+    assert "sandbox_window_unsupported" in _run([*args, "--json"], capsys)[1]
+    fake.routes[totals] = supported
+    # A page that echoes only the start has not applied the exclusive end.
+    fake.routes[listing] = httpx.Response(
+        200,
+        json=dict(
+            filters={**_NO_FILTERS, "window_start": start},
+            timing=summary,
+            items=[_sandbox("sbx_old", timing={"gap_total": 17})],
+        ),
+    )
+    assert "sandbox_window_unsupported" in _run([*args, "--json"], capsys)[1]
+    fake.routes[listing] = _listing(_sandbox("sbx_old"), filters=_NO_FILTERS)
+    assert "sandbox_window_unsupported" in _run([*args, "--json"], capsys)[1]
+
+
+def test_show_pool_receipts(cloud, capsys):
+    timing = dict(
+        complete=True,
+        gap_total=29,
+        pool_coverage="paired",
+        reported_pool_total=12,
+        reported_pool_intervals=[
+            dict(seconds=3, outcome="taken"),
+            dict(seconds=9, outcome="released"),
+        ],
+    )
+    cloud(
+        {
+            ("GET", f"{_SANDBOXES}/sbx_new?activity=true&timing=true"): httpx.Response(
+                200, json=_sandbox("sbx_new", timing=timing)
+            ),
+            ("GET", f"{_SANDBOXES}/sbx_new/events"): httpx.Response(200, json={"items": []}),
+        }
+    )
+    code, out = _run(["show", "sbx_new"], capsys)
+    assert code == 0
+    assert "Caller-reported pool time 12s" in out and "3s · taken" in out and "9s · released" in out
+    assert "No recorded activity 29s" in out
+    assert (
+        json.loads(_run(["show", "sbx_new", "--json"], capsys)[1])["result"]["sandbox"]["timing"]
+        == timing
+    )
+
+
+def test_legacy_command_coverage():
+    from cayu.cli._sandbox_timing import legacy_timing
+
+    at = "2026-01-01T00:00:00Z"
+    item = dict(status="ready", created_at=at, ready_at=at, activity=_activity(1, 500))
+    events = [
+        dict(at=at, kind=k, detail={"command_id": "one"})
+        for k in ("requested", "ready", "command_started")
+    ]
+    assert legacy_timing(item, [])["command_union"] is None
+    assert legacy_timing(item, events)["command_union"] is None
+    item["activity"]["commands"]["running"] = 1
+    assert legacy_timing(item, events)["command_union"] > 0
+
+
+def test_partial_receipts_keep_other_known_clocks():
+    from cayu.cli._sandbox_timing import timing_lines
+
+    fields = dict(meter=45, teardown=3, pool_coverage=None, reported_pool_intervals=None)
+    rendered = "\n".join(timing_lines(fields))
+    assert "Reservation 45s  Teardown 3s" in rendered
+    assert "unavailable" in rendered
+    assert "  3s · unknown" in timing_lines(
+        {"reported_pool_intervals": [{"seconds": 3, "outcome": None}]}
+    )
