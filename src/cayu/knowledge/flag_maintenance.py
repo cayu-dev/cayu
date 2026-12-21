@@ -41,7 +41,7 @@ import hashlib
 import json
 import logging
 import random
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
@@ -776,33 +776,85 @@ def unused_knowledge(
     unused_for: timedelta,
     labels: dict[str, str] | None = None,
     reason: str = "unused",
-    max_entries: int = 1000,
+    max_entries: int | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> KnowledgeFlagProducer:
     """A producer that flags active entries no search has returned for ``unused_for``.
 
     Lookups are the ``knowledge.lookup`` events the session store keeps, so set
     ``unused_for`` no longer than its retention: a lookup older than the retained events
-    doesn't count. An entry created or revised within ``unused_for`` isn't flagged. When
-    the namespace holds more than ``max_entries`` active entries, the check is incomplete
-    and the flags it raised before on current, active revisions stay as they are.
+    doesn't count. An entry created or revised within ``unused_for`` isn't flagged. It
+    reads every active entry a list page at a time, so it holds one page (rows, each
+    entry whole), its findings and the ids it covered. With ``max_entries``, when the namespace holds more active
+    entries than that, the check is incomplete and the flags it raised before on current,
+    active revisions stay as they are.
     """
 
     knowledge_flag_reason(reason)
+    if max_entries is not None and (type(max_entries) is not int or max_entries < 1):
+        raise ValueError("max_entries must be a positive int or None.")
     if unused_for <= timedelta(0):
         raise ValueError("unused_for must be positive.")
     scope_labels = dict(labels or {})
     days = max(1, unused_for // timedelta(days=1))
 
+    async def pages() -> AsyncIterator[tuple[list[KnowledgeEntry], bool | None]]:
+        """Each page of active entries, with whether the read is complete once it ends
+        (``None`` while more follow)."""
+
+        if max_entries is not None:
+            entries, complete = await _active_entries(
+                store,
+                namespace=namespace,
+                labels=scope_labels,
+                access_scope=access_scope,
+                max_entries=max_entries,
+            )
+            yield entries, complete
+            return
+        seen: set[str] = set()
+        cursor: str | None = None
+        while True:
+            result = await store.list_entries(
+                _active_entries_query(namespace, scope_labels, cursor), access_scope=access_scope
+            )
+            # An entry that moved in the list while the scan ran is judged once.
+            page = [
+                item.entry
+                for item in result.entries
+                if item.entry.status == KnowledgeStatus.ACTIVE and item.entry.id not in seen
+            ]
+            seen.update(entry.id for entry in page)
+            if not (result.truncated and result.entries):
+                # A page cut short by its byte bound with no entry on it can't advance.
+                yield page, not result.truncated
+                return
+            yield page, None
+            cursor = encode_knowledge_list_cursor(result.entries[-1].entry)
+            # Judged by now: let the page go before the next one is read, so only one is
+            # held at a time.
+            page.clear()
+            del result
+
     async def scan() -> KnowledgeFlagScan:
         threshold = clock() - unused_for
-        entries, complete = await _active_entries(
-            store,
-            namespace=namespace,
-            labels=scope_labels,
-            access_scope=access_scope,
-            max_entries=max_entries,
+        findings: list[KnowledgeFlagFinding] = []
+        covered: set[str] = set()
+        complete = False
+        async for entries, done in pages():
+            covered.update(entry.id for entry in entries)
+            findings.extend(await judge(entries, threshold))
+            if done is not None:
+                complete = done
+        return KnowledgeFlagScan(
+            findings=tuple(findings), complete=complete, covered=frozenset(covered)
         )
+
+    async def judge(
+        entries: list[KnowledgeEntry], threshold: datetime
+    ) -> list[KnowledgeFlagFinding]:
+        if not entries:
+            return []
         totals, _ = await session_store.knowledge_lookup_totals(
             [(namespace, entry.id) for entry in entries]
         )
@@ -826,11 +878,7 @@ def unused_knowledge(
                     threshold_at=threshold,
                 )
             )
-        return KnowledgeFlagScan(
-            findings=tuple(findings),
-            complete=complete,
-            covered=frozenset(entry.id for entry in entries),
-        )
+        return findings
 
     return KnowledgeFlagProducer(
         id="cayu.unused-knowledge", version="1", reasons=frozenset({reason}), scan=scan

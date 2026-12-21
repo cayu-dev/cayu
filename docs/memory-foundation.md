@@ -1302,8 +1302,9 @@ returns at once when the pass has no producers. Nothing starts it implicitly.
 `unused_knowledge` is the producer Cayu ships. It flags active entries that no search has
 returned for `unused_for`, reading the `knowledge.lookup` events the session store keeps,
 and skips entries created or revised within the window. Lookups older than the session
-store's retention aren't counted, so keep `unused_for` within it. Past `max_entries`
-active entries its check is incomplete.
+store's retention aren't counted, so keep `unused_for` within it. It reads every active
+entry a list page at a time, as the check producer does with no cap. With `max_entries`,
+past that many active entries its check is incomplete.
 
 ## What knowledge rests on
 
@@ -2162,7 +2163,8 @@ With `max_entries` left out, a pass reads every active entry a list page at a ti
 holds one page of entries (as many rows as a kept-knowledge list page with text: 100, each
 entry whole, since a store bounds a page's previews, not its entries' text), the ones its
 checks are on, its findings and the ids it covered. A pass that reads from the top to the
-end and has time to start every check is complete, and resolves flags as above. One cut
+end, and whose every check got a slot in time, is complete, and resolves flags as above;
+one in which a check got none is incomplete, and the next pass goes on as after a cut. One cut
 short by `pass_deadline_seconds` remembers where it stopped, past exempt rows too, and the
 next pass of the same producer goes on from there to the end; that pass didn't read the
 top, so it is incomplete, and the one after it starts at the top again. A worker's passes

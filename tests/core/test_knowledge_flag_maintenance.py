@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -465,3 +466,82 @@ async def test_an_incomplete_scan_keeps_a_flag_when_the_store_cant_say_it_is_gon
     result = await maintenance(store, notices, Catalog([], complete=False).producer()).run(now=NOW)
     assert result.resolved == ()
     assert [flag.ref.entry_id for flag in await list_knowledge_flags(notices)] == ["returns"]
+
+
+@pytest.fixture(params=["memory", "sqlite", "postgres"])
+async def knowledge_store(request, tmp_path):
+    from cayu.storage import PostgresKnowledgeStore, SQLiteKnowledgeStore
+    from cayu.storage import migrations as schema
+
+    if request.param == "memory":
+        store: Any = InMemoryKnowledgeStore()
+    elif request.param == "sqlite":
+        store = SQLiteKnowledgeStore(tmp_path / "cayu.sqlite")
+    else:
+        store = PostgresKnowledgeStore(
+            request.getfixturevalue("postgres_test_dsn"),
+            min_size=1,
+            max_size=4,
+            schema_mode=schema.SchemaMode.CREATE,
+        )
+    yield store
+    close = getattr(store, "close", None)
+    if close is not None:
+        await close()
+
+
+async def test_unused_knowledge_reads_every_entry_a_page_at_a_time(
+    knowledge_store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cayu.knowledge.flag_maintenance as flag_maintenance_module
+
+    for i in range(5):
+        await knowledge_store.create_entry(entry(f"entry-{i:03}"), access_scope=SCOPE)
+    # Two entries a page, so five take three pages.
+    monkeypatch.setattr(flag_maintenance_module, "MAX_TEXT_PAGE_ROWS", 2)
+    lookups = Lookups({})
+    asked: list[int] = []
+    totals = lookups.knowledge_lookup_totals
+
+    async def counted(identities):
+        asked.append(len(identities))
+        return await totals(identities)
+
+    monkeypatch.setattr(lookups, "knowledge_lookup_totals", counted)
+    producer = unused_knowledge(
+        knowledge_store,
+        lookups,
+        namespace=NAMESPACE,
+        access_scope=SCOPE,
+        unused_for=timedelta(days=90),
+        clock=lambda: NOW,
+    )
+    scan = await producer.scan()
+    assert asked == [2, 2, 1]
+    assert scan.complete is True
+    assert scan.covered == frozenset(f"entry-{i:03}" for i in range(5))
+    assert sorted(finding.ref.entry_id for finding in scan.findings) == [
+        f"entry-{i:03}" for i in range(5)
+    ]
+    # A cap still stops it there.
+    capped = unused_knowledge(
+        knowledge_store,
+        Lookups({}),
+        namespace=NAMESPACE,
+        access_scope=SCOPE,
+        unused_for=timedelta(days=90),
+        max_entries=3,
+        clock=lambda: NOW,
+    )
+    scan = await capped.scan()
+    assert len(scan.findings) == 3 and scan.complete is False
+    for refused in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="max_entries must be a positive int or None"):
+            unused_knowledge(
+                knowledge_store,
+                Lookups({}),
+                namespace=NAMESPACE,
+                access_scope=SCOPE,
+                unused_for=timedelta(days=90),
+                max_entries=refused,
+            )

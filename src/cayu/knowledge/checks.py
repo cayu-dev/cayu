@@ -2114,6 +2114,7 @@ async def _run_group(
     deadline: float | None = None,
     wait_until: float | None = None,
     turns: asyncio.Semaphore | None = None,
+    refused: list[str] | None = None,
 ) -> list[KnowledgeCheckVerdict]:
     """The verdicts of ``group`` on ``subject``, run together: slots for all of them are
     taken at once (:meth:`KnowledgeChecks._group_slots`), or none, and then each is
@@ -2163,6 +2164,9 @@ async def _run_group(
             _give_slots(checks, share, size)
             got = False
         if not got:
+            # Only the scheduled pass that passed the list hears of it.
+            if refused is not None:
+                refused.append(subject.entry.id)
             _LOG.warning(
                 "Knowledge check %s got no slot before its deadline on %s@%d.",
                 names,
@@ -2422,6 +2426,7 @@ async def _run_checks(
     deadline: float | None = None,
     wait_until: float | None = None,
     turns: asyncio.Semaphore | None = None,
+    refused: list[str] | None = None,
 ) -> list[KnowledgeCheckVerdict]:
     """Run ``to_run`` on ``subject`` together, in ``to_run``'s order: its ``UNTIL_CHANGED``
     checks as one group, each other check on its own (:func:`_run_group`). ``turns`` is
@@ -2445,6 +2450,7 @@ async def _run_checks(
                 deadline=deadline,
                 wait_until=wait_until,
                 turns=turns,
+                refused=refused,
             )
             for group in groups
         )
@@ -4267,8 +4273,8 @@ def knowledge_check_producer(
     flags it raised on that revision; the pass resolves the others it no longer finds.
     With ``max_entries`` left out it reads every one, a list page at a time, so it holds
     one page of entries (rows, each entry whole), the ones its checks are on, its
-    findings and the ids it covered, and a pass from the top to the end with time to start
-    every check is complete. A pass cut short by its deadline remembers where it stopped,
+    findings and the ids it covered, and a pass from the top to the end whose every check
+    got a slot in time is complete. A pass cut short by its deadline remembers where it stopped,
     and the next pass of this producer goes on from there to the end, incomplete, before
     the one after starts at the top again, so later passes reach the rest.
     ``max_entries`` caps a pass at that many entries, any positive number the application
@@ -4329,6 +4335,9 @@ def knowledge_check_producer(
         covered: set[str] = set()
         findings: list[KnowledgeFlagFinding] = []
         running: set[asyncio.Task[None]] = set()
+        # Entries a check of which got no slot in time. Only this pass's own calls are
+        # handed the list, so no other check (one at use inside a check, say) adds to it.
+        refused: list[str] = []
 
         def left() -> float:
             return ends - loop.time()
@@ -4340,7 +4349,15 @@ def knowledge_check_producer(
             try:
                 findings.extend(
                     await _scan_entry(
-                        checks, entry, reader, existing, now, ends, turns, notices=notices
+                        checks,
+                        entry,
+                        reader,
+                        existing,
+                        now,
+                        ends,
+                        turns,
+                        notices=notices,
+                        refused=refused,
                     )
                 )
             finally:
@@ -4348,7 +4365,7 @@ def knowledge_check_producer(
 
         async def read() -> bool:
             """Check each entry from ``position`` to the end of the list; whether it got
-            there with time to start every check."""
+            there with time to start each entry."""
             nonlocal position
             while True:
                 # Below the floor no check could be started (MIN_KNOWLEDGE_CHECK_SECONDS).
@@ -4393,9 +4410,10 @@ def knowledge_check_producer(
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)
             raise
-        # A check refused for lack of time is refused within the floor of the deadline, so
-        # a pass whose checks all ended before that floor ran every check it started.
-        complete = start is None and reached_end and left() >= MIN_KNOWLEDGE_CHECK_SECONDS
+        complete = start is None and reached_end and not refused
+        # A check that got no slot leaves the pass incomplete but doesn't hold its place:
+        # the position moves on as for any started entry, so a later entry is never
+        # starved by one whose checks can't all fit, and the pass from the top retries it.
         if reached_end:
             resume = None
         else:
@@ -4523,6 +4541,7 @@ async def _scan_entry(
     turns: asyncio.Semaphore | None = None,
     *,
     notices: NoticeStore | None = None,
+    refused: list[str] | None = None,
 ) -> list[KnowledgeFlagFinding]:
     """The findings for one current revision, by the same decision as at use, except that a
     check with a flag of its own on the revision always reruns to see if the cause is gone,
@@ -4584,7 +4603,13 @@ async def _scan_entry(
         if not to_run:
             return
         verdicts = await _run_checks(
-            checks, to_run, subject, reader=reader, wait_until=wait_until, turns=turns
+            checks,
+            to_run,
+            subject,
+            reader=reader,
+            wait_until=wait_until,
+            turns=turns,
+            refused=refused,
         )
         for check, verdict in zip(to_run, verdicts, strict=True):
             ran.append((check, verdict))

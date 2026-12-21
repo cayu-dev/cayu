@@ -1048,6 +1048,95 @@ async def test_a_check_with_no_time_left_to_start_leaves_the_pass_incomplete(
     assert ran == order[1:]
 
 
+async def test_a_check_that_ends_near_the_deadline_still_completes_the_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    await knowledge.create_entry(_entry("e0", "0000"), access_scope=SCOPE)
+    await raise_knowledge_flag(
+        notices, KnowledgeRevisionRef(entry_id="e0", revision=1), "slow_bad", "Earlier"
+    )
+    clock = _clocked(monkeypatch)
+
+    async def slow(_subject):
+        clock[0] += 0.98  # started at once, ends with less than the floor left
+        return KnowledgeCheckVerdict.still_correct()
+
+    checks = KnowledgeChecks([KnowledgeCheck(id="slow", reasons=frozenset({"slow_bad"}), run=slow)])
+    result = await _pass(knowledge, notices, checks, pass_deadline_seconds=1.0).run()
+    # The deadline bounds when checks start, so a check that ran to the end counts.
+    assert result.incomplete == ()
+    assert [flag.ref.entry_id for flag in result.resolved] == ["e0"]
+
+
+async def test_a_check_at_use_inside_a_pass_doesnt_count_against_it() -> None:
+    from dataclasses import replace
+
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    await knowledge.create_entry(_entry("e0", "0000"), access_scope=SCOPE)
+    await raise_knowledge_flag(
+        notices, KnowledgeRevisionRef(entry_id="e0", revision=1), "pass_bad", "Earlier"
+    )
+
+    async def correct(_subject):
+        return KnowledgeCheckVerdict.still_correct()
+
+    other = KnowledgeChecks(
+        [KnowledgeCheck(id="at-use", reasons=frozenset({"use_bad"}), run=correct)]
+    )
+
+    async def recheck(subject):
+        # As an agent recheck's own search would: a check at use, on an entry the pass
+        # never started, that gets no slot before its deadline.
+        shown = replace(
+            subject,
+            entry=subject.entry.model_copy(update={"id": "shown-to-the-agent"}),
+            trigger="at_use",
+        )
+        loop = asyncio.get_running_loop()
+        [verdict] = await knowledge_checks_module._run_group(
+            other, other.checks, shown, reader=None, deadline=loop.time() - 100
+        )
+        assert verdict.outcome == "cannot_tell"
+        return KnowledgeCheckVerdict.still_correct()
+
+    checks = KnowledgeChecks(
+        [KnowledgeCheck(id="pass", reasons=frozenset({"pass_bad"}), run=recheck)]
+    )
+    result = await _pass(knowledge, notices, checks).run()
+    assert result.incomplete == ()
+    assert [flag.ref.entry_id for flag in result.resolved] == ["e0"]
+
+
+async def test_an_entry_whose_checks_cant_all_get_a_slot_doesnt_hold_the_rest_back() -> None:
+    knowledge, notices = InMemoryKnowledgeStore(), InMemoryNoticeStore()
+    for index in range(3):
+        await knowledge.create_entry(_entry(f"e{index}", f"{index:04d}"), access_scope=SCOPE)
+    order = await _list_order(knowledge)
+    slow_on: list[str] = []
+
+    async def slow(subject):
+        slow_on.append(subject.entry.id)
+        await asyncio.sleep(0.25)
+        return KnowledgeCheckVerdict.cannot_tell()
+
+    async def fast(_subject):
+        return KnowledgeCheckVerdict.cannot_tell()
+
+    checks = KnowledgeChecks(
+        [
+            KnowledgeCheck(id=run.__name__, reasons=frozenset({f"{run.__name__}_bad"}), run=run)
+            for run in (slow, fast)
+        ],
+        max_concurrency=2,
+    )
+    maintenance = _pass(knowledge, notices, checks, pass_deadline_seconds=0.2)
+    for _ in range(3):
+        assert (await maintenance.run()).incomplete == ("cayu.knowledge-checks",)
+    # Each pass goes on past the entry whose second check got no slot.
+    assert set(slow_on) == set(order)
+
+
 async def test_a_pass_cut_short_in_exempt_rows_goes_on_past_them(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
