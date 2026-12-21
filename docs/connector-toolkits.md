@@ -152,6 +152,9 @@ effect has an `approval` template naming its arguments. `digest` is Cloud's dige
 retry_after_seconds, ambiguous, ...}}`. Refusals keep their statuses: 404 `connection_unbound`,
 409 `connector_mismatch`, 404 `tool_unavailable`, 409 `tool_changed`, 422 `scope_not_allowed`,
 502 `tool_failed` and 502 `tool_timed_out`; a refusal before the run is never ambiguous.
+A Cayu Cloud that says whether any of the run's calls went to the connector answers `sent`
+beside a refusal's code: a write run refused with `sent: false` is never ambiguous, and one with
+`sent: true` always is (`ConnectionCallError.sent`); without it, the code decides.
 Tool names are stable within a package's major version, because they key approvals, traces,
 usage and evals.
 

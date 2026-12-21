@@ -1082,3 +1082,36 @@ def test_a_write_run_refused_for_one_of_its_calls_may_have_taken_effect(
     assert result.structured["error"] == code
     # An earlier call of the run may have gone out before Cloud refused this one.
     assert result.structured["ambiguous"] is True
+
+
+@pytest.mark.parametrize(
+    ("code", "sent", "ambiguous"),
+    [
+        # Cloud says none of the run's calls went out: refused before sending, whatever the code.
+        ("connection_unbound", False, False),
+        ("message_not_own", False, False),
+        ("tool_timed_out", False, False),
+        # Cloud says one went out: it may have taken effect, whatever the code.
+        ("connection_unbound", True, True),
+        ("scope_not_allowed", True, True),
+        # A Cloud that doesn't say: the code decides, as before.
+        ("connection_unbound", None, False),
+        ("message_not_own", None, True),
+        ("tool_timed_out", None, True),
+    ],
+)
+def test_a_write_runs_refusal_is_ambiguous_exactly_when_cloud_says_a_call_went_out(
+    cloud, in_cloud, code: str, sent: bool | None, ambiguous: bool
+) -> None:
+    route = "/v1/agent-connections/sample/tools/sample_post_message"
+    detail: dict[str, object] = {"code": code, "message": "Refused."}
+    if sent is not None:
+        detail["sent"] = sent
+    cloud({**_agent_catalog(), ("POST", route): httpx.Response(409, json={"detail": detail})})
+    post = _by_name(tools("sample", writes=True))["sample_post_message"]
+
+    result = _served_run(post, channel="C1")
+
+    assert result.structured is not None
+    assert result.structured["error"] == code
+    assert result.structured.get("ambiguous", False) is ambiguous

@@ -21,6 +21,7 @@ from cayu.connections import (
     LocalSlot,
     retry_after_seconds,
 )
+from cayu.connections.client import broker_answer
 
 BROKER = "https://api.example.test/v1/agent-connections"
 
@@ -329,6 +330,12 @@ def test_only_a_refusal_made_before_sending_is_unambiguous(
     assert ConnectionCallError("Failed.", code=code).ambiguous is ambiguous
 
 
+@pytest.mark.parametrize("code", ["connection_unbound", "upstream_failed", None])
+def test_what_the_host_says_was_sent_decides_whatever_the_code(code: str | None) -> None:
+    assert ConnectionCallError("Failed.", code=code, sent=True).ambiguous is True
+    assert ConnectionCallError("Failed.", code=code, sent=False).ambiguous is False
+
+
 def test_a_local_answer_over_the_brokers_limit_is_refused_as_too_large() -> None:
     def host(request: httpx.Request) -> httpx.Response:
         size = MAX_BODY_BYTES + (1 if request.url.path == "/large" else 0)
@@ -356,3 +363,13 @@ def test_a_local_slot_asks_for_an_uncompressed_answer_whatever_the_application_a
     )
     asyncio.run(local.request("crm", "GET", "/v1", headers={"Accept-Encoding": "gzip"}))
     assert sent[0].headers["accept-encoding"] == "identity"
+
+
+@pytest.mark.parametrize(("said", "sent"), [(True, True), (False, False), ("false", None)])
+def test_a_refusal_keeps_what_the_host_said_was_sent_only_when_it_is_a_bool(
+    said: object, sent: bool | None
+) -> None:
+    detail = {"code": "connection_unbound", "message": "No.", "sent": said}
+    with pytest.raises(ConnectionCallError) as caught:
+        broker_answer(httpx.Response(404, json={"detail": detail}))
+    assert caught.value.sent is sent

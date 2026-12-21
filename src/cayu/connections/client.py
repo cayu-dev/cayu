@@ -129,7 +129,7 @@ _REFUSED_BEFORE_SENDING = frozenset(
 #: Those of the codes above that Cayu Cloud answers only for one call it was about to send,
 #: never for a connector package tool's run before it starts. A run makes several calls, so a
 #: write run refused with one of these may have carried out an earlier call, and so stays
-#: ambiguous (``cayu.connections._tools``).
+#: ambiguous (``cayu.connections._tools``) unless Cloud says whether one went out (``sent``).
 _REFUSED_ONLY_FOR_A_CALL = frozenset(
     {
         "fact_not_declared",
@@ -151,6 +151,11 @@ class ConnectionCallError(Exception):
     sending. A write that fails ambiguous mustn't be sent again before checking whether it
     took effect. ``retry_after`` is how many seconds the host asked the caller to wait before
     trying again (its ``Retry-After``), when it said.
+
+    ``sent`` is what the host said of a connector package tool's run it refused: whether any of
+    the run's calls had gone to the connector (``True``) or none had (``False``); None where it
+    didn't say (a call through the slot, or a host from before it said). When it said, that
+    decides ``ambiguous`` whatever the code.
     """
 
     def __init__(
@@ -160,14 +165,18 @@ class ConnectionCallError(Exception):
         code: str | None = None,
         status: int | None = None,
         retry_after: float | None = None,
+        sent: bool | None = None,
     ):
         super().__init__(message)
         self.code = code
         self.status = status
         self.retry_after = retry_after
+        self.sent = sent
 
     @property
     def ambiguous(self) -> bool:
+        if self.sent is not None:
+            return self.sent
         return self.code not in _REFUSED_BEFORE_SENDING
 
 
@@ -292,18 +301,21 @@ class CloudConnectionBroker:
 
 def broker_answer(response: httpx.Response) -> dict[str, Any]:
     """A Cayu Cloud connection route's JSON object; its refusal (``{"detail": {"code",
-    "message"}}``, or a bare status) as a ``ConnectionCallError``."""
+    "message"}}``, with ``"sent"`` from a tool run's route, or a bare status) as a
+    ``ConnectionCallError``."""
 
     if not 200 <= response.status_code < 300:
-        code = message = None
+        code = message = sent = None
         with contextlib.suppress(ValueError, AttributeError, TypeError):
             detail = response.json().get("detail")
             code, message = detail.get("code"), detail.get("message")
+            sent = detail.get("sent")
         raise ConnectionCallError(
             message if isinstance(message, str) else f"The broker answered {response.status_code}.",
             code=code if isinstance(code, str) else None,
             status=response.status_code,
             retry_after=retry_after_seconds(response.headers.get("retry-after")),
+            sent=sent if isinstance(sent, bool) else None,
         )
     try:
         answer = response.json()
