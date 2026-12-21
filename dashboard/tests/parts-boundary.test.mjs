@@ -10,6 +10,12 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const parts = join(root, "src/parts")
 const PACKAGES = new Set(["react", "@tanstack/react-query", "@kit/ui", "@kit/lib", "@kit/icons"])
 const SHARED = ["src/lib/generated/server-api", "src/lib/release-metadata.ts"]
+// The package's own dependencies, which npm installs beside it. Only the entry that needs one
+// imports it, so an app that shows the other parts doesn't load it.
+const OWN = new Map([
+  ["react-markdown", "src/parts/markdown/"],
+  ["remark-gfm", "src/parts/markdown/"],
+])
 
 const sources = (directory) =>
   readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -34,6 +40,10 @@ test("parts import only react, react-query, @kit, the generated types and each o
   for (const path of sources(parts)) {
     for (const specifier of specifiers(readFileSync(path, "utf8"))) {
       const where = `${relative(root, path)} imports ${specifier}`
+      if (OWN.has(specifier)) {
+        assert.ok(relative(root, path).startsWith(OWN.get(specifier)), where)
+        continue
+      }
       if (!specifier.startsWith(".")) {
         assert.ok(PACKAGES.has(specifier), where)
         continue
@@ -44,6 +54,16 @@ test("parts import only react, react-query, @kit, the generated types and each o
         `${where}, outside src/parts`,
       )
     }
+  }
+})
+
+test("the package's own dependencies are its dependencies and stay out of its build", () => {
+  const manifest = JSON.parse(readFileSync(join(root, "parts/package.json"), "utf8"))
+  const config = readFileSync(join(root, "vite.parts.config.ts"), "utf8")
+  assert.deepEqual(Object.keys(manifest.dependencies ?? {}).sort(), [...OWN.keys()].sort())
+  for (const name of OWN.keys()) {
+    assert.ok(!(name in (manifest.peerDependencies ?? {})), `${name} is a peer dependency`)
+    assert.match(config, new RegExp(`"${name}",`), `vite.parts.config.ts bundles ${name}`)
   }
 })
 

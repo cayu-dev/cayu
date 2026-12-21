@@ -15,6 +15,7 @@ import {
   type ReviewApi,
 } from "@cayu-tech/dashboard-parts"
 import { InboxCard, type InboxSearch, InboxPart } from "@cayu-tech/dashboard-parts/inbox"
+import { Markdown } from "@cayu-tech/dashboard-parts/markdown"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { Component, type ReactNode, StrictMode, useState } from "react"
 import { createRoot } from "react-dom/client"
@@ -156,6 +157,8 @@ class Boundary extends Component<{ children: ReactNode }, { error: Error | null 
 
 function App() {
   const [search, setSearch] = useState<InboxSearch>({})
+  if (params.get("markdown") === "1")
+    return <Markdown text={"**Held** <b>raw</b>\n\n| a |\n|---|\n| 1 |\n\n![chart](/chart.png)"} />
   return params.get("card") === "1" || params.get("missing") === "1" ? (
     <InboxCard item={ITEMS[0]!} />
   ) : (

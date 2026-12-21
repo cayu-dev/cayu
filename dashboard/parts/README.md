@@ -39,4 +39,10 @@ version than the installed Cayu.
 - `@cayu-tech/dashboard-parts/inbox`: `InboxPart` (the preset), and `InboxFilters`,
   `InboxList` and `InboxCard` on their own; `useInbox`, `useInboxCounts`,
   `inboxKeys` and `inboxApiFromCayuClient`.
+- `@cayu-tech/dashboard-parts/markdown`: `Markdown`, which shows model text (an
+  agent's reply, a model's answer) as Markdown with GitHub's tables. Raw HTML in the
+  text is shown as text and never run, unsafe link targets are dropped, and images are
+  shown as their description, so nothing loads from where the text points. It needs no
+  host and no `@kit`. Its react-markdown and remark-gfm are the package's own
+  dependencies, and only this entry imports them.
 - `@cayu-tech/dashboard-parts/styles.css`: the Tailwind `@source` line.

@@ -425,6 +425,12 @@ The app provides:
 `InboxList` and `InboxCard` work on their own for an app that lays the Inbox out
 differently. Every query key a part uses starts with `"cayu"` (`partKeys`, `inboxKeys`).
 
+`Markdown` (from `@cayu-tech/dashboard-parts/markdown`) shows model text, such as an agent's
+reply, as Markdown with GitHub's tables. Raw HTML in it is shown as text and never run, unsafe
+link targets are dropped, and images are shown as their description, so nothing loads from
+where the text points. It needs no host and no `@kit`; its react-markdown and remark-gfm are
+the package's own dependencies, which only this entry imports.
+
 When the Agent has a human review policy, pass `ProtectedReviewPart` as the inbox
 section's `ProtectedReview`, with `reviewApiFromCayuClient(client)` and the
 `human_review_purpose` from `/api/app`. See

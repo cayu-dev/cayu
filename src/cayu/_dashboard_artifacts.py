@@ -56,6 +56,8 @@ PARTS_REQUIRED_FILES = frozenset(
         "dist/parts/index.d.ts",
         "dist/parts/inbox/index.js",
         "dist/parts/inbox/index.d.ts",
+        "dist/parts/markdown/index.js",
+        "dist/parts/markdown/index.d.ts",
     }
 )
 

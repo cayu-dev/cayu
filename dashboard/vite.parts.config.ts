@@ -15,11 +15,22 @@ export default defineConfig({
       entry: {
         "parts/index": path.resolve(import.meta.dirname, "src/parts/index.ts"),
         "parts/inbox/index": path.resolve(import.meta.dirname, "src/parts/inbox/index.ts"),
+        "parts/markdown/index": path.resolve(import.meta.dirname, "src/parts/markdown/index.tsx"),
       },
       formats: ["es"],
     },
     rolldownOptions: {
-      external: ["react", "react-dom", "react/jsx-runtime", "@tanstack/react-query", /^@kit\//],
+      // The package's own dependencies (react-markdown, remark-gfm) stay imports too: npm
+      // installs them beside it, and an app that already has them shares one copy.
+      external: [
+        "react",
+        "react-dom",
+        "react/jsx-runtime",
+        "@tanstack/react-query",
+        "react-markdown",
+        "remark-gfm",
+        /^@kit\//,
+      ],
       output: {
         preserveModules: true,
         preserveModulesRoot: path.resolve(import.meta.dirname, "src"),

@@ -16,6 +16,10 @@
       "types": "./dist/parts/inbox/index.d.ts",
       "import": "./dist/parts/inbox/index.js"
     },
+    "./markdown": {
+      "types": "./dist/parts/markdown/index.d.ts",
+      "import": "./dist/parts/markdown/index.js"
+    },
     "./styles.css": "./styles.css",
     "./package.json": "./package.json"
   },
@@ -26,6 +30,10 @@
     "LICENSE",
     "NOTICE"
   ],
+  "dependencies": {
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
+  },
   "peerDependencies": {
     "@tanstack/react-query": "^5",
     "react": "^19",

@@ -573,6 +573,11 @@ function Waiting() {
 // Render <Waiting /> inside <PartsHostProvider value={host}>, under the app's QueryClientProvider.
 ```
 
+To show model text (an agent's reply, a model's answer) as Markdown, import
+`Markdown` from `@cayu-tech/dashboard-parts/markdown` and render
+`<Markdown text={reply} />`. It shows raw HTML as text, drops unsafe link targets
+and shows images as their description, and it needs no host.
+
 `InboxPart` is the whole page, and `InboxFilters`, `InboxList` and `InboxCard`
 work on their own. `useInbox(query)` reads one page through the host's client
 and refreshes it while it shows, backing off while nothing changes. Set

@@ -71,6 +71,17 @@ test("InboxCard works on its own", async ({ page }) => {
   expect((await record(page)).settles[0].body).toEqual({ decision: "deny", reason: null })
 })
 
+test("Markdown renders model text safely in the app", async ({ page }) => {
+  const requests = []
+  page.on("request", (request) => requests.push(new URL(request.url()).pathname))
+  await page.goto("/?markdown=1")
+  await expect(page.locator("strong")).toHaveText("Held")
+  await expect(page.locator("main")).toContainText("<b>raw</b>")
+  await expect(page.getByRole("cell", { name: "1" })).toBeVisible()
+  await expect(page.locator("main")).toContainText("[chart]")
+  expect(requests).not.toContain("/chart.png")
+})
+
 test("a part without its host section names the missing key", async ({ page }) => {
   await page.goto("/?missing=1")
   await expect(page.getByRole("alert")).toContainText('host\'s "inbox" section')
