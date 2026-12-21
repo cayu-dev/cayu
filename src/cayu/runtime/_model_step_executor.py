@@ -148,6 +148,7 @@ from cayu.knowledge.checks import (
     knowledge_reader_scope,
 )
 from cayu.knowledge.scopes import agent_knowledge_lineage_for_session
+from cayu.knowledge.usage import UnreportedKnowledgeReads
 from cayu.memory.evidence import ContextExposure, ContextExposureEvidenceKind, ContextExposureState
 from cayu.messages import (
     FilePart,
@@ -6136,6 +6137,10 @@ async def _build_context(
         build_cache_prefix_request=build_cache_prefix_request,
         force_bounded_compaction=force_bounded_compaction,
     )
+    # Whichever policy builds this step's context (the agent's, one it delegates to, or
+    # the overflow policy), a read of the store it didn't record leaves a mark.
+    knowledge_reads = UnreportedKnowledgeReads()
+    request._bind_runtime_knowledge_reads(knowledge_reads)
     if isinstance(context_policy, RuntimeManagedContextPolicy):
         checkpoint = project_runtime_managed_context_checkpoint(
             await session_store.load_checkpoint(session.id)
@@ -6210,7 +6215,10 @@ async def _build_context(
             safe_checkpoint,
             safe_checkpoint_event_payload,
             [telemetry.model_copy(deep=True) for telemetry in result.compaction_telemetry],
-            [telemetry.model_copy(deep=True) for telemetry in result.recall_telemetry],
+            [
+                *(telemetry.model_copy(deep=True) for telemetry in result.recall_telemetry),
+                *await _unreported_context_reads(knowledge_reads, knowledge_store),
+            ],
             reference,
         )
 
@@ -6218,10 +6226,34 @@ async def _build_context(
         session_knowledge_labels(session.labels),
         agent_knowledge_scope_for(agent_knowledge_scope),
         _context_secret_redactor_scope(secret_redactor),
+        # A plain policy's own lookups are recorded as a runtime-managed one's are.
+        _context_recall_telemetry_publisher_scope(publish_recall_telemetry),
         knowledge_reader_scope(knowledge_reader),
     ):
-        result = await context_policy.build(request)
-    return copy_context_messages(result), None, None, [], [], None
+        plain_result = await context_policy.build(request)
+    return (
+        copy_context_messages(plain_result),
+        None,
+        None,
+        [],
+        await _unreported_context_reads(knowledge_reads, knowledge_store),
+        None,
+    )
+
+
+async def _unreported_context_reads(
+    reads: UnreportedKnowledgeReads, knowledge_store: Any
+) -> list[ContextRecallTelemetry]:
+    """The step's mark, if its policy took the store without recording what it showed.
+
+    It is returned with the step's recall telemetry, which is published with the step's
+    context checkpoint, so it can't fail after context was selected and lose progress.
+    """
+
+    payload = await reads.payload(knowledge_store)
+    if payload is None:
+        return []
+    return [ContextRecallTelemetry(event_type=EventType.KNOWLEDGE_LOOKUP, payload=payload)]
 
 
 async def _context_usage_state_for_session(

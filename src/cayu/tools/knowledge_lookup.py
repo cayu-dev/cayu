@@ -84,7 +84,6 @@ _STATUS_LABELS = {
 
 
 class FindKnowledgeTool(Tool):
-    reports_knowledge_shown = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Looked for", noun="similar knowledge"),
         name="find_knowledge",

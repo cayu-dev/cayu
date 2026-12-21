@@ -47,6 +47,7 @@ from cayu.execution_units import (
     ToolRoundIdentity,
     copy_tool_round_identity,
 )
+from cayu.knowledge.reliance import KNOWLEDGE_RELIANCE_CHECKPOINT_KEY, knowledge_reliance
 from cayu.mcp.tools import McpToolAdapter
 from cayu.messages import Message
 from cayu.providers.retry_policy import RetryPolicy, copy_retry_policy
@@ -78,6 +79,7 @@ from cayu.runtime._phase_timing import timed_phase
 from cayu.runtime._session_queries import query_all_event_records
 from cayu.runtime._tool_invocation.context import (
     _environment_name,
+    _knowledge_store,
     _published_argument_presence,
     _workspace_id,
     _workspace_id_explicit,
@@ -1462,6 +1464,21 @@ class ToolInvocationAdmission:
         # publication to the exact claimed status and epoch rather than
         # broadening recovery to a fixed set of statuses.
         eligible_statuses = {session.status} if recovered else {SessionStatus.RUNNING}
+        # What the call rests on, frozen in the same write that makes it wait. Only a
+        # session that can reach kept knowledge has one to read.
+        reliance_payload = (
+            None
+            if _knowledge_store(registered_environment) is None
+            else (
+                await knowledge_reliance(
+                    self._session_store,
+                    session_id=session.id,
+                    approval_id=approval.approval_id,
+                    tool_call_id=approval.tool_call_id,
+                    inherited=session.parent_session_id is not None,
+                )
+            ).model_dump(mode="json")
+        )
 
         def publish_policy_and_approval(
             current_session: Session,
@@ -1488,6 +1505,11 @@ class ToolInvocationAdmission:
                 raise RuntimeError("Session has an orphaned approval resolution intent.")
             current[pending_rounds.PENDING_TOOL_ROUND_CHECKPOINT_KEY] = planned_round_payload
             current[pending_approval_reader.PENDING_TOOL_APPROVAL_CHECKPOINT_KEY] = approval_payload
+            if reliance_payload is None:
+                # A record left from an earlier approval is not this call's.
+                current.pop(KNOWLEDGE_RELIANCE_CHECKPOINT_KEY, None)
+            else:
+                current[KNOWLEDGE_RELIANCE_CHECKPOINT_KEY] = reliance_payload
             if recovered and _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY in current:
                 interrupt_payload = current[_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY]
                 if type(interrupt_payload) is not dict:

@@ -501,7 +501,6 @@ def _copy_remember_knowledge_policy(
 
 
 class SearchKnowledgeTool(Tool):
-    reports_knowledge_shown = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Searched knowledge"),
         name="search_knowledge",
@@ -869,8 +868,6 @@ class SearchKnowledgeTool(Tool):
 
 
 class RememberKnowledgeTool(Tool):
-    # It reads kept revisions to write, and shows the model none of their text.
-    reports_knowledge_shown = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Proposed", noun="memory", plural="memories"),
         name="remember_knowledge",
@@ -3057,7 +3054,6 @@ def _optional_entry_id(args: dict, key: str) -> str | None:
 
 
 class ListKnowledgeTool(Tool):
-    reports_knowledge_shown = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Listed knowledge"),
         name="list_knowledge",
@@ -3365,7 +3361,6 @@ class ListKnowledgeTool(Tool):
 
 
 class ReadKnowledgeTool(Tool):
-    reports_knowledge_shown = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Read knowledge"),
         name="read_knowledge",
@@ -3596,12 +3591,12 @@ def _require_knowledge_store(
     methods: tuple[str, ...],
     tool_name: str,
 ) -> Any:
-    if ctx.knowledge_store is None:
+    # Through the reported accessor: these tools record every kept revision they show.
+    store = ctx.reported_knowledge_store()
+    if store is None:
         return None
     missing = [
-        method_name
-        for method_name in methods
-        if not callable(getattr(ctx.knowledge_store, method_name, None))
+        method_name for method_name in methods if not callable(getattr(store, method_name, None))
     ]
     if missing:
         raise TypeError(
@@ -3610,7 +3605,7 @@ def _require_knowledge_store(
         )
     access_scope = ctx.knowledge_access_scope
     if access_scope is None:
-        bound_scope = getattr(ctx.knowledge_store, "bound_access_scope", None)
+        bound_scope = getattr(store, "bound_access_scope", None)
         if callable(bound_scope):
             access_scope = bound_scope()
     if access_scope is None:
@@ -3618,7 +3613,7 @@ def _require_knowledge_store(
             f"Tool context knowledge_store for {tool_name} is missing an access scope."
         )
     return _ScopedKnowledgeStoreHandle(
-        ctx.knowledge_store,
+        store,
         copy_knowledge_access_scope(access_scope),
     )
 

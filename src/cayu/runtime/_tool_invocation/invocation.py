@@ -2219,11 +2219,9 @@ class ToolInvocation:
                 close_workspace_mutation_window if workspace_window_id is not None else None
             ),
         )
-        if (
-            tool_context.knowledge_store is not None
-            and not registered_tool.tool.reports_knowledge_shown
-        ):
-            # The tool's body records whether it took the store (``_run_tool_body``).
+        if tool_context.reported_knowledge_store() is not None:
+            # ``_run_tool`` records, once the body has ended, whether it took the store
+            # without recording what it showed (``ToolContext.reported_knowledge_store``).
             tool_context._bind_runtime_knowledge_reads(UnreportedKnowledgeReads())
         dispatch_completed = False
         try:

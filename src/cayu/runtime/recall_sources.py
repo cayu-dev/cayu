@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
@@ -29,6 +29,24 @@ class AutomaticRecallSourceContext:
     knowledge_access_scope: KnowledgeAccessScope | None
     knowledge_store: Any
     session_store: Any
+    #: The step's ``UnreportedKnowledgeReads``: a source that takes ``knowledge_store``
+    #: marks the step, as a context policy does.
+    _knowledge_reads: Any = field(default=None, repr=False, compare=False)
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "knowledge_store":
+            reads = object.__getattribute__(self, "_knowledge_reads")
+            if reads is not None:
+                reads.reach()
+        return object.__getattribute__(self, name)
+
+    def reported_knowledge_store(self) -> Any:
+        """The knowledge store, for a source whose records name the exact revisions they
+        show (locators with ``entry_id`` and ``entry_revision``), which recall records as
+        shown when it admits them. Taking ``knowledge_store`` instead marks the step's
+        lookups as possibly missing what the source showed."""
+
+        return object.__getattribute__(self, "knowledge_store")
 
 
 class AutomaticRecallSourceDescriptor(BaseModel):
@@ -142,8 +160,9 @@ class _FactoryRecallSource(RecallSource):
             environment_name=self._request.environment_name,
             knowledge_namespace=situation.knowledge_namespace,
             knowledge_access_scope=situation.knowledge_access_scope,
-            knowledge_store=self._request.knowledge_store,
+            knowledge_store=self._request.reported_knowledge_store(),
             session_store=self._request.session_store,
+            _knowledge_reads=self._request._runtime_knowledge_reads,
         )
         source = await self._registration.factory(context)
         if not isinstance(source, RecallSource):

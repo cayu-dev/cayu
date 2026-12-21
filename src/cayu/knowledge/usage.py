@@ -14,15 +14,16 @@ database (``KnowledgeStore.read_store_identity``), so a revision can be told apa
 the same entry and revision in another store. A lookup without it read a store that has
 no identity, or was recorded before lookups named their store.
 
-``unreported`` marks a call of a tool that took the knowledge store handed to tools and
-doesn't declare that it records what it shows (``Tool.reports_knowledge_shown``): from
-there on, the revisions a session's lookups name may not be all it was shown.
+``unreported`` marks a tool call, a context build or a recall source that took the
+knowledge store it was handed (``knowledge_store``) rather than the one for code that
+records what it shows (``reported_knowledge_store()``): from there on, the revisions a
+session's lookups name may not be all it was shown.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -114,11 +115,17 @@ class UnreportedKnowledgeReads:
 
     async def record(self, store: object) -> None:
         observer = _LOOKUP_OBSERVER.get()
-        if self.reached and observer is not None:
-            store_id = await knowledge_store_identity(store)
-            await observer(
-                knowledge_lookup_payload(None, (), None, unreported=True, store_id=store_id)
-            )
+        payload = None if observer is None else await self.payload(store)
+        if observer is not None and payload is not None:
+            await observer(payload)
+
+    async def payload(self, store: object) -> dict[str, object] | None:
+        """The mark's ``knowledge.lookup`` payload, or ``None`` when the store wasn't taken."""
+
+        if not self.reached:
+            return None
+        store_id = await knowledge_store_identity(store)
+        return knowledge_lookup_payload(None, (), None, unreported=True, store_id=store_id)
 
 
 async def knowledge_store_identity(store: object) -> str | None:
@@ -179,6 +186,33 @@ def knowledge_lookup_payload(
     if unreported:
         payload["unreported"] = True
     return payload
+
+
+def knowledge_lookup_shown_items(
+    payload: Mapping[str, object],
+) -> list[tuple[object, object, object]]:
+    """The ``(entry_id, revision, shown_as)`` items one lookup payload names."""
+
+    if "shown_ids" in payload:
+        ids = payload.get("shown_ids")
+        revisions = payload.get("shown_revisions")
+        ways = payload.get("shown_as")
+        if not (isinstance(ids, list) and isinstance(revisions, list) and isinstance(ways, list)):
+            return []
+        if not len(ids) == len(revisions) == len(ways):
+            return []
+        return list(zip(ids, revisions, ways, strict=True))
+    # Recorded before lookups said what they showed, or by an application tool that
+    # didn't say: what it returned counts as shown as previews, as it always has.
+    ids = payload.get("entry_ids")
+    revisions = payload.get("revisions")
+    if not isinstance(ids, list) or not isinstance(revisions, list):
+        return []
+    if len(ids) != len(revisions):
+        return []
+    return [
+        (entry_id, revision, "preview") for entry_id, revision in zip(ids, revisions, strict=True)
+    ]
 
 
 def knowledge_usage_contribution(event: Event) -> tuple[str, tuple[str, ...]] | None:

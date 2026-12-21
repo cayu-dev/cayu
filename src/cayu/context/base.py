@@ -17,6 +17,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     StrictBool,
     StrictInt,
     field_validator,
@@ -846,6 +847,35 @@ class ContextRequest(BaseModel):
     from the registered name; model-catalog lookups use it the way pricing does."""
     force_compaction: StrictBool = False
     force_bounded_compaction: StrictBool = False
+    #: An ``UnreportedKnowledgeReads`` the runtime binds while a policy builds context.
+    _runtime_knowledge_reads: Any = PrivateAttr(default=None)
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "knowledge_store":
+            private = object.__getattribute__(self, "__pydantic_private__")
+            reads = None if private is None else private.get("_runtime_knowledge_reads")
+            if reads is not None:
+                reads.reach()
+        return super().__getattribute__(name)
+
+    def _bind_runtime_knowledge_reads(self, reads: Any) -> None:
+        """Have ``reads.reach()`` called each time a policy takes ``knowledge_store``."""
+
+        if self._runtime_knowledge_reads is not None:
+            raise RuntimeError("Runtime knowledge reads are already bound.")
+        self._runtime_knowledge_reads = reads
+
+    def reported_knowledge_store(self) -> Any:
+        """The knowledge store, for a policy that records every kept revision it shows with
+        ``record_knowledge_lookup(..., shown=..., store=...)``, as automatic recall does.
+
+        A policy that takes ``knowledge_store`` instead leaves a ``knowledge.lookup`` marked
+        ``unreported`` for the step, so a reader of what the session was shown knows it may
+        be missing revisions.
+        """
+
+        return self.__dict__["knowledge_store"]
+
     compaction_instructions: str | None = Field(
         default=None, max_length=COMPACTION_INSTRUCTIONS_MAX_CHARS
     )

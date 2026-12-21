@@ -520,6 +520,37 @@ so plainly, or after it checked the source itself. Check it worked: after the mo
 an entry, `cayu knowledge flags list` shows the flag, and the session's transcript shows
 the `flag_knowledge` call's result with the reason the model gave (`reason_text`).
 
+## What a call waiting for approval rests on
+
+When a tool call stops for a person's approval in a session that can reach kept knowledge,
+Cayu writes down what it rests on in the same checkpoint write that makes it wait: every
+revision the session was shown before the request, the store it came from (`store_id`)
+and how it was shown. The record never changes afterwards, so a later reader in any
+process reads the same list. Read it with
+`knowledge_reliance_from_checkpoint(await sessions.load_checkpoint(session_id), approval_id)`
+from `cayu.knowledge.reliance`.
+
+`complete` is `False` when the list may be missing something, and `incomplete_because`
+says why:
+
+- `unreported_read`: a tool or a context policy took the knowledge store without
+  recording what it showed. A tool that records what it shows takes the store with
+  `ctx.reported_knowledge_store()`, and a context policy with
+  `request.reported_knowledge_store()`, as Cayu's knowledge tools and automatic recall
+  do. Whichever
+  policy builds a step's context (the agent's, one it hands the step to, or the overflow
+  policy) is watched the same way, so no policy needs a declaration.
+- `store_unnamed`: a lookup named no store, so its revisions can't be checked.
+- `revision_unnamed`: a lookup recorded before lookups named revisions returned entries.
+- `inherited`: the session is a fork or a child and may rest on what its source or parent
+  was shown.
+
+An environment without a knowledge store gets no record.
+
+Not built yet: following a fork's source or a child's parent into the record, showing the
+record on the Inbox card and in `cayu inbox show`, and checking it when an approved call
+runs.
+
 ## Defaults and the option that changes each
 
 | What | Default | Change it with |

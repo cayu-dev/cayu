@@ -67,10 +67,9 @@ class RecordingPriceTool(PriceTool):
         input_schema={"type": "object"},
         max_terminal_payload_bytes=4096,
     )
-    reports_knowledge_shown = True
 
     async def run(self, ctx: ToolContext, args: dict) -> ToolResult:
-        store = ctx.knowledge_store
+        store = ctx.reported_knowledge_store()
         entry = await store.get_entry("pricing", access_scope=SCOPE)
         await record_knowledge_lookup(
             None, shown=[KnowledgeShown(entry.id, entry.revision, "text")], store=store
@@ -284,3 +283,48 @@ def test_the_mark_is_written_after_the_body_and_a_failed_write_carries_nothing_i
     assert EventType.TOOL_CALL_STARTED in {event.type for event in events}
     assert EventType.TOOL_CALL_COMPLETED not in {event.type for event in events}
     assert all("Returning customers" not in str(event.payload) for event in events)
+
+
+def test_a_subclass_of_a_knowledge_tool_that_reads_the_store_itself_marks_the_session() -> None:
+    from cayu.tools.knowledge import ReadKnowledgeTool
+
+    class OwnRead(ReadKnowledgeTool):
+        spec = ToolSpec(
+            name="own_read",
+            description="Read the pricing note.",
+            input_schema={"type": "object"},
+            max_terminal_payload_bytes=4096,
+        )
+
+        async def run(self, ctx: ToolContext, args: dict) -> ToolResult:
+            entry = await ctx.knowledge_store.get_entry("pricing", access_scope=SCOPE)
+            return ToolResult(content=entry.text)
+
+    async def scenario():
+        sessions = InMemorySessionStore()
+        store = InMemoryKnowledgeStore(access_scope=SCOPE)
+        await store.create_entry(KnowledgeEntry(id="pricing", text="Returning customers get 10%."))
+        app = CayuApp(session_store=sessions, enable_logging=False)
+        app.register_provider(
+            ScriptedModelProvider(response_factory=_scripted(["own_read"])), default=True
+        )
+        app.register_environment(
+            Environment(
+                EnvironmentSpec(name="local"), knowledge_store=store, knowledge_access_scope=SCOPE
+            ),
+            default=True,
+        )
+        app.register_agent(AgentSpec(name="pricing", model="model"), tools=[OwnRead()])
+        try:
+            request = RunRequest(
+                agent_name="pricing", session_id="own", messages=[Message.text("user", "Go")]
+            )
+            _ = [event async for event in app.run(request)]
+            return await sessions.query_events(
+                EventQuery(session_id="own", event_type=EventType.KNOWLEDGE_LOOKUP)
+            )
+        finally:
+            await app.aclose()
+
+    [marker] = asyncio.run(scenario())
+    assert marker.event.payload.get("unreported") is True

@@ -155,8 +155,6 @@ def _direct_correction_rule(
 
 
 class FlagKnowledgeTool(Tool):
-    # It reads kept revisions to write, and shows the model none of their text.
-    reports_knowledge_shown = True
     spec = ToolSpec(
         display=ToolDisplay(verb="Flagged", noun="knowledge entry", plural="knowledge entries"),
         name="flag_knowledge",

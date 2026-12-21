@@ -76,7 +76,11 @@ from cayu.knowledge.flags import (
 )
 from cayu.knowledge.records import KnowledgeRevisionRef, KnowledgeStatus
 from cayu.knowledge.scopes import KnowledgeAccessDenied, KnowledgeAccessScope
-from cayu.knowledge.usage import KNOWLEDGE_SHOWN_AS, KnowledgeShownAs
+from cayu.knowledge.usage import (
+    KNOWLEDGE_SHOWN_AS,
+    KnowledgeShownAs,
+    knowledge_lookup_shown_items,
+)
 from cayu.notices import NoticeStore
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.records import EventRecord
@@ -207,31 +211,6 @@ def knowledge_shown_as(values: Collection[str]) -> frozenset[KnowledgeShownAs]:
     return cast("frozenset[KnowledgeShownAs]", frozenset(values))
 
 
-def _shown_items(payload: dict[str, object]) -> list[tuple[object, object, object]]:
-    """The ``(entry_id, revision, shown_as)`` items one lookup payload names."""
-
-    if "shown_ids" in payload:
-        ids = payload.get("shown_ids")
-        revisions = payload.get("shown_revisions")
-        ways = payload.get("shown_as")
-        if not (isinstance(ids, list) and isinstance(revisions, list) and isinstance(ways, list)):
-            return []
-        if not len(ids) == len(revisions) == len(ways):
-            return []
-        return list(zip(ids, revisions, ways, strict=True))
-    # Recorded before lookups said what they showed, or by an application tool that
-    # didn't say: what it returned counts as shown as previews, as it always has.
-    ids = payload.get("entry_ids")
-    revisions = payload.get("revisions")
-    if not isinstance(ids, list) or not isinstance(revisions, list):
-        return []
-    if len(ids) != len(revisions):
-        return []
-    return [
-        (entry_id, revision, "preview") for entry_id, revision in zip(ids, revisions, strict=True)
-    ]
-
-
 async def knowledge_shown_in_session(
     sessions: EventReader,
     session_id: str,
@@ -259,7 +238,7 @@ async def knowledge_shown_in_session(
         before_sequence=before_sequence,
     )
     for record in await _events(sessions, query):
-        for entry_id, revision, way in _shown_items(record.event.payload):
+        for entry_id, revision, way in knowledge_lookup_shown_items(record.event.payload):
             if way not in wanted:
                 continue
             try:
@@ -289,7 +268,7 @@ async def knowledge_revision_shown(
     query = EventQuery(session_id=session_id, event_type=EventType.KNOWLEDGE_LOOKUP)
     async with aclosing(_newest_first(sessions, query, lookback)) as records:
         async for record in records:
-            for entry_id, revision, way in _shown_items(record.event.payload):
+            for entry_id, revision, way in knowledge_lookup_shown_items(record.event.payload):
                 if way in wanted and (entry_id, revision) == (ref.entry_id, ref.revision):
                     return True
     return False
