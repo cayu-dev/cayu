@@ -26,12 +26,18 @@ class NoticeEntrances:
         return self._notice_store
 
     def _notices_changed(self: CayuApp, *, settled: str | None = None) -> None:
-        handoff = self.human_attention_handoff
+        handoff = self._bound_attention_handoff
         if handoff is not None:
             handoff.notices_changed()
         if settled is not None and self._early_wakes is not None:
             # A call asleep on this notice may wake now (``may_wake_early``).
             self._early_wakes.notice_changed(self, settled)
+
+    def _knowledge_decided(self: CayuApp) -> None:
+        """A person decided a knowledge proposal: tell the attention receiver soon."""
+
+        if self._bound_attention_handoff is not None:
+            self._bound_attention_handoff.knowledge_decided()
 
     @_tracked_entrance
     async def raise_notice(

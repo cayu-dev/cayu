@@ -129,6 +129,7 @@ from cayu.sessions._inbox_item_ids import (
     INBOX_ITEM_ID_VERSION,
     INBOX_ITEM_KIND_CODES,
     encode_inbox_id,
+    inbox_knowledge_item_id,
     inbox_notice_item_id,
     inbox_session_item_id,
 )
@@ -300,10 +301,7 @@ def _session_item_id(locator: _SessionLocator) -> str:
 
 
 def _knowledge_item_id(locator: _KnowledgeLocator) -> str:
-    return _encode(
-        _ITEM_ID_PREFIX,
-        [_LOCATOR_VERSION, _KIND_CODES["knowledge"], locator.entry_id, locator.revision],
-    )
+    return inbox_knowledge_item_id(locator.entry_id, locator.revision)
 
 
 def _decode_item_id(
@@ -2870,6 +2868,7 @@ def inbox_operations(
         else:
             workflow, locator = source
             answer = await settle_knowledge_item(workflow, locator, state, body, auth_context)
+            cayu_app._knowledge_decided()
         if answer.item.status != "settled" or answer.item.settlement is None:
             # A settle answers success only with the item settled: one still pending
             # was not decided, so it is refused with its state rather than reported done.

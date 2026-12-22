@@ -11,6 +11,7 @@ worker entrypoint and prints the result as one JSON line.
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from cayu.tasks.store import TaskStore
     from cayu.tasks.worker import TaskHandler, _InterruptedHandoffRecoveryPage
 
+_LOG = logging.getLogger(__name__)
 _UNTIL_IDLE_REQUESTED: ContextVar[bool] = ContextVar("cayu_worker_until_idle", default=False)
 
 
@@ -228,7 +230,23 @@ async def run_task_worker_until_idle(
         run_task_worker(app, task_store, handler, worker_id=worker_id, **options),
         context=context,
     )
+    await _hand_off_changes(app)
     return state.result(handled)
+
+
+async def _hand_off_changes(app: CayuApp) -> None:
+    """Tell the attention receiver of the notices and knowledge this worker's tasks left,
+    since the process may stop now. The server's repair loop covers a failure."""
+
+    handoff = app._bound_attention_handoff
+    if handoff is None:
+        return
+    from cayu.human_attention_handoff import HumanAttentionHandoffError
+
+    try:
+        await handoff.hand_off_changes()
+    except HumanAttentionHandoffError as exc:
+        _LOG.warning("Handing over notices and knowledge failed: %s", exc)
 
 
 def worker_until_idle_requested() -> bool:

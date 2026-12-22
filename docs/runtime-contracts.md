@@ -2037,10 +2037,11 @@ deployed application, workflow targets included, stay out of the receiver.
 
 | Call | Request | Response |
 | --- | --- | --- |
-| `GET state` | | `{"scan_cursor": str or null, "reconcile_interval_seconds": number, "notices"?: bool, "notice_pages"?: bool}` |
+| `GET state` | | `{"scan_cursor": str or null, "reconcile_interval_seconds": number, "notices"?: bool, "notice_pages"?: bool, "knowledge"?: bool, "knowledge_sequence"?: int or null, "knowledge_version"?: str or null, "knowledge_newest"?: int or null}` |
 | `POST observations` | `{"observations": [observation, ...], "session_scope"?: {"session_id", "complete"}, "scan"?: {"cursor", "complete"}}`, at most 200 observations | `{"verify": [reference, ...]}`; other fields are the receiver's |
 | `GET references?after=&session_id=&limit=` | | `{"items": [reference, ...], "next_after": str or null}`, open requests ordered by `attention_id` |
 | `POST notices` | `{"notices": [notice, ...], "complete": bool}`, plus `"after": str or null` for a receiver that takes pages; at most 200 notices; sent only when `GET state` returned `"notices": true` | any JSON object |
+| `POST knowledge` | `{"proposals": [proposal, ...], "sequence": int, "version": str, "complete": bool, "replaces": int or null}`, at most 200 proposals; sent only when `GET state` returned `"knowledge": true` | any JSON object |
 | `POST reconciliations` | `{"scan_complete", "verify_complete", "pages", "observed", "issues": [code, ...]}` | any JSON object |
 
 A `reference` is the JSON form of `HumanAttentionReference`. An `observation` is
@@ -2067,6 +2068,41 @@ the open notices ordered by key, up to the same 200 per call as `POST observatio
 
 Notices carry no title or text; the receiver reads them from the
 inbox. Raising, resolving or acknowledging a notice wakes the repair loop.
+
+A receiver that also takes knowledge adds four fields to `GET state`: `"knowledge": true`,
+`"knowledge_sequence"` and `"knowledge_version"`, the `sequence` and `version` of the last
+list it holds whole, and `"knowledge_newest"`, the highest `sequence` it keeps, whole or not
+(each null before the first). A `proposal` is one pending knowledge revision a person reviews in the
+[inbox](inbox.md): `{"item_id", "entry_id", "revision", "proposed_at", "expires_at"}`, where
+`expires_at` is null for one that doesn't expire. It carries no title or text.
+
+- `sequence` is the knowledge store's newest change, read before the proposals were listed.
+  `version` is opaque: it tells the list from one of another store, or reviewed under
+  another scope, at the same `sequence`. While both equal what the receiver answered,
+  nothing is listed or sent.
+- One list takes as many calls as it needs, all with the same `sequence`; the last one, and
+  only that one, carries `complete: true`. An empty call says nothing is pending.
+- The receiver keeps the highest `sequence` it was sent, complete or not. It ignores a call
+  with a lower one (an older list from another process), and answers it 2xx. On `complete`
+  it drops every proposal it holds that no call with this `sequence` listed, then answers
+  that call's `sequence` and `version` in its state.
+- `replaces`, on the first call of a list, says the store was restored or replaced, or is
+  reviewed under another scope. It is the `knowledge_newest` the producer read. When that is
+  still the receiver's highest, the receiver takes this `sequence` as its highest instead,
+  treats everything it holds as listed before it, and names no whole list until this one is
+  complete. When it no longer is, another process sent a list since: the receiver compares
+  this call's `sequence` as if `replaces` were null. It checks and commits both at once.
+- An application without a knowledge store sends one empty list with `sequence` 0 and an
+  empty `version`, so the receiver knows nothing is missing. To a receiver that holds a list
+  from before, a repair pass sends it with `replaces`.
+- A proposal that reached `expires_at` no longer waits, and no call says so: the receiver
+  leaves it out by that time.
+
+The repair loop hands notices and knowledge over on every pass. A process that ends
+without running the loop does too: when a session's run ends, and when
+`run_task_worker_until_idle` returns. A person's decision on a proposal wakes the loop. A
+knowledge store that can't be read adds the issue `knowledge_unavailable` to the pass and
+holds nothing else back.
 
 A receiver:
 

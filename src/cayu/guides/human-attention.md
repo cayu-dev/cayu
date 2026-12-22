@@ -242,6 +242,10 @@ Pass `HumanAttentionReceiver(url=..., token=...)` to name a receiver in code.
   reference leave the process. The requester reference is the session label named by
   `requester_label`, set by application code through `RunRequest(labels=...)`; a delegated
   child inherits its nearest ancestor's. Delegated parents are never handed off.
+- When the receiver takes them, open notices and pending knowledge proposals are handed
+  over too, by their ids and times only: on each repair pass, when a session's run ends,
+  and when an until-idle worker returns. Knowledge is listed only when it changed. In a
+  process of your own that stops without either, call `await handoff.hand_off_changes()`.
 - A receiver that can reach the Agent's protected server can also confirm settlement
   itself with `GET /api/human-attention/{attention_id}` and a reference it was handed
   (see "Read settled state over HTTP"). Treat `unavailable` there the same way: it never

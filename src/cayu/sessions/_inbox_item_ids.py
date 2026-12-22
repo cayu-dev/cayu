@@ -56,6 +56,15 @@ def inbox_session_item_id(
     )
 
 
+def inbox_knowledge_item_id(entry_id: str, revision: int) -> str:
+    """The id the inbox lists one pending knowledge revision under."""
+
+    return encode_inbox_id(
+        INBOX_ITEM_ID_PREFIX,
+        [INBOX_ITEM_ID_VERSION, INBOX_ITEM_KIND_CODES["knowledge"], entry_id, revision],
+    )
+
+
 def inbox_notice_item_id(key: str, occurrence: int) -> str:
     """The id the inbox lists one occurrence of an application notice under."""
 

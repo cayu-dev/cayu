@@ -1266,6 +1266,8 @@ class CayuApp(
         for sink in sinks:
             if not isinstance(sink, EventSink):
                 raise TypeError("event_sinks must contain EventSink instances.")
+        # The handoff bound to this app, its own or one whose sink it was composed with.
+        self._bound_attention_handoff: attention.HumanAttentionHandoff | None = None
         self.human_attention_handoff = attention.attach_handoff(
             self, human_attention_handoff, sinks
         )

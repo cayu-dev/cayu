@@ -357,6 +357,7 @@ rule sees each one as `InboxItemScope(kind="notice", notice=...)`;
 `resource_access_rule` hides notices from every caller it limits, as it hides knowledge
 proposals. When the attention receiver takes notices, the handoff hands it the open ones
 (see the [receiver protocol](runtime-contracts.md#human-attention-handoff-receiver-protocol)).
+A receiver that takes knowledge is handed the pending proposals the same way, without their text.
 
 A [knowledge flag](memory-foundation.md#knowledge-flags) is a notice too: its key starts
 `knowledge-flag:` and names the knowledge revision that may be out of date. Acknowledging

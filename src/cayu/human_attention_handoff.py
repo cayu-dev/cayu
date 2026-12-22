@@ -28,6 +28,19 @@ open notice, ``MAX_OBSERVATIONS`` per call; any other gets one call with the fir
 marked incomplete when more are open, and the pass reports ``notices_unpaged``. A notice
 raised, resolved or acknowledged wakes the repair loop.
 
+When the application keeps knowledge and the receiver's state says it takes it
+(``"knowledge": true``), the handoff also hands it the pending knowledge proposals a person
+reviews: inbox item id, entry id and revision, when each was proposed and when it expires.
+Each call names the knowledge store's newest change and the version of the list, and the
+receiver answers in its state those of its last complete list (``knowledge_sequence``,
+``knowledge_version``). While they are the same nothing is listed or sent, so an idle pass costs one indexed read.
+It also answers the newest one it was sent (``knowledge_newest``), which a list that starts
+over must name.
+
+The repair loop runs in one long-lived process, usually the server. A worker that wakes
+alone and stops must hand over what it changed itself, so ``hand_off_changes`` also runs
+when a session's run ends and when an until-idle worker returns.
+
 Only identities and Runtime-owned facts leave the process: the exact attention reference,
 Runtime's fixed summary, the observed state and reason, the agent name, and an
 application-owned requester reference read from a session label. Never question text,
@@ -39,12 +52,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import logging
 import os
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from contextvars import Context
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import httpx
@@ -63,6 +79,7 @@ from cayu.sessions.records import PendingActionKind, PendingActionSession
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.events import Event
+    from cayu.knowledge.base import KnowledgeStore
 
 PROTOCOL = "cayu.human-attention-handoff/v1"
 URL_ENVIRONMENT = "CAYU_ATTENTION_HANDOFF_URL"
@@ -71,6 +88,8 @@ TOKEN_ENVIRONMENT = "CAYU_ATTENTION_HANDOFF_TOKEN"
 #: from the receiver.
 METADATA_KEY = ATTENTION_HANDOFF_METADATA_KEY
 MAX_OBSERVATIONS = 200
+#: How much knowledge text one page may read, as the inbox's own listing.
+_KNOWLEDGE_PAGE_MAX_BYTES = 262_144
 DEFAULT_RECONCILE_INTERVAL_SECONDS = 300.0
 
 # Events that can open or settle an attention request: always synchronized.
@@ -88,6 +107,9 @@ LIFECYCLE_EVENTS = frozenset(
         "tool.call.approval_expired",
     }
 )
+# The end of a run, after which its process may stop: what the run raised or proposed is
+# handed over too.
+RUN_ENDED_EVENTS = frozenset({"session.interrupted", "session.completed", "session.failed"})
 # Frequent events that can only settle a request (manual recovery): synchronized only for
 # sessions this process knows to hold an open request. The reconciler covers the rest.
 FOLLOW_UP_EVENTS = frozenset(
@@ -220,6 +242,35 @@ class HumanAttentionReceiver:
         }
         return _mapping(await self._call("POST", "notices", json=body))
 
+    async def knowledge(
+        self,
+        proposals: list[dict[str, Any]],
+        *,
+        sequence: int,
+        version: str,
+        complete: bool,
+        replaces: int | None = None,
+    ) -> dict[str, Any]:
+        """Hand over pending knowledge proposals, as of the store's change ``sequence``.
+
+        ``version`` tells this list from another of the same ``sequence``. ``replaces``
+        starts it over in place of the list of that sequence, if that is still the newest
+        one the receiver was sent.
+        """
+
+        if len(proposals) > MAX_OBSERVATIONS:
+            raise ValueError(f"Submit at most {MAX_OBSERVATIONS} proposals at once.")
+        body = {
+            "complete": complete,
+            "proposals": proposals,
+            "protocol": PROTOCOL,
+            "replaces": replaces,
+            "runtime_version": __version__,
+            "sequence": sequence,
+            "version": version,
+        }
+        return _mapping(await self._call("POST", "knowledge", json=body))
+
     async def reconciliation(self, report: Mapping[str, Any]) -> dict[str, Any]:
         body = {"protocol": PROTOCOL, "runtime_version": __version__, **report}
         return _mapping(await self._call("POST", "reconciliations", json=body))
@@ -250,6 +301,8 @@ class HumanAttentionHandoffSink(EventSink):
             return
         try:
             await self._handoff.sync_session(session_id)
+            if event_type in RUN_ENDED_EVENTS:
+                await self._handoff.hand_off_changes()
         except HumanAttentionHandoffError as exc:
             if exc.declined:
                 # Revoked credential, unsupported protocol or identity conflict: retrying
@@ -294,6 +347,16 @@ class HumanAttentionHandoff:
         self._open_sessions: set[str] = set()
         self._wake = asyncio.Event()
         self._verify_after: str | None = None
+        self._notices_pending = False
+        # One list of notices or knowledge is read and sent at a time, so an older one
+        # never arrives after a newer.
+        self._lists = asyncio.Lock()
+        # The knowledge change the receiver's list is of, the version of the list at the
+        # last change asked about, and when to ask again whether a receiver that didn't
+        # take knowledge does now.
+        self._knowledge_handed: int | None = None
+        self._knowledge_version: tuple[int, str] | None = None
+        self._ask_knowledge_at = 0.0
 
     @classmethod
     def from_environment(
@@ -329,12 +392,20 @@ class HumanAttentionHandoff:
 
         self.require_bindable(app)
         self._app = app
+        # Told of the app's notices and decisions, also when only its sink was composed.
+        app._bound_attention_handoff = self
 
     def may_be_open(self, session_id: str) -> bool:
         return session_id in self._open_sessions
 
     def notices_changed(self) -> None:
-        """A notice was raised, resolved or acknowledged: run a repair pass soon."""
+        """A notice was raised, resolved or acknowledged: hand the open ones over soon."""
+
+        self._notices_pending = True
+        self._wake.set()
+
+    def knowledge_decided(self) -> None:
+        """A person decided a knowledge proposal: run a repair pass soon."""
 
         self._wake.set()
 
@@ -556,12 +627,13 @@ class HumanAttentionHandoff:
             if after is None:
                 verify_complete = verify_clean
                 break
-        if state.get("notices") is True and app.notice_store is not None:
-            paged = state.get("notice_pages") is True
-            if not await self._hand_off_notices(receiver, app, paged=paged):
+        async with self._lists:
+            if not await self._hand_off_open_notices(receiver, app, state):
                 # The receiver takes one call, so the notices after its first page
                 # aren't handed over until it takes pages (``notice_pages``).
                 issues.add("notices_unpaged")
+            if not await self._try_knowledge(receiver, app, state, repair=True):
+                issues.add("knowledge_unavailable")
         return await self._guarded(
             receiver.reconciliation(
                 {
@@ -573,6 +645,181 @@ class HumanAttentionHandoff:
                 }
             )
         )
+
+    async def hand_off_changes(self) -> None:
+        """Hand over the notices this process changed and the knowledge proposals that
+        changed since the receiver's list; does nothing when neither did.
+
+        For a process that doesn't run the repair loop and may stop soon. Raises
+        ``HumanAttentionHandoffError`` unless the receiver accepted.
+        """
+
+        if self._receiver is None:
+            return
+        receiver, app = self._require()
+        async with self._lists:
+            if not self._notices_pending and not await self._knowledge_changed(app):
+                return
+            state = await self._guarded(receiver.state())
+            try:
+                await self._hand_off_open_notices(receiver, app, state)
+            except HumanAttentionHandoffError:
+                raise
+            except Exception as exc:
+                _LOG.warning("Reading open notices failed (%s).", type(exc).__name__)
+            await self._try_knowledge(receiver, app, state)
+
+    async def _knowledge_changed(self, app: CayuApp) -> bool:
+        store = app.knowledge_store
+        if self._clock() < self._ask_knowledge_at:
+            return False
+        if store is None:
+            # Said once that there is none.
+            return self._knowledge_handed is None
+        try:
+            return await _unscoped(store.newest_change_sequence()) != self._knowledge_handed
+        except Exception as exc:
+            _LOG.warning("Reading what changed in knowledge failed (%s).", type(exc).__name__)
+            return False
+
+    async def _try_knowledge(
+        self,
+        receiver: HumanAttentionReceiver,
+        app: CayuApp,
+        state: Mapping[str, Any],
+        *,
+        repair: bool = False,
+    ) -> bool:
+        """Hand the pending proposals over; False when the knowledge store couldn't be read,
+        which must not hold back what waits in sessions. The receiver's failures raise."""
+
+        try:
+            await _unscoped(self._hand_off_knowledge(receiver, app, state, repair=repair))
+        except HumanAttentionHandoffError:
+            raise
+        except Exception as exc:
+            _LOG.warning("Reading pending knowledge failed (%s).", type(exc).__name__)
+            return False
+        return True
+
+    async def _hand_off_knowledge(
+        self,
+        receiver: HumanAttentionReceiver,
+        app: CayuApp,
+        state: Mapping[str, Any],
+        *,
+        repair: bool,
+    ) -> None:
+        """Hand the receiver every pending proposal, unless it holds this very list: of the
+        store's newest change, in the same version.
+
+        The sequence is read before the list, so a change made meanwhile has a higher one
+        and is handed over by the next call. ``state`` must have been read before this: a
+        store behind the receiver's list was then restored or replaced since, and one at
+        the same change in another version was replaced or is reviewed under another scope.
+        ``replaces`` on the first call then tells the receiver to start over. It names the
+        newest sequence the receiver was sent, whole or not, as ``state`` had it: when
+        another process sent a list since, this one is taken by its sequence alone.
+
+        An app without a store says so once. Only ``repair``, which runs where the app's
+        inbox is served, says so to a receiver that holds a list: another process of the
+        app may have been built without the store.
+        """
+
+        from cayu.knowledge.search import encode_knowledge_list_cursor
+        from cayu.sessions._inbox_item_ids import inbox_knowledge_item_id
+        from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
+
+        if state.get("knowledge") is not True:
+            self._ask_knowledge_at = self._clock() + DEFAULT_RECONCILE_INTERVAL_SECONDS
+            return
+        self._ask_knowledge_at = 0.0
+        newest = state.get("knowledge_newest")
+        newest = newest if type(newest) is int else None
+        # The list it holds, when that is all of the newest one.
+        held = newest if state.get("knowledge_sequence") == newest else None
+        store = app.knowledge_store
+        if store is None:
+            lists_none = held == 0 and state.get("knowledge_version") == ""
+            if newest is None or (repair and not lists_none):
+                await self._guarded(
+                    receiver.knowledge([], sequence=0, version="", complete=True, replaces=newest)
+                )
+            self._knowledge_handed = 0
+            return
+        sequence = await store.newest_change_sequence()
+        if self._knowledge_version is None or self._knowledge_version[0] != sequence:
+            self._knowledge_version = (sequence, await _list_version(app, store, sequence))
+        version = self._knowledge_version[1]
+        if held == sequence and state.get("knowledge_version") == version:
+            self._knowledge_handed = sequence
+            return
+        replaces = newest if newest is not None and newest >= sequence else None
+        # The proposals the app's own inbox lists.
+        workflow = KnowledgeReviewWorkflow(
+            store,
+            access_scope=app.knowledge_access_scope,
+            namespace=app.knowledge_review_namespace,
+            labels=app.knowledge_review_labels,
+        )
+        cursor: str | None = None
+        while True:
+            listed = await workflow.list_pending(
+                cursor=cursor,
+                limit=MAX_OBSERVATIONS,
+                max_bytes=_KNOWLEDGE_PAGE_MAX_BYTES,
+                count_total=False,
+            )
+            entries = [item.entry for item in listed.entries]
+            more = listed.truncated and (
+                listed.total_entries_known is None or listed.total_entries_known > len(entries)
+            )
+            following = encode_knowledge_list_cursor(entries[-1]) if entries else None
+            if more and (following is None or following == cursor):
+                raise RuntimeError("The knowledge store's pages did not advance.")
+            await self._guarded(
+                receiver.knowledge(
+                    [
+                        {
+                            "entry_id": entry.id,
+                            "expires_at": None
+                            if entry.expires_at is None
+                            else entry.expires_at.isoformat(),
+                            "item_id": inbox_knowledge_item_id(entry.id, entry.revision),
+                            "proposed_at": entry.updated_at.isoformat(),
+                            "revision": entry.revision,
+                        }
+                        for entry in entries
+                    ],
+                    sequence=sequence,
+                    version=version,
+                    complete=not more,
+                    replaces=replaces,
+                )
+            )
+            replaces = None
+            if not more:
+                self._knowledge_handed = sequence
+                return
+            cursor = following
+
+    async def _hand_off_open_notices(
+        self, receiver: HumanAttentionReceiver, app: CayuApp, state: Mapping[str, Any]
+    ) -> bool:
+        """Hand over the open notices to a receiver that takes them; False when only its
+        first page was."""
+
+        # Cleared first: a notice changed while these are listed is handed over again.
+        self._notices_pending = False
+        if state.get("notices") is not True or app.notice_store is None:
+            return True
+        try:
+            return await self._hand_off_notices(
+                receiver, app, paged=state.get("notice_pages") is True
+            )
+        except BaseException:
+            self._notices_pending = True
+            raise
 
     async def _hand_off_notices(
         self, receiver: HumanAttentionReceiver, app: CayuApp, *, paged: bool
@@ -639,6 +886,8 @@ class HumanAttentionHandoff:
         failures = 0
         interval = interval_seconds or DEFAULT_RECONCILE_INTERVAL_SECONDS
         while True:
+            # Before the pass, so a change made during it is handed over by another.
+            self._wake.clear()
             try:
                 await self.reconcile_once()
                 failures = 0
@@ -658,9 +907,33 @@ class HumanAttentionHandoff:
             else:
                 wait = interval
             wait = max(10.0, min(wait, 3600.0)) * random.uniform(0.9, 1.1)
-            self._wake.clear()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), timeout=wait)
+
+
+async def _unscoped(read: Coroutine[Any, Any, _T]) -> _T:
+    """``read`` outside the calling session's context, whose knowledge access would narrow
+    an application-wide list to what that session may see."""
+
+    return await asyncio.create_task(read, context=Context())
+
+
+async def _list_version(app: CayuApp, store: KnowledgeStore, sequence: int) -> str:
+    """What tells this app's list at ``sequence`` from any other of that sequence: the
+    change itself, which another store doesn't have, and the review scope it lists."""
+
+    scope = app.knowledge_access_scope
+    change = None
+    if sequence:
+        batch = await store.read_changes(after_sequence=sequence - 1, limit=1, access_scope=scope)
+        change = next((item for item in batch.changes if item.sequence == sequence), None)
+    document = [
+        None if change is None else [change.id, change.committed_at.isoformat()],
+        None if scope is None else scope.model_dump(mode="json"),
+        app.knowledge_review_namespace,
+        app.knowledge_review_labels,
+    ]
+    return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
 
 
 def _items(response: Mapping[str, Any], key: str) -> list[Any]:

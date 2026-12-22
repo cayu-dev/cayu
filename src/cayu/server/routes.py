@@ -9719,6 +9719,7 @@ def create_router(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         await settle_kept_correction(cayu_app, result)
+        cayu_app._knowledge_decided()
         reason = kept_correction = None
         if isinstance(result, KnowledgeReviewApproval):
             recorded = result.receipt.authority.decision.annotations.get("reason")
