@@ -2430,10 +2430,16 @@ class IncompleteSessionRecovery:
                 and (
                     retained is None
                     or (
-                        retained.execution_profile_fingerprint
-                        == active_invocation_profile.profile.fingerprint
-                        and retained.agent_name == session.agent_name
+                        retained.agent_name == session.agent_name
                         and retained.environment_name == session.environment_name
+                        and (
+                            retained.execution_profile_fingerprint
+                            == active_invocation_profile.profile.fingerprint
+                            or (
+                                isinstance(retained, PendingUserInput)
+                                and pause_belongs_to_invocation(retained, active_invocation_profile)
+                            )
+                        )
                     )
                 )
                 and (
