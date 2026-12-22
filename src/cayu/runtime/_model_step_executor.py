@@ -329,6 +329,10 @@ from cayu.runtime._session_control import (
     SessionControl,
     SessionInterruptedByRequest,
 )
+from cayu.runtime._tool_call_proposals import (
+    ToolCallProposalContextPolicy,
+    ToolCallProposalProvider,
+)
 from cayu.runtime._transcript_view import (
     projection_position_map,
     remap_model_positions_in_checkpoint,
@@ -3453,7 +3457,12 @@ class ModelStepRun:
                 memory_evidence_reference,
             ) = await _build_context(
                 max_steps=self._max_steps,
-                context_policy=self._registered_agent.context_policy,
+                # A proposal step runs no model, so nothing reads the agent's context.
+                context_policy=(
+                    ToolCallProposalContextPolicy()
+                    if type(self._request_provider) is ToolCallProposalProvider
+                    else self._registered_agent.context_policy
+                ),
                 session_store=self._executor._session_store,
                 session=self._session,
                 agent_spec=_session_agent_spec(

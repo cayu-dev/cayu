@@ -23,7 +23,13 @@ from typing import Any
 
 from cayu._validation import copy_durable_json_object, require_clean_nonblank
 from cayu.budgets.billing import BillingIdentity
-from cayu.messages import Message, TextPart, ToolResultPart
+from cayu.context.base import (
+    ContextPolicy,
+    ContextRequest,
+    _strip_file_parts_from_user_message,
+    strip_old_file_attachments,
+)
+from cayu.messages import Message, MessageRole, TextPart, ToolResultPart
 from cayu.providers.base import (
     ModelProvider,
     ModelProviderError,
@@ -159,6 +165,23 @@ class ToolCallProposalProvider(ModelProvider):
         yield ModelStreamEvent.completed({"finish_reason": "stop", **_ZERO_USAGE})
 
 
+class ToolCallProposalContextPolicy(ContextPolicy):
+    """Give a proposal step the transcript without its files.
+
+    It replaces the agent's own policy for these steps: no model reads their
+    context, so it needs no size, and resolving a file for it could only fail
+    the session, even after the approved tool ran.
+    """
+
+    async def build(self, request: ContextRequest) -> list[Message]:
+        return [
+            _strip_file_parts_from_user_message(message)
+            if message.role == MessageRole.USER
+            else message
+            for message in strip_old_file_attachments(request.messages, max_attachment_results=0)
+        ]
+
+
 def _execution_profile_material(provider: ToolCallProposalProvider) -> dict[str, Any]:
     """The provider has no configuration; its runtime version is its identity."""
 
@@ -169,6 +192,7 @@ def _execution_profile_material(provider: ToolCallProposalProvider) -> dict[str,
 __all__ = [
     "TOOL_CALL_PROPOSAL_MODEL",
     "TOOL_CALL_PROPOSAL_PROVIDER_NAME",
+    "ToolCallProposalContextPolicy",
     "ToolCallProposalProvider",
     "parse_proposal_message",
     "proposal_message",

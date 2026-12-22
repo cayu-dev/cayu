@@ -313,8 +313,9 @@ class PricingResourceMapping(BaseModel):
 # What the runtime-owned, zero-priced "cayu-tool-dispatch" identity bills. Native
 # tool dispatch bills "tool-dispatch". The demonstration provider bills it too, but a
 # budget first checks a demo step by its request model, "demo", before the provider
-# has resolved that identity, so the demo model is zero-priced here as well.
-_RUNTIME_ZERO_PRICED_RESOURCES = frozenset({"tool-dispatch", "demo"})
+# has resolved that identity, so the demo model is zero-priced here as well. So is
+# "tool-proposal", the model of the step that raises an application-proposed tool call.
+_RUNTIME_ZERO_PRICED_RESOURCES = frozenset({"tool-dispatch", "demo", "tool-proposal"})
 
 _BUILTIN_CONTEXTUAL_PRICING_REQUIREMENTS = (
     ContextualPricingRequirement(
@@ -772,7 +773,13 @@ class PriceBook(BaseModel):
         ):
             # This runtime-owned identity dispatches native tools without a model
             # request. Its zero charge is independent of commercial price books.
-            return _PriceBookMatch(_external_tool_dispatch_price(), "tool-dispatch", "exact")
+            # A budget that reserves hosted searches refuses a step with no search price,
+            # so the search price is zero too.
+            return _PriceBookMatch(
+                _external_tool_dispatch_price(web_search_per_thousand=Decimal(0)),
+                "tool-dispatch",
+                "exact",
+            )
         mapped = False
         if billing_identity is not None:
             mapping = next(
@@ -1021,13 +1028,14 @@ def load_price_book(path: str | Path) -> PriceBook:
     return PriceBook.model_validate_json(Path(path).read_text())
 
 
-def _external_tool_dispatch_price() -> ModelPrice:
+def _external_tool_dispatch_price(*, web_search_per_thousand: Decimal | None = None) -> ModelPrice:
     """Native control input has no upstream model usage or charge."""
     return ModelPrice.fixed(
         provider_name="cayu-tool-dispatch",
         model="tool-dispatch",
         input_per_million=Decimal(0),
         output_per_million=Decimal(0),
+        web_search_per_thousand=web_search_per_thousand,
         match="exact",
     )
 

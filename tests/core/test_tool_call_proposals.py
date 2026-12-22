@@ -25,15 +25,28 @@ from cayu.approvals import (
     ToolCallProposalStatus,
     tool_call_proposal_request,
 )
-from cayu.budgets import default_price_book
-from cayu.context import MessageWindowContextPolicy
+from cayu.artifacts import DEFAULT_MAX_FILE_ATTACHMENT_BYTES, file_attachment
+from cayu.budgets import (
+    BudgetLimit,
+    BudgetPolicy,
+    BudgetReservation,
+    BudgetWindow,
+    default_price_book,
+)
+from cayu.context import (
+    AdaptiveCompactionContextPolicy,
+    ContextPolicy,
+    MessageWindowContextPolicy,
+    ModelCompactor,
+)
+from cayu.evals import ScriptedModelProvider
 from cayu.events import Event, EventType
 from cayu.execution_profiles import (
     ExecutionProfileAuthorityDecision,
     ExecutionProfilePolicyAction,
     ExecutionProfilePolicyResult,
 )
-from cayu.messages import TextPart, ToolResultPart
+from cayu.messages import FilePart, TextPart, ToolResultPart
 from cayu.observability import EventWatcher, serve_event_watchers
 from cayu.providers import ModelProviderError, ModelRequest, ModelStreamEvent
 from cayu.runtime import (
@@ -46,9 +59,10 @@ from cayu.runtime._tool_call_proposals import (
     ToolCallProposalProvider,
     proposal_message,
 )
-from cayu.sessions import PendingActionQuery, SessionIdentity, SessionStatus
+from cayu.sessions import PendingActionQuery, ResumeRequest, SessionIdentity, SessionStatus
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.memory import InMemorySessionStore
+from cayu.storage import SQLiteBudgetLedger
 from cayu.storage.sqlite import SQLiteSessionStore, SQLiteTaskStore
 from cayu.tasks import Task, TaskCreate, TaskHandlerOutcome, TaskQuery, run_task_worker
 from cayu.tools import AlwaysRequireApprovalToolPolicy
@@ -1187,3 +1201,156 @@ def test_secret_inside_an_immutable_json_array_is_refused() -> None:
         return page
 
     assert asyncio.run(scenario()).sessions == []
+
+
+class RefusingContextPolicy(ContextPolicy):
+    execution_profile_identity = ExecutionProfileBehaviorIdentity(
+        name="tests:proposals:refusing-context", behavior_version="1", implementation_version="1"
+    )
+
+    async def build(self, request):
+        raise ValueError("This policy only builds requests a model reads.")
+
+
+def _adaptive() -> AdaptiveCompactionContextPolicy:
+    return AdaptiveCompactionContextPolicy(
+        compactor=ModelCompactor(
+            provider=ScriptedModelProvider([], name="openai"), model="gpt-6-astra"
+        )
+    )
+
+
+def _monthly_budget(**fields) -> BudgetPolicy:
+    """A strict agent budget: a step the price book does not price is refused."""
+
+    return BudgetPolicy(
+        limits=(
+            BudgetLimit(
+                scope="agent",
+                key="researcher",
+                max_estimated_cost=100,
+                pricing=default_price_book(),
+                window=BudgetWindow.calendar(period="month"),
+                **fields,
+            ),
+        )
+    )
+
+
+def _priced_app(path: Path, context_policy, budget_policy) -> CayuApp:
+    app = CayuApp(
+        session_store=SQLiteSessionStore(path),
+        budget_ledger=SQLiteBudgetLedger(path.with_name("budgets.sqlite")),
+        enable_logging=False,
+        budget_policy=budget_policy,
+    )
+    app.register_provider(ScriptedModelProvider([], name="openai"), default=True)
+    app.register_agent(
+        AgentSpec(name="researcher", model="gpt-6-astra"),
+        tools=[FileIssue()],
+        tool_policy=AlwaysRequireApprovalToolPolicy(tools=["file_issue"]),
+        context_policy=context_policy,
+    )
+    return app
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-app", "restarted"])
+@pytest.mark.parametrize(
+    ("context_policy", "budget_policy"),
+    [
+        pytest.param(_adaptive, lambda: None, id="unsized-model"),
+        pytest.param(RefusingContextPolicy, lambda: None, id="refusing-policy"),
+        pytest.param(lambda: None, _monthly_budget, id="strict-budget"),
+        pytest.param(
+            lambda: None,
+            lambda: _monthly_budget(
+                reservation=BudgetReservation(
+                    max_input_tokens=1000, max_output_tokens=1000, max_web_search_calls=1
+                )
+            ),
+            id="strict-budget-reserving-web-search",
+        ),
+        pytest.param(_adaptive, _monthly_budget, id="both"),
+    ],
+)
+def test_proposal_needs_no_context_window_and_no_price(
+    tmp_path: Path, context_policy, budget_policy, restart: bool
+) -> None:
+    async def scenario():
+        path = tmp_path / "sessions.sqlite"
+        app = _priced_app(path, context_policy(), budget_policy())
+        pending = await app.propose_tool_call("researcher", "file_issue", {"title": "Issue"})
+        assert pending.status is ToolCallProposalStatus.PENDING_APPROVAL, pending.reason
+        assert FILED == []
+        if restart:
+            await app.aclose()
+            app = _priced_app(path, context_policy(), budget_policy())
+        # The policy and the budget are checked again before the tool and after it.
+        events = await _drain(
+            app.resolve_tool_approval(_resolution(pending, ToolApprovalDecision.APPROVE))
+        )
+        settled = await app.read_tool_call_proposal(pending.session_id)
+        cost = await app.get_session_cost(pending.session_id, default_price_book())
+        await app.aclose()
+        return events, settled, cost
+
+    events, settled, cost = asyncio.run(scenario())
+    assert events[-1].type is EventType.SESSION_COMPLETED, events[-1].payload
+    assert settled.status is ToolCallProposalStatus.COMPLETED
+    assert FILED == [{"title": "Issue"}]
+    assert cost.total_cost == 0 and cost.unpriced_model_steps == 0
+
+
+def _oversized_file(artifact_id: str) -> dict:
+    return file_attachment(
+        artifact_id=artifact_id,
+        kind="document",
+        filename="report.pdf",
+        content_type="application/pdf",
+        size_bytes=DEFAULT_MAX_FILE_ATTACHMENT_BYTES + 1,
+    )
+
+
+class AttachReport(FileIssue):
+    async def run(self, ctx: ToolContext, args: dict) -> ToolResult:
+        FILED.append(dict(args))
+        return ToolResult(content="Attached.", artifacts=[_oversized_file("art_result")])
+
+
+def test_proposal_steps_resolve_no_files() -> None:
+    """No model reads them, so a file no request could carry does not fail the session."""
+
+    async def scenario():
+        app = _approving(InMemorySessionStore(), AttachReport())
+        pending = await app.propose_tool_call("researcher", "file_issue", {"title": "Issue"})
+        approved = await _drain(
+            app.resolve_tool_approval(_resolution(pending, ToolApprovalDecision.APPROVE))
+        )
+        # A file a person sends into the finished session is not read either.
+        resumed = await _drain(
+            app.resume(
+                ResumeRequest(
+                    session_id=pending.session_id,
+                    messages=[
+                        Message(
+                            role="user",
+                            content=(FilePart(attachment=_oversized_file("art_prompt")),),
+                        )
+                    ],
+                )
+            )
+        )
+        transcript = await app.session_store.load_transcript(pending.session_id)
+        await app.aclose()
+        return approved, resumed, transcript
+
+    approved, resumed, transcript = asyncio.run(scenario())
+    assert FILED == [{"title": "Issue"}]
+    assert approved[-1].type is EventType.SESSION_COMPLETED, approved[-1].payload
+    assert resumed[-1].type is EventType.SESSION_COMPLETED, resumed[-1].payload
+    # The transcript keeps both.
+    parts = [part for message in transcript for part in message.content]
+    assert [p.artifacts[0]["artifact_id"] for p in parts if isinstance(p, ToolResultPart)] == [
+        "art_result"
+    ]
+    assert [p.attachment["artifact_id"] for p in parts if isinstance(p, FilePart)] == ["art_prompt"]
