@@ -237,7 +237,7 @@ def test_cayu_new_creates_a_valid_importable_project(tmp_path: Path, capsys) -> 
     assert manifest.runtime.tool_result_projection_policy is not None
     assert (
         next(tool for tool in agent.tools if tool.name == "remember_knowledge").policy_coverage
-        == "approval_required"
+        == "conditional"
     )
     environment = manifest.environments[0]
     assert environment.artifact_store == "LocalArtifactStore"

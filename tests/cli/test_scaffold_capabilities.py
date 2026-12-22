@@ -410,106 +410,6 @@ def test_agent_service_capability_matrix(tmp_path, capsys, monkeypatch, preset, 
 
 @pytest.mark.parametrize("command", ("inspect", "check"))
 @pytest.mark.parametrize("add", (False, True))
-@pytest.mark.parametrize("before", (False, True))
-def test_cli_preserves_starter_coverage_with_additional_validation(
-    tmp_path, capsys, monkeypatch, command, add, before
-):
-    args = ["new", "profile", "--dir", str(tmp_path)]
-    if add:
-        args.extend(("--without", "approvals"))
-    assert main(args) == 0
-    capsys.readouterr()
-    project = tmp_path / "profile"
-    policy = project / "policies/tools.py"
-    source = policy.read_text()
-    catch_all = 'DenyPatternRule("text", patterns=(r"(?s).*",))'
-    validation = 'RequiredFieldRule("text")'
-    assert catch_all in source
-    sequence = f"{validation}, {catch_all}" if before else f"{catch_all}, {validation}"
-    policy.write_text(source.replace(catch_all, sequence))
-    monkeypatch.chdir(project)
-    check_args = [command, "--json"]
-    if command == "check":
-        check_args.extend(("--fail-on", "warning"))
-    assert main(check_args) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert all(
-        item["code"] == "TOOL_APPROVAL_VALIDITY_RULE" for item in payload.get("diagnostics", [])
-    )
-    if command == "inspect":
-        proposal = next(
-            tool for tool in payload["agents"][0]["tools"] if tool["name"] == "remember_knowledge"
-        )
-        assert proposal["policy_coverage"] == ("denied" if add else "approval_required")
-
-
-@pytest.mark.parametrize("command", ("inspect", "check"))
-@pytest.mark.parametrize("add", (False, True))
-@pytest.mark.parametrize("annotated", (False, True))
-def test_cli_checks_starter_rule_coverage(tmp_path, capsys, monkeypatch, command, add, annotated):
-    args = ["new", "profile", "--dir", str(tmp_path)]
-    if add:
-        args.extend(("--without", "approvals"))
-    assert main(args) == 0
-    capsys.readouterr()
-    project = tmp_path / "profile"
-    if annotated:
-        declaration = project / "agents/agent.py"
-        declaration.write_text(declaration.read_text().replace("AGENT =", "AGENT: AgentSpec ="))
-    monkeypatch.chdir(project)
-    check_args = [command, "--json"]
-    if command == "check":
-        check_args.extend(("--fail-on", "warning"))
-    assert main(check_args) == 0
-    capsys.readouterr()
-    policy = project / "policies/tools.py"
-    source = policy.read_text()
-    original = 'DenyPatternRule("text", patterns=(r"(?s).*",))'
-    assert original in source
-    policy.write_text(source.replace(original, 'RequiredFieldRule("text")'))
-    assert main(check_args) == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert any(
-        item["code"] == "SCAFFOLD_CAPABILITY_DRIFT"
-        and item["parameters"]["capability"] == "approvals"
-        and item["parameters"]["coverage"] == "conditional"
-        for item in payload["diagnostics"]
-    )
-
-
-@pytest.mark.parametrize("command", ("inspect", "check"))
-@pytest.mark.parametrize("add", (False, True))
-def test_cli_reports_starter_approval_decision_drift(tmp_path, capsys, monkeypatch, command, add):
-    args = ["new", "profile", "--dir", str(tmp_path)]
-    if add:
-        args.extend(("--without", "approvals"))
-    assert main(args) == 0
-    capsys.readouterr()
-    project = tmp_path / "profile"
-    monkeypatch.chdir(project)
-    check_args = [command, "--json"]
-    if command == "check":
-        check_args.extend(("--fail-on", "warning"))
-    assert main(check_args) == 0
-    capsys.readouterr()
-    policy = project / "policies/tools.py"
-    old = "ToolPolicyDecision.DENY" if add else "ToolPolicyDecision.REQUIRE_APPROVAL"
-    new = "ToolPolicyDecision.REQUIRE_APPROVAL" if add else "ToolPolicyDecision.DENY"
-    source = policy.read_text()
-    assert old in source
-    policy.write_text(source.replace(old, new))
-    assert main(check_args) == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert any(
-        item["code"] == "SCAFFOLD_CAPABILITY_DRIFT"
-        and item["parameters"]["capability"] == "approvals"
-        and item["parameters"]["observed"] == ("approval_required" if add else "denied")
-        for item in payload["diagnostics"]
-    )
-
-
-@pytest.mark.parametrize("command", ("inspect", "check"))
-@pytest.mark.parametrize("add", (False, True))
 def test_cli_reports_live_capability_drift(tmp_path, capsys, monkeypatch, command, add):
     args = ["new", "profile", "--dir", str(tmp_path)]
     if add:
@@ -625,9 +525,9 @@ def test_inspect_does_not_treat_invalid_capability_metadata_as_freeform(
 
 
 @pytest.mark.parametrize("approvals", (False, True))
-@pytest.mark.parametrize("order", ("default", "before", "after"))
-def test_generated_sqlite_proposal_runtime_matches_approval_coverage(
-    tmp_path, capsys, approvals, order
+@pytest.mark.parametrize("listed", (False, True))
+def test_a_generated_proposal_waits_for_review_and_pauses_only_when_listed(
+    tmp_path, capsys, approvals, listed
 ):
     args = ["new", "profile", "--dir", str(tmp_path)]
     if not approvals:
@@ -635,14 +535,13 @@ def test_generated_sqlite_proposal_runtime_matches_approval_coverage(
     assert main(args) == 0
     capsys.readouterr()
     project = tmp_path / "profile"
-    if order != "default":
-        policy = project / "policies/tools.py"
-        catch_all = 'DenyPatternRule("text", patterns=(r"(?s).*",))'
-        extra = 'RequiredFieldRule("text")'
-        sequence = f"{extra}, {catch_all}" if order == "before" else f"{catch_all}, {extra}"
-        source = policy.read_text()
-        assert catch_all in source
-        policy.write_text(source.replace(catch_all, sequence))
+    if listed:
+        registration = project / "tools/registration.py"
+        source = registration.read_text()
+        assert source.count("    return ()\n") == 1
+        registration.write_text(
+            source.replace("    return ()\n", '    return ("remember_knowledge",)\n')
+        )
     with project_context(project):
         namespace = importlib.import_module("knowledge.retrieval").KNOWLEDGE_NAMESPACE
         provider = ScriptedModelProvider(
@@ -662,7 +561,8 @@ def test_generated_sqlite_proposal_runtime_matches_approval_coverage(
         proposal = next(
             tool for tool in app.describe().agents[0].tools if tool.name == "remember_knowledge"
         )
-        assert proposal.policy_coverage == ("approval_required" if approvals else "denied")
+        gated = "approval_required" if approvals else "denied"
+        assert proposal.policy_coverage == (gated if listed else "conditional")
 
         async def exercise():
             events = [
@@ -670,7 +570,7 @@ def test_generated_sqlite_proposal_runtime_matches_approval_coverage(
                 async for event in app.run(
                     RunRequest(
                         agent_name="profile",
-                        session_id="approval-smoke",
+                        session_id="proposal-smoke",
                         messages=[Message.text("user", "Remember the atlas label convention.")],
                     )
                 )
@@ -678,18 +578,26 @@ def test_generated_sqlite_proposal_runtime_matches_approval_coverage(
             reader = SQLiteKnowledgeStore(project / "data/cayu.db")
             query = KnowledgeListQuery(namespace=namespace, statuses=list(KnowledgeStatus))
             scope = KnowledgeAccessScope.privileged()
-            assert not (await reader.list_entries(query, access_scope=scope)).entries
-            durable = await app.session_store.load_events("approval-smoke")
+
+            async def statuses():
+                listing = await reader.list_entries(query, access_scope=scope)
+                return [item.entry.status for item in listing.entries]
+
+            durable = await app.session_store.load_events("proposal-smoke")
             requests = [e for e in durable if e.type == EventType.TOOL_CALL_APPROVAL_REQUESTED]
-            if approvals:
-                assert len(requests) == 1
-                pending = PendingToolApprovalEventView.from_event(requests[0])
+            if not listed:
+                assert not requests
+                assert await statuses() == [KnowledgeStatus.PENDING]
+            elif approvals:
+                assert await statuses() == []
+                [request] = requests
+                pending = PendingToolApprovalEventView.from_event(request)
                 events.extend(
                     [
                         event
                         async for event in app.resolve_tool_approval(
                             ToolApprovalRequest(
-                                session_id="approval-smoke",
+                                session_id="proposal-smoke",
                                 approval_id=pending.approval_id,
                                 tool_round_id=pending.tool_round_id,
                                 tool_call_id=pending.tool_call_id,
@@ -698,9 +606,7 @@ def test_generated_sqlite_proposal_runtime_matches_approval_coverage(
                         )
                     ]
                 )
-                entries = (await reader.list_entries(query, access_scope=scope)).entries
-                assert len(entries) == 1
-                assert entries[0].entry.status == KnowledgeStatus.PENDING
+                assert await statuses() == [KnowledgeStatus.PENDING]
             else:
                 assert not requests
                 assert any(
@@ -709,7 +615,7 @@ def test_generated_sqlite_proposal_runtime_matches_approval_coverage(
                     and e.payload.get("denied_by") == "tool_policy"
                     for e in durable
                 )
-                assert not (await reader.list_entries(query, access_scope=scope)).entries
+                assert await statuses() == []
             assert events[-1].type == EventType.SESSION_COMPLETED
 
         asyncio.run(exercise())
@@ -844,9 +750,7 @@ def test_runtime_only_capabilities_need_no_model_facing_parts(
         for item in json.loads(capsys.readouterr().out)["diagnostics"]
         if item["code"] == "SCAFFOLD_CAPABILITY_DRIFT"
     }
-    assert drift == (
-        set() if declared else {"approvals", "artifacts", "human-input", "knowledge", "memory"}
-    )
+    assert drift == (set() if declared else {"artifacts", "human-input", "knowledge", "memory"})
 
 
 @pytest.mark.parametrize(

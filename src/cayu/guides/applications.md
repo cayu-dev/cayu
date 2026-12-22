@@ -455,11 +455,11 @@ An excluded store cannot be restored through a generated factory's injection sea
 
 For a normalized declared profile, `inspect` and `check` report
 `SCAFFOLD_CAPABILITY_DRIFT` when constructed stores or built-in tool families
-disagree with the capability selection. For agent starters with
-knowledge, this also compares the starter proposal tool's effective coverage
-(`approval_required` with `approvals`, `denied` without it), including maintained
-policy compositions; independent extension approval policies do not imply that the
-starter capability is enabled. `cayu inspect --json` includes both `manifest`
+disagree with the capability selection. How a tool is gated isn't compared: a
+knowledge proposal runs and waits in the knowledge review by default, and an owner
+may list it in `external_effect_tool_names()` to approve each call as well. An
+approval policy of your own doesn't imply that the `approvals` capability is
+enabled. `cayu inspect --json` includes both `manifest`
 and `diagnostics` when drift is found and still exits non-zero. These are structural diagnostics, not
 proof of provider access or arbitrary custom policy behavior. The default agent's
 `search_knowledge` uses its configured project/agent namespace when the caller

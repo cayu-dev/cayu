@@ -67,10 +67,12 @@ def _wire_extension(project, capability):
         _enable_generated_branches(
             project,
             {
-                "policies/tools.py": (("    if False\n", "    if True\n"),),
+                "policies/tools.py": (
+                    ("    if False\n", "    if True\n"),
+                    ('if False and "remember_knowledge"', 'if True and "remember_knowledge"'),
+                ),
                 "tools/registration.py": (
                     ("    if False:\n        tools.extend(", "    if True:\n        tools.extend("),
-                    ('("remember_knowledge",) if False', '("remember_knowledge",) if True'),
                 ),
                 "configuration/storage.py": (
                     ("if not False and knowledge_scope", "if not True and knowledge_scope"),
@@ -192,9 +194,11 @@ def test_explicit_service_extension_strict_cli(tmp_path, monkeypatch, capsys, ca
         tool = next(
             tool for agent in manifest["agents"] for tool in agent["tools"] if tool["name"] == name
         )
-        # Listed external tools pause for approval under the selected approvals
-        # capability, whether or not other tools carry parameter rules.
-        assert tool["policy_coverage"] == "approval_required"
+        # A knowledge proposal runs and waits for review; a listed external tool
+        # pauses for approval, whether or not other tools carry parameter rules.
+        assert tool["policy_coverage"] == (
+            "conditional" if capability == "knowledge" else "approval_required"
+        )
     for name, source in protected.items():
         assert (project / name).read_bytes() == source
     # Exercise the generated authentication and tenant-isolation suite against

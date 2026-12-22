@@ -376,40 +376,6 @@ def check_scaffold_capabilities(
         "runtime.event_sinks",
         any(sink != "OpenTelemetryEventSink" for sink in manifest.runtime.event_sinks),
     )
-    # Approval coverage can belong to an independently generated external-tool
-    # slice. It does not prove that the starter's approvals capability was
-    # restored; preserve that supported extension boundary.
-    if plan.preset == "agent" and "knowledge" in selected:
-        starter_name = _starter_agent_name(root)
-        starter = next((agent for agent in manifest.agents if agent.name == starter_name), None)
-        proposal = (
-            next((tool for tool in starter.tools if tool.name == "remember_knowledge"), None)
-            if starter is not None
-            else None
-        )
-        expected_coverage = "approval_required" if "approvals" in selected else "denied"
-        observed_coverage = proposal.policy_coverage if proposal is not None else "unknown"
-        # An opaque policy's unknown coverage is already reported by `cayu check`
-        # (EXTERNAL_TOOL_COVERAGE_UNKNOWN); it says nothing about drift.
-        opaque = proposal is not None and observed_coverage == "unknown"
-        # A runtime-only knowledge capability may register no proposal tool.
-        absent = proposal is None and "knowledge" in runtime_only
-        if observed_coverage != expected_coverage and not opaque and not absent:
-            diagnostics.append(
-                _diagnostic(
-                    code="SCAFFOLD_CAPABILITY_DRIFT",
-                    path="agents.starter.tools.remember_knowledge.policy_coverage",
-                    message="Declared approvals capability disagrees with the starter proposal policy.",
-                    hint="Update the starter policy and normalized scaffold plan together.",
-                    parameters={
-                        "capability": "approvals",
-                        "expected": expected_coverage,
-                        "observed": observed_coverage,
-                        "coverage": observed_coverage,
-                    },
-                    severity=DiagnosticSeverity.ERROR,
-                )
-            )
     families = {
         "knowledge": {"list_knowledge", "search_knowledge", "read_knowledge", "remember_knowledge"},
         "artifacts": {"list_artifacts"},
@@ -463,31 +429,6 @@ def _runtime_only_capabilities(
             "runtime_only_not_normalized", "runtime_only must be sorted and unique"
         )
     return frozenset(cast("list[str]", declared))
-
-
-def _starter_agent_name(root: Path) -> str | None:
-    """Read the maintained starter declaration without importing or executing it."""
-    try:
-        tree = ast.parse((root / "agents/agent.py").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, SyntaxError, RecursionError):
-        return None
-    declarations = []
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            targets = node.targets
-        elif isinstance(node, ast.AnnAssign):
-            targets = [node.target]
-        else:
-            continue
-        if any(isinstance(target, ast.Name) and target.id == "AGENT" for target in targets):
-            declarations.append(node.value)
-    if len(declarations) != 1 or not isinstance(declarations[0], ast.Call):
-        return None
-    for keyword in declarations[0].keywords:
-        if keyword.arg == "name" and isinstance(keyword.value, ast.Constant):
-            value = keyword.value.value
-            return value if type(value) is str else None
-    return None
 
 
 def _source_diagnostics(

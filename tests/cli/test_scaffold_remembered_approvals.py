@@ -192,3 +192,45 @@ def test_generated_project_remembers_an_approval_and_passes_check(
             timeout=600,
         )
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("another_external_tool", (False, True))
+@pytest.mark.parametrize(
+    ("control", "coverage"),
+    (
+        ("", "conditional"),
+        ('tool_name = "remember_knowledge"', "approval_required"),
+        (
+            'tool_name = "remember_knowledge"\napproval_gate = "external-effect"',
+            "approval_required",
+        ),
+        ('tool_name = "remember_knowledge"\napproval_gate = "another-gate"', "conditional"),
+    ),
+)
+def test_a_mandatory_control_pauses_its_tool_whether_or_not_another_can_be_granted(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    control: str,
+    coverage: str,
+    another_external_tool: bool,
+) -> None:
+    command = ["new", "demo", "--with", "remembered-approvals", "--dir", str(tmp_path)]
+    assert main([*command, "--ci", "none"]) == 0
+    capsys.readouterr()
+    project = tmp_path / "demo"
+    if control:
+        with (project / "cayu-objectives.toml").open("a", encoding="utf-8") as objectives:
+            objectives.write(f"\n[[mandatory_controls]]\n{control}\n")
+    if another_external_tool:
+        registration = project / "tools/registration.py"
+        source = registration.read_text(encoding="utf-8")
+        assert source.count("    return ()\n") == 1
+        registration.write_text(
+            source.replace("    return ()\n", '    return ("send_update",)\n'), encoding="utf-8"
+        )
+    monkeypatch.chdir(project)
+    assert main(["inspect", "--json", "--tool", "remember_knowledge"]) == 0
+    [agent] = json.loads(capsys.readouterr().out)["agents"]
+    [tool] = agent["tools"]
+    assert tool["policy_coverage"] == coverage

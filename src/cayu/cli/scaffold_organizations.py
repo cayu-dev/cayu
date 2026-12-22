@@ -2155,13 +2155,20 @@ policy=RememberKnowledgePolicy(
     copy_session_labels=("organization",),
 ),
 """
-# The standard tests' remembered note, which needs the organization it belongs to: the store
+# The standard tests' remembered notes, which need the organization they belong to: the store
 # refuses knowledge no organization's members could read.
 _APPROVAL_RUN = """\
 messages=[Message.text("user", "Remember this preference")],
 """
 _ORGANIZATION_APPROVAL_RUN = """\
 messages=[Message.text("user", "Remember this preference")],
+labels={"organization": "acme"},
+"""
+_REVIEW_RUN = """\
+messages=[Message.text("user", "Which labels does atlas use?")],
+"""
+_ORGANIZATION_REVIEW_RUN = """\
+messages=[Message.text("user", "Which labels does atlas use?")],
 labels={"organization": "acme"},
 """
 _RECALL_ASSERTION = "        assert KEPT in recalled\n"
@@ -2227,9 +2234,14 @@ def _organization_knowledge_files(
             if standard is None
             else {
                 "tests/test_standard_capabilities.py": _replace_block_once(
-                    standard,
-                    _APPROVAL_RUN,
-                    _ORGANIZATION_APPROVAL_RUN,
+                    _replace_block_once(
+                        standard,
+                        _APPROVAL_RUN,
+                        _ORGANIZATION_APPROVAL_RUN,
+                        "tests/test_standard_capabilities.py",
+                    ),
+                    _REVIEW_RUN,
+                    _ORGANIZATION_REVIEW_RUN,
                     "tests/test_standard_capabilities.py",
                 )
             }

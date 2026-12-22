@@ -686,13 +686,12 @@ def external_effect_tool_names() -> tuple[str, ...]:
     with ``cayu generate tool NAME --effect external``, which does this for you).
     """
 
-    return ("remember_knowledge",) if __KNOWLEDGE_ENABLED__ else ()
+    return ()
 '''
 
 _TOOL_POLICY_PY = '''"""Tool exposure and authorization policy for registered specialists."""
 
 from cayu.tools import (
-    DenyPatternRule,
     EveryCallRule,
     ParameterConstrainedToolPolicy,
     RequiredFieldRule,
@@ -707,8 +706,8 @@ from cayu.runtime import ExecutionProfileBehaviorIdentity
 _TOOL_POLICY_IDENTITY = (
     ExecutionProfileBehaviorIdentity(
         name="__PROJECT_NAME__.standard.tool_policy",
-        behavior_version="2",
-        implementation_version="2",
+        behavior_version="3",
+        implementation_version="3",
     )
     if __RECOVERY_ENABLED__
     else None
@@ -724,10 +723,11 @@ def build_tool_policy(external_tool_names: tuple[str, ...]) -> ToolPolicy:
         # intercept them. Validity rules always deny malformed input, including
         # when the external-effect decision below requires approval.
         rules["ask_user"] = (RequiredFieldRule("question"),)
-    if "remember_knowledge" in external_tool_names:
-        # Every schema-valid knowledge proposal matches this rule and therefore
-        # requires approval. The knowledge store still writes it as pending.
-        rules["remember_knowledge"] = (DenyPatternRule("text", patterns=(r"(?s).*",)),)
+    if __KNOWLEDGE_ENABLED__ and "remember_knowledge" not in external_tool_names:
+        # A remembered note runs without approval: the store keeps it pending, and
+        # recall and search leave it out until a person keeps it. List the tool in
+        # external_effect_tool_names() to approve each call as well.
+        rules["remember_knowledge"] = (RequiredFieldRule("text"),)
     for name in external_tool_names:
         # Every other listed external tool pauses for approval on every call
         # (or is denied when the approvals capability is not selected).
@@ -2058,7 +2058,89 @@ def test_manifest_exposes_real_collaborators_without_runner_or_network_authority
     assert {tool.name for tool in agent.tools} >= {"ask_user", "remember_knowledge"}
 
 
-def test_human_input_and_approval_pause_with_recoverable_durable_state() -> None:
+def test_a_remembered_note_waits_for_review_without_pausing_the_run(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr("agents.registration.external_effect_tool_names", lambda: ())
+    note = "The atlas project uses blue labels."
+
+    async def exercise() -> None:
+        knowledge = InMemoryKnowledgeStore()
+
+        async def run(session_id: str, tool: str, arguments: dict[str, str]):
+            provider = ScriptedModelProvider(
+                [
+                    [
+                        ModelStreamEvent.tool_call(
+                            id="knowledge-call", name=tool, arguments=arguments
+                        ),
+                        ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+                    ],
+                    [
+                        ModelStreamEvent.text_delta("Done."),
+                        ModelStreamEvent.completed({"finish_reason": "stop"}),
+                    ],
+                ]
+            )
+            app = build_app(
+                provider=provider,
+                session_store=InMemorySessionStore(),
+                task_store=InMemoryTaskStore() if __TASKS_ENABLED__ else None,
+                knowledge_store=knowledge,
+            )
+            events = [
+                event
+                async for event in app.run(
+                    RunRequest(
+                        agent_name="__AGENT_NAME__",
+                        session_id=session_id,
+                        messages=[Message.text("user", "Which labels does atlas use?")],
+                    )
+                )
+            ]
+            assert events[-1].type is EventType.SESSION_COMPLETED
+            seen = str([request.messages for request in provider.requests])
+            return {event.type for event in events}, seen
+
+        types, _ = await run("remembers", "remember_knowledge", {"text": note})
+        assert EventType.TOOL_CALL_COMPLETED in types
+        assert EventType.TOOL_CALL_APPROVAL_REQUESTED not in types
+        pending = await knowledge.search(
+            KnowledgeQuery(
+                text="atlas labels",
+                namespace=KNOWLEDGE_NAMESPACE,
+                statuses=[KnowledgeStatus.PENDING],
+            ),
+            access_scope=build_knowledge_scope(),
+        )
+        [entry] = [hit.entry for hit in pending.hits]
+        assert entry.text == note
+
+        # Neither recall nor search gives the note to a later run until a person keeps it.
+        _, seen = await run("before", "search_knowledge", {"query": "atlas labels"})
+        assert note not in seen
+        await knowledge.transition_entry_status(
+            entry.id,
+            expected_revision=entry.revision,
+            access_scope=build_knowledge_scope(),
+            from_status=KnowledgeStatus.PENDING,
+            to_status=KnowledgeStatus.ACTIVE,
+        )
+        _, seen = await run("after", "search_knowledge", {"query": "atlas labels"})
+        assert note in seen
+
+    asyncio.run(exercise())
+
+
+def test_human_input_and_a_listed_tool_pause_with_recoverable_durable_state(
+    monkeypatch,
+) -> None:
+    # Any tool named in external_effect_tool_names() pauses for a person's approval.
+    monkeypatch.setattr(
+        "agents.registration.external_effect_tool_names",
+        lambda: ("remember_knowledge",),
+    )
+
     async def exercise() -> None:
         input_provider = ScriptedModelProvider(
             [

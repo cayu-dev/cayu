@@ -44,14 +44,14 @@ def test_generated_starter_accepts_effective_composite_coverage(
     assert json.loads(capsys.readouterr().out)["diagnostics"] == []
 
 
-def test_inspect_retains_manifest_when_coverage_drifts(tmp_path, monkeypatch, capsys):
+def test_inspect_retains_manifest_when_a_capability_drifts(tmp_path, monkeypatch, capsys):
     assert main(["new", "profile", "--dir", str(tmp_path)]) == 0
     capsys.readouterr()
     project = tmp_path / "profile"
-    policy = project / "policies/tools.py"
-    policy.write_text(
-        policy.read_text().replace("ToolPolicyDecision.REQUIRE_APPROVAL", "ToolPolicyDecision.DENY")
-    )
+    registration = project / "tools/registration.py"
+    source = registration.read_text()
+    assert source.count("    tools.append(UserInputTool())\n") == 1
+    registration.write_text(source.replace("    tools.append(UserInputTool())\n", ""))
     monkeypatch.chdir(project)
     assert main(["inspect", "--json", "--tool", "remember_knowledge"]) == 1
     report = json.loads(capsys.readouterr().out)
@@ -62,7 +62,7 @@ def test_inspect_retains_manifest_when_coverage_drifts(tmp_path, monkeypatch, ca
     assert [tool["name"] for agent in report["manifest"]["agents"] for tool in agent["tools"]] == [
         "remember_knowledge"
     ]
-    assert any(d["path"].endswith("policy_coverage") for d in report["diagnostics"])
+    assert any(d["parameters"]["capability"] == "human-input" for d in report["diagnostics"])
 
 
 def test_a_custom_policy_behind_a_guard_is_reported_once_without_drift(
