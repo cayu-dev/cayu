@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr, ValidationError
 from tests.core._execution_profile_fixtures import versioned_test_provider_identity
+from tests.runtime.operator_interrupt_support import OperatorInterrupt
 
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
@@ -2450,6 +2451,69 @@ def test_call_tool_approval_preserves_bound_gateway_identity(
                 {"fact": "Keep the gateway identity stable."} if publish_arguments else {}
             ),
         }
+
+    asyncio.run(run())
+
+
+def test_operator_stop_at_targeted_rejoin_prevents_approved_call_start(targeted_store) -> None:
+    class ExternalRemember(_GatewayRememberTool):
+        spec = _GatewayRememberTool.spec.model_copy(update={"effect": ToolEffect.EXTERNAL})
+
+    def app(tool):
+        instance = CayuApp(session_store=targeted_store, enable_logging=False)
+        instance.register_provider(_GatewayProvider(), default=True)
+        instance.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            targeted_tool_mode="call_tool",
+            tools=(tool,),
+            tool_policy=AlwaysRequireApprovalToolPolicy(),
+            tool_exposure_policy=StaticToolExposurePolicy(profile_id="targeted-only", tools=()),
+        )
+        return instance
+
+    async def run() -> None:
+        tool = ExternalRemember()
+        worker = app(tool)
+        api = app(ExternalRemember())
+        session_id = "stop-at-targeted-rejoin"
+        try:
+            request = RunRequest(
+                agent_name="assistant",
+                session_id=session_id,
+                messages=[Message.text("user", "Remember one fact.")],
+                tool_grants=(
+                    TargetedToolGrant(request_id="remember", tool_id="cayu:remember", max_calls=1),
+                ),
+            )
+            initial = [event async for event in worker.run(request)]
+            pause = next(e for e in initial if e.type is EventType.TOOL_CALL_APPROVAL_REQUESTED)
+            approval = ToolApprovalRequest(
+                session_id=session_id,
+                approval_id=pause.payload["approval_id"],
+                tool_round_id=pause.payload["tool_round_id"],
+                tool_call_id=pause.payload["tool_call_id"],
+                decision=ToolApprovalDecision.APPROVE,
+            )
+            operator = OperatorInterrupt(api, targeted_store, session_id=session_id)
+            events = []
+            async for event in worker.resolve_tool_approval(approval):
+                events.append(event)
+                if event.type is EventType.TARGETED_TOOL_REFERENCE_REJOINED:
+                    await operator.commit()
+            await operator.settle()
+            assert operator.tasks
+            assert events[-1].type is EventType.SESSION_INTERRUPTED
+            assert events[-1].payload["interruption_type"] == "operator_requested"
+            assert tool.calls == []
+            stored = await targeted_store.load_events(session_id)
+            assert not any(e.type is EventType.TOOL_CALL_STARTED for e in stored)
+
+            retry = [event async for event in worker.resolve_tool_approval(approval)]
+            assert retry[-1].type is EventType.SESSION_COMPLETED
+            assert tool.calls == [{"fact": "Keep the gateway identity stable."}]
+        finally:
+            await worker.aclose()
+            await api.aclose()
 
     asyncio.run(run())
 

@@ -474,6 +474,9 @@ class ToolInvocation:
             )
             for rejoined_event in rejoined_events:
                 yield rejoined_event, None
+            if rejoined_events and approval_id is not None:
+                # A stop can commit while the approval stream is paused at rejoin.
+                await self._session_control.raise_if_interrupted(session.id)
         if tool_call.targeted_tool_rejection is not None:
             rejection = tool_call.targeted_tool_rejection
             result = ToolResult(

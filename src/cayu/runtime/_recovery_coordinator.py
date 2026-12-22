@@ -5722,6 +5722,7 @@ class RecoveryCoordinator:
                 if policy_evidence is not ToolPolicyEvidence.AUTHORITATIVE:
                     raise RuntimeError("Pending tool call has no executable policy authority.")
 
+                await self._session_control.raise_if_interrupted(session.id)
                 async for event, outcome in paused_round.execute(
                     tool_call=tool_call,
                     approved_arguments=approval_support.approved_arguments_for_call(
