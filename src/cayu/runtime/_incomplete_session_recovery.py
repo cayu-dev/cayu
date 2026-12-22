@@ -6912,11 +6912,20 @@ class IncompleteSessionRecovery:
                 await self._provider_disposition.settle_provider_operation_disposition_reservations(
                     pending=disposition.pending, result=disposition.result, abandoning=True
                 )
-            cancellation = (
-                None
-                if model_call is None
-                else await self._settle_orphaned_model_call(claim, model_call)
-            )
+            if model_call is None:
+                # Promotion clears the active stage before settling its budget. Replay
+                # the published evidence before retiring the round and its pointer.
+                cancellation = None
+                checkpoint = await self._session_store.load_checkpoint(fenced.id)
+                pointer = model_completion_publication.model_step_publication_from_checkpoint(
+                    checkpoint
+                )
+                if pointer is not None:
+                    await self._model_completion_recovery.reconcile_published_model_budget(
+                        session=fenced, pointer=pointer
+                    )
+            else:
+                cancellation = await self._settle_orphaned_model_call(claim, model_call)
         except ModelCompletionManualRecoveryRequired as exc:
             raise SessionStatusConflict(f"{unavailable}, and {exc}") from exc
         if model_call is not None and model_call.answered:
