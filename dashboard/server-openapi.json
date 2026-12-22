@@ -29848,6 +29848,17 @@
             "title": "Status",
             "type": "string"
           },
+          "summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HumanReviewField"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The one line the policy chose to stand for this review in a list."
+          },
           "tool_call_id": {
             "anyOf": [
               {
@@ -30304,6 +30315,17 @@
             ],
             "description": "What recovering this recovery item takes; null for other kinds and for a recovery item that can only be dismissed."
           },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InboxItemReview"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the approval is about, from the caller's own human review. Only a list read with review_purpose has it, for a caller the review policy admits."
+          },
           "session_id": {
             "anyOf": [
               {
@@ -30351,6 +30373,57 @@
           "decisions"
         ],
         "title": "InboxItem",
+        "type": "object"
+      },
+      "InboxItemReview": {
+        "additionalProperties": false,
+        "description": "What the person's human review of an approval says it is about, in one line.",
+        "properties": {
+          "calls": {
+            "description": "How many calls approving covers. The line can be about one of several: the review names them all.",
+            "minimum": 0.0,
+            "title": "Calls",
+            "type": "integer"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the line is, such as the argument it came from.",
+            "title": "Label"
+          },
+          "status": {
+            "enum": [
+              "permitted",
+              "redacted",
+              "unavailable"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The line the policy chose; null when it chose none or withholds the review.",
+            "title": "Text"
+          }
+        },
+        "required": [
+          "status",
+          "calls"
+        ],
+        "title": "InboxItemReview",
         "type": "object"
       },
       "InboxItemState": {
@@ -61557,7 +61630,7 @@
     },
     "/api/inbox": {
       "get": {
-        "description": "List what is waiting on a person: approvals, questions and recovery items from this agent's sessions, then the application's open notices and knowledge proposals on their own pages. A configured inbox access rule hides items the caller may not see and settle, here and on every other route that lists or settles them. Follow `next_cursor` until it is null.",
+        "description": "List what is waiting on a person: approvals, questions and recovery items from this agent's sessions, then the application's open notices and knowledge proposals on their own pages. A configured inbox access rule hides items the caller may not see and settle, here and on every other route that lists or settles them. Follow `next_cursor` until it is null. With `review_purpose`, each approval's `review` says in one line what it is about, as the caller's own human review for that purpose shows it.",
         "operationId": "list_inbox_api_inbox_get",
         "parameters": [
           {
@@ -61662,6 +61735,24 @@
                 }
               ],
               "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "review_purpose",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Review Purpose"
             }
           }
         ],

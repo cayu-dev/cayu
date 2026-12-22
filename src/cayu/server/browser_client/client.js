@@ -838,6 +838,7 @@ async function readInboxPage(context, cursor, limit, signal, options = {}) {
   const params = inboxFilters(options)
   params.set("limit", String(positive(limit, DEFAULTS.inboxPageLimit)))
   if (cursor !== null) params.set("cursor", cursor)
+  if (options.review_purpose !== undefined) params.set("review_purpose", options.review_purpose)
   const page = await requestJson(context, `/inbox?${params}`, { signal })
   if (!page || !Array.isArray(page.items) || !Array.isArray(page.issues)) {
     throw new CayuClientError("contract", "The server returned an invalid inbox page.")

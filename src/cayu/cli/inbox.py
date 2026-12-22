@@ -1393,12 +1393,24 @@ def _approval_rows(item: dict[str, Any]) -> list[tuple[str, object]]:
     ]
 
 
+def _about(item: dict[str, Any]) -> str | None:
+    """What an approval is about, as the reviewer's own review says it in one line."""
+
+    review = item.get("review")
+    if not isinstance(review, dict) or not review.get("text"):
+        return None
+    calls = review.get("calls")
+    # First, where a long line can't push it out of the cell.
+    more = f"1 of {calls} calls: " if isinstance(calls, int) and calls > 1 else ""
+    return f"{more}{review['text']}"
+
+
 def _summary(item: dict[str, Any]) -> str:
     kind = item.get("kind")
     if kind in {"approval", "recovery"} and item.get("tool_name"):
         marks = _approval_marks(item)
         tool = f"{item['tool_name']} {marks}" if marks else item["tool_name"]
-        text = f"{tool}: {item.get('detail') or item.get('title') or ''}"
+        text = f"{tool}: {_about(item) or item.get('detail') or item.get('title') or ''}"
     elif kind == "question" and item.get("question"):
         text = str(item["question"])
     else:

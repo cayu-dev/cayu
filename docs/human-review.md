@@ -135,6 +135,16 @@ of UTF-8 returns `unavailable`. Changed content answers 409 (inspect again), and
 a reference that names another recipient answers 403. The view's own limits are
 unchanged, and listing a long field binds it into the view's reference.
 
+## One line for a list
+
+A list of approvals needs a word on each without its whole review. Set
+`HumanReviewDisclosure.summary` to a `HumanReviewField` of one line, chosen for that
+recipient as narrowly as the fields. It passes the checks the fields pass: it is
+withheld unless the view is `permitted`, scanned for known secrets, limited in length,
+and bound into the view's reference. The view returns it as `summary`, and the
+[inbox](inbox.md) carries it on each approval when the list is read with
+`review_purpose`. A policy that sets none lists its approvals as before.
+
 ## Ready-made policy: show named tool arguments
 
 Most approvals only need the approver to read a few arguments of one tool.
@@ -173,6 +183,8 @@ app = CayuApp(
 - A question from `ask_user` shows its question and options in static secret
   scope. Dynamic or unknown scope requires a separate `attest_questions=True`
   assertion that the question and options are safe for the recipient.
+- In a list, an approval's line is the listed argument called `title`, else the first
+  listed one that has text (its first line). Only calls approving would run count.
 - Complete selected values are checked for known secrets before formatting or splitting.
 - A long argument is split across numbered fields. The view stays within the
   limits above, and what doesn't fit is replaced by a note saying how many

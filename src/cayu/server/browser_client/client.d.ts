@@ -320,6 +320,17 @@ export interface InboxItem {
     /** The earliest call that added each matched label; event_id is null within the same round. */
     taint_sources: { tool_name: string; event_id: string | null; taint_labels: string[] }[]
   } | null
+  /**
+   * What an approval is about, from the signed-in person's own human review. Only a list
+   * read with `review_purpose` has it; `text` is null when the policy chose no line.
+   */
+  review?: {
+    status: "permitted" | "redacted" | "unavailable"
+    label: string | null
+    text: string | null
+    /** How many calls approving covers; the line can be about one of several. */
+    calls: number
+  } | null
   question: string | null
   options: string[]
   knowledge: { entry_id: string; revision: number; kind: string } | null
@@ -559,6 +570,8 @@ export interface CayuClient {
     options?: InboxFilters & {
       limit?: number
       cursor?: string
+      /** Say what each approval is about, from the person's human review for this purpose. */
+      review_purpose?: string
       signal?: AbortSignal
     },
   ): Promise<InboxPage>

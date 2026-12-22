@@ -487,6 +487,8 @@ class LocalInbox:
             params: dict[str, Any] = {**filters, "limit": limit or _PAGE_LIMIT}
             if cursor is not None:
                 params["cursor"] = cursor
+            if self.purpose is not None:
+                params["review_purpose"] = self.purpose
             page = await self._json("GET", "/inbox", params=params)
             items.extend(row for row in page.get("items", []) if isinstance(row, dict))
             notes.extend(_issue_note(issue) for issue in page.get("issues", []))

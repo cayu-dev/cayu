@@ -73,6 +73,8 @@ def register_scoped_inbox_routes(
         agent_name: Annotated[str | None, Query(max_length=4096)] = None,
         kind: InboxItemKind | None = None,
         q: Annotated[str | None, Query(max_length=4096)] = None,
+        review_purpose: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+        who: tuple[str, str | None] = person_dependency,
         handle: ScopedCayuAccess = access_dependency,
     ) -> InboxPage:
         response.headers.update(_NO_STORE)
@@ -85,6 +87,8 @@ def register_scoped_inbox_routes(
                     limit=limit,
                     agent_name=agent_name,
                     q=q,
+                    review_purpose=review_purpose,
+                    tenant=who[1],
                 )
             )
         except ValueError:

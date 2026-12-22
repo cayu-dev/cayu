@@ -118,6 +118,22 @@ The public API never reconstructs executable arguments from private checkpoints
 for display. The separately authorized human-review policy remains the route
 for reviewer-specific disclosure; this field does not bypass it.
 
+To say what each approval is about without opening it, read the list with
+`review_purpose`, the purpose the policy's reviews are asked for with (`GET /api/app`
+answers it as `human_review_purpose`). Each approval then has a `review`, built for the
+signed-in caller as `GET /api/sessions/{id}/human-review` builds theirs:
+
+- `text` and `label` are the one line the policy chose for a list (`summary` in
+  [human review](human-review.md)); null when it chose none, or when `status` is
+  `redacted` or `unavailable`;
+- `calls` is how many calls approving covers. The line can be about one of several,
+  so say so beside it.
+
+`review` is null for other kinds, for a caller the policy refuses, and without a
+verified caller. The list is `private, no-store`: don't log or cache these lines.
+Each one costs the reads of one review and calls the policy's `audit` once. A search
+(`q`) doesn't match them.
+
 The list is paged. Follow `next_cursor` until it is `null`, including when a page
 has no items. Knowledge proposals come after the session items, starting pages of
 their own. Each request scans at most ten knowledge store pages of 200 proposals,
@@ -831,7 +847,8 @@ An Agent's own web app can show the same Inbox as the Developer dashboard: see
 
 ## From the command line
 
-`cayu inbox` lists, shows and decides the same items from a terminal:
+`cayu inbox` lists, shows and decides the same items from a terminal. Its list names each
+approval by the line the human-review policy chose for you, when it chose one:
 
 ```console
 $ cayu inbox list

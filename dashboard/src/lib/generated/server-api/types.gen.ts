@@ -14692,6 +14692,10 @@ export type HumanReviewView = {
      */
     status: 'permitted' | 'redacted' | 'unavailable';
     /**
+     * The one line the policy chose to stand for this review in a list.
+     */
+    summary?: HumanReviewField | null;
+    /**
      * Tool Call Id
      */
     tool_call_id?: string | null;
@@ -14911,6 +14915,10 @@ export type InboxItem = {
      */
     recovery?: InboxRecovery | null;
     /**
+     * What the approval is about, from the caller's own human review. Only a list read with review_purpose has it, for a caller the review policy admits.
+     */
+    review?: InboxItemReview | null;
+    /**
      * Session Id
      */
     session_id?: string | null;
@@ -14928,6 +14936,36 @@ export type InboxItem = {
      * Tool Name
      */
     tool_name?: string | null;
+};
+
+/**
+ * InboxItemReview
+ *
+ * What the person's human review of an approval says it is about, in one line.
+ */
+export type InboxItemReview = {
+    /**
+     * Calls
+     *
+     * How many calls approving covers. The line can be about one of several: the review names them all.
+     */
+    calls: number;
+    /**
+     * Label
+     *
+     * What the line is, such as the argument it came from.
+     */
+    label?: string | null;
+    /**
+     * Status
+     */
+    status: 'permitted' | 'redacted' | 'unavailable';
+    /**
+     * Text
+     *
+     * The line the policy chose; null when it chose none or withholds the review.
+     */
+    text?: string | null;
 };
 
 /**
@@ -32372,6 +32410,10 @@ export type ListInboxApiInboxGetData = {
          * Q
          */
         q?: string | null;
+        /**
+         * Review Purpose
+         */
+        review_purpose?: string | null;
     };
     url: '/api/inbox';
 };

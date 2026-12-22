@@ -219,6 +219,26 @@ class InboxRecovery(_InboxModel):
     )
 
 
+class InboxItemReview(_InboxModel):
+    """What the person's human review of an approval says it is about, in one line."""
+
+    status: Literal["permitted", "redacted", "unavailable"]
+    label: str | None = Field(
+        default=None, description="What the line is, such as the argument it came from."
+    )
+    text: str | None = Field(
+        default=None,
+        description="The line the policy chose; null when it chose none or withholds the review.",
+    )
+    calls: int = Field(
+        ge=0,
+        description=(
+            "How many calls approving covers. The line can be about one of several: the review "
+            "names them all."
+        ),
+    )
+
+
 class InboxItem(_InboxModel):
     """One thing waiting on a person.
 
@@ -265,6 +285,13 @@ class InboxItem(_InboxModel):
     approval: InboxApproval | None = Field(
         default=None,
         description="An approval's tool effect and why it was asked; null for other kinds.",
+    )
+    review: InboxItemReview | None = Field(
+        default=None,
+        description=(
+            "What the approval is about, from the caller's own human review. Only a list read "
+            "with review_purpose has it, for a caller the review policy admits."
+        ),
     )
     question: str | None = None
     options: list[str] = Field(default_factory=list)

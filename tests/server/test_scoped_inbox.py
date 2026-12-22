@@ -381,6 +381,13 @@ def test_a_review_reference_for_alice_is_refused_to_bob() -> None:
             headers=_as("alice"),
         )
         assert review.status_code == 200, review.text
+        # This policy chooses no line for a list; the item says it was hers to read.
+        listed = client.get(
+            f"{PREFIX}/inbox", params={"review_purpose": "inbox"}, headers=_as("alice")
+        ).json()["items"]
+        assert [(row["review"]["status"], row["review"]["text"]) for row in listed] == [
+            ("permitted", None)
+        ]
         reference = review.json()["reference"]
         assert reference["context"]["recipient"] == "alice"
         # bob can't read her review, nor use the reference she was issued.

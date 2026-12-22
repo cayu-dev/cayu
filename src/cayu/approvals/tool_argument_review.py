@@ -78,6 +78,10 @@ class ToolArgumentReview(HumanReviewPolicy):
     field the approver can read whole. The decision still covers the complete
     arguments.
 
+    A list of approvals names each by one of these arguments (the view's
+    ``summary``): the one called ``title``, else the first listed one that has text, of
+    the calls approving would run.
+
     Any recipient the server authenticated may inspect and decide with
     ``purpose``; ``cayu serve`` points the dashboard at it. Pass
     ``authorize_recipient(context, *, session_id, session_metadata, action)`` to
@@ -225,10 +229,13 @@ class ToolArgumentReview(HumanReviewPolicy):
             entries: list[tuple[str, str, str | None]] = [("Question", source.question, None)]
             if source.options:
                 entries.append(("Options", "\n".join(source.options), None))
+            # A list already names a question by its own text.
+            summary = None
             # Dynamic/unknown question scope needs its own explicit attestation.
             attest = self._attest_questions
         else:
             entries, shows_arguments = self._tool_entries(source)
+            summary = self._summary(source)
             attest = self._attest or not shows_arguments
         fields, whole = _fit([(label, text) for label, text, _ in entries])
         # The disclosure holds at most 32; the note still counts what's past them.
@@ -241,6 +248,7 @@ class ToolArgumentReview(HumanReviewPolicy):
             status="permitted",
             fields=fields,
             long_fields=long_fields,
+            summary=summary,
             sensitive_content="application_attested" if attest else "reject_unknown_scope",
         )
 
@@ -260,6 +268,26 @@ class ToolArgumentReview(HumanReviewPolicy):
         arguments = source.arguments_by_call.get(call.tool_call_id) or {}
         name = names[name_number - 1]
         return _text(arguments[name]) if name in arguments else None
+
+    def _summary(self, source: HumanReviewSource) -> HumanReviewField | None:
+        lines: list[tuple[str, str]] = []
+        for call in source.calls:
+            if call.on_grant != "eligible":
+                # Approving doesn't run it, so the approval isn't about it.
+                continue
+            arguments = source.arguments_by_call.get(call.tool_call_id) or {}
+            for name in self._fields.get(call.tool_name, ()):
+                value = arguments.get(name)
+                if value is None:
+                    continue
+                text = value if type(value) is str else json.dumps(value, sort_keys=True)
+                line = next((line.strip() for line in text.splitlines() if line.strip()), None)
+                if line is not None:
+                    lines.append((name, line))
+        if not lines:
+            return None
+        name, line = next((line for line in lines if line[0].lower() == "title"), lines[0])
+        return HumanReviewField(label=_label(name, 1, 1), text=_pieces(line)[0])
 
     def _tool_entries(
         self, source: HumanReviewSource

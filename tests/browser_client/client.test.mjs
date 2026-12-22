@@ -1303,7 +1303,8 @@ test("inbox filters reach list and every watched continuation", async () => {
     kind: "approval",
     q: "safe public text",
   }
-  await client.listInbox({ ...filters, limit: 1 })
+  await client.listInbox({ ...filters, limit: 1, review_purpose: "approvals" })
+  assert.equal(server.requestsTo("/inbox")[0].query.get("review_purpose"), "approvals")
   const changes = []
   const stop = client.watchInbox({
     ...filters,

@@ -777,13 +777,30 @@ def test_the_local_listing_is_oldest_first_across_sessions() -> None:
         {"items": [{"id": "inbox_old", "created_at": "2026-10-27T10:00:00Z"}], "next_cursor": None},
     ]
     inbox = LocalInbox.__new__(LocalInbox)
+    inbox.purpose = "approvals"
 
-    async def answer(method, path, **_options):
+    async def answer(method, path, *, params):
+        # Each approval is listed with what the reviewer's own review says it is about.
+        assert params["review_purpose"] == "approvals"
         return pages.pop(0)
 
     inbox._json = answer  # type: ignore[method-assign]
     listing = _run(inbox.list_items(kind=None, session_id=None, agent_name=None))
     assert [item["id"] for item in listing.items] == ["inbox_old", "inbox_new"]
+
+
+def test_a_listed_approval_says_what_it_is_about() -> None:
+    from cayu.cli.inbox import _summary
+
+    item = {"kind": "approval", "tool_name": "file_issue", "title": "Tool approval required"}
+    assert _summary(item) == "file_issue: Tool approval required"
+    review = {"status": "permitted", "label": "title", "text": "Lost job", "calls": 1}
+    assert _summary({**item, "review": review}) == "file_issue: Lost job"
+    several = _summary({**item, "review": {**review, "text": "Lost job " * 20, "calls": 3}})
+    assert several.startswith("file_issue: 1 of 3 calls: Lost job")
+    assert several.endswith("...")
+    withheld = {"status": "redacted", "label": None, "text": None, "calls": 1}
+    assert _summary({**item, "review": withheld}) == "file_issue: Tool approval required"
 
 
 def test_a_task_continuation_claim_is_sent_with_the_decision(monkeypatch, capsys) -> None:

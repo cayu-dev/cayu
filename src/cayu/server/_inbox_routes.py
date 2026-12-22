@@ -19,7 +19,7 @@ import base64
 import binascii
 import hashlib
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
@@ -36,7 +36,7 @@ from cayu.approvals.actors import (
     resolution_actor_payload,
     resolution_decision_digest,
 )
-from cayu.approvals.review import HumanReviewDenied
+from cayu.approvals.review import HumanReviewContext, HumanReviewDenied
 from cayu.approvals.revisions import approval_revision_metadata
 from cayu.approvals.tools import (
     ToolApprovalDecision,
@@ -96,6 +96,7 @@ from cayu.server._inbox_access import PENDING_KINDS, InboxAccessGate, has_full_a
 from cayu.server._inbox_counts import conditional_counts, count_inbox
 from cayu.server._inbox_cursor import InboxCursorSeal
 from cayu.server._inbox_reliance import inbox_knowledge_reliance, with_approver_access
+from cayu.server._inbox_review_lines import review_context, with_review
 from cayu.server._kept_knowledge import KNOWLEDGE_REVIEWER_VERSION, settle_kept_correction
 from cayu.server._knowledge_preview import INBOX_DETAIL_CHARS, knowledge_excerpt
 from cayu.server.contracts import ApiErrorResponse
@@ -2397,6 +2398,7 @@ def inbox_operations(
         query: PendingActionQuery,
         filters: list[str | None],
         q: str | None,
+        reviewer: HumanReviewContext | None = None,
     ) -> tuple[list[InboxItem], list[InboxIssue], str | None]:
         """One page of session items: items, issues, and the cursor that continues
         them, ``None`` once the page ended the session items.
@@ -2412,17 +2414,27 @@ def inbox_operations(
             after = inbox_cursor.open(
                 "actions", after, {**principal(auth_context), "filters": filters}
             )
+
+        async def matching(actions: Iterable[PendingActionRecord]) -> list[InboxItem]:
+            """The items ``q`` keeps; a review is read, and audited, only for those."""
+
+            actions = list(actions)
+            titles = await session_titles(actions)
+            items = []
+            for action in actions:
+                if (kind := _listed_kind(action)) is None:
+                    continue
+                item = await listed_item(kind, action, titles)
+                if _inbox_item_matches_query(item, q):
+                    items.append(await with_review(cayu_app, item, action, reviewer))
+            return items
+
         try:
             if inbox_gate.applies(auth_context):
                 permitted = await inbox_gate.scan_pending(
                     auth_context, query.model_copy(update={"cursor": after, "limit": limit})
                 )
-                titles = await session_titles(permitted.actions)
-                items = [
-                    await listed_item(kind, action, titles)
-                    for action in permitted.actions
-                    if (kind := _listed_kind(action)) is not None
-                ]
+                items = await matching(permitted.actions)
                 if permitted.next_cursor is not None:
                     next_cursor = _encode_cursor(
                         "actions", _serialize_session_cursor(cayu_app, permitted.next_cursor)
@@ -2439,11 +2451,7 @@ def inbox_operations(
                     )
                 else:
                     next_cursor = None
-                return (
-                    [item for item in items if _inbox_item_matches_query(item, q)],
-                    [],
-                    next_cursor,
-                )
+                return items, [], next_cursor
             page = await session_store.query_pending_actions(
                 query.model_copy(update={"cursor": after, "limit": limit})
             )
@@ -2451,12 +2459,7 @@ def inbox_operations(
             raise HTTPException(status_code=409, detail=exc.safe_evidence()) from exc
         except PendingActionResultTooLarge as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
-        titles = await session_titles(page.actions)
-        items = [
-            await listed_item(kind, action, titles)
-            for action in page.actions
-            if (kind := _listed_kind(action)) is not None
-        ]
+        items = await matching(page.actions)
         issues = [
             InboxIssue(
                 code=issue.code.value,
@@ -2481,7 +2484,7 @@ def inbox_operations(
             if page.has_more and page.next_cursor is not None
             else None
         )
-        return [item for item in items if _inbox_item_matches_query(item, q)], issues, next_cursor
+        return items, issues, next_cursor
 
     async def knowledge_items(
         auth_context: AuthContext | None,
@@ -2700,6 +2703,7 @@ def inbox_operations(
         agent_name: str | None,
         kind: InboxItemKind | None,
         q: str | None,
+        review_purpose: str | None = None,
     ) -> InboxPage:
         public_session = _clean_optional_query_value(session_id, "session_id")
         agent_name = _clean_optional_query_value(agent_name, "agent_name")
@@ -2748,7 +2752,14 @@ def inbox_operations(
                 items, next_cursor = [], None
             else:
                 items, issues, next_cursor = await session_items(
-                    auth_context, after, sealed, limit, query, filters, q
+                    auth_context,
+                    after,
+                    sealed,
+                    limit,
+                    query,
+                    filters,
+                    q,
+                    review_context(auth_context, review_purpose),
                 )
             following = tails
         for tail in following:
@@ -2973,7 +2984,9 @@ def register_inbox_routes(
             "proposals on their own pages. A "
             "configured inbox access rule hides items the caller may not see and settle, "
             "here and on every other route that lists or settles them. Follow "
-            "`next_cursor` until it is null."
+            "`next_cursor` until it is null. With `review_purpose`, each approval's `review` "
+            "says in one line what it is about, as the caller's own human review for that "
+            "purpose shows it."
         ),
     )
     async def list_inbox(
@@ -2984,10 +2997,13 @@ def register_inbox_routes(
         agent_name: Annotated[str | None, Query(max_length=4096)] = None,
         kind: InboxItemKind | None = None,
         q: Annotated[str | None, Query(max_length=4096)] = None,
+        review_purpose: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
         auth_context: AuthContext | None = inbox_auth_context,
     ) -> InboxPage:
         response.headers.update(_NO_STORE)
-        return await operations.page(auth_context, limit, cursor, session_id, agent_name, kind, q)
+        return await operations.page(
+            auth_context, limit, cursor, session_id, agent_name, kind, q, review_purpose
+        )
 
     @router.get(
         "/inbox/counts",

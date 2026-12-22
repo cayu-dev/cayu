@@ -79,6 +79,14 @@ class HumanReviewDisclosure(_ReviewModel):
     status: Literal["permitted", "redacted", "unavailable"]
     fields: tuple[HumanReviewField, ...] = Field(default=(), max_length=32, repr=False)
     long_fields: tuple[HumanReviewLongField, ...] = Field(default=(), max_length=32, repr=False)
+    summary: HumanReviewField | None = Field(
+        default=None,
+        repr=False,
+        description=(
+            "One line saying what the interaction is about, for a list of many. Select it as "
+            "narrowly as the fields: a list shows it without the rest of the review."
+        ),
+    )
     sensitive_content: Literal["reject_unknown_scope", "application_attested"] = (
         "reject_unknown_scope"
     )
@@ -90,13 +98,15 @@ class HumanReviewDisclosure(_ReviewModel):
         if any(
             len(html.escape(item.label)) > _FIELD_LABEL_MAX_CHARS
             or len(html.escape(item.text)) > _FIELD_TEXT_MAX_CHARS
-            for item in self.fields
+            for item in (*self.fields, *(() if self.summary is None else (self.summary,)))
         ) or any(
             len(html.escape(item.label)) > _FIELD_LABEL_MAX_CHARS for item in self.long_fields
         ):
             raise ValueError("Human-review field exceeds its size limit after HTML escaping.")
         if len({item.key for item in self.long_fields}) != len(self.long_fields):
             raise ValueError("Human-review long field keys must be unique.")
+        if self.summary is not None and len(self.summary.text.splitlines()) != 1:
+            raise ValueError("A human-review summary is one line.")
         return self
 
 
@@ -151,6 +161,11 @@ class HumanReviewView(_ReviewModel):
             "POST /api/sessions/{session_id}/human-review/long-field with this view's "
             "reference and the field's key."
         ),
+    )
+    summary: HumanReviewField | None = Field(
+        default=None,
+        repr=False,
+        description="The one line the policy chose to stand for this review in a list.",
     )
     reference: HumanReviewReference | None = Field(default=None, repr=False)
     display_format: Literal["html_escaped_text"] = "html_escaped_text"
@@ -300,6 +315,7 @@ def build_review(
         status = disclosure.status
         fields = disclosure.fields
         long_fields = disclosure.long_fields
+        summary = disclosure.summary
         if (source.expires_at is not None and source.expires_at <= now) or not source.executable:
             status, fields = "unavailable", ()
         elif (
@@ -312,20 +328,21 @@ def build_review(
         elif not fields:
             status = "unavailable"
         labels = [item.label for item in long_fields]
-        raw = json.dumps([[item.model_dump() for item in fields], labels], ensure_ascii=True)
+        shown = fields if summary is None else (*fields, summary)
+        raw = json.dumps([[item.model_dump() for item in shown], labels], ensure_ascii=True)
         if redactor.redact_text(raw) != raw:
             status, fields = "redacted", ()
         # Check original scalars too: JSON escapes must not hide registered secrets.
         if any(
             redactor.redact_text(value) != value
-            for value in [*labels, *(text for item in fields for text in (item.label, item.text))]
+            for value in [*labels, *(text for item in shown for text in (item.label, item.text))]
         ):
             status, fields = "redacted", ()
         size = json.dumps([item.model_dump() for item in fields], ensure_ascii=False)
         if len(size.encode("utf-8")) > _FIELDS_MAX_BYTES:
             status, fields = "unavailable", ()
         if status != "permitted":
-            long_fields = ()
+            long_fields, summary = (), None
         escaped = tuple(
             HumanReviewField(label=html.escape(item.label), text=html.escape(item.text))
             for item in fields
@@ -337,6 +354,11 @@ def build_review(
         if escaped_long:
             # Bound only when present, so views without long fields keep their tags.
             display.append([item.model_dump() for item in escaped_long])
+        if summary is not None:
+            summary = HumanReviewField(
+                label=html.escape(summary.label), text=html.escape(summary.text)
+            )
+            display.append({"summary": summary.model_dump()})
         material = json.dumps(
             [
                 "cayu.human-review.v1",
@@ -371,6 +393,7 @@ def build_review(
             calls=source.calls,
             fields=escaped,
             long_fields=escaped_long,
+            summary=summary,
             reference=HumanReviewReference(
                 context=context, policy_version=policy.version, content_tag=tag
             ),

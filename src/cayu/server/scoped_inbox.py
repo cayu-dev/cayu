@@ -32,6 +32,7 @@ from cayu.approvals.review import (
 )
 from cayu.server._inbox_access import InboxAccessGate
 from cayu.server._inbox_cursor import app_inbox_cursor_seal
+from cayu.server._inbox_review_lines import review_context, with_review
 from cayu.server._inbox_routes import _inbox_item_matches_query, _listed_kind, inbox_operations
 from cayu.server.auth import AuthContext
 from cayu.server.inbox import (
@@ -210,7 +211,11 @@ class ScopedInboxAccess:
         return True
 
     async def _session_items(
-        self, session: Session, kind: InboxItemKind | None, q: str | None
+        self,
+        session: Session,
+        kind: InboxItemKind | None,
+        q: str | None,
+        reviewer: HumanReviewContext | None = None,
     ) -> tuple[builtins.list[InboxItem], builtins.list[InboxIssue]]:
         if not await self._continuable(session):
             return [], []
@@ -230,7 +235,7 @@ class ScopedInboxAccess:
                 continue
             item = self._operations.pending_item(listed, action)
             if _inbox_item_matches_query(item, q):
-                items.append(item)
+                items.append(await with_review(self._app, item, action, reviewer))
         issues = (
             [_issue("source_too_large", public_id, session)] if page.has_more or page.issues else []
         )
@@ -245,6 +250,8 @@ class ScopedInboxAccess:
         *,
         agent_name: str | None = None,
         q: str | None = None,
+        review_purpose: str | None = None,
+        tenant: str | None = None,
     ) -> InboxPage:
         """One page of the items this subject may decide, from its own waiting sessions.
 
@@ -256,8 +263,12 @@ class ScopedInboxAccess:
         the deployment's ``inbox_cursor_key`` that ``create_router`` (``create_server``,
         ``mount_cayu``) or ``create_resource_router`` was given for this app, else one
         this process makes.
+
+        With ``review_purpose``, each approval's ``review`` says in one line what it is
+        about, as ``review(session_id, review_purpose, tenant=tenant)`` shows this subject.
         """
 
+        reviewer = review_context(self._person(tenant), review_purpose)
         if type(limit) is not int or not 1 <= limit <= _MAX_LIMIT:
             raise ValueError(f"limit must be from 1 to {_MAX_LIMIT}.")
         if kind is not None and kind not in MEMBER_INBOX_KINDS:
@@ -270,7 +281,7 @@ class ScopedInboxAccess:
                 return InboxPage(items=[], next_cursor=None, has_more=False)
             if agent_name is not None and session.agent_name != agent_name:
                 return InboxPage(items=[], next_cursor=None, has_more=False)
-            items, issues = await self._session_items(session, kind, q)
+            items, issues = await self._session_items(session, kind, q, reviewer)
             return InboxPage(items=items, next_cursor=None, has_more=False, issues=issues)
         items: list[InboxItem] = []
         issues: list[InboxIssue] = []
@@ -291,7 +302,7 @@ class ScopedInboxAccess:
                 )
             )
             for session in page.sessions:
-                found, problems = await self._session_items(session, kind, q)
+                found, problems = await self._session_items(session, kind, q, reviewer)
                 items.extend(found)
                 issues.extend(problems)
             position = page.next_cursor
