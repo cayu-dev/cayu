@@ -55,7 +55,6 @@ from cayu.approvals.review import (
     require_current_review,
     require_review_authority,
 )
-from cayu.approvals.revisions import validate_approval_revision_metadata
 from cayu.approvals.tools import (
     PendingToolApproval,
     PendingToolCallApproval,
@@ -456,44 +455,6 @@ _TOOL_ROUND_RECOVERABLE_SESSION_STATUSES = {
     SessionStatus.INTERRUPTED,
     SessionStatus.FAILED,
 }
-
-
-_MANUAL_RECOVERY_SECRET_SCOPE_UNAVAILABLE = (
-    "Externally verified tool output is unavailable because the invocation "
-    "secret scope could not be reconstructed."
-)
-
-
-def _public_manual_recovery_result(
-    result: ToolResult,
-    *,
-    secret_resolution_scope: invocation_secrets.SecretResolutionScope,
-) -> ToolResult:
-    """Fail closed when recovery cannot positively prove a static secret scope."""
-
-    if secret_resolution_scope == "static":
-        return result.model_copy(deep=True)
-    return ToolResult(
-        content=_MANUAL_RECOVERY_SECRET_SCOPE_UNAVAILABLE,
-        structured={
-            "error": "invalid_tool_output",
-            "manual_recovery": True,
-            "outcome_unknown": False,
-            "reason": "invocation_secret_scope_unavailable",
-        },
-        is_error=result.is_error,
-    )
-
-
-def _approval_revision_field(metadata: dict[str, Any]) -> dict[str, Any]:
-    """Publish a declared approval revision outside the bounded audit metadata.
-
-    The request validated the declaration as digest tokens, so it carries no
-    content and is published whatever the secret scope or metadata size.
-    """
-
-    revision = validate_approval_revision_metadata(metadata)
-    return {} if revision is None else {"approval_revision": revision.model_dump(mode="json")}
 
 
 def _optional_exception_type_name(
@@ -6514,7 +6475,7 @@ class RecoveryCoordinator:
                                 metadata=metadata,
                                 redactor=self._secret_redactor,
                             ),
-                            **_approval_revision_field(metadata),
+                            **approval_support.approval_revision_field(metadata),
                             **(
                                 {}
                                 if approved_arguments is None
@@ -6720,7 +6681,7 @@ class RecoveryCoordinator:
                 if pending.assistant_publication is None
                 else pending.assistant_publication.secret_resolution_scope
             )
-            public_recovered_result = _public_manual_recovery_result(
+            public_recovered_result = approval_support.public_manual_recovery_result(
                 recovered_result,
                 secret_resolution_scope=recovery_secret_resolution_scope,
             )
@@ -7106,7 +7067,7 @@ class RecoveryCoordinator:
                 # The scope projection may replace the whole operator result, so
                 # the content-free notice is applied after it.
                 public_recovered_result = tool_execution.with_approved_arguments_notice(
-                    _public_manual_recovery_result(
+                    approval_support.public_manual_recovery_result(
                         recovered_result,
                         secret_resolution_scope=recovery_secret_resolution_scope,
                     ),
@@ -8674,7 +8635,7 @@ class RecoveryCoordinator:
         recovery_secret_resolution_scope = (
             pending_approval_reader.tool_round_secret_resolution_scope(pending_round)
         )
-        public_recovered_result = _public_manual_recovery_result(
+        public_recovered_result = approval_support.public_manual_recovery_result(
             recovered_result,
             secret_resolution_scope=recovery_secret_resolution_scope,
         )

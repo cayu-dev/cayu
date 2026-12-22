@@ -11,6 +11,7 @@ from cayu._validation import (
     copy_durable_metadata,
     copy_durable_record,
 )
+from cayu.approvals.revisions import validate_approval_revision_metadata
 from cayu.approvals.tools import (
     PendingToolApproval,
     PendingToolCallApproval,
@@ -307,6 +308,44 @@ def public_resolution_audit_fields(
         "reason": reason,
         **bounded_resolution_metadata_payload(metadata, redactor=redactor),
     }
+
+
+_MANUAL_RECOVERY_SECRET_SCOPE_UNAVAILABLE = (
+    "Externally verified tool output is unavailable because the invocation "
+    "secret scope could not be reconstructed."
+)
+
+
+def public_manual_recovery_result(
+    result: ToolResult,
+    *,
+    secret_resolution_scope: SecretResolutionScope,
+) -> ToolResult:
+    """Fail closed when recovery cannot positively prove a static secret scope."""
+
+    if secret_resolution_scope == "static":
+        return result.model_copy(deep=True)
+    return ToolResult(
+        content=_MANUAL_RECOVERY_SECRET_SCOPE_UNAVAILABLE,
+        structured={
+            "error": "invalid_tool_output",
+            "manual_recovery": True,
+            "outcome_unknown": False,
+            "reason": "invocation_secret_scope_unavailable",
+        },
+        is_error=result.is_error,
+    )
+
+
+def approval_revision_field(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Publish a declared approval revision outside the bounded audit metadata.
+
+    The request validated the declaration as digest tokens, so it carries no
+    content and is published whatever the secret scope or metadata size.
+    """
+
+    revision = validate_approval_revision_metadata(metadata)
+    return {} if revision is None else {"approval_revision": revision.model_dump(mode="json")}
 
 
 def bounded_resolution_metadata_payload(
