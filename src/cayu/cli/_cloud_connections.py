@@ -732,26 +732,36 @@ def _add_credential_arguments(parser: argparse.ArgumentParser, *, required: bool
     )
 
 
-def _add_sign_in_output(parser: argparse.ArgumentParser, seconds: Callable[[str], float]) -> None:
+def _add_sign_in_output(
+    parser: argparse.ArgumentParser, seconds: Callable[[str], float], *, account: bool = False
+) -> None:
+    """The options of a command that signs in and waits; ``account``: a Gateway provider's
+    account, which only a waiting command connects, so it takes no --no-wait."""
+
     parser.add_argument(
         "--json",
         action="store_true",
         help=(
-            "Print the JSON envelope: the connected connection, or with --no-wait the link as "
-            "the result's authorization_url (none for an app signed in through the "
+            "Print the JSON envelope: the connected account."
+            if account
+            else "Print the JSON envelope: the connected connection, or with --no-wait the link "
+            "as the result's authorization_url (none for an app signed in through the "
             "install's Nango)."
         ),
     )
-    parser.add_argument(
-        "--no-wait",
-        action="store_true",
-        help=(
-            "Print the link and return: the portal finishes the sign-in, in a browser signed in "
-            "to it as you. For scripts, or a terminal on another machine than the browser. A "
-            "app signed in through the install's Nango completes only while the command "
-            "waits, so it is refused."
-        ),
-    )
+    if account:
+        parser.set_defaults(no_wait=False)
+    else:
+        parser.add_argument(
+            "--no-wait",
+            action="store_true",
+            help=(
+                "Print the link and return: the portal finishes the sign-in, in a browser signed "
+                "in to it as you. For scripts, or a terminal on another machine than the browser. "
+                "An app signed in through the install's Nango completes only while the command "
+                "waits, so it is refused."
+            ),
+        )
     parser.add_argument(
         "--wait-seconds",
         type=seconds,
@@ -1421,14 +1431,25 @@ def _connections_action(
     elif action == "connect":
         return _connect(arguments, client, _OWN_CONNECTIONS)
     elif action == "add":
+        entry = _catalog_entry(client, arguments.connector)
+        if entry.get("category") == "model":
+            raise _command_error(
+                "invalid_input",
+                f"{arguments.connector} is a model provider, not an app. Add it with `cayu cloud "
+                f"gateway providers add {arguments.connector}`.",
+            )
         fields: dict[str, object] = {"name": arguments.name}
         if agents is not None:
             fields["agents"] = agents
         if arguments.binding is None:
-            return _connect(arguments, client, _CONNECTIONS, fields)
+            return _connect(arguments, client, _CONNECTIONS, fields, entry=entry)
         try:
             return _connect(
-                arguments, client, _CONNECTIONS, {**fields, "binding": arguments.binding}
+                arguments,
+                client,
+                _CONNECTIONS,
+                {**fields, "binding": arguments.binding},
+                entry=entry,
             )
         except CloudApiError as exc:
             if not _field_refused(exc, "binding"):
@@ -1691,15 +1712,18 @@ def _connect(
     client: CloudApiClient,
     route: str,
     fields: dict[str, object] | None = None,
+    *,
+    entry: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Add a connection to ``arguments.connector`` at ``route`` (the Organization's, or the
     caller's own) with ``fields`` beside it: with its credential, ready and checked; without
-    one, signed in, waiting for it or, with --no-wait, printing where to approve it."""
+    one, signed in, waiting for it or, with --no-wait, printing where to approve it.
+    ``entry``: the connector's catalog entry, where the caller already read it."""
 
     payload: dict[str, object] = {"connector": arguments.connector, **(fields or {})}
     if arguments.key_file is not None or arguments.credential is not None:
         payload["credential"] = _credential(
-            arguments, lambda: _credential_fields(client, arguments.connector)
+            arguments, lambda: _credential_fields(client, arguments.connector, entry)
         )
     if arguments.scope is not None:
         payload["scopes"] = arguments.scope
@@ -1707,7 +1731,8 @@ def _connect(
     if "credential" in payload:
         result = client.request("POST", route, payload=payload)
         return _judged(arguments, {"operation": operation, "result": result})
-    entry = _catalog_entry(client, arguments.connector)
+    if entry is None:
+        entry = _catalog_entry(client, arguments.connector)
     if entry.get("auth") == "none":
         # Authorized by nothing: Cloud adds it ready, and refuses a return port for it.
         result = client.request("POST", route, payload=payload)
@@ -1776,9 +1801,11 @@ def _removed(answer: Mapping[str, Any], result: dict[str, Any]) -> dict[str, Any
 
 
 def _again(connection: Mapping[str, Any]) -> str:
-    """The command that starts the connection's sign-in again: for a person's own, by its
-    connector."""
+    """The command that starts the connection's sign-in again: for a provider's account or a
+    person's own, by its kind."""
 
+    if connection.get("provider"):
+        return f"cayu cloud gateway providers sign-in {connection.get('provider')}"
     if connection.get("owner"):
         return f"cayu cloud connections authorize --own {connection.get('connector')}"
     return f"cayu cloud connections authorize {connection.get('name')}"
@@ -1787,6 +1814,8 @@ def _again(connection: Mapping[str, Any]) -> str:
 def _shown(connection: Mapping[str, Any]) -> str:
     """The command that shows the connection."""
 
+    if connection.get("provider"):
+        return "cayu cloud gateway providers list"
     if connection.get("owner"):
         return "cayu cloud connections list --own"
     return f"cayu cloud connections show {connection.get('name')}"
@@ -2048,12 +2077,21 @@ def _poll_refusal_hint(code: str | None, started: Mapping[str, Any]) -> str | No
 
     name = started["name"]
     again = _again(started)
-    another = (
-        f"remove yours with `cayu cloud connections remove --own {started.get('connector')}` "
-        "and connect again"
-        if started.get("owner")
-        else "add another connection"
-    )
+    provider = started.get("provider")
+    if provider:
+        another = (
+            f"remove it with `cayu cloud gateway providers remove {provider}` and add it again"
+        )
+        added = f"`cayu cloud gateway providers add {provider}`."
+    elif started.get("owner"):
+        connector = started.get("connector")
+        another = (
+            f"remove yours with `cayu cloud connections remove --own {connector}` and connect again"
+        )
+        added = f"`cayu cloud connections connect --own {connector}`."
+    else:
+        another = "add another connection"
+        added = "`cayu cloud connections add`."
     return {
         "state_expired": f"A sign-in lasts 10 minutes; for a new link: {again}",
         "state_reused": f"This sign-in was already completed or replaced; for a new link: {again}",
@@ -2065,10 +2103,7 @@ def _poll_refusal_hint(code: str | None, started: Mapping[str, Any]) -> str | No
             f"connect that account, {another}."
         ),
         "sign_in_not_yours": f"Only the person who started a sign-in completes it: {again}",
-        "connection_removed": (
-            f"{name} was removed meanwhile; connect it again with `cayu cloud connections "
-            + (f"connect --own {started.get('connector')}`." if started.get("owner") else "add`.")
-        ),
+        "connection_removed": f"{name} was removed meanwhile; connect it again with {added}",
     }.get(code or "")
 
 
@@ -2256,11 +2291,14 @@ def _unreachable(exc: CloudApiError) -> str | None:
     return None if said is None else f"Cayu Cloud API returned HTTP {exc.status_code}: {said}"
 
 
-def _credential_fields(client: CloudApiClient, connector: object) -> CredentialFields:
-    """The fields ``connector`` takes, as Cloud describes them; the lists above where it
-    doesn't (an older Cloud, or a connector it doesn't offer, which it then refuses)."""
+def _credential_fields(
+    client: CloudApiClient, connector: object, entry: Mapping[str, Any] | None = None
+) -> CredentialFields:
+    """The fields ``connector`` takes, as Cloud describes them (in ``entry``, its catalog entry,
+    where already read); the lists above where it doesn't (an older Cloud, or a connector it
+    doesn't offer, which it then refuses)."""
 
-    fields = _catalog_entry(client, connector).get("fields")
+    fields = (_catalog_entry(client, connector) if entry is None else entry).get("fields")
     if not isinstance(fields, list) or not all(
         isinstance(item, dict) and isinstance(item.get("name"), str) for item in fields
     ):

@@ -384,24 +384,30 @@ def test_a_developer_deciding_is_refused_as_not_an_admin(
     assert output["error"]["code"] == "admin_required"
 
 
+#: The catalog as `connections add` reads it first: an app, which it adds.
+_APP_CATALOG = ("GET", "/v1/connectors")
+_APP = httpx.Response(200, json={"items": [{"id": "example-app", "category": "app"}]})
+
+
 def test_add_sends_who_may_bind_it(cloud, capsys: pytest.CaptureFixture[str], tmp_path) -> None:
     fake = cloud(
         {
+            _APP_CATALOG: _APP,
             ("POST", "/v1/connections"): httpx.Response(
-                201, json={"name": "team-anthropic", "status": "ready", "binding": "free"}
-            )
+                201, json={"name": "team-app", "status": "ready", "binding": "free"}
+            ),
         }
     )
-    key_file = tmp_path / "anthropic-key"
+    key_file = tmp_path / "app-key"
     key_file.write_text("example-api-key\n")
 
     code, output = _run(
         [
             "connections",
             "add",
-            "anthropic",
+            "example-app",
             "--name",
-            "team-anthropic",
+            "team-app",
             "--key-file",
             str(key_file),
             "--binding",
@@ -411,7 +417,8 @@ def test_add_sends_who_may_bind_it(cloud, capsys: pytest.CaptureFixture[str], tm
     )
 
     assert code == 0
-    assert json.loads(fake.requests[0].content)["binding"] == "free"
+    (post,) = (request for request in fake.requests if request.method == "POST")
+    assert json.loads(post.content)["binding"] == "free"
     assert output["result"]["binding"] == "free"
 
 
@@ -420,6 +427,7 @@ def test_add_with_binding_on_an_older_cloud_says_it_doesnt_take_it(
 ) -> None:
     cloud(
         {
+            _APP_CATALOG: _APP,
             ("POST", "/v1/connections"): httpx.Response(
                 422,
                 json={
@@ -427,19 +435,19 @@ def test_add_with_binding_on_an_older_cloud_says_it_doesnt_take_it(
                         {"loc": ["body", "binding"], "type": "extra_forbidden", "msg": "Extra"}
                     ]
                 },
-            )
+            ),
         }
     )
-    key_file = tmp_path / "anthropic-key"
+    key_file = tmp_path / "app-key"
     key_file.write_text("example-api-key\n")
 
     code, output = _run(
         [
             "connections",
             "add",
-            "anthropic",
+            "example-app",
             "--name",
-            "team-anthropic",
+            "team-app",
             "--key-file",
             str(key_file),
             "--binding",

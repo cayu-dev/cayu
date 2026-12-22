@@ -107,6 +107,7 @@ def test_add_reads_the_key_from_a_file_and_never_prints_it(
 ) -> None:
     fake = cloud(
         {
+            _LIST_CONNECTORS: _SIGNING_IN,
             ("GET", f"{_APPS}?lifecycle=all"): httpx.Response(200, json=_AGENTS),
             ("POST", "/v1/connections"): httpx.Response(201, json=_CONNECTION),
         }
@@ -178,10 +179,10 @@ def test_a_key_pair_takes_its_secret_field_from_a_file(
     }
 
 
-def test_an_unreadable_credential_file_asks_cloud_nothing(
+def test_an_unreadable_credential_file_sends_cloud_nothing(
     cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    fake = cloud({})
+    fake = cloud({_LIST_CONNECTORS: _SIGNING_IN})
 
     code, output = _run(
         [
@@ -199,7 +200,8 @@ def test_an_unreadable_credential_file_asks_cloud_nothing(
     assert code == 2
     assert output["error"]["category"] == "invalid_input"
     assert "missing" not in output["error"]["message"]
-    assert fake.requests == []
+    # Only the catalog, which says whether the connector is an app, was read.
+    assert [request.url.path for request in fake.requests] == [_LIST_CONNECTORS[1]]
 
 
 def test_a_secret_field_given_on_the_command_line_is_refused_unrepeated(
@@ -359,6 +361,7 @@ def test_many_agents_are_resolved_from_one_list(
     }
     fake = cloud(
         {
+            _LIST_CONNECTORS: _SIGNING_IN,
             ("GET", f"{_APPS}?lifecycle=all"): httpx.Response(200, json=agents),
             ("POST", "/v1/connections"): httpx.Response(201, json=_CONNECTION),
         }
@@ -2649,32 +2652,27 @@ _ROLE_NOTE = (
 )
 
 
-@pytest.mark.parametrize(
-    ("command", "route"),
-    [
-        (
-            ["add", "bedrock-role", "--name", "my-bedrock", "--credential", "role_arn=ROLE"],
-            ("POST", "/v1/connections"),
-        ),
-        (
-            ["rotate", "my-bedrock", "--credential", "role_arn=ROLE"],
-            ("PUT", "/v1/connections/my-bedrock/credential"),
-        ),
-    ],
-)
+_ROTATE_ROLE = ["connections", "rotate", "my-bedrock", "--credential", "role_arn=ROLE"]
+_ROLE_ROTATED = ("PUT", "/v1/connections/my-bedrock/credential")
+
+
 def test_a_role_the_gateway_hasnt_checked_yet_succeeds_with_a_note(
-    cloud, capsys: pytest.CaptureFixture[str], command: list[str], route: tuple[str, str]
+    cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    role_connector = {"id": "bedrock-role", "fields": [_field("role_arn", secret=False)]}
+    role_connector = {
+        "id": "bedrock-role",
+        "category": "model",
+        "fields": [_field("role_arn", secret=False)],
+    }
     cloud(
         {
             _LIST_CONNECTORS: httpx.Response(200, json={"items": [role_connector]}),
             ("GET", "/v1/connections/my-bedrock"): httpx.Response(200, json=_ROLE),
-            route: httpx.Response(201 if route[0] == "POST" else 200, json=_ROLE),
+            _ROLE_ROTATED: httpx.Response(200, json=_ROLE),
         }
     )
 
-    code = main(["cloud", "connections", *command])
+    code = main(["cloud", *_ROTATE_ROLE])
     printed = capsys.readouterr()
 
     assert code == 0
@@ -2701,26 +2699,20 @@ def test_an_error_that_isnt_waiting_for_a_check_still_fails(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     failed = {**_ROLE, "error": "assume_role_failed"}
-    role_connector = {"id": "bedrock-role", "fields": [_field("role_arn", secret=False)]}
+    role_connector = {
+        "id": "bedrock-role",
+        "category": "model",
+        "fields": [_field("role_arn", secret=False)],
+    }
     cloud(
         {
             _LIST_CONNECTORS: httpx.Response(200, json={"items": [role_connector]}),
-            ("POST", "/v1/connections"): httpx.Response(201, json=failed),
+            ("GET", "/v1/connections/my-bedrock"): httpx.Response(200, json=_ROLE),
+            _ROLE_ROTATED: httpx.Response(200, json=failed),
         }
     )
 
-    code, output = _run(
-        [
-            "connections",
-            "add",
-            "bedrock-role",
-            "--name",
-            "my-bedrock",
-            "--credential",
-            "role_arn=ROLE",
-        ],
-        capsys,
-    )
+    code, output = _run(_ROTATE_ROLE, capsys)
 
     assert code == 2
     assert (output["ok"], output["error"]["code"]) == (False, "assume_role_failed")
@@ -2789,26 +2781,20 @@ def test_a_check_that_couldnt_finish_on_a_connection_in_error_names_both_reasons
 def test_a_stored_error_gives_its_code_and_its_words_apart(
     cloud, capsys: pytest.CaptureFixture[str], error: str, code: str | None, message: str
 ) -> None:
-    role_connector = {"id": "bedrock-role", "fields": [_field("role_arn", secret=False)]}
+    role_connector = {
+        "id": "bedrock-role",
+        "category": "model",
+        "fields": [_field("role_arn", secret=False)],
+    }
     cloud(
         {
             _LIST_CONNECTORS: httpx.Response(200, json={"items": [role_connector]}),
-            ("POST", "/v1/connections"): httpx.Response(201, json={**_ROLE, "error": error}),
+            ("GET", "/v1/connections/my-bedrock"): httpx.Response(200, json=_ROLE),
+            _ROLE_ROTATED: httpx.Response(200, json={**_ROLE, "error": error}),
         }
     )
 
-    exit_code, output = _run(
-        [
-            "connections",
-            "add",
-            "bedrock-role",
-            "--name",
-            "my-bedrock",
-            "--credential",
-            "role_arn=ROLE",
-        ],
-        capsys,
-    )
+    exit_code, output = _run(_ROTATE_ROLE, capsys)
 
     assert exit_code == 2
     assert output["error"].get("code") == code

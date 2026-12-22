@@ -9,6 +9,8 @@ serves when its operator turns it on (with WorkOS or OIDC sign-in):
   the result, or written to `--key-file`, a new file only its owner can read.
 - `delegations` shows, grants and revokes the allowance an admin gives a member for personal
   keys (`/v1/gateway/delegations/{member_id}`, `_cloud_gateway_delegations`).
+- `providers` lists, adds, removes and turns on or off Cayu and the Organization's own model
+  accounts (`/v1/gateway/providers`, `_cloud_gateway_providers`).
 - `models` reads the catalog (`/v1/gateway/catalog`), the models an Organization, Agent or key
   may use, and the Runtime's model status for an Agent; `models list|use|reset` reads and
   chooses the models an Agent names in its code (`_cloud_gateway_agent_models`); `models set`
@@ -79,6 +81,8 @@ from cayu.cli._cloud_gateway_delegations import (
     without_null_limits,
 )
 from cayu.cli._cloud_gateway_month import add_month_parser, month_argument, month_usage
+from cayu.cli._cloud_gateway_providers import WRITES as PROVIDER_WRITES
+from cayu.cli._cloud_gateway_providers import add_providers_parser, providers_command
 from cayu.cli._cloud_gateway_timezone import (
     TimezoneRefused,
     add_timezone_parser,
@@ -258,6 +262,7 @@ def add_gateway_parser(commands: argparse._SubParsersAction[argparse.ArgumentPar
     _add_keys_parser(areas)
     add_delegations_parser(areas)
     _add_models_parser(areas)
+    add_providers_parser(areas)
     _add_limits_parser(areas)
     add_timezone_parser(areas)
     _add_usage_parser(areas)
@@ -1172,6 +1177,10 @@ def _counted(answer: Mapping[str, Any]) -> int | None:
 
 def _delegations(arguments: argparse.Namespace, client: CloudApiClient, _: str | None) -> Any:
     return delegations_command(arguments, client)
+
+
+def _own_providers(arguments: argparse.Namespace, client: CloudApiClient, _: str | None) -> Any:
+    return providers_command(arguments, client)
 
 
 def _require_personal_keys(identity: CloudIdentity) -> None:
@@ -2376,6 +2385,10 @@ _ACTIONS: dict[tuple[str, str], tuple[_Action, str]] = {
     ("models", "show"): (_show_models, _POLICY_FLAG),
     ("models", "set"): (_set_models, _POLICY_FLAG),
     ("models", "status"): (_model_status, _USAGE_FLAG),
+    **{
+        ("providers", action): (_own_providers, _POLICY_FLAG)
+        for action in ("list", *PROVIDER_WRITES)
+    },
     ("limits", "show"): (_show_limits, _POLICY_FLAG),
     ("limits", "set"): (_set_limits, _POLICY_FLAG),
     ("limits", "alerts"): (_set_alerts, _POLICY_FLAG),

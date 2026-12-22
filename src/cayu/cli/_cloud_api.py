@@ -328,6 +328,13 @@ _REPORTED_API_REFUSALS = frozenset(
         # --expires-at the installation doesn't set yet.
         (422, "api_key_expiry_held"),
         (422, "api_key_invalid"),
+        # `cayu cloud gateway providers`: why Cloud refused a change to an own account.
+        (404, "provider_not_found"),
+        (409, "model_connection_exists"),
+        (409, "removal_in_progress"),
+        (422, "provider_not_addable"),
+        (422, "provider_not_removable"),
+        (422, "return_port_invalid"),
         # `cayu cloud connections`: why Cloud refused a connection or a binding.
         (404, "agent_not_found"),
         (404, "connection_not_found"),

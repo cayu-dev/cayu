@@ -77,10 +77,8 @@ top-level commands are:
   read its eval runs;
 - `api-keys create|list|revoke` for the Organization's
   [API keys](#organization-api-keys), as a signed-in admin;
-- `gateway keys|models|limits|timezone|usage` for the Organization's
-  [Gateway keys, model policy, limits and usage](#gateway-keys-models-limits-and-usage);
-- `ai-connections list|connect|complete|default|disconnect|usage|settings|use|use-cayu` for the
-  Organization's [AI connections](#ai-connections) and what its AI runs on;
+- `gateway keys|models|providers|limits|timezone|usage` for the Organization's
+  [Gateway keys, model policy, providers, limits and usage](#gateway-keys-models-limits-and-usage);
 - `features list|show|enable|disable` for the Organization's
   [built-in features](#built-in-features), such as continuous improvement and Console;
 - `cases status|enable|disable` to turn [Arena case review for an Agent](#arena-case-review-for-an-agent)
@@ -1791,7 +1789,8 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`,
 `reach grant|end|rotate`, `cases enable|disable|write|retry-writers|confirm|discard`,
 `gateway keys create|rotate|restrict|revoke`,
-`gateway models use|reset|set`, `gateway limits set|alerts`, `organizations limits set`,
+`gateway models use|reset|set`, `gateway providers add|replace|sign-in|remove|on|off`,
+`gateway limits set|alerts`, `organizations limits set`,
 `organizations telemetry enable|disable`,
 `organizations tool-guards set|exempt|unexempt` and
 `connections add|connect|authorize|agents|binding|rotate|remove|bind|unbind|approve|decline` and
@@ -3897,7 +3896,8 @@ the default model leaves the pin in place for sessions still using the original 
 Use `auto` to remove it. An own provider's `fallback` switch defaults to `on`. Turning it
 off prevents automatic paid Cayu backup for that provider's enabled models, even after
 quota exhaustion. Another own provider may still serve them. A pin to Cayu allows
-Cayu billing even when automatic backup is off.
+Cayu billing even when automatic backup is off. Which providers there are, and whether each
+is on, is [`gateway providers`](#providers).
 
 `list`, `use` and `reset` read and choose the models an Agent names in its code; see
 [Model slots](#model-slots).
@@ -3933,6 +3933,58 @@ allowed above it. An existing policy keeps its models when only its caps or defa
 When a scope has several policies, `--policy POLICY_ID` names the one to change. A key's models
 are its own (`keys restrict`). `status` shows which model each of the Agent's Runtime replicas
 installed and why it refused a policy, if it did.
+
+### Providers
+
+A provider serves the Gateway's models: Cayu, which is always there, and the Organization's own
+accounts, one of each kind: `anthropic`, `openai`, `openai-subscription` (a ChatGPT
+subscription) and `bedrock-role`.
+
+```console
+cayu cloud gateway providers list
+cayu cloud gateway providers add anthropic --key-file ~/.config/cayu/anthropic-key
+cayu cloud gateway providers add bedrock-role \
+  --credential role_arn=arn:aws:iam::123456789012:role/cayu --credential region=eu-west-1
+cayu cloud gateway providers add openai-subscription
+cayu cloud gateway providers replace openai --key-file ~/.config/cayu/openai-key-2
+cayu cloud gateway providers sign-in openai-subscription
+cayu cloud gateway providers off cayu
+cayu cloud gateway providers on cayu
+cayu cloud gateway providers remove anthropic
+```
+
+`list` prints one row per provider: whether it is on (`-` for a kind with no switch), how many
+of its models are on out of those it serves, and its account's status, with the error's code
+when it is `error`; `--json` prints the providers with their models and the accounts. Developers
+and admins read it; only an admin changes a provider.
+
+`add KIND` adds the Organization's account of that kind. Its credential comes from a file, as
+[`connections add`](#connections) takes one: `--key-file` for an API key and `--credential
+FIELD=@PATH`, or `FIELD=VALUE` for a field that isn't secret (a Bedrock role's `role_arn` and
+`region`). A kind that signs in (`openai-subscription`) takes no credential: the command opens
+the link where you approve it and waits until it is connected, with
+`--wait-seconds`, `--no-browser` and `--port` as `connections add` takes them. A second account
+of a kind is refused (`model_connection_exists`): `replace KIND` gives the account a new
+credential, and `sign-in KIND` starts its sign-in again. A Bedrock role stays `error` with
+`not_checked` until the Gateway has checked it; the command succeeds with that as a warning.
+`remove KIND` removes the account and the credential Cayu Cloud keeps for it. Cayu has no account,
+so it is never added or removed; turn it off instead.
+
+`on PROVIDER` and `off PROVIDER` turn a provider that has a switch (`cayu`, `openai`,
+`bedrock-role`, as `list` shows them) on or off; any other is refused before anything changes.
+The command reads the provider settings, writes them back with that one switch turned at the
+revision it read, and checks Cloud's answer, so a change made in between is refused. Turning
+Cayu off stops Agents on models only Cayu serves until it is on again. Which provider serves each
+model, its backup and an Agent's pins are [`gateway models providers`, `fallback` and
+`pin`](#models).
+
+An Organization's own model accounts are no longer added with `connections add`, which refuses a
+model kind and names the `gateway providers add` command to use. On a Cayu Cloud from before the
+provider routes, `gateway providers` reads and changes the same accounts as model connections
+(`/v1/connections`), one account of each kind as above: `add` refuses a kind the Organization
+already has. Where older data holds more than one connection of a kind, `list` shows them all
+and names them in a warning, and the other commands refuse and name them, to manage with
+`cayu cloud connections`.
 
 ### Limits
 
@@ -4047,40 +4099,6 @@ couldn't read it; run it again later.
   your allowance, or the key is one Cloud keeps. For a key named by id, Cloud refuses a key that
   doesn't exist and one you may not manage alike, so the message says it wasn't found or isn't
   yours to manage.
-
-## AI connections
-
-An Organization's AI (its Console coding agent) runs on Cayu's AI or on a model account of the
-Organization's own, an AI connection. `cayu cloud ai-connections` connects one, chooses what the
-AI runs on and reads its token usage; each command prints one JSON document.
-
-```console
-cayu cloud ai-connections connect
-cayu cloud ai-connections complete CONNECTION_ID
-cayu cloud ai-connections list
-cayu cloud ai-connections use CONNECTION_ID --model gpt-5.4
-cayu cloud ai-connections settings
-cayu cloud ai-connections usage
-cayu cloud ai-connections default CONNECTION_ID
-cayu cloud ai-connections use-cayu
-cayu cloud ai-connections disconnect CONNECTION_ID
-```
-
-Connecting an OpenAI (ChatGPT) subscription is a device sign-in, so no key passes through the
-command. `connect` creates the connection, `pending`, and prints `verification_url` and
-`user_code`: a person opens the address, signs in with the subscription and enters the code.
-`complete` then finishes it; until they have signed in it prints the connection still
-`pending`, so run it again after `poll_interval_seconds`. A finished connection is `ready`, and
-the first one becomes the Organization's default (`default` chooses another). `use` runs the AI
-on a ready connection with a model it serves (`gpt-5.4` by default), `use-cayu` goes back to
-Cayu's AI, and `settings` shows which is chosen. `usage` totals the input, output and total
-tokens the AI has used. `disconnect` removes a connection and the credential Cloud keeps for it.
-
-Reading needs a developer or an admin; `connect`, `complete`, `default`, `disconnect`, `use` and
-`use-cayu` need an Organization admin, and take `--organization` like every change. Cloud
-answers HTTP 409 when `use` names a connection that isn't ready or a model it doesn't serve, or
-`default` a connection that isn't ready, HTTP 404 for a connection that doesn't exist, and HTTP
-503 when the provider's sign-in can't be reached.
 
 ## Built-in features
 
@@ -4657,10 +4675,11 @@ standard error (`Warning: ...`) beside the JSON, or, for `check` without `--json
 A sign-in that completes with the connection in error fails the same way.
 
 A connection whose check hasn't run yet isn't a failure: Cloud's Gateway, not its API, checks a
-Bedrock role (`bedrock-role`), so `add` and `rotate` answer it `error` with `not_checked` until
-the Gateway has. The command succeeds and warns "Waiting for Cayu Cloud's Gateway to check the
+Bedrock role (`bedrock-role`), so `rotate` answers it `error` with `not_checked` until the
+Gateway has. The command succeeds and warns "Waiting for Cayu Cloud's Gateway to check the
 role; read the connection again in a few minutes."; `connections show` reads it again. `check`
-of such a connection fails with Cloud's refusal, `checked_by_gateway`.
+of such a connection fails with Cloud's refusal, `checked_by_gateway`. A Bedrock role is added
+with [`gateway providers add bedrock-role`](#providers).
 
 Cloud also checks each bound, `ready` connection it can check in the background, once each
 interval (a day unless the install sets another).

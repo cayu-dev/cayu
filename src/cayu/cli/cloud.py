@@ -35,8 +35,6 @@ from cayu.cli._cloud_agent_homes import (
     require_intended_organization,
 )
 from cayu.cli._cloud_agent_sign_ins import end_kept_sign_ins
-from cayu.cli._cloud_ai_connections import WRITES as AI_CONNECTION_WRITES
-from cayu.cli._cloud_ai_connections import add_ai_connections_parser, ai_connections_command
 from cayu.cli._cloud_api import (
     CANDIDATE_REFUSAL_CODES,
     CLOUD_READ_HOLD_LIMIT_SECONDS,
@@ -127,6 +125,7 @@ from cayu.cli._cloud_features import WRITES as FEATURE_WRITES
 from cayu.cli._cloud_features import _reworded, add_features_parser, features_command
 from cayu.cli._cloud_gateway import add_gateway_parser, gateway_command, public_gateway
 from cayu.cli._cloud_gateway_delegations import DelegationError
+from cayu.cli._cloud_gateway_providers import WRITES as GATEWAY_PROVIDER_WRITES
 from cayu.cli._cloud_hosts import add_hosts_parser, hosts_command
 from cayu.cli._cloud_inbox import DECISIONS as INBOX_DECISIONS
 from cayu.cli._cloud_inbox import add_inbox_parser, inbox_command
@@ -306,7 +305,6 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("api-keys", "revoke"): "organization",
     **{("team", action): "organization" for action in TEAM_CHANGES},
     ("team", "set-agent-people"): "agent",
-    **{("ai-connections", action): "organization" for action in AI_CONNECTION_WRITES},
     **{("features", action): "organization" for action in FEATURE_WRITES},
     **{("organizations", "limits", action): "organization" for action in ORGANIZATION_LIMIT_WRITES},
     **{
@@ -336,6 +334,7 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("gateway", "limits", "set"): "agent",
     ("gateway", "limits", "alerts"): "agent",
     ("gateway", "timezone", "set"): "organization",
+    **{("gateway", "providers", action): "organization" for action in GATEWAY_PROVIDER_WRITES},
     **{("gateway", "delegations", action): "organization" for action in ("grant", "revoke")},
     **{
         ("connections", action): "organization"
@@ -1930,7 +1929,6 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     add_api_keys_parser(commands)
     add_team_parser(commands)
     add_gateway_parser(commands)
-    add_ai_connections_parser(commands)
     add_features_parser(commands)
     add_cases_parser(commands, seconds=_positive_finite_seconds)
     add_reach_parser(commands)
@@ -3180,8 +3178,6 @@ def _client_command(
                 else None
             ),
         )
-    if arguments.command == "ai-connections":
-        return ai_connections_command(arguments, client=client)
     if arguments.command == "features":
         return features_command(arguments, client=client)
     if arguments.command == "cases":
