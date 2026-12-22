@@ -192,10 +192,21 @@ def test_event_deadline_retains_ownership_until_cancellation_cleanup_finishes(
     backend, tmp_path, request, monkeypatch, budget_read_delay
 ):
     async def scenario():
-        store = _store(backend, tmp_path, request)
+        # The store's clock stands still until the handler starts. Otherwise slow commits on
+        # a busy disk spend the budget before then, and there is no handler to cancel.
+        created_at = datetime.now(UTC)
+        handler_started_at: list[datetime] = []
+
+        def clock():
+            if not handler_started_at:
+                return created_at
+            return created_at + (datetime.now(UTC) - handler_started_at[0])
+
+        store = _store(backend, tmp_path, request, clock=clock)
         app = CayuApp(task_store=store, enable_logging=False)
-        # Allow SQLite admission to finish before testing the owned cleanup window.
-        budget = TaskRetryBudget(max_attempts=None, max_elapsed_seconds=1.0)
+        # The worker counts real time from its budget read, so this also has to cover the
+        # delayed read and the commits between it and the handler.
+        budget = TaskRetryBudget(max_attempts=None, max_elapsed_seconds=2.0)
         task = await app.create_task(TaskCreate(type="job", event_id="one", retry_budget=budget))
         cancelled, release = asyncio.Event(), asyncio.Event()
         remaining_seconds = store.task_event_remaining_seconds
@@ -209,6 +220,7 @@ def test_event_deadline_retains_ownership_until_cancellation_cleanup_finishes(
         monkeypatch.setattr(store, "task_event_remaining_seconds", delayed_remaining_seconds)
 
         async def handler(app, task, worker_id):
+            handler_started_at.append(datetime.now(UTC))
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -217,7 +229,7 @@ def test_event_deadline_retains_ownership_until_cancellation_cleanup_finishes(
                 await release.wait()
 
         worker = asyncio.create_task(
-            run_task_worker(app, store, handler, worker_id="owner", max_tasks=1, lease_seconds=1)
+            run_task_worker(app, store, handler, worker_id="owner", max_tasks=1, lease_seconds=5)
         )
         try:
             await asyncio.wait_for(cancelled.wait(), 5)
@@ -236,6 +248,16 @@ def test_event_deadline_retains_ownership_until_cancellation_cleanup_finishes(
             current = await store.load_task(task.id)
             assert current.worker_id == "owner"
             assert current.status is TaskStatus.CLAIMED
+            # The worker goes on renewing its lease for as long as the cleanup runs.
+            async with asyncio.timeout(5):
+                while True:
+                    renewed = await store.load_task(task.id)
+                    assert renewed.status is TaskStatus.CLAIMED
+                    assert renewed.worker_id == "owner"
+                    assert renewed.claim_generation == current.claim_generation
+                    if renewed.lease_expires_at > current.lease_expires_at:
+                        break
+                    await asyncio.sleep(0.01)
             assert await store.reclaim_expired() == []
             with pytest.raises(TaskRetryBudgetExhausted):
                 await app.create_task(TaskCreate(type="job", event_id="one", retry_budget=budget))
