@@ -108,14 +108,14 @@ def test_postgres_graph_lock_wait_does_not_consume_claim_lease(
                 # The graph lock remains owned longer than the requested lease.
                 await asyncio.sleep(1.1)
                 assert not claim.done()
+                # Sample the database clock while we still hold the lock. The
+                # worker can be descheduled after it receives a valid lease.
+                before_unlock = await store._database_now(cur)
                 await conn.commit()
             task = await asyncio.wait_for(claim, 5)
             assert task is not None
             assert task.lease_expires_at == task.updated_at + timedelta(seconds=1)
-            # Check against the same physical authority as the actual store.
-            async with store._connection() as conn, conn.cursor() as cur:
-                now = await store._database_now(cur)
-            assert task.lease_expires_at > now
+            assert task.updated_at >= before_unlock
         finally:
             if claim is not None and not claim.done():
                 claim.cancel()
