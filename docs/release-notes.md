@@ -1,5 +1,221 @@
 # Release notes
 
+## v0.32.0
+
+Upgrade: Run `cayu storage migrate` before deploying: storage moves from
+revision 170 to 172. Both revisions only add a table and the compatibility floor
+stays 161, so 0.31.0 keeps working on the migrated storage and a deploy can be
+rolled back to 0.31.0 by redeploying it. Server contract stays 95 and app
+manifest schema stays 20. Read Breaking changes if you use Cayu Cloud sandboxes
+(`cayu.sandbox_broker`), have a project made with `--preset long-running`, or
+have a `[mutable_surfaces]` table with no paths in it. If your CI runs
+`cayu check --fail-on warning`, read about mandatory controls under Changed. If
+scripts call `cayu cloud ai-connections`, `models list` or `connections bind`,
+use the commands under Breaking changes.
+
+### Breaking changes
+
+- Files move between an Agent and its Cayu Cloud sandbox only as staged copies.
+  The archive route and everything that chose between the two are removed,
+  without a deprecation period:
+
+  | Removed | Instead |
+  | --- | --- |
+  | `put_archive` on `SandboxBrokerClient` and `BrokeredSandboxRunner` | `client.copy_in(sandbox_id, source, path=...)` or `runner.copy_in(source, path=...)` |
+  | `get_archive` on both | `client.copy_out(sandbox_id, sink, paths=[...], excludes=[...])` or `runner.copy_out(sink, paths=[...], excludes=[...])` |
+  | `SandboxArchive`, `SandboxArchiveEncoding`, `SandboxRecord.archive_encodings` | nothing; a record that still carries the field is read |
+  | `MAX_ARCHIVE_BYTES` in `cayu.sandbox_broker.client` | the sandbox record's `staged_copies.max_bytes` |
+  | `MAX_TRANSFER_FILE_BYTES` in `cayu.sandbox_broker.runner` | leave `transfer_limits` out to follow the sandbox, or set `max_file_bytes` at least 64 KiB below `staged_copies.max_bytes` |
+  | `staged_copies=`, `StagedCopiesMode`, `archive_compression=` and `ArchiveCompressionMode` on `BrokeredSandboxWorkspace`, `BrokeredSandboxCodingEnvironmentFactory` and `BrokeredCodingBackendOptions` | drop the argument |
+
+  `BrokeredCodingBackendOptions` loses two fields, so positional arguments after
+  `git_baseline` move. A sandbox that offers no staged copies is refused at
+  setup, so the Cayu Cloud install has to offer them.
+- The configuration fingerprint of `BrokeredSandboxCodingEnvironmentFactory`
+  changed, so a session from 0.31.0 in such an environment doesn't match the new
+  execution profile, whether it is paused or gets a new turn after finishing one.
+  Finish paused work before upgrading. For later turns, start a new session or
+  allow the change through an `ExecutionProfilePolicy`. Rolling back is the same.
+- Copying changed files back from a Cayu Cloud sandbox reserves twice the
+  archive's size in the `SyncBinding` staging capacity, since each batch is
+  downloaded to a temporary file beside the archive it goes into. With the
+  default 4 GiB capacity, a copy-back whose archive is over about 2 GiB is
+  refused: pass a `SyncBindingStagingCapacity` with a larger
+  `max_staged_bytes`.
+- The `long-running` preset is removed. `cayu new NAME --preset long-running` now
+  fails; use `cayu new NAME` and add the timers, spend cap and restart tests from
+  `cayu guide long-running#add-timers-and-a-spend-cap-to-a-project`. A project
+  made with the preset keeps running, but `cayu check` reports
+  `SCAFFOLD_PRESET_UNKNOWN` until you set `preset = "agent"` under
+  `[tool.cayu.scaffold]` in its `pyproject.toml`. Leave the other fields as they
+  are.
+- An objectives document that has no `[mutable_surfaces]` table, or one with
+  neither a scope nor body paths, now requests editing of the whole
+  implementation. List body paths to keep a new mission to them, or set
+  `scope = "restricted"` with no paths to allow no file edits. Existing
+  missions keep the scope they were sealed with, and a plain list of paths keeps
+  its fingerprint.
+- `cayu cloud ai-connections` is removed, since Cayu Cloud no longer serves its
+  routes. Use `cayu cloud gateway providers add openai-subscription` to connect a
+  ChatGPT subscription, and `gateway providers list`, `sign-in` and `remove` for
+  the rest. Its `use`, `use-cayu`, `default`, `settings` and `usage` have no
+  replacement on the command line.
+- `cayu cloud connections add` refuses a model provider (`anthropic`, `openai`,
+  `openai-subscription`, `bedrock-role`). Use
+  `cayu cloud gateway providers add KIND`.
+- An Agent's model is chosen under `cayu cloud gateway models`. The old forms exit
+  2 and name the new one:
+
+  | Removed | Instead |
+  | --- | --- |
+  | `cayu cloud models list` | `cayu cloud gateway models list` |
+  | `cayu cloud connections bind SLOT --model MODEL` | `cayu cloud gateway models use MODEL --slot SLOT` |
+  | `cayu cloud connections unbind SLOT --model` | `cayu cloud gateway models reset --slot SLOT` |
+
+  All of them still take `--application`. With `--json`, `operation` is now
+  `gateway.models.list`, `gateway.models.use` or `gateway.models.reset`, and a
+  reset answers `reset: true` instead of `unbound: true`.
+
+### Added
+
+- `copy_in` takes `bytes` or a binary stream, plain or gzip-compressed, and
+  measures `size` and `sha256` itself when the stream can seek. `copy_out` needs
+  no `max_bytes`; the sandbox's own limit then applies.
+- A person can settle a call with an unknown outcome from the inbox. A
+  recovery item that lists `recover` takes that decision on
+  `POST /api/inbox/{id}/settle`: an external call is checked by its tool's
+  reconciler, by lookup or against evidence the person names, and a call with no
+  effect record takes the outcome the person gives. The person and the reason are
+  recorded. The new refusals are `evidence_rejected` and
+  `outcome_still_unknown`. Calls that crashed in the round after an approval or
+  an answer are now listed as recovery items.
+- `cayu inbox recover` makes that decision from a terminal, for a local project or
+  with `--application` for a Cayu Cloud Agent, and `cayu inbox show` prints what an
+  item takes and the command to run. `cayu cloud inbox recover` sends it through
+  Cayu Cloud's inbox API.
+- `operator_attested_reconciler` lets a tool with no system to ask be settled on
+  a person's evidence. It applies to calls made after it is registered.
+- `ToolEffectReconciliationRequest` takes `resolved_by` and `reason`, and
+  `UserInputRecoveryRequest` takes `accepted_answer`.
+- `scope = "restricted"` under `[mutable_surfaces]` with an empty or omitted
+  `body_paths` means no file may be edited. 0.31.0 refuses that form, so write it
+  only once the application and everything that reads its declaration run 0.32.0.
+- `cayu cloud deploy`, `service status` and `service restart` warn while a worker
+  run that exits when idle is still on an earlier release, with that release, the
+  run's start time and how to stop it. A Cayu Cloud that doesn't report the run's
+  release prints nothing new.
+- `cayu task fenced` says for each task whether the platform's exit record, a
+  worker or a person settles it, from when, and whether it restarts or is
+  cancelled (`settles_by`, `settles_at`, `settles_as`). A worker that declares it
+  is the only one records that when it starts. `settleable` there now means that
+  the task settles without a person, not only on the exit record.
+- `[worker]` in the deployment manifest takes `until_idle` and
+  `woken_only_by_cloud`, which let a Cayu Cloud deploy hand a worker's run over.
+  `cayu check --deploy` warns with `WORKER_HAND_OVER_LOSES_TASKS` when a declared
+  task type isn't restartable.
+- Task list items carry `restarts_after_stop`.
+- `cayu cloud compound start --require-confirmed-cases` asks for confirmed cases
+  beside the release's own tests, on a Cayu Cloud that supports it.
+- `cayu cloud gateway providers` lists Cayu and the Organization's own model
+  accounts, adds, replaces, signs in again or removes an account, and turns a
+  provider on or off.
+- `cayu cloud gateway models use` and `reset` need no `--slot` when the Agent's
+  running release declares one model.
+- A settled recovery in the inbox carries the receipt it settled on, in
+  `settlement.evidence`: its id, schema, outcome, digest and who vouched for it.
+  `cayu inbox show` prints it. It is `null` for every other settlement.
+- `cayu check --deploy` warns with `WORKER_UNTIL_IDLE_FLAG_MISSING` when
+  `[worker]` declares `until_idle` but its `cayu worker` command has no
+  `--until-idle`, so the worker wouldn't exit when idle.
+- `ParameterConstrainedToolPolicy` takes `expires_in_seconds`, after which a
+  pending approval it asked for is denied.
+- `BoundedTarStreamReader.spools_tar_stream` says that a reader keeps a second
+  copy on disk while it writes, so `SyncBinding` reserves room for it.
+
+### Changed
+
+- `cayu worker` cancels a restartable task's handler as soon as it gets SIGTERM
+  or SIGINT, and puts the task back in the queue once the handler has cleaned up.
+  It used to wait its whole shutdown grace first. A stop that outlasts the grace
+  is recorded, and the restart it leads to doesn't count toward `max_restarts`.
+  Other handlers keep the whole grace.
+- A task whose worker's pod Cayu Cloud deleted after asking it to stop is settled
+  on that evidence instead of waiting for a person.
+- `cayu check --deploy` checks how a worker wakes for `python -m cayu worker` and
+  for a path to `cayu` too, as Cayu Cloud reads them.
+- `cayu check` compares `[[mandatory_controls]]` with the tool policies and warns
+  about a declared tool that can run without a person, one no agent registers,
+  and, with `scope = "whole_agent"`, a tool that always asks a person but has no
+  control. A project whose CI fails on warnings can start failing: make the tool
+  pause for approval, correct its name, or change the declaration.
+- In new projects, `remember_knowledge` runs without an approval. The note stays
+  pending, out of recall and search, until a person keeps it. With
+  `--without approvals`, notes used to be denied and now go to that review too.
+  Existing projects keep their generated policy, and `cayu check` accepts both.
+- An approved call reads the knowledge it rests on again right before it runs. A
+  flag raised, or an entry replaced or retired, since the approval ends the call
+  unrun with `knowledge_changed_since_approval`, and the run goes on. An
+  incomplete read alone doesn't stop the call, but a change found in what could
+  be read still does. Either way the terminal event says what was missing in
+  `knowledge_check_incomplete`.
+- A tree copied into a Cayu Cloud sandbox goes as one gzip archive, of any size
+  the install allows. An unchanged tree makes the same bytes each time, so Cloud
+  can reuse an archive it kept.
+- A staged copy that fails with `copy_transient`, for example because its
+  sandbox changed broker, is started again until the copy's deadline, and one
+  that finds no free slot waits for it.
+- A resume checks that every failover target of its model route is available
+  before it starts, so a backup that isn't configured is refused at once instead
+  of failing the session later.
+- Manual recovery and tool-effect reconciliation of an approval attached to a task
+  need that task in the application's task store, and refuse before claiming the
+  approval when it is missing or doesn't match. Recovery of a closed approval
+  checks the same before it claims the session.
+- When `cayu cloud gateway limits set` or `models set --default` creates an Agent's
+  Gateway policy, the policy follows the Organization's allowed models instead of
+  copying today's list. If an older Cayu Cloud refuses it, set the Agent's models
+  with `models set --model` first.
+- Requests to the sandbox broker carry Cayu's version in `User-Agent`.
+
+### Fixed
+
+- A sandbox runner is closed when a copy in was started and never answered, since
+  the sandbox may still be extracting it. A connection that was never made no
+  longer counts as such a start.
+- Cancelling a copy in waits for the thread that reads its source.
+- A session stopped by an operator while an approval was being carried out no
+  longer runs the approved tool.
+- Polling for an external wait no longer claims a sleeping session, which kept
+  its wake from closing.
+- Recovery without the original environment settles the budget of a model answer
+  that was already published, and works for a question whose run adopted a new
+  profile.
+- Input admitted to a session is kept in its transcript when the environment's
+  first setup is cancelled.
+- Closing a run's event stream early no longer loses the structured output
+  verdict, or the interruption event after an elapsed-time limit.
+- Inbox counts match the list for sessions whose call crashed after an approval
+  or an answer.
+
+### Upgrade
+
+1. Check that the Cayu Cloud install offers staged copies: a sandbox's record
+   has `staged_copies`.
+2. Finish or restart sessions paused in a Cayu Cloud coding sandbox. Recover or
+   dismiss sessions whose `ask_user` answer was given through an authenticated
+   route but not finished: sending that answer again conflicts after the upgrade.
+3. Let these finish on 0.31.0, as in earlier upgrades: parents that wait in the
+   foreground for a subagent, and turns queued through `TaskStoreDispatcher`.
+   With an `ExecutionProfilePolicy`, also sessions that are asleep or waiting
+   for an answer.
+4. Back up the database and run `cayu storage migrate` with 0.32.0. Workers on
+   0.31.0 keep running on the migrated storage.
+5. Deploy 0.32.0.
+6. To roll back, let the same work finish on 0.32.0 first, with the sessions it
+   paused in a Cayu Cloud coding sandbox, then redeploy 0.31.0. No migration is
+   needed to go back. 0.31.0 counts every restart after a stopped worker toward
+   `max_restarts`.
+
 ## v0.31.0
 
 Upgrade: Run `cayu storage migrate` before deploying: storage moves to
