@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -168,6 +169,10 @@ class ToolApprovalRequest(BaseModel):
     # The grant marker the grant service issued on this exact request object.
     # In-process provenance only: a serialized or rebuilt request never has it.
     _issued_authorization_grant: dict[str, Any] | None = PrivateAttr(default=None)
+    # Set by a route whose caller may not see everything: whether part of the kept
+    # knowledge the call rests on, as just read, was withheld from that caller. ``None``
+    # for a caller who sees all of it, or no caller. In-process only, as above.
+    _knowledge_withheld: Callable[[Any], Awaitable[bool]] | None = PrivateAttr(default=None)
 
     @field_validator("session_id", "approval_id", "tool_round_id", "tool_call_id")
     @classmethod
@@ -1105,7 +1110,7 @@ def copy_public_tool_approval_request(request: ToolApprovalRequest) -> ToolAppro
 def copy_tool_approval_request(request: ToolApprovalRequest) -> ToolApprovalRequest:
     if type(request) is not ToolApprovalRequest:
         raise TypeError("Tool approval resolution requires a ToolApprovalRequest.")
-    return ToolApprovalRequest(
+    copied = ToolApprovalRequest(
         review_reference=(
             None
             if request.review_reference is None
@@ -1130,6 +1135,8 @@ def copy_tool_approval_request(request: ToolApprovalRequest) -> ToolApprovalRequ
             else {"profile_adoption": request.profile_adoption}
         ),
     )
+    copied._knowledge_withheld = request._knowledge_withheld
+    return copied
 
 
 def copy_tool_approval_recovery_request(

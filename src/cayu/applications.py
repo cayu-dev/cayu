@@ -321,6 +321,7 @@ from cayu.fork_controllers import (
     VerifiedForkController,
     require_verified_fork_controller,
 )
+from cayu.knowledge._approved_call_check import approval_knowledge_coverage, check_approved_call
 from cayu.knowledge._publication import KnowledgePublicationScope
 from cayu.knowledge._recheck_caps import KnowledgeRecheckCaps
 from cayu.knowledge.access import child_request_from_parent, pinned_label_keys
@@ -1636,6 +1637,7 @@ class CayuApp(
             knowledge_checks=knowledge_check_binding,
             trusted_stand_ins=self._trusted_stand_ins,
             fork_tool_call_limit=self._run_limit_controller.fork_tool_call_limit,
+            approved_call_check=partial(check_approved_call, self),
         )
 
         self._terminal_finalization = TerminalEvidenceFinalization(
@@ -2078,6 +2080,8 @@ class CayuApp(
             loop_policies=self._loop_policies,
             profile_classifier=self._execution_profile_classifier,
         )
+        # The doubts an approval covers, read with this application's stores.
+        self._recovery_coordinator.approval_knowledge = partial(approval_knowledge_coverage, self)
 
         self._session_recovery = SessionRecovery(
             manual_model_completion_recovery=self._manual_model_completion_recovery,

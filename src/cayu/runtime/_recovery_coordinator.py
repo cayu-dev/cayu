@@ -146,6 +146,7 @@ from cayu.runtime import _tool_execution as tool_execution
 from cayu.runtime import _tool_results as tool_results
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
 from cayu.runtime import _transcript as transcript_helpers
+from cayu.runtime._approval_knowledge import approval_knowledge_coverage_for
 from cayu.runtime._approval_support import (
     _checkpoint_with_legacy_approval_round,
     _pending_approval_and_round_for_atomic_claim,
@@ -621,6 +622,8 @@ BudgetPolicyResolver = Callable[[], BudgetPolicy | None]
 
 class RecoveryCoordinator:
     """Continue paused work and repair incomplete sessions from durable state."""
+
+    approval_knowledge: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
 
     def __init__(
         self,
@@ -2609,6 +2612,9 @@ class RecoveryCoordinator:
                 admission=self._tool_invocation.admission,
                 redactor=self._secret_redactor,
             )
+        covered = await approval_knowledge_coverage_for(
+            self, request, candidate_decision, loaded_session
+        )
         pending_approval: PendingToolApproval | None = None
         pending_round: pending_rounds.PendingToolRound | None = None
         claimed_intent: pending_approval_reader.ApprovalResolutionIntent | None = None
@@ -2724,6 +2730,7 @@ class RecoveryCoordinator:
                 ),
                 runtime_session=_current_session,
                 approved_arguments=approved_arguments,
+                knowledge_coverage=covered,
             )
             claimed_intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
                 claimed_checkpoint,

@@ -39,6 +39,7 @@ from cayu.approvals.authorization_grants import (
 from cayu.approvals.review import HumanReviewDenied, HumanReviewReference
 from cayu.approvals.tools import ToolApprovalDecision, ToolApprovalRequest
 from cayu.server._inbox_access import InboxAccessGate
+from cayu.server._inbox_reliance import with_approver_access
 from cayu.server.auth import (
     AuthContext,
     AuthDependency,
@@ -47,6 +48,8 @@ from cayu.server.auth import (
 )
 from cayu.server.contracts import BOUNDED_STREAMING_ENDPOINT_RESPONSES
 from cayu.server.inbox import InboxAccess
+from cayu.server.proxy_identity import ControlPlaneRoles
+from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
 GrantReadAccess = Callable[[AuthContext, ToolAuthorizationGrant], Awaitable[bool]]
 
@@ -203,6 +206,20 @@ class ToolAuthorizationGrantServer:
         Principal = Annotated[AuthContext, Depends(authenticated)]
         service = self.service
         inbox_gate = InboxAccessGate(service.app, service.app._runtime_session_store, inbox_access)
+        roles = getattr(auth, "control_plane_roles", None)
+
+        def knowledge_workflow() -> KnowledgeReviewWorkflow | None:
+            """The app's knowledge as the server's knowledge routes read it."""
+
+            app = service.app
+            if app.knowledge_store is None:
+                return None
+            return KnowledgeReviewWorkflow(
+                app.knowledge_store,
+                access_scope=app.knowledge_access_scope,
+                namespace=app.knowledge_review_namespace,
+                labels=app.knowledge_review_labels,
+            )
 
         @router.post("/approve", responses=BOUNDED_STREAMING_ENDPOINT_RESPONSES)
         async def approve_with_grant(body: ToolAuthorizationGrantApproveBody, principal: Principal):
@@ -255,6 +272,13 @@ class ToolAuthorizationGrantServer:
                     metadata=body.metadata,
                     review_reference=reference,
                     resolved_by=_actor(principal),
+                )
+                approval = with_approver_access(
+                    approval,
+                    person=principal,
+                    gate=inbox_gate,
+                    workflow=knowledge_workflow(),
+                    roles=roles if isinstance(roles, ControlPlaneRoles) else None,
                 )
                 # Authorize and stage before any approval state is touched, so
                 # a refusal is an ordinary HTTP error with nothing changed.

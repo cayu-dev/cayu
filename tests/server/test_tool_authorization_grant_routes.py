@@ -117,6 +117,55 @@ def test_inbox_access_rule_refuses_approving_with_a_grant(tmp_path) -> None:
     assert harness.tool.calls == []
 
 
+@pytest.mark.parametrize("limited", [True, False])
+def test_approving_with_a_grant_says_what_knowledge_was_withheld(tmp_path, limited) -> None:
+    from cayu.knowledge.reliance import KnowledgeRelianceNow, KnowledgeReliedOnNow
+
+    async def approvals_only(principal: AuthContext, item) -> bool:
+        return item.kind == "approval"
+
+    harness = Harness(tmp_path, turns=_command_turn("call_1", ["ls"]))
+    asyncio.run(harness.run("s1"))
+    pending = asyncio.run(harness.pending("s1"))
+    hidden = KnowledgeRelianceNow(
+        approval_id=pending.approval_id,
+        revisions=(
+            KnowledgeReliedOnNow(
+                entry_id="guidance",
+                revision=1,
+                store_id="e" * 32,
+                shown_as=("text",),
+                session_id="s1",
+                state="current",
+            ),
+        ),
+        complete=True,
+    )
+    told = []
+
+    async def read(session_id, approval_id, withheld_from_approver, *_deadline):
+        told.append(
+            None if withheld_from_approver is None else await withheld_from_approver(hidden)
+        )
+
+    harness.app._recovery_coordinator.approval_knowledge = read
+    server = create_server(
+        harness.app,
+        config=ServerConfig.protected(_auth),
+        tool_authorization_grants=ToolAuthorizationGrantServer(
+            harness.service, authorize_read=_owner_reads
+        ),
+        inbox_access=approvals_only if limited else None,
+    )
+    answer = TestClient(server).post(
+        "/api/tool-authorization-grants/approve",
+        json=_approve_body(pending),
+        headers={"x-test-subject": "owner"},
+    )
+    assert answer.status_code == 200, answer.text
+    assert told == [True if limited else None]
+
+
 def test_grant_lifecycle_over_http(tmp_path) -> None:
     turns = _command_turn("call_1", ["ls"]) + _command_turn("call_2", ["ls"])
     harness = Harness(tmp_path, turns=turns)

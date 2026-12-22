@@ -271,6 +271,8 @@ class ToolExecutionOutcome:
     # Process-local: the exception the tool body raised, kept until the
     # invocation's secret scope is final. Never serialized or compared.
     _raised: BaseException | None = field(compare=False, repr=False)
+    # Whether the runtime withheld the call before dispatch (``withheld_outcome``).
+    not_dispatched: bool = field(compare=False, repr=False)
 
     def __init__(
         self,
@@ -279,6 +281,7 @@ class ToolExecutionOutcome:
         *,
         _token: object,
         _raised: BaseException | None = None,
+        not_dispatched: bool = False,
     ) -> None:
         if _token is not _OUTCOME_CONSTRUCTION_TOKEN:
             raise TypeError("ToolExecutionOutcome is runtime-owned.")
@@ -304,10 +307,12 @@ class ToolExecutionOutcome:
         object.__setattr__(self, "result", validated_result)
         object.__setattr__(self, "_terminal_payload", frozen_payload)
         object.__setattr__(self, "_raised", _raised)
+        object.__setattr__(self, "not_dispatched", not_dispatched)
 
     @property
     def allows_hook_modification(self) -> bool:
-        return not self.publish_before_hooks
+        # A withheld call's refusal is the runtime's decision, which hooks only observe.
+        return not self.publish_before_hooks and not self.not_dispatched
 
     @property
     def publish_before_hooks(self) -> bool:
@@ -327,12 +332,22 @@ class ToolExecutionOutcome:
 def _execution_outcome(
     result: ToolResult,
     terminal_payload: dict[str, Any] | None = None,
+    *,
+    not_dispatched: bool = False,
 ) -> ToolExecutionOutcome:
     return ToolExecutionOutcome(
         result,
         dict(terminal_payload or {}),
         _token=_OUTCOME_CONSTRUCTION_TOKEN,
+        not_dispatched=not_dispatched,
     )
+
+
+def withheld_outcome(result: ToolResult) -> ToolExecutionOutcome:
+    """The outcome of a call the runtime ended before dispatch, with ``result``: an
+    ordinary failed result, no effect intent begun, and not replaceable by hooks."""
+
+    return _execution_outcome(result, not_dispatched=True)
 
 
 def _exception_outcome(

@@ -209,6 +209,7 @@ from cayu.server._http_json import (
 )
 from cayu.server._inbox_access import InboxAccessGate
 from cayu.server._inbox_cursor import InboxCursorSeal, share_inbox_cursor_seal
+from cayu.server._inbox_reliance import with_approver_access
 from cayu.server._inbox_routes import register_inbox_routes
 from cayu.server._judge_calibration_routes import register_judge_calibration_routes
 from cayu.server._kept_knowledge import (
@@ -6766,6 +6767,13 @@ def create_router(
             loop_policies=await _continuation_loop_policies(session_id),
         )
 
+        request = with_approver_access(
+            request,
+            person=auth_context,
+            gate=inbox_gate,
+            workflow=None if knowledge_store is None else _knowledge_review_workflow(),
+            roles=role_policy if isinstance(role_policy, ControlPlaneRoles) else None,
+        )
         return await _accepted_event_stream_response(
             cayu_app.resolve_tool_approval(request),
             cayu_app=cayu_app,

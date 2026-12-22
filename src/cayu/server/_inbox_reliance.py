@@ -11,12 +11,17 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from cayu.knowledge.reliance import KnowledgeReliedOnNow, knowledge_relied_on
+from cayu.knowledge.reliance import (
+    KnowledgeRelianceNow,
+    KnowledgeReliedOnNow,
+    knowledge_relied_on,
+)
 from cayu.knowledge.usage import knowledge_reader_store_id
 from cayu.server._inbox_access import InboxAccessGate, has_full_access
 from cayu.server.inbox import InboxKnowledgeReliance, InboxKnowledgeRevision
 
 if TYPE_CHECKING:
+    from cayu.approvals.tools import ToolApprovalRequest
     from cayu.server.auth import AuthContext
     from cayu.server.proxy_identity import ControlPlaneRoles
     from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
@@ -48,13 +53,54 @@ async def inbox_knowledge_reliance(
     now = await knowledge_relied_on(cayu_app, session_id, approval_id)
     if now is None:
         return None
-    if not gate.applies(person) and has_full_access(person, roles):
+    if not _limited(person, gate, roles):
         return InboxKnowledgeReliance(
             revisions=[_revision(revision) for revision in now.revisions],
             in_doubt=now.in_doubt,
             complete=now.complete,
             incomplete_because=list(now.incomplete_because),
         )
+    return await _limited_view(now, person, gate, workflow, roles)
+
+
+def with_approver_access(
+    request: ToolApprovalRequest,
+    *,
+    person: AuthContext | None,
+    gate: InboxAccessGate,
+    workflow: KnowledgeReviewWorkflow | None,
+    roles: ControlPlaneRoles | None,
+) -> ToolApprovalRequest:
+    """``request``, saying what ``person`` can't see of what the call rests on.
+
+    The approval keeps that with the doubts it covers. It is judged on the very read
+    those doubts come from, by the rule ``inbox_knowledge_reliance`` shows a card with.
+    """
+
+    if _limited(person, gate, roles):
+
+        async def withheld(now: KnowledgeRelianceNow) -> bool:
+            return (await _limited_view(now, person, gate, workflow, roles)).withheld
+
+        request._knowledge_withheld = withheld
+    return request
+
+
+def _limited(
+    person: AuthContext | None, gate: InboxAccessGate, roles: ControlPlaneRoles | None
+) -> bool:
+    return gate.applies(person) or not has_full_access(person, roles)
+
+
+async def _limited_view(
+    now: KnowledgeRelianceNow,
+    person: AuthContext | None,
+    gate: InboxAccessGate,
+    workflow: KnowledgeReviewWorkflow | None,
+    roles: ControlPlaneRoles | None,
+) -> InboxKnowledgeReliance:
+    """What a caller of limited access sees of ``now``."""
+
     readable = await _readable_entries(now.revisions, person, gate, workflow, roles)
     shown: list[KnowledgeReliedOnNow] = []
     withheld = False

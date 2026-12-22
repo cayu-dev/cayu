@@ -238,8 +238,14 @@ def checkpoint_with_approval_resolution_intent(
     reviewed_approval_digest: str | None = None,
     pause_resolved_at: datetime | None = None,
     approved_arguments: pending_approval_reader.ApprovedToolArguments | None = None,
+    knowledge_coverage: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Set or validate one immutable decision inside an approval claim."""
+    """Set or validate one immutable decision inside an approval claim.
+
+    ``knowledge_coverage`` is the record of the doubts the approval covered
+    (``cayu.knowledge._approved_call_check``), written with a new decision only: a
+    claim that finds the decision already made keeps the record made with it.
+    """
 
     copied = _checkpoint_with_exact_pending_approval_round(
         checkpoint,
@@ -273,6 +279,12 @@ def checkpoint_with_approval_resolution_intent(
         if current.approved_arguments != approved_arguments:
             raise RuntimeError("Tool approval cannot replace its approved arguments.")
         expected = current
+    elif knowledge_coverage is not None:
+        from cayu.knowledge._approved_call_check import KNOWLEDGE_COVERAGE_CHECKPOINT_KEY
+
+        copied[KNOWLEDGE_COVERAGE_CHECKPOINT_KEY] = copy_durable_json_value(
+            dict(knowledge_coverage), "approval_resolution_knowledge"
+        )
     copied[pending_approval_reader.APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY] = expected.model_dump(
         mode="json"
     )

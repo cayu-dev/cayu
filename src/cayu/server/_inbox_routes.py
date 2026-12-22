@@ -77,7 +77,7 @@ from cayu.server._artifact_query import read_titles
 from cayu.server._inbox_access import PENDING_KINDS, InboxAccessGate, has_full_access
 from cayu.server._inbox_counts import conditional_counts, count_inbox
 from cayu.server._inbox_cursor import InboxCursorSeal
-from cayu.server._inbox_reliance import inbox_knowledge_reliance
+from cayu.server._inbox_reliance import inbox_knowledge_reliance, with_approver_access
 from cayu.server._kept_knowledge import KNOWLEDGE_REVIEWER_VERSION, settle_kept_correction
 from cayu.server._knowledge_preview import INBOX_DETAIL_CHARS, knowledge_excerpt
 from cayu.server.contracts import ApiErrorResponse
@@ -1199,6 +1199,16 @@ def inbox_operations(
         )
         if item.pending is None:
             return await settled_answer(item, request)
+        if isinstance(request, ToolApprovalRequest):
+            request = with_approver_access(
+                request,
+                person=auth_context,
+                gate=inbox_gate,
+                workflow=(
+                    None if knowledge_review_workflow is None else knowledge_review_workflow()
+                ),
+                roles=control_plane_roles,
+            )
         stream = (
             controlled_inbox_continuation(cayu_app, request, item.reference)
             if body.task_continuation == "claim"

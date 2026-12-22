@@ -31,8 +31,9 @@ An environment without a knowledge store gets no record and no read.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
@@ -43,7 +44,6 @@ from cayu.knowledge.usage import (
     KNOWLEDGE_SHOWN_AS,
     KnowledgeShownAs,
     knowledge_lookup_shown_items,
-    knowledge_store_identity,
 )
 from cayu.sessions.event_queries import EventQuery
 
@@ -303,6 +303,13 @@ class KnowledgeRelianceNow(BaseModel):
         return any(revision.in_doubt for revision in self.revisions)
 
 
+async def _read_by(until: float | None, read: Awaitable[Any]) -> Any:
+    """``read``, or ``TimeoutError`` once the event loop's clock passes ``until``."""
+
+    async with asyncio.timeout_at(until):
+        return await read
+
+
 async def _reviewed_entry(store: Any, scope: Any, entry_id: str) -> Any:
     """``entry_id`` read as a reviewer of ``scope`` reads it: a scope that admits only
     active entries still finds one that was retired, so it isn't taken for a missing one."""
@@ -316,7 +323,7 @@ async def _reviewed_entry(store: Any, scope: Any, entry_id: str) -> Any:
 
 
 async def knowledge_relied_on(
-    app: Any, session_id: str, approval_id: str
+    app: Any, session_id: str, approval_id: str, *, within_seconds: float | None = None
 ) -> KnowledgeRelianceNow | None:
     """How the knowledge the waiting call ``approval_id`` rests on stands now, from the
     record frozen when it started to wait; ``None`` when that call isn't waiting (its
@@ -333,8 +340,6 @@ async def knowledge_relied_on(
     process doesn't have, makes the answer incomplete, and says so.
     """
 
-    from cayu._knowledge_tool_supply import application_knowledge_sources
-    from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef, KnowledgeStatus
     from cayu.sessions._pending_approval_reader import (
         APPROVAL_RESOLUTION_INTENT_CHECKPOINT_KEY,
         PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
@@ -349,61 +354,130 @@ async def knowledge_relied_on(
     record = knowledge_reliance_from_checkpoint(checkpoint, approval_id)
     if record is None:
         return None
+    return await knowledge_reliance_now(app, record, within_seconds=within_seconds)
+
+
+async def knowledge_reliance_now(
+    app: Any, record: KnowledgeReliance, *, within_seconds: float | None = None
+) -> KnowledgeRelianceNow:
+    """``record`` read against the knowledge as it stands now, as ``knowledge_relied_on``
+    reads it, whether or not its call is still waiting. A store or notice store that
+    fails leaves the answer incomplete instead of raising.
+
+    ``within_seconds`` is the time the caller's own deadline leaves it (``None`` when it
+    has none). A read still waiting then is left unread, which makes the answer
+    incomplete; what was read by then is kept. Each store is read on its own: the flags
+    of each store the record names straight away, from the notice store, and each store
+    the application knows for its identity and then its own entries. So one store that
+    is slow or doesn't answer leaves only its own revisions unread, and once every entry
+    the record names is found, the read doesn't wait for the rest.
+    """
+
+    from cayu._knowledge_tool_supply import application_knowledge_sources
+    from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef, KnowledgeStatus
+    from cayu.knowledge.usage import knowledge_reader_store_id
+
+    approval_id = record.approval_id
     gaps: dict[str, None] = dict.fromkeys(record.incomplete_because)
-    # Stores bound to different scopes over one database share its identity, and an
-    # entry may be readable through only one of them: keep every pair, in order.
-    stores: dict[str, list[tuple[Any, Any]]] = {}
-    for store, scope in application_knowledge_sources(app, include_factories=True):
-        identity = await knowledge_store_identity(store)
-        if identity is not None:
-            stores.setdefault(identity, []).append((store, scope))
+    until = None if within_seconds is None else asyncio.get_running_loop().time() + within_seconds
     by_store: dict[str | None, list[KnowledgeReliedOn]] = {}
     for relied in record.revisions:
         by_store.setdefault(relied.store_id, []).append(relied)
-    read: list[KnowledgeReliedOnNow] = []
     notices = app.notice_store
-    for store_id, revisions in by_store.items():
-        found = None if store_id is None else stores.get(store_id)
-        flags: dict[KnowledgeRevisionRef, list[Any]] = {}
+    wanted = {
+        store_id: list(dict.fromkeys(relied.entry_id for relied in revisions))
+        for store_id, revisions in by_store.items()
+        if store_id is not None
+    }
+    # A record that names no store needs no store's identity.
+    sources = application_knowledge_sources(app, include_factories=True) if wanted else []
+
+    async def flags_of(store_id: str | None, revisions: list[KnowledgeReliedOn]) -> Any:
         # Flags need only the notice store and the store's identity, not the store: a
         # store this process can't open still shows the doubts raised on its revisions.
         # A revision whose record names no store meets only flags that name none.
-        if notices is not None:
+        if notices is None:
+            return {}
+        refs = [KnowledgeRevisionRef(entry_id=r.entry_id, revision=r.revision) for r in revisions]
+        try:
+            return await _read_by(until, StoreFlags(notices, store_id).current(refs))
+        except Exception as error:
+            # A notice store that fails or doesn't answer in time leaves them unread.
+            _LOG.warning("Flags on a waiting call's knowledge unread: %s", type(error).__name__)
+            return error
+
+    async def entries_through(store: Any, scope: Any) -> tuple[str | None, dict[str, Any]]:
+        try:
+            identity = await _read_by(until, knowledge_reader_store_id(store, strict=True))
+        except Exception as error:
+            # A store that has an identity it can't give now, or not in time: revisions
+            # from it read as ``store_unavailable`` below, never as another store's.
+            _LOG.warning("A knowledge store's identity unread: %s", type(error).__name__)
+            return None, {}
+        entries: dict[str, Any] = {}
+        for entry_id in wanted.get(identity, []) if identity is not None else []:
             try:
-                flags = await StoreFlags(notices, store_id).current(
-                    [
-                        KnowledgeRevisionRef(entry_id=r.entry_id, revision=r.revision)
-                        for r in revisions
-                    ]
-                )
+                entries[entry_id] = await _read_by(until, _reviewed_entry(store, scope, entry_id))
+            except (KeyError, PermissionError):
+                # Gone, or out of this reader's scope: perhaps another's.
+                entries[entry_id] = None
             except Exception as error:
-                # A view: a notice store that fails leaves the flags unread, said as such.
-                _LOG.warning("Flags on a waiting call's knowledge unread: %s", type(error).__name__)
-                gaps["flags_unavailable"] = None
+                _LOG.warning("A waiting call's knowledge unread: %s", type(error).__name__)
+                entries[entry_id] = error
+        return identity, entries
+
+    # Stores bound to different scopes over one database share its identity, and an
+    # entry may be readable through only one of them: keep every pair, in order.
+    readers: dict[str, dict[int, dict[str, Any]]] = {}
+
+    def all_found() -> bool:
+        return all(
+            any(
+                isinstance(entries.get(entry_id), KnowledgeEntry)
+                for entries in readers.get(sid, {}).values()
+            )
+            for sid, entry_ids in wanted.items()
+            for entry_id in entry_ids
+        )
+
+    flag_reads = asyncio.ensure_future(
+        asyncio.gather(*(flags_of(store_id, revisions) for store_id, revisions in by_store.items()))
+    )
+    started = [asyncio.ensure_future(entries_through(store, scope)) for store, scope in sources]
+    # Each reader's place among the application's stores, so the first that reads an
+    # entry is chosen whatever order they answer in.
+    place = {task: index for index, task in enumerate(started)}
+    store_reads = set(started)
+    try:
+        while store_reads and not all_found():
+            done, store_reads = await asyncio.wait(store_reads, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                identity, entries = task.result()
+                if identity is not None:
+                    readers.setdefault(identity, {})[place[task]] = entries
+        # Once every entry is found, a store still answering can tell nothing more.
+        flags_read = await flag_reads
+    finally:
+        # A read still waiting (past the bound, or no longer needed) is stopped and
+        # joined, so nothing of it outlives this read.
+        unfinished: set[asyncio.Future[Any]] = {*store_reads, flag_reads}
+        for task in unfinished:
+            task.cancel()
+        await asyncio.wait(unfinished)
+    read: list[KnowledgeReliedOnNow] = []
+    for (store_id, revisions), flags in zip(by_store.items(), flags_read, strict=True):
+        if isinstance(flags, Exception):
+            gaps["flags_unavailable"] = None
+            flags = {}
+        found = None if store_id is None else readers.get(store_id)
         for relied in revisions:
             ref = KnowledgeRevisionRef(entry_id=relied.entry_id, revision=relied.revision)
             state: KnowledgeRevisionState = "store_unavailable"
             current: int | None = None
             if found is not None:
-                entry, unread = None, False
-                for store, scope in found:
-                    try:
-                        candidate = await _reviewed_entry(store, scope, relied.entry_id)
-                    except (KeyError, PermissionError):
-                        # Gone, or out of this scope: another scope may still read it.
-                        continue
-                    except Exception as error:
-                        _LOG.warning("A waiting call's knowledge unread: %s", type(error).__name__)
-                        unread = True
-                        continue
-                    if isinstance(candidate, KnowledgeEntry):
-                        entry = candidate
-                        break
-                if entry is None and unread:
-                    gaps["store_unavailable"] = None
-                elif entry is None:
-                    state = "not_found"
-                else:
+                answers = [found[index].get(relied.entry_id) for index in sorted(found)]
+                entry = next((a for a in answers if isinstance(a, KnowledgeEntry)), None)
+                if entry is not None:
                     current = entry.revision
                     state = (
                         "retired"
@@ -412,6 +486,10 @@ async def knowledge_relied_on(
                         if entry.revision != relied.revision
                         else "current"
                     )
+                elif any(isinstance(answer, Exception) for answer in answers):
+                    gaps["store_unavailable"] = None
+                else:
+                    state = "not_found"
             else:
                 gaps["store_unavailable"] = None
             on_ref = flags.get(ref, [])

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from cayu._validation import (
     canonical_durable_json_bytes,
@@ -12,6 +13,10 @@ from cayu.connections._asker import session_run
 from cayu.environments.deferred import materialization_trigger
 from cayu.events import (
     Event,
+)
+from cayu.knowledge._approved_call_check import (
+    KNOWLEDGE_CHECK_INCOMPLETE_FIELD,
+    ApprovedCallCheck,
 )
 from cayu.runtime import _invocation_secrets as invocation_secrets
 from cayu.runtime import _tool_execution as tool_execution
@@ -37,6 +42,10 @@ from cayu.tools.base import (
     ToolResult,
 )
 
+#: Checks an approved call's knowledge before it runs:
+#: ``(session_id, approval_id, within_seconds)``.
+ApprovedCallCheckRunner = Callable[[str, str, float | None], Awaitable[ApprovedCallCheck]]
+
 
 class ToolInvocationDispatch:
     """One dispatch and its effect record, retained even if admission refuses it."""
@@ -56,8 +65,10 @@ class ToolInvocationDispatch:
         settle_workspace: Callable[[], Awaitable[tuple[Event, ...]]] | None,
         on_invoke: Callable[[], None] | None = None,
         run_time_left: Callable[[], float | None] | None = None,
+        approved_call_check: ApprovedCallCheckRunner | None = None,
     ) -> None:
         self._call = call
+        self._approved_call_check = approved_call_check
         self._on_invoke = on_invoke
         self._context = context
         self._secret_scope = secret_scope
@@ -71,6 +82,8 @@ class ToolInvocationDispatch:
         self._settle_workspace = settle_workspace
         self.effect: ToolEffectRecord | None = None
         self.events: list[Event] = []
+        #: Fields the call's terminal event carries from the checks before dispatch.
+        self.terminal_fields: dict[str, Any] = {}
 
     async def run(self) -> tool_execution.ToolExecutionOutcome:
         session = self._call.session
@@ -101,6 +114,26 @@ class ToolInvocationDispatch:
                 redactor=self._secret_scope.redactor,
             )
 
+        # After the call's hooks, before any authority check and effect intent: an approved
+        # call whose knowledge changed since it was approved ends here, unrun, with no
+        # effect begun and outside the tool's timer. The checks below still run after
+        # this read, so nothing it awaits sits between them and the tool. Only an
+        # approved call pays for the read.
+        if approval_id is not None and self._approved_call_check is not None:
+            # Bounded by the call's own time limit: the tool's timeout, within what the
+            # run's limit leaves. With neither, it isn't bounded.
+            limits = [
+                self._tool_timeout_seconds,
+                None if self._run_time_left is None else self._run_time_left(),
+            ]
+            within = min((limit for limit in limits if limit is not None), default=None)
+            check = await self._approved_call_check(session.id, approval_id, within)
+            if check.incomplete_because:
+                self.terminal_fields[KNOWLEDGE_CHECK_INCOMPLETE_FIELD] = list(
+                    check.incomplete_because
+                )
+            if check.withheld is not None:
+                return tool_execution.withheld_outcome(check.withheld)
         # Refuse missing/stale environment authority before consuming a
         # protected effect. The exact dispatch seam below still performs
         # main's independent freshness check after durable preparation.

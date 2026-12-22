@@ -268,6 +268,45 @@ and the dashboard's approval card has it under "Knowledge it rests on", read whe
 section is opened. In code, `cayu.knowledge.reliance.knowledge_relied_on(app,
 session_id, approval_id)` gives the same read.
 
+### When the knowledge changes after the approval
+
+Approving the call keeps, with the decision, the doubts that read found: each flag, newer
+revision (and the revision that replaced it), retired or missing entry, by store, entry
+and revision. When the approved call is dispatched, after its hooks and before its last
+authority checks, the Runtime reads the record again. A doubt the approval didn't cover
+(a flag raised, or a revision replaced, after the approval was read) stops the call
+before it runs. The call ends with an error result whose `structured` has
+`error: "knowledge_changed_since_approval"`, `executed: false` and the uncovered doubts
+under `knowledge_in_doubt`; no effect intent is begun for it, and hooks see the result
+but can't replace it. The run goes on: the model sees the error. If it proposes the call
+again, the usual approval policy decides whether that call waits for approval, and its
+card then shows the doubts.
+
+Only an uncovered doubt stops a call. When the answer may be incomplete (the record
+says so, a store or the notice store can't be read when the call runs, or the approval
+was given by a release that kept no doubts), the call runs and its `tool.call.completed`
+or `tool.call.failed` event names what was missing in `knowledge_check_incomplete` (a
+stopped call's event does too). A call whose approval kept no doubts runs, marked
+`coverage_unrecorded` and nothing else: nothing says who gave it or what they were
+shown. A call that didn't wait for approval, or rests on no record, costs no read.
+
+The reads take no longer than the call's own time limit allows (its tool timeout, within
+what the run's limit leaves) and, at the approval, than the deadline the continuation
+runs under (renewed when the approval settles, as for a top-level session that took a
+default deadline). Each store is read on its own, and its flags straight from the notice
+store, so a store that is slow or doesn't answer leaves only its own revisions unread,
+and the answer incomplete; what was read is kept, and once every entry is found the read
+doesn't wait for the rest.
+
+A person can approve a call without being allowed to see all the knowledge it rests on
+(their card says `withheld`). The approval still covers every doubt standing then, so a
+call can't be stopped over and over for one its approver can't see. The call's terminal
+event then has `knowledge_check_incomplete: ["withheld_from_approver"]` and no other
+reason, since the person may read that event. A doubt raised after such an approval
+stops the call like any other, but its error doesn't name the doubt: without
+`knowledge_in_doubt`, whenever the approver's access is limited. An approval given in
+code, with no caller, has nothing withheld.
+
 ## Notices
 
 A notice tells a person about something with no session to pause: the application's

@@ -2150,6 +2150,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         policies[event_type] = _policy(
             *tool_terminal,
             "abnormal_termination",
+            "knowledge_check_incomplete",
             "limit",
             "reason",
             "resolved_by",

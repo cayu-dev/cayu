@@ -145,7 +145,7 @@ from cayu.runtime._tool_invocation.context import (
     _workspace,
     _workspace_id,
 )
-from cayu.runtime._tool_invocation.dispatch import ToolInvocationDispatch
+from cayu.runtime._tool_invocation.dispatch import ApprovedCallCheckRunner, ToolInvocationDispatch
 from cayu.runtime._tool_invocation.evidence import InvocationEvidence, InvocationPublication
 from cayu.runtime._tool_invocation.hooks import (
     ToolInvocationHooks,
@@ -290,7 +290,10 @@ class ToolInvocation:
         knowledge_checks: KnowledgeCheckBinding | None = None,
         trusted_stand_ins: Callable[[str], frozenset[str]] = lambda _controller: frozenset(),
         fork_tool_call_limit: Callable[[Session], Awaitable[int | None]] | None = None,
+        approved_call_check: ApprovedCallCheckRunner | None = None,
     ) -> None:
+        # Checks an approved call's knowledge right before it runs (``ToolInvocationDispatch``).
+        self._approved_call_check = approved_call_check
         # The stand-in tools each enrolled controller trusts now, read at call time.
         self.trusted_stand_ins = trusted_stand_ins
         # The host's limit on a fork's real tool calls; its marks count only where it applies.
@@ -2223,6 +2226,7 @@ class ToolInvocation:
             settle_workspace=(
                 close_workspace_mutation_window if workspace_window_id is not None else None
             ),
+            approved_call_check=self._approved_call_check,
         )
         call_reads = None
         if tool_context.reported_knowledge_store() is not None:
@@ -2509,6 +2513,7 @@ class ToolInvocation:
                     **approved_marker,
                     **effective_arguments_payload,
                     **execution_outcome.terminal_payload_fields(),
+                    **dispatch.terminal_fields,
                     **workspace_capture_payload,
                     **identity_payload,
                 }
