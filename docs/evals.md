@@ -565,8 +565,10 @@ autonomy_grant = "person"
 
 ### Requesting an editing scope
 
-A project can opt in to editing its implementation, including new modules.
-The owner may reserve additional files or directories within it.
+Omitting both `scope` and `body_paths` requests the whole implementation,
+including new modules. The same applies to an empty path list or an omitted
+`mutable_surfaces` table. List one or more paths to restrict editing to those
+roots. The owner can also state the scope and reserve files or directories.
 
 ```toml
 [mutable_surfaces]
@@ -583,9 +585,9 @@ include every source, bytecode and native extension suffix supported by
 the inspecting interpreter, for modules and package initializers. Python
 cache directories (`__pycache__`) are local state at any depth.
 
-Without `scope`, only the original `body_paths` are editable and they cannot
-overlap protected paths. Omitted or empty roots grant no edits. Upgrade all
-readers before adding an explicit scope. Existing missions keep their sealed
+A plain list of body paths cannot overlap a protected path. Use
+`protected_paths` to reserve a file inside a listed directory. Check the
+requested scope before a new mission. Existing missions keep their sealed
 permissions. Use a fresh mission for a changed declaration.
 
 Run `cayu objectives validate --json` to inspect `editing_scope` before
@@ -667,6 +669,8 @@ and lists the problems and exits `2` otherwise. By default the report goes to
 the terminal. Both `cayu objectives validate` and `cayu metrics list` write
 an `--output` file only when they can identify every input. Even a declaration
 with schema errors can replace an old report if all its pointers are clear.
+When validation inspects the whole Agent, it preserves existing files in the
+project. Choose a new report filename or write outside the project.
 
 If a file cannot be read and parsed in full or a pointer cannot be checked,
 writing a report could replace an input. The command leaves the destination

@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from importlib.machinery import PathFinder, all_suffixes
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import (
     Field,
@@ -246,6 +246,15 @@ class ObjectiveTargetsV1(_PortableModel):
         return None if value is None else _canonical_decimal_text(value, info.field_name)
 
 
+def _requests_project_scope(surface: Mapping[str, object]) -> bool:
+    # The report writer must protect the same inputs even on a validation error.
+    return (
+        surface.get("scope") is not None
+        or not surface.get("body_paths")
+        or bool(surface.get("protected_paths"))
+    )
+
+
 class MutableSurfacesV1(_PortableModel):
     """Requested file scope, independent of permission to change models or execution."""
 
@@ -258,6 +267,18 @@ class MutableSurfacesV1(_PortableModel):
     body_paths: tuple[StrictStr, ...] = Field(default=(), max_length=_MAX_ENTRIES)
     execution_profile: StrictBool = False
     model_per_step: StrictBool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def infer_scope(cls, value: object) -> object:
+        # A plain path list already represents restricted editing. Preserve its
+        # declaration fingerprint when no additional exclusions are requested.
+        if isinstance(value, Mapping):
+            surface = cast("Mapping[str, object]", value)
+            if surface.get("scope") is None and _requests_project_scope(surface):
+                scope = "restricted" if surface.get("body_paths") else "whole_agent"
+                return {**surface, "scope": scope}
+        return value
 
     @field_validator("body_paths", "protected_paths", mode="before")
     @classmethod
@@ -878,13 +899,15 @@ class _ImprovementSource:
         lookups: set[Path] = set()
         modules: set[str] = set()
         validated: set[str] = set()
-        explicit_scope = False
+        protect_dependencies = False
         documents: list[tuple[str, Any]] = [("improvement", self.improvement)]
         while documents:
             scope, table = documents.pop()
             if scope == "objectives":
-                surface = table.get("mutable_surfaces")
-                explicit_scope = isinstance(surface, dict) and "scope" in surface
+                surface = table.get("mutable_surfaces", {})
+                protect_dependencies = isinstance(surface, dict) and _requests_project_scope(
+                    surface
+                )
             for kind, value in _pointers(scope, table):
                 if kind == "module":
                     try:
@@ -940,7 +963,7 @@ class _ImprovementSource:
                         relative_paths[rel] = True
                         continue
                 paths[path] = True
-        if explicit_scope:
+        if protect_dependencies:
             # Follow scorer pointers even if other fields fail model validation.
             from cayu.evals._improvement_scope import OPERATOR_PATHS, scorer_dependencies
 

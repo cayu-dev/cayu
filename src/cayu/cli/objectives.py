@@ -162,6 +162,14 @@ def run_declaration(args: argparse.Namespace, *, listing: bool) -> int:
                 raise _InexactInputs(
                     issues[0] if issues else "the project file could not be read and parsed"
                 )
+            # Whole-project validation enumerates even files outside named input
+            # trees. Keep existing entries intact, while allowing a new report.
+            if (
+                declaration is not None
+                and declaration.objectives.mutable_surfaces.scope == "whole_agent"
+                and os.path.lexists(Path(args.output))
+            ):
+                inputs.paths[declaration.root] = True
             message = _output_refusal(args.output, start, inputs)
         except Exception as exc:
             if project_not_directory:
@@ -247,8 +255,8 @@ def _report(
     if surface.scope:
         roots = "project" if surface.scope == "whole_agent" else ", ".join(surface.body_paths)
         report += (
-            f"Requested file scope {surface.scope} ({roots})\n"
-            f"Protected paths {', '.join(declaration.protected_paths)}\n"
+            f"Requested file scope {surface.scope} ({terminal_safe(roots)})\n"
+            f"Protected paths {terminal_safe(', '.join(declaration.protected_paths))}\n"
             "The host must authorize edits. File scope grants no model, execution profile, "
             "credential, spend or production access.\n"
         )

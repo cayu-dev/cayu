@@ -265,11 +265,11 @@ def test_objectives_validate_reports_a_project_ready_for_missions(tmp_path: Path
     assert "Ready for improvement missions on Cayu Cloud." in capsys.readouterr().out
 
 
-def test_explicit_scope_is_a_request_pending_host_authorization(tmp_path: Path, capsys) -> None:
+def test_default_scope_is_a_request_pending_host_authorization(tmp_path: Path, capsys) -> None:
     root = tmp_path / "project"
     shutil.copytree(_EXAMPLE, root)
     goals = root / "cayu-objectives.toml"
-    goals.write_text(goals.read_text().replace('body_paths = ["prompts"]', 'scope = "whole_agent"'))
+    goals.write_text(goals.read_text().replace('body_paths = ["prompts"]', ""))
     command = ["objectives", "validate", str(root)]
     assert main(command) == 0
     report = capsys.readouterr().out
@@ -283,6 +283,26 @@ def test_explicit_scope_is_a_request_pending_host_authorization(tmp_path: Path, 
     (root / "alias").hardlink_to(root / "evals/improvement.json")
     assert main(command) == 2
     assert "hard link at alias" in capsys.readouterr().out
+
+
+def test_whole_project_report_preserves_existing_files(tmp_path: Path, capsys) -> None:
+    root = tmp_path / "project"
+    shutil.copytree(_EXAMPLE, root)
+    goals = root / "cayu-objectives.toml"
+    goals.write_text(goals.read_text().replace('body_paths = ["prompts"]', ""))
+    existing = root / "notes.txt"
+    existing.write_text("Keep this file")
+    command = ["objectives", "validate", str(root), "--output"]
+    # The writer uses Path, so all three spellings open the same file.
+    for path in (str(existing), f"{existing}/", f"{existing}/."):
+        assert main([*command, path]) == 2
+        assert "must not overwrite" in capsys.readouterr().err
+        assert existing.read_text() == "Keep this file"
+    assert main([*command, str(root / "new-report.txt")]) == 0
+    outside = tmp_path / "report.txt"
+    outside.write_text("old")
+    assert main([*command, str(outside)]) == 0
+    assert "whole_agent" in outside.read_text()
 
 
 def test_scope_report_survives_an_unrelated_schema_error(tmp_path, capsys) -> None:

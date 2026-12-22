@@ -812,8 +812,9 @@ def test_unchanged_objective_target_bytes_and_project_identities(tmp_path: Path)
 
     simple = load_project_improvement(_EXAMPLE)
     scored = load_project_improvement(_scored_project(tmp_path))
+    # Without roots the minimal document requests whole-Agent editing. Listed roots stay restricted.
     assert project_objectives_fingerprint(project_objectives_from_toml(_MINIMAL)) == (
-        "sha256:51f1e8c2e0c7cd19a25d67b146971846f4ecd918f09f19475defcee429ce3afd"
+        "sha256:685d228bcc53138d3f43680331102198e1b19f7a91cbef00ef9d6d2de9cb8d1e"
     )
     assert (
         simple.objectives_fingerprint
@@ -867,7 +868,7 @@ def test_objectives_path_errors_keep_the_exact_message(tmp_path, monkeypatch):
         'scope = "restricted"',
         'scope = "whole_agent"\nbody_paths = ["prompts"]',
         'scope = "all"',
-        'protected_paths = ["prompts"]',
+        'scope = "restricted"\nprotected_paths = ["prompts"]',
         'scope = "whole_agent"\nprotected_paths = ["../other"]',
         'scope = "restricted"\nbody_paths = ["."]',
     ],
@@ -877,12 +878,15 @@ def test_ambiguous_or_unbounded_scope_is_invalid(surface: str) -> None:
         project_objectives_from_toml(_MINIMAL + "\n[mutable_surfaces]\n" + surface)
 
 
+@pytest.mark.parametrize("explicit", [False, True])
 @pytest.mark.parametrize("scope", ["whole_agent", "restricted"])
-def test_explicit_scope_reserves_the_scorer_import_graph_and_owner_exclusions(
-    tmp_path: Path, scope: str
+def test_scope_reserves_the_scorer_import_graph_and_owner_exclusions(
+    tmp_path: Path, scope: str, explicit: bool
 ) -> None:
     root = _scored_project(tmp_path)
-    surface = f'scope = "{scope}"\nprotected_paths = ["prompts/locked.md"]'
+    surface = 'protected_paths = ["prompts/locked.md"]'
+    if explicit:
+        surface += f'\nscope = "{scope}"'
     if scope == "restricted":
         surface += '\nbody_paths = ["prompts"]'
     _rewrite(root / "cayu-objectives.toml", 'body_paths = ["prompts"]', surface)
@@ -963,7 +967,30 @@ def test_validation_rejects_hard_links_across_the_boundary(tmp_path: Path, prote
     assert any(f"hard link at {protected}." in problem for problem in problems)
 
 
-def test_legacy_scope_keeps_its_restricted_fingerprint_and_permissions() -> None:
+@pytest.mark.parametrize(
+    "settings", ["", "[mutable_surfaces]", "[mutable_surfaces]\nbody_paths = []"]
+)
+def test_no_paths_requests_the_whole_project_without_other_permissions(settings: str) -> None:
+    objectives = project_objectives_from_toml(_MINIMAL + "\n" + settings)
+    surface = objectives.mutable_surfaces
+    assert surface.scope == "whole_agent"
+    assert not surface.execution_profile and not surface.model_per_step
+    explicit = project_objectives_from_toml(
+        _MINIMAL + '\n[mutable_surfaces]\nscope = "whole_agent"'
+    )
+    assert project_objectives_fingerprint(objectives) == project_objectives_fingerprint(explicit)
+
+
+def test_null_scope_round_trips_like_an_omitted_scope() -> None:
+    from cayu.evals.objectives import MutableSurfacesV1
+
+    for paths, expected in (((), "whole_agent"), (("prompts",), None)):
+        value = MutableSurfacesV1(scope=None, body_paths=paths)
+        assert value.scope == expected
+        assert MutableSurfacesV1.model_validate_json(value.model_dump_json()) == value
+
+
+def test_listed_paths_keep_the_restricted_fingerprint_and_permissions() -> None:
     declaration = load_project_improvement(_EXAMPLE)
     assert declaration.declaration_fingerprint == _EXAMPLE_DECLARATION_FINGERPRINT
     assert declaration.objectives.mutable_surfaces.scope is None

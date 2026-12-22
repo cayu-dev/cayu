@@ -685,7 +685,11 @@ def test_terminal_paths_and_invalid_list_shape(project, capsys):
         config.write_text(config.read_text().replace(name, name + "\\u001b\\u0007"))
     assert main(["objectives", "validate", str(project)]) == 0
     text = capsys.readouterr().out
-    assert text.count(r"\x1b\x07") == 2 and "\x1b" not in text
+    protected = next(line for line in text.splitlines() if line.startswith("Protected paths "))
+    for filename in ("goals.toml", "rules/metrics.toml"):
+        escaped = filename + r"\x1b\x07"
+        assert escaped in protected and text.count(escaped) == 2
+    assert "\x1b" not in text and "\x07" not in text
     with (project / "goals.toml\x1b\x07").open("a") as stream:
         stream.write('[mutable_surfaces]\nbody_paths=["rules"]\n')
     assert main(["metrics", "list", str(project), "--json"]) == 2
@@ -771,6 +775,8 @@ def test_path_newline_cannot_inject_a_status_line(project, capsys):
     assert main(["objectives", "validate", str(project)]) == 0
     text = capsys.readouterr().out
     assert r"goals\x0aINJECTED.toml" in text
+    assert "Protected paths " in text
+    assert "goals\nINJECTED.toml" not in text
 
 
 def test_end_of_document_and_oversized_numbers_keep_structured_diagnostics():
