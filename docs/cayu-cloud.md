@@ -563,6 +563,23 @@ A task the worker can't finish or hand back within the grace stays fenced; see
 [a deploy during a long task](project-workers.md#a-deploy-during-a-long-task).
 `cayu cloud service status` reports such tasks (below).
 
+### Handing a run over on a deploy
+
+`until_idle = true` under `[worker]` declares that the command runs what is due, prints
+its result and exits. Cloud then starts it only when there is work, as it does a
+`cayu worker NAME --until-idle` command without the key, and also stops its run once a
+later release serves and starts that release's worker right after. Without the key a
+`cayu worker NAME --until-idle` run finishes on its own release. `service restart`
+replaces a run the same way. A deploy doesn't wait for, or refuse on, a restartable task
+the run holds; it still does for any other. Declare it only when the worker's tasks can be
+stopped and run again ([what that asks of a
+task](../src/cayu/guides/lost-worker.md#hand-the-task-over-on-a-deploy)).
+
+`woken_only_by_cloud = true` declares that all of the worker's work reaches it through
+Cloud, so Cloud doesn't wake it every fifteen minutes when it can't read the Agent's
+schedule. It needs a worker that runs until idle. Both keys take only `true`, and
+`until_idle` can't be combined with `drain_seconds`.
+
 ### Draining the worker a deploy replaces
 
 A worker can instead keep running after a later release replaces it, for up to

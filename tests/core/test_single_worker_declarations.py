@@ -158,3 +158,37 @@ def test_a_declaration_written_by_a_later_release_is_read():
     )
     later = value.model_dump(mode="json") | {"new_field": 1}
     assert SingleWorkerDeclaration.model_validate(later) == value
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_store_keeps_the_latest_stop_of_each_tasks_worker(backend, tmp_path, request):
+    from cayu.tasks.worker_stops import TaskWorkerStop
+
+    def stop(task_id: str, worker_id: str) -> TaskWorkerStop:
+        return TaskWorkerStop(
+            task_id=task_id,
+            worker_id=worker_id,
+            claim_generation=1,
+            requested_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+
+    async def scenario():
+        store = _store(backend, tmp_path, request)
+        try:
+            await store.save_task_worker_stop(stop("stop-a", "one"))
+            await store.save_task_worker_stop(stop("stop-a", "two"))
+            await store.save_task_worker_stop(stop("stop-b", "one"))
+            kept = await store.load_task_worker_stops(["stop-a", "stop-b", "stop-c"])
+            assert {item.task_id: item.worker_id for item in kept} == {
+                "stop-a": "two",
+                "stop-b": "one",
+            }
+            for task_id in ("stop-a", "stop-b", "stop-c"):
+                await store.delete_task_worker_stop(task_id)
+            assert await store.load_task_worker_stops(["stop-a", "stop-b"]) == []
+        finally:
+            close = getattr(store, "close", None)
+            if close is not None:
+                await close()
+
+    asyncio.run(scenario())

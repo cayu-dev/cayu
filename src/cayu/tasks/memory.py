@@ -34,6 +34,7 @@ from cayu.tasks.continuation_claims import (
 )
 from cayu.tasks.series import TaskSeries, TaskSeriesReconciliation, TaskSeriesState
 from cayu.tasks.single_worker import SingleWorkerDeclaration
+from cayu.tasks.worker_stops import TaskWorkerStop
 
 if TYPE_CHECKING:
     from cayu.tasks.graphs import (
@@ -543,6 +544,7 @@ class InMemoryTaskStore(TaskStore):
     supports_task_retry_keys: ClassVar[bool] = True
     supports_task_series: ClassVar[bool] = True
     supports_single_worker_declarations: ClassVar[bool] = True
+    supports_task_worker_stops: ClassVar[bool] = True
     supports_task_event_execution: ClassVar[bool] = True
     supports_verified_work_contracts: ClassVar[bool] = True
     supports_completion_verifier_dispatches: ClassVar[bool] = True
@@ -572,6 +574,7 @@ class InMemoryTaskStore(TaskStore):
         self._task_retry_keys: dict[str, TaskRetryKeyState] = {}
         self._task_series: dict[str, TaskSeriesState] = {}
         self._single_workers: dict[str, SingleWorkerDeclaration] = {}
+        self._task_worker_stops: dict[str, TaskWorkerStop] = {}
         self._tasks: dict[str, Task] = {}
         self._retired_task_sessions: set[str] = set()
         self._task_groups: dict[str, TaskGroupSnapshot] = {}
@@ -5692,6 +5695,22 @@ class InMemoryTaskStore(TaskStore):
     async def list_single_worker_declarations(self) -> list[SingleWorkerDeclaration]:
         async with self._lock:
             return [self._single_workers[key] for key in sorted(self._single_workers)]
+
+    async def save_task_worker_stop(self, stop: TaskWorkerStop) -> None:
+        async with self._lock:
+            self._task_worker_stops[stop.task_id] = stop
+
+    async def delete_task_worker_stop(self, task_id: str) -> None:
+        async with self._lock:
+            self._task_worker_stops.pop(task_id, None)
+
+    async def load_task_worker_stops(self, task_ids: Sequence[str]) -> list[TaskWorkerStop]:
+        async with self._lock:
+            return [
+                self._task_worker_stops[task_id]
+                for task_id in dict.fromkeys(task_ids)
+                if task_id in self._task_worker_stops
+            ]
 
     def _publish_prepared_task_write_once(
         self, prepared: _PreparedMemoryTaskWrite, *, event_now: datetime | None = None

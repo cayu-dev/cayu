@@ -18,7 +18,7 @@ import tempfile
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TypeGuard, cast
 from urllib.parse import quote, unquote, urlsplit
 
@@ -169,6 +169,55 @@ def _drain_seconds(value: object) -> int | None:
     return _worker_seconds(value, name="drain_seconds", bounds=_WORKER_DRAIN_RANGE)
 
 
+def _worker_flag(value: object, *, name: str) -> bool:
+    # Cloud takes only `true`: leaving the key out is the other choice.
+    if value is not None and value is not True:
+        raise CloudApiError("manifest_invalid", f"Runtime worker {name} must be true, or left out.")
+    return value is True
+
+
+def _runs_until_idle(command: str) -> bool:
+    """Whether ``command`` is a `cayu worker` with `--until-idle`, as Cloud recognises it:
+    `cayu worker ...` or `python -m cayu worker ...` (any path to either), the flag, or an
+    unambiguous prefix of it, before any `--`."""
+
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    program = PurePosixPath(words[0]).name if words else ""
+    if program == "cayu" and words[1:2] == ["worker"]:
+        options = words[2:]
+    elif program.startswith("python") and words[1:4] == ["-m", "cayu", "worker"]:
+        options = words[4:]
+    else:
+        return False
+    options = options[: options.index("--")] if "--" in options else options
+    return any(
+        len(item) > 2 and item.startswith("--") and "--until-idle".startswith(item)
+        for item in options
+    )
+
+
+def _worker_until_idle(worker: CloudWorkerProcess) -> None:
+    """Cayu Cloud's own rules for the two declarations, so they fail before an upload."""
+
+    _worker_flag(worker.until_idle or None, name="until_idle")
+    _worker_flag(worker.woken_only_by_cloud or None, name="woken_only_by_cloud")
+    if worker.until_idle and worker.drain_seconds is not None:
+        raise CloudApiError(
+            "manifest_invalid",
+            "A worker that declares until_idle is stopped when a later Release replaces it, so "
+            "it can't also declare drain_seconds.",
+        )
+    if worker.woken_only_by_cloud and not (worker.until_idle or _runs_until_idle(worker.command)):
+        raise CloudApiError(
+            "manifest_invalid",
+            "woken_only_by_cloud applies only to a worker that runs until idle: declare "
+            "until_idle = true, or run `cayu worker NAME --until-idle`.",
+        )
+
+
 @dataclass(frozen=True)
 class CloudWorkerProcess(CloudProcess):
     # Seconds the platform waits after SIGTERM before it kills the worker; None: Cloud's 30.
@@ -176,6 +225,11 @@ class CloudWorkerProcess(CloudProcess):
     # Seconds the worker may keep finishing its tasks after a later Release replaces it, while
     # the new worker takes new ones; None: it is replaced at once.
     drain_seconds: int | None = None
+    # The command runs what is due and exits, whatever program it is, so Cloud starts it when
+    # there is work; and Cloud stops its run once a later Release serves, and starts that one's.
+    until_idle: bool = False
+    # All of the worker's work reaches it through what Cloud sees, so it needs no fallback wake.
+    woken_only_by_cloud: bool = False
 
 
 @dataclass(frozen=True)
@@ -712,6 +766,10 @@ class CloudProjectManifest:
                         **_process_resources(worker),
                         stop_grace_seconds=_stop_grace_seconds(worker.get("stop_grace_seconds")),
                         drain_seconds=_drain_seconds(worker.get("drain_seconds")),
+                        until_idle=_worker_flag(worker.get("until_idle"), name="until_idle"),
+                        woken_only_by_cloud=_worker_flag(
+                            worker.get("woken_only_by_cloud"), name="woken_only_by_cloud"
+                        ),
                     )
                 ),
                 schedules=tuple(
@@ -797,6 +855,7 @@ class CloudProjectManifest:
         if self.worker is not None:
             _stop_grace_seconds(self.worker.stop_grace_seconds)
             _drain_seconds(self.worker.drain_seconds)
+            _worker_until_idle(self.worker)
         if self.web is not None:
             _ready_path(self.web.ready_path)
             _ready_seconds(
@@ -966,6 +1025,8 @@ class CloudProjectManifest:
                         if self.worker.drain_seconds is None
                         else {"drain_seconds": self.worker.drain_seconds}
                     ),
+                    **({"until_idle": True} if self.worker.until_idle else {}),
+                    **({"woken_only_by_cloud": True} if self.worker.woken_only_by_cloud else {}),
                 }
             ),
         }

@@ -571,6 +571,7 @@ async def _invoke_worker(
     )
     from cayu.cli._worker_drain import drain_notice
     from cayu.runtime._process_workers import watch_supervisor
+    from cayu.tasks._process_stop import process_stop
     from cayu.tasks.until_idle import _worker_until_idle_requested
 
     stop = asyncio.Event()
@@ -645,7 +646,10 @@ async def _invoke_worker(
 
         def start_entrypoint() -> asyncio.Future[Any]:
             # The entrypoint's task copies this context when it is created.
-            with _worker_until_idle_requested() if until_idle else contextlib.nullcontext():
+            with (
+                _worker_until_idle_requested() if until_idle else contextlib.nullcontext(),
+                process_stop(signal_received),
+            ):
                 result = target(app, stop)
                 if not inspect.isawaitable(result):
                     raise WorkerError(f"Worker {name!r} target must return an awaitable.")

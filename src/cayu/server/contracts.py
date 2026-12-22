@@ -3758,6 +3758,13 @@ class ApiTaskListItem(ApiBaseModel):
     completed_at: str | None
     retry_series: ApiTaskRetrySeries | None
     schedule: ApiTaskScheduleState | None
+    restarts_after_stop: bool = Field(
+        default=False,
+        description=(
+            "Whether the task runs again, from the steps it saved, when the worker holding it "
+            "is stopped: it was created restartable and allows a restart after worker loss."
+        ),
+    )
 
 
 class ApiTaskIndex(ApiBaseModel):

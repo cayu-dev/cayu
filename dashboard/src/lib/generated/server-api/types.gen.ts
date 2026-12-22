@@ -3551,6 +3551,12 @@ export type ApiTaskDetail = {
      */
     prerequisite_task_ids: Array<string>;
     /**
+     * Restarts After Stop
+     *
+     * Whether the task runs again, from the steps it saved, when the worker holding it is stopped: it was created restartable and allows a restart after worker loss.
+     */
+    restarts_after_stop?: boolean;
+    /**
      * Result
      */
     result: {
@@ -3759,6 +3765,12 @@ export type ApiTaskListItem = {
      * Prerequisite Task Ids
      */
     prerequisite_task_ids: Array<string>;
+    /**
+     * Restarts After Stop
+     *
+     * Whether the task runs again, from the steps it saved, when the worker holding it is stopped: it was created restartable and allows a restart after worker loss.
+     */
+    restarts_after_stop?: boolean;
     retry_series: ApiTaskRetrySeries | null;
     schedule: ApiTaskScheduleState | null;
     /**

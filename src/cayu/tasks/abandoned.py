@@ -55,7 +55,9 @@ from cayu.tasks.restart import (
     DEFAULT_MAX_ABANDONED_RESTARTS,
     TaskRestartLimitReached,
     abandoned_restarts_used,
+    counted_restart,
     fenced_by_worker_loss,
+    planned_stop_evidence,
     restart_observed_abandoned_task,
     task_restart_limit,
 )
@@ -429,7 +431,8 @@ async def reconcile_abandoned_tasks(
     and evidence: it returns ``pending`` with ``restart_count`` one higher and a
     record in ``restart_history``. ``max_restarts`` caps restarts after worker
     loss for tasks that set no ``max_restarts`` of their own. A task past its
-    cap is settled as cancelled, with evidence id
+    cap is settled as cancelled (a restart whose worker had recorded that it was asked to
+    stop, by a deploy or a pause, uses none of the cap), with evidence id
     ``restart-limit-reached:<cap>:lease-expired-at:...`` recording why. Other
     tasks, and a restartable task whose cancellation someone asked for before
     its worker was lost, are cancelled as with ``"cancel"``.
@@ -488,15 +491,22 @@ async def _settle_abandoned(
     max_restarts: int,
     on_restart_limit_reached: RestartLimitHandler | None = None,
     evidence_for: Callable[[Task], str] | None = None,
+    planned: Callable[[Task], bool] | None = None,
 ) -> list[Task]:
     from cayu.tasks.worker import _reconcile_observed_abandoned_task_cancellation
+    from cayu.tasks.worker_stops import forget_task_worker_stop, tasks_of_stopped_workers
 
+    tasks = list(tasks)
+    stopped = await tasks_of_stopped_workers(task_store, tasks)
     settled: list[Task] = []
     for task in tasks:
         assert task.lease_expires_at is not None
         evidence_id = f"lease-expired-at:{task.lease_expires_at.isoformat()}"
         if evidence_for is not None:
             evidence_id = f"{evidence_for(task)}:{evidence_id}"
+        # Its worker, or the platform, said it was asked to stop: the loss is no sign of a bad
+        # handler, so a restart after it isn't counted.
+        asked = task.id in stopped or (planned is not None and planned(task))
         at_limit = False
         try:
             if (
@@ -511,10 +521,14 @@ async def _settle_abandoned(
                             task,
                             validator_id=validator_id,
                             validator_version=validator_version,
-                            evidence_id=evidence_id,
+                            evidence_id=planned_stop_evidence(evidence_id)
+                            if asked
+                            else evidence_id,
                             max_restarts=max_restarts,
                         )
                     )
+                    if task.id in stopped:
+                        await forget_task_worker_stop(task_store, task.id)
                     continue
                 except TaskRestartLimitReached as exc:
                     logger.warning(
@@ -542,6 +556,8 @@ async def _settle_abandoned(
             logger.info("Fenced task %s was not reconciled: %s", task.id, exc)
             continue
         settled.append(result)
+        if task.id in stopped:
+            await forget_task_worker_stop(task_store, task.id)
         if at_limit:
             await _notify_restart_limit(on_restart_limit_reached, result)
     return settled
@@ -659,15 +675,17 @@ class FencedTaskMonitor:
                     logger.warning(
                         "Restarted task %s (type %s): it was fenced after its worker stopped "
                         "renewing its lease, and worker %s is declared the only worker "
-                        "(reconcile_abandoned_after_s=%g). This is restart %d of %d after "
-                        "worker loss; the handler sees task.restart_count and "
-                        "task.status_payload['restart'].",
+                        "(reconcile_abandoned_after_s=%g). %s; the handler sees "
+                        "task.restart_count and task.status_payload['restart'].",
                         task.id,
                         task.type,
                         self._worker_id,
                         self._after_s,
-                        abandoned_restarts_used(task),
-                        task_restart_limit(task, self._max_restarts),
+                        "This is restart "
+                        f"{abandoned_restarts_used(task)} of "
+                        f"{task_restart_limit(task, self._max_restarts)} after worker loss"
+                        if counted_restart(task.restart_history[-1])
+                        else "Its worker was asked to stop, so this uses none of its restarts",
                     )
                     continue
                 logger.warning(
@@ -684,7 +702,7 @@ class FencedTaskMonitor:
         settled_keys = {
             (task.id, task.lease_expires_at) for task in fenced if task.id in settled_ids
         }
-        self._warn([task for task in fenced if task.id not in settled_ids])
+        await self._warn([task for task in fenced if task.id not in settled_ids])
         self._traversal_seen |= seen - settled_keys
         if next_offset is None:
             # A full pass over the scope ended: forget tasks it no longer found
@@ -751,12 +769,13 @@ class FencedTaskMonitor:
 
         return bool(self._unsettleable)
 
-    def _warn(self, fenced: list[Task]) -> None:
-        for task in fenced:
-            key = (task.id, task.lease_expires_at)
-            if key in self._reported:
-                continue
-            self._reported.add(key)
+    async def _warn(self, fenced: list[Task]) -> None:
+        from cayu.tasks.worker_stops import tasks_of_stopped_workers
+
+        new = [task for task in fenced if (task.id, task.lease_expires_at) not in self._reported]
+        stopped = await tasks_of_stopped_workers(self._task_store, new)
+        for task in new:
+            self._reported.add((task.id, task.lease_expires_at))
             assert task.lease_expires_at is not None
             logger.warning(
                 "Task %s (type %s) is fenced: worker %s stopped renewing its lease at %s "
@@ -767,10 +786,10 @@ class FencedTaskMonitor:
                 task.worker_id,
                 task.lease_expires_at.isoformat(),
                 task.status.value,
-                self._next_step(task),
+                self._next_step(task, stopped=task.id in stopped),
             )
 
-    def _next_step(self, task: Task) -> str:
+    def _next_step(self, task: Task, *, stopped: bool = False) -> str:
         if self._after_s is None or task.session_id is not None or task.retry_series is not None:
             settlement = abandoned_task_settlement(task)
             return settlement[0].upper() + settlement[1:]
@@ -793,6 +812,11 @@ class FencedTaskMonitor:
                 )
             used = abandoned_restarts_used(task)
             limit = task_restart_limit(task, self._max_restarts)
+            if stopped and limit > 0:
+                return (
+                    f"This worker will restart it {wait}; its worker was asked to stop, so this "
+                    "uses none of its restarts"
+                )
             if used < limit:
                 return (
                     f"This worker will restart it {wait} (restart {used + 1} of {limit} "

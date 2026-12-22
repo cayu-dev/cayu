@@ -177,6 +177,7 @@ from cayu.tasks.worker import run_task_worker
 pytestmark = pytest.mark.usefixtures("postgres_dsn")
 
 _TABLES = (
+    "cayu_task_worker_stops",
     "cayu_task_single_workers",
     "cayu_task_series",
     "cayu_task_retry_keys",

@@ -307,3 +307,48 @@ def test_only_the_worker_takes_a_drain():
         CloudProjectManifest.loads(
             _BASE + '[web]\ncommand = "web"\nport = 8000\ndrain_seconds = 600\n'
         )
+
+
+def test_a_worker_may_declare_that_it_runs_until_idle_and_only_cloud_wakes_it() -> None:
+    manifest = CloudProjectManifest.loads(
+        _BASE + _WORKER + "until_idle = true\nwoken_only_by_cloud = true\n"
+    )
+    worker = manifest.deployment_payload(repository="r", revision="a" * 40)["manifest"]["runtime"][
+        "worker"
+    ]
+    assert worker == {
+        "command": "cayu worker sync",
+        "until_idle": True,
+        "woken_only_by_cloud": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ("until_idle = false\n", "until_idle must be true, or left out"),
+        ("until_idle = 1\n", "until_idle must be true, or left out"),
+        ("until_idle = true\ndrain_seconds = 600\n", "can't also declare drain_seconds"),
+        ("woken_only_by_cloud = true\n", "applies only to a worker that runs until idle"),
+    ],
+)
+def test_the_until_idle_declarations_are_checked_as_cloud_checks_them(fields, message) -> None:
+    with pytest.raises(CloudApiError, match=message) as raised:
+        CloudProjectManifest.loads(_BASE + _WORKER + fields)
+    assert raised.value.category == "manifest_invalid"
+
+
+@pytest.mark.parametrize(
+    ("command", "runs"),
+    [
+        ("cayu worker sync --until-idle", True),
+        ("/app/.venv/bin/python -m cayu worker sync --until", True),
+        ("cayu worker sync -- --until-idle", False),
+        ("sh -c 'cayu worker sync --until-idle'", False),
+        ("cayu worker sync", False),
+    ],
+)
+def test_the_until_idle_flag_is_read_as_cloud_reads_it(command, runs) -> None:
+    from cayu.cli._cloud_project import _runs_until_idle
+
+    assert _runs_until_idle(command) is runs

@@ -53,6 +53,7 @@ from cayu.storage._single_worker_schema import SINGLE_WORKER_REVISION
 from cayu.storage._task_index_schema import TASK_INDEX_REVISION
 from cayu.storage._task_progress_schema import TASK_PROGRESS_REVISION
 from cayu.storage._task_series_schema import TASK_SERIES_REVISION
+from cayu.storage._task_worker_stop_schema import TASK_WORKER_STOP_REVISION
 from cayu.storage._tool_call_preauthorization_schema import TOOL_CALL_PREAUTHORIZATION_REVISION
 from cayu.storage._trace_event_schema import TRACE_EVENTS_REVISION
 from cayu.storage._usage_projection_schema import (
@@ -853,6 +854,15 @@ REVISIONS: tuple[Revision, ...] = (
     # require it.
     Revision(
         revision=SINGLE_WORKER_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_task_worker_stops keeps which held tasks' workers were asked to stop, so a restart
+    # after a deploy or a pause isn't counted as one after a crash. A table of its own: older
+    # binaries never read it and count every restart, as before. The floor stays at revision
+    # 161's. Task stores require it.
+    Revision(
+        revision=TASK_WORKER_STOP_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

@@ -33,6 +33,7 @@ from cayu.tasks.continuation_claims import (
 )
 from cayu.tasks.series import TaskSeries, TaskSeriesReconciliation, TaskSeriesState
 from cayu.tasks.single_worker import SingleWorkerDeclaration
+from cayu.tasks.worker_stops import TaskWorkerStop
 
 if TYPE_CHECKING:
     from cayu.tasks.groups import (
@@ -100,8 +101,8 @@ from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
 from cayu.storage._phase_timing import TimedStoreLock
-from cayu.storage._single_worker_schema import SINGLE_WORKER_REVISION
 from cayu.storage._sqlite_connection import _run_off_thread_with_connection_ownership
+from cayu.storage._task_worker_stop_schema import TASK_WORKER_STOP_REVISION
 from cayu.storage.targets import require_sqlite_store_allowed
 from cayu.tasks import _verified_work_policy as verified_work_support
 from cayu.tasks._cancellation import (
@@ -437,7 +438,7 @@ def _busy_concurrency_key_sql(prefix: Literal["", "busy."] = "") -> str:
     )
 
 
-_SQLITE_TASK_MIN_REQUIRED_REVISION = SINGLE_WORKER_REVISION
+_SQLITE_TASK_MIN_REQUIRED_REVISION = TASK_WORKER_STOP_REVISION
 _CONTINUATION_CANDIDATE_SAVEPOINT = "cayu_continuation_candidate"
 # Statuses whose unadmitted schedule the expiry sweep settles; the wakeup
 # observation must report exactly these.
@@ -595,6 +596,7 @@ class SQLiteTaskStore(TaskStore):
     supports_task_retry_keys: ClassVar[bool] = True
     supports_task_series: ClassVar[bool] = True
     supports_single_worker_declarations: ClassVar[bool] = True
+    supports_task_worker_stops: ClassVar[bool] = True
     supports_task_event_execution: ClassVar[bool] = True
     supports_verified_work_contracts: ClassVar[bool] = True
     supports_completion_verifier_dispatches: ClassVar[bool] = True
@@ -4155,6 +4157,31 @@ class SQLiteTaskStore(TaskStore):
                 "SELECT declaration_json FROM cayu_task_single_workers ORDER BY scope_key"
             ).fetchall()
             return [SingleWorkerDeclaration.model_validate_json(row[0]) for row in rows]
+
+    async def save_task_worker_stop(self, stop: TaskWorkerStop) -> None:
+        async with self._lock:
+            with self._verified_transaction_unlocked():
+                self._connection.execute(
+                    "INSERT INTO cayu_task_worker_stops (task_id, stop_json) VALUES (?, ?) "
+                    "ON CONFLICT (task_id) DO UPDATE SET stop_json = excluded.stop_json",
+                    (stop.task_id, stop.model_dump_json()),
+                )
+
+    async def delete_task_worker_stop(self, task_id: str) -> None:
+        async with self._lock:
+            with self._verified_transaction_unlocked():
+                self._connection.execute(
+                    "DELETE FROM cayu_task_worker_stops WHERE task_id = ?", (task_id,)
+                )
+
+    async def load_task_worker_stops(self, task_ids: Sequence[str]) -> list[TaskWorkerStop]:
+        async with self._lock:
+            rows = self._connection.execute(
+                "SELECT stop_json FROM cayu_task_worker_stops "
+                "WHERE task_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(task_ids)),),
+            ).fetchall()
+            return [TaskWorkerStop.model_validate_json(row[0]) for row in rows]
 
     def _record_schedule_transition_unlocked(
         self, prior: Task | None, current: Task, *, operation_id: str | None = None

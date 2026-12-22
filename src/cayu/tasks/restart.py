@@ -26,8 +26,16 @@ from cayu.tasks.terminalization import TaskTerminalizationConflict
 if TYPE_CHECKING:
     from cayu.tasks.store import TaskStore
 
-#: Restarts after worker loss a task may use when neither it nor the caller sets a cap.
+#: Restarts after worker loss a task may use when neither it nor the caller sets a cap. The
+#: cap stops a handler that kills its worker from running forever, so only losses that may be
+#: the handler's doing count (``counted_restart``). Two allow for one unrelated crash and one
+#: more try before the same handler is taken for the cause.
 DEFAULT_MAX_ABANDONED_RESTARTS = 2
+
+#: Begins the evidence of a restart whose worker was asked to stop (a deploy, a pause, a node
+#: going away) and was gone before it could hand the task back. Kept in the evidence id, which
+#: every release reads, rather than as a new kind of record, which an older one would refuse.
+PLANNED_STOP_EVIDENCE_PREFIX = "planned-stop:"
 
 
 class TaskRestartLimitReached(Exception):
@@ -88,10 +96,56 @@ def task_restart_limit(task: Task, default: int) -> int:
     return default if task.max_restarts is None else task.max_restarts
 
 
-def abandoned_restarts_used(task: Task) -> int:
-    """How many times ``task`` was restarted after worker loss."""
+def planned_stop_evidence(evidence_id: str) -> str:
+    """``evidence_id`` marked as following a stop someone asked for."""
 
-    return len(task.restart_history)
+    if evidence_id.startswith(PLANNED_STOP_EVIDENCE_PREFIX):
+        return evidence_id
+    return f"{PLANNED_STOP_EVIDENCE_PREFIX}{evidence_id}"
+
+
+def counted_restart(record: TaskRestartRecord) -> bool:
+    """Whether a restart counts toward the cap: not one after a stop someone asked for."""
+
+    return not record.evidence_id.startswith(PLANNED_STOP_EVIDENCE_PREFIX)
+
+
+def abandoned_restarts_used(task: Task) -> int:
+    """How many of the restarts after worker loss it may have ``task`` has used.
+
+    A restart whose worker was asked to stop is in ``restart_history`` too, but uses none.
+    """
+
+    return sum(1 for record in task.restart_history if counted_restart(record))
+
+
+def restarts_after_stop(task: Task) -> bool:
+    """Whether ``task`` runs again when the worker holding it is asked to stop.
+
+    The worker hands it back, or, if it can't in time, whoever settles the lost claim may
+    restart it: a stop uses none of the task's restarts, but a cap of 0 allows none. False for
+    a task attached to a session, which can be handed back but not restarted once its claim is
+    lost, and for one someone asked to cancel.
+    """
+
+    return (
+        task.restartable
+        and task.interrupted_handoff_id is None
+        and task.session_id is None
+        and (not _task_cancellation_requested(task) or fenced_by_worker_loss(task))
+        and task_restart_limit(task, DEFAULT_MAX_ABANDONED_RESTARTS) > 0
+    )
+
+
+def abandoned_restart_allowed(task: Task, *, default: int, planned: bool) -> bool:
+    """Whether ``task`` may restart after this loss of its worker.
+
+    One after a stop someone asked for (``planned``) always may, unless the task allows no
+    restart after worker loss at all (a cap of 0).
+    """
+
+    limit = task_restart_limit(task, default)
+    return limit > 0 if planned else abandoned_restarts_used(task) < limit
 
 
 #: Fence error codes that only the task worker or expired-claim reclamation
@@ -237,7 +291,8 @@ def _abandoned_restarted_task(
         raise TaskClaimLost("The abandoned worker's lease has not expired yet.")
     limit = task_restart_limit(task, request.max_restarts)
     used = abandoned_restarts_used(task)
-    if used >= limit:
+    planned = request.evidence_id.startswith(PLANNED_STOP_EVIDENCE_PREFIX)
+    if not abandoned_restart_allowed(task, default=request.max_restarts, planned=planned):
         raise TaskRestartLimitReached(task.id, restarts=used, max_restarts=limit)
     record = TaskRestartRecord(
         restarted_at=now,
@@ -305,7 +360,9 @@ async def restart_abandoned_task(
     appended to ``restart_history``, and ``status_payload["restart"]`` naming
     the previous worker, the validator and the evidence, so the next handler
     can tell it is a restart. ``max_restarts`` caps restarts after worker loss
-    when the task sets no ``max_restarts`` of its own; past it this raises
+    when the task sets no ``max_restarts`` of its own (a restart whose worker had recorded that
+    it was asked to stop uses none, and its record's evidence begins with ``planned-stop:``);
+    past it this raises
     :class:`TaskRestartLimitReached` and changes nothing, and the caller settles
     the task another way, for example with
     ``reconcile_abandoned_task_cancellation``. Restarts from
@@ -328,20 +385,28 @@ async def restart_abandoned_task(
     current = await task_store.load_task(task_id)
     if current is None:
         raise TaskTerminalizationConflict("Abandoned task restart lost its task.")
+    # Under the caller's evidence, or that evidence marked as following a recorded stop.
+    names = {evidence_id, planned_stop_evidence(evidence_id)}
     if any(
-        (record.validator_id, record.validator_version, record.evidence_id)
-        == (validator_id, validator_version, evidence_id)
+        (record.validator_id, record.validator_version) == (validator_id, validator_version)
+        and record.evidence_id in names
         for record in current.restart_history
     ):
         return current
-    return await restart_observed_abandoned_task(
+    from cayu.tasks.worker_stops import forget_task_worker_stop, tasks_of_stopped_workers
+
+    stopped = bool(await tasks_of_stopped_workers(task_store, (current,)))
+    restarted = await restart_observed_abandoned_task(
         task_store,
         current,
         validator_id=validator_id,
         validator_version=validator_version,
-        evidence_id=evidence_id,
+        evidence_id=planned_stop_evidence(evidence_id) if stopped else evidence_id,
         max_restarts=max_restarts,
     )
+    if stopped:
+        await forget_task_worker_stop(task_store, task_id)
+    return restarted
 
 
 async def restart_observed_abandoned_task(

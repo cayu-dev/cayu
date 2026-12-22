@@ -505,6 +505,7 @@ from cayu.tasks.records import (
     task_error_code,
     task_error_summary,
 )
+from cayu.tasks.restart import restarts_after_stop
 from cayu.tasks.scheduling import (
     TaskRescheduleRequest,
     TaskScheduleCancelRequest,
@@ -4096,6 +4097,7 @@ def _serialize_task_list_item(cayu_app: Any, task: Task) -> dict[str, Any]:
             None if task.retry_series is None else _serialize_task_retry_series(cayu_app, task)
         ),
         "schedule": None if task.schedule is None else _serialize_task_schedule(task.schedule),
+        "restarts_after_stop": restarts_after_stop(task),
     }
 
 

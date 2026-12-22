@@ -57,12 +57,12 @@ from cayu.tasks.queries import TaskOrder, TaskQuery, copy_task_query
 from cayu.tasks.records import Task, TaskStatus
 from cayu.tasks.restart import (
     DEFAULT_MAX_ABANDONED_RESTARTS,
-    abandoned_restarts_used,
+    abandoned_restart_allowed,
     fenced_by_worker_loss,
-    task_restart_limit,
 )
 from cayu.tasks.single_worker import SingleWorkerDeclaration
 from cayu.tasks.store import TaskStore
+from cayu.tasks.worker_stops import tasks_of_stopped_workers
 
 try:
     _FCNTL = importlib.import_module("fcntl")
@@ -316,6 +316,7 @@ async def reconcile_tasks_of_exited_workers(
     exited = _exit_evidence(record, accept_gone=accept_gone)
     if not exited:
         return []
+    asked = _asked_to_stop(record, accept_gone=accept_gone)
     selected = copy_task_query(query)
     if selected.fenced_after_worker_loss is False:
         raise ValueError("reconcile_tasks_of_exited_workers only considers fenced tasks.")
@@ -337,6 +338,7 @@ async def reconcile_tasks_of_exited_workers(
         max_restarts=max_restarts,
         on_restart_limit_reached=on_restart_limit_reached,
         evidence_for=lambda task: exited[_worker_digest(task.worker_id) or ""],
+        planned=lambda task: _worker_digest(task.worker_id) in asked,
     )
 
 
@@ -487,6 +489,7 @@ async def _fenced_listing(
 
     tasks = await _fenced_page(task_store)
     declarations = await _single_workers(task_store)
+    planned = await _planned_stops(task_store, tasks, record)
     restarts = _restarts(task_store)
     return {
         key: [
@@ -495,6 +498,7 @@ async def _fenced_listing(
                 None if record is None else worker_run_stopped(task, record),
                 declarations or (),
                 restarts=restarts,
+                planned=task.id in planned,
             )
             for task in tasks[:FENCED_TASKS_REPORT_MAX]
         ],
@@ -556,6 +560,16 @@ def _restarts(task_store: TaskStore) -> bool:
     return type(task_store).restart_abandoned_task is not TaskStore.restart_abandoned_task
 
 
+async def _planned_stops(
+    task_store: TaskStore, tasks: list[Task], record: WorkerExitRecord | None
+) -> frozenset[str]:
+    """The ids of ``tasks`` whose worker was asked to stop, as it or Cloud recorded."""
+
+    asked = frozenset() if record is None else _asked_to_stop(record, accept_gone=False)
+    recorded = {task.id for task in tasks if _worker_digest(task.worker_id) in asked}
+    return await tasks_of_stopped_workers(task_store, tasks) | recorded
+
+
 async def _single_workers(task_store: TaskStore) -> list[SingleWorkerDeclaration] | None:
     """What the declared single workers say of themselves; ``None`` when the store keeps none."""
 
@@ -593,6 +607,7 @@ def _report_item(
     declarations: Iterable[SingleWorkerDeclaration],
     *,
     restarts: bool,
+    planned: bool = False,
 ) -> dict[str, object]:
     settles_by, settles_at, settles_as = "person", None, None
     if task.session_id is not None and task.retry_series is None:
@@ -601,14 +616,14 @@ def _report_item(
         settles_by, settles_as = "session_recovery", "cancel"
     elif stopped and task.retry_series is None:
         settles_by = "cloud_exit_record"
-        settles_as = _settles_as(task, restarts, DEFAULT_MAX_ABANDONED_RESTARTS)
+        settles_as = _settles_as(task, restarts, DEFAULT_MAX_ABANDONED_RESTARTS, planned)
     else:
         waits = [(at, item) for item in declarations if (at := item.settles_at(task)) is not None]
         if waits:
             settles_at, declared = min(waits, key=lambda wait: wait[0])
             settles_by = "single_worker"
             settles_as = _settles_as(
-                task, restarts and declared.restart_abandoned, declared.max_restarts
+                task, restarts and declared.restart_abandoned, declared.max_restarts, planned
             )
     return {
         **_task_fields(task),
@@ -631,11 +646,11 @@ def _settled_item(task: Task) -> dict[str, object]:
     }
 
 
-def _settles_as(task: Task, restarts: bool, max_restarts: int) -> str:
+def _settles_as(task: Task, restarts: bool, max_restarts: int, planned: bool = False) -> str:
     # What `_settle_abandoned` does with it. A claim whose fence isn't recorded yet gets the
     # fence of a lost worker, which is not a request to cancel.
     lost = not has_cancellation_fence(task) or fenced_by_worker_loss(task)
-    left = abandoned_restarts_used(task) < task_restart_limit(task, max_restarts)
+    left = abandoned_restart_allowed(task, default=max_restarts, planned=planned)
     return "restart" if restarts and task.restartable and lost and left else "cancel"
 
 
@@ -652,6 +667,18 @@ def _exit_evidence(record: WorkerExitRecord, *, accept_gone: bool) -> dict[str, 
         for reference in entry.run_references():
             evidence.setdefault(_run_digest(reference), f"{said}:{when}")
     return evidence
+
+
+def _asked_to_stop(record: WorkerExitRecord, *, accept_gone: bool) -> frozenset[str]:
+    """The digests of the exited runs the platform had asked to stop: their loss says nothing
+    about the handler they held."""
+
+    return frozenset(
+        _run_digest(reference)
+        for entry in _exited_entries(record, accept_gone=accept_gone)
+        if entry.stop_requested_at is not None
+        for reference in entry.run_references()
+    )
 
 
 def _run_digest(reference: str) -> str:

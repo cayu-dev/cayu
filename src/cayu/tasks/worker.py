@@ -134,6 +134,7 @@ from cayu.tasks._execution_settlement import (
     has_task_execution_settlement_pending,
 )
 from cayu.tasks._group_maintenance import TaskGroupMaintenance
+from cayu.tasks._process_stop import process_stop_event, process_stopping
 from cayu.tasks._schedule_wakeup import next_schedule_wake_at, observe_schedule_wakeup
 from cayu.tasks._task_run_settlement import (
     UnstartedClaim,
@@ -215,6 +216,11 @@ from cayu.tasks.terminalization import (
     TaskTerminalKind,
 )
 from cayu.tasks.until_idle import _take_until_idle_state
+from cayu.tasks.worker_stops import (
+    TaskWorkerStop,
+    forget_task_worker_stop,
+    record_task_worker_stop,
+)
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -474,6 +480,11 @@ async def _reconcile_observed_abandoned_task_cancellation(
         evidence_sha256=evidence_sha256,
     )
     return (await task_store.reconcile_task_cancellation(request)).task
+
+
+class _TaskHandedBack(Exception):
+    """The worker process is stopping, so a restartable task's handler was stopped and its
+    claim settled: the task is back in the queue, or ended as its handler or someone left it."""
 
 
 class _TaskRetryElapsed(Exception):
@@ -2001,6 +2012,9 @@ async def _handle_with_heartbeat_owned(
                     event_dispatch_deadline=event_dispatch_deadline,
                     cancellation_grace_s=cancellation_grace_s,
                 )
+            except _TaskHandedBack:
+                ownership_settled = True
+                return
             except _TaskRetryElapsed as exc:
                 retry_elapsed = True
                 retry_elapsed_cancellation = exc.owner_cancellation
@@ -2628,6 +2642,25 @@ async def _await_task_handler(
             )
         )
     try:
+        if (
+            await _process_stop_came_first(task, handler_task, heartbeat_task)
+            # A limit that already fired owns the handler: it fails the task as it would.
+            and (time_limit is None or not time_limit.cancelled)
+        ):
+            if time_limit is not None:
+                # Its timer would cancel the handler's cleanup a second time.
+                time_limit._disarm_cancellation()
+            await _hand_back_at_process_stop(
+                task_store,
+                task,
+                worker_id,
+                handler_task,
+                heartbeat_task,
+                stop_heartbeat,
+                lease_authority=lease_authority,
+                lease_seconds=lease_seconds,
+            )
+            raise _TaskHandedBack
         completed, _pending = await asyncio.wait(
             (handler_task, heartbeat_task),
             return_when=asyncio.FIRST_COMPLETED,
@@ -3047,6 +3080,105 @@ def _heartbeat_during_quiescence(
             )
         )
     return heartbeat_task
+
+
+async def _process_stop_came_first(
+    task: Task,
+    handler_task: asyncio.Future[Any],
+    heartbeat_task: asyncio.Task[_TaskHeartbeatOutcome],
+) -> bool:
+    """Wait for the handler, the heartbeat or, for a task that can be handed back, the worker
+    process being asked to stop; whether that last one came first."""
+
+    stop = process_stop_event()
+    # The tasks `_restart_task_handler_after_shutdown` can requeue.
+    if stop is None or not task.restartable or task.interrupted_handoff_id is not None:
+        return False
+    stopping = asyncio.create_task(stop.wait())
+    try:
+        await asyncio.wait(
+            (handler_task, heartbeat_task, stopping), return_when=asyncio.FIRST_COMPLETED
+        )
+        return stopping.done() and not handler_task.done() and not heartbeat_task.done()
+    finally:
+        stopping.cancel()
+
+
+async def _hand_back_at_process_stop(
+    task_store: TaskStore,
+    task: Task,
+    worker_id: str,
+    handler_task: asyncio.Future[Any],
+    heartbeat_task: asyncio.Task[_TaskHeartbeatOutcome],
+    stop_heartbeat: asyncio.Event,
+    *,
+    lease_authority: _TaskLeaseAuthority,
+    lease_seconds: int,
+) -> None:
+    """Cancel a restartable task's handler and requeue the task, as the process is going.
+
+    Waiting for the handler instead would leave a long one running until the process is
+    killed, and its task claimed until the lease expires. The stop is recorded beside the
+    cancellation, so neither waits for the other: if the process is killed while the handler still
+    cleans up, whoever settles the task then knows the loss wasn't the handler's doing.
+    """
+
+    stop = TaskWorkerStop(
+        task_id=task.id,
+        worker_id=worker_id,
+        claim_generation=lease_authority.claim_generation,
+        requested_at=datetime.now(UTC),
+    )
+    recorded = asyncio.create_task(record_task_worker_stop(task_store, stop))
+    stopping = asyncio.CancelledError("The worker process is stopping.")
+    try:
+        await _restart_task_handler_after_shutdown(
+            task_store,
+            task,
+            worker_id,
+            handler_task,
+            heartbeat_task,
+            stop_heartbeat,
+            lease_authority=lease_authority,
+            lease_seconds=lease_seconds,
+            owner_cancellation=stopping,
+            handler_cancellation_delivered=False,
+        )
+    finally:
+        await asyncio.shield(recorded)
+    failure = stopping.__cause__
+    try:
+        current = await task_store.load_task(task.id)
+    except Exception as error:
+        failure, current = error, task
+    if (
+        current is not None
+        and current.status not in _TERMINAL_TASK_STATUSES
+        and stop.names(current)
+    ):
+        # The claim still stands, so the record stays to say why it was lost.
+        logger.warning(
+            "Task %s (type %s) wasn't handed back as its worker stops (%s); once its lease "
+            "expires it is settled as any lost claim.",
+            task.id,
+            task.type,
+            "its claim still stands" if failure is None else type(failure).__name__,
+        )
+        return
+    await forget_task_worker_stop(task_store, task.id)
+    if failure is not None:
+        logger.warning(
+            "The handler of task %s (type %s) failed while its worker stopped (%s).",
+            task.id,
+            task.type,
+            type(failure).__name__,
+        )
+    if current is not None and current.status is TaskStatus.PENDING:
+        logger.info(
+            "Handed task %s (type %s) back as its worker stops; the next worker runs it again.",
+            task.id,
+            task.type,
+        )
 
 
 async def _restart_task_handler_after_shutdown(
@@ -6688,7 +6820,8 @@ async def _settle_task_refused_by_shutdown(
 def _worker_should_stop(app: CayuApp, stop: asyncio.Event | None) -> bool:
     # A closing application refuses new runs, so claiming more work would only
     # take tasks away from the next worker.
-    return _is_stopped(stop) or app.lifecycle_state != "open"
+    # A process that is stopping would hand a claimed restartable task straight back.
+    return _is_stopped(stop) or process_stopping() or app.lifecycle_state != "open"
 
 
 async def _wait_or_stop(seconds: float, stop: asyncio.Event | None) -> bool:

@@ -258,10 +258,18 @@ async def repair(app, stop):
 """
 
 
-@pytest.mark.parametrize("termination", [signal.SIGTERM, signal.SIGKILL])
+@pytest.mark.parametrize(
+    ("topology", "termination"),
+    [
+        ("direct", signal.SIGTERM),
+        ("direct", signal.SIGKILL),
+        # A SIGTERM isn't a crash for a restartable job: its handler is cancelled and the job
+        # handed back (`test_worker_hand_back.py`).
+        ("requeued_handler", signal.SIGKILL),
+    ],
+)
 @pytest.mark.parametrize("environment_name", ["none", "registered"])
 @pytest.mark.parametrize("dispatch", ["model", "tool"])
-@pytest.mark.parametrize("topology", ["direct", "requeued_handler"])
 def test_worker_restart_recovers_retained_environment_and_handler_sessions(
     tmp_path, database_url, termination, environment_name, dispatch, topology
 ) -> None:
@@ -277,7 +285,7 @@ def test_multiple_replacement_processes_recover_an_inherited_model_run(tmp_path,
     _assert_worker_restart_recovers(
         tmp_path,
         database_url,
-        signal.SIGTERM,
+        signal.SIGKILL,
         "none",
         "model",
         "requeued_handler",

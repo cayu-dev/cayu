@@ -465,3 +465,159 @@ def test_a_kubernetes_run_tells_cloud_its_marker_and_pod_once(tmp_path: Path, ca
     start(httpx.ConnectError("down"))
     assert "ConnectError" in caplog.text
     assert "agent-token" not in caplog.text
+
+
+def test_a_stop_the_platform_asked_for_uses_none_of_the_tasks_restarts(tmp_path: Path) -> None:
+    from cayu.tasks.restart import abandoned_restarts_used
+
+    async def scenario() -> None:
+        clock = _Clock()
+        store = SQLiteTaskStore(tmp_path / "tasks.db", ownership_clock=clock)
+        await store.create_task(
+            TaskCreate(task_id="long", type="scan", restartable=True, max_restarts=1)
+        )
+
+        async def lose(run: str, *, stopped: bool) -> Task:
+            worker_id = worker_id_for_run("jobs", run)
+            claimed = await store.claim_task(
+                worker_id, TaskQuery(type="scan"), lease_seconds=LEASE_SECONDS
+            )
+            assert claimed is not None and claimed.lease_expires_at is not None
+            await store.mark_claimed_task_execution_started(
+                "long", worker_id, claimed.lease_expires_at
+            )
+            clock.value += timedelta(seconds=LEASE_SECONDS + 1)
+            await store.reclaim_expired(query=TaskQuery(type="scan"))
+            entry = WorkerExit(
+                run,
+                "stopped",
+                stopped_at=STOPPED_AT,
+                stop_requested_at=STOPPED_AT if stopped else None,
+            )
+            (settled,) = await reconcile_tasks_of_exited_workers(
+                store, _record(entry), settlement="restart"
+            )
+            return settled
+
+        for number in range(3):
+            task = await lose(f"deploy-{number}", stopped=True)
+            assert (task.status, abandoned_restarts_used(task)) == (TaskStatus.PENDING, 0)
+        task = await lose("crash", stopped=False)
+        assert (task.status, abandoned_restarts_used(task)) == (TaskStatus.PENDING, 1)
+        assert len(task.restart_history) == task.restart_count == 4
+        # A deploy still restarts it; the next crash is one too many.
+        task = await lose("deploy", stopped=True)
+        assert task.status is TaskStatus.PENDING
+        assert (await lose("crash-again", stopped=False)).status is TaskStatus.CANCELLED
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_task_that_allows_no_restart_gets_none_after_a_stop_either() -> None:
+    from cayu.tasks.restart import abandoned_restart_allowed, restarts_after_stop
+
+    def task(**fields) -> Task:
+        values = {
+            "id": "one",
+            "restart_history": (),
+            "interrupted_handoff_id": None,
+            "session_id": None,
+            "status": TaskStatus.CLAIMED,
+            "status_reason": None,
+            "status_payload": None,
+            "worker_id": "jobs-1",
+            "lease_expires_at": STOPPED_AT,
+        }
+        return Task.model_construct(**(values | fields))
+
+    assert restarts_after_stop(task(restartable=True, max_restarts=None))
+    assert not restarts_after_stop(task(restartable=True, max_restarts=0))
+    assert not restarts_after_stop(task(restartable=False, max_restarts=None))
+    # One attached to a session can't be restarted once its claim is lost, and one someone
+    # asked to cancel never is.
+    assert not restarts_after_stop(task(restartable=True, max_restarts=None, session_id="s"))
+    cancelled = {
+        "status_reason": "cancellation_requested",
+        "status_payload": {"error": {"code": "cancelled"}},
+    }
+    assert not restarts_after_stop(task(restartable=True, max_restarts=None, **cancelled))
+    none = task(restartable=True, max_restarts=0)
+    assert not abandoned_restart_allowed(none, default=2, planned=True)
+
+
+def test_the_single_task_restart_honours_a_recorded_stop_and_repeats(
+    tmp_path: Path, caplog
+) -> None:
+    from cayu.tasks.abandoned import FencedTaskMonitor, reconcile_abandoned_tasks
+    from cayu.tasks.restart import abandoned_restarts_used, restart_abandoned_task
+    from cayu.tasks.worker_stops import TaskWorkerStop
+
+    async def scenario() -> None:
+        clock = _Clock()
+        store = SQLiteTaskStore(tmp_path / "tasks.db", ownership_clock=clock)
+
+        async def lose(task_id: str, worker_id: str, *, stopped: bool) -> None:
+            claimed = await store.claim_task(
+                worker_id, TaskQuery(type="scan"), lease_seconds=LEASE_SECONDS
+            )
+            assert claimed is not None and claimed.id == task_id
+            assert claimed.lease_expires_at is not None
+            await store.mark_claimed_task_execution_started(
+                task_id, worker_id, claimed.lease_expires_at
+            )
+            if stopped:
+                await store.save_task_worker_stop(
+                    TaskWorkerStop(
+                        task_id=task_id,
+                        worker_id=worker_id,
+                        claim_generation=claimed.claim_generation,
+                        requested_at=clock.value,
+                    )
+                )
+            clock.value += timedelta(seconds=LEASE_SECONDS + 1)
+            await store.reclaim_expired(query=TaskQuery(type="scan"))
+
+        async def restart(evidence_id: str) -> Task:
+            return await restart_abandoned_task(
+                store,
+                "long",
+                validator_id="service.exits",
+                validator_version="1",
+                evidence_id=evidence_id,
+            )
+
+        await store.create_task(
+            TaskCreate(task_id="long", type="scan", restartable=True, max_restarts=1)
+        )
+        await lose("long", "one", stopped=False)
+        assert abandoned_restarts_used(await restart("process-exit:1")) == 1
+        # Its one counted restart is used, and its worker was asked to stop.
+        await lose("long", "two", stopped=True)
+        monitor = FencedTaskMonitor(
+            store,
+            worker_id="three",
+            query=None,
+            reconcile_abandoned_after_s=3600,
+            settlement="restart",
+        )
+        await monitor.scan()
+        assert "uses none of its restarts" in caplog.text
+        restarted = await restart("process-exit:2")
+        assert (restarted.status, abandoned_restarts_used(restarted)) == (TaskStatus.PENDING, 1)
+        assert restarted.restart_history[-1].evidence_id == "planned-stop:process-exit:2"
+        assert await store.load_task_worker_stops(["long"]) == []
+        # The same evidence again changes nothing.
+        assert await restart("process-exit:2") == restarted
+
+        # Cancelling says what it always said.
+        await lose("long", "three", stopped=True)
+        (cancelled,) = await reconcile_abandoned_tasks(
+            store, live_worker_ids=(), validator_id="service.exits", validator_version="1"
+        )
+        assert cancelled.status_payload is not None
+        reconciliation = cancelled.status_payload["cancellation_reconciliation"]
+        assert reconciliation["evidence"]["evidence_id"].startswith("lease-expired-at:")
+        await store.close()
+
+    asyncio.run(scenario())

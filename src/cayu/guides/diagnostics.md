@@ -254,6 +254,16 @@ by name, without importing them, and follows an entrypoint bound under another
 name (`run = run_timers`, or imported from another module of the project) to
 its definition.
 
+## worker-hand-over-loses-tasks
+
+`WORKER_HAND_OVER_LOSES_TASKS` is a `cayu check --deploy` warning: `cayu-cloud.toml`
+declares `[worker] until_idle = true`, so Cayu Cloud stops the worker's run when a later
+Release serves and starts that Release's worker, and at least one task type registered
+with `register_task_type` isn't created restartable. A task of that type that the run
+holds is fenced, not run again. Give the type `creation=TaskCreationDefaults(restartable=True)`
+and make its handler safe to run again ([a lost worker](lost-worker.md)), or leave
+`until_idle` out: a `cayu worker NAME --until-idle` run then finishes on its own release.
+
 ## worker-until-idle-unverified
 
 `WORKER_UNTIL_IDLE_UNVERIFIED` is `cayu check --deploy` information: the

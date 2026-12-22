@@ -632,6 +632,7 @@ def task_projection(task: Task, *, detail: bool = False) -> dict[str, Any]:
     """A local task in the server's public task shape (list row, or detail)."""
 
     from cayu.tasks.records import task_error_code, task_error_summary
+    from cayu.tasks.restart import restarts_after_stop
 
     row: dict[str, Any] = {
         "id": task.id,
@@ -657,6 +658,7 @@ def task_projection(task: Task, *, detail: bool = False) -> dict[str, Any]:
         "completed_at": _iso(task.completed_at),
         "retry_series": None if task.retry_series is None else _retry_series(task),
         "schedule": None if task.schedule is None else _schedule(task),
+        "restarts_after_stop": restarts_after_stop(task),
     }
     if detail:
         row.update(

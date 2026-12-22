@@ -137,6 +137,14 @@ recovery, apart from reconciling sessions whose worker is provably gone
 
 ## A deploy during a long task
 
+A restartable task (`TaskCreate(restartable=True)`) goes back to the queue. As soon
+as `cayu worker` gets SIGTERM or SIGINT it cancels the task's handler, waits for its
+cleanup within the grace, and returns the task to `pending`; the next worker runs it
+again, from [the steps it saved](../src/cayu/guides/lost-worker.md). This uses none of
+its restarts after worker loss. If the handler's cleanup outlasts the grace, the claim is
+lost, but the worker has recorded that it was asked to stop, so the restart that follows
+uses none of them either.
+
 Stopping a worker while a non-restartable task is running leaves that task
 fenced. `cayu worker` waits `--shutdown-grace-seconds` (30 by default, the
 same as ECS and Kubernetes) for the handler to return. When the grace runs out
@@ -146,8 +154,7 @@ is reconciled, because Cayu can't prove the old handler stopped. The next
 worker that looks for expired claims, which it does every 60 seconds even while
 its handler is busy, records that fence if the old worker couldn't and logs a
 warning naming the task. `cayu inspect --fenced-tasks` lists every such task
-from the moment its lease expires. Restartable tasks are requeued only when
-their handler stops within the grace. On Cayu Cloud,
+from the moment its lease expires. On Cayu Cloud,
 `[worker] stop_grace_seconds` gives the worker up to 120 seconds and raises
 `--shutdown-grace-seconds` to match
 ([how the worker stops](cayu-cloud.md#how-the-worker-stops)), and

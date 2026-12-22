@@ -7047,6 +7047,12 @@
             "title": "Prerequisite Task Ids",
             "type": "array"
           },
+          "restarts_after_stop": {
+            "default": false,
+            "description": "Whether the task runs again, from the steps it saved, when the worker holding it is stopped: it was created restartable and allows a restart after worker loss.",
+            "title": "Restarts After Stop",
+            "type": "boolean"
+          },
           "result": {
             "anyOf": [
               {
@@ -7511,6 +7517,12 @@
             },
             "title": "Prerequisite Task Ids",
             "type": "array"
+          },
+          "restarts_after_stop": {
+            "default": false,
+            "description": "Whether the task runs again, from the steps it saved, when the worker holding it is stopped: it was created restartable and allows a restart after worker loss.",
+            "title": "Restarts After Stop",
+            "type": "boolean"
           },
           "retry_series": {
             "anyOf": [

@@ -593,8 +593,10 @@ next worker claims the same task ID and input with an incremented
 the next handler must create a fresh session, using the default `RunRequest`
 session ID or an ID that includes `restart_count`. Restartable tasks attach only
 through an exact worker claim, so an old session cannot start them without one.
-Connect SIGTERM to cancellation of the worker coroutine in your service.
-Setting the worker's `stop` event continues to drain active handlers normally.
+`cayu worker` does this for you on SIGTERM and SIGINT, for restartable tasks only: other
+handlers keep the whole grace. In a service of your own, connect SIGTERM to cancellation
+of the worker coroutine. Setting the worker's `stop` event alone continues to drain
+active handlers normally, as a worker that Cayu Cloud keeps past a deploy does.
 
 An operator cancellation always wins over shutdown requeueing. Lost ownership
 also prevents a restart. Non-restartable tasks keep their existing cancellation

@@ -91,6 +91,10 @@ from cayu.storage._task_progress_schema import POSTGRES_TASK_PROGRESS_DDL, TASK_
 from cayu.storage._task_scheduling_schema import POSTGRES_SCHEDULING_DDL
 from cayu.storage._task_series_schema import POSTGRES_TASK_SERIES_DDL, TASK_SERIES_REVISION
 from cayu.storage._task_step_schema import POSTGRES_TASK_STEP_DDL
+from cayu.storage._task_worker_stop_schema import (
+    POSTGRES_TASK_WORKER_STOP_DDL,
+    TASK_WORKER_STOP_REVISION,
+)
 from cayu.storage._tool_call_preauthorization_schema import (
     POSTGRES_TOOL_CALL_PREAUTHORIZATION_DDL,
     TOOL_CALL_PREAUTHORIZATION_REVISION,
@@ -1117,6 +1121,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     HOSTED_SEARCH_BILLING_REVISION: POSTGRES_HOSTED_SEARCH_BILLING_DDL,
     # What a declared single worker says of itself, one row per claim scope.
     SINGLE_WORKER_REVISION: POSTGRES_SINGLE_WORKER_DDL,
+    # Which held tasks' workers were asked to stop, one row per task.
+    TASK_WORKER_STOP_REVISION: POSTGRES_TASK_WORKER_STOP_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

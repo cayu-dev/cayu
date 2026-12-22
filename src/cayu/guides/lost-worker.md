@@ -47,9 +47,11 @@ a managed schedule (it needs an explicit `task_id`), so retry a failed scheduled
 task by creating a new one with its own ID. A retry series (`retry_policy`), a graph, a parent, a work contract or a
 session still can't be restartable.
 
-A restartable task is already requeued when the worker shuts down cleanly and
-the handler stops within the shutdown grace. A crash, an OOM kill or a handler
-that runs past the grace leaves the task fenced instead. To requeue it, tell the
+A restartable task is already requeued when its worker is asked to stop: on SIGTERM,
+`cayu worker` cancels the handler at once and returns the task to the queue when the
+handler's cleanup is done. So let `asyncio.CancelledError` through, and join
+subprocesses in a `finally`. A crash, an OOM kill or a cleanup that runs past the
+shutdown grace leaves the task fenced instead. To requeue it, tell the
 worker that it is the only worker, so a task held by another worker id whose
 lease expired has no live owner:
 
@@ -173,7 +175,10 @@ otherwise the caller's `max_restarts` (or
 next loss cancels the task with evidence `restart-limit-reached:...`, and its
 restart history stays on the cancelled task (`restart_abandoned_task` raises
 `TaskRestartLimitReached` instead). A clean shutdown requeue still raises
-`restart_count` but doesn't count toward the cap. Tasks that aren't restartable,
+`restart_count` but doesn't count toward the cap. Neither does a restart whose worker
+was asked to stop (a deploy, a pause) and was gone before it could hand the task back:
+the worker or Cayu Cloud recorded the stop, and the restart's evidence begins with
+`planned-stop:`. A task with `max_restarts=0` isn't restarted after a lost claim at all. Tasks that aren't restartable,
 session-attached tasks and retry series keep the cancellation settlement, and a
 task someone asked to cancel is never restarted.
 `cayu.tasks.abandoned.abandoned_task_settlement(task)` says why a task can't be
@@ -182,6 +187,27 @@ restarted.
 The handler can tell a restart from a first run by `task.restart_count`. It
 doesn't have to: with the next two parts, a rerun from the top skips the work
 that finished.
+
+## Hand the task over on a deploy
+
+On Cayu Cloud a worker run with `--until-idle` finishes on the release it started from,
+so a fix you deploy waits for its long task to end. To have a deploy stop the run and the
+new release's worker carry on, declare it in `cayu-cloud.toml`:
+
+```toml
+[worker]
+command = "cayu worker jobs --until-idle"
+until_idle = true
+stop_grace_seconds = 60 # optional: how long a handler's cleanup may take
+```
+
+Once the new release serves, Cloud sends the run SIGTERM and starts the new release's
+worker right after it is gone. Only declare it when every task the worker holds can take
+that: created `restartable=True`, each step saved as it finishes, and every outside
+effect safe to repeat or claimed with `act_once` (below). The new release must also read
+what the old one saved, so give a step a new name when its result changes shape.
+`cayu check --deploy` warns about declared task types that aren't restartable, and the
+deploy doesn't wait for the tasks it hands over.
 
 ## Reuse finished sessions with `run_once`
 
