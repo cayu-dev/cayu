@@ -157,7 +157,6 @@ def test_rendered_capability_owners_are_formatted(preset):
     (
         ("agent", None, ()),
         ("service", None, ()),
-        ("long-running", None, ()),
         ("b2b", None, ()),
         ("coding", None, ()),
         ("coding", "docker", ()),
@@ -464,10 +463,9 @@ def test_cli_reports_live_task_store_drift(tmp_path, capsys, monkeypatch, comman
     )
 
 
-@pytest.mark.parametrize("preset", ("agent", "long-running"))
 @pytest.mark.parametrize("ceiling", (None, (), ("ask_user",)))
-def test_generated_app_static_exposure_respects_run_ceiling(tmp_path, capsys, preset, ceiling):
-    assert main(["new", "profile", "--dir", str(tmp_path), "--preset", preset]) == 0
+def test_generated_app_static_exposure_respects_run_ceiling(tmp_path, capsys, ceiling):
+    assert main(["new", "profile", "--dir", str(tmp_path)]) == 0
     capsys.readouterr()
     project = tmp_path / "profile"
     with project_context(project):

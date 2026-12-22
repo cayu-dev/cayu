@@ -111,7 +111,7 @@ def test_organizations_need_the_web_app() -> None:
     assert "members sign in to the web app" in str(excinfo.value)
 
 
-@pytest.mark.parametrize("preset", ["coding", "long-running", "service"])
+@pytest.mark.parametrize("preset", ["coding", "service"])
 def test_only_the_agent_and_b2b_presets_have_organizations(preset: str) -> None:
     with pytest.raises(ScaffoldPlanError) as excinfo:
         _plan(preset, with_capabilities=("organizations",))

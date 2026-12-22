@@ -1109,7 +1109,13 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
 
     assert main(["guide", "long-running"]) == 0
     guide = capsys.readouterr().out
-    snippets = re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
+    # The blocks named after a file go into a generated project, where
+    # test_long_running_guide_project.py runs them.
+    snippets = [
+        snippet
+        for snippet in re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
+        if not re.match(r"# [a-z_/]+\.py\n", snippet)
+    ]
     assert len(snippets) == 14
     namespace: dict[str, Any] = {}
     for snippet in snippets:

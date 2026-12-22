@@ -78,7 +78,7 @@ _GUIDES = {
     ),
     "long-running": (
         "long-running.md",
-        "Approvals, outside replies, timers, spend caps and restart tests on one page.",
+        "Approvals, outside replies, timers, spend caps and restart tests, with files to add them.",
     ),
     "knowledge-upkeep": (
         "knowledge-upkeep.md",

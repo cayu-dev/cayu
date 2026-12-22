@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from cayu.cli.scaffold_check import (
     check_declared_scaffold,
     check_declared_scaffold_source,
 )
+from cayu.cli.scaffold_plan import REMOVED_PRESET_STEP
 from cayu.runtime.checks import DiagnosticSeverity, ProjectDiagnostic
 from cayu.runtime.manifest import RegistrationProvenance
 
@@ -1851,7 +1853,7 @@ def test_a_cayu_run_or_taken_from_source_is_not_told_to_update(
 
     (finding,) = check_declared_scaffold_source(project)
 
-    assert finding.code == "SCAFFOLD_CONTRACT_INVALID"
+    assert finding.code == "SCAFFOLD_PRESET_UNKNOWN"
     assert "newer Cayu wrote it" not in finding.hint
 
 
@@ -1868,7 +1870,7 @@ def test_a_cayu_run_or_taken_from_source_is_not_told_to_update(
         "not-cayu==99.0.0",
     ),
 )
-def test_an_unknown_name_without_a_newer_requirement_stays_invalid(
+def test_an_unknown_preset_without_a_newer_requirement_is_reported(
     _generated_template: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1880,11 +1882,95 @@ def test_an_unknown_name_without_a_newer_requirement_stays_invalid(
 
     (finding,) = check_declared_scaffold_source(project)
 
-    assert finding.code == "SCAFFOLD_CONTRACT_INVALID"
+    assert finding.code == "SCAFFOLD_PRESET_UNKNOWN"
     assert finding.parameters == {"reason": "unknown_preset"}
     assert f"cayu {package_version()} doesn't know (unknown_preset)" in finding.message
     assert "newer Cayu" in finding.message
     assert finding.hint.startswith("If a newer Cayu wrote it: To update, run `uv tool upgrade")
+
+
+def test_a_project_whose_preset_was_removed_is_told_the_line_to_change(tmp_path: Path) -> None:
+    # The capabilities the removed long-running preset recorded: fewer than agent's defaults.
+    project = tmp_path / "project"
+    command = ["new", "project", "--without", "artifacts,knowledge,memory"]
+    assert main([*command, "--dir", str(tmp_path)]) == 0
+    _replace_in_pyproject(project, 'preset = "agent"', 'preset = "long-running"')
+
+    (finding,) = check_declared_scaffold_source(project)
+
+    assert finding.code == "SCAFFOLD_PRESET_UNKNOWN"
+    assert "unknown preset 'long-running'; choose one of: agent, service, coding, b2b" in (
+        finding.message
+    )
+    assert REMOVED_PRESET_STEP in finding.hint
+
+    # The step it gives, with nothing else changed.
+    _replace_in_pyproject(project, 'preset = "long-running"', 'preset = "agent"')
+    assert check_declared_scaffold_source(project) == ()
+
+
+@pytest.mark.parametrize("preset", ("long-running", "agnet"))
+def test_an_unknown_preset_fails_check_and_leaves_inspect_and_doctor_working(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    preset: str,
+) -> None:
+    project = tmp_path / "project"
+    command = ["new", "project", "--without", "artifacts,knowledge,memory"]
+    assert main([*command, "--dir", str(tmp_path)]) == 0
+    monkeypatch.chdir(project)
+    capsys.readouterr()
+    assert main(["inspect", "--json"]) == 0
+    before = json.loads(capsys.readouterr().out)
+    before.pop("diagnostics", None)
+    assert main(["inspect", "--table"]) == 0
+    before_text = capsys.readouterr().out
+    _replace_in_pyproject(project, 'preset = "agent"', f'preset = "{preset}"')
+
+    # The application is loaded and checked; only the preset is wrong.
+    assert main(["check", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    [finding] = [item for item in report["diagnostics"] if item["severity"] == "error"]
+    assert finding["code"] == "SCAFFOLD_PRESET_UNKNOWN"
+    assert REMOVED_PRESET_STEP in finding["hint"]
+    assert report["manifest_fingerprint"] != "unavailable"
+
+    assert main(["inspect", "--json"]) == 0
+    after = json.loads(capsys.readouterr().out)
+    assert "SCAFFOLD_PRESET_UNKNOWN" in {item["code"] for item in after.pop("diagnostics")}
+    assert after == before
+    assert main(["inspect", "--table"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == before_text
+    assert "SCAFFOLD_PRESET_UNKNOWN" in captured.err and REMOVED_PRESET_STEP in captured.err
+
+    bundle = tmp_path / "bundle.zip"
+    main(["doctor", "--bundle", str(bundle)])
+    with zipfile.ZipFile(bundle) as archive:
+        collected = json.loads(archive.read("report.json"))
+    assert collected["outcome"] == "partial"  # As with a known preset.
+    by_name = {item["name"]: item for item in collected["collectors"]}
+    assert by_name["manifest"]["disposition"] == "collected"
+    assert "SCAFFOLD_PRESET_UNKNOWN" in json.dumps(by_name["check"])
+
+
+def test_an_unknown_preset_keeps_the_import_safety_check(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    assert main(["new", "project", "--dir", str(tmp_path)]) == 0
+    _replace_in_pyproject(project, 'preset = "agent"', 'preset = "long-running"')
+    with (project / "tools" / "registration.py").open("a", encoding="utf-8") as module:
+        module.write('\nopen("imported", "w").close()\n')
+    monkeypatch.chdir(project)
+    capsys.readouterr()
+
+    assert main(["check", "--json"]) == 1
+
+    codes = {item["code"] for item in json.loads(capsys.readouterr().out)["diagnostics"]}
+    assert {"SCAFFOLD_PRESET_UNKNOWN", "SCAFFOLD_IMPORT_SIDE_EFFECT"} <= codes
+    assert not (project / "imported").exists()
 
 
 @pytest.mark.parametrize(

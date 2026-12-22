@@ -298,7 +298,7 @@ def test_check_deploy_fails_on_the_cloud_worker_command(
     assert all(item["code"] != "WORKER_SINGLE_PROCESS_REQUIRED" for item in report["diagnostics"])
 
 
-# Answers --until-idle through a helper of its module, as the long-running preset does.
+# Answers --until-idle through a helper of its module, as `cayu guide long-running` does.
 _UNTIL_IDLE_WORKER = """\
 from cayu import AgentSpec, CayuApp
 from cayu.evals import ScriptedModelProvider
@@ -393,8 +393,7 @@ def test_an_entrypoint_found_only_by_another_name_does_not_count_as_supporting(
     assert until_idle_fit(tmp_path, None, "workers:run_polling") == "unsupported"
 
 
-# Answers --until-idle, but its sweep creates the timers of the pauses it finds, as the
-# long-running preset's worker did before pauses created their own.
+# Answers --until-idle, but its sweep creates the timers of the pauses it finds.
 _SWEEPING_WORKER = (
     _UNTIL_IDLE_WORKER.replace("from cayu.tasks import ", "from cayu.tasks import TaskCreate, ")
     .replace(

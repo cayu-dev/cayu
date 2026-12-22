@@ -36,6 +36,10 @@ def _violation_action(decision: ToolPolicyDecision) -> str:
     )
 
 
+def _expiry_text(seconds: float) -> str:
+    return f"An unanswered approval expires after {seconds:g} seconds and denies the call."
+
+
 def _decision_text(decision: ToolPolicyDecision) -> str:
     return {
         ToolPolicyDecision.ALLOW: "runs without approval",
@@ -97,7 +101,7 @@ def _details(policy: ToolPolicy, name: str, seen: frozenset[int]) -> tuple[list[
         expiry = (
             "Approval does not expire under this policy."
             if policy.expires_in_seconds is None
-            else f"An unanswered approval expires after {policy.expires_in_seconds:g} seconds and denies the call."
+            else _expiry_text(policy.expires_in_seconds)
         )
         return ["Every call to this tool requires a person's approval.", expiry], True
     if type(policy) is EnvironmentScopedToolPolicy:
@@ -133,6 +137,8 @@ def _details(policy: ToolPolicy, name: str, seen: frozenset[int]) -> tuple[list[
         details: list[str] = [
             f"An authority-rule violation {action}. Invalid arguments deny the call even when approval is configured."
         ]
+        if policy.expires_in_seconds is not None:
+            details.append(_expiry_text(policy.expires_in_seconds))
         complete = True
         for rule in rules:
             kind = type(rule)

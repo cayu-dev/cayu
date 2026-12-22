@@ -10,7 +10,7 @@ import pytest
 from cayu.cli import main
 from cayu.cli.scaffold import project_files
 from cayu.cli.scaffold_app_web import CONVERSATIONS, KNOWLEDGE, OPERATORS, web_app_files
-from cayu.cli.scaffold_plan import normalize_application_plan
+from cayu.cli.scaffold_plan import REMOVED_PRESET_STEP, normalize_application_plan
 
 
 def _bypass_coding_dependency_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -288,3 +288,27 @@ def test_a_project_from_a_newer_cayu_names_the_version_to_update_to(
     (conflict,) = plan["conflicts"]
     assert "This project requires cayu 99.0.0" in conflict["reason"]
     assert conflict["reason"].endswith("To update, run `uv tool upgrade cayu`.")
+
+
+def test_a_project_whose_preset_was_removed_is_told_the_line_to_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _agent_project(tmp_path, capsys)
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace(
+            'preset = "agent"', 'preset = "long-running"'
+        ),
+        encoding="utf-8",
+    )
+    before = _source_files(project)
+    monkeypatch.chdir(project)
+
+    code, stopped = _convert(capsys)
+
+    assert code == 1
+    assert stopped["status"] == "manual_action_required"
+    [conflict] = stopped["conflicts"]
+    assert "unknown preset 'long-running'" in conflict["reason"]
+    assert conflict["reason"].endswith(REMOVED_PRESET_STEP)
+    assert _source_files(project) == before

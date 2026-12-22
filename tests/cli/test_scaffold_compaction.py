@@ -100,7 +100,7 @@ def _compaction(policy):
     return policy.base_policy if isinstance(policy, AutomaticRecallContextPolicy) else policy
 
 
-@pytest.mark.parametrize("preset", ["agent", "service", "long-running", "coding"])
+@pytest.mark.parametrize("preset", ["agent", "service", "coding"])
 def test_every_preset_compacts_for_a_model_the_catalog_knows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preset: str
 ) -> None:

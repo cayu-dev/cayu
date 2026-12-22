@@ -39,7 +39,7 @@ from cayu.cli.project_control_plane import (
     close_project_control_plane_context,
 )
 from cayu.cli.providers import run_model_check
-from cayu.cli.scaffold_check import check_declared_scaffold_source
+from cayu.cli.scaffold_check import UNKNOWN_PRESET_CODE, check_declared_scaffold_source
 from cayu.project_control_plane import resolve_project_control_plane_context
 from cayu.runtime.checks import DiagnosticSeverity, ProjectControlPlaneCheckEvidence
 from cayu.sessions.records import MAX_SESSION_ID_BYTES
@@ -597,7 +597,11 @@ def _collect_project_report_under_inspection(
             tags=frozenset(),
             deploy_only=False,
         )
-        if any(item.severity is DiagnosticSeverity.ERROR for item in source_diagnostics):
+        # The check report below lists an unknown preset; the application still loads.
+        if any(
+            item.severity is DiagnosticSeverity.ERROR and item.code != UNKNOWN_PRESET_CODE
+            for item in source_diagnostics
+        ):
             return minimal_support_bundle_report(
                 outcome=SupportBundleOutcome.BOOT_FAILED,
                 reason_code="source_validation_failed",

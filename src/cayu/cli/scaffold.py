@@ -2831,8 +2831,7 @@ def add_new_parser(subparsers: argparse._SubParsersAction) -> None:
         help=(
             "Application shape; choose it by the work. agent (default): an agent one person "
             "or team runs. coding: it edits a code repository and runs its tests. "
-            "long-running: work that spans hours or days (approval, waits, timers, spend cap "
-            "and restart tests). service: your own product or other systems call it over an "
+            "service: your own product or other systems call it over an "
             "authenticated API; API only. Every preset but service comes with a web app for "
             "your team; --without web-app leaves it out. b2b: the web app plus "
             "organizations; choose it (or --with organizations on agent) only when separate "
@@ -3219,10 +3218,6 @@ def _rendered_preset_files(
                 and {"delegation", "knowledge", "human-input"} <= set(plan.capabilities)
                 else "A maintained coding composition for a trusted Git repository. Its explicit\nconstructors expose only the capabilities selected in the scaffold profile."
                 if plan.preset == "coding"
-                else "A small invoice-payment agent that shows each long-running pattern: approval\nbefore a side effect, a waited-for reply, reminder and deadline timers, a\nper-session spend cap, and a restart test for each pause. Its registered specialist\nidentity is `__AGENT_NAME__`.".replace(
-                    "__AGENT_NAME__", resolved_agent_name
-                )
-                if plan.preset == "long-running"
                 else "An agent that several businesses share. Organizations and memberships live in the\napplication's own tables (`domain/organizations.py`), and `policies/access.py` turns\neach person's current membership into Cayu resource-access grants, so everyone sees\nonly their own conversations and their organization's. Its registered specialist\nidentity is `__AGENT_NAME__`.".replace(
                     "__AGENT_NAME__", resolved_agent_name
                 )
@@ -3380,13 +3375,6 @@ def _rendered_preset_files(
 
         files.update(web_app_project_files(files=files, plan=plan))
         files.update(organizations_project_files(files=files, plan=plan))
-        files.update(remembered_approvals_files(files, plan))
-        return files
-    if plan.preset == "long-running":
-        from cayu.cli.scaffold_long_running import long_running_project_files
-
-        files.update(long_running_project_files(files=files, render=render, plan=plan))
-        files.update(web_app_project_files(files=files, plan=plan))
         files.update(remembered_approvals_files(files, plan))
         return files
     files.update(

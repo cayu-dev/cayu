@@ -15,7 +15,7 @@ from cayu.cli import main
 from cayu.cli.scaffold import project_files
 from cayu.cli.scaffold_check import check_declared_scaffold_source
 
-PRESETS = ("agent", "long-running", "b2b")
+PRESETS = ("agent", "b2b")
 OWNED = (
     "policies/grants.py",
     "policies/REMEMBERED_APPROVALS.md",
@@ -144,7 +144,6 @@ def test_check_reports_grant_hosting_that_disagrees_with_the_plan(
 # off where the preset allows it, alone and together.
 COMBINATIONS = (
     ("agent", ()),
-    ("long-running", ()),
     ("b2b", ()),
     ("agent", ("--without", "tasks")),
     ("agent", ("--without", "knowledge,memory,evals,observability")),
@@ -157,7 +156,6 @@ COMBINATIONS = (
         ),
     ),
     ("agent", ("--with", "organizations")),
-    ("long-running", ("--without", "evals,observability,recovery,web-app")),
     ("b2b", ("--without", "evals,observability,recovery,human-input")),
 )
 

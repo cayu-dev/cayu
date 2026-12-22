@@ -282,8 +282,8 @@ when it runs (it builds a `TaskCreate`), and no runtime hook built in the app
 factory creates tasks of the same `type` from `after_session_interrupted`.
 Cayu Cloud starts such a worker only when a task is already due, so the work
 those tasks are for, such as the timers of a pause a sweep would find, waits
-until something else starts it. Create the tasks where the work arises, as the
-long-running preset's `PauseTimers` does, or remove the flag so the worker
+until something else starts it. Create the tasks where the work arises, as
+`PauseTimers` in `cayu guide long-running` does, or remove the flag so the worker
 keeps running. The check compares the `type` each `TaskCreate` passes, as a
 literal or a name a project module binds to one. A hook whose task types it
 can't read, such as one that builds them in a method of its own, counts as

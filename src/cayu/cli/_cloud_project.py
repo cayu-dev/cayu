@@ -1358,8 +1358,8 @@ def initialize_project(
                 "creates tasks itself when it runs, and Cloud starts a worker run until "
                 "idle only when a task is already due, so work no task was created for "
                 "would wait. Have a runtime hook built in the app factory create them "
-                "from after_session_interrupted, as the long-running preset's PauseTimers "
-                "(operations/timers.py) does, and run init again to write --until-idle."
+                "from after_session_interrupted, as PauseTimers in `cayu guide long-running` "
+                "does, and run init again to write --until-idle."
             )
         elif fit == "unknown":
             notes.append(

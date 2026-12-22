@@ -59,7 +59,7 @@ and what to change (`cayu guide diagnostics#scaffold-import-removed`).
 
 ## Convention
 
-Normal agent, service, coding, and long-running presets share these ownership boundaries:
+Normal agent, service, and coding presets share these ownership boundaries:
 
 | Concern | Canonical home |
 | --- | --- |
@@ -106,10 +106,18 @@ the update command for the way Cayu is installed, instead of
 the project. A later `convention` names the same versions, and
 `cayu generate preset` names them when it stops for the same reasons. Without
 such a requirement, or with Cayu run from a source checkout or taken from a path
-in `[tool.uv.sources]`, the finding stays `SCAFFOLD_CONTRACT_INVALID`; for an
-unknown name its message says it may come from a newer Cayu. A plan of the wrong
+in `[tool.uv.sources]`, the finding stays `SCAFFOLD_CONTRACT_INVALID`
+(`SCAFFOLD_PRESET_UNKNOWN` for a preset); for an unknown name its message says it may come from a newer Cayu. A plan of the wrong
 shape, such as a value of the wrong type or unsorted `extensions`, is
 `SCAFFOLD_CONTRACT_INVALID` whatever the requirement.
+
+A preset this version doesn't have is `SCAFFOLD_PRESET_UNKNOWN`, such as one that a
+later Cayu removed. The project keeps running, since the preset only decided what
+`cayu new` wrote. `cayu check` fails on the finding but still loads and checks the
+application, except for the comparison with the preset; `cayu inspect` and
+`cayu doctor --bundle` give their usual output with the finding in it, and
+`cayu generate preset` stops. Set `preset` to the one whose layout the project has,
+`"agent"` unless it is a service or coding project, and leave the other fields as they are.
 
 Generated projects list their test tools (pytest, and ruff where the preset
 uses it) under `[dependency-groups].dev`, which `uv sync` and `uv run` install
@@ -532,20 +540,18 @@ leaves it out:
 | --- | --- | --- |
 | `agent` (default) | One person or one team runs the agent. | For your team, with Conversations, Task runs and Knowledge. |
 | `coding` | The agent edits a code repository and runs its tests. | For your team, with Task runs and Knowledge. |
-| `long-running` | Work spans hours or days: approval, a waited-for reply, reminder and deadline timers, a spend cap, restart tests. | For your team. |
 | `service` | Your own product or other systems call the agent over an authenticated API for their end users. | None; API only. |
 | `b2b` | Separate organizations (client firms, an agency's clients, households) share one deployment: each has several people who sign in, and they see only their own organization's data. Not for your own customers or users, who are each one person: use service or agent. | The same web app, for the organizations' members, with Conversations, Members and an organization switcher. |
 
-`--preset long-running` is
-the agent layout plus a worked example of approval, a waited-for reply,
-reminder and deadline timers, a spend cap, and restart tests; see
-`cayu guide long-running`.
+For work that spans hours or days, add reminder and deadline timers, a spend cap and
+their restart tests to the default preset:
+`cayu guide long-running#add-timers-and-a-spend-cap-to-a-project`.
 
 `--preset b2b` is the web app plus the `organizations` capability, for an
 application people from separate organizations share on one deployment, with one
 database and one agent; choose it only for that. `--preset agent --with
 organizations` adds the same organizations to the agent preset, with its knowledge and
-memory scoped to each organization (the coding, long-running and service presets
+memory scoped to each organization (the coding and service presets
 don't take organizations). Organizations and memberships
 are application tables (it always includes `app-database`), and
 `policies/access.py` turns each person's current membership into Cayu

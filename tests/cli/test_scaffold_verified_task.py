@@ -79,7 +79,7 @@ def _settle(tmp_path: Path, preset: str, replies: list[str]):
         return asyncio.run(run()), provider
 
 
-@pytest.mark.parametrize("preset", ["agent", "service", "long-running"])
+@pytest.mark.parametrize("preset", ["agent", "service"])
 def test_a_rejected_reply_goes_back_to_the_agent_and_the_fixed_one_completes(
     tmp_path: Path, preset: str
 ) -> None:
@@ -105,7 +105,7 @@ def test_a_reply_that_never_cites_its_reference_never_completes(tmp_path: Path) 
     assert len(provider.requests) <= attempts
 
 
-@pytest.mark.parametrize("preset", ["agent", "service", "long-running", "b2b"])
+@pytest.mark.parametrize("preset", ["agent", "service", "b2b"])
 def test_every_preset_with_tasks_registers_the_verifier(preset: str) -> None:
     files = project_files(f"verified-{preset}", preset=preset)
 

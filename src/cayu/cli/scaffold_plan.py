@@ -15,7 +15,7 @@ from cayu._operator_credentials import OPERATOR_PASSWORD_VARIABLE, OPERATOR_USER
 
 SCAFFOLD_CONVENTION_VERSION = 1
 
-PresetName = Literal["agent", "service", "coding", "long-running", "b2b"]
+PresetName = Literal["agent", "service", "coding", "b2b"]
 ProviderName = Literal[
     "neutral",
     "openai",
@@ -58,6 +58,14 @@ UNKNOWN_NAME_CODES = frozenset(
         "unknown_preset",
         "unknown_provider",
     }
+)
+# The step for a project whose recorded preset this version doesn't have because it was
+# removed. A preset only decides what `cayu new` writes, so the project keeps working.
+REMOVED_PRESET_STEP = (
+    "If an older Cayu generated this project with a preset that was since removed, its files "
+    "are yours and keep working: set preset in [tool.cayu.scaffold] to the one whose layout "
+    'it has ("agent" unless it is a service or coding project), leave the other fields as '
+    "they are, and run `cayu check` again."
 )
 # A plan of the wrong shape, which no version reads. Every other code depends on this
 # version's catalog of names, defaults and supported pairings, which a newer Cayu can
@@ -218,24 +226,6 @@ PRESETS: tuple[PresetSpec, ...] = (
         environment=(OPERATOR_PASSWORD_VARIABLE, OPERATOR_USERNAME_VARIABLE),
     ),
     PresetSpec(
-        name="long-running",
-        summary=(
-            "Choose when work spans hours or days: approval, a waited-for reply, reminder "
-            "and deadline timers, a spend cap, and restart tests. Comes with the web app "
-            "for your team."
-        ),
-        default_capabilities=(
-            "approvals",
-            "evals",
-            "human-input",
-            "observability",
-            "recovery",
-            "tasks",
-            WEB_APP,
-        ),
-        environment=(OPERATOR_PASSWORD_VARIABLE, OPERATOR_USERNAME_VARIABLE),
-    ),
-    PresetSpec(
         name="b2b",
         summary=(
             "The web app plus organizations. Choose it only when separate organizations "
@@ -269,47 +259,47 @@ ADAPTERS: tuple[AdapterSpec, ...] = (
         name="neutral",
         kind="provider",
         summary="Credential-free provider-neutral construction.",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
     ),
     AdapterSpec(
         name="openai",
         kind="provider",
         summary="OpenAI Platform API provider.",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
         environment=("OPENAI_API_KEY",),
     ),
     AdapterSpec(
         name="anthropic",
         kind="provider",
         summary="Anthropic API provider.",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
         environment=("ANTHROPIC_API_KEY",),
     ),
     AdapterSpec(
         name="cayu-gateway",
         kind="provider",
         summary="Cayu Gateway Chat Completions provider.",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
         environment=("CAYU_GATEWAY_API_KEY", "CAYU_GATEWAY_BASE_URL"),
     ),
     AdapterSpec(
         name="openrouter",
         kind="provider",
         summary="OpenRouter compatible chat-completions provider.",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
         environment=("OPENROUTER_API_KEY", "CAYU_MODEL"),
     ),
     AdapterSpec(
         name="openai-subscription",
         kind="provider",
         summary="Local OpenAI subscription development provider.",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
     ),
     AdapterSpec(
         name="none",
         kind="execution",
         summary="No generated command-execution backend.",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
     ),
     AdapterSpec(
         name="docker",
@@ -361,14 +351,14 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         name="mcp",
         summary="External MCP clients, protocols, and hosted-tool adapters.",
         status="extension-only",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
         files=("integrations/mcp.py",),
     ),
     CapabilitySpec(
         name="tasks",
         summary="Durable tasks and application-owned operation lifecycle wiring.",
         status="preset-owned",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
         files=("operations/tasks.py", "operations/completion.py"),
         owned_files=("operations/tasks.py", "operations/TASKS.md", "tests/test_verified_task.py"),
     ),
@@ -393,7 +383,7 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         name="human-input",
         summary="Durable pause and application-owned human input resolution.",
         status="preset-owned",
-        supported_presets=("agent", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "coding", "b2b"),
         files=("operations/approvals.py",),
         owned_files=("operations/approvals.py", "operations/HUMAN_INPUT.md"),
     ),
@@ -401,7 +391,7 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         name="approvals",
         summary="Explicit approval policy and settlement boundaries.",
         status="preset-owned",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
         files=("operations/approvals.py", "policies/tools.py"),
         owned_files=("operations/approvals.py", "operations/APPROVALS.md"),
     ),
@@ -419,7 +409,7 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         name="recovery",
         summary="Durable interruption inspection and explicit recovery entry points.",
         status="preset-owned",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
         files=("operations/recovery.py", "operations/workers.py"),
         verification=("uv run --no-sync cayu inspect --json",),
         owned_files=("operations/recovery.py", "operations/RECOVERY.md"),
@@ -428,7 +418,7 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         name="evals",
         summary="Credential-free behavioral acceptance and durable eval evidence.",
         status="preset-owned",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
         files=("evals/",),
         verification=("uv run --no-sync cayu eval run",),
         owned_files=(
@@ -445,7 +435,7 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         name="observability",
         summary="Event sinks, logging, tracing, and metrics adapters.",
         status="selectable",
-        supported_presets=("agent", "service", "long-running", "b2b"),
+        supported_presets=("agent", "service", "b2b"),
         files=("configuration/runtime.py", "observability/"),
         verification=("uv run --no-sync cayu inspect --json", "uv run --no-sync pytest"),
         owned_files=(
@@ -462,7 +452,7 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
             "with SQLAlchemy models and Alembic migrations."
         ),
         status="selectable",
-        supported_presets=("agent", "service", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "service", "coding", "b2b"),
         dependencies=("alembic>=1.13,<2", "sqlalchemy>=2,<3"),
         environment=("CAYU_DATABASE_URL", "CAYU_DATABASE_DIRECT_URL"),
         files=("database/", "migrations/", "alembic.ini"),
@@ -491,7 +481,7 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
             "web-app."
         ),
         status="selectable",
-        supported_presets=("agent", "coding", "long-running", "b2b"),
+        supported_presets=("agent", "coding", "b2b"),
         files=(
             "web/",
             "integrations/http/",
@@ -546,7 +536,7 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
         ),
         status="selectable",
         # Not service: `cayu serve` doesn't serve grants beside a maintained service_factory.
-        supported_presets=("agent", "long-running", "b2b"),
+        supported_presets=("agent", "b2b"),
         implied=("approvals",),
         environment=("CAYU_GRANT_OWNERS",),
         files=("policies/grants.py", "policies/tools.py", "configuration/storage.py", "app.py"),
@@ -644,7 +634,6 @@ class ApplicationPlan:
             "agent": "uv run --no-sync pytest",
             "service": "uv run --no-sync pytest -q tests/test_public_service_security.py",
             "coding": "uv run --no-sync pytest -q tests/test_coding_composition.py",
-            "long-running": "uv run --no-sync pytest",
             "b2b": "uv run --no-sync pytest",
         }[self.preset]
         if self.execution == "docker" and self.preset == "agent":
@@ -719,7 +708,9 @@ def preset_spec(name: str) -> PresetSpec:
         return _PRESET_BY_NAME[cast("PresetName", name)]
     except KeyError:
         choices = ", ".join(_PRESET_BY_NAME)
-        raise ScaffoldPlanError("unknown_preset", f"preset must be one of: {choices}") from None
+        raise ScaffoldPlanError(
+            "unknown_preset", f"unknown preset {name!r}; choose one of: {choices}"
+        ) from None
 
 
 def capability_spec(name: str) -> CapabilitySpec:
@@ -805,7 +796,7 @@ def normalize_application_plan(
             "unsupported_capability",
             "preset 'service' has no web app: its operators sign in with a bearer token, "
             "which a browser page can't send, and its server isn't assembled from "
-            "[tool.cayu.serve]. Choose preset agent, coding or long-running for an Agent with "
+            "[tool.cayu.serve]. Choose preset agent or coding for an Agent with "
             "a web app for its team",
         )
 
@@ -814,7 +805,7 @@ def normalize_application_plan(
             "unsupported_capability",
             "preset 'service' can't remember approvals: its API is a maintained "
             "service_factory, and `cayu serve` refuses to start one whose application hosts "
-            "tool authorization grants. Choose preset agent, long-running or b2b",
+            "tool authorization grants. Choose preset agent or b2b",
         )
 
     capabilities = set(selected_preset.default_capabilities)
@@ -861,9 +852,6 @@ def normalize_application_plan(
                 )
 
     required = {"tasks"} if preset == "service" else set()
-    if preset == "long-running":
-        # The example's approval, reply and timer patterns are built on these.
-        required.update(("approvals", "human-input", "tasks"))
     if preset == "b2b":
         # The preset is the web app with organizations.
         required.add(ORGANIZATIONS)

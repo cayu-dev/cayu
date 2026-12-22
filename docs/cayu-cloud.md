@@ -336,7 +336,7 @@ otherwise a note says the worker runs all the time and why.
 An entrypoint that creates tasks itself when it runs (it builds a `TaskCreate`), such as
 timers for the pauses a sweep finds, gets the flag only when the app factory also builds a
 runtime hook whose `after_session_interrupted` creates tasks of the same `type` through
-its context, as the long-running preset's `PauseTimers` does: otherwise no task would be
+its context, as `PauseTimers` in `cayu guide long-running` does: otherwise no task would be
 due to start the worker after a session pauses. An entrypoint init can't read, such as one
 from a library or one a call builds, gets no flag, and the note says so; add it yourself
 when the entrypoint supports it. Cayu Cloud runs one worker process per Agent,

@@ -3694,13 +3694,8 @@ def test_a_real_run_into_an_existing_scaffold_reports_a_non_empty_target(
     assert main(["new", "existing", "--dir", str(tmp_path), "--json"]) == 0
 
 
-@pytest.mark.parametrize(
-    ("preset", "suite_id"),
-    [("agent", "agent-output"), ("service", "agent-output"), ("long-running", "invoice-payment")],
-)
-def test_presets_with_evals_declare_valid_compass_objectives(
-    tmp_path: Path, preset: str, suite_id: str
-) -> None:
+@pytest.mark.parametrize("preset", ["agent", "service"])
+def test_presets_with_evals_declare_valid_compass_objectives(tmp_path: Path, preset: str) -> None:
     from cayu.cli.scaffold import project_files
     from cayu.evals import load_project_improvement, validate_project_improvement
 
@@ -3713,14 +3708,13 @@ def test_presets_with_evals_declare_valid_compass_objectives(
 
     assert declaration.config.objectives == "cayu-objectives.toml"
     assert declaration.config.eval_targets == ("evals.agent:build_eval",)
-    assert [entry.suite_id for entry in declaration.objectives.correctness_floor] == [suite_id]
+    assert [entry.suite_id for entry in declaration.objectives.correctness_floor] == [
+        "agent-output"
+    ]
     assert validate_project_improvement(declaration) == ()
-    # The long-running eval checks an approval stop, which a host scorer cannot read from
-    # the recorded output, so only the presets whose eval checks output get one.
-    scored = preset != "long-running"
-    assert ("evals/agent_scorer.py" in files) is scored
-    assert list(declaration.config.host_scorers) == (["evals.agent:build_eval"] if scored else [])
-    assert list(declaration.config.held_out) == (["evals.agent:build_eval"] if scored else [])
+    assert "evals/agent_scorer.py" in files
+    assert list(declaration.config.host_scorers) == ["evals.agent:build_eval"]
+    assert list(declaration.config.held_out) == ["evals.agent:build_eval"]
     assert "cayu guide improvable-agents" in files["AGENTS.md"]
 
 

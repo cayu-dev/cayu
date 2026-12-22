@@ -15,7 +15,7 @@ from sqlalchemy.engine import URL
 from cayu.cli import main
 from cayu.cli.scaffold import project_files
 
-PRESETS = ("agent", "service", "long-running", "coding")
+PRESETS = ("agent", "service", "coding")
 APP_DATABASE_FILES = (
     "alembic.ini",
     "database/__init__.py",

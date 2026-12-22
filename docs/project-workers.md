@@ -617,11 +617,10 @@ See [external-event waits](external-event-waits.md#run-them-from-cayu-serve-and-
 An entrypoint that returns anything else fails with exit `1` and a message
 naming the flag. A run with `--until-idle` uses one process, whatever the CPU
 count, `CAYU_WORKER_PROCESSES` or `[tool.cayu.worker_processes]` say, and
-`--processes` above 1 is refused with it; use `concurrency` instead. The long-running preset's `cayu worker timers` supports
-it; it creates timers only for pauses it sees when it starts, so also start it
-after a session pauses. That worker runs `TIMER_CONCURRENCY` timers at once
-(`operations/timers.py`), because a timer that continues a session runs the
-agent's whole turn.
+`--processes` above 1 is refused with it; use `concurrency` instead. The `cayu worker timers` in `cayu guide long-running` supports
+it: a runtime hook creates each pause's timers, so its result says when to start it
+again. It runs several timers at once, because a timer that continues a session runs
+the agent's whole turn.
 
 ## One process is one CPU core
 

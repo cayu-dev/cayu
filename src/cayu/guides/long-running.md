@@ -3,8 +3,9 @@
 Long-running jobs need approval before side effects, waits for outside replies,
 reminders and deadlines, a spend cap, and proof that all of it survives a
 restart. Use Cayu's part for each instead of approval tables, timestamp polling
-or throwaway restart scripts. `cayu new NAME --preset long-running` generates a
-small invoice-payment project with all five wired and tested.
+or throwaway restart scripts. The default `cayu new` project already pauses for
+approvals and questions; [the last section](#add-timers-and-a-spend-cap-to-a-project)
+adds timers, a spend cap and restart tests to it.
 
 ## Approval before a side effect
 
@@ -194,8 +195,8 @@ knowledge scope must allow the namespace.
 
 A person approving a paused call can have it remembered as a tool authorization
 grant, so the same kind of call in that session runs without asking again.
-`cayu new NAME --with remembered-approvals` (presets agent, long-running and
-b2b) generates the wiring:
+`cayu new NAME --with remembered-approvals` (presets agent and b2b)
+generates the wiring:
 
 - `configuration/storage.py` keeps the grants beside the sessions, in the same
   SQLite file or PostgreSQL database (`open_application_stores(...,
@@ -289,8 +290,8 @@ run continues from there. Questions never expire; give each a deadline timer.
 If the answering process dies mid-turn, the question is closed but the session
 stays `running`. `app.recover_abandoned_sessions(...)` settles sessions with no
 live owner, and a `ResumeRequest` with the same `budget_limits` continues them;
-`expected_run_epoch` keeps two workers from both continuing one session. The
-preset's timer worker does both. Deep guide: `cayu guide human-attention`.
+`expected_run_epoch` keeps two workers from both continuing one session.
+Deep guide: `cayu guide human-attention`.
 
 ## Waiting for a webhook
 
@@ -334,14 +335,13 @@ task. Run due tasks with `run_task_worker(app, app.task_store, handler, ...)`.
 The task store, not a process timer, decides when a task is due, so timers
 survive restarts, and `expires_at` drops a reminder that would land after the
 deadline. The handler checks the action and the session's status before acting;
-the preset's `operations/timers.py` runs as `cayu worker timers`. Where no
-process can stay up, `cayu worker timers --until-idle` runs the due timers, exits
+[a complete worker](#add-timers-and-a-spend-cap-to-a-project) runs as
+`cayu worker timers`. Where no process can stay up, `cayu worker timers --until-idle` runs the due timers, exits
 and prints one JSON line with `next_available_at`, the time to start it again;
 an entrypoint supports the flag by returning `run_task_worker_until_idle(...)`
-when `worker_until_idle_requested()` is true. The preset's `PauseTimers` hook
-creates a pause's timers in whichever process the session pauses, so the
-store's next due time covers them; a session whose process died mid-turn waits
-for the next run's sweep.
+when `worker_until_idle_requested()` is true. Create a pause's timers from a
+runtime hook, in whichever process the session pauses, so the store's next due
+time covers them.
 Deep guide: [task scheduling](https://github.com/cayu-dev/cayu/blob/main/docs/task-scheduling.md).
 
 For the agent itself to wait, register `SleepUntilTool()`. The session sleeps with
@@ -630,7 +630,7 @@ settling gives a run without its own `execution_deadline` back the time it had
 left, within its original event deadline. An explicit session deadline can be
 replaced, but replacement cannot extend the enclosing event deadline. Without
 `run_task_worker`, wrap the handler in `async with HandlerTimeLimit(300, grace_s=30):`
-and fail the task on `ExecutionDeadlineExceeded`. The generated timer worker sets
+and fail the task on `ExecutionDeadlineExceeded`. The timer worker below sets
 no limit, so the sessions it continues inline follow their own deadlines.
 
 ### A different limit per task type or input
@@ -767,5 +767,536 @@ def test_payment_survives_restart(tmp_path):
 
 Write one test per pause point: an approval, a question answered with
 `h.answer_user_input(...)`, and a timer. With no clock control, a timer test
-moves the task to now with `app.reschedule_task(...)` and runs the worker once.
-The preset kills child processes to test recovery: `cayu guide restart-tests`.
+moves the task to now with `app.reschedule_task(...)` and runs the worker once, as
+`tests/test_restart.py` below does. More: `cayu guide restart-tests`.
+
+## Add timers and a spend cap to a project
+
+These files go into a default `cayu new NAME` project, which already has the
+approvals, questions and tasks they use. Each block's first line names its file.
+
+`operations/timers.py` reminds a person about each pending approval or question after a
+day and closes it after three: an approval is denied, and a question gets a "no reply"
+answer. An approval also expires by itself at that time, so nobody can grant it later
+while the worker is down. Give the policy that expiry in `policies/tools.py`; the timers
+read the same constant:
+
+```diff
+--- policies/tools.py
++++ policies/tools.py
+ """Tool exposure and authorization policy for registered specialists."""
+ 
++from datetime import timedelta
++
+ from cayu.tools import (
+ ...
++# How long an approval or a question waits for a person. An approval resolved later is denied.
++PENDING_FOR = timedelta(hours=72)
++
+ _TOOL_POLICY_IDENTITY = ExecutionProfileBehaviorIdentity(
+ ...
+             decision=ToolPolicyDecision.REQUIRE_APPROVAL,
++            expires_in_seconds=PENDING_FOR.total_seconds(),
+```
+
+```python
+# operations/timers.py
+"""Remind a person about a pending approval or question, and close it at its deadline."""
+
+import asyncio
+import logging
+import os
+import socket
+from contextlib import aclosing, suppress
+from datetime import UTC, datetime, timedelta
+
+from cayu import CayuApp, EventType
+from cayu.approvals import (
+    ResolutionActor,
+    ResolutionActorSource,
+    ToolApprovalDecision,
+    ToolApprovalRequest,
+    UserInputResponse,
+)
+from cayu.observability import RuntimeHook, RuntimeHookContext
+from cayu.runtime import ExecutionProfileBehaviorIdentity
+from cayu.sessions import (
+    EventQuery,
+    PendingActionKind,
+    PendingActionQuery,
+    PendingActionRecord,
+    SessionStore,
+)
+from cayu.tasks import (
+    Task,
+    TaskCreate,
+    TaskQuery,
+    TaskSchedulePolicy,
+    TaskWorkerIdleResult,
+    complete_managed_task,
+    run_task_worker,
+    run_task_worker_until_idle,
+    worker_until_idle_requested,
+)
+
+from policies.tools import PENDING_FOR
+
+TIMER = "pending-action-timer"
+REMIND_AFTER = timedelta(hours=24)
+NO_REPLY = "No reply arrived before the deadline."
+# How often a worker that keeps running looks for new pauses.
+CHECK_EVERY = timedelta(minutes=1)
+
+logger = logging.getLogger(__name__)
+
+
+async def pending_actions(
+    sessions: SessionStore, session_id: str | None = None
+) -> list[PendingActionRecord]:
+    """The open approvals and questions of one session, or of every session."""
+
+    waits = (PendingActionKind.TOOL_APPROVAL, PendingActionKind.USER_INPUT)
+    found: list[PendingActionRecord] = []
+    cursor: str | None = None
+    while True:
+        page = await sessions.query_pending_actions(
+            PendingActionQuery(session_id=session_id, cursor=cursor, limit=200)
+        )
+        found += [a for a in page.actions if a.kind in waits and a.attention_id]
+        cursor = page.next_cursor
+        if cursor is None:
+            return found
+
+
+def timer_task(action: PendingActionRecord, timer: str) -> TaskCreate:
+    """A reminder or deadline. A retry builds the same task, so it is created once."""
+
+    paused_at = action.event.event.timestamp
+    deadline = paused_at + PENDING_FOR
+    reminder = timer == "reminder"
+    return TaskCreate(
+        task_id=f"{timer}-{action.attention_id}",
+        type=TIMER,
+        title=f"{timer.capitalize()}: {action.title}",
+        input={
+            "session_id": action.session.id,
+            "attention_id": action.attention_id,
+            "timer": timer,
+        },
+        available_at=paused_at + REMIND_AFTER if reminder else deadline,
+        # A reminder still waiting at the deadline is dropped, not sent late.
+        schedule_policy=TaskSchedulePolicy(expires_at=deadline if reminder else None),
+    )
+
+
+class PauseTimers(RuntimeHook):
+    """Create a pause's timers in whichever process the session pauses."""
+
+    def __init__(self, sessions: SessionStore) -> None:
+        self._sessions = sessions
+
+    @property
+    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+        return ExecutionProfileBehaviorIdentity(
+            name="operations.timers.pause-timers",
+            behavior_version="1",
+            implementation_version="1",
+        )
+
+    async def after_session_interrupted(self, context: RuntimeHookContext) -> None:
+        failure: Exception | None = None
+        for action in await pending_actions(self._sessions, context.session.id):
+            # One failed write leaves the other timer, which still starts the worker.
+            for timer in ("deadline", "reminder"):
+                try:
+                    await context.create_task(timer_task(action, timer))
+                except Exception as exc:
+                    failure = exc
+        if failure is not None:
+            raise failure
+
+
+async def add_missing_timers(app: CayuApp, since: datetime | None = None) -> None:
+    """Create the timers that open pauses lack, such as after a failed hook.
+
+    Cayu runs a pause's hook once, so a timer it failed to create is created here.
+    Without ``since`` this reads every open pause. With it, it first asks the store
+    which sessions paused since then, and reads only those.
+    """
+
+    assert app.task_store is not None
+    sessions = app.session_store
+    targets: set[str | None] = {None}
+    if since is not None:
+        targets, after = set(), None
+        while records := await sessions.query_events(
+            EventQuery(
+                event_types=(EventType.SESSION_INTERRUPTED,),
+                since=since,
+                after_sequence=after,
+            )
+        ):
+            targets |= {record.event.session_id for record in records}
+            after = records[-1].sequence
+    for session_id in targets:
+        for action in await pending_actions(sessions, session_id):
+            for request in (timer_task(action, t) for t in ("deadline", "reminder")):
+                assert request.task_id is not None
+                if await app.task_store.load_task(request.task_id) is None:
+                    await app.create_task(request)
+
+
+async def watch_pauses(app: CayuApp, stop: asyncio.Event, since: datetime) -> None:
+    """Give new pauses the timers they lack, until the worker stops."""
+
+    while not stop.is_set():
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), CHECK_EVERY.total_seconds())
+            return
+        started = datetime.now(UTC)
+        try:
+            # Look one interval further back, for a pause that was still being saved.
+            await add_missing_timers(app, since - CHECK_EVERY)
+        except Exception:
+            logger.exception("Could not add missing timers; trying again.")
+        else:
+            since = started
+
+
+async def send_reminder(action: PendingActionRecord) -> None:
+    """Replace the log line with your email or chat sender."""
+
+    logger.info("Reminder: %s (session %s)", action.title, action.session.id)
+
+
+async def close_at_deadline(app: CayuApp, action: PendingActionRecord) -> None:
+    """Deny the approval or answer the question, and let the session run on."""
+
+    actor = ResolutionActor(subject="timers", source=ResolutionActorSource.SYSTEM)
+    if action.kind is PendingActionKind.TOOL_APPROVAL:
+        assert action.approval_id and action.round_id and action.tool_call_id
+        stream = app.resolve_tool_approval(
+            ToolApprovalRequest(
+                session_id=action.session.id,
+                approval_id=action.approval_id,
+                tool_round_id=action.round_id,
+                tool_call_id=action.tool_call_id,
+                decision=ToolApprovalDecision.DENY,
+                reason="No decision before the deadline.",
+                resolved_by=actor,
+            )
+        )
+    else:
+        assert action.input_id
+        stream = app.resolve_user_input(
+            UserInputResponse(
+                session_id=action.session.id,
+                input_id=action.input_id,
+                answer=NO_REPLY,
+                resolved_by=actor,
+            )
+        )
+    async with aclosing(stream) as events:
+        async for _ in events:
+            pass
+
+
+async def handle_timer(app: CayuApp, task: Task, worker_id: str) -> None:
+    """Run one due timer. A pause someone already resolved needs nothing."""
+
+    outcome = "already_resolved"
+    for action in await pending_actions(app.session_store, task.input["session_id"]):
+        if action.attention_id != task.input["attention_id"]:
+            continue
+        if task.input.get("timer", "reminder") == "reminder":
+            await send_reminder(action)
+            outcome = "reminded"
+        else:
+            await close_at_deadline(app, action)
+            outcome = "closed"
+    assert app.task_store is not None
+    await complete_managed_task(app.task_store, task, worker_id, {"outcome": outcome})
+
+
+async def run_timer_worker(
+    app: CayuApp, stop: asyncio.Event
+) -> int | TaskWorkerIdleResult:
+    """`cayu worker timers`; with `--until-idle` it runs what is due and exits."""
+
+    assert app.task_store is not None
+    started = datetime.now(UTC)
+    await add_missing_timers(app)
+
+    def timers(run):
+        return run(
+            app,
+            app.task_store,
+            handle_timer,
+            worker_id=f"timers-{socket.gethostname()}-{os.getpid()}",
+            query=TaskQuery(type=TIMER),
+            # A deadline runs the rest of its session's turn, so let others run beside it.
+            concurrency=4,
+            # A timer never hands its task to a session, so there is none to look for.
+            recover_interrupted_handoffs=False,
+            stop=stop,
+        )
+
+    if worker_until_idle_requested():
+        return await timers(run_task_worker_until_idle)
+    watch = asyncio.create_task(watch_pauses(app, stop, started))
+    try:
+        return await timers(run_task_worker)
+    finally:
+        watch.cancel()
+```
+
+Register the hook in `app.py`, so a pause creates its timers in whichever process the
+session pauses:
+
+```diff
+--- app.py
++++ app.py
+ from operations.completion import register_verified_work
++from operations.timers import PauseTimers
+ ...
+         app = CayuApp(
+             config=runtime.config,
++            runtime_hooks=(PauseTimers(stores.session_store),),
+```
+
+Declare the worker in `pyproject.toml`:
+
+```toml
+[tool.cayu.workers]
+timers = "operations.timers:run_timer_worker"
+
+# The default SQLite store has one writer at a time, so one process is enough.
+[tool.cayu.worker_processes]
+timers = 1
+```
+
+`uv run --no-sync cayu worker timers` keeps running. With `--until-idle` it runs the
+timers that are due, exits and prints when the next one is; `cayu cloud init` writes
+that form, and Cayu Cloud starts it only then.
+
+The hook creates a pause's timers. The worker adds any that are missing, because the
+hook failed or its process died: when it starts it reads every open pause once, and
+while it runs it asks the store once a minute which sessions paused since, one indexed
+read that returns nothing when none did. A worker run until idle looks only when it
+starts, so a pause whose two timers both failed waits for its next start.
+
+The policy and the hook are part of the execution profile, so add them before sessions
+wait on people. If the worker dies while a session it continued is running, `cayu serve`
+and `cayu worker` end that run once it has no live owner, and your application resumes
+the session, as [Waiting for an outside reply](#waiting-for-an-outside-reply) describes.
+
+The spend cap replaces the empty budget module:
+
+```python
+# policies/budgets.py
+"""Token, cost, time, and operation budget policy extension seam."""
+
+from decimal import Decimal
+
+from cayu.budgets import BudgetLimit, PriceBook, default_price_book
+
+SESSION_SPEND_CAP_USD = "5.00"
+
+
+def session_spend_cap(pricing: PriceBook | None = None) -> BudgetLimit:
+    """Cap one session's estimated model spend, in every process that runs it.
+
+    A model the price book doesn't list is refused rather than run unpriced.
+    """
+
+    return BudgetLimit(
+        scope="session",
+        max_estimated_cost=Decimal(SESSION_SPEND_CAP_USD),
+        pricing=default_price_book() if pricing is None else pricing,
+    )
+```
+
+Pass `budget_limits=(session_spend_cap(),)` on every `RunRequest` your code starts, and
+the same cap on a `ResumeRequest`. Sessions started without it, such as from `run.py` or
+the web app, have no cap; a `BudgetPolicy` on `CayuApp` caps an agent or the whole
+application instead. The bundled price book has no prices for models served through the
+Cayu Gateway, so pass `session_spend_cap(await GatewayPrices(provider).priced())` there
+(`cayu guide providers`). Those prices change, so keep the price book a session started
+with, such as in its metadata, and build the cap of its `ResumeRequest` from that one: a
+resume with a different cap is refused.
+
+These tests prove both across a restart. `RestartHarness` stops the app and builds a new
+one on the same stores:
+
+```python
+# tests/test_restart.py
+"""A paused question and its timers survive a restart."""
+
+import asyncio
+from datetime import UTC, datetime
+
+from cayu import Message, RunRequest
+from cayu.providers import ModelStreamEvent
+from cayu.tasks import (
+    TaskQuery,
+    TaskRescheduleRequest,
+    TaskSchedulePolicy,
+    run_task_worker,
+)
+from cayu.testing import RestartHarness
+
+from agents.agent import AGENT
+from app import build_app
+from operations.timers import TIMER, handle_timer
+
+SCRIPT = [
+    [
+        ModelStreamEvent.tool_call(
+            name="ask_user", arguments={"question": "Which order?"}
+        ),
+        ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+    ],
+    [ModelStreamEvent.text_delta("Done."), ModelStreamEvent.completed()],
+]
+REQUEST = RunRequest(
+    agent_name=AGENT.name,
+    session_id="order",
+    messages=[Message.text("user", "Check my order.")],
+)
+
+
+def test_a_reply_after_a_restart_continues_the_session(tmp_path) -> None:
+    async def scenario() -> None:
+        async with RestartHarness(
+            build_app, store_dir=tmp_path, model_script=SCRIPT
+        ) as harness:
+            paused = await harness.run(REQUEST)
+            [question] = paused.pending_user_inputs
+
+            await harness.restart()
+            done = await harness.answer_user_input(question, "Order 7.")
+
+            assert done.completed and done.final_text == "Done."
+
+    asyncio.run(scenario())
+
+
+def test_the_deadline_closes_the_question_after_a_restart(tmp_path) -> None:
+    async def scenario() -> None:
+        async with RestartHarness(
+            build_app, store_dir=tmp_path, model_script=SCRIPT
+        ) as harness:
+            await harness.run(REQUEST)
+            await harness.restart()
+
+            # The pause created both timers, and the task store kept them.
+            app = harness.app
+            assert app.task_store is not None
+            timers = await app.task_store.list_tasks(TaskQuery(type=TIMER))
+            by_timer = {task.input["timer"]: task for task in timers}
+            assert sorted(by_timer) == ["deadline", "reminder"]
+
+            # The harness has no clock control, so move the deadline to now.
+            deadline = by_timer["deadline"]
+            assert deadline.schedule is not None
+            await app.reschedule_task(
+                TaskRescheduleRequest(
+                    task_id=deadline.id,
+                    operation_id="test-expire-now",
+                    expected_revision=deadline.schedule.revision,
+                    available_at=datetime.now(UTC),
+                    policy=TaskSchedulePolicy(),
+                )
+            )
+            await run_task_worker(
+                app,
+                app.task_store,
+                handle_timer,
+                worker_id="test-timers",
+                query=TaskQuery(type=TIMER),
+                max_tasks=1,
+            )
+
+            settled = await app.task_store.load_task(deadline.id)
+            assert settled is not None and settled.result == {"outcome": "closed"}
+            assert await harness.pending_actions("order") == ()
+            session = await app.session_store.load("order")
+            assert session is not None and session.status.value == "completed"
+
+    asyncio.run(scenario())
+```
+
+```python
+# tests/test_spend_cap.py
+"""The session's spend cap counts every process and stops the next step."""
+
+import asyncio
+from decimal import Decimal
+
+from cayu import EventType, Message, RunRequest
+from cayu.budgets import ModelPrice, PriceBook
+from cayu.providers import ModelStreamEvent
+from cayu.sessions import SessionStatus
+from cayu.testing import RestartHarness
+
+from agents.agent import AGENT
+from app import build_app
+from configuration import configured_model
+from policies.budgets import SESSION_SPEND_CAP_USD, session_spend_cap
+
+# Each turn costs $3 at this price: $20 per million tokens, 150,000 tokens.
+PRICES = PriceBook(
+    prices=(
+        ModelPrice.fixed(
+            provider_name="scripted",
+            model=configured_model(),
+            match="exact",
+            input_per_million=Decimal("20"),
+            output_per_million=Decimal("20"),
+        ),
+    )
+)
+ASK = [
+    ModelStreamEvent.tool_call(name="ask_user", arguments={"question": "Which order?"}),
+    ModelStreamEvent.completed(
+        {
+            "finish_reason": "tool_calls",
+            "usage": {"input_tokens": 100_000, "output_tokens": 50_000},
+        }
+    ),
+]
+
+
+def test_the_cap_counts_spend_from_before_a_restart(tmp_path) -> None:
+    request = RunRequest(
+        agent_name=AGENT.name,
+        session_id="capped",
+        messages=[Message.text("user", "Check my order.")],
+        budget_limits=(session_spend_cap(PRICES),),
+    )
+
+    async def scenario() -> None:
+        async with RestartHarness(
+            build_app, store_dir=tmp_path, model_script=[ASK, ASK]
+        ) as harness:
+            paused = await harness.run(request)
+            [question] = paused.pending_user_inputs
+            await harness.restart()
+
+            # $3 before the restart and $3 after it pass the $5 cap.
+            stopped = await harness.answer_user_input(question, "Order 7.")
+
+            assert stopped.status is SessionStatus.INTERRUPTED
+            [reached] = [
+                e for e in stopped.events if e.type == EventType.SESSION_LIMIT_REACHED
+            ]
+            assert Decimal(str(reached.payload["maximum"])) == Decimal(
+                SESSION_SPEND_CAP_USD
+            )
+            # The step that reached the cap asked again, but its tool never ran.
+            assert stopped.pending_user_inputs == ()
+
+    asyncio.run(scenario())
+```
+
+Then run `uv run --no-sync pytest` and `uv run --no-sync cayu check --fail-on warning`.

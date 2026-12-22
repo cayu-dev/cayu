@@ -270,8 +270,6 @@ jobs:
           - service
           - coding
           - coding-without-web-app
-          - long-running
-          - long-running-without-web-app
           - b2b
           - agent-organizations
     steps:

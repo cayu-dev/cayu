@@ -157,10 +157,10 @@ def test_the_operator_app_is_the_generic_app_with_the_operators_layer() -> None:
     for path in sorted(from_layer - {"e2e/package-lock.json"}):
         text = (layer / path).read_text(encoding="utf-8")
         assert not re.search(r"organi[sz]ation|department|\bmember|b2b", text, re.I), path
-    # The long-running preset gets exactly this app, and the coding preset, which has
-    # knowledge, this app with the Knowledge area.
-    for preset, layers in (("long-running", (OPERATORS,)), ("coding", (OPERATORS, KNOWLEDGE))):
-        files = project_files(PROJECT, preset=preset)
+    # The coding preset gets exactly this app without knowledge, and by default, with it,
+    # this app with the Knowledge area.
+    for without, layers in ((("knowledge",), (OPERATORS,)), ((), (OPERATORS, KNOWLEDGE))):
+        files = project_files(PROJECT, preset="coding", without_capabilities=without)
         assert {path for path in web_app_files(PROJECT, layers=layers)} == {
             path for path in files if path.startswith("web/")
         }
@@ -350,7 +350,7 @@ def test_an_agent_with_knowledge_gets_the_knowledge_area_and_one_without_it_does
         assert "knowledgeArea," in files["web/src/agent/index.tsx"]
     for choices in (
         {"without_capabilities": ("knowledge", "memory")},
-        {"preset": "long-running"},
+        {"preset": "coding", "without_capabilities": ("knowledge",)},
         {"preset": "b2b"},
     ):
         files = project_files(PROJECT, **choices)

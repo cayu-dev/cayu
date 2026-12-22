@@ -30,7 +30,7 @@ TREES = REPOSITORY / "tests/fixtures/preset_trees"
 # neither a release nor the checkout the tests run from changes it.
 PROJECT = "acme-desk"
 VERSION = "0.0.0"
-PRESETS = ("agent", "service", "coding", "long-running")
+PRESETS = ("agent", "service", "coding")
 
 
 def tree(preset: str) -> dict[str, str]:

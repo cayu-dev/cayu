@@ -7,7 +7,7 @@ import pytest
 from cayu.cli.scaffold_plan import ScaffoldPlanError, normalize_application_plan
 
 
-@pytest.mark.parametrize("preset", ["agent", "coding", "long-running"])
+@pytest.mark.parametrize("preset", ["agent", "coding"])
 def test_an_operator_preset_has_the_web_app_unless_left_out(preset: str) -> None:
     assert (
         "web-app"
@@ -29,7 +29,7 @@ def test_the_service_preset_has_no_web_app_and_says_why() -> None:
         )
     assert excinfo.value.code == "unsupported_capability"
     assert "bearer token" in str(excinfo.value)
-    assert "agent, coding or long-running" in str(excinfo.value)
+    assert "agent or coding" in str(excinfo.value)
 
 
 def test_the_b2b_preset_is_the_web_app_with_organizations() -> None:

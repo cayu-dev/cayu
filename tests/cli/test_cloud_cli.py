@@ -818,26 +818,52 @@ sync = "operations.sync_runs:run_sync_worker"
     assert manifest.worker == cloud_project.CloudWorkerProcess(command=command)
 
 
+# Its timer worker answers --until-idle but creates the timers of a pause in its own
+# sweep, so run until idle no task would start it after a pause in the web process,
+# unless a hook in the app creates them too.
+_SWEEPING_TIMERS = """
+from cayu.tasks import (
+    TaskCreate, run_task_worker, run_task_worker_until_idle, worker_until_idle_requested,
+)
+
+
+class PauseTimers:
+    async def after_session_interrupted(self, context):
+        await context.create_task(TaskCreate(type="timer"))
+
+
+async def run_timer_worker(app, stop):
+    await app.create_task(TaskCreate(type="timer"))
+    run = run_task_worker_until_idle if worker_until_idle_requested() else run_task_worker
+    return await run(app, app.task_store, None, stop=stop)
+"""
+
+
 @pytest.mark.parametrize("pause_hook", [True, False])
 def test_cloud_init_writes_until_idle_only_when_pauses_create_the_timers(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     pause_hook: bool,
 ) -> None:
-    # A long-running project whose app doesn't register PauseTimers, as one generated
-    # before it existed: its timer worker answers --until-idle but creates the timers
-    # of a pause only in its own sweep, so run until idle no task would start it after
-    # a pause in the web process.
     from cayu.cli._worker_process_check import worker_wake_findings
     from cayu.cli.scaffold import project_files
 
-    registration = "            runtime_hooks=(PauseTimers(stores.session_store),),\n"
-    for path, text in project_files(
-        "acme-desk", preset="long-running", without_capabilities=("web-app",)
-    ).items():
-        if path == "app.py" and not pause_hook:
-            assert registration in text
-            text = text.replace(registration, "")
+    files = project_files("acme-desk", without_capabilities=("web-app",))
+    files["operations/timers.py"] = _SWEEPING_TIMERS
+    files["pyproject.toml"] += (
+        '\n[tool.cayu.workers]\ntimers = "operations.timers:run_timer_worker"\n'
+    )
+    if pause_hook:
+        for line, added in (
+            ("from cayu import CayuApp\n", "from operations.timers import PauseTimers\n"),
+            (
+                "            config=runtime.config,\n",
+                "            runtime_hooks=(PauseTimers(),),\n",
+            ),
+        ):
+            assert files["app.py"].count(line) == 1
+            files["app.py"] = files["app.py"].replace(line, line + added)
+    for path, text in files.items():
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / path).write_text(text, encoding="utf-8")
 

@@ -265,7 +265,7 @@ run requires a clean committed Git source baseline. It also requires `git`,
 application construction. Its local workspace and runner are trusted-host
 development adapters, not a hostile-code sandbox. The default scaffold is the
 complete Cayu application convention. Select `--preset agent`, `--preset service`,
-`--preset coding`, `--preset long-running`, or `--preset b2b`; optional capabilities
+`--preset coding`, or `--preset b2b`; optional capabilities
 share the same application layout.
 
 Choose the preset by the work. Every preset but service comes with a web app for
@@ -275,7 +275,6 @@ your team, and `--without web-app` leaves it out:
 | --- | --- | --- |
 | `agent` (default) | One person or one team runs the agent. | For your team, with Conversations and Task runs. |
 | `coding` | The agent edits a code repository and runs its tests. | For your team. |
-| `long-running` | Work spans hours or days: approval, a waited-for reply, reminder and deadline timers, a spend cap, restart tests. | For your team. |
 | `service` | Your own product or other systems call the agent over an authenticated API for their end users. | None; API only. |
 | `b2b` | Separate organizations (client firms, an agency's clients, households) share one deployment: each has several people who sign in, and they see only their own organization's data. Not for your own customers or users, who are each one person: use service or agent. | The same web app, for the organizations' members, with Conversations, Members and an organization switcher. |
 
@@ -283,10 +282,10 @@ Choose b2b only for separate organizations. `--preset agent --with organizations
 the same organizations to the agent preset, with its knowledge and memory scoped to each
 organization.
 
-The long-running preset is a small working example of
-approval before a side effect, a waited-for reply, reminder and deadline timers,
-a per-session spend cap, and restart tests; `cayu guide long-running` explains
-each part on one page. `--with remembered-approvals` (agent, long-running and b2b)
+For work that spans hours or days, `cayu guide long-running` explains approval before
+a side effect, a waited-for reply, reminder and deadline timers, a per-session spend
+cap, and restart tests on one page, with files that add the timers, the cap and their
+tests to a default project. `--with remembered-approvals` (agent and b2b)
 lets a person who approves a paused call have the same kind of call run without
 asking again (`cayu guide long-running#remembered-approvals`).
 

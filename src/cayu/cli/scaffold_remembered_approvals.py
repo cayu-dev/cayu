@@ -540,28 +540,6 @@ def _tool_policy(source: str) -> str:
         "    grant_store: ToolAuthorizationGrantStore | None = None,\n"
         ") -> ToolPolicy:\n",
     )
-    remember = (
-        "    if grant_store is None:\n"
-        "        return policy\n"
-        "    return remember_approvals(policy, store=grant_store, tools=external_tool_names)\n"
-    )
-    if "GuardedToolPolicy(" in source:
-        # The long-running preset: approval comes from AlwaysRequireApprovalToolPolicy.
-        source = _replace_once(
-            source, "    return GuardedToolPolicy(\n", "    policy = GuardedToolPolicy(\n"
-        )
-        source = _replace_once(
-            source,
-            "            expires_in_seconds=APPROVAL_EXPIRES_AFTER.total_seconds(),\n"
-            "        ),\n"
-            "    )\n",
-            "            expires_in_seconds=APPROVAL_EXPIRES_AFTER.total_seconds(),\n"
-            "            # Remembered approvals match on this gate.\n"
-            "            approval_gate=APPROVAL_GATE,\n"
-            "        ),\n"
-            "    )\n" + remember,
-        )
-        return source
     # The approval gate is part of the policy's behavior, so its declared identity moves.
     source = _replace_once(
         source, '        behavior_version="3",\n', '        behavior_version="4",\n'
@@ -593,7 +571,10 @@ def _tool_policy(source: str) -> str:
         "            execution_profile_identity=_TOOL_POLICY_IDENTITY,\n"
         "            # Remembered approvals match on this gate.\n"
         "            approval_gate=APPROVAL_GATE,\n"
-        "        )\n" + _indent(remember),
+        "        )\n"
+        "        if grant_store is None:\n"
+        "            return policy\n"
+        "        return remember_approvals(policy, store=grant_store, tools=external_tool_names)\n",
     )
 
 
@@ -678,7 +659,3 @@ def _add_imports(source: str, imports: str) -> str:
     )
     lines = source.splitlines(keepends=True)
     return "".join(lines[:last]) + imports + "".join(lines[last:])
-
-
-def _indent(block: str) -> str:
-    return "".join("    " + line if line.strip() else line for line in block.splitlines(True))

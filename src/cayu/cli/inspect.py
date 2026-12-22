@@ -64,7 +64,7 @@ def run_inspect(args: argparse.Namespace) -> int:
 
 def _run_inspect(args: argparse.Namespace) -> int:
     from cayu.cli._check_keys import lent_memory_evidence_key
-    from cayu.cli.scaffold_check import check_scaffold_capabilities
+    from cayu.cli.scaffold_check import UNKNOWN_PRESET_CODE, check_scaffold_capabilities
     from cayu.runtime.manifest import APP_MANIFEST_SCHEMA_VERSION
 
     try:
@@ -113,7 +113,10 @@ def _run_inspect(args: argparse.Namespace) -> int:
         return 1
 
     diagnostics = check_scaffold_capabilities(project.root, manifest)
-    if diagnostics:
+    # A preset this Cayu doesn't have fails `cayu check`; the application is still
+    # described, with the finding beside it.
+    unknown_preset = tuple(item for item in diagnostics if item.code == UNKNOWN_PRESET_CODE)
+    if diagnostics and not unknown_preset:
         if args.output_format == "json":
             _print_json(
                 {
@@ -133,6 +136,10 @@ def _run_inspect(args: argparse.Namespace) -> int:
                 print(f"{item.code}: {item.path}: {item.message}", file=sys.stderr)
         return 1
 
+    if args.output_format != "json":
+        for item in unknown_preset:
+            print(f"{item.code}: {item.path}: {item.message} {item.hint}", file=sys.stderr)
+    notices = (*unknown_preset, *notices)
     if args.output_format == "json" and notices:
         _print_json(filtered.model_dump(mode="json"), notices, indent=2)
     elif args.output_format == "json":

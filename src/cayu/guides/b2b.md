@@ -20,7 +20,7 @@ application database it needs:
   without organizations, choose another preset.
 - The agent preset takes the same organizations with `cayu new NAME --with organizations`,
   and keeps its knowledge and memory, scoped to each organization (see "Knowledge and
-  memory" below). The coding, long-running and service presets don't take organizations.
+  memory" below). The coding and service presets don't take organizations.
 
 ## Who decides what
 

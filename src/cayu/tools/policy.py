@@ -723,8 +723,9 @@ class ParameterConstrainedToolPolicy(ToolPolicy):
     wrongly typed arguments. Authority violations return ``decision`` with a
     structured metadata payload. Validity checks take precedence over authority
     violations, even when an authority rule appears first. ``approval_gate`` names
-    the class of decision in REQUIRE_APPROVAL metadata (``cayu:approval_gate``), as
-    for ``AlwaysRequireApprovalToolPolicy``.
+    the class of decision in REQUIRE_APPROVAL metadata (``cayu:approval_gate``), and
+    ``expires_in_seconds`` bounds how long the pending approval stays resolvable before
+    it denies, both as for ``AlwaysRequireApprovalToolPolicy``.
     """
 
     def __init__(
@@ -734,13 +735,20 @@ class ParameterConstrainedToolPolicy(ToolPolicy):
         decision: ToolPolicyDecision = ToolPolicyDecision.DENY,
         execution_profile_identity: ExecutionProfileBehaviorIdentity | None = None,
         approval_gate: str | None = None,
+        expires_in_seconds: float | None = None,
     ) -> None:
         if type(rules) is not dict:
             raise TypeError("ParameterConstrainedToolPolicy rules must be a dict.")
         decision = ToolPolicyDecision(decision)
         if decision == ToolPolicyDecision.ALLOW:
             raise ValueError("ParameterConstrainedToolPolicy decision cannot be ALLOW.")
+        if expires_in_seconds is not None and decision != ToolPolicyDecision.REQUIRE_APPROVAL:
+            raise ValueError("expires_in_seconds needs decision REQUIRE_APPROVAL.")
         self.decision = decision
+        self.expires_in_seconds = ToolPolicyResult(
+            decision=ToolPolicyDecision.REQUIRE_APPROVAL,
+            approval_expires_in_seconds=expires_in_seconds,
+        ).approval_expires_in_seconds
         self.rules: dict[str, tuple[ParameterRule, ...]] = {}
         for tool_name, tool_rules in rules.items():
             name = require_clean_nonblank(tool_name, "tool_name")
@@ -792,6 +800,8 @@ class ParameterConstrainedToolPolicy(ToolPolicy):
         # Omitted when unset so existing profiles keep their fingerprints.
         if self.approval_gate is not None:
             result["approval_gate"] = self.approval_gate
+        if self.expires_in_seconds is not None:
+            result["expires_in_seconds"] = self.expires_in_seconds
         return result
 
     async def authorize(self, request: ToolPolicyRequest) -> ToolPolicyResult:
@@ -830,6 +840,7 @@ class ParameterConstrainedToolPolicy(ToolPolicy):
                         else violation
                     ),
                     metadata=metadata,
+                    approval_expires_in_seconds=None if invalid else self.expires_in_seconds,
                 )
                 if invalid or self.decision == ToolPolicyDecision.DENY:
                     return result

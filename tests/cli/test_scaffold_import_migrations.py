@@ -170,8 +170,13 @@ def test_removed_module_imports_name_the_generated_lines_to_delete(tmp_path):
 def test_project_with_a_removed_module_import_gets_the_step_at_check_and_startup(
     tmp_path, monkeypatch, capsys
 ):
-    assert main(["new", "probe", "--preset", "long-running", "--dir", str(tmp_path.resolve())]) == 0
+    assert main(["new", "probe", "--dir", str(tmp_path.resolve())]) == 0
     project = tmp_path / "probe"
+    with (project / "pyproject.toml").open("a", encoding="utf-8") as pyproject:
+        pyproject.write('\n[tool.cayu.workers]\njobs = "operations.jobs:run_jobs"\n')
+    (project / "operations" / "jobs.py").write_text(
+        "from app import build_app\n\n\nasync def run_jobs() -> None:\n    build_app()\n"
+    )
     assert not any(
         item.code == "SCAFFOLD_IMPORT_REMOVED" for item in check_declared_scaffold_source(project)
     )
@@ -191,7 +196,7 @@ def test_project_with_a_removed_module_import_gets_the_step_at_check_and_startup
     assert "and not model_policy_enabled()" in output
     assert "SCAFFOLD_APPLICATION_NOT_IMPORTED" in output
 
-    for command in (["worker", "timers"], ["serve", "--dev"]):
+    for command in (["worker", "jobs"], ["serve", "--dev"]):
         assert main(command) == 1
         error = capsys.readouterr().err
         assert "No module named 'cayu.model_policy'. Cayu 0.24.0 removed" in error
@@ -200,5 +205,5 @@ def test_project_with_a_removed_module_import_gets_the_step_at_check_and_startup
 
     # A missing module Cayu never removed keeps Python's own message.
     app.write_text(source.replace(anchor, anchor + "import cayu.not_a_module\n"))
-    assert main(["worker", "timers"]) == 1
+    assert main(["worker", "jobs"]) == 1
     assert capsys.readouterr().err.strip().endswith("No module named 'cayu.not_a_module'")

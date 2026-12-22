@@ -54,6 +54,7 @@ from cayu.cli.scaffold_check import _scaffold_contract
 from cayu.cli.scaffold_ci import generated_ci_choice
 from cayu.cli.scaffold_convention import _creation_command, local_database_path
 from cayu.cli.scaffold_plan import (
+    REMOVED_PRESET_STEP,
     UNKNOWN_NAME_CODES,
     ApplicationPlan,
     ScaffoldPlanError,
@@ -214,9 +215,12 @@ def plan_preset_conversion(
             reason = f"the declared scaffold plan names something this Cayu doesn't know: {exc}"
         else:
             reason = f"the declared scaffold plan is invalid: {exc}"
+        explained = reason
         if newer_cayu_may_read(exc.code):
-            reason = _with_newer_cayu(reason, root, document)
-        return _manual(reason)
+            explained = _with_newer_cayu(reason, root, document)
+        if explained == reason and exc.code == "unknown_preset":
+            explained = f"{reason}. {REMOVED_PRESET_STEP}"
+        return _manual(explained)
     try:
         target = normalize_application_plan(
             name=name,

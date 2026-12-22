@@ -8,6 +8,7 @@ from tests._session_provenance import fixture_session_invocation
 
 from cayu import AgentSpec
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
+from cayu.server.tool_policy_details import policy_details
 from cayu.sessions.records import Session, SessionStatus
 from cayu.tools import (
     ANY_TAINT_LABEL,
@@ -301,6 +302,36 @@ def test_parameter_constrained_policy_names_its_approval_gate() -> None:
     }
     with pytest.raises(ValueError, match="approval_gate"):
         ParameterConstrainedToolPolicy(rules, approval_gate=" ")
+
+
+def test_parameter_constrained_policy_bounds_its_approvals() -> None:
+    rules: dict[str, Iterable[ParameterRule]] = {
+        "send_notice": (EveryCallRule(),),
+        "ask_user": (RequiredFieldRule("question"),),
+    }
+    approval = ToolPolicyDecision.REQUIRE_APPROVAL
+    bounded = ParameterConstrainedToolPolicy(rules, decision=approval, expires_in_seconds=60)
+
+    paused = asyncio.run(bounded.authorize(_request(tool_name="send_notice")))
+    assert paused.decision == approval and paused.approval_expires_in_seconds == 60
+    # A validity denial is not an approval, so nothing expires.
+    invalid = asyncio.run(bounded.authorize(_request(tool_name="ask_user")))
+    assert invalid.decision == ToolPolicyDecision.DENY
+    assert invalid.approval_expires_in_seconds is None
+    # Only a set expiry enters the profile, so existing profiles keep their fingerprints.
+    unbounded = ParameterConstrainedToolPolicy(rules, decision=approval)
+    assert bounded._execution_profile_material() == {
+        **(unbounded._execution_profile_material() or {}),
+        "expires_in_seconds": 60,
+    }
+    assert (
+        "An unanswered approval expires after 60 seconds and denies the call."
+        in (policy_details(bounded, "send_notice")[0])
+    )
+    with pytest.raises(ValueError, match="positive"):
+        ParameterConstrainedToolPolicy(rules, decision=approval, expires_in_seconds=0)
+    with pytest.raises(ValueError, match="REQUIRE_APPROVAL"):
+        ParameterConstrainedToolPolicy(rules, expires_in_seconds=60)
 
 
 def test_parameter_constrained_policy_copies_execution_profile_identity() -> None:

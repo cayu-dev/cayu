@@ -48,7 +48,7 @@ Every app has the generated Overview and Settings, and its navigation links to
 Cayu's Inbox (`/cayu/inbox`), where approvals and questions are decided, and to the
 Developer dashboard. What `web/src/agent/` adds depends on the preset: the agent
 preset has Conversations, which start and continue the agent's sessions through
-Cayu's API at `/api`, and Task runs; coding and long-running have Task runs; with
+Cayu's API at `/api`, and Task runs; coding has Task runs; with
 organizations it has Conversations and Members, scoped to the person's
 organizations (`cayu guide b2b`). An Agent with the `knowledge` capability (the agent and
 coding presets, and the agent preset with organizations) also has the generated Knowledge

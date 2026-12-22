@@ -255,8 +255,8 @@ def worker_wake_findings(
                     "starts it."
                 ),
                 hint=(
-                    "Create the tasks where the work arises, as the long-running preset's "
-                    "PauseTimers does from after_session_interrupted, or remove "
+                    "Create the tasks where the work arises, as PauseTimers in `cayu guide "
+                    "long-running` does from after_session_interrupted, or remove "
                     "--until-idle so the worker keeps running."
                 ),
                 anchor="worker-until-idle-strands-work",

@@ -47,7 +47,7 @@ def _texts(capsys: pytest.CaptureFixture[str]) -> dict[str, str]:
     }
     for topic in GUIDES:
         texts[f"cayu guide {topic}"] = _output(capsys, "guide", topic)
-    for preset in ("agent", "coding", "long-running"):
+    for preset in ("agent", "coding"):
         texts[f"{preset} AGENTS.md"] = project_files("acme", preset=preset)["AGENTS.md"]
     return texts
 
@@ -104,7 +104,7 @@ def test_a_projects_readme_and_agents_md_point_at_the_app_ui_guide() -> None:
         for spec in PRESETS
         if WEB_APP in spec.default_capabilities
     }
-    assert {"agent", "coding", "long-running", "b2b"} <= projects.keys()
+    assert {"agent", "coding", "b2b"} <= projects.keys()
     projects["agent with organizations"] = project_files(
         "acme",
         application_plan=normalize_application_plan(
