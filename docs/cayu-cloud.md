@@ -3888,11 +3888,17 @@ which defaults it takes. An Agent's policy follows the catalog with `--applicati
 --follow-catalog`: it then names no models of its own, and the Agent may use whatever the
 Organization's policies allow, as they change, while its own caps and default stay. `show`
 reports that as `follows_organization` and lists the policy's models as "(the Organization's)";
-`follows_catalog` stays about the Organization's policy. A Cayu Cloud lets either policy
-follow the catalog only once its operator turns that on; until then, and on a Cloud too old for
-it, the edit is refused with `unsupported_request`, the error says so, and nothing changes. A
-scope with no policy gets one; an Agent's new policy allows the Organization's models unless
-`--model` names fewer, or follows them with `--follow-catalog`.
+`follows_catalog` stays about the Organization's policy. An Agent's policy may follow on any
+current Cayu Cloud; the Organization's follows only once the Cloud's operator turns that on.
+Where a Cloud doesn't allow it (or is too old for it), the edit is refused with
+`unsupported_request` and nothing changes; the error says which part was refused and what to
+do instead. A scope with no policy gets one, from `models set` or `limits set`: an Agent's new
+policy follows the Organization's models unless `--model` names fewer, so models the
+Organization gains later reach it. A `--default` given to an Agent's policy that follows
+must be among the Organization's models, or it is refused before anything changes. On a
+Cloud too old for an Agent's policy that follows, `limits set` and `models set --default` say to give the Agent its
+models with `--model` first. A key's new policy, which can't follow, copies the models
+allowed above it. An existing policy keeps its models when only its caps or default change.
 When a scope has several policies, `--policy POLICY_ID` names the one to change. A key's models
 are its own (`keys restrict`). `status` shows which model each of the Agent's Runtime replicas
 installed and why it refused a policy, if it did.

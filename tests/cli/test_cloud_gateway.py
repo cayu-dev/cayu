@@ -2280,7 +2280,8 @@ def test_models_set_follow_catalog_for_an_agent_says_why_an_install_refuses_it(
     assert "this install doesn't let a policy follow the catalog" in message
     assert "this Agent's models follow its Organization's" in message
     assert "nothing was changed" in message
-    assert "its operator turns on following the catalog" in message
+    assert "a Cayu Cloud from before Agent policies could follow refuses it" in message
+    assert "operator" not in message
     assert "--model" in message
 
 
@@ -2407,7 +2408,7 @@ def test_models_set_follow_catalog_refused_by_cloud_keeps_its_code(
     assert "nothing was changed" in message
 
 
-def test_models_set_on_an_agent_inherits_the_catalog_its_organization_follows(
+def test_models_set_default_on_an_agent_without_a_policy_follows_its_organization(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake = cloud(
@@ -2432,14 +2433,151 @@ def test_models_set_on_an_agent_inherits_the_catalog_its_organization_follows(
     assert code == 0, output
     (change,) = _body(fake.requests[-1])["changes"]
     assert change["scope"] == "agent"
-    assert change["rules"]["allowed_models"] == ["claude-haiku", "claude-opus", "claude-sonnet"]
+    assert change["rules"]["follows_catalog"] is True
+    assert change["rules"]["allowed_models"] == []
     assert change["rules"]["default_model"] == "claude-haiku"
+
+
+def test_models_set_default_on_an_agent_without_a_policy_must_be_its_organization_s(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200,
+                json=_configuration(
+                    _row("agent", "my-agent"), _row("organization", "org_1", _ORG_POLICY)
+                ),
+            ),
+        }
+    )
+
+    code, output = _run(
+        ["models", "set", "--application", "my-agent", "--default", "claude-opus"], capsys
+    )
+
+    # Cloud would take it and refuse only the Agent's requests, so it's refused here.
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert "claude-opus isn't among its Organization's models" in output["error"]["message"]
+    assert all(request.url.path not in (_EDIT, _CATALOG) for request in fake.requests)
+
+
+@pytest.mark.parametrize(("default", "sent"), [("claude-opus", False), ("claude-haiku", True)])
+def test_models_set_default_on_the_following_policy_a_cap_created_must_be_its_organization_s(
+    cloud, capsys: pytest.CaptureFixture[str], default: str, sent: bool
+) -> None:
+    organization = _row(
+        "organization", "org_1", _policy("organization", "org_1", "o1", models=["claude-haiku"])
+    )
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200, json=_configuration(_row("agent", "my-agent"), organization)
+            ),
+            ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
+        }
+    )
+    code, output = _run(
+        ["limits", "set", "--application", "my-agent", "--cap", "weekly=10"], capsys
+    )
+    assert code == 0, output
+    (created,) = _body(fake.requests[-1])["changes"]
+    following = _policy("agent", "my-agent", created["policy_id"], models=[])
+    following["rules"] = created["rules"]
+    fake.routes[("POST", _READ)] = httpx.Response(
+        200, json=_configuration(_row("agent", "my-agent", following), organization)
+    )
+    edits = [request.url.path for request in fake.requests].count(_EDIT)
+
+    code, output = _run(
+        ["models", "set", "--application", "my-agent", "--default", default], capsys
+    )
+
+    assert [request.url.path for request in fake.requests].count(_EDIT) == edits + sent
+    if sent:
+        assert code == 0, output
+        (change,) = _body(fake.requests[-1])["changes"]
+        assert change["rules"] == {**created["rules"], "default_model": default}
+    else:
+        # Cloud would take it and refuse only the Agent's requests, so it's refused here.
+        assert code == 2
+        assert output["error"]["category"] == "invalid_input"
+        assert f"{default} isn't among its Organization's models" in output["error"]["message"]
+
+
+def test_models_set_follow_catalog_with_a_default_outside_the_organization_s_is_refused(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    listed = _policy("agent", "my-agent", "a1", models=["claude-haiku"])
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200,
+                json=_configuration(
+                    _row("agent", "my-agent", listed), _row("organization", "org_1", _ORG_POLICY)
+                ),
+            ),
+        }
+    )
+
+    code, output = _run(
+        [
+            "models",
+            "set",
+            "--application",
+            "my-agent",
+            "--follow-catalog",
+            "--default",
+            "claude-opus",
+        ],
+        capsys,
+    )
+
+    assert code == 2
+    assert "claude-opus isn't among its Organization's models" in output["error"]["message"]
+    assert all(request.url.path != _EDIT for request in fake.requests)
+
+
+def test_models_set_models_on_an_agent_without_a_policy_sends_just_them(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200,
+                json=_configuration(
+                    _row("agent", "my-agent"), _row("organization", "org_1", _following())
+                ),
+            ),
+            ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
+        }
+    )
+
+    code, output = _run(
+        ["models", "set", "--application", "my-agent", "--model", "claude-haiku"], capsys
+    )
+
+    assert code == 0, output
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert change["before"] is None
+    assert change["rules"]["allowed_models"] == ["claude-haiku"]
+    assert "follows_catalog" not in change["rules"]
+    assert all(request.url.path != _CATALOG for request in fake.requests)
 
 
 # Limits
 
 
-def test_limits_set_keeps_other_periods_and_creates_an_agent_policy(
+def test_limits_set_creates_an_agent_policy_that_follows_its_organization(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake = cloud(
@@ -2461,10 +2599,111 @@ def test_limits_set_keeps_other_periods_and_creates_an_agent_policy(
     assert code == 0
     (change,) = _body(fake.requests[-1])["changes"]
     assert change["scope"] == "agent"
+    assert change["before"] is None
+    # A copy of today's models would keep the Agent from models the Organization gains later.
+    assert change["rules"] == {
+        "schema_version": 1,
+        "allowed_models": [],
+        "follows_catalog": True,
+        "default_model": None,
+        "hard_limits": [
+            {"schema_version": 1, "period": "weekly", "ceiling_nano_usd": 10_000_000_000}
+        ],
+    }
+
+
+def test_limits_set_on_an_agent_says_what_to_do_when_cloud_refuses_following(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200,
+                json=_configuration(
+                    _row("agent", "my-agent"), _row("organization", "org_1", _ORG_POLICY)
+                ),
+            ),
+            ("POST", _EDIT): _refusal(
+                400, "unsupported_request", "The request is not supported by this route."
+            ),
+        }
+    )
+
+    code, output = _run(
+        ["limits", "set", "--application", "my-agent", "--cap", "weekly=10"], capsys
+    )
+
+    assert code == 2
+    assert output["error"]["code"] == "unsupported_request"
+    message = output["error"]["message"]
+    assert "not supported by this route" in message
+    assert "doesn't take an Agent policy that follows its Organization's models" in message
+    assert "models set --application my-agent --model MODEL" in message
+    # Refused, not retried with a copy.
+    assert [request.url.path for request in fake.requests].count(_EDIT) == 1
+
+
+def test_limits_set_keeps_the_models_of_an_agent_s_policy_and_other_periods(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    listed = _policy(
+        "agent", "my-agent", "a1", models=["claude-haiku"], caps=[("daily", 1_000_000_000)]
+    )
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200,
+                json=_configuration(
+                    _row("agent", "my-agent", listed), _row("organization", "org_1", _ORG_POLICY)
+                ),
+            ),
+            ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
+        }
+    )
+
+    code, _ = _run(["limits", "set", "--application", "my-agent", "--cap", "weekly=10"], capsys)
+
+    assert code == 0
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert change["policy_id"] == "a1"
+    assert change["before"] == listed
+    assert change["rules"] == {
+        **listed["rules"],
+        "hard_limits": [
+            {"schema_version": 1, "period": "daily", "ceiling_nano_usd": 1_000_000_000},
+            {"schema_version": 1, "period": "weekly", "ceiling_nano_usd": 10_000_000_000},
+        ],
+    }
+
+
+def test_limits_set_creates_a_key_policy_that_copies_the_models_above_it(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json=_IDENTITY),
+            ("POST", _READ): httpx.Response(
+                200,
+                json=_configuration(
+                    _row("key", "key1"), _row("organization", "org_1", _ORG_POLICY)
+                ),
+            ),
+            ("POST", _EDIT): httpx.Response(200, json={"schema_version": 1}),
+        }
+    )
+
+    code, output = _run(["limits", "set", "--key", "key1", "--cap", "monthly=25"], capsys)
+
+    assert code == 0, output
+    (change,) = _body(fake.requests[-1])["changes"]
+    assert (change["scope"], change["before"]) == ("key", None)
+    # A key's policy can't follow, so it holds the models allowed above it.
     assert change["rules"]["allowed_models"] == ["claude-sonnet", "claude-haiku"]
-    assert change["rules"]["hard_limits"] == [
-        {"schema_version": 1, "period": "weekly", "ceiling_nano_usd": 10_000_000_000}
-    ]
+    assert "follows_catalog" not in change["rules"]
 
 
 def test_limits_set_sends_a_large_cap_and_shows_clouds_refusal_in_its_words(

@@ -15,8 +15,11 @@ serves when its operator turns it on (with WorkOS or OIDC sign-in):
   Organization's policy may follow the catalog (`follows_catalog`) instead of listing models:
   it then admits whatever the catalog serves, so `models show` reads the catalog to say what
   that is. An Agent's policy may follow it too: it then names no models of its own and the
-  Agent may use whatever its Organization's policies allow, as they change. A Cayu Cloud
-  allows either only once its operator turns following the catalog on.
+  Agent may use whatever its Organization's policies allow, as they change. An Agent's new
+  policy follows them unless `models set` gives it its own list; a key's new one copies the
+  models allowed above it, since a key's can't follow. The Organization's policy follows
+  only once the Cloud's operator turns that on; a Cayu Cloud too old for following refuses
+  the edit.
 - `limits` reads and sets spending caps at Organization, Agent and key scope, and alert
   budgets (`/v1/gateway/alerts/configurations`).
 - `usage` reads an Agent's settled requests and spend (`/v1/gateway/agents/{id}/usage`),
@@ -526,7 +529,8 @@ def _add_limits_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser
         help="Set or remove spending caps.",
         description=(
             "Set caps (--cap monthly=100) or remove them (--remove-cap weekly) at the scope. "
-            "Other periods' caps are kept; zero forbids spend. A key without a lifetime cap can "
+            "Other periods' caps are kept; zero forbids spend. An Agent without a policy gets "
+            "one that follows the Organization's models. A key without a lifetime cap can "
             "be given its first with --lifetime-cap."
         ),
     )
@@ -1603,7 +1607,8 @@ def _set_models(
         if rules.get("model_lock") is True and rules.get("default_model") is None:
             raise _error("invalid_input", "Choose a default model (--default) to lock Agents to.")
         default = rules.get("default_model")
-        # Following the catalog, Cloud decides which defaults it takes.
+        # Following the catalog, Cloud decides which defaults the Organization's takes; an
+        # Agent's is checked against its Organization's models in `_edit_policy`.
         if not _follows({"rules": rules}) and default not in (None, *rules["allowed_models"]):
             raise _error("invalid_input", f"The default model {default} isn't among its models.")
         return rules
@@ -1626,14 +1631,14 @@ def _set_models(
         if scope == "organization":
             explanation = (
                 "Cayu Cloud refused letting the Organization's models follow the catalog, "
-                "and nothing was changed; a Cayu Cloud older than that refuses it too."
+                "and nothing was changed: its operator turns that on, and a Cayu Cloud older "
+                "than that refuses it too."
             )
         else:
             explanation = (
                 "Cayu Cloud refused letting this Agent's models follow its Organization's, "
-                "and nothing was changed. A Cayu Cloud allows that only once its operator "
-                "turns on following the catalog, and an older one refuses it too; until then, "
-                "give the Agent its own list with --model."
+                "and nothing was changed; a Cayu Cloud from before Agent policies could follow "
+                "refuses it. Give the Agent its own list with --model instead."
             )
         raise _with_message(exc, f"{exc} {explanation}") from None
 
@@ -1842,8 +1847,9 @@ def _edit_policy(
     """Read the scope's policy, change one of its policies' rules and send the edit.
 
     The edit names what it read as its `before`, so Cloud refuses it if anything changed in
-    between. A scope without a policy gets a new one; its models are ``new_models`` or, below
-    the Organization, the models every policy above it allows.
+    between. A scope without a policy gets a new one with ``new_models``; without them, an
+    Agent's follows its Organization's models, so models the Organization gains later reach
+    it, and a key's, which can't follow, copies the models every policy above it allows.
     """
 
     configuration = _read_policy(client, organization, scope, scope_id)
@@ -1854,29 +1860,48 @@ def _edit_policy(
     policies = row.get("policies", [])
     policy = _chosen_policy(policies, policy_id)
     operation = str(uuid.uuid4())
+    # An Agent's new policy given no models follows its Organization's.
+    follows_implicitly = policy is None and scope == "agent" and new_models is None
     if policy is None:
-        models = (
-            list(new_models) if new_models is not None else _inherited_models(client, rows, scope)
-        )
-        # No new models is following the catalog (`--follow-catalog`).
-        if not models and new_models is None:
-            raise _error(
-                "invalid_input",
-                "The Organization allows no models yet. " + NO_MODELS_NEXT
-                if scope == "organization"
-                else "No models are allowed above this scope. " + NO_MODELS_NEXT,
-            )
-        rules = {
+        if new_models is not None:
+            models = list(new_models)
+        elif scope == "agent":
+            models = []
+        else:
+            models = _inherited_models(client, rows, scope)
+            if not models:
+                raise _error(
+                    "invalid_input",
+                    "The Organization allows no models yet. " + NO_MODELS_NEXT
+                    if scope == "organization"
+                    else "No models are allowed above this scope. " + NO_MODELS_NEXT,
+                )
+        rules: dict[str, Any] = {
             "schema_version": 1,
             "allowed_models": models,
             "default_model": None,
             "hard_limits": [],
         }
+        # No models is following the catalog: an Agent's, its Organization's models.
+        if not models:
+            rules["follows_catalog"] = True
         new_id = f"cli-{operation}"
     else:
         rules = dict(policy["rules"])
         new_id = policy["binding"]["policy_id"]
     edited = change(rules)
+    default = edited.get("default_model")
+    # Cloud takes a following Agent policy whatever its default and refuses only its requests.
+    if (
+        scope == "agent"
+        and _follows({"rules": edited})
+        and siblings_default is not _UNCHANGED
+        and default is not None
+        and default not in _inherited_models(client, rows, scope)
+    ):
+        raise _error(
+            "invalid_input", f"The default model {default} isn't among its Organization's models."
+        )
     held = _lifetime_caps(policy["rules"]) if policy is not None else []
     if held and _lifetime_caps(edited) != held:
         raise _error(
@@ -1915,7 +1940,17 @@ def _edit_policy(
         "before": {"schema_version": 1, "schedule": configuration["schedule"], "scopes": rows},
         "changes": changes,
     }
-    return _with_operation(client, _POLICY_EDIT, payload)
+    try:
+        return _with_operation(client, _POLICY_EDIT, payload)
+    except CloudApiError as exc:
+        if not follows_implicitly or exc.code != "unsupported_request":
+            raise
+        raise _with_message(
+            exc,
+            f"{exc} This Cayu Cloud doesn't take an Agent policy that follows its "
+            "Organization's models; give the Agent its models first with `cayu cloud gateway "
+            f"models set --application {scope_id} --model MODEL`, then retry.",
+        ) from None
 
 
 def _lifetime_caps(rules: Mapping[str, Any]) -> list[dict[str, Any]]:
