@@ -9536,6 +9536,7 @@ class CayuApp(
         stream = self._recovery_coordinator.recover_tool_approval_request(
             request=request,
             participant_context=participant_context,
+            task_id=task_id,
             before_mutation=lambda: self._require_continuation_recovery_execution(
                 participant_context=participant_context,
                 session_id=session_id,

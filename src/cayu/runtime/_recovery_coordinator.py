@@ -2979,6 +2979,7 @@ class RecoveryCoordinator:
         self,
         request: ToolApprovalRecoveryRequest | ToolEffectReconciliationRequest,
         *,
+        task_id: str | None,
         before_mutation: RecoveryMutationHook | None = None,
         after_admission: RecoveryMutationHook | None = None,
         participant_context: CollaborationAccessContext | None = None,
@@ -3038,6 +3039,8 @@ class RecoveryCoordinator:
             redactor=self._secret_redactor,
             runtime_session=loaded_session,
         )
+        if task_id != candidate_approval.task_id:
+            raise RuntimeError("Tool approval changed its attached task identity.")
         candidate_intent = pending_approval_reader.approval_resolution_intent_from_checkpoint(
             checkpoint,
             redactor=self._secret_redactor,
@@ -3428,6 +3431,7 @@ class RecoveryCoordinator:
                 async with _close_delegated_event_stream(
                     self.recover_tool_approval_request(
                         request,
+                        task_id=task_id,
                         before_mutation=before_mutation,
                         after_admission=after_admission,
                         participant_context=participant_context,
