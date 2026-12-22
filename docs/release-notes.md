@@ -1,5 +1,312 @@
 # Release notes
 
+## v0.31.0
+
+Upgrade: Run `cayu storage migrate` before deploying: storage moves to
+revision 170, an additive revision that keeps compatibility floor 161, so a
+deploy can be rolled back to 0.30.0 by redeploying it. Server contract moves
+to 95 and app manifest schema to 20; no CLI JSON `schema_version` changed.
+Sessions asleep in `sleep_until` or waiting for an `ask_user` answer now carry
+on across an upgrade of Cayu alone, unless the application sets an
+`ExecutionProfilePolicy`: then let them finish on 0.30.0 first. Read Breaking changes if you use the Cayu
+Gateway (prompts are now cached by default), budgets or managed ceilings with it, Bedrock without a `cache_policy`,
+`prompt_cache_key`, hosted tools, knowledge flags, `series_for`, the Slack or
+GitHub write helpers, or a custom task worker setup that relies on a handler
+finishing after its lease is lost.
+
+### Breaking changes
+
+- Storage revision 170 must be applied with `cayu storage migrate` before
+  0.31.0 opens a session store. It replaces the usage triggers and adds an
+  index on hosted calls by tool; on PostgreSQL it locks the event tables while
+  it runs, so writers wait. 0.30.0 keeps working on the migrated schema, except
+  that a usage series whose buckets split an hour holding a hosted call billed
+  at a count other than one is refused there.
+- App manifest and generator schema 20 (was 19) keeps a hosted tool's settings
+  under `settings`, and server contract 95 (was 94) follows, because eval
+  results return the manifest. Upgrade servers, generated HTTP clients and
+  custom dashboards together. Every manifest's fingerprint changes. Schema 18
+  and 19 manifests without a hosted tool still load; a stored one with a hosted
+  tool, in an eval result or a baseline for example, is refused and has to be
+  recorded again. 0.30.0 can't read a schema 20 manifest, so after a rollback
+  it can't load eval results, baselines or comparisons recorded on 0.31.0.
+- Hosted tools are typed by the provider that runs them: `HostedTool` is the
+  shared type and each provider's tool a subclass.
+  `cayu.providers.hosted.copy_openai_web_search` is replaced by
+  `copy_hosted_tool`, and a custom adapter that overrides
+  `preflight_hosted_tools` gets `tuple[HostedTool, ...]` and must check the
+  types it accepts.
+- Budget limits from an application's `BudgetPolicy` that have no price book of
+  their own now price Cayu Gateway models from the Gateway's catalog, reserving
+  ones included, where they used to refuse every Gateway step. With
+  `allow_unpriced=True` such a limit used to count Gateway steps as zero; it now
+  reads the catalog and counts their price, and while the Gateway is down the
+  step waits through the lookup's retries (bounded by `max_elapsed_seconds`)
+  and is then admitted unpriced, as before.
+- A Gateway request with `service_tier` `flex`, `priority` or `fast` is priced
+  only by a price in that tier's `service_tier` pricing context. With a book
+  that has none for the model, a reserving budget refuses it as unpriced, where
+  it used to count it at the default rate. Price the tier, or drop the option.
+  `PriceBook.with_fallback` now adds a fallback's contextual price for a model
+  the book prices only in other contexts. A Gateway price book's identity
+  changes only for catalogs with tier or one-hour cache rows.
+- Hosted web searches on Anthropic and Gemini models are now priced from the
+  search price their providers publish, so steps that recorded such searches
+  move from unpriced to priced, past ones on open schedules included.
+- `BedrockProvider()` without a `cache_policy` caches Claude 5 models (and the
+  other families the bundled catalog marks as cacheable) by default. Their
+  requests carry cache points, so the first write of a cached prefix costs
+  Bedrock's cache-write rate. The cache policy is part of an execution profile:
+  a session of such an agent started before the upgrade is refused each time it
+  continues (`provider_request_policy`), unless the application's
+  `ExecutionProfilePolicy` adopts the change. Pass
+  `BedrockProvider(cache_policy=CachePolicy(breakpoints=()))` to keep caching
+  off.
+- `GatewayProvider` sends a `prompt_cache_key` by default, a digest of the
+  model, tool definitions and leading system prompt, so Claude routes cache a
+  session's prefix. A cache write costs more than plain input (1.25x for
+  Claude's five-minute cache) and pays off from the prefix's first reuse.
+  `GatewayProvider(prompt_cache_key=False)` keeps caching off; it then sends
+  `"cayu": {"prompt_cache": false}`, which a Gateway too old to know the field
+  refuses. A caller that set its own `cache_affinity_key` for the Gateway sets
+  `options["cayu_gateway"]["prompt_cache_key"]` instead. A model step in flight
+  across the upgrade and retried after it is sent as a new request, since the
+  request body and the idempotency key derived from it changed. Execution
+  profiles don't change.
+- Execution profiles leave prompt cache keys out. The provider adapter identity
+  changes once for `GatewayProvider(prompt_cache_key=True)`,
+  `ChatCompletionsProvider(prompt_cache_key=True)` on an endpoint other than
+  OpenAI's, and `ChatCompletionsProvider(prompt_cache_key=False)` on OpenAI's
+  API: sessions started with one of those before the upgrade are refused each
+  time they continue (`provider_adapter`) unless the application's
+  `ExecutionProfilePolicy` adopts the change. Providers on their default keep their
+  identity.
+- A task worker whose lease is lost now cancels its handler at once instead of
+  waiting for it to finish. Run with `interrupt_on_cancel=False` to keep only
+  the signal. A store error during renewal is retried until the lease's own
+  deadline; when the lease runs out after such errors, the worker raises
+  `TaskClaimLost` chained to the error, where it used to raise the store error.
+- With `series_for` on a series the task store also keeps, the handler no longer
+  publishes the next occurrence before running the current one. A lost
+  occurrence then holds the series until abandoned-task recovery ends it, as for
+  a stored series without `series_for`.
+- Knowledge flags name the store they are about. Code that looked a flag up by
+  `knowledge_flag_key(ref, reason)` alone misses them: read through
+  `current_knowledge_flags` or `list_knowledge_flags`, or pass `store_id`.
+  Those two functions no longer take `store_id`; one store's flags are
+  `StoreFlags`. `CannotTellSettlement.__call__(ref, store)` takes the store (or
+  reader) the entry changed in. 0.30.0 doesn't read a flag that names its store:
+  after a rollback, flags raised on 0.31.0 are plain notices there, which checks
+  and maintenance passes don't see, and a question a person hasn't answered yet
+  reads as answered. Settle open flags and questions before rolling back.
+- A knowledge maintenance pass resolves only flags it read before its checks
+  ran, and only while each is still that flag. An application's own
+  `NoticeWriter`, or a `NoticeStore` that overrides `resolve_notice`, must accept
+  `seen`. `KnowledgeFlagMaintenanceResult.raised` no longer lists flags that were
+  only kept, and a flag raised or changed while a pass runs settles on the next
+  pass.
+- `knowledge_check_producer` and the unused-knowledge producer read every active
+  entry by default, a list page at a time, instead of the first 1,000. Pass
+  `max_entries=1000` for the old bound. The unused-knowledge producer raises
+  `ValueError` for a `max_entries` that isn't a positive int.
+- `cayu.connectors.slack.tools(include_writes=True)` returns one more write tool,
+  `slack_delete_message`, which `slack.approval_policy()` holds for approval
+  like posts and edits. An agent that takes the whole list offers it to its
+  model, and its sessions from before the upgrade are refused when they
+  continue, as for any change of tool set. To keep the earlier set, pick the
+  tools by name. `slack.approval_policy()` itself also changes, with or without
+  the new tool, so sessions of an agent that uses it need the application's
+  `ExecutionProfilePolicy` to adopt that (`execution_policies`). No new Slack
+  scope is needed.
+- `open_pull_request_once(executable=...)` is removed: pass
+  `modes={path: "100755"}`. `WrittenOnce` has a new `draft` field, so code that
+  compares whole values for a pull request sees `draft=False` or `True`.
+- `SessionCostSummary` built with an explicit `missing_pricing_by_provider` that
+  disagrees with its line items is refused.
+- The private `ToolContext._runtime_now()` is gone; use `ctx.now()`, which never
+  returns `None`.
+- 0.30.0 can't read records that only 0.31.0's new options write: a structured
+  output spec that names a `check` and the tool results it marks, a budget
+  limit or charge whose reservation holds searches, and a `[mutable_surfaces]`
+  declaration with `scope`. It counts an Anthropic web search call as one
+  search when it reads events. Leave these until you no longer need to roll
+  back.
+- A session paused on 0.31.0 in `sleep_until` or waiting for an `ask_user`
+  answer is refused by 0.30.0 when it continues after a rollback
+  (`ExecutionProfileMismatchError`, `runtime`). Pending approvals, finished
+  sessions and task series continue both ways.
+
+### Deprecations
+
+- `cayu.managed_settings.model_setting()`, deprecated in 0.19.0, and fencing
+  a claimed task mutation with only `lease_expires_at`, deprecated in 0.18.0,
+  remain deprecated and are due for removal in a future minor release. Use
+  `CayuApp.require_model()` with `register_agent(..., model_slot=...)`, and
+  pass the claim's `claim_generation`.
+
+### Added
+
+- `runner_agent_launch` takes a sandboxed Claude Code or Codex CLI's own login
+  by reference (`guest_secret_env`, `guest_secret_files`, `secret_resolver`),
+  from a vault or a host file. Only that launch's processes get it, in a guest
+  `HOME` of their own that is removed when the launch closes, and every value is
+  redacted from what is recorded. Setting `HOME` together with a login is
+  refused.
+- `cayu.vaults.redact_tar_stream` copies a workspace archive with each known
+  secret replaced in text files, and refuses one that holds a secret where it
+  can't be cut out safely, has an unexpected member or is damaged. It can't
+  recognize a secret that is compressed, encrypted or base64-encoded.
+- `ExternalAgentError.retry_at` says when a coding CLI's used-up quota window
+  resets, from the `quota_window` and `quota_resets_at` codes that the error,
+  `session.failed` and the task's error now carry.
+- An approval's single-item view (`GET /api/inbox/{id}`, `cayu inbox show` and
+  the dashboard's approval card) shows how the knowledge the waiting call rests
+  on stands now: current, replaced, retired or flagged, and when the record may
+  be incomplete. A caller sees only knowledge they may see; the rest reads as
+  withheld. `cayu.knowledge.reliance.knowledge_relied_on` reads it from Python.
+- `cayu cloud gateway models providers`, `fallback` and `pin` show and change
+  which providers serve a Gateway model, and budgets read a catalog whose models
+  have several providers. Upgrade every reader to 0.31.0 before a Gateway
+  groups its catalog.
+- `AnthropicWebSearch` runs Anthropic's own web search as a hosted tool, like
+  OpenAI's. Its calls, sources and citations are recorded, only the searches
+  Anthropic bills are counted, and the results go back unchanged on later
+  requests. An adapter can state a hosted call's billed count and tool name, and
+  usage, cost and tool totals follow them.
+- `BudgetReservation(max_web_search_calls=...)` holds a number of hosted web
+  searches at the book's search price, for example for a call charged through
+  `BudgetCharges`. An agent with a hosted tool still can't run under a strict
+  budget: its limits need `allow_unpriced=True`.
+- `BudgetCharges(app)` admits, settles and records a call an application makes
+  through a provider's own SDK under the same budget checks and reservations as
+  a model step.
+- Managed spending ceilings and an app's own budget limits price Cayu Gateway
+  models from the Gateway's catalog, and only ask the Gateway when its own steps
+  lack a price. A knowledge recheck's cap takes `cap_pricing` for the same.
+  `GatewayProvider.usage_price_book()` adds the model ids a Gateway retired, at
+  the price their past calls settle at, for cost reports.
+- `current_time` gives a model the time in UTC and in the Agent's timezone, a
+  live managed setting; new projects register it with `current_time_tool(app)`.
+  `ToolContext.now()` gives tools the application clock.
+- `run_sandbox_script(runner, SandboxScript(...), parameters=...)` runs a
+  reviewed script with its modules in a fresh directory and returns its output
+  files, exit code and egress requests. `runner.egress_events_settled()` waits
+  until the events of a command's completed egress requests are stored.
+- `cayu.approvals.DenialMemory` keeps a person's denial of a proposed tool call
+  as a knowledge entry and says whether a new proposal repeats one that still
+  stands.
+- `cayu.knowledge.edits.propose_knowledge_edit` lets application code propose an
+  edit of kept knowledge with its own reason and metadata, reviewed like a
+  check's correction.
+- Knowledge lookups name the store they read, from
+  `KnowledgeStore.read_store_identity()`, and a tool that reads the store without
+  recording what it showed leaves a lookup marked `unreported`. A call that
+  starts waiting for approval keeps a record of every revision its session, and
+  the sessions it was forked or started from, had been shown.
+- Structured output specs can name an application `check`, whose refusal goes
+  through the same repair turn and retry count as a schema failure.
+- `cayu task series skip SERIES_ID` cancels one queued occurrence of a stored
+  series, and the generated web app's Task runs page lists an Agent's task
+  series and can pause and resume them.
+- `cayu cloud reach calls` lists the calls Agents made to each other under reach
+  grants.
+- Connection slots declare the events their `on_connection_event` handlers take,
+  so Cayu Cloud sends a GitHub App's events only to the Agents that handle
+  them, and `cayu cloud connections github-events enable` has Cloud set the
+  App's webhook.
+- `cayu cloud sandboxes list --timing`, `--window-start` and `--window-end`
+  report sandbox timing from broker events, and brokered sandboxes report when
+  a caller returns, reuses or retires a sandbox to brokers that support it.
+- `cayu cloud compound changes approve --approve-controls FINGERPRINT` approves
+  reviewed changes to mandatory controls with a proposal, and the review shows
+  them apart from the plan.
+- `[mutable_surfaces]` takes `scope = "whole_agent"` or `"restricted"` with
+  `protected_paths`. `cayu objectives validate --json` shows the resulting
+  `editing_scope`, and explicit scopes protect the sources a scorer imports.
+- Slack: `slack_delete_message` and `SlackClient.delete_message`; the write-once
+  post helpers take a channel name (`resolve_channel`), a `deadline=`, the
+  client's own clock and sleep, and `adopt_ts=` to take over a message posted
+  before them.
+- `open_pull_request_once` opens drafts, can reuse a branch an earlier attempt
+  left, and takes file modes. `FakeGitHub` links sub-issues across one owner's
+  repositories.
+- `@cayu-tech/dashboard-parts` has a `Markdown` part for showing model text.
+- `cayu cloud connections add` adds a connector that takes neither a credential
+  nor a sign-in without waiting for one.
+
+### Changed
+
+- The newer-release notice reaches every session. Each coding-agent session
+  (Claude Code, Codex, Antigravity), terminal or working directory is told once
+  a day and again when a later release comes out; before, one session's notice
+  silenced it for everyone on the machine. The PyPI answer is reused for the 15
+  minutes PyPI declares, not a day. When a lookup fails, the notice goes by the
+  last release it saw, where before one failed lookup hid it for a day.
+- New Gateway projects default to `openai/gpt-6-luna`.
+- `cayu cloud env set NAME --secret` accepts a value of up to 131,072
+  characters, the longest environment string Linux starts a process with; it
+  refused anything over 64 KiB. Cayu Cloud makes the exact check, and a Cloud
+  with the lower limit refuses a larger value and stores nothing.
+- Generated projects keep local artifacts in the directory the host names for
+  persistent data. Existing projects aren't rewritten; make the same edit to
+  get it.
+- A change of the prices Cayu bundles no longer changes a budget policy
+  limit's identity, so sessions and reservations carry over. Bundled model and
+  price data are refreshed.
+- The connection client trusts Cayu Cloud's `sent` on a refused tool run, and
+  counts refusals Cloud answers before sending anything as unsent.
+- `cayu cloud cases write` reports a finished job's own outcome instead of
+  inferring it from the Agent's case counts, and exits 4 for a result it can't
+  read.
+- An idle task worker's sweep for expired task events uses the status index on
+  PostgreSQL.
+- A replayed eval case can put the whole input budget in one user message.
+
+### Fixed
+
+- Sessions asleep in `sleep_until` or waiting for an `ask_user` answer adopt a
+  change of Cayu alone when they continue, as pending approvals already did,
+  when the application sets no `ExecutionProfilePolicy`.
+- A paused model step keeps its final-tool completion across approval profile
+  adoption.
+- Task dispatch keeps a finished result when its terminal write loses the
+  lease or a renewal answers after it, and recovers a lost execution start
+  after a scheduled cancellation.
+- A worker doesn't run a continuation callback once its task's cancellation is
+  requested, retries a failed claim reclaim before reporting idle, and checks
+  the app's lifecycle before joining the shared dispatch poller.
+- Recovery fails the task attached to a closed approval's turn, binds a
+  provider-unavailable interruption to the resumed run, and replays consumed
+  wake receipts for timer answers.
+- A cancelled resume publishes deferred input first, and a model-step limit stop
+  finishes publishing when the stream closes.
+- `GatewayProvider` sends a model slot and native structured output without
+  copying the request, so calls with peer content no longer fail.
+- The budget check after a model step is bounded by the run's elapsed limit.
+- Editing scopes reserve evaluator imports for every Python loader suffix and
+  refuse wildcard imports, and their check walks directories the same way on
+  every supported Python.
+
+### Upgrade
+
+1. Let these finish on 0.30.0, as in earlier upgrades: parents that wait in the
+   foreground for a subagent, and turns queued through `TaskStoreDispatcher`.
+   With an `ExecutionProfilePolicy`, also sessions that are asleep or waiting
+   for an answer.
+2. Back up the database and run `cayu storage migrate` with 0.31.0. Workers on
+   0.30.0 keep running on the migrated schema; on PostgreSQL, writers wait
+   while it runs.
+3. Deploy 0.31.0.
+4. To roll back, let these finish on 0.31.0 first: turns queued through
+   `TaskStoreDispatcher`, parents that wait in the foreground for a subagent,
+   and sessions that are asleep or waiting for an answer. Settle open knowledge
+   flags and questions, then redeploy 0.30.0. No migration is needed to go back. Eval results recorded on
+   0.31.0 can't be loaded there.
+   Sessions started on 0.31.0 with a changed tool set (the whole Slack
+   `tools(include_writes=True)` list), or with one of the changed Bedrock,
+   prompt cache key or Slack approval settings above, are refused by 0.30.0 as
+   well.
+
 ## v0.30.0
 
 Upgrade: No storage migration is needed when moving from 0.29.0: storage
