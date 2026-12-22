@@ -767,6 +767,7 @@ def test_a_repeated_inbox_drop_on_a_recall_scope_replays_as_on_cayu_cloud(store_
                 "decided_at": recorded["decided_at"],
                 "decided_by": None,
                 "reason": None,
+                "evidence": None,
             }
             kept = client.post(settle, headers=other, json={"decision": "keep"})
             assert kept.status_code == 409, kept.text

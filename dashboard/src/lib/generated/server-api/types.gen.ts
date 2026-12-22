@@ -15265,7 +15265,8 @@ export type InboxSettleResponse = {
  *
  * ``decided_by`` is ``None`` when the Runtime has no record of the person: a
  * knowledge proposal dropped or kept outside the inbox, or a request settled
- * under open local access.
+ * under open local access. ``evidence`` is set only on a recovery settled on a
+ * validated receipt.
  */
 export type InboxSettlement = {
     /**
@@ -15277,10 +15278,41 @@ export type InboxSettlement = {
      * Decision
      */
     decision: 'approve' | 'deny' | 'expire' | 'answer' | 'recover' | 'dismiss' | 'keep' | 'drop' | 'acknowledge' | 'resolve';
+    evidence?: InboxSettlementEvidence | null;
     /**
      * Reason
      */
     reason?: string | null;
+};
+
+/**
+ * InboxSettlementEvidence
+ *
+ * The validated receipt a recovery settled on, as its session events record it.
+ */
+export type InboxSettlementEvidence = {
+    /**
+     * Outcome
+     */
+    outcome: 'completed' | 'failed';
+    /**
+     * Receipt Digest
+     */
+    receipt_digest: string;
+    /**
+     * Receipt Id
+     */
+    receipt_id: string;
+    /**
+     * Receipt Schema
+     */
+    receipt_schema: string;
+    /**
+     * Source
+     *
+     * Who vouched for the effect: the tool's reconciler looked it up, or a person attested to it (operator).
+     */
+    source: 'adapter' | 'reconciler' | 'operator';
 };
 
 /**

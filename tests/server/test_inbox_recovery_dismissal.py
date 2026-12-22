@@ -119,6 +119,7 @@ def test_dismissing_a_recovery_item_abandons_its_session(
         "tenant": None,
         "source": "http_auth",
     }
+    assert settlement["evidence"] is None
     assert _items(client, "signer") == []
     state = client.get(f"/api/inbox/{item['id']}", headers=_as("bystander"))
     assert state.status_code == 200, state.text

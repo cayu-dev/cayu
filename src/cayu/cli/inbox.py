@@ -1249,11 +1249,19 @@ def _print_state(state: dict[str, Any]) -> None:
     settlement = state.get("settlement")
     if isinstance(settlement, dict):
         decided_by = settlement.get("decided_by") or {}
+        evidence = settlement.get("evidence")
         rows += [
             ("decision", settlement.get("decision")),
             ("decided by", decided_by.get("subject")),
             ("decided at", settlement.get("decided_at")),
             ("reason", settlement.get("reason")),
+            (
+                "evidence",
+                f"receipt {evidence.get('receipt_id')} ({evidence.get('receipt_schema')}, "
+                f"{evidence.get('outcome')}, vouched by {evidence.get('source')})"
+                if isinstance(evidence, dict)
+                else None,
+            ),
         ]
     width = max(len(name) for name, _ in rows)
     for name, value in rows:

@@ -23,6 +23,7 @@ from pydantic import ValidationError
 from tests.core.test_abandoned_session_resume import _replay_provider
 from tests.runtime.runtime_provider_support import VersionedFakeProvider
 from tests.server.test_server_inbox import _as, _authenticate, _items, _portal, _settle
+from tests.server.test_workflow_event_exposure import _codec
 
 from cayu import (
     AgentSpec,
@@ -58,6 +59,7 @@ from cayu.sessions import SessionExecutionConfig
 from cayu.storage import SQLiteSessionStore
 from cayu.tools import ToolPolicy, ToolPolicyDecision, ToolPolicyResult
 from cayu.tools.user_input import UserInputTool
+from cayu.vaults.redaction import SecretRedactor
 
 _CHARGE_SCHEMA = {
     "type": "object",
@@ -176,7 +178,14 @@ class _ApproveCharges(ToolPolicy):
 
 
 def _charge_app(
-    store, tool: _Charge, reconciler: str, provider, *, clock=None, pause: str = "none"
+    store,
+    tool: _Charge,
+    reconciler: str,
+    provider,
+    *,
+    clock=None,
+    pause: str = "none",
+    secret: str | None = None,
 ) -> CayuApp:
     # "unrecorded": a call that keeps no effect record and isn't replayed.
     unrecorded = reconciler == "unrecorded"
@@ -185,6 +194,7 @@ def _charge_app(
     app = CayuApp(
         session_store=store,
         enable_logging=False,
+        secret_redactor=None if secret is None else SecretRedactor(secret),
         clock=clock,
         session_execution=SessionExecutionConfig(
             heartbeat_interval_seconds=0.05,
@@ -309,22 +319,31 @@ def _crash(
 
 @pytest.fixture
 def crashed(request, tmp_path):
-    """A server over a store whose charge call crashed; params: (reconciler, status[, pause])."""
+    """A server over a store whose charge call crashed.
+
+    Params: (reconciler, status[, pause[, secret]]); the secret is one the server redacts.
+    """
 
     reconciler, status, *rest = request.param
     pause = rest[0] if rest else "none"
+    secret = rest[1] if len(rest) > 1 else None
     path = tmp_path / "recover.sqlite"
     ledger = tmp_path / "charges.json"
     sid = "charge-" + uuid4().hex
     _crash(path, ledger, sid, reconciler, status, pause)
     recovery_now = datetime.now(UTC) + timedelta(minutes=2)
     app = _charge_app(
-        SQLiteSessionStore(path, ownership_clock=lambda: recovery_now),
+        SQLiteSessionStore(
+            path,
+            ownership_clock=lambda: recovery_now,
+            public_authority_alias_codec=None if secret is None else _codec(),
+        ),
         _Charge(ledger),
         reconciler,
         _replay_provider(),
         clock=lambda: recovery_now,
         pause=pause,
+        secret=secret,
     )
     lifecycle = ServerLifecycleConfig(orphaned_session_reconcile_interval_seconds=None)
     config = ServerConfig.protected(_authenticate, lifecycle=lifecycle)
@@ -353,6 +372,16 @@ def _counts(client, pause: str = "question") -> dict[str, int]:
 
 def _calls(ledger: Path) -> int:
     return ledger.with_suffix(".calls").read_text().count("\n")
+
+
+def _recorded_evidence(terminal) -> dict[str, str]:
+    """The public receipt fields the terminal event recorded, as the settled item shows them."""
+
+    recorded = terminal.payload["receipt_evidence"]
+    return {
+        name: recorded[name]
+        for name in ("receipt_id", "receipt_schema", "outcome", "source", "receipt_digest")
+    }
 
 
 @pytest.mark.parametrize("crashed", [("lookup", "succeeded")], indirect=True)
@@ -391,6 +420,13 @@ def test_a_lookup_settles_the_call_and_names_the_person(crashed):
     assert terminal.payload["effect_reconciled"] is True
     assert terminal.payload["reason"] == "Look it up."
     assert terminal.payload["resolved_by"]["subject"] == "signer"
+    # The settled item names the receipt the reconciler looked up.
+    assert settlement["evidence"] == _recorded_evidence(terminal)
+    assert settlement["evidence"]["receipt_id"] == "ch_1"
+    assert (settlement["evidence"]["source"], settlement["evidence"]["outcome"]) == (
+        "reconciler",
+        "completed",
+    )
     # The charge ran once, before the crash, and never again.
     assert _calls(ledger) == 1
 
@@ -472,6 +508,9 @@ def test_a_lookup_that_finds_nothing_leaves_the_item_pending_until_a_pointer(cra
     [terminal] = _terminal(client, app, sid)
     assert terminal.payload["result"]["structured"] == {"charge_id": "ch_9"}
     assert terminal.payload["receipt_evidence"]["source"] == "reconciler"
+    shown = client.get(f"/api/inbox/{item['id']}", headers=_as("bystander")).json()
+    assert shown["settlement"]["evidence"] == _recorded_evidence(terminal)
+    assert shown["settlement"]["evidence"]["receipt_id"] == "ch_9"
     assert _calls(ledger) == 1
 
 
@@ -493,11 +532,39 @@ def test_an_attested_tool_settles_on_the_persons_pointer(crashed):
     [terminal] = _terminal(client, app, sid)
     assert terminal.payload["receipt_evidence"]["source"] == "operator"
     assert terminal.payload["result"]["structured"] == {"charge_id": "ch_1"}
+    shown = client.get(f"/api/inbox/{item['id']}", headers=_as("bystander")).json()
+    assert shown["settlement"]["evidence"] == _recorded_evidence(terminal)
+    assert (
+        shown["settlement"]["evidence"]["source"],
+        shown["settlement"]["evidence"]["receipt_schema"],
+    ) == (
+        "operator",
+        "tests.charge.attested",
+    )
     assert terminal.payload["resolved_by"]["subject"] == "signer"
     replayed = _settle(client, item["id"], "signer", **body)
     assert replayed.status_code == 200, replayed.text
     assert replayed.json()["replayed"] is True
     assert _calls(ledger) == 1
+
+
+@pytest.mark.parametrize("crashed", [("lookup", "succeeded", "none", "completed")], indirect=True)
+def test_the_receipt_shows_as_the_events_show_it_when_a_secret_equals_its_outcome(crashed):
+    client, app, sid, _ledger = crashed
+    [item] = _items(client, "signer")
+    recovered = _settle(client, item["id"], "signer", decision="recover", reason="Look it up.")
+    assert recovered.status_code == 200, recovered.text
+    public_sid = app.project_session_id_for_exposure(sid)
+    events = client.get(f"/api/sessions/{public_sid}/events", headers=_as("signer")).json()
+    [terminal] = [
+        event["payload"]["receipt_evidence"]
+        for event in events["events"]
+        if event["type"] == EventType.TOOL_CALL_COMPLETED.value
+    ]
+    shown = client.get(f"/api/inbox/{item['id']}", headers=_as("bystander")).json()
+    evidence = shown["settlement"]["evidence"]
+    assert evidence == {name: terminal[name] for name in evidence}
+    assert (evidence["outcome"], evidence["receipt_id"]) == ("completed", "ch_1")
 
 
 @pytest.mark.parametrize("crashed", [("none", "succeeded")], indirect=True)
@@ -518,6 +585,7 @@ def test_an_external_call_without_a_reconciler_can_only_be_dismissed(crashed):
     assert [listed["id"] for listed in _items(client, "signer")] == [item["id"]]
     dismissed = _settle(client, item["id"], "signer", decision="dismiss", reason="Ended.")
     assert dismissed.status_code == 200, dismissed.text
+    assert dismissed.json()["item"]["settlement"]["evidence"] is None
     late = _settle(client, item["id"], "signer", decision="recover", reason="Ended.")
     assert late.status_code == 409, late.text
     assert late.json()["detail"]["code"] == "already_settled"
@@ -770,6 +838,11 @@ def test_a_reconciliation_under_a_dynamic_scope_withholds_the_reason(crashed, dy
     for event in (validated, terminal):
         assert event.payload["resolved_by"]["subject"] == "signer"
         assert "reason" not in event.payload
+    # The receipt is shown as the events record it, and the reason stays withheld.
+    shown = client.get(f"/api/inbox/{item['id']}", headers=_as("bystander")).json()
+    assert shown["settlement"]["evidence"] == _recorded_evidence(terminal)
+    assert shown["settlement"]["reason"] is None
+    assert "Look it up." not in json.dumps(shown)
     assert "Look it up." not in json.dumps([e.payload for e in events])
 
 

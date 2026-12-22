@@ -118,6 +118,7 @@ from cayu.server.inbox import (
     InboxRecovery,
     InboxSettledDecision,
     InboxSettlement,
+    InboxSettlementEvidence,
     InboxSettleRequest,
     InboxSettleResponse,
     InboxTaintSource,
@@ -429,6 +430,20 @@ def _decider(value: object) -> InboxDecider | None:
     except ValidationError:
         return None
     return InboxDecider(subject=actor.subject, tenant=actor.tenant, source=actor.source)
+
+
+def _receipt_evidence(value: object) -> InboxSettlementEvidence | None:
+    """The public receipt fields a reconciled terminal event recorded, or ``None``."""
+
+    if not isinstance(value, dict):
+        return None
+    recorded = {key: item for key, item in value.items() if isinstance(key, str)}
+    try:
+        return InboxSettlementEvidence.model_validate(
+            {name: recorded.get(name) for name in InboxSettlementEvidence.model_fields}
+        )
+    except ValidationError:
+        return None
 
 
 def _abandons_call(payload: dict[str, Any], reference: HumanAttentionReference) -> bool:
@@ -1285,6 +1300,13 @@ def inbox_operations(
             decided_at=record.event.timestamp,
             reason=cayu_app.redact_json(attribution.get("reason"))
             if type(attribution.get("reason")) is str
+            else None,
+            evidence=_receipt_evidence(
+                cayu_app._project_persisted_event_record_for_exposure(record).event.payload.get(
+                    "receipt_evidence"
+                )
+            )
+            if decision == "recover" and record.event.payload.get("effect_reconciled") is True
             else None,
         )
 

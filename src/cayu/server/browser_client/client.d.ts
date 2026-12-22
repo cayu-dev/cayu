@@ -334,6 +334,18 @@ export interface InboxSettlement {
   /** `null` when the Runtime has no record of the person. */
   decided_by: { subject: string; tenant: string | null; source: string | null } | null
   decided_at: string | null
+  /** The validated receipt a recovery settled on; `null` for every other settlement, absent from older servers. */
+  evidence?: InboxSettlementEvidence | null
+}
+
+/** The validated receipt a recovery settled on, as its session events record it. */
+export interface InboxSettlementEvidence {
+  receipt_id: string
+  receipt_schema: string
+  outcome: "completed" | "failed"
+  /** Who vouched for the effect: the tool's reconciler, or a person (operator). */
+  source: "adapter" | "reconciler" | "operator"
+  receipt_digest: string
 }
 
 /** One item's current state, wherever it was settled. */

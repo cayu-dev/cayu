@@ -20878,7 +20878,7 @@
     },
     "InboxSettlement": {
       "additionalProperties": false,
-      "description": "How an item was settled.\n\n``decided_by`` is ``None`` when the Runtime has no record of the person: a\nknowledge proposal dropped or kept outside the inbox, or a request settled\nunder open local access.",
+      "description": "How an item was settled.\n\n``decided_by`` is ``None`` when the Runtime has no record of the person: a\nknowledge proposal dropped or kept outside the inbox, or a request settled\nunder open local access. ``evidence`` is set only on a recovery settled on a\nvalidated receipt.",
       "properties": {
         "decided_at": {
           "anyOf": [
@@ -20918,6 +20918,16 @@
           "title": "Decision",
           "type": "string"
         },
+        "evidence": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/InboxSettlementEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "reason": {
           "anyOf": [
             {
@@ -20934,6 +20944,51 @@
         "decision"
       ],
       "title": "InboxSettlement",
+      "type": "object"
+    },
+    "InboxSettlementEvidence": {
+      "additionalProperties": false,
+      "description": "The validated receipt a recovery settled on, as its session events record it.",
+      "properties": {
+        "outcome": {
+          "enum": [
+            "completed",
+            "failed"
+          ],
+          "title": "Outcome",
+          "type": "string"
+        },
+        "receipt_digest": {
+          "title": "Receipt Digest",
+          "type": "string"
+        },
+        "receipt_id": {
+          "title": "Receipt Id",
+          "type": "string"
+        },
+        "receipt_schema": {
+          "title": "Receipt Schema",
+          "type": "string"
+        },
+        "source": {
+          "description": "Who vouched for the effect: the tool's reconciler looked it up, or a person attested to it (operator).",
+          "enum": [
+            "adapter",
+            "reconciler",
+            "operator"
+          ],
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "receipt_id",
+        "receipt_schema",
+        "outcome",
+        "source",
+        "receipt_digest"
+      ],
+      "title": "InboxSettlementEvidence",
       "type": "object"
     },
     "InboxTaintSource": {

@@ -298,18 +298,35 @@ class InboxDecider(_InboxModel):
     source: ResolutionActorSource | None = None
 
 
+class InboxSettlementEvidence(_InboxModel):
+    """The validated receipt a recovery settled on, as its session events record it."""
+
+    receipt_id: str
+    receipt_schema: str
+    outcome: Literal["completed", "failed"]
+    source: Literal["adapter", "reconciler", "operator"] = Field(
+        description=(
+            "Who vouched for the effect: the tool's reconciler looked it up, or a person "
+            "attested to it (operator)."
+        )
+    )
+    receipt_digest: str
+
+
 class InboxSettlement(_InboxModel):
     """How an item was settled.
 
     ``decided_by`` is ``None`` when the Runtime has no record of the person: a
     knowledge proposal dropped or kept outside the inbox, or a request settled
-    under open local access.
+    under open local access. ``evidence`` is set only on a recovery settled on a
+    validated receipt.
     """
 
     decision: InboxSettledDecision
     reason: str | None = None
     decided_by: InboxDecider | None = None
     decided_at: datetime | None = None
+    evidence: InboxSettlementEvidence | None = None
 
 
 class InboxKnowledgeRevision(_InboxModel):
@@ -660,5 +677,6 @@ __all__ = [
     "InboxSettleResponse",
     "InboxSettledDecision",
     "InboxSettlement",
+    "InboxSettlementEvidence",
     "resource_access_rule",
 ]

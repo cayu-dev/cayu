@@ -353,6 +353,7 @@ def test_approval_settles_once_and_every_surface_names_the_person(store_kind, tm
             "tenant": None,
             "source": "http_auth",
         }
+        assert body["item"]["settlement"]["evidence"] is None
         _wait_for_status(client, app, "close-september")
 
         # Every other place shows the same settled record, naming the person.

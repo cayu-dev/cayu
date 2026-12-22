@@ -90,6 +90,33 @@ def test_a_local_lookup_recovers_the_call_and_continues_the_session(
     assert recovered["session_status"] == "completed"
     assert _calls(ledger) == 1
 
+    # The settled item names the receipt the reconciler looked up.
+    assert main(["inbox", "show", item["id"], "--json"]) == 0
+    evidence = _json(capsys)["item"]["settlement"]["evidence"]
+    assert (evidence["receipt_id"], evidence["source"]) == ("ch_1", "reconciler")
+    assert main(["inbox", "show", item["id"]]) == 0
+    assert "receipt ch_1 (tests.charge, completed, vouched by reconciler)" in (
+        capsys.readouterr().out
+    )
+
+
+def test_a_local_structured_lookup_shows_the_receipt_it_settled_on(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    _crashed_project(monkeypatch, tmp_path, "lookup", "succeeded")
+    item = _the_item(capsys)
+    structured = '{"charge_id": "ch_1"}'
+    recover = ["inbox", "recover", item["id"], "--reason", "Saw it.", "--structured", structured]
+    assert main(recover) == 0
+    capsys.readouterr()
+    assert main(["inbox", "show", item["id"], "--json"]) == 0
+    evidence = _json(capsys)["item"]["settlement"]["evidence"]
+    assert (evidence["receipt_id"], evidence["receipt_schema"], evidence["source"]) == (
+        "ch_1",
+        "tests.charge",
+        "reconciler",
+    )
+
 
 def test_a_local_pointer_from_a_file_settles_an_attested_call(
     monkeypatch, tmp_path, capsys
@@ -118,6 +145,9 @@ def test_a_local_pointer_from_a_file_settles_an_attested_call(
         == 0
     )
     assert f"Recovered {item['id']}" in capsys.readouterr().out
+    # The person attested to the effect; the receipt says so.
+    assert main(["inbox", "show", item["id"]]) == 0
+    assert "(tests.charge.attested, completed, vouched by operator)" in capsys.readouterr().out
 
 
 def test_a_call_no_reconciler_checks_is_refused_before_anything_is_sent(
