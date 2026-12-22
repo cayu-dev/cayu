@@ -6,6 +6,10 @@ context's API key) and prints one JSON document. `list` reads every Agent the ca
 Agent as the signed-in person (`POST /v1/applications/{id}/inbox/{item_id}/settle`), and
 `decisions` lists Cloud's records of the decisions it carried and what each Agent answered.
 
+`recover` sends the evidence `cayu inbox recover` takes (`add_recovery_evidence_arguments`). Cloud
+waits 15 seconds for the Agent's check; when it stops waiting first it answers
+`decision_outcome_unknown`, and `show` reads whether the check settled the item.
+
 Deciding needs a person: an Organization API key can list but not decide. Decisions take
 `--idempotency-key` (`_cloud_writes`), and a refused one carries the item's current state when
 the Agent gave it.
@@ -33,11 +37,25 @@ from cayu.cli._cloud_writes import (
     send_write,
     write_key,
 )
-from cayu.cli._inbox_client import DECISION_FILTERS_UNSUPPORTED, DECISION_OUTCOMES
+from cayu.cli._inbox_client import (
+    CLOUD_CANT_RECOVER,
+    DECISION_FILTERS_UNSUPPORTED,
+    DECISION_OUTCOMES,
+    add_recovery_evidence_arguments,
+    check_reason,
+    cloud_predates_recover,
+    recovery_evidence,
+)
 
 #: The decisions an item takes, each a command of its own.
-DECISIONS = ("approve", "deny", "answer", "dismiss", "keep", "drop")
+DECISIONS = ("approve", "deny", "answer", "recover", "dismiss", "keep", "drop")
 _APPLICATION_HELP = "The Agent's name, slug or id."
+_RECOVER_HELP = (
+    " The item's `recovery`, which `show` prints, says what it takes: nothing for a lookup, "
+    "--structured naming the effect, or --outcome and --message for a call with no effect "
+    "record, as with `cayu inbox recover`. A check that outlasts Cayu Cloud's wait is answered "
+    "decision_outcome_unknown; read the item with `show` to see how it settled."
+)
 
 
 def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -84,6 +102,11 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         ("approve", "Approve an approval."),
         ("deny", "Deny an approval."),
         ("answer", "Answer a question."),
+        (
+            "recover",
+            "Recover a recovery item's tool call whose outcome is unknown, from evidence the "
+            "Agent checks, continuing its session.",
+        ),
         ("dismiss", "Dismiss a recovery item whose session won't continue, abandoning it."),
         ("keep", "Keep a knowledge proposal."),
         ("drop", "Drop a knowledge proposal."),
@@ -95,6 +118,7 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
                 f"{what} Cayu Cloud carries the decision to the Agent as you, and the Agent "
                 "records you as the person who decided. It needs a signed-in person, not an "
                 "API key, and an Agent on Cayu Cloud sign-in."
+                + (_RECOVER_HELP if name == "recover" else "")
             ),
         )
         decide.add_argument("item_id")
@@ -105,6 +129,10 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
             decide.add_argument(
                 "--reason", required=True, help="Why, recorded with the session's abandonment."
             )
+        if name == "recover":
+            decide.add_argument("--reason", required=True, help="Why, recorded with the recovery.")
+            add_recovery_evidence_arguments(decide)
+            decide.set_defaults(_cloud_preflight=_preflight_recover)
         if name == "approve":
             decide.add_argument(
                 "--arguments-file",
@@ -188,6 +216,16 @@ def inbox_command(
     try:
         result = send_write(client, "POST", f"{item}/settle", key=key, payload=_decision(arguments))
     except CloudWriteError as exc:
+        if action == "recover" and cloud_predates_recover(exc):
+            raise CloudWriteError(
+                CloudApiError(
+                    "api_request_rejected",
+                    CLOUD_CANT_RECOVER,
+                    status_code=422,
+                    code="recover_unsupported",
+                ),
+                idempotency_key=key,
+            ) from None
         # The Agent's refusal names the item's current state, and Cloud its record of the try.
         body = exc.body or {}
         exc.details.update(
@@ -201,6 +239,8 @@ def _decision(arguments: argparse.Namespace) -> dict[str, object]:
     payload: dict[str, object] = {"decision": arguments.inbox_command}
     if getattr(arguments, "reason", None) is not None:
         payload["reason"] = arguments.reason
+    if arguments.inbox_command == "recover":
+        payload.update(arguments.recover_evidence)
     if getattr(arguments, "arguments_file", None) is not None:
         path = arguments.arguments_file
         try:
@@ -223,6 +263,17 @@ def _decision(arguments: argparse.Namespace) -> dict[str, object]:
                     "invalid_input", f"Could not read the answer file {arguments.answer_file}."
                 ) from exc
     return payload
+
+
+def _preflight_recover(arguments: argparse.Namespace) -> None:
+    """Check `recover`'s reason and evidence, as `cayu inbox recover` does, before Cloud is
+    called."""
+
+    try:
+        check_reason(arguments.reason)
+        arguments.recover_evidence = recovery_evidence(arguments)
+    except ValueError as exc:
+        raise CloudApiError("invalid_input", str(exc)) from None
 
 
 def _decisions(

@@ -107,7 +107,7 @@ def test_each_decision_is_settled_on_the_agent_under_a_key(
         ("GET", _ORGANIZATIONS): _NAMED,
         ("GET", _APPS): httpx.Response(200, json=_AGENTS),
     }
-    for item in ("a", "b", "c", "d", "e", "f"):
+    for item in ("a", "b", "c", "r", "d", "e", "f"):
         routes[("POST", f"{_INBOX}/{item}/settle")] = httpx.Response(200, json=_SETTLED)
     fake = cloud(routes)
     agent = ["--application", "Month-end close"]
@@ -116,6 +116,7 @@ def test_each_decision_is_settled_on_the_agent_under_a_key(
         ["approve", "a", *agent, "--reason", "Recoded.", "--arguments-file", str(changed)],
         ["deny", "b", *agent, "--idempotency-key", "deny-1"],
         ["answer", "c", *agent, "--answer-file", str(answer)],
+        ["recover", "r", *agent, "--reason", "Checked Slack."],
         ["dismiss", "d", *agent, "--reason", "The run ended long ago."],
         ["keep", "e", *agent],
         ["drop", "f", *agent],
@@ -138,6 +139,7 @@ def test_each_decision_is_settled_on_the_agent_under_a_key(
         ),
         (f"{_INBOX}/b/settle", {"decision": "deny"}),
         (f"{_INBOX}/c/settle", {"decision": "answer", "answer": "Yes, hold it."}),
+        (f"{_INBOX}/r/settle", {"decision": "recover", "reason": "Checked Slack."}),
         (f"{_INBOX}/d/settle", {"decision": "dismiss", "reason": "The run ended long ago."}),
         (f"{_INBOX}/e/settle", {"decision": "keep"}),
         (f"{_INBOX}/f/settle", {"decision": "drop"}),
@@ -177,6 +179,107 @@ def test_a_refused_decision_names_its_code_key_and_the_items_state(
     assert output["error"]["code"] == "already_settled"
     assert output["error"]["idempotency_key"].startswith("inbox-approve-")
     assert output["error"]["item"]["settlement"]["decision"] == "deny"
+
+
+def _settle_routes(answer: httpx.Response) -> dict[tuple[str, str], httpx.Response]:
+    return {
+        ("GET", _ME): _IDENTITY,
+        ("GET", _ORGANIZATIONS): _NAMED,
+        ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+        ("POST", f"{_INBOX}/r/settle"): answer,
+    }
+
+
+_RECOVER = ["recover", "r", "--application", "month-end-close", "--reason", "Checked Slack."]
+
+
+def test_recover_sends_the_evidence_cayu_inbox_recover_takes(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    effect = tmp_path / "effect.json"
+    effect.write_text(json.dumps({"channel": "C0123", "ts": "1.2", "thread_ts": None}))
+    fake = cloud(_settle_routes(httpx.Response(200, json=_SETTLED)))
+
+    for evidence in (
+        ["--structured", f"@{effect}"],
+        ["--structured", '{"charge_id": "ch_1"}', "--answer", "Hold it."],
+        ["--outcome", "failed", "--message", "The export never ran."],
+    ):
+        code, output = _run([*_RECOVER, *evidence], capsys)
+        assert (code, output["operation"]) == (0, "inbox.recover"), output
+        assert output["result"]["settled"] is True
+        assert output["idempotency_key"].startswith("inbox-recover-")
+
+    recovered = {"decision": "recover", "reason": "Checked Slack."}
+    assert [body for _path, body, _key in _writes(fake)] == [
+        {**recovered, "structured": {"channel": "C0123", "ts": "1.2", "thread_ts": None}},
+        {**recovered, "structured": {"charge_id": "ch_1"}, "answer": "Hold it."},
+        {**recovered, "outcome": "failed", "message": "The export never ran."},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("evidence", "said"),
+    [
+        (["--outcome", "completed"], "--outcome and --message go together."),
+        (["--structured", "[1]"], "--structured must be a JSON object."),
+        (["--structured", "{"], "--structured must be a JSON object or @FILE."),
+        (["--answer", "  "], "--answer must be 1 to 16384 characters and not blank."),
+        (["--reason", "   "], "--reason must be 1 to 4096 characters and not blank."),
+        (["--reason", "x" * 4097], "--reason must be 1 to 4096 characters and not blank."),
+    ],
+)
+def test_recover_refuses_evidence_before_sending(
+    cloud, capsys: pytest.CaptureFixture[str], evidence: list[str], said: str
+) -> None:
+    fake = cloud(_settle_routes(httpx.Response(200, json=_SETTLED)))
+
+    code, output = _run([*_RECOVER, *evidence], capsys)
+
+    assert (code, output["error"]["category"]) == (2, "invalid_input")
+    assert said in output["error"]["message"]
+    # Refused before Cayu Cloud is called at all, as `cayu inbox recover` refuses it.
+    assert fake.requests == []
+
+
+def test_recover_shows_clouds_refusal_for_an_agent_that_cant_recover(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    message = "The Agent refused to recover this item: its Cayu may not recover tool calls yet."
+    refused = {"detail": {"code": "recover_unsupported", "message": message}}
+    cloud(_settle_routes(httpx.Response(422, json=refused)))
+
+    code, output = _run(_RECOVER, capsys)
+
+    assert (code, output["error"]["code"]) == (2, "recover_unsupported")
+    assert message in output["error"]["message"]
+    assert output["error"]["idempotency_key"].startswith("inbox-recover-")
+
+
+def test_recover_says_an_older_cloud_cant_recover(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    invalid = {"loc": ["body", "decision"], "msg": "Input should be ...", "type": "literal_error"}
+    cloud(_settle_routes(httpx.Response(422, json={"detail": [invalid]})))
+
+    code, output = _run(_RECOVER, capsys)
+
+    assert (code, output["error"]["code"]) == (2, "recover_unsupported")
+    assert "This Cayu Cloud can't recover a tool call yet." in output["error"]["message"]
+    assert output["error"]["idempotency_key"].startswith("inbox-recover-")
+
+
+def test_recover_names_the_new_item_a_call_left_unknown_waits_as(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    again = {"id": "inbox_r2", "status": "pending", "item": {"id": "inbox_r2"}}
+    detail = {"code": "outcome_still_unknown", "message": "Nothing found.", "item": again}
+    cloud(_settle_routes(httpx.Response(409, json={"detail": detail})))
+
+    code, output = _run(_RECOVER, capsys)
+
+    assert (code, output["error"]["code"]) == (2, "outcome_still_unknown")
+    assert output["error"]["item"]["id"] == "inbox_r2"
 
 
 def test_approve_refuses_arguments_that_are_not_a_json_object_before_sending(

@@ -6184,6 +6184,8 @@ cayu cloud inbox approve ITEM_ID --application my-agent --reason "Checked the to
 cayu cloud inbox approve ITEM_ID --application my-agent --arguments-file changed.json
 cayu cloud inbox deny ITEM_ID --application my-agent --reason "Wrong vendor."
 cayu cloud inbox answer ITEM_ID --application my-agent --answer "It's a split shipment."
+cayu cloud inbox recover ITEM_ID --application my-agent --reason "Checked Slack: the message is there."
+cayu cloud inbox recover ITEM_ID --application my-agent --reason "Found it." --structured @effect.json
 cayu cloud inbox dismiss ITEM_ID --application my-agent --reason "The run ended long ago."
 cayu cloud inbox keep ITEM_ID --application my-agent
 cayu cloud inbox drop ITEM_ID --application my-agent
@@ -6196,14 +6198,21 @@ cayu cloud inbox decisions --application my-agent --since 2d --outcome failed --
   or `unsupported`), and `complete` is false when one couldn't be read whole. A sleeping Agent
   is read only while one of its sessions waits for a person, so listing doesn't wake every
   Agent. With `--application` it reads that one Agent's inbox, waking it if it sleeps.
-- **Deciding.** `approve`, `deny`, `answer`, `dismiss`, `keep` and `drop` settle one item in
-  the Agent itself, so its own pages show it settled too, with you as the person who decided.
-  `approve --arguments-file` approves with changes: a JSON object of the arguments the tool
-  runs with instead. `answer` takes `--answer` or `--answer-file`, and `dismiss` (for a
-  recovery item whose session won't continue) needs `--reason`, recorded as the session is
-  abandoned. Deciding needs a signed-in person, since the Agent records who decided: an
-  Organization API key can list and read but not decide (`person_required`). Cloud decides
-  only for an Agent on Cayu Cloud sign-in (`agent_sign_in_required` otherwise).
+- **Deciding.** `approve`, `deny`, `answer`, `recover`, `dismiss`, `keep` and `drop` settle one
+  item in the Agent itself, so its own pages show it settled too, with you as the person who
+  decided. `approve --arguments-file` approves with changes: a JSON object of the arguments
+  the tool runs with instead. `answer` takes `--answer` or `--answer-file`, and `dismiss` (for
+  a recovery item whose session won't continue) needs `--reason`, recorded as the session is
+  abandoned. `recover` takes the same `--reason` and evidence as `cayu inbox recover`
+  ([Inbox](inbox.md)): nothing for a lookup, `--structured JSON|@FILE` naming the effect, or
+  `--outcome completed|failed --message TEXT`, with `--answer` for a call in a question's
+  round; the item's `recovery` says which. Cloud waits up to 15 seconds for the Agent's check;
+  one that takes longer is answered `decision_outcome_unknown`, and `show` reads how it
+  settled. When the check leaves the call unknown (`evidence_rejected`,
+  `outcome_still_unknown`), the error's `item` is the new item it waits as. A Cloud, or an
+  Agent's Cayu, that can't recover yet is refused with `recover_unsupported`. Deciding needs a signed-in person, since the Agent records who
+  decided: an Organization API key can list and read but not decide (`person_required`).
+  Cloud decides only for an Agent on Cayu Cloud sign-in (`agent_sign_in_required` otherwise).
 - **Reading back.** `show` is one item's state wherever it was settled: `pending` with the
   item, `settled` with who decided and when, `superseded` or `unavailable`. `decisions` lists
   Cloud's records of the decisions it carried, newest first, and what each Agent answered

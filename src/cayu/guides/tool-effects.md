@@ -400,7 +400,7 @@ app.register_agent(
 )
 ```
 
-The person who recovers the call (the inbox's `recover`
+The person who recovers the call (`cayu inbox recover`, or the inbox's `recover`
 decision) names its result in `structured`, which must match `result_schema`, and
 the call settles `completed` with that result. The receipt keeps
 `source: "operator"`, and the call's terminal event names the person and their

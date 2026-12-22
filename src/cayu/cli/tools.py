@@ -15,10 +15,9 @@ import asyncio
 import getpass
 import json
 import sys
-from pathlib import Path
 from typing import Any
 
-from cayu.cli._json_inputs import json_object_file
+from cayu.cli._json_inputs import json_object_argument
 from cayu.cli._output import add_output_options, output_destination, terminal_safe
 from cayu.cli.project import (
     ProjectError,
@@ -119,25 +118,13 @@ def run_tools(args: argparse.Namespace) -> int:
 
 async def _run(args: argparse.Namespace) -> int:
     try:
-        arguments = _arguments(args.arguments)
+        arguments = json_object_argument(args.arguments, "--args")
         subject = args.as_subject or _local_subject()
         return await _propose(args, arguments, subject)
     except (ProjectError, ValueError, KeyError, RuntimeError) as exc:
         message = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
         _error(args, str(message) or type(exc).__name__)
         return 1
-
-
-def _arguments(text: str) -> dict[str, Any]:
-    if text.startswith("@"):
-        return json_object_file(Path(text[1:]))
-    try:
-        value = json.loads(text)
-    except ValueError:
-        raise ValueError("--args must be a JSON object or @FILE.") from None
-    if type(value) is not dict:
-        raise ValueError("--args must be a JSON object.")
-    return value
 
 
 def _local_subject() -> str:

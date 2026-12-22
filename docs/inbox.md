@@ -837,6 +837,8 @@ $ cayu inbox list
 $ cayu inbox show inbox_...
 $ cayu inbox approve inbox_... --reason "Checked against the vendor master."
 $ cayu inbox deny inbox_... --reason "Wrong vendor."
+$ cayu inbox recover inbox_... --reason "Ask Slack whether it was posted."
+$ cayu inbox recover inbox_... --reason "Found it in #ops." --structured @message.json
 $ cayu inbox dismiss inbox_... --reason "The run ended on Oct 25."
 $ cayu inbox approve --session invoice-7 --reason "Checked."
 $ cayu inbox answer inbox_... "Week of 17 November"
@@ -846,6 +848,24 @@ $ cayu inbox list --as alice
 $ cayu inbox approve inbox_... --remember
 ```
 
+`recover` recovers a recovery item that lists `recover`, as
+[Recovering a recovery item](#recovering-a-recovery-item) describes, with the required
+`--reason`. With no evidence, the tool's reconciler looks the call up; `--structured`
+(a JSON object, or `@FILE` naming one) names the effect for it to check; and for a call
+with no effect record, `--outcome completed|failed --message TEXT` says what happened.
+`--answer TEXT` adds the question's answer for a call in a question's round. `show`
+prints what the item takes and the command to run, with the evidence fields its
+reconciler reads. A recovery item that lists only `dismiss` is refused
+(`not_recoverable`) before anything is sent. Locally the session then continues in this
+process, as after an approval. When the reconciler can't settle the call
+(`evidence_rejected`, `outcome_still_unknown`), the error names the item it waits as
+again. On a Cayu Cloud Agent, `recover_unsupported` means the Cloud, or the Agent's
+Cayu, can't recover yet, and the error says which; when Cloud stops waiting for a slow
+check (`decision_outcome_unknown`), the command reads the item back for up to 330 seconds and
+reports it settled once it is. `cayu inbox` sends no `review_reference` with a
+recovery, so in an application with a human-review policy a call from an approval's
+round is refused with `not_settleable`; recover it through the settle route with a
+review issued to you.
 `dismiss` takes recovery items, approvals and questions, as described above.
 `acknowledge` takes notices. On a Cayu Cloud Agent (`--application`),
 `acknowledge --idempotency-key KEY` (1 to 128 characters) sends the acknowledgement under
@@ -882,7 +902,7 @@ counts what it listed, and a page asks `GET /api/inbox/counts`, so `cayu inbox l
 --limit 1` answers whether anything is waiting without listing every item. When the
 inbox can't count exactly, `counts` is null and `counts_unavailable_reason` says why.
 
-`show`, `approve`, `deny`, `answer` and `dismiss` take the item's id, or `--session ID` instead:
+`show`, `approve`, `deny`, `answer`, `recover` and `dismiss` take the item's id, or `--session ID` instead:
 the session's pending actions are then read directly (as `list --session` reads them,
 not through the paged listing), and the command acts on the session's one item of
 the kind it settles. A session waiting on several is refused with their ids. `cayu

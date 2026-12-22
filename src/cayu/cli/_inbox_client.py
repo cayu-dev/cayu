@@ -33,7 +33,11 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import quote
 
+from cayu.cli._json_inputs import json_object_argument
+
 if TYPE_CHECKING:
+    import argparse
+
     from cayu.applications import CayuApp
     from cayu.cli._cloud_api import CloudApiClient, CloudApiError
     from cayu.runtime.loop_policies import LoopPolicy
@@ -58,6 +62,101 @@ _LEFT_OUT_READS = 8
 #: How often the local client checks whether a continued session is still running.
 _CONTINUATION_POLL_SECONDS = 0.2
 _RUNNING = frozenset({"pending", "running", "interrupting"})
+#: How long the CLI reads a recovery item back after Cloud stopped waiting for the Agent (Cloud
+#: waits 15 seconds, then answers `decision_outcome_unknown`): a reconciler may take up to 300
+#: seconds from when the Agent took the request, which this covers with room for the reads.
+_RECOVER_WAIT_SECONDS = 330.0
+_RECOVER_POLL_SECONDS = 5.0
+#: How a Cayu Cloud that predates recovering refuses it: an unknown decision or fields.
+_RECOVER_REFUSALS = frozenset(
+    {
+        ("body.decision", "literal_error"),
+        ("body.decision", "enum"),
+        ("body.structured", "extra_forbidden"),
+        ("body.outcome", "extra_forbidden"),
+        ("body.message", "extra_forbidden"),
+    }
+)
+
+
+#: The longest `--reason` the inbox takes.
+REASON_MAX_CHARS = 4096
+#: The longest `--message` and `--answer` a recovery takes (the inbox's own bound).
+RECOVERY_TEXT_MAX_CHARS = 16_384
+
+
+def add_recovery_evidence_arguments(parser: argparse.ArgumentParser) -> None:
+    """The evidence a recovery takes, the same for `cayu inbox recover` and `cayu cloud inbox
+    recover`; `recovery_evidence` reads it."""
+
+    parser.add_argument(
+        "--structured",
+        metavar="JSON|@FILE",
+        help=(
+            "The evidence naming the call's effect, a JSON object or @FILE naming a JSON "
+            "file, matching the item's evidence schema. With --outcome, the call's structured "
+            "result."
+        ),
+    )
+    parser.add_argument(
+        "--outcome",
+        choices=("completed", "failed"),
+        help="For a call with no effect record: what happened. Needs --message.",
+    )
+    parser.add_argument(
+        "--message",
+        metavar="TEXT",
+        help="For a call with no effect record: the call's result, as the agent will read it.",
+    )
+    parser.add_argument(
+        "--answer",
+        metavar="TEXT",
+        help="For a call in a question's round: the question's answer too.",
+    )
+
+
+def check_reason(reason: str) -> None:
+    """Refuse a `--reason` the inbox won't take, before anything is sent."""
+
+    if not reason.strip() or len(reason) > REASON_MAX_CHARS:
+        raise ValueError(f"--reason must be 1 to {REASON_MAX_CHARS} characters and not blank.")
+
+
+def recovery_evidence(arguments: argparse.Namespace) -> dict[str, Any]:
+    """The settle body's evidence from `add_recovery_evidence_arguments`, checked before
+    anything is sent; `ValueError` says what is wrong."""
+
+    if (arguments.outcome is None) != (arguments.message is None):
+        raise ValueError("--outcome and --message go together.")
+    for option, text in (("--message", arguments.message), ("--answer", arguments.answer)):
+        if text is not None and (not text.strip() or len(text) > RECOVERY_TEXT_MAX_CHARS):
+            raise ValueError(
+                f"{option} must be 1 to {RECOVERY_TEXT_MAX_CHARS} characters and not blank."
+            )
+    evidence: dict[str, Any] = {}
+    if arguments.structured is not None:
+        evidence["structured"] = json_object_argument(arguments.structured, "--structured")
+    if arguments.outcome is not None:
+        evidence["outcome"] = arguments.outcome
+        evidence["message"] = arguments.message
+    if arguments.answer is not None:
+        evidence["answer"] = arguments.answer
+    return evidence
+
+
+#: What `recover_unsupported` says when the Cloud itself predates recovering.
+CLOUD_CANT_RECOVER = (
+    "This Cayu Cloud can't recover a tool call yet. Recover it in the Agent's Developer "
+    "dashboard, or dismiss it."
+)
+
+
+def cloud_predates_recover(exc: CloudApiError) -> bool:
+    """Whether Cloud refused a `recover` it doesn't know, as an invalid body."""
+
+    return exc.status_code == 422 and any(
+        refusal in _RECOVER_REFUSALS for refusal in exc.rejected_fields
+    )
 
 
 class InboxClientError(RuntimeError):
@@ -566,10 +665,13 @@ class CloudInbox:
         client: CloudApiClient,
         application_id: str,
         *,
+        where: str = "",
         idempotency_key: Callable[[], str] = lambda: secrets.token_urlsafe(24),
     ) -> None:
         self._client = client
         self._application_id = application_id
+        # The command-line options that select this inbox again, for the hints it gives.
+        self._where = where
         self._base = f"/v1/applications/{quote(application_id, safe='')}/inbox"
         self._grants = f"/v1/applications/{quote(application_id, safe='')}{_GRANTS}"
         self._idempotency_key = idempotency_key
@@ -583,7 +685,7 @@ class CloudInbox:
         try:
             return self._client.request(method, path, **options)
         except CloudApiError as exc:
-            raise _cloud_refusal(exc) from None
+            raise _cloud_refusal(exc, options.get("payload")) from None
 
     async def decisions(
         self, *, filters: dict[str, str | list[str]], limit: int, cursor: str | None = None
@@ -827,8 +929,70 @@ class CloudInbox:
                     "This Cayu Cloud can't settle an approval with a changed execution profile "
                     "adopted yet. Settle it in the Agent's Developer dashboard instead.",
                 ) from None
+            if body.get("decision") == "recover" and exc.code == "decision_outcome_unknown":
+                # The reconciler may still be asking; the Agent finishes it either way.
+                return await self._recovered(item_id, exc)
             raise
         return {"replayed": answer.get("replayed") is True, "item": answer.get("item")}
+
+    async def _recovered(self, item_id: str, unknown: InboxClientError) -> dict[str, Any]:
+        """Read the item back until the recovery Cloud stopped waiting for settles it.
+
+        While the reconciler asks, the item can read unavailable, and a read can fail; both
+        are read again until the wait ends. A check that leaves the call unknown supersedes
+        the item and raises the call again under a new id, which the error names.
+        """
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _RECOVER_WAIT_SECONDS
+        state: dict[str, Any] | None = None
+        session_id: str | None = None
+        while loop.time() < deadline:
+            await asyncio.sleep(_RECOVER_POLL_SECONDS)
+            try:
+                state = await self.item(item_id)
+            except InboxClientError:
+                continue
+            if isinstance(state.get("session_id"), str):
+                session_id = state["session_id"]
+            settlement = state.get("settlement")
+            if state.get("status") == "settled" and isinstance(settlement, dict):
+                if settlement.get("decision") == "recover":
+                    return {"replayed": False, "item": state}
+                raise InboxClientError(
+                    "already_settled", "This item was already settled.", item=state
+                )
+            if state.get("status") == "superseded":
+                break
+        again = await self._waiting_again(item_id, session_id)
+        raise InboxClientError(
+            unknown.code,
+            (
+                f"{unknown} The recovery left the call unknown; it waits again as {again}."
+                if again is not None
+                else f"{unknown} Couldn't confirm whether the item settled. Read it with "
+                f"`cayu inbox show {item_id}{self._where}`, or look for a replacement with "
+                f"`cayu inbox list --session SESSION_ID{self._where}`."
+            ),
+            status_code=unknown.status_code,
+            item=state,
+        )
+
+    async def _waiting_again(self, item_id: str, session_id: str | None) -> str | None:
+        """The session's one other pending recovery item, when this one didn't settle."""
+
+        if session_id is None:
+            return None
+        try:
+            listing = await self.list_items(kind="recovery", session_id=session_id, agent_name=None)
+        except InboxClientError:
+            return None
+        ids = [
+            item.get("id")
+            for item in listing.items
+            if isinstance(item.get("id"), str) and item.get("id") != item_id
+        ]
+        return ids[0] if len(ids) == 1 and listing.complete else None
 
     async def after_settle(self, session_id: str | None) -> str | None:
         # The Agent continues on its own service.
@@ -897,7 +1061,14 @@ class CloudInbox:
         )
 
 
-def _cloud_refusal(exc: CloudApiError) -> InboxClientError:
+def _cloud_refusal(exc: CloudApiError, sent: dict[str, Any] | None = None) -> InboxClientError:
+    """The inbox's error for Cloud's refusal of a request that sent ``sent``.
+
+    A Cloud that predates a decision or its fields refuses them as an invalid body; that is
+    told apart from Cloud's own `recover_unsupported`, an Agent whose Cayu predates `recover`,
+    which keeps Cloud's message.
+    """
+
     body = exc.body or {}
     item = body.get("item")
     if exc.status_code == 422 and any(
@@ -910,6 +1081,8 @@ def _cloud_refusal(exc: CloudApiError) -> InboxClientError:
         code = "profile_adoption_unsupported"
     elif exc.status_code == 422 and any(path == "body.grant" for path, _ in exc.rejected_fields):
         return _grants_unsupported()
+    elif (sent or {}).get("decision") == "recover" and cloud_predates_recover(exc):
+        return InboxClientError("recover_unsupported", CLOUD_CANT_RECOVER, status_code=422)
     elif exc.code is not None:
         code = exc.code
     elif exc.status_code is not None:

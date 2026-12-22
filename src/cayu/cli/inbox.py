@@ -3,7 +3,8 @@
 The commands work the same against the project's own application in this process and
 against a Cloud Agent (``--application``), through ``cayu.cli._inbox_client``. Arguments
 show only through the application's human-review policy (``docs/human-review.md``), and
-approving, denying or dismissing settles the item through the inbox's settle route.
+approving, denying, recovering or dismissing settles the item through the inbox's settle
+route.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import getpass
 import html
 import json
 import secrets
+import shlex
 import sys
 import unicodedata
 from collections.abc import AsyncIterator, Callable
@@ -25,11 +27,15 @@ from typing import Any
 from cayu.cli._inbox_client import (
     _KINDS,
     DECISION_OUTCOMES,
+    REASON_MAX_CHARS,
     CloudInbox,
     InboxClient,
     InboxClientError,
     InboxCounts,
     LocalInbox,
+    add_recovery_evidence_arguments,
+    check_reason,
+    recovery_evidence,
 )
 from cayu.cli._output import add_output_options, output_destination
 from cayu.cli.project import (
@@ -44,7 +50,6 @@ from cayu.cli.project import (
 CLI_SCHEMA_VERSION = "1"
 #: The purpose `ToolArgumentReview` accepts unless it is configured otherwise.
 _DEFAULT_PURPOSE = "approvals"
-_REASON_MAX_CHARS = 4096
 #: The longest Idempotency-Key Cayu Cloud's inbox settle route takes.
 _IDEMPOTENCY_KEY_MAX_CHARS = 128
 _CELL_MAX_CHARS = 60
@@ -58,7 +63,7 @@ _DEFAULT_DECISIONS = 50
 #: The most choices `cayu inbox answer --option` numbers.
 _MAX_OPTIONS = 1000
 #: Decisions that continue the session in this process when the inbox is local.
-_CONTINUING = frozenset({"approve", "deny", "answer"})
+_CONTINUING = frozenset({"approve", "deny", "answer", "recover"})
 
 
 def add_inbox_parser(subparsers: Any) -> None:
@@ -71,7 +76,8 @@ def add_inbox_parser(subparsers: Any) -> None:
             "List an agent's inbox (tool approvals, questions, recovery items, the "
             "application's notices and knowledge proposals), show one item with the arguments "
             "the application's human-review policy lets you see, approve or deny tool "
-            "approvals, answer questions, acknowledge notices, and dismiss items whose session "
+            "approvals, answer questions, recover tool calls whose outcome is unknown, "
+            "acknowledge notices, and dismiss items whose session "
             "won't continue. Without --application it opens the project's application and its store in this process; with "
             "--application NAME it reads that Cayu Cloud Agent with your `cayu cloud login`."
         ),
@@ -147,7 +153,7 @@ def add_inbox_parser(subparsers: Any) -> None:
         _add_item_options(command)
         command.add_argument(
             "--reason",
-            help=f"Why, recorded with the decision (at most {_REASON_MAX_CHARS} characters).",
+            help=f"Why, recorded with the decision (at most {REASON_MAX_CHARS} characters).",
         )
         command.add_argument(
             "--adopt-profile",
@@ -191,11 +197,36 @@ def add_inbox_parser(subparsers: Any) -> None:
     )
     answer.add_argument(
         "--reason",
-        help=f"Why, recorded with the answer (at most {_REASON_MAX_CHARS} characters).",
+        help=f"Why, recorded with the answer (at most {REASON_MAX_CHARS} characters).",
     )
     _add_continuation_options(answer)
     _add_review_options(answer)
     _add_target_options(answer)
+
+    recover = commands.add_parser(
+        "recover",
+        help="Recover a tool call whose outcome is unknown, continuing its session.",
+        description=(
+            "Recover a recovery item: a tool call that started and recorded no outcome. "
+            "`cayu inbox show` says what the item takes. For an external call whose tool has "
+            "a reconciler, Cayu asks the external system: with no evidence it looks the call "
+            "up, and with --structured it checks the effect you name (the fields "
+            "`cayu inbox show` lists). The call's result is the reconciler's answer, not your "
+            "text. For a call with no effect record, say what happened with --outcome and "
+            "--message. A person's word alone never settles an external call, so an external "
+            "call with no reconciler can only be dismissed. Locally the session then "
+            "continues in this process until it pauses or ends."
+        ),
+    )
+    _add_item_options(recover)
+    recover.add_argument(
+        "--reason",
+        required=True,
+        help=f"Why, recorded with the recovery (at most {REASON_MAX_CHARS} characters).",
+    )
+    add_recovery_evidence_arguments(recover)
+    _add_continuation_options(recover, claim=False)
+    _add_target_options(recover)
 
     dismiss = commands.add_parser(
         "dismiss",
@@ -215,7 +246,7 @@ def add_inbox_parser(subparsers: Any) -> None:
     dismiss.add_argument(
         "--reason",
         required=True,
-        help=f"Why, recorded with the abandonment (at most {_REASON_MAX_CHARS} characters).",
+        help=f"Why, recorded with the abandonment (at most {REASON_MAX_CHARS} characters).",
     )
     _add_target_options(dismiss)
 
@@ -232,7 +263,7 @@ def add_inbox_parser(subparsers: Any) -> None:
     _add_item_options(acknowledge)
     acknowledge.add_argument(
         "--reason",
-        help=f"Why, recorded with the acknowledgement (at most {_REASON_MAX_CHARS} characters).",
+        help=f"Why, recorded with the acknowledgement (at most {REASON_MAX_CHARS} characters).",
     )
     acknowledge.add_argument(
         "--idempotency-key",
@@ -324,7 +355,7 @@ def _add_item_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_continuation_options(parser: argparse.ArgumentParser) -> None:
+def _add_continuation_options(parser: argparse.ArgumentParser, *, claim: bool = True) -> None:
     parser.add_argument(
         "--wait-seconds",
         type=_wait_seconds,
@@ -334,6 +365,8 @@ def _add_continuation_options(parser: argparse.ArgumentParser) -> None:
             "before stopping it; a stopped session can be resumed (default 3600)."
         ),
     )
+    if not claim:
+        return
     parser.add_argument(
         "--claim-task",
         action="store_true",
@@ -509,7 +542,7 @@ async def _run(args: argparse.Namespace) -> int:
                 return await _decisions(args, inbox)
         reason = getattr(args, "reason", None)
         if reason is not None:
-            _check_reason(reason)
+            check_reason(reason)
         if args.application is not None and args.reviewer is not None:
             raise ValueError("--reviewer applies to the local inbox; a Cloud Agent records you.")
         idempotency_key = getattr(args, "idempotency_key", None)
@@ -540,6 +573,8 @@ async def _run(args: argparse.Namespace) -> int:
             )
         if args.inbox_command == "answer":
             _answer_arguments(args)
+        if args.inbox_command == "recover":
+            args.recover_evidence = recovery_evidence(args)
         if args.inbox_command != "list" and (args.item_id is None) == (args.session is None):
             raise ValueError("Name the item with ITEM_ID or its session with --session.")
         if getattr(args, "adopt_profile", False) and reason is None:
@@ -555,6 +590,11 @@ async def _run(args: argparse.Namespace) -> int:
             return await _decide(args, inbox)
     except InboxClientError as exc:
         message = str(exc)
+        waiting = exc.item or {}
+        if exc.code in {"evidence_rejected", "outcome_still_unknown"} and isinstance(
+            waiting.get("item"), dict
+        ):
+            message += f" It waits again as {_plain(waiting.get('id'))}."
         if exc.code == "profile_changed":
             message += (
                 " Settle it again with --adopt-profile --reason TEXT to adopt the Agent's "
@@ -580,10 +620,11 @@ async def _inbox(
         client = cloud_client(context=args.context, timeout_seconds=args.timeout_seconds)
         application_id = await asyncio.to_thread(resolve_application_id, client, args.application)
         given = getattr(args, "idempotency_key", None)
+        where = _where(args)
         yield (
-            CloudInbox(client, application_id)
+            CloudInbox(client, application_id, where=where)
             if given is None
-            else CloudInbox(client, application_id, idempotency_key=lambda: given)
+            else CloudInbox(client, application_id, where=where, idempotency_key=lambda: given)
         )
         return
     project = resolve_project(args.target, command=command)
@@ -855,13 +896,50 @@ async def _show(args: argparse.Namespace, inbox: InboxClient) -> int:
     ):
         print()
         _print_arguments(item, review, review_error, long_text)
+    if isinstance(item, dict) and item.get("kind") == "recovery":
+        print()
+        print(_recovery_hint(args, item))
     return 0
+
+
+def _recovery_hint(args: argparse.Namespace, item: dict[str, Any]) -> str:
+    """What recovering a recovery item takes, and the command that does it."""
+
+    where = _where(args)
+    command = f"cayu inbox recover {_plain(item.get('id'))} --reason TEXT"
+    recovery = item.get("recovery")
+    if not isinstance(recovery, dict):
+        return (
+            "It can't be recovered here: nothing can check what the call did. Dismiss it with "
+            f"`cayu inbox dismiss {_plain(item.get('id'))} --reason TEXT{where}`."
+        )
+    answer = " --answer TEXT" if recovery.get("answer_required") is True else ""
+    if recovery.get("evidence") == "outcome":
+        return (
+            "It has no effect record: say what happened with "
+            f"`{command} --outcome completed|failed --message TEXT{answer}{where}`, and "
+            "optionally its structured result with --structured."
+        )
+    schema = recovery.get("evidence_schema")
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    fields = ", ".join(_plain(name) for name in properties) if isinstance(properties, dict) else ""
+    pointer = "--structured JSON naming the effect" + (f" ({fields})" if fields else "")
+    if recovery.get("evidence") == "lookup":
+        return (
+            f"The tool's reconciler can look the call up: `{command}{answer}{where}`. Or "
+            f"name the effect with {pointer}."
+        )
+    return (
+        f"The tool's reconciler checks the effect you name with {pointer}: "
+        f"`{command} --structured JSON{answer}{where}`."
+    )
 
 
 async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
     decision = args.inbox_command
     kinds = {
         "dismiss": _DISMISSABLE,
+        "recover": frozenset({"recovery"}),
         "answer": frozenset({"question"}),
         "acknowledge": frozenset({"notice"}),
     }.get(decision, frozenset({"approval"}))
@@ -884,6 +962,13 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
             "not_a_question",
             f"`cayu inbox answer` answers questions; this item is a {item.get('kind')}.",
         )
+    if decision == "recover" and item.get("kind") != "recovery":
+        raise InboxClientError(
+            "not_a_recovery_item",
+            f"`cayu inbox recover` recovers recovery items; this item is a {item.get('kind')}.",
+        )
+    if decision == "recover":
+        _check_recovery(args, item, state)
     if decision == "acknowledge" and item.get("kind") != "notice":
         raise InboxClientError(
             "not_a_notice",
@@ -899,6 +984,8 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
         body["answer"] = _chosen_answer(args, item)
     if args.reason is not None:
         body["reason"] = args.reason
+    if decision == "recover":
+        body.update(args.recover_evidence)
     if getattr(args, "claim_task", False):
         body["task_continuation"] = "claim"
     if getattr(args, "adopt_profile", False):
@@ -906,7 +993,9 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
             "idempotency_key": secrets.token_urlsafe(24),
             "reason": args.reason,
         }
-    if decision in _CONTINUING and _has_review(item, inbox):
+    # A recovery's evidence is checked by the tool's reconciler, not shown in a review; the
+    # CLI sends no review_reference with it (see docs/inbox.md).
+    if decision in _CONTINUING - {"recover"} and _has_review(item, inbox):
         reference = await _decision_reference(args, inbox, item, decision)
         if reference is not None:
             body["review_reference"] = reference
@@ -954,6 +1043,7 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
         "approve": "Approved",
         "deny": "Denied",
         "answer": "Answered",
+        "recover": "Recovered",
         "dismiss": "Dismissed",
         "acknowledge": "Acknowledged",
     }[decision]
@@ -964,6 +1054,57 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
     if session_status is not None:
         print(f"Session {_plain(item.get('session_id'))} is {session_status}.")
     return 0
+
+
+def _check_recovery(args: argparse.Namespace, item: dict[str, Any], state: dict[str, Any]) -> None:
+    """Refuse, before sending, evidence the item says it doesn't take."""
+
+    recovery = item.get("recovery")
+    if "recover" not in (item.get("decisions") or ()) or not isinstance(recovery, dict):
+        raise InboxClientError(
+            "not_recoverable",
+            "Nothing can check what this call did: it is an external call whose tool has no "
+            "reconciler here, or its session can't continue"
+            + ("" if args.application is None else ", or the Agent's Cayu can't recover yet")
+            + ". Dismiss it with "
+            f"`cayu inbox dismiss {_plain(item.get('id'))} --reason TEXT{_where(args)}`, or "
+            "register a reconciler for later calls.",
+            item=state,
+        )
+    evidence = args.recover_evidence
+    takes = recovery.get("evidence")
+    if takes == "outcome" and "outcome" not in evidence:
+        raise ValueError(
+            "This call has no effect record: say what happened with --outcome and --message."
+        )
+    if takes in {"lookup", "structured"} and "outcome" in evidence:
+        raise ValueError(
+            "This call is checked by its tool's reconciler: name the effect with --structured, "
+            "not --outcome and --message."
+        )
+    if takes == "structured" and "structured" not in evidence:
+        raise ValueError(
+            "This call's reconciler can't look it up: name the effect with --structured."
+        )
+    if (recovery.get("answer_required") is True) != ("answer" in evidence):
+        raise ValueError(
+            "This call was in a question's round: give the question's answer with --answer."
+            if recovery.get("answer_required") is True
+            else "--answer applies to a call in a question's round."
+        )
+
+
+def _where(args: argparse.Namespace) -> str:
+    """The options that select this inbox again, quoted for a shell."""
+
+    options = (
+        (("--application", args.application), ("--context", args.context))
+        if args.application is not None
+        else (("--target", args.target), ("--reviewer", args.reviewer))
+    )
+    return "".join(
+        f" {flag} {shlex.quote(_plain(value))}" for flag, value in options if value is not None
+    )
 
 
 async def _decision_reference(
@@ -1078,11 +1219,6 @@ def _public_review(review: dict[str, Any]) -> dict[str, Any]:
     """The review as printed: its opaque reference stays inside the CLI."""
 
     return {key: value for key, value in review.items() if key != "reference"}
-
-
-def _check_reason(reason: str) -> None:
-    if not reason.strip() or len(reason) > _REASON_MAX_CHARS:
-        raise ValueError(f"--reason must be 1 to {_REASON_MAX_CHARS} characters and not blank.")
 
 
 def _print_state(state: dict[str, Any]) -> None:

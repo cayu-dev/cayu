@@ -86,6 +86,7 @@ _INBOX_REFUSALS = frozenset(
         (409, "agent_sign_in_required"),
         (409, "already_settled"),
         (409, "conflict"),
+        (409, "evidence_rejected"),
         (409, "expired"),
         (409, "grant_refused"),
         (409, "grants_not_served"),
@@ -95,6 +96,7 @@ _INBOX_REFUSALS = frozenset(
         (409, "preauthorizations_not_served"),
         (409, "profile_changed"),
         (409, "operator_login_missing"),
+        (409, "outcome_still_unknown"),
         (409, "not_reviewable"),
         (409, "review_not_served"),
         (409, "review_stale"),
@@ -102,6 +104,7 @@ _INBOX_REFUSALS = frozenset(
         (409, "unavailable"),
         (422, "decision_refused"),
         (422, "invalid_decision"),
+        (422, "recover_unsupported"),
         (502, "decision_outcome_unknown"),
         (503, "agent_sign_in_unavailable"),
         (503, "agent_starting"),
@@ -112,9 +115,9 @@ _INBOX_REFUSALS = frozenset(
     }
 )
 
-# What a paused Compass's refusals mean and how they end, for when Cloud's own message, which
-# says the same, can't be shown.
-_PAUSED_REFUSALS = {
+# What a refusal means and how it ends, for when Cloud's own message, which says the same,
+# can't be shown: a paused Compass's, and an Agent whose Cayu can't recover an inbox item.
+_REFUSAL_FALLBACKS = {
     (409, "compass_paused"): (
         "This Organization turned continuous improvement off, so its Compass and every Agent's "
         "enrollment in it are paused, and an Agent can't be enrolled now; nothing about an "
@@ -127,6 +130,10 @@ _PAUSED_REFUSALS = {
         "paused too; nothing about them is lost. Each works again, as it was, once an "
         "Organization admin turns the feature on again in that Organization "
         "(`cayu cloud features enable FEATURE --organization ORGANIZATION`)."
+    ),
+    (422, "recover_unsupported"): (
+        "The Agent refused to recover this item: its Cayu may not recover tool calls from the "
+        "inbox yet. Nothing was decided; upgrade the Agent's Cayu, or dismiss the item."
     ),
 }
 
@@ -437,7 +444,7 @@ _REPORTED_API_REFUSALS = frozenset(
         # ... or, with continuous improvement turned off after the Organization's own Compass
         # served, a Compass call (enrolling too) while that Compass and its enrollments are
         # paused, or a paused built-in's fetch of a grant's token. Both end when an
-        # Organization admin turns the feature on again (`_PAUSED_REFUSALS`).
+        # Organization admin turns the feature on again (`_REFUSAL_FALLBACKS`).
         (409, "compass_paused"),
         (409, "reach_paused"),
         (409, "compound_busy"),
@@ -1456,7 +1463,9 @@ def _safe_api_error_detail(
         (status_code, code) in _REPORTED_API_REFUSALS
         or (status_code == 409 and code in CANDIDATE_REFUSAL_CODES)
     ):
-        return _reported_message(detail.get("message")) or _PAUSED_REFUSALS.get((status_code, code))
+        return _reported_message(detail.get("message")) or _REFUSAL_FALLBACKS.get(
+            (status_code, code)
+        )
     return allowlisted
 
 

@@ -23,3 +23,17 @@ def json_object_file(path: Path | None) -> dict[str, Any]:
         return copy_durable_json_object(value, "CLI JSON input")
     except (OSError, ValueError, TypeError):
         raise ValueError("Input must be a readable JSON object file of at most 1 MiB.") from None
+
+
+def json_object_argument(text: str, option: str) -> dict[str, Any]:
+    """An option's inline JSON object, or the JSON object file it names as `@FILE`."""
+
+    if text.startswith("@"):
+        return json_object_file(Path(text[1:]))
+    try:
+        value = json.loads(text)
+    except ValueError:
+        raise ValueError(f"{option} must be a JSON object or @FILE.") from None
+    if type(value) is not dict:
+        raise ValueError(f"{option} must be a JSON object.")
+    return value
