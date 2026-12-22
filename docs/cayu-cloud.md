@@ -3954,9 +3954,10 @@ cayu cloud gateway providers remove anthropic
 ```
 
 `list` prints one row per provider: whether it is on (`-` for a kind with no switch), how many
-of its models are on out of those it serves, and its account's status, with the error's code
-when it is `error`; `--json` prints the providers with their models and the accounts. Developers
-and admins read it; only an admin changes a provider.
+of its models are on out of those it serves (none while the provider is off; `--json` keeps each
+model's own `on`), and its account's status, with the error's code when it is `error`; `--json`
+prints the providers with their models and the accounts. Developers and admins read it; only an
+admin changes a provider.
 
 `add KIND` adds the Organization's account of that kind. Its credential comes from a file, as
 [`connections add`](#connections) takes one: `--key-file` for an API key and `--credential

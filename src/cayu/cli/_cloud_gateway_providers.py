@@ -81,7 +81,8 @@ def add_providers_parser(areas: argparse._SubParsersAction[argparse.ArgumentPars
         help="List the providers, on or off, and the own accounts.",
         description=(
             "List Cayu and the Organization's own accounts: whether each is on, how many of "
-            "its models are on, and each account's status. A kind without a switch shows `-`."
+            "its models are in use (none while it is off), and each account's status. A kind "
+            "without a switch shows `-`."
         ),
     )
     _add_json_argument(listed)
@@ -546,14 +547,15 @@ def render_providers(outcome: Mapping[str, Any]) -> str:
     rows = []
     for name in dict.fromkeys([CAYU, *switched, *accounts]):
         provider = switched.get(name)
+        enabled = (provider or {}).get("enabled")
         models = (provider or {}).get("models") or []
+        # A model's own `on` stays as set while its provider is off, which serves none of them.
+        in_use = sum(1 for model in models if model.get("on")) if enabled else 0
         rows.append(
             (
                 _cell(name),
-                "-" if provider is None else ("on" if provider.get("enabled") else "off"),
-                "-"
-                if provider is None
-                else f"{sum(1 for model in models if model.get('on'))}/{len(models)}",
+                "-" if provider is None else ("on" if enabled else "off"),
+                "-" if provider is None else f"{in_use}/{len(models)}",
                 ", ".join(_account_cell(item) for item in accounts.get(name, ())) or "-",
             )
         )

@@ -143,6 +143,22 @@ def test_add_reads_the_key_from_a_file_and_never_prints_it(
     assert "sk-ant-secret" not in json.dumps(output)
 
 
+def test_add_without_a_name_asks_for_one_once_the_app_is_known(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    # Read first, so a model provider is pointed to `gateway providers add` instead.
+    fake = cloud({_LIST_CONNECTORS: _SIGNING_IN})
+    key_file = tmp_path / "snowflake-key"
+    key_file.write_text("placeholder\n")
+
+    code, output = _run(["connections", "add", "snowflake", "--key-file", str(key_file)], capsys)
+
+    assert code == 2
+    assert output["error"]["category"] == "invalid_input"
+    assert output["error"]["message"] == "Name the connection with --name NAME."
+    assert [(request.method, request.url.path) for request in fake.requests] == [_LIST_CONNECTORS]
+
+
 def test_a_key_pair_takes_its_secret_field_from_a_file(
     cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

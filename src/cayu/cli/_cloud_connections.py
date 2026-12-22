@@ -357,7 +357,9 @@ def add_connections_parsers(
         ),
     )
     add.add_argument("connector", metavar="APP", help="The app, from `cayu cloud connectors`.")
-    add.add_argument("--name", required=True, help="The connection's name, such as warehouse.")
+    # Checked once the app is known, so a model provider is pointed to `gateway providers add`
+    # rather than asked for a name it doesn't take.
+    add.add_argument("--name", help="The connection's name, such as warehouse (required).")
     _add_credential_arguments(add, required=False)
     add.add_argument(
         "--scope", action="append", help="A scope it may hold; repeat. None: all it can hold."
@@ -1442,6 +1444,8 @@ def _connections_action(
                 f"{arguments.connector} is a model provider, not an app. Add it with `cayu cloud "
                 f"gateway providers add {arguments.connector}`.",
             )
+        if arguments.name is None:
+            raise _command_error("invalid_input", "Name the connection with --name NAME.")
         fields: dict[str, object] = {"name": arguments.name}
         if agents is not None:
             fields["agents"] = agents

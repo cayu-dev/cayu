@@ -3206,15 +3206,11 @@ def _client_command(
             caller_id=caller_id,
         )
     if arguments.command == "gateway":
-        return gateway_command(
-            arguments,
-            client=client,
-            application_id=(
-                _application_id(client, arguments.application)
-                if getattr(arguments, "application", None)
-                else None
-            ),
-        )
+        application = getattr(arguments, "application", None)
+        # A change's Agent is already resolved, and checked, by `_changed_agent`.
+        if application and getattr(arguments, "_application_reference", None) is None:
+            application = _application_id(client, application)
+        return gateway_command(arguments, client=client, application_id=application or None)
     if arguments.command == "connectors":
         return connectors_command(arguments, client)
     if arguments.command == "connections":

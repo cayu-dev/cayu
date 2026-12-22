@@ -35,7 +35,13 @@ _SWITCHES = [
         "models": [{"id": "gpt-a", "on": True}, {"id": "gpt-b", "on": False}],
         "fallback_to_cayu": True,
     },
-    {"provider": "bedrock-role", "enabled": False, "models": [], "fallback_to_cayu": True},
+    # Off, so none of its models is in use, though each keeps its own `on`.
+    {
+        "provider": "bedrock-role",
+        "enabled": False,
+        "models": [{"id": "claude-a", "on": True}],
+        "fallback_to_cayu": True,
+    },
     {"provider": "cayu", "enabled": True, "models": [{"id": "gpt-a", "on": True}]},
 ]
 
@@ -113,7 +119,7 @@ def test_list_shows_one_row_per_provider_with_its_switch_models_and_account(
         "PROVIDER      ON   MODELS IN USE  ACCOUNT",
         "cayu          on   1/1            -",
         "openai        on   1/2            ready",
-        "bedrock-role  off  0/0            -",
+        "bedrock-role  off  0/1            -",
         "anthropic     -    -              error (credential_rejected)",
     ]
 
@@ -761,23 +767,19 @@ def test_a_kind_without_a_switch_is_refused(cloud, capsys: pytest.CaptureFixture
 # `connections add`
 
 
+@pytest.mark.parametrize(
+    "given",
+    [["--name", "team-anthropic", "--key-file"], ["--key-file"], []],
+    ids=["named", "unnamed", "bare"],
+)
 def test_connections_add_refuses_a_model_provider_with_the_command_to_use(
-    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, given: list[str]
 ) -> None:
     fake = cloud({_CONNECTORS: _catalog(anthropic="model")})
+    if given and given[-1] == "--key-file":
+        given = [*given, _key_file(tmp_path)]
 
-    code = main(
-        [
-            "cloud",
-            "connections",
-            "add",
-            "anthropic",
-            "--name",
-            "team-anthropic",
-            "--key-file",
-            _key_file(tmp_path),
-        ]
-    )
+    code = main(["cloud", "connections", "add", "anthropic", *given])
 
     assert code == 2
     error = json.loads(capsys.readouterr().out)["error"]

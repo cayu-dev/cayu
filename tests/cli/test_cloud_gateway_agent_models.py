@@ -231,7 +231,11 @@ def test_use_gives_the_named_model_without_reading_the_list(
     assert output["result"] == {"slot": "fast one"}
     (put,) = (request for request in fake.requests if request.method == "PUT")
     assert json.loads(put.content) == {"model": "m"}
-    assert ("GET", _MODELS) not in {(r.method, r.url.raw_path.decode()) for r in fake.requests}
+    # The Agent is resolved once, as the change is checked, and the models aren't read.
+    assert [(r.method, r.url.raw_path.decode()) for r in fake.requests] == [
+        _RESOLVE,
+        ("PUT", f"{_MODELS}/fast%20one"),
+    ]
 
 
 def test_use_and_reset_without_slot_take_the_one_model_the_release_declares(
@@ -255,6 +259,8 @@ def test_use_and_reset_without_slot_take_the_one_model_the_release_declares(
     assert output["result"] == {"application_id": "my-agent", "slot": "primary", "reset": True}
     changes = [request.method for request in fake.requests if request.method != "GET"]
     assert changes == ["PUT", "DELETE"]
+    resolved = [r for r in fake.requests if (r.method, r.url.raw_path.decode()) == _RESOLVE]
+    assert len(resolved) == 2
 
 
 def test_without_a_known_release_reset_takes_the_one_chosen_model_and_use_needs_slot(
