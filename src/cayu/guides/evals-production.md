@@ -303,6 +303,8 @@ suite_id = "agent-output"
 
 # Tools, or one approval gate on a tool, that are never removed or granted
 # autonomy. Without approval_gate an entry covers every gate on the tool.
+# This declares the requirement; the tool policy enforces it, and `cayu check`
+# warns when a tool listed without approval_gate can run without a person.
 # [[mandatory_controls]]
 # tool_name = "issue_refund"
 # approval_gate = "refund-over-limit"

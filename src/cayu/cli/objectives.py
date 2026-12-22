@@ -271,7 +271,13 @@ def _report(
         report += "".join(
             f"- {item['metric_id']} {item['code']}: {item['message']}\n" for item in checks
         )
-    return terminal_safe(report + _readiness_text(readiness), keep_lines=True)
+    report += _readiness_text(readiness)
+    if declaration.objectives.mandatory_controls:
+        report += (
+            "Mandatory controls are declared here, not checked against the application's tool "
+            "policies. `cayu check` compares them.\n"
+        )
+    return terminal_safe(report, keep_lines=True)
 
 
 def _error_report(

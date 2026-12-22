@@ -331,6 +331,7 @@ def check_project(
     from cayu.cli._check_keys import lent_memory_evidence_key
     from cayu.cli._knowledge_check_triggers import knowledge_check_trigger_findings
     from cayu.cli._local_alias_keys import keyring_required_diagnostic
+    from cayu.cli._mandatory_control_check import mandatory_control_findings
     from cayu.cli.project_control_plane import (
         build_project_control_plane_context,
         close_project_control_plane_context,
@@ -409,6 +410,7 @@ def check_project(
                 project.root, app, lent_memory_key=lent_memory_key, deploy=deploy_only
             )
             key_findings += knowledge_check_trigger_findings(project.root, app)
+            key_findings += mandatory_control_findings(project.root, manifest)
             check_evidence = ProjectControlPlaneCheckEvidence(
                 project_identity_configured=(control_plane_context.project_identity_configured),
                 eval_store_configured=control_plane_context.eval_store_configured,

@@ -614,6 +614,50 @@ given when a file can't be read, when a declared worker isn't a function the pro
 defines, or when any code names one of those functions or runs `cayu knowledge changed`. It is a
 warning because a person can still report a change with that command.
 
+## mandatory-control-not-gated
+
+`MANDATORY_CONTROL_NOT_GATED` means the improvement objectives list a tool under
+`[[mandatory_controls]]`, but an agent's tool policy can let a call of it run without
+a person. The declaration alone doesn't make a tool ask. Coverage of `conditional` counts as
+not gated: some calls run, whether by their arguments, their environment or a
+remembered approval. Require approval for every call, for example with
+`AlwaysRequireApprovalToolPolicy(tools=[...])`, or remove the entry if the tool
+doesn't need a person.
+
+## mandatory-control-tool-missing
+
+`MANDATORY_CONTROL_TOOL_MISSING` means no agent registers a tool with the name a
+mandatory control gives. The entry protects nothing. Correct the name, or remove the
+entry if the tool is gone.
+
+## mandatory-control-unverified
+
+`MANDATORY_CONTROL_UNVERIFIED` is information. Cayu can't tell whether the control
+holds, for one of two reasons. A custom policy decides the tool in its own code; for
+an external-effect tool `external-tool-coverage-unknown` or
+`external-tool-application-owned` says so instead. Or the control names one
+`approval_gate`, and the application's manifest doesn't list gates. Test it in the
+project, or require approval for every call of the tool.
+
+## mandatory-control-undeclared
+
+`MANDATORY_CONTROL_UNDECLARED` means the objectives state `scope = "whole_agent"` and
+an agent has a tool that always asks a person, but no mandatory control names it. A
+whole-Agent change may edit the tool policy too, so nothing in the declaration says
+that the approval has to stay. Declare the control and narrow the scope:
+
+```toml
+[[mandatory_controls]]
+tool_name = "send_update"
+
+[mutable_surfaces]
+scope = "restricted"
+body_paths = ["prompts"]
+```
+
+A tool whose approval can be remembered isn't reported, because a mandatory control
+refuses every remembered approval.
+
 ## tool-proposal-only-exposed
 
 `TOOL_PROPOSAL_ONLY_EXPOSED` means a tool registered with

@@ -552,6 +552,11 @@ autonomy_grant = "person"
 - `mandatory_controls` entries are an exact registered tool name and an optional
   approval gate identifier. An entry without `approval_gate` covers every gate on
   that tool, so a gate-specific entry for the same tool is rejected as redundant.
+  Declaring a control doesn't make a tool ask for approval; its tool policy does. A
+  project made with `--with remembered-approvals` also gives these entries to its grant
+  policy, which then refuses to let a remembered approval stand in. `cayu check` warns
+  when a tool listed without `approval_gate` can run without a person. It can't verify a
+  single gate, and `cayu objectives validate` checks no tool policy.
 - `targets` are optional goals, not limits. Cost is a canonical decimal amount and
   currency, time is whole seconds, and human attention counts human-attention
   requests (approvals and questions) per verified completion.
