@@ -16,7 +16,6 @@ import contextlib
 import logging
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from hashlib import sha256
@@ -267,6 +266,18 @@ from cayu.runtime._recovery_claims import (
     _IncompleteRecoveryClaimAuthority,
     _IncompleteRecoveryClaimLost,
     _require_live_incomplete_recovery_claim_acknowledgement,
+)
+from cayu.runtime._recovery_outcomes import (
+    _FinalizedToolEffectRejection,
+    _ManualRecoveryCascadePending,
+    _ManualRecoveryEventDelivery,
+    _ManualRecoveryInterrupted,
+    _ManualRecoveryInterruptionFence,
+    _ManualRecoveryInterruptionReplay,
+    _ManualRecoveryStreamOutcome,
+    _ManualRecoverySupervisorResult,
+    _ReconciledToolEffectReplay,
+    _ToolEffectObservationReplay,
 )
 from cayu.runtime._recovery_ownership import (
     RecoveryOwnership,
@@ -537,71 +548,6 @@ def _authoritative_expired_recovery_claim_failure(
     """Preserve fatal/cancellation authority while retaining expired-lease evidence."""
 
     return _authoritative_recovery_ownership_failure(operation_failure, lease_failure)
-
-
-class _ManualRecoveryInterrupted(RuntimeError):
-    """A durable interruption won before manual recovery could claim the session."""
-
-
-class _ManualRecoveryCascadePending(RuntimeError):
-    """Descendant interruption must finish before manual recovery can continue."""
-
-
-@dataclass(frozen=True)
-class _ManualRecoveryInterruptionFence:
-    session: Session
-    claim_id: str
-    error: BaseException | None
-    invocation_context: InvocationContext
-    authority: _IncompleteRecoveryClaimAuthority
-
-    def __post_init__(self) -> None:
-        if (
-            self.authority.session_id != self.session.id
-            or self.authority.claim_id != self.claim_id
-            or self.authority.run_epoch != self.session.run_epoch
-        ):
-            raise ValueError("Interrupted recovery authority does not match its session.")
-
-
-@dataclass(frozen=True)
-class _ManualRecoveryInterruptionReplay:
-    event: Event
-
-
-@dataclass(frozen=True)
-class _ManualRecoveryEventDelivery:
-    event: Event
-    consumed: asyncio.Event
-
-
-@dataclass(frozen=True)
-class _ManualRecoveryStreamOutcome:
-    error: BaseException | None
-    interrupted_event: Event | None = None
-
-
-@dataclass(frozen=True)
-class _ManualRecoverySupervisorResult:
-    error: BaseException | None
-    cleanup_failure: BaseException | None
-
-
-@dataclass(frozen=True)
-class _ReconciledToolEffectReplay:
-    record: ToolEffectRecord
-    terminal_event: Event
-    consumption_receipt: RuntimePublicationReceipt | None
-
-
-@dataclass(frozen=True)
-class _ToolEffectObservationReplay:
-    record: ToolEffectRecord
-    event: Event
-
-
-class _FinalizedToolEffectRejection(ToolEffectConflict):
-    """The receipt owner published interruption before rejecting its observation."""
 
 
 RegisteredProviderResolver = Callable[[str], runtime_records.RegisteredProvider]
