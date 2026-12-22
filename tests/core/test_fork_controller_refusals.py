@@ -268,3 +268,45 @@ def test_a_source_with_an_operation_in_progress_answers_409_for_snapshot_and_for
         assert "private-operation" not in response.text
     assert asyncio.run(store.load("compass-child")) is None
     assert controller_server.calls == []
+
+
+def test_completed_source_with_elapsed_worker_deadline_refuses_before_streaming(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    import cayu.deadlines as deadlines
+
+    now = datetime.now(UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    async def scenario():
+        nonlocal now
+        toolset, controller_server = _controller_toolset()
+        store = InMemorySessionStore()
+        app, _journal = _host_app(store, ScriptedProvider([_completed("closed")]), toolset=toolset)
+        with deadlines.default_run_deadline(
+            deadlines.ExecutionDeadline.after(60, source="task_worker")
+        ):
+            await _run_trunk(app)
+        source = await store.load("trunk")
+        assert source.status is SessionStatus.COMPLETED
+        now += timedelta(minutes=2)
+        body = _fork_request("later", transcript_cursor=1, copy_checkpoint=False)
+        response = await _http(
+            _controller_server(app),
+            "POST",
+            "/fork-controller/fork",
+            json=body.model_dump(mode="json"),
+        )
+        assert await store.load("later") is None
+        assert (await store.load("trunk")).metadata == source.metadata
+        assert controller_server.calls == []
+        return response
+
+    monkeypatch.setattr(deadlines, "datetime", Clock)
+    response = asyncio.run(scenario())
+    detail = _refusal(response, 422, "execution_deadline_expired")
+    assert detail["message"] == "The execution deadline for this operation has expired."

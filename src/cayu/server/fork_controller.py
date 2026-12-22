@@ -33,6 +33,7 @@ from cayu.applications import CayuApp
 from cayu.approvals.actors import ResolutionActor, ResolutionActorSource
 from cayu.budgets.base import BudgetLimit, BudgetReservation
 from cayu.budgets.pricing import PriceBook, load_price_book
+from cayu.deadlines import ExecutionDeadlineExceeded
 from cayu.events import EventType
 from cayu.fork_controllers import (
     FORK_CONTROLLER_READ_DEFAULT_BYTES,
@@ -338,6 +339,15 @@ async def _stream(events):
     except (ForkControllerDenied, KeyError):
         await events.aclose()
         raise HTTPException(status_code=403, detail=_DENIED) from None
+    except ExecutionDeadlineExceeded:
+        await events.aclose()
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "execution_deadline_expired",
+                "message": "The execution deadline for this operation has expired.",
+            },
+        ) from None
     except ExecutionProfileAdoptionRejected:
         await events.aclose()
         raise HTTPException(
