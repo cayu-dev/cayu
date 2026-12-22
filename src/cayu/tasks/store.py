@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from cayu.tasks.operations import TaskCreationOperation
     from cayu.tasks.restart import AbandonedTaskRestartRequest
     from cayu.tasks.series import TaskSeries, TaskSeriesReconciliation, TaskSeriesState
+    from cayu.tasks.single_worker import SingleWorkerDeclaration
 from cayu._clock import normalize_utc_datetime
 from cayu.runtime._durable_worker_loop import (
     DurableWorkerDemandPolicy,
@@ -335,6 +336,8 @@ class TaskStore(ABC):
     # True when save_task_series and the methods after it keep series durably and
     # every transition that ends an occurrence queues the next one atomically.
     supports_task_series: ClassVar[bool] = False
+    #: The store keeps what a declared single worker says of itself (``cayu.tasks.single_worker``).
+    supports_single_worker_declarations: ClassVar[bool] = False
     # Requires automatic event association before invocation fingerprinting,
     # atomic admission of roots and native successors, terminal transition
     # accounting, and the store-clock maintenance/remaining-time methods below.
@@ -1536,6 +1539,21 @@ class TaskStore(ABC):
         """Stored series in ``series_id`` order, ``limit`` (1 to 1000) from ``offset``."""
 
         raise NotImplementedError("This TaskStore does not support task series.")
+
+    async def save_single_worker_declaration(self, declaration: SingleWorkerDeclaration) -> None:
+        """Keep the latest declaration of its scope (``SingleWorkerDeclaration.scope``)."""
+
+        raise NotImplementedError("This TaskStore does not keep single-worker declarations.")
+
+    async def delete_single_worker_declaration(self, scope_key: str) -> bool:
+        """Remove a scope's declaration; whether there was one."""
+
+        raise NotImplementedError("This TaskStore does not keep single-worker declarations.")
+
+    async def list_single_worker_declarations(self) -> list[SingleWorkerDeclaration]:
+        """Every kept declaration, one per scope."""
+
+        raise NotImplementedError("This TaskStore does not keep single-worker declarations.")
 
     async def reconcile_task_retry_cancellation(
         self,

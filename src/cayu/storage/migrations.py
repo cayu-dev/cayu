@@ -49,6 +49,7 @@ from cayu.storage._session_list_index_schema import (
     SESSION_LIST_INDEX_REVISION,
 )
 from cayu.storage._session_summary_schema import SESSION_SUMMARY_REVISION
+from cayu.storage._single_worker_schema import SINGLE_WORKER_REVISION
 from cayu.storage._task_index_schema import TASK_INDEX_REVISION
 from cayu.storage._task_progress_schema import TASK_PROGRESS_REVISION
 from cayu.storage._task_series_schema import TASK_SERIES_REVISION
@@ -841,6 +842,17 @@ REVISIONS: tuple[Revision, ...] = (
     # The floor stays at revision 161's. Session stores require it.
     Revision(
         revision=HOSTED_SEARCH_BILLING_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_task_single_workers keeps what a worker that declares it is the only one in its
+    # scope says of itself, so another process can say how a fenced task will be settled. A
+    # table of its own that settles nothing: older binaries never read it and keep working,
+    # and a worker they start leaves the row a newer one wrote, which then informs people
+    # wrongly until a newer worker starts. The floor stays at revision 161's. Task stores
+    # require it.
+    Revision(
+        revision=SINGLE_WORKER_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

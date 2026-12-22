@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from fastapi import HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
@@ -87,15 +87,28 @@ class ApiFencedTask(BaseModel):
     #: Whether Cayu Cloud's worker exit record shows the worker's run stopped; null when the
     #: worker id names no Cloud run or the record couldn't be read.
     worker_run_stopped: bool | None
-    #: Whether ``POST /fenced-tasks/settle`` settles it now. A session-attached or
-    #: retry-series task needs the step ``cayu inspect --fenced-tasks`` gives instead.
+    #: Whether it is sure to be settled without a person, by what ``settles_by`` names.
     settleable: bool = False
+    #: ``cloud_exit_record`` (its worker's run is recorded stopped: a task worker settles it on
+    #: its cadence, ``POST /fenced-tasks/settle`` now), ``single_worker`` (the worker declared
+    #: the only one settles it at its first look after ``settles_at``), ``session_recovery`` (a
+    #: task worker settles it with its session, unless that needs a person or waits on a
+    #: subagent) or ``person`` (someone must: ``cayu inspect --fenced-tasks`` gives the step).
+    settles_by: Literal["cloud_exit_record", "single_worker", "session_recovery", "person"] = (
+        "person"
+    )
+    settles_at: str | None = None
+    #: What settling does: ``restart`` requeues it, ``cancel`` cancels it; null for ``person``.
+    settles_as: Literal["restart", "cancel"] | None = None
 
 
 class ApiFencedTasks(BaseModel):
     tasks: list[ApiFencedTask]
     #: More fenced tasks exist than were listed.
     truncated: bool
+    #: ``read``, or ``unknown`` when the task store doesn't keep what a declared single worker
+    #: says of itself: such a worker may then settle a task listed as ``person``.
+    single_workers: Literal["read", "unknown"] = "unknown"
     #: ``read``, ``unsupported`` (not on a Cayu Cloud that records worker exits) or
     #: ``unavailable`` (the read failed).
     worker_exits: str
@@ -104,6 +117,10 @@ class ApiFencedTasks(BaseModel):
 
 class ApiFencedTasksSettled(BaseModel):
     settled: list[ApiFencedTask]
+    #: The tasks still fenced, as ``GET /fenced-tasks`` lists them.
+    waiting: list[ApiFencedTask] = Field(default_factory=list)
+    truncated: bool = False
+    single_workers: Literal["read", "unknown"] = "unknown"
     worker_exits: str
     worker_exits_message: str | None = None
 
@@ -189,8 +206,9 @@ def register_task_controls_routes(
         response_model=ApiFencedTasks,
         dependencies=protected,
         description=(
-            "Tasks fenced after their worker was lost, with whether Cayu Cloud recorded "
-            "that worker's run stopped. `cayu task fenced` reads it."
+            "Tasks fenced after their worker was lost, each with how it will be settled: from "
+            "Cayu Cloud's record that its worker's run stopped, by the declared single worker "
+            "and when, or by a person. `cayu task fenced` reads it."
         ),
     )
     async def fenced_tasks():
@@ -207,7 +225,8 @@ def register_task_controls_routes(
         dependencies=protected,
         description=(
             "Settle the fenced tasks whose worker run Cayu Cloud recorded as stopped: "
-            "restartable ones are requeued, the rest cancelled. "
+            "restartable ones are requeued, the rest cancelled. `waiting` lists the others and "
+            "how each will be settled. "
             "`cayu task fenced --settle` calls it."
         ),
     )

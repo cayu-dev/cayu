@@ -2332,6 +2332,43 @@
             "title": "Settleable",
             "type": "boolean"
           },
+          "settles_as": {
+            "anyOf": [
+              {
+                "enum": [
+                  "restart",
+                  "cancel"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Settles As"
+          },
+          "settles_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Settles At"
+          },
+          "settles_by": {
+            "default": "person",
+            "enum": [
+              "cloud_exit_record",
+              "single_worker",
+              "session_recovery",
+              "person"
+            ],
+            "title": "Settles By",
+            "type": "string"
+          },
           "status": {
             "title": "Status",
             "type": "string"
@@ -2376,6 +2413,15 @@
       },
       "ApiFencedTasks": {
         "properties": {
+          "single_workers": {
+            "default": "unknown",
+            "enum": [
+              "read",
+              "unknown"
+            ],
+            "title": "Single Workers",
+            "type": "string"
+          },
           "tasks": {
             "items": {
               "$ref": "#/components/schemas/ApiFencedTask"
@@ -2418,6 +2464,27 @@
               "$ref": "#/components/schemas/ApiFencedTask"
             },
             "title": "Settled",
+            "type": "array"
+          },
+          "single_workers": {
+            "default": "unknown",
+            "enum": [
+              "read",
+              "unknown"
+            ],
+            "title": "Single Workers",
+            "type": "string"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          },
+          "waiting": {
+            "items": {
+              "$ref": "#/components/schemas/ApiFencedTask"
+            },
+            "title": "Waiting",
             "type": "array"
           },
           "worker_exits": {
@@ -61207,7 +61274,7 @@
     },
     "/api/fenced-tasks": {
       "get": {
-        "description": "Tasks fenced after their worker was lost, with whether Cayu Cloud recorded that worker's run stopped. `cayu task fenced` reads it.",
+        "description": "Tasks fenced after their worker was lost, each with how it will be settled: from Cayu Cloud's record that its worker's run stopped, by the declared single worker and when, or by a person. `cayu task fenced` reads it.",
         "operationId": "fenced_tasks_api_fenced_tasks_get",
         "responses": {
           "200": {
@@ -61226,7 +61293,7 @@
     },
     "/api/fenced-tasks/settle": {
       "post": {
-        "description": "Settle the fenced tasks whose worker run Cayu Cloud recorded as stopped: restartable ones are requeued, the rest cancelled. `cayu task fenced --settle` calls it.",
+        "description": "Settle the fenced tasks whose worker run Cayu Cloud recorded as stopped: restartable ones are requeued, the rest cancelled. `waiting` lists the others and how each will be settled. `cayu task fenced --settle` calls it.",
         "operationId": "settle_fenced_tasks_api_fenced_tasks_settle_post",
         "responses": {
           "200": {

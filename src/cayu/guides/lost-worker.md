@@ -139,6 +139,24 @@ that left the platform's view proves nothing about how it ended. Tasks held by
 an id without a run digest are left alone. This works with any number of
 workers, since each task is matched to its own worker's run.
 
+### Which path settles a task
+
+Four things can settle a fenced task, and each needs something different:
+
+| Path | What it needs | When |
+| --- | --- | --- |
+| Cayu Cloud's exit record | A worker id from `cloud_worker_id`, and a record that its run stopped. Any number of workers | On a task worker's cadence, or now with `cayu task fenced --settle` |
+| The declared single worker | `reconcile_abandoned_after_s`, with `restart_abandoned=True` to restart | At that worker's first look once the lease has been expired that long |
+| Session recovery | A task attached to a session, and a task worker that recovers interrupted sessions (the default) | When the session can be interrupted. The task is cancelled with it; a session that needs a person or waits on a subagent is settled first |
+| A person | Knowing that the old worker is gone | `cayu inspect --fenced-tasks` gives the step for each task |
+
+`cayu task fenced` (`--application NAME` for an Agent on Cayu Cloud) says for each task which
+path will settle it (`settles_by`), from when for the single worker (`settles_at`), and
+whether it will be restarted or cancelled (`settles_as`). A task that says `single_worker`
+isn't stuck, so there is no need to cancel it and queue its work again. A worker records its
+declaration in the task store when it starts, so the answer is right while no worker runs;
+the record settles nothing itself.
+
 A restarted task goes back to `pending` with the same id and input,
 `restart_count` one higher, a `TaskRestartRecord` (reason `WORKER_LOST`)
 appended to `task.restart_history`, and `status_payload["restart"]` naming the

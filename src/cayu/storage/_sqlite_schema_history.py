@@ -71,6 +71,7 @@ from cayu.storage._session_summary_schema import (
     SESSION_SUMMARY_REVISION,
     SQLITE_SESSION_SUMMARIES_DDL,
 )
+from cayu.storage._single_worker_schema import SINGLE_WORKER_REVISION, SQLITE_SINGLE_WORKER_DDL
 from cayu.storage._sqlite_closure_schema import SQLITE_CLOSURE_DDL
 from cayu.storage._task_graph_schema import SQLITE_TASK_GRAPH_DDL
 from cayu.storage._task_group_schema import (
@@ -896,6 +897,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     NOTICE_TEXT_AUDIENCE_REVISION: "",
     # Hosted calls count what their provider billed, under the tool that ran.
     HOSTED_SEARCH_BILLING_REVISION: SQLITE_HOSTED_SEARCH_BILLING_DDL,
+    # What a declared single worker says of itself, one row per claim scope.
+    SINGLE_WORKER_REVISION: SQLITE_SINGLE_WORKER_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

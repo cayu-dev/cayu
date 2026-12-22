@@ -25,13 +25,12 @@ def fenced_tasks_warning(service: Mapping[str, Any], application: str = "AGENT")
     if health.get("complete") is False:
         tasks = f"{tasks} or more"
     return (
-        f"{tasks} stayed claimed after the worker running them stopped, as when a deploy "
-        "replaces the worker during a task that can't be restarted. No worker runs them again "
-        "until the Agent settles them. "
-        f"`cayu task fenced --application {application}` lists them with whether Cayu Cloud "
-        "recorded that their worker's run stopped, and `--settle` settles those (a task "
-        "worker on Cloud also does this itself for workers named with `cloud_worker_id`). "
-        "For the rest, a single worker run with `cayu worker "
-        "--reconcile-abandoned-after-seconds` settles them itself, and `cayu inspect "
-        "--fenced-tasks` gives the step for each."
+        f"{tasks} stayed claimed after the worker running them stopped, as when a deploy or a "
+        "pause stops the worker during a task. No worker runs them again until they are settled, "
+        "which may happen by itself. "
+        f"`cayu task fenced --application {application}` says how and when for each: from Cayu "
+        "Cloud's record that its worker's run stopped (`--settle` does those now), by the "
+        "Agent's own worker when it declares it is the only one "
+        "(`--reconcile-abandoned-after-seconds`), or by a person, for whom "
+        "`cayu inspect --fenced-tasks` gives the step."
     )

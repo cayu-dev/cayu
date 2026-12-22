@@ -182,5 +182,166 @@ def test_a_retry_series_task_is_stopped_but_not_settleable():
         session_id=None,
         retry_series="series",
     )
-    item = _report_item(task, True)
+    item = _report_item(task, True, (), restarts=True)
     assert item["worker_run_stopped"] is True and item["settleable"] is False
+
+
+def _declaring(worker_id: str, *, types=("scan",), at: datetime | None = None):
+    from cayu.tasks.single_worker import SingleWorkerDeclaration, SingleWorkerScope
+
+    return SingleWorkerDeclaration(
+        scope=SingleWorkerScope(types=types),
+        worker_id=worker_id,
+        reconcile_abandoned_after_s=60,
+        restart_abandoned=True,
+        max_restarts=2,
+        declared_at=at or datetime.now(UTC) - timedelta(days=1),
+    )
+
+
+def test_a_declared_single_worker_settles_what_cloud_cannot_prove(tmp_path, monkeypatch, capsys):
+    """The report says so, and when, instead of calling the task stuck; `--settle` leaves it."""
+    from cayu.cli import main
+
+    _stub_record(monkeypatch, WorkerExitRecord(exits=(WorkerExit(ARN_OLD, "stopped"),)))
+    path = tmp_path / "tasks.sqlite"
+
+    async def scenario():
+        store = await _fenced_store(path)
+        # The latest declaration is the lost worker's own: it wrote it when it started.
+        await store.save_single_worker_declaration(_declaring(worker_id_for_run("jobs", ARN_LIVE)))
+        app = CayuApp(task_store=store, enable_logging=False)
+        server = create_server(app, config=ServerConfig.local_development())
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server), base_url="http://test"
+        ) as client:
+            body = (await client.get("/api/fenced-tasks")).json()
+            assert body["single_workers"] == "read"
+            by_id = {task["id"]: task for task in body["tasks"]}
+            assert by_id["lost"]["settles_by"] == "cloud_exit_record"
+            assert by_id["lost"]["settles_at"] is None
+            for name in ("live", "plain"):
+                task = by_id[name]
+                assert (task["settles_by"], task["settleable"]) == ("single_worker", True)
+                expiry = datetime.fromisoformat(task["lease_expires_at"])
+                assert datetime.fromisoformat(task["settles_at"]) == expiry + timedelta(seconds=60)
+                # Not created with restartable=True.
+                assert task["settles_as"] == "cancel"
+            settled = (await client.post("/api/fenced-tasks/settle")).json()
+            assert [task["id"] for task in settled["settled"]] == ["lost"]
+            assert {(task["id"], task["settles_by"]) for task in settled["waiting"]} == {
+                ("live", "single_worker"),
+                ("plain", "single_worker"),
+            }
+        await store.close()
+
+    asyncio.run(scenario())
+    assert main(["task", "fenced", "--sqlite", str(path)]) == 0
+    printed = capsys.readouterr().out
+    assert "2 tasks will be settled by the Agent's own worker" in printed
+    assert "person" not in printed
+
+
+@pytest.mark.parametrize(
+    ("declaration", "expected"),
+    [
+        (None, "person"),
+        (_declaring("jobs-2"), "single_worker"),
+        # Another scope, and a worker id every run reuses: it never settles its own.
+        (_declaring("jobs-2", types=("other",)), "person"),
+        (_declaring("jobs", at=datetime(2100, 1, 1, tzinfo=UTC)), "person"),
+        # Its own declaration, from before it claimed the task: the next run has another id.
+        (_declaring("jobs"), "single_worker"),
+    ],
+)
+def test_only_a_worker_that_will_settle_a_task_is_named(
+    tmp_path, monkeypatch, declaration, expected
+):
+    _stub_record(monkeypatch, None)
+
+    async def scenario():
+        store = await _fenced_store(tmp_path / "tasks.sqlite")
+        if declaration is not None:
+            await store.save_single_worker_declaration(declaration)
+        report = await exits_module.fenced_tasks_report(store)
+        (plain,) = [task for task in report["tasks"] if task["id"] == "plain"]
+        assert plain["settles_by"] == expected
+        assert plain["settleable"] is (expected != "person")
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_later_run_under_the_same_id_never_settles_the_task_even_before_its_lease_ends():
+    """It started within the lost claim's lease, as a restarted process does."""
+    from cayu.tasks.records import Task
+
+    started = datetime(2026, 1, 1, tzinfo=UTC)
+    task = Task.model_construct(
+        type="scan",
+        worker_id="jobs",
+        session_id=None,
+        retry_series=None,
+        work_contract=None,
+        parent_task_id=None,
+        assigned_agent_name=None,
+        started_at=started,
+        lease_expires_at=started + timedelta(seconds=300),
+    )
+    restarted = _declaring("jobs", at=started + timedelta(seconds=30))
+    assert restarted.settles_at(task) is None
+    assert _declaring("jobs-2", at=started + timedelta(seconds=30)).settles_at(task) is not None
+
+
+def test_a_session_attached_task_is_left_to_session_recovery():
+    from cayu.cli.task import _fenced_next_steps
+    from cayu.tasks.cloud_worker_exits import _report_item
+    from cayu.tasks.records import Task
+
+    task = Task.model_construct(
+        id="one",
+        type="scan",
+        status=TaskStatus.CLAIMED,
+        worker_id="jobs-1",
+        lease_expires_at=datetime.now(UTC),
+        session_id="session-1",
+        retry_series=None,
+    )
+    item = _report_item(task, True, [_declaring("jobs-2")], restarts=True)
+    assert (item["settles_by"], item["settleable"]) == ("session_recovery", False)
+    (line,) = _fenced_next_steps({"tasks": [item], "single_workers": "read"}, settle=False)
+    assert "attached to a session" in line
+
+
+def test_settles_as_says_restart_until_the_restarts_are_used():
+    from cayu.tasks.cloud_worker_exits import _settles_as
+    from cayu.tasks.records import Task
+
+    def outcome(**changes):
+        values = {
+            "id": "one",
+            "type": "scan",
+            "status": TaskStatus.CLAIMED,
+            "status_reason": "cancellation_requested",
+            "status_payload": {"error": {"code": "task_worker_lease_expired_after_dispatch"}},
+            "worker_id": "jobs-1",
+            "lease_expires_at": datetime.now(UTC),
+            "restartable": True,
+        }
+        return _settles_as(Task.model_construct(**(values | changes)), True, 2)
+
+    assert outcome() == "restart"
+    assert outcome(max_restarts=0) == "cancel"
+    assert outcome(restartable=False) == "cancel"
+    # Someone asked to cancel it: that stands.
+    assert outcome(status_payload={"error": {"code": "cancelled"}}) == "cancel"
+
+
+def test_the_cli_reads_a_server_that_predates_settles_by():
+    from cayu.cli.task import _fenced_next_steps
+
+    lines = _fenced_next_steps(
+        {"tasks": [{"settleable": True}, {"settleable": False}]}, settle=False
+    )
+    assert "can be settled now" in lines[0]
+    assert "waiting for a person" in lines[1] and "can't say" in lines[1]

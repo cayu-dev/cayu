@@ -1260,6 +1260,18 @@ export type ApiFencedTask = {
      */
     settleable?: boolean;
     /**
+     * Settles As
+     */
+    settles_as?: 'restart' | 'cancel' | null;
+    /**
+     * Settles At
+     */
+    settles_at?: string | null;
+    /**
+     * Settles By
+     */
+    settles_by?: 'cloud_exit_record' | 'single_worker' | 'session_recovery' | 'person';
+    /**
      * Status
      */
     status: string;
@@ -1281,6 +1293,10 @@ export type ApiFencedTask = {
  * ApiFencedTasks
  */
 export type ApiFencedTasks = {
+    /**
+     * Single Workers
+     */
+    single_workers?: 'read' | 'unknown';
     /**
      * Tasks
      */
@@ -1307,6 +1323,18 @@ export type ApiFencedTasksSettled = {
      * Settled
      */
     settled: Array<ApiFencedTask>;
+    /**
+     * Single Workers
+     */
+    single_workers?: 'read' | 'unknown';
+    /**
+     * Truncated
+     */
+    truncated?: boolean;
+    /**
+     * Waiting
+     */
+    waiting?: Array<ApiFencedTask>;
     /**
      * Worker Exits
      */

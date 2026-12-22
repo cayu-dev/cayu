@@ -207,6 +207,7 @@ from cayu.tasks.retry import (
     _task_retry_runtime_terminal_request,
 )
 from cayu.tasks.retry_budgets import enforce_task_event_deadline, reconcile_task_event_deadlines
+from cayu.tasks.single_worker import record_single_worker
 from cayu.tasks.store import TaskReclaimResult, TaskStore
 from cayu.tasks.terminalization import (
     TaskTerminalizationConflict,
@@ -933,6 +934,16 @@ async def run_task_worker(
     )
     if until_idle is not None:
         until_idle.fenced = fenced_monitor
+    # So another process can say this worker settles the tasks its predecessor lost, and when.
+    await record_single_worker(
+        task_store,
+        query=query,
+        worker_id=worker_id,
+        reconcile_abandoned_after_s=reconcile_abandoned_after_s,
+        restart_abandoned=abandoned_settlement is AbandonedTaskSettlement.RESTART,
+        max_restarts=max_abandoned_restarts,
+        now=datetime.now(UTC),
+    )
     from cayu.tasks.cloud_worker_exits import cloud_worker_exit_settler
 
     cloud_exits = (

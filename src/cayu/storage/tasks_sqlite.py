@@ -32,6 +32,7 @@ from cayu.tasks.continuation_claims import (
     require_expected_continuation,
 )
 from cayu.tasks.series import TaskSeries, TaskSeriesReconciliation, TaskSeriesState
+from cayu.tasks.single_worker import SingleWorkerDeclaration
 
 if TYPE_CHECKING:
     from cayu.tasks.groups import (
@@ -99,8 +100,8 @@ from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
 from cayu.storage._phase_timing import TimedStoreLock
+from cayu.storage._single_worker_schema import SINGLE_WORKER_REVISION
 from cayu.storage._sqlite_connection import _run_off_thread_with_connection_ownership
-from cayu.storage._task_series_schema import TASK_SERIES_REVISION
 from cayu.storage.targets import require_sqlite_store_allowed
 from cayu.tasks import _verified_work_policy as verified_work_support
 from cayu.tasks._cancellation import (
@@ -436,7 +437,7 @@ def _busy_concurrency_key_sql(prefix: Literal["", "busy."] = "") -> str:
     )
 
 
-_SQLITE_TASK_MIN_REQUIRED_REVISION = TASK_SERIES_REVISION
+_SQLITE_TASK_MIN_REQUIRED_REVISION = SINGLE_WORKER_REVISION
 _CONTINUATION_CANDIDATE_SAVEPOINT = "cayu_continuation_candidate"
 # Statuses whose unadmitted schedule the expiry sweep settles; the wakeup
 # observation must report exactly these.
@@ -593,6 +594,7 @@ class SQLiteTaskStore(TaskStore):
     supports_task_retry_series: ClassVar[bool] = True
     supports_task_retry_keys: ClassVar[bool] = True
     supports_task_series: ClassVar[bool] = True
+    supports_single_worker_declarations: ClassVar[bool] = True
     supports_task_event_execution: ClassVar[bool] = True
     supports_verified_work_contracts: ClassVar[bool] = True
     supports_completion_verifier_dispatches: ClassVar[bool] = True
@@ -4119,6 +4121,40 @@ class SQLiteTaskStore(TaskStore):
                 (limit, offset),
             ).fetchall()
             return [TaskSeriesState.model_validate_json(row[0]) for row in rows]
+
+    async def save_single_worker_declaration(self, declaration: SingleWorkerDeclaration) -> None:
+        async with self._lock:
+            with self._verified_transaction_unlocked():
+                self._connection.execute(
+                    "INSERT INTO cayu_task_single_workers (scope_key, declaration_json) "
+                    "VALUES (?, ?) ON CONFLICT (scope_key) DO UPDATE "
+                    "SET declaration_json = excluded.declaration_json",
+                    (declaration.scope.key, declaration.model_dump_json()),
+                )
+
+    async def delete_single_worker_declaration(self, scope_key: str) -> bool:
+        async with self._lock:
+            # Read first: a worker that declares nothing rarely has anything to remove, and a
+            # read takes no write lock.
+            if (
+                self._connection.execute(
+                    "SELECT 1 FROM cayu_task_single_workers WHERE scope_key = ?", (scope_key,)
+                ).fetchone()
+                is None
+            ):
+                return False
+            with self._verified_transaction_unlocked():
+                cursor = self._connection.execute(
+                    "DELETE FROM cayu_task_single_workers WHERE scope_key = ?", (scope_key,)
+                )
+                return cursor.rowcount == 1
+
+    async def list_single_worker_declarations(self) -> list[SingleWorkerDeclaration]:
+        async with self._lock:
+            rows = self._connection.execute(
+                "SELECT declaration_json FROM cayu_task_single_workers ORDER BY scope_key"
+            ).fetchall()
+            return [SingleWorkerDeclaration.model_validate_json(row[0]) for row in rows]
 
     def _record_schedule_transition_unlocked(
         self, prior: Task | None, current: Task, *, operation_id: str | None = None

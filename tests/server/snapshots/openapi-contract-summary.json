@@ -2100,6 +2100,43 @@
           "title": "Settleable",
           "type": "boolean"
         },
+        "settles_as": {
+          "anyOf": [
+            {
+              "enum": [
+                "restart",
+                "cancel"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Settles As"
+        },
+        "settles_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Settles At"
+        },
+        "settles_by": {
+          "default": "person",
+          "enum": [
+            "cloud_exit_record",
+            "single_worker",
+            "session_recovery",
+            "person"
+          ],
+          "title": "Settles By",
+          "type": "string"
+        },
         "status": {
           "title": "Status",
           "type": "string"
@@ -2144,6 +2181,15 @@
     },
     "ApiFencedTasks": {
       "properties": {
+        "single_workers": {
+          "default": "unknown",
+          "enum": [
+            "read",
+            "unknown"
+          ],
+          "title": "Single Workers",
+          "type": "string"
+        },
         "tasks": {
           "items": {
             "$ref": "#/components/schemas/ApiFencedTask"
@@ -2186,6 +2232,27 @@
             "$ref": "#/components/schemas/ApiFencedTask"
           },
           "title": "Settled",
+          "type": "array"
+        },
+        "single_workers": {
+          "default": "unknown",
+          "enum": [
+            "read",
+            "unknown"
+          ],
+          "title": "Single Workers",
+          "type": "string"
+        },
+        "truncated": {
+          "default": false,
+          "title": "Truncated",
+          "type": "boolean"
+        },
+        "waiting": {
+          "items": {
+            "$ref": "#/components/schemas/ApiFencedTask"
+          },
+          "title": "Waiting",
           "type": "array"
         },
         "worker_exits": {

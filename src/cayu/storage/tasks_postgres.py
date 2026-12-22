@@ -16,7 +16,7 @@ from cayu._resource_store_surface import model_store_surface
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
 from cayu.storage._phase_timing import PostgresTimingScope
-from cayu.storage._task_series_schema import TASK_SERIES_REVISION
+from cayu.storage._single_worker_schema import SINGLE_WORKER_REVISION
 from cayu.tasks._series_store import (
     advance_series_async,
     advances_after,
@@ -37,6 +37,7 @@ from cayu.tasks.continuation_claims import (
     require_expected_continuation,
 )
 from cayu.tasks.series import TaskSeries, TaskSeriesReconciliation, TaskSeriesState
+from cayu.tasks.single_worker import SingleWorkerDeclaration
 
 if TYPE_CHECKING:
     from cayu.tasks.groups import (
@@ -314,7 +315,7 @@ def _busy_concurrency_key_sql(prefix: Literal["", "busy."] = "") -> str:
     )
 
 
-_POSTGRES_TASK_MIN_REQUIRED_REVISION = TASK_SERIES_REVISION
+_POSTGRES_TASK_MIN_REQUIRED_REVISION = SINGLE_WORKER_REVISION
 _CONTINUATION_CANDIDATE_SAVEPOINT = "cayu_continuation_candidate"
 # Statuses whose unadmitted schedule the expiry sweep settles; the wakeup
 # observation must report exactly these.
@@ -483,6 +484,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
     supports_task_retry_series: ClassVar[bool] = True
     supports_task_retry_keys: ClassVar[bool] = True
     supports_task_series: ClassVar[bool] = True
+    supports_single_worker_declarations: ClassVar[bool] = True
     supports_task_event_execution: ClassVar[bool] = True
     supports_verified_work_contracts: ClassVar[bool] = True
     supports_completion_verifier_dispatches: ClassVar[bool] = True
@@ -1771,6 +1773,40 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                 (limit, offset),
             )
             return [TaskSeriesState.model_validate_json(row[0]) for row in await cur.fetchall()]
+
+    async def save_single_worker_declaration(self, declaration: SingleWorkerDeclaration) -> None:
+        await self._ensure_ready()
+
+        async def operation(_conn: Any, cur: Any) -> None:
+            await cur.execute(
+                "INSERT INTO cayu_task_single_workers (scope_key, declaration_json) "
+                "VALUES (%s, %s) ON CONFLICT (scope_key) DO UPDATE "
+                "SET declaration_json = EXCLUDED.declaration_json",
+                (declaration.scope.key, declaration.model_dump_json()),
+            )
+
+        await self._run_owned_mutation(operation)
+
+    async def delete_single_worker_declaration(self, scope_key: str) -> bool:
+        await self._ensure_ready()
+
+        async def operation(_conn: Any, cur: Any) -> bool:
+            await cur.execute(
+                "DELETE FROM cayu_task_single_workers WHERE scope_key = %s", (scope_key,)
+            )
+            return cur.rowcount == 1
+
+        return await self._run_owned_mutation(operation)
+
+    async def list_single_worker_declarations(self) -> list[SingleWorkerDeclaration]:
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT declaration_json FROM cayu_task_single_workers ORDER BY scope_key"
+            )
+            return [
+                SingleWorkerDeclaration.model_validate_json(row[0]) for row in await cur.fetchall()
+            ]
 
     async def _record_schedule_transition(
         self, cur: Any, prior: Task | None, current: Task, *, operation_id: str | None = None

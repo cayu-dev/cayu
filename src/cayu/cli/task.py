@@ -396,7 +396,8 @@ def add_task_parser(subparsers: Any) -> None:
     fenced_parser.add_argument(
         "--settle",
         action="store_true",
-        help="Settle the fenced tasks whose worker run Cayu Cloud recorded as stopped.",
+        help="Settle the fenced tasks whose worker run Cayu Cloud recorded as stopped, and say "
+        "how the others will be settled.",
     )
     add_read_target_options(fenced_parser)
     add_output_options(fenced_parser, formats=("table", "json"), default="table")
@@ -731,14 +732,11 @@ async def _fenced_tasks(args: argparse.Namespace, reader: TaskReader) -> int:
         print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         return 0
     rows = report[key]
-    columns = (
-        "id",
-        "type",
-        "status",
-        "worker_id",
-        "lease_expires_at",
-        "worker_run_stopped",
-        "settleable",
+    # A server whose Cayu predates `settles_by` says only whether `--settle` settles it.
+    columns = ("id", "type", "status", "worker_id", "lease_expires_at", "worker_run_stopped") + (
+        ("settles_by", "settles_at", "settles_as")
+        if any("settles_by" in row for row in rows)
+        else ("settleable",)
     )
     if rows:
         print_table(columns, rows)
@@ -746,17 +744,65 @@ async def _fenced_tasks(args: argparse.Namespace, reader: TaskReader) -> int:
         print("No fenced task was settled." if args.settle else "No task is fenced.")
     if report.get("truncated"):
         print("More fenced tasks exist than are listed.")
+    for line in _fenced_next_steps(report, settle=args.settle):
+        print(line)
     if report.get("worker_exits") != "read":
         print(f"Cayu Cloud's worker exit record: {report.get('worker_exits_message')}")
-    elif not args.settle:
-        if any(row.get("settleable") for row in rows):
-            print("Settle the settleable ones with `cayu task fenced --settle`.")
-        if any(row.get("worker_run_stopped") and not row.get("settleable") for row in rows):
-            print(
-                "A session-attached or retry-series task whose worker run stopped needs the "
-                "step `cayu inspect --fenced-tasks` gives."
-            )
     return 0
+
+
+def _fenced_next_steps(report: dict[str, Any], *, settle: bool) -> list[str]:
+    """What happens to the tasks still fenced, one line for each way they are settled."""
+
+    left = report.get("waiting") or [] if settle else report["tasks"]
+    ways = [
+        row.get("settles_by") or ("cloud_exit_record" if row.get("settleable") else "person")
+        for row in left
+    ]
+    lines = []
+    if count := ways.count("cloud_exit_record"):
+        lines.append(
+            f"{_tasks(count)} can be settled now: Cayu Cloud recorded that the worker's run "
+            "stopped. A running task worker does it itself, or run `cayu task fenced --settle`."
+        )
+    if count := ways.count("single_worker"):
+        times = sorted(
+            str(row["settles_at"])
+            for row in left
+            if row.get("settles_by") == "single_worker" and row.get("settles_at")
+        )
+        lines.append(
+            f"{_tasks(count)} will be settled by the Agent's own worker, which declares it is the "
+            f"only one: at its first look after {times[0] if times else 'its wait'}"
+            f"{' (the first of them)' if len(times) > 1 else ''}. `--settle` leaves that to it. A "
+            "worker that keeps running looks by itself; one run with `--until-idle` looks when it "
+            "next runs (Cayu Cloud wakes it, or run `cayu worker NAME --until-idle`)."
+        )
+    if count := ways.count("session_recovery"):
+        lines.append(
+            f"{_tasks(count)} attached to a session: a task worker that recovers interrupted "
+            "sessions (the default) settles it as cancelled with the session, unless the session "
+            "needs a person or waits on a subagent. `cayu inspect --fenced-tasks` gives the step "
+            "for that."
+        )
+    if count := ways.count("person"):
+        # A server that predates the field can't say either.
+        unknown = report.get("single_workers", "unknown") == "unknown"
+        lines.append(
+            f"{_tasks(count)} waiting for a person: `cayu inspect --fenced-tasks` gives the step "
+            "for each, and `cayu guide lost-worker` the ways to have the next ones settled."
+            + (
+                " The Agent can't say whether a worker declares it is the only one "
+                "(`reconcile_abandoned_after_s`); one that does settles them itself."
+                if unknown
+                else ""
+            )
+        )
+    return lines
+
+
+def _tasks(count: int) -> str:
+    return "1 task" if count == 1 else f"{count} tasks"
 
 
 async def _show_task(args: argparse.Namespace, reader: TaskReader) -> int:
