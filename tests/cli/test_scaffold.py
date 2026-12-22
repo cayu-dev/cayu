@@ -2647,9 +2647,9 @@ def test_scaffold_gateway_uses_the_primary_slot_default_unless_cayu_model_is_set
     ]
     assert main(args) == 0
     project = tmp_path / "myproj"
-    assert "cayu cloud connections bind primary" in (project / "README.md").read_text(
-        encoding="utf-8"
-    )
+    assert "cayu cloud gateway models use MODEL --application AGENT" in (
+        project / "README.md"
+    ).read_text(encoding="utf-8")
     monkeypatch.delenv("CAYU_PROVIDER", raising=False)
     if model is None:
         monkeypatch.delenv("CAYU_MODEL", raising=False)

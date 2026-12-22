@@ -237,8 +237,9 @@ def resolve_model_slot(
         model = declared.default
         if model is None:
             raise ModelSlotUnavailable(
-                f"The model slot {declared.name} has no model: bind it to an approved model "
-                f"(cayu cloud connections bind {declared.name} --model MODEL).",
+                f"The model slot {declared.name} has no model: choose an approved model for it "
+                f"(cayu cloud gateway models use MODEL --slot {declared.name} "
+                "--application AGENT).",
                 code="model_slot_unbound",
                 slot=declared.name,
             )

@@ -66,8 +66,7 @@ def test_tools_print_a_table_and_save_the_snapshot_on_purpose(
     assert json.loads(snapshot.read_text()) == catalog()
     lines = out.splitlines()
     assert lines[0] == (
-        "sample 0.1.0 (example-connector-sample): connectors sample, sample-sandbox; "
-        "default slot sample"
+        "sample 0.1.0 (example-connector-sample): apps sample, sample-sandbox; default slot sample"
     )
     assert lines[2].split() == ["TOOL", "EFFECT", "SCOPES", "APPROVAL", "DESCRIPTION"]
     assert lines[3].split()[:4] == ["sample_list_items", "none", "items:read", "-"]

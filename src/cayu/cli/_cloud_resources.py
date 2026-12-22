@@ -4,7 +4,7 @@
 The CLI knows two kinds itself, a GitHub App's `repository` and Slack's `channel`, and always
 sends them as `repositories` and `channels`, the fields every Cloud with those kinds takes; a
 Cloud from before channel claims refuses `channels` (`channel_claims_unavailable`). Any other
-kind goes in `resources`, once the connection's entry in Cayu Cloud's connector catalog
+kind goes in `resources`, once the connection's entry in Cayu Cloud's app catalog
 (`resource_kinds`) is read: a Cloud without one, or one that refuses `resources`, predates
 resources (`resources_unavailable`). `KIND=*`, alone, names every one of a kind, only where the
 catalog allows it (`allows_all`); the built-in kinds never take it. Cloud checks every value.
@@ -50,7 +50,7 @@ _RESOURCE_HELP = (
     "A resource the binding reaches, as KIND=VALUE; repeat. repository=OWNER/NAME (or "
     "OWNER/*) for a GitHub App, which needs at least one; channel='#name' or a channel ID "
     "for Slack, whose mentions there the Agent hears, the app being in the channel; or any "
-    "kind the connection's connector names in Cayu Cloud's catalog (`cayu cloud connectors` "
+    "kind the connection's app names in Cayu Cloud's catalog (`cayu cloud connectors` "
     "lists each one's resource_kinds). KIND=* names every one of a kind, where the kind allows "
     "it. A kind left out grants none of it; binding again replaces them."
 )
@@ -126,7 +126,7 @@ def bind_fields(
                 if kind == REPOSITORY
                 else "A Slack binding has no channel=*: name each channel. Nothing was bound."
                 if kind == CHANNEL
-                else f"{kind}=* names every one of the kind, alone, only where its connector "
+                else f"{kind}=* names every one of the kind, alone, only where its app "
                 "allows it: name each one. Nothing was bound.",
             )
     return fields

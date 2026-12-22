@@ -10,8 +10,9 @@ serves when its operator turns it on (with WorkOS or OIDC sign-in):
 - `delegations` shows, grants and revokes the allowance an admin gives a member for personal
   keys (`/v1/gateway/delegations/{member_id}`, `_cloud_gateway_delegations`).
 - `models` reads the catalog (`/v1/gateway/catalog`), the models an Organization, Agent or key
-  may use, and the Runtime's model status for an Agent; `models set` changes the
-  Organization's or an Agent's model policy (`/v1/gateway/policies/{read,edit}`). An
+  may use, and the Runtime's model status for an Agent; `models list|use|reset` reads and
+  chooses the models an Agent names in its code (`_cloud_gateway_agent_models`); `models set`
+  changes the Organization's or an Agent's model policy (`/v1/gateway/policies/{read,edit}`). An
   Organization's policy may follow the catalog (`follows_catalog`) instead of listing models:
   it then admits whatever the catalog serves, so `models show` reads the catalog to say what
   that is. An Agent's policy may follow it too: it then names no models of its own and the
@@ -55,6 +56,7 @@ from cayu.cli._cloud_api_keys import ApiKeyFileError
 from cayu.cli._cloud_auth import CloudAuthError
 from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_compass_probes import _positive_whole_number
+from cayu.cli._cloud_gateway_agent_models import AGENT_MODEL_ACTIONS, add_agent_models_parsers
 from cayu.cli._cloud_gateway_amounts import (
     capped_amount,
     lifetime_cap,
@@ -101,6 +103,8 @@ _AGENTS = "/v1/gateway/agents"
 #: The periods an admin caps or budgets; a key's `lifetime` cap is set once (`limits set
 #: --lifetime-cap`) and never changed or removed by an edit.
 PERIODS = ("daily", "weekly", "monthly")
+#: The kinds of the Organization's own provider accounts that paid Cayu backup applies to.
+OWN_PROVIDER_KINDS = ("openai", "bedrock-role")
 _LIFETIME = "lifetime"
 # A key's lifetime cap, set as Cloud issues the key (and named in its answer, by some releases).
 _LIFETIME_LIMIT = "lifetime_limit_nano_usd"
@@ -387,14 +391,15 @@ def _add_keys_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser])
 def _add_models_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     models = areas.add_parser(
         "models",
-        help="Read the catalog and set the models the Organization or an Agent may use.",
+        help="Read the catalog, choose an Agent's model and set the models it may use.",
         description=(
             "Read the Gateway's model catalog, the models the Organization, an Agent or a key "
-            "may use, and the Runtime's model status; set the Organization's or an Agent's "
-            "models and default model."
+            "may use, and the Runtime's model status; choose the model an Agent's new sessions "
+            "use; set the Organization's or an Agent's models and default model."
         ),
     )
     actions = models.add_subparsers(dest="gateway_models_command", required=True)
+    add_agent_models_parsers(actions)
     actions.add_parser(
         "catalog",
         help="List the models the Gateway serves, with prices.",
@@ -424,7 +429,7 @@ def _add_models_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser
             "Run cayu cloud gateway models providers to check the resulting order."
         ),
     )
-    fallback.add_argument("provider", choices=["openai", "bedrock-role"])
+    fallback.add_argument("provider", choices=OWN_PROVIDER_KINDS)
     fallback.add_argument("setting", choices=["on", "off"])
     _add_json_argument(fallback)
     pin = actions.add_parser(
@@ -437,9 +442,7 @@ def _add_models_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser
     )
     pin.add_argument("--application", required=True)
     pin.add_argument("--model", required=True)
-    pin.add_argument(
-        "--provider", choices=["openai", "bedrock-role", "cayu", "auto"], required=True
-    )
+    pin.add_argument("--provider", choices=(*OWN_PROVIDER_KINDS, "cayu", "auto"), required=True)
     _add_json_argument(pin)
     show = actions.add_parser(
         "show",
@@ -2366,6 +2369,7 @@ _ACTIONS: dict[tuple[str, str], tuple[_Action, str]] = {
         for action in ("show", "grant", "revoke")
     },
     ("models", "catalog"): (_catalog, _CATALOG_FLAG),
+    **{("models", action): (run, _POLICY_FLAG) for action, run in AGENT_MODEL_ACTIONS.items()},
     ("models", "providers"): (_providers, _POLICY_FLAG),
     ("models", "fallback"): (_provider_setting, _POLICY_FLAG),
     ("models", "pin"): (_provider_setting, _POLICY_FLAG),

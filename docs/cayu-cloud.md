@@ -93,7 +93,7 @@ top-level commands are:
   and the calls they made;
 - `connectors` and `connections list|show|add|connect|authorize|check|activity|repositories|github-events|agents|rotate|remove|bound|bind|unbind` for the
   Organization's [connections](#connections) and [people's own](#peoples-own-connections);
-- `models list` for an Agent's [model slots](#model-slots);
+- `gateway models list|use|reset` for an Agent's [models](#model-slots);
 - `agent routes` and `agent call` to list and
   [call an Agent's own routes as you](#calling-an-agents-own-routes-as-you); and
 - `evidence list|show|verify` for local content-free command records.
@@ -484,16 +484,16 @@ Where the install runs its Gateway, every Agent process gets the Gateway's addre
 An Agent that chooses no model provider of its own also gets `CAYU_PROVIDER=cayu-gateway`,
 so a project made by `cayu new` calls models through the Gateway with nothing set. Its
 model is its `primary` [model slot](#model-slots)'s: the slot's default until someone
-binds another approved model. An Agent chooses its own provider by setting
-`CAYU_PROVIDER` or a provider key (such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`) with
-`cayu cloud env set` or in the manifest's `[env]`; the Gateway's address and key are
-still set beside them, so `CAYU_PROVIDER=cayu-gateway` alone moves it back.
+chooses another approved model with `cayu cloud gateway models use`. An Agent chooses its own
+provider by setting `CAYU_PROVIDER` or a provider key (such as `OPENAI_API_KEY` or
+`ANTHROPIC_API_KEY`) with `cayu cloud env set` or in the manifest's `[env]`; the Gateway's
+address and key are still set beside them, so `CAYU_PROVIDER=cayu-gateway` alone moves it back.
 `cayu cloud deployment timeline` notes which provider each publication gave the Agent.
 
 Each Organization starts with a model policy the install's Gateway gives it: every model
 the install's catalog serves, under the install's default spending caps.
-`cayu cloud models list --application AGENT` shows the models the Agent may use and
-whether each slot's model is among them, and an admin changes them with
+`cayu cloud gateway models list --application AGENT` shows the models the Agent may use and
+whether each of its models is among them, and an admin changes them with
 [`cayu cloud gateway models set`](#models). A slot whose model isn't approved refuses
 new sessions with `model_not_approved`.
 
@@ -1791,7 +1791,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`,
 `reach grant|end|rotate`, `cases enable|disable|write|retry-writers|confirm|discard`,
 `gateway keys create|rotate|restrict|revoke`,
-`gateway models set`, `gateway limits set|alerts`, `organizations limits set`,
+`gateway models use|reset|set`, `gateway limits set|alerts`, `organizations limits set`,
 `organizations telemetry enable|disable`,
 `organizations tool-guards set|exempt|unexempt` and
 `connections add|connect|authorize|agents|binding|rotate|remove|bind|unbind|approve|decline` and
@@ -3873,6 +3873,8 @@ until it is reconciled.
 ### Models
 
 ```console
+cayu cloud gateway models list --application my-agent
+cayu cloud gateway models use openai/gpt-6-luna --application my-agent
 cayu cloud gateway models catalog
 cayu cloud gateway models providers --application my-agent
 cayu cloud gateway models providers --api openai_responses
@@ -3896,6 +3898,9 @@ Use `auto` to remove it. An own provider's `fallback` switch defaults to `on`. T
 off prevents automatic paid Cayu backup for that provider's enabled models, even after
 quota exhaustion. Another own provider may still serve them. A pin to Cayu allows
 Cayu billing even when automatic backup is off.
+
+`list`, `use` and `reset` read and choose the models an Agent names in its code; see
+[Model slots](#model-slots).
 
 `catalog` lists the models the Gateway serves, with their prices. `show` reads the model policy
 at Organization scope, or for an Agent (`--application`) or key (`--key KEY_ID`) beside the
@@ -4581,27 +4586,28 @@ changed while it was being rotated is `fork_controller_changed`, which a second 
 
 ## Connections
 
-A connection is one of the Organization's model credentials or app connectors, such as an
-Anthropic API key or a Snowflake key pair, under a name the Organization picks. Agents use it
-through Cayu Cloud and never hold the credential. `cayu cloud connectors` lists what this
-install can connect to.
+An app is a kind of outside service, such as Slack, GitHub or Snowflake. A connection is one of
+the Organization's authorized accounts on an app, such as a Snowflake key pair, under a name the
+Organization picks. Agents use it through Cayu Cloud and never hold the credential. `cayu cloud
+connectors` lists the apps this install can connect to. An Agent's model is chosen under
+[`cayu cloud gateway models`](#model-slots), not here.
 
 ```console
-cayu cloud connections add anthropic --name team-anthropic --key-file ~/.config/cayu/anthropic-key
 cayu cloud connections add snowflake --name warehouse --agent my-agent \
   --credential account=acme --credential user=cayu --credential private_key=@~/.keys/sf.p8
 cayu cloud connections list
-cayu cloud connections bind primary team-anthropic --application my-agent
+cayu cloud connections bind warehouse warehouse --application my-agent
 cayu cloud connections bound --application my-agent
-cayu cloud connections unbind primary --application my-agent
+cayu cloud connections unbind warehouse --application my-agent
 cayu cloud connections agents warehouse --all
-cayu cloud connections rotate team-anthropic --key-file ~/.config/cayu/anthropic-key-2
+cayu cloud connections rotate warehouse --credential account=acme --credential user=cayu \
+  --credential private_key=@~/.keys/sf-2.p8
 cayu cloud connections remove warehouse
 ```
 
 Credentials come from files: `--key-file` for an API key and `--credential FIELD=@PATH` for
 any other field; `--credential FIELD=VALUE` is refused except for the one-line fields that aren't
-secret, as Cayu Cloud's `GET /v1/connectors` describes each connector's fields (Snowflake's
+secret, as Cayu Cloud's `GET /v1/connectors` describes each app's fields (Snowflake's
 `account` and `user`, a GitHub App's `app_id`). `--agent` and `--application` take an Agent's id or name. No result
 prints a credential. Developers and admins add connections and bind them to an Agent's slots; a
 developer names the Agents a new connection is for with `--agent`, and an admin who names none
@@ -4612,7 +4618,7 @@ the account's grant to that app stays at the provider: `remove`, and `remove --o
 with the provider's page where the person removes the app (`grant_kept_at_provider` with
 `--json`). Members see only the connections the Agents they work with use.
 
-SAP S/4HANA comes as three connectors to one system: `sap` signs in with OAuth client
+SAP S/4HANA comes as three apps on one system: `sap` signs in with OAuth client
 credentials, `sap-certificate` with a client certificate, and `sap-sandbox` reaches SAP's public
 sandbox with an API key. Their plain fields are `base_url`, `token_url`, `client_id`,
 `oauth_scope` and `sap_client`; `client_secret`, `client_certificate`, `client_key`, `ca_bundle`
@@ -4665,7 +4671,7 @@ the key when it is added, and its scopes are the App's repository permissions
 (`issues:write`, `contents:read`, ...). A binding names the repositories the slot may call with
 `--repository OWNER/NAME` (the same as `--resource repository=OWNER/NAME`), or `OWNER/*` for
 every repository of an owner the App is installed on; it needs at least one, and no other
-connector takes them. `check` reads the App with the kept key again.
+app takes them. `check` reads the App with the kept key again.
 
 ```console
 cayu cloud connections add github-app --name my-github-app \
@@ -4705,12 +4711,12 @@ the first five and counts the rest), and the command adds how to list those it r
 command prints its `repositories_warning` on standard error (`Warning: Bound, but the
 repositories weren't checked: ...`), beside the usual JSON envelope.
 
-A connector that `cayu cloud connectors` lists with `"auth": "none"`, such as one whose facts
+An app that `cayu cloud connectors` lists with `"auth": "none"`, such as one whose facts
 Cloud answers itself, takes neither a credential nor a sign-in: `add` reads that from the
 catalog and prints the connection ready, with no link, loopback port or wait, with or without
 `--no-wait`.
 
-A connector that signs in, such as Slack where the install has its Slack app, takes no
+An app that signs in, such as Slack where the install has its Slack app, takes no
 credential: an admin adds it, and the command opens the link where the connection is approved
 and waits until it is connected.
 
@@ -4753,7 +4759,7 @@ from the terminal: a waiting command says so and prints its link to finish in th
 `--no-wait`. A connection that signed in shows the account it connected as `account` (`id` and
 `name`) in `list` and `show`.
 
-A connector that the install signs in to through its Nango completes by poll instead: Cloud's
+An app that the install signs in to through its Nango completes by poll instead: Cloud's
 answer says `"completion": "poll"`, and nothing comes back to the command, so there is no
 loopback port or start page. The command prints the approval link (`authorization_url`) and
 opens it unless `--no-browser`, on any computer, then asks Cloud to complete the sign-in
@@ -4761,12 +4767,12 @@ opens it unless `--no-browser`, on any computer, then asks Cloud to complete the
 `"sign_in": "pending"` (HTTP 202), pausing 1 second before the first ask and up to 5 seconds
 between the next, within `--wait-seconds`; an ask that can't reach Cloud is tried once more at
 once. A ready connection being reconnected keeps working meanwhile. `--port` isn't used, and the
-command says so. A `--port` in use doesn't stop a connector that `cayu cloud connectors` lists
+command says so. A `--port` in use doesn't stop an app that `cayu cloud connectors` lists
 with `"completion": "poll"`, and refuses any other (`sign_in_port_unavailable`) before it
 starts. It ends as above: the connected account, or with `--json` the envelope with
 `"sign_in": "completed"`.
 
-A connector that signs in with a device code completes by poll and answers its `user_code` too. The command prints
+An app that signs in with a device code completes by poll and answers its `user_code` too. The command prints
 the link and the code before it opens the link (unless `--no-browser`): open the link, enter the
 code there and approve it, while the command waits and completes the sign-in as above. The code
 and the link go to standard error, also with `--json`, whose envelope carries neither, nor the
@@ -4792,7 +4798,7 @@ press Ctrl-C, the connection stays as it was, and `cayu cloud connections author
 starts again.
 
 Only the waiting command completes such a sign-in, and starting one replaces any other still
-waiting, so `--no-wait` refuses a connector that `cayu cloud connectors` lists with
+waiting, so `--no-wait` refuses an app that `cayu cloud connectors` lists with
 `"completion": "poll"` before starting anything (`sign_in_needs_wait`), and says to run the
 same command without `--no-wait` or connect it in the portal. Where the catalog doesn't say, the
 sign-in starts, and the command prints that instead of a link: `--json` carries neither the
@@ -4819,9 +4825,9 @@ any command-line sign-in that opens one (`gh auth login`, `gcloud auth login`), 
 On a shared host use `--no-browser`, or `--no-wait` and finish in the portal, where only your
 own session completes it.
 
-A binding names what its slot reaches of each kind of resource its connector has, with `bind
---resource KIND=VALUE`, repeated. Cayu Cloud's catalog describes each connector's kinds:
-`cayu cloud connectors` lists them as each connector's `resource_kinds`, with a title, the rule
+A binding names what its slot reaches of each kind of resource its app has, with `bind
+--resource KIND=VALUE`, repeated. Cayu Cloud's catalog describes each app's kinds:
+`cayu cloud connectors` lists them as each app's `resource_kinds`, with a title, the rule
 and pattern for one, the most a binding names, examples, whether one is required and whether
 "All" is a choice. Two kinds come with Cayu Cloud: a GitHub App's `repository`
 (`repository=OWNER/NAME`, the same as `--repository`) and Slack's `channel`. A kind left out
@@ -4833,7 +4839,7 @@ The command sends `repository` and `channel` as `repositories` and `channels`, w
 Cloud that has those kinds takes. Any other kind it sends as `resources`, once it has read the
 connection's entry in the catalog; `KIND=*` where the kind has no "All", or beside other
 values, is refused first (`resource_all_not_allowed`), sending nothing. Cloud checks every
-value against the kind's rule and limit, and refuses a kind the connector doesn't have with
+value against the kind's rule and limit, and refuses a kind the app doesn't have with
 `resource_kind_unknown`. A Cayu Cloud whose catalog doesn't describe kinds, or that refuses
 `resources`, predates resources of other kinds, and the command fails with
 `resources_unavailable`; one from before channel claims refuses `channels`, and the command
@@ -4879,7 +4885,7 @@ that has them.
 `connections activity NAME` (developers and admins) lists the calls the Organization's Agents
 made through the connection, newest first: the time, the Agent (its name, its id for one Cayu
 Cloud no longer has, or `connection check` for a call a check made), the slot, the method and
-path, the connector's status or the code Cloud refused the call with, and how long it took; never
+path, the app's status or the code Cloud refused the call with, and how long it took; never
 a query, body or credential. `--since` takes a duration back from now (`30m`, `24h`, `7d`) or a
 time with its offset (`2026-11-19T09:00:00Z`); `--limit N` caps a page; Cloud decides both
 when they are left out, and shows a value it refuses in its own words. When more follow the
@@ -4895,19 +4901,19 @@ printing the first page again. Cloud keeps each call for its install's retention
 cayu cloud connections activity warehouse --since 7d --limit 50
 ```
 
-An install with connections turned off doesn't serve their routes. When `cayu cloud
-connectors`, `cayu cloud connections` or `cayu cloud models` gets a plain HTTP 404, it asks
-Cloud's `GET /v1/connections-status` whether connections are on: when they are off, the
-command fails with `connections_disabled` and says "Connections are turned off in this Cayu
+An install with connections turned off doesn't serve their routes, nor those of an Agent's
+models. When `cayu cloud connectors`, `cayu cloud connections` or `cayu cloud gateway models
+list|use|reset` gets a plain HTTP 404, it asks Cloud's `GET /v1/connections-status` whether
+connections are on: when they are off, the command fails with `connections_disabled` and says "Connections are turned off in this Cayu
 Cloud installation." A Cayu Cloud without that route is older; the command then fails with
 `connections_unavailable` and says connections are turned off there or it predates them.
 
 ### People's own connections
 
-A person's own connection is their own account on a connector that takes one (`"personal":
+A person's own connection is their own account on an app that takes one (`"personal":
 true` in `cayu cloud connectors`, such as Snowflake with the person's own user and key pair).
 Only they see it, and an Agent uses it only while they are the one asking. Any person of the
-Organization connects theirs, one per connector, and Cloud names it:
+Organization connects theirs, one per app, and Cloud names it:
 
 ```console
 cayu cloud connections connect snowflake --own --credential account=acme-xy12345 \
@@ -4917,13 +4923,13 @@ cayu cloud connections activity snowflake --own --since 7d
 cayu cloud connections remove snowflake --own
 ```
 
-`connect CONNECTOR --own` takes the credential as `add` does and is checked as `add` is; for a
-connector that signs in it takes none, and the command opens the link and waits as `add` does
+`connect APP --own` takes the credential as `add` does and is checked as `add` is; for an
+app that signs in it takes none, and the command opens the link and waits as `add` does
 (`--no-wait`, `--port`, `--no-browser`, `--wait-seconds`), completing the sign-in as you. `--own`
 on `list`, `authorize`, `activity` and `remove` reads, reconnects or removes your own connection,
-named by its connector (`/v1/me/connections`). Cloud refuses a connector that takes no person's
+named by its app (`/v1/me/connections`). Cloud refuses an app that takes no person's
 own account (`connector_not_personal`), one an admin turned off (`connector_personal_off`), a
-second own connection to the same connector (`own_connection_exists`), and an API key
+second own connection to the same app (`own_connection_exists`), and an API key
 (`person_required`); `own_connection_missing` when you have none to read or remove. A Cayu
 Cloud from before people's own connections answers these commands with a bare 404, which the
 command reports as `own_connections_unavailable`.
@@ -4934,7 +4940,7 @@ A developer binds an Agent's slot to the asking person's own connection instead 
 cayu cloud connections bind warehouse --asker --connector snowflake --application my-agent
 ```
 
-`--asker --connector CONNECTOR` binds SLOT to each asking person's own connection to CONNECTOR,
+`--asker --connector APP` binds SLOT to each asking person's own connection to APP,
 with `--scope` for fewer of its scopes; it takes no CONNECTION, `--repository` or `--resource`. `bound` shows
 such a slot's connection as `each person's own snowflake`, and its `--json` item has `"owner":
 "asker"` with `connection` null.
@@ -4959,13 +4965,13 @@ these codes:
 | `asker_expired` | The person's identity is past its two minutes from their request (a long turn or stream); they ask again |
 | `asker_invalid` | An identity Cloud didn't sign, or signed for another Agent |
 | `asker_not_member` | The person is no longer in the Organization |
-| `own_connection_missing` | The person hasn't connected their own account to the slot's connector |
-| `connector_personal_off` | An admin turned people's own connections to the connector off |
+| `own_connection_missing` | The person hasn't connected their own account to the slot's app |
+| `connector_personal_off` | An admin turned people's own connections to the app off |
 
 `ConnectionCallError.code` carries the same codes (`cayu.connections.ASKER_REFUSALS`), and none
 of them is `ambiguous`: Cloud sent nothing.
 
-An admin turns people's own connections to a connector off, and on again:
+An admin turns people's own connections to an app off, and on again:
 
 ```console
 cayu cloud connectors personal snowflake --off
@@ -4991,7 +4997,7 @@ cayu cloud connectors personal snowflake --asker-binding approval
 ```
 
 `connections binding NAME free|approval` (admins) changes it later; bindings already waiting
-keep waiting. `connectors personal CONNECTOR --asker-binding free|approval` sets the same rule
+keep waiting. `connectors personal APP --asker-binding free|approval` sets the same rule
 for slots bound to people's own connections (`bind --asker`), alone or with `--on` or `--off`.
 A model connection has no rule (`binding_not_applicable`).
 
@@ -5012,7 +5018,7 @@ $ cayu cloud connections decline breq_...
 ```
 
 `connections requests` lists the Organization's bindings that wait, newest first: each one's
-request id, Agent, slot, connection (or `each person's own CONNECTOR`), the scopes and
+request id, Agent, slot, connection (or `each person's own APP`), the scopes and
 resources it would grant by kind, as asked for, unchecked (a RESOURCES column; `-` for none),
 who asked (`an API key` for a key's;
 members don't see who), when, and the earlier request it replaced. `--application AGENT` lists
@@ -5140,7 +5146,7 @@ Upgrading the CLI leaves existing project files unchanged. Check any model IDs i
 your code and `CAYU_MODEL` against the models your Organization approves.
 
 An Agent declares the models it needs as named model slots, each with a default, and the
-Organization binds each slot to one of its approved models without a redeploy:
+Organization chooses one of its approved models for each without a redeploy:
 
 ```python
 app.require_model("primary", default="openai/gpt-6-luna", label="Primary model")
@@ -5148,15 +5154,25 @@ app.register_agent(support_spec, model_slot="primary")
 ```
 
 ```console
-cayu cloud models list --application my-agent
-cayu cloud connections bind primary --model anthropic/claude-opus-5-5 --application my-agent
-cayu cloud connections unbind primary --model --application my-agent
+cayu cloud gateway models list --application my-agent
+cayu cloud gateway models use anthropic/claude-opus-5-5 --application my-agent
+cayu cloud gateway models reset --application my-agent
 ```
 
-`models list` prints each slot's model, whether it is `bound`, uses its `default` or is
-`unbound`, whether the model is approved and whether the running Release declares the slot, then
-the approved models; `--json` prints the JSON envelope. An Agent that calls its own model
-provider rather than the Gateway isn't gated by approvals: its slots show `not gated` and the
+`gateway models list` prints each of the Agent's models by its name in the code (`NAME`), the
+model new sessions use, whether it was `chosen`, is the code's `default` or has `none`, whether
+the model is approved and whether the running Release declares it, then the approved models;
+`--json` prints the JSON envelope, with Cloud's `source` (`bound`, `default` or `unbound`).
+`gateway models use MODEL` chooses an approved model for new sessions and `gateway models reset`
+goes back to the code's default, answering `{"application_id", "slot", "reset": true}`. Both
+take `--slot NAME`, the model's name in the code. Without it they read the Agent's models first:
+an Agent whose serving Release declares exactly one model changes that one, and one with several
+or none fails with exit status 2, naming them and asking for `--slot`. When Cloud doesn't know
+which Release serves the Agent, it lists only the models someone chose: `reset` then resets the
+one it lists, and `use` needs `--slot`. When Cloud can't read the models (`models_unavailable`,
+`models_unreadable`), `reset` fails with Cloud's reason and asks for `--slot`, which doesn't need
+that read. An Agent that calls its own model
+provider rather than the Gateway isn't gated by approvals: its models show `not gated` and the
 approved models `not checked` (this needs a Cayu Cloud that reports the Agent's model provider;
 an older one shows `unknown`). Below the approved models, a table shows what the Gateway serves
 each approved or slot model with: its input and output token bounds, the wire APIs that serve it
@@ -5164,11 +5180,11 @@ and its features, read as the person signed in, with no Gateway key. Set an Agen
 length within that bound. `--json` has them in `result.models` (`id`, `max_input_tokens`,
 `max_output_tokens`, `wire_apis`, `features`, `reasoning_efforts`); `models` is null when Cayu
 Cloud couldn't read the Gateway's catalog or the Agent uses its own provider, and absent from
-a Cayu Cloud that doesn't serve model bounds yet, where the table says so. Developers bind the slots of Agents they
-can change; Cloud refuses a model that isn't approved (`model_not_approved`). The Agent reads its
-bindings in the background and resolves its slot when a session starts, so a binding changes new
-sessions only; resumed sessions keep their model. A slot nobody bound uses its declared default.
-If the bound model is later no longer approved, new sessions are refused rather than moved to
+a Cayu Cloud that doesn't serve model bounds yet, where the table says so. Developers choose the
+models of Agents they can change; Cloud refuses a model that isn't approved
+(`model_not_approved`). The Agent reads its chosen models in the background and resolves its slot
+when a session starts, so a choice changes new sessions only; resumed sessions keep their model.
+A slot nobody chose a model for uses its declared default. If the chosen model is later no longer approved, new sessions are refused rather than moved to
 another model. `session.started` records the slot and where its model came from (`bound`,
 `default`, or `unread` when the bindings could not be read since the process started).
 

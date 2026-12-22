@@ -245,19 +245,15 @@ def test_a_held_channel_claim_names_what_an_admin_binds_and_where(
     assert "`cayu cloud connections bind slack" not in output["error"]["message"]
 
 
-@pytest.mark.parametrize(
-    "target",
-    [["--asker", "--connector", "slack"], ["--model", "claude-opus"]],
-    ids=["asker", "model"],
-)
 def test_resources_are_refused_where_no_connection_is_bound(
-    cloud, capsys: pytest.CaptureFixture[str], target: list[str]
+    cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake = cloud({_RESOLVE: httpx.Response(200, json=_AGENTS)})
 
     code, output = _run(
         [
-            *["connections", "bind", "slack", *target, "--application", "my-agent"],
+            *["connections", "bind", "slack", "--asker", "--connector", "slack"],
+            *["--application", "my-agent"],
             *["--resource", "channel=#a"],
         ],
         capsys,

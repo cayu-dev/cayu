@@ -3273,10 +3273,10 @@ def _rendered_preset_files(
                 "override their shared default. This preset declares no model slots."
                 if plan.preset == "coding"
                 else "The `primary` slot in `agents/registration.py` uses the configured model by default.\n"
-                "Set `CAYU_MODEL` to override that default. To select an approved model for new\n"
+                "Set `CAYU_MODEL` to override that default. To choose an approved model for new\n"
                 "sessions in Cayu Cloud, run\n"
-                "`cayu cloud connections bind primary --model MODEL --application AGENT`.\n"
-                "The binding takes precedence over the default."
+                "`cayu cloud gateway models use MODEL --application AGENT`.\n"
+                "The chosen model takes precedence over the default."
             ),
             "__SERVE_DEPLOYMENT_README__": (
                 "" if plan.preset == "service" else _SERVE_DEPLOYMENT_README

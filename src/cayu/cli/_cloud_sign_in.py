@@ -1,10 +1,10 @@
 """Finishing a connection's sign-in from the command line.
 
-`connections add` (for a connector that signs in) and `connections authorize` listen on a
+`connections add` (for an app that signs in) and `connections authorize` listen on a
 loopback port before they start the sign-in, and name it to Cayu Cloud as `return_port`. Cloud
-answers a state that ends in `.<port>`; the connector sends the person back to the portal, whose
+answers a state that ends in `.<port>`; the app sends the person back to the portal, whose
 server sends the browser on to `http://127.0.0.1:<port>/cayu-cloud/sign-in` with the state and
-the code (or the connector's error). The command takes only the state it started, completes the
+the code (or the app's error). The command takes only the state it started, completes the
 sign-in as the admin who ran it, and tells the browser and the terminal how it went, sending
 the browser on to a page whose address holds neither.
 
@@ -17,7 +17,7 @@ it fails loudly, as the connection may be theirs. The code
 and the state are never printed or logged. A command that stops waiting (its time is up, or
 Ctrl-C) leaves the connection `pending`; `connections authorize` starts again.
 
-A connector signed in through the install's Nango completes by poll instead (Cloud answers
+An app signed in through the install's Nango completes by poll instead (Cloud answers
 `completion: "poll"` and the sign-in's state): no browser comes back to the command, which asks
 Cloud to complete the sign-in with that state alone, with a pause that grows, until the person
 has approved it (`polled`).
@@ -42,7 +42,7 @@ from cayu.cli._cloud_api import CloudApiError
 
 #: Where the portal sends the browser on to, on the command's loopback port.
 SIGN_IN_RETURN_PATH = "/cayu-cloud/sign-in"
-#: Where the command opens the browser: on to the connector's approval page, once.
+#: Where the command opens the browser: on to the app's approval page, once.
 SIGN_IN_START_PATH = f"{SIGN_IN_RETURN_PATH}/start"
 #: Where the browser goes on to once the sign-in is done: the address without the code.
 SIGN_IN_DONE_PATH = f"{SIGN_IN_RETURN_PATH}/done"

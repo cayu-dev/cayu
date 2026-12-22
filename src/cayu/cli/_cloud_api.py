@@ -426,7 +426,7 @@ _REPORTED_API_REFUSALS = frozenset(
         (404, "own_connection_missing"),
         (409, "own_connection_exists"),
         (422, "connector_not_personal"),
-        # `cayu cloud models` and `connections bind --model`: why Cloud refused a model slot.
+        # `cayu cloud gateway models list|use|reset`: why Cloud refused an Agent's model.
         (409, "model_not_approved"),
         (409, "models_unavailable"),
         (422, "invalid_model"),

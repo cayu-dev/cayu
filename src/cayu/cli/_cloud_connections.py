@@ -1,14 +1,15 @@
 """`cayu cloud connectors` and `cayu cloud connections`: an Organization's connections.
 
-A connection is one of the Organization's authorized model credentials or app connectors
-(`team-anthropic`, `warehouse`), which its Agents use through Cayu Cloud without ever holding
-the credential. Developers and admins add connections and bind them to an Agent's slots; only an
-admin changes which Agents may use one, rotates its credential or removes it.
+An app is a kind of outside service (Slack, GitHub, Snowflake), and a connection is one of the
+Organization's authorized accounts on one (`warehouse`), which its Agents use through Cayu Cloud
+without ever holding the credential. Developers and admins add connections and bind them to an
+Agent's slots; only an admin changes which Agents may use one, rotates its credential or removes
+it.
 
 Credentials are read from files, never from the command line: `--key-file PATH` for an API key,
 `--credential FIELD=@PATH` for a field kept in a file (a private key) and `--credential
 FIELD=VALUE` only for a one-line field that isn't secret (`account`, `user`, a GitHub App's
-`app_id`, SAP's `base_url`), as Cloud's `GET /v1/connectors` describes each connector's fields.
+`app_id`, SAP's `base_url`), as Cloud's `GET /v1/connectors` describes each app's fields.
 No answer ever holds a credential. `connections check` asks Cloud to test a connection that can
 be checked, such as SAP or a GitHub App, and prints each service's result. Cloud answers a check,
 and the add or rotate it runs, even when it failed: a command whose answer leaves the connection
@@ -26,7 +27,7 @@ webhook at itself with a new secret, which nobody sees, so the App's events reac
 whose handlers take them; `--replace` moves a webhook that goes elsewhere, and running it again
 rotates the secret.
 
-A connector that signs in (Slack) takes no credential: an admin adds it without one, or starts
+An app that signs in (Slack) takes no credential: an admin adds it without one, or starts
 its sign-in again with `connections authorize`, and Cloud answers the link where the person
 approves it, which these commands print and open. They then wait for the sign-in to come back
 to them and complete it (`_cloud_sign_in`), or, with `--no-wait`, leave it to the portal. One
@@ -34,7 +35,7 @@ signed in through the install's Nango (`completion: "poll"`) comes back to nobod
 asks Cloud to complete it until the person has approved it. One that signs in with a device code
 also answers the `user_code` the person enters on the linked page, which the command prints
 before it opens the page.
-A connector the catalog lists with `"auth": "none"` takes neither: `add` creates it ready, with
+An app the catalog lists with `"auth": "none"` takes neither: `add` creates it ready, with
 no return port and no wait.
 
 `connections activity` lists the calls Agents made through a connection, newest first, since
@@ -43,22 +44,22 @@ hours), a page at a time: the answer's `next_cursor` goes on with `--cursor`, gi
 `--since` instant the answer names so every page reads the same window.
 
 `connections remove` ends Cayu's access through the connection. Where Cloud answers that the
-account's grant stays at the provider (`grant_kept_at_provider`: a connector signed in through an
-app other installs share), it says so, with the provider's page where the person removes the
+account's grant stays at the provider (`grant_kept_at_provider`: an account signed in through
+an app other installs share), it says so, with the provider's page where the person removes the
 app; `--json` prints the answer as Cloud gave it. An older Cloud answers 204 and nothing more.
 
-A person's own connection is their own account on a connector that takes one (`personal` in
+A person's own connection is their own account on an app that takes one (`personal` in
 `GET /v1/connectors`, such as Snowflake): only they see it, and an Agent uses it only while they
-are the one asking. `connections connect --own CONNECTOR` adds yours, with its credential or
-its sign-in as `add` takes them, and `--own CONNECTOR` on `list`, `authorize`, `activity` and
-`remove` reads, reconnects or removes it (`/v1/me/connections`). `bind SLOT --asker --connector
-CONNECTOR` binds an Agent's slot to the asking person's own connection, which `bound` shows as
-"each person's own CONNECTOR"; an admin turns own connections to a connector off or on with
-`cayu cloud connectors personal CONNECTOR --off` or `--on`.
+are the one asking. `connections connect --own APP` adds yours, with its credential or its
+sign-in as `add` takes them, and `--own APP` on `list`, `authorize`, `activity` and `remove`
+reads, reconnects or removes it (`/v1/me/connections`). `bind SLOT --asker --connector APP` binds
+an Agent's slot to the asking person's own connection, which `bound` shows as "each person's own
+APP"; an admin turns own connections to an app off or on with `cayu cloud connectors personal
+APP --off` or `--on`.
 
 Who may bind a connection is its admin's choice: `add --binding approval` (Cloud's default) makes
 each developer's binding wait for an admin's approval, `--binding free` lets developers bind it
-directly, and `connections binding NAME RULE` changes it; `connectors personal CONNECTOR
+directly, and `connections binding NAME RULE` changes it; `connectors personal APP
 --asker-binding RULE` does the same for slots bound to people's own connections. An API key's
 binding always waits. Cloud answers a binding that waits with 202 and the request, which `bind`
 prints as not bound yet and exits `EXIT_BINDING_PENDING`. `connections requests` lists what
@@ -66,9 +67,8 @@ waits, and an admin signed in as a person decides one with `approve REQUEST_ID`,
 the grant it read and showed (`--yes` skips asking), or `decline REQUEST_ID`. `bound` shows an
 Agent's slots that wait.
 
-`cayu cloud models list` shows an Agent's model slots; `connections bind SLOT --model MODEL` binds
-one to an approved model and `connections unbind SLOT --model` unbinds it, so new sessions use
-the slot's default.
+An Agent's model is chosen with `cayu cloud gateway models` (`_cloud_gateway_agent_models`); the
+forms that chose it here only say where they went (`MOVED_TO_GATEWAY`).
 """
 
 from __future__ import annotations
@@ -141,7 +141,7 @@ APPROVAL_ACTIONS = frozenset({"requests", "approve", "decline", "binding"})
 #: The caller's own connections, one per connector.
 _OWN_CONNECTIONS = "/v1/me/connections"
 _OWN_HELP = (
-    "Your own connection to CONNECTOR, given as NAME: only you see it, and an Agent uses it "
+    "Your own connection to APP, given as NAME: only you see it, and an Agent uses it "
     "only while you are the one asking."
 )
 #: The `connections` actions on one Agent's slots, which name the Agent with --application.
@@ -220,6 +220,14 @@ _NAMED_REPOSITORIES = 5
 _MESSAGE_LIMIT = 512
 #: Where a removal kept the account's grant at the provider: `{"provider", "access_url"}`, or null.
 _GRANT_KEPT = "grant_kept_at_provider"
+# Choosing an Agent's model moved to `cayu cloud gateway models`. These stubs only say where each
+# form went: remove them one minor release after the release that moved them.
+#: Each moved form, and the `gateway models` action that replaced it.
+MOVED_TO_GATEWAY = {
+    "models": "list",
+    "connections bind --model": "use",
+    "connections unbind --model": "reset",
+}
 
 
 class CredentialArgumentError(ValueError):
@@ -276,21 +284,23 @@ def add_connections_parsers(
 ) -> None:
     connectors = commands.add_parser(
         "connectors",
-        help="List the connectors this Cayu Cloud offers, or a connector package's tools.",
-        description="List the connectors this install offers: what a connection can be made to.",
+        help="List the apps this Cayu Cloud offers, or a connector package's tools.",
+        description="List the apps this install offers: what a connection can be made to.",
     )
     connector_actions = add_connector_tools_parser(connectors)
     personal = connector_actions.add_parser(
         "personal",
-        help="Let people connect their own account to a connector, or stop them (admins).",
+        help="Let people connect their own account to an app, or stop them (admins).",
         description=(
-            "Turn people's own connections to CONNECTOR on or off for the Organization, and set "
+            "Turn people's own connections to APP on or off for the Organization, and set "
             "who may bind an Agent's slot to them; either or both. Off, nobody adds or "
             "reconnects one, and Cayu Cloud refuses the Agents' calls through those there are "
             "(connector_personal_off); each person can still remove theirs."
         ),
     )
-    personal.add_argument("connector", help="A connector that takes a person's own account.")
+    personal.add_argument(
+        "connector", metavar="APP", help="An app that takes a person's own account."
+    )
     turned = personal.add_mutually_exclusive_group()
     turned.add_argument("--on", action="store_true", help="Let people connect their own.")
     turned.add_argument("--off", action="store_true", help="Stop people's own connections.")
@@ -310,8 +320,8 @@ def add_connections_parsers(
         "connections",
         help="Add, list, bind, change or remove the Organization's connections; read their calls.",
         description=(
-            "Manage the Organization's connections: its model credentials and app connectors, "
-            "which Agents use through Cayu Cloud without holding the credential."
+            "Manage the Organization's connections: its authorized accounts on apps, which "
+            "Agents use through Cayu Cloud without holding the credential."
         ),
     )
     actions = connections.add_subparsers(dest="connections_command", required=True)
@@ -329,7 +339,7 @@ def add_connections_parsers(
         "show",
         help="Show one connection.",
         description=(
-            "Show one connection: its connector, status, scopes and the Agents that may use it. "
+            "Show one connection: its app, status, scopes and the Agents that may use it. "
             "See its bindings with `cayu cloud connections bound --application AGENT`."
         ),
     )
@@ -339,14 +349,14 @@ def add_connections_parsers(
         "add",
         help="Add a connection with its credential, or one that signs in.",
         description=(
-            "Add a connection to CONNECTOR under --name. A developer names the Agents that may "
+            "Add a connection to APP under --name. A developer names the Agents that may "
             "use it with --agent; an admin who names none makes it available to every Agent. "
-            "A connector that signs in (slack) takes no credential and only an admin adds it: "
+            "An app that signs in (slack) takes no credential and only an admin adds it: "
             "the command opens the link where you approve it and waits until it is connected."
         ),
     )
-    add.add_argument("connector", help="The connector, from `cayu cloud connectors`.")
-    add.add_argument("--name", required=True, help="The connection's name, such as team-anthropic.")
+    add.add_argument("connector", metavar="APP", help="The app, from `cayu cloud connectors`.")
+    add.add_argument("--name", required=True, help="The connection's name, such as warehouse.")
     _add_credential_arguments(add, required=False)
     add.add_argument(
         "--scope", action="append", help="A scope it may hold; repeat. None: all it can hold."
@@ -365,18 +375,20 @@ def add_connections_parsers(
 
     connect = actions.add_parser(
         "connect",
-        help="Connect your own account to a connector (--own).",
+        help="Connect your own account to an app (--own).",
         description=(
-            "Connect your own account to CONNECTOR, one per connector, which Cayu Cloud names: "
+            "Connect your own account to APP, one per app, which Cayu Cloud names: "
             "only you see it, and an Agent whose slot is bound to the asking person's own "
             "connection uses it only while you are the one asking. Give its credential as "
-            "`add` takes one, or, for a connector that signs in, approve it in the browser "
+            "`add` takes one, or, for an app that signs in, approve it in the browser "
             "the command opens. Any person of the Organization can, unless an admin turned "
-            "own connections to the connector off."
+            "own connections to the app off."
         ),
     )
     connect.add_argument(
-        "connector", help="A connector that takes your own account, from `cayu cloud connectors`."
+        "connector",
+        metavar="APP",
+        help="An app that takes your own account, from `cayu cloud connectors`.",
     )
     connect.add_argument(
         "--own",
@@ -397,7 +409,7 @@ def add_connections_parsers(
             "Start the sign-in of a connection that signs in again: to finish a pending one, "
             "retry one in error, or reconnect a ready one. Opens a new link where you approve "
             "it and waits until it is connected. With --own, your own connection to the "
-            "connector NAME."
+            "app NAME."
         ),
     )
     authorize.add_argument("name")
@@ -495,10 +507,10 @@ def add_connections_parsers(
         help="List the calls Agents made through a connection.",
         description=(
             "List the calls the Organization's Agents made through the connection, newest "
-            "first: when, which Agent and slot, the method and path, the connector's status or "
+            "first: when, which Agent and slot, the method and path, the app's status or "
             "why Cloud refused the call, and how long it took. Never a query, body or "
             "credential. Cloud keeps each call for its install's retention, 30 days by default. "
-            "With --own, the calls through your own connection to the connector NAME."
+            "With --own, the calls through your own connection to the app NAME."
         ),
     )
     activity.add_argument("name")
@@ -598,7 +610,7 @@ def add_connections_parsers(
         help="Remove a connection (admins; anyone for their own).",
         description=(
             "Remove the connection and forget its credential; unbind every Agent first. With "
-            "--own, remove your own connection to the connector NAME: slots bound to the asking "
+            "--own, remove your own connection to the app NAME: slots bound to the asking "
             "person's own connection refuse your requests until you connect again."
         ),
     )
@@ -627,15 +639,13 @@ def add_connections_parsers(
     bound.set_defaults(_cloud_render=render_bound)
     bind = actions.add_parser(
         "bind",
-        help="Bind one of an Agent's slots to a connection, or its model slot to a model.",
+        help="Bind one of an Agent's slots to a connection.",
         description=(
             "Bind the Agent's SLOT to CONNECTION, optionally to fewer of its scopes and to the "
             "resources it reaches by kind (a GitHub App's repositories, the Slack channels whose "
-            "mentions the Agent hears, or another kind its connector names); with --asker "
-            "--connector CONNECTOR, "
-            "to the asking person's own connection to CONNECTOR, which each call uses for "
-            "whoever is asking and refuses when nobody is; or, with --model, bind its model "
-            "slot SLOT to an approved model, which new sessions use. A binding that waits for "
+            "mentions the Agent hears, or another kind its app names); or, with --asker "
+            "--connector APP, to the asking person's own connection to APP, which each call "
+            "uses for whoever is asking and refuses when nobody is. A binding that waits for "
             f"an admin's approval binds nothing yet: the command says so and exits "
             f"{EXIT_BINDING_PENDING}."
         ),
@@ -661,57 +671,50 @@ def add_connections_parsers(
         help="Bind SLOT to the asking person's own connection to --connector, not a connection.",
     )
     bind.add_argument(
-        "--connector", help="With --asker, the connector each person's own connection is to."
+        "--connector",
+        metavar="APP",
+        help="With --asker, the app each person's own connection is to.",
     )
-    bind.add_argument(
-        "--model", help="Bind the model slot SLOT to this approved model instead of a connection."
-    )
+    bind.add_argument("--model", help=argparse.SUPPRESS)
     bind.add_argument(
         "--json", action="store_true", help="Print the JSON envelope, also for one that waits."
     )
-    bind.set_defaults(_cloud_render=render_bind)
+    bind.set_defaults(_cloud_render=render_bind, _cloud_preflight=_refuse_moved_model)
     unbind = actions.add_parser(
         "unbind",
         help="Unbind one of an Agent's slots.",
         description=(
             "Unbind the Agent's SLOT: its calls through it stop at once. An admin can then "
-            "remove the connection with `cayu cloud connections remove`. With --model, unbind "
-            "its model slot SLOT: new sessions use the slot's default."
+            "remove the connection with `cayu cloud connections remove`."
         ),
     )
     unbind.add_argument("slot")
     unbind.add_argument("--application", required=True, help=APPLICATION_HELP)
-    unbind.add_argument(
-        "--model", action="store_true", help="Unbind the model slot SLOT, not a connection slot."
-    )
+    unbind.add_argument("--model", action="store_true", default=None, help=argparse.SUPPRESS)
+    unbind.set_defaults(_cloud_preflight=_refuse_moved_model)
 
 
-def add_models_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    models = commands.add_parser(
-        "models",
-        help="List an Agent's model slots.",
-        description=(
-            "Read an Agent's model slots: the models it declares by name, and the approved "
-            "model each one uses. Bind one with `cayu cloud connections bind SLOT --model MODEL`."
-        ),
-    )
-    actions = models.add_subparsers(dest="models_command", required=True)
-    listed = actions.add_parser(
-        "list",
-        help="List an Agent's model slots and approved models.",
-        description=(
-            "List the Agent's model slots: each one's model, whether it is bound or uses its "
-            "default, whether the model is approved and whether the running Release declares "
-            "the slot; then the approved models it can be bound to. An Agent that calls its "
-            "own model provider rather than the Gateway isn't gated: its slots show "
-            "`not gated`."
-        ),
-    )
-    listed.add_argument("--application", required=True, help=APPLICATION_HELP)
-    listed.add_argument(
-        "--json", action="store_true", help="Print the JSON envelope instead of a table."
-    )
-    listed.set_defaults(_cloud_render=render_models)
+def add_moved_models_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The top-level `models`, unlisted, which only says where it went."""
+
+    stub = commands.add_parser("models", description=_moved_message("models"))
+    stub.add_argument("given", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+    stub.set_defaults(_cloud_preflight=lambda _arguments: _refuse_moved("models"))
+
+
+def _refuse_moved_model(arguments: argparse.Namespace) -> None:
+    """Refuse `bind --model` and `unbind --model` before anything is sent."""
+
+    if arguments.model is not None:
+        _refuse_moved(f"connections {arguments.connections_command} --model")
+
+
+def _refuse_moved(moved: str) -> None:
+    raise ValueError(_moved_message(moved))
+
+
+def _moved_message(moved: str) -> str:
+    return f"`cayu cloud {moved}` moved to `cayu cloud gateway models {MOVED_TO_GATEWAY[moved]}`."
 
 
 def _add_own_argument(parser: argparse.ArgumentParser) -> None:
@@ -735,7 +738,7 @@ def _add_sign_in_output(parser: argparse.ArgumentParser, seconds: Callable[[str]
         action="store_true",
         help=(
             "Print the JSON envelope: the connected connection, or with --no-wait the link as "
-            "the result's authorization_url (none for a connector signed in through the "
+            "the result's authorization_url (none for an app signed in through the "
             "install's Nango)."
         ),
     )
@@ -745,7 +748,7 @@ def _add_sign_in_output(parser: argparse.ArgumentParser, seconds: Callable[[str]
         help=(
             "Print the link and return: the portal finishes the sign-in, in a browser signed in "
             "to it as you. For scripts, or a terminal on another machine than the browser. A "
-            "connector signed in through the install's Nango completes only while the command "
+            "app signed in through the install's Nango completes only while the command "
             "waits, so it is refused."
         ),
     )
@@ -764,7 +767,7 @@ def _add_sign_in_output(parser: argparse.ArgumentParser, seconds: Callable[[str]
         help=(
             "The port on 127.0.0.1 to wait on (default: any free one), for example one forwarded "
             "with `ssh -L PORT:127.0.0.1:PORT` from the computer with the browser. Not used by "
-            "a connector signed in through the install's Nango, which nothing comes back from."
+            "an app signed in through the install's Nango, which nothing comes back from."
         ),
     )
     parser.set_defaults(_cloud_render=render_sign_in)
@@ -812,72 +815,6 @@ def render_sign_in(outcome: Mapping[str, Any]) -> str | None:
             f"The link works once, within 10 minutes. For a new one: {_again(result)}",
         )
     )
-
-
-def render_models(outcome: Mapping[str, Any]) -> str:
-    """An Agent's model slots as a table, then the models they can be bound to."""
-
-    result = outcome["result"]
-    # An Agent that calls its own model provider isn't gated by the Gateway, so Cloud answers no
-    # approvals for it. Older Clouds don't say which provider an Agent uses.
-    own_provider = result.get("model_provider") == "own"
-    lines = _table(
-        ("SLOT", "MODEL", "SOURCE", "APPROVED", "DECLARED"),
-        [
-            (
-                str(item.get("slot")),
-                item.get("model") or "-",
-                str(item.get("source")),
-                "not gated" if own_provider else _yes_no(item.get("approved")),
-                _yes_no(item.get("declared")),
-            )
-            for item in result.get("items") or []
-        ],
-    )
-    approved = result.get("approved_models")
-    lines.append("")
-    if own_provider:
-        lines.append(
-            "Approved models: not checked (the Agent calls its own model provider, not the Gateway)"
-        )
-    else:
-        lines.append(
-            "Approved models: " + ("unknown" if approved is None else ", ".join(approved) or "none")
-        )
-        lines.extend(_model_limits(result))
-    return "\n".join(lines)
-
-
-def _model_limits(result: Mapping[str, Any]) -> list[str]:
-    """What the Gateway serves each approved or slot model with, as a table under the slots."""
-
-    if "models" not in result:
-        return ["", "Model bounds: not shown (needs a Cayu Cloud that serves model bounds)"]
-    models = result["models"]
-    if models is None:
-        return ["", "Model bounds: unknown (Cayu Cloud couldn't read the Gateway's catalog)"]
-    if not models:
-        return ["", "Model bounds: none (the Gateway serves none of these models)"]
-    return [
-        "",
-        *_table(
-            ("MODEL", "MAX INPUT", "MAX OUTPUT", "WIRE APIS", "FEATURES"),
-            [
-                (
-                    str(item.get("id")),
-                    _tokens(item.get("max_input_tokens")),
-                    _tokens(item.get("max_output_tokens")),
-                    ", ".join(item.get("wire_apis") or ()) or "-",
-                    ", ".join(item.get("features") or ()) or "-",
-                )
-                for item in models
-            ],
-        ),
-    ]
-
-
-def _tokens(value: object) -> str:
-    return str(value) if isinstance(value, int) and not isinstance(value, bool) else "-"
 
 
 #: A connection check's own failures in words, for a Cayu Cloud that doesn't say them itself
@@ -1373,24 +1310,6 @@ def _yes_no(value: object) -> str:
     return "unknown" if value is None else "yes" if value else "no"
 
 
-def models_command(
-    arguments: argparse.Namespace, *, client: CloudApiClient, application_id: str
-) -> dict[str, Any]:
-    """Run one `models` action on the Agent ``application_id``."""
-
-    return _connections_served(
-        client,
-        lambda: {
-            "operation": f"models.{arguments.models_command}",
-            "result": client.request("GET", _models(application_id)),
-        },
-    )
-
-
-def _models(application_id: str) -> str:
-    return f"/v1/applications/{quote(application_id, safe='')}/models"
-
-
 def connectors_command(arguments: argparse.Namespace, client: CloudApiClient) -> dict[str, Any]:
     if arguments.connectors_command == "tools":
         return _connections_served(client, lambda: connector_tools_command(arguments, client))
@@ -1580,8 +1499,7 @@ def _connections_action(
             result = _removed(
                 client.request("DELETE", path), {"name": arguments.name, "removed": True}
             )
-    kind = "models" if action in {"bind", "unbind"} and arguments.model else "connections"
-    return {"operation": f"{kind}.{action}", "result": result}
+    return {"operation": f"connections.{action}", "result": result}
 
 
 def _personal(arguments: argparse.Namespace, client: CloudApiClient) -> dict[str, Any]:
@@ -2141,7 +2059,7 @@ def _poll_refusal_hint(code: str | None, started: Mapping[str, Any]) -> str | No
         "state_reused": f"This sign-in was already completed or replaced; for a new link: {again}",
         "state_unknown": f"Cayu Cloud doesn't know this sign-in; for a new link: {again}",
         "access_denied": f"The approval was refused; for a new link: {again}",
-        "exchange_failed": f"The connector couldn't complete it; try again: {again}",
+        "exchange_failed": f"The app couldn't complete it; try again: {again}",
         "account_changed": (
             f"It was approved for another account than {name}'s, which keeps its own. To "
             f"connect that account, {another}."
@@ -2236,12 +2154,6 @@ def _agent_action(
 ) -> dict[str, Any]:
     if application_id is None:
         raise ValueError("An Agent's connections need its application id.")
-    if arguments.connections_command != "bound" and arguments.model:
-        if arguments.connections_command == "bind" and (arguments.asker or arguments.connector):
-            raise ValueError(
-                "A model slot binds to --model MODEL alone: no --asker or --connector."
-            )
-        return _model_slot_action(arguments, client, application_id)
     slots = f"/v1/applications/{quote(application_id, safe='')}/connections"
     if arguments.connections_command == "bound":
         return client.request("GET", slots)
@@ -2250,8 +2162,7 @@ def _agent_action(
         return _bind_asker(arguments, client, slot)
     if arguments.connections_command == "bind" and arguments.connection is None:
         raise ValueError(
-            "Bind SLOT to a CONNECTION, to the asking person's own with --asker --connector "
-            "CONNECTOR, or its model slot with --model MODEL."
+            "Bind SLOT to a CONNECTION, or to the asking person's own with --asker --connector APP."
         )
     if arguments.connections_command == "bind":
         payload: dict[str, object] = {"connection": arguments.connection}
@@ -2345,26 +2256,6 @@ def _unreachable(exc: CloudApiError) -> str | None:
     return None if said is None else f"Cayu Cloud API returned HTTP {exc.status_code}: {said}"
 
 
-def _model_slot_action(
-    arguments: argparse.Namespace, client: CloudApiClient, application_id: str
-) -> dict[str, Any]:
-    slot = f"{_models(application_id)}/{quote(arguments.slot, safe='')}"
-    if arguments.connections_command == "bind":
-        if (
-            arguments.connection is not None
-            or arguments.scope is not None
-            or arguments.repository is not None
-            or arguments.resource is not None
-        ):
-            raise ValueError(
-                "A model slot binds to --model MODEL alone: no CONNECTION, --scope, --repository "
-                "or --resource."
-            )
-        return client.request("PUT", slot, payload={"model": arguments.model})
-    client.request("DELETE", slot)
-    return {"application_id": application_id, "slot": arguments.slot, "unbound": True}
-
-
 def _credential_fields(client: CloudApiClient, connector: object) -> CredentialFields:
     """The fields ``connector`` takes, as Cloud describes them; the lists above where it
     doesn't (an older Cloud, or a connector it doesn't offer, which it then refuses)."""
@@ -2404,7 +2295,7 @@ def _credential(
         # Never repeat a field name the connector doesn't take: it may be a mistyped secret.
         if name not in takes.known and takes.connector is not None:
             raise CredentialArgumentError(
-                f"A credential field isn't one the {takes.connector} connector takes: "
+                f"A credential field isn't one the {takes.connector} app takes: "
                 f"{', '.join(takes.known) or 'it takes none'}."
             )
         shown = name if name in takes.known else "FIELD"

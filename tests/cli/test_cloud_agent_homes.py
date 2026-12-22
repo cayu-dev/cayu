@@ -324,6 +324,8 @@ def test_the_organization_variable_alone_never_moves_an_agent(
             "cayu",
             "--json",
         ],
+        ["gateway", "models", "use", "example/model", "--slot", "primary", "--application", _AGENT],
+        ["gateway", "models", "reset", "--slot", "primary", "--application", _AGENT],
         ["env", "unset", "LOG_LEVEL", "--application", _AGENT],
         ["rollback", "dep_earlier", "--application", _AGENT],
         ["schedule", "run", "nightly", "--application", _AGENT],

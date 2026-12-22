@@ -212,7 +212,7 @@ def test_a_secret_field_given_on_the_command_line_is_refused_unrepeated(
         ("sk-live-secret", "FIELD=@PATH or FIELD=VALUE"),
         (
             "sk_live_secret=x",
-            "isn't one the snowflake connector takes: account, user, private_key.",
+            "isn't one the snowflake app takes: account, user, private_key.",
         ),
     ):
         code, output = _run(
@@ -476,29 +476,6 @@ def test_a_github_app_binding_names_its_repositories(
         "scopes": ["issues:write"],
         "repositories": ["acme/widgets", "acme-labs/*"],
     }
-
-
-def test_a_model_slot_takes_no_repositories(cloud, capsys: pytest.CaptureFixture[str]) -> None:
-    fake = cloud({("GET", f"{_APPS}?lifecycle=all"): httpx.Response(200, json=_AGENTS)})
-
-    code, output = _run(
-        [
-            "connections",
-            "bind",
-            "primary",
-            "--model",
-            "claude-opus",
-            "--repository",
-            "acme/widgets",
-            "--application",
-            "my-agent",
-        ],
-        capsys,
-    )
-
-    assert code == 2
-    assert "--repository" in output["error"]["message"]
-    assert all(request.method == "GET" for request in fake.requests)
 
 
 def test_a_github_app_takes_its_id_plain_and_its_key_from_a_file(
@@ -2929,31 +2906,18 @@ def test_connections_turned_off_are_named_in_words(
     )
 
 
-@pytest.mark.parametrize(
-    ("arguments", "route"),
-    [
-        (
-            ["connections", "bound", "--application", "my-agent"],
-            ("GET", f"{_APPS}/my-agent/connections"),
-        ),
-        (
-            ["models", "list", "--application", "my-agent"],
-            ("GET", f"{_APPS}/my-agent/models"),
-        ),
-    ],
-)
 def test_an_agents_slots_on_a_cloud_with_connections_off(
-    cloud, capsys: pytest.CaptureFixture[str], arguments: list[str], route: tuple[str, str]
+    cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cloud(
         {
             ("GET", f"{_APPS}?lifecycle=all"): httpx.Response(200, json=_AGENTS),
-            route: _MISSING,
+            ("GET", f"{_APPS}/my-agent/connections"): _MISSING,
             _STATUS: _OFF,
         }
     )
 
-    code, output = _run([*arguments, "--json"] if arguments[0] == "models" else arguments, capsys)
+    code, output = _run(["connections", "bound", "--application", "my-agent"], capsys)
 
     assert code != 0
     assert output["error"]["category"] == "connections_disabled"

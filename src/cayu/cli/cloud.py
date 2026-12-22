@@ -88,10 +88,9 @@ from cayu.cli._cloud_compound_pull import ChangePullError
 from cayu.cli._cloud_connections import (
     ConnectionCheckFailedError,
     add_connections_parsers,
-    add_models_parser,
+    add_moved_models_parser,
     connections_command,
     connectors_command,
-    models_command,
 )
 from cayu.cli._cloud_console import PROJECT_WRITES as CONSOLE_PROJECT_WRITES
 from cayu.cli._cloud_console import add_console_parser, console_command
@@ -330,6 +329,8 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("gateway", "keys", "create"): "agent",
     **{("gateway", "keys", action): "organization" for action in ("rotate", "restrict", "revoke")},
     ("gateway", "models", "set"): "agent",
+    ("gateway", "models", "use"): "agent",
+    ("gateway", "models", "reset"): "agent",
     ("gateway", "models", "pin"): "agent",
     ("gateway", "models", "fallback"): "organization",
     ("gateway", "limits", "set"): "agent",
@@ -1935,7 +1936,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     add_reach_parser(commands)
 
     add_connections_parsers(commands, seconds=_positive_finite_seconds)
-    add_models_parser(commands)
+    add_moved_models_parser(commands)
     add_agent_parser(commands)
 
     add_compass_parser(commands, application=_application_slug, seconds=_positive_finite_seconds)
@@ -1964,6 +1965,8 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
         "verify",
         description="Verify the integrity of every local evidence record.",
     )
+    # The moved `models` stub stays out of the usage line too; remove this with the stub.
+    commands.metavar = "{" + ",".join(name for name in commands.choices if name != "models") + "}"
     _mark_changing_commands(parser)
 
 
@@ -3235,12 +3238,6 @@ def _client_command(
         )
     if arguments.command == "agent":
         return agent_command(
-            arguments,
-            client=client,
-            application_id=_application_id(client, arguments.application),
-        )
-    if arguments.command == "models":
-        return models_command(
             arguments,
             client=client,
             application_id=_application_id(client, arguments.application),

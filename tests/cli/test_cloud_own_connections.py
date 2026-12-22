@@ -420,7 +420,7 @@ def test_bind_asker_binds_a_slot_to_the_asking_persons_own_connection(
         ),
         (
             ["warehouse", "--asker", "--connector", "snowflake", "--model", "m"],
-            "--model MODEL alone",
+            "moved to `cayu cloud gateway models use`",
         ),
     ],
 )

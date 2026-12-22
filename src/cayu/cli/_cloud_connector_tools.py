@@ -126,7 +126,7 @@ def render_tools(outcome: Mapping[str, Any]) -> str:
 
     result = outcome["result"]
     lines = [
-        f"{result['toolset']} {result['version']} ({result['package']}): connectors "
+        f"{result['toolset']} {result['version']} ({result['package']}): apps "
         f"{', '.join(result['connectors'])}; default slot {result['default_slot']}",
         "",
     ]
