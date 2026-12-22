@@ -346,9 +346,36 @@ def test_the_until_idle_declarations_are_checked_as_cloud_checks_them(fields, me
         ("cayu worker sync -- --until-idle", False),
         ("sh -c 'cayu worker sync --until-idle'", False),
         ("cayu worker sync", False),
+        ("/usr/bin/python3.12 -m cayu worker sync --until-idle", True),
+        ("pythonw -m cayu worker sync --until-idle", False),
+        ("uv run cayu worker sync --until-idle", False),
     ],
 )
 def test_the_until_idle_flag_is_read_as_cloud_reads_it(command, runs) -> None:
     from cayu.cli._cloud_project import _runs_until_idle
 
     assert _runs_until_idle(command) is runs
+
+
+def test_until_idle_beside_a_cayu_worker_until_idle_command_asks_for_the_hand_over() -> None:
+    # Not redundant with the flag: with the key, Cloud stops the run once a later Release
+    # serves instead of letting it finish on the replaced code.
+    manifest = CloudProjectManifest.loads(
+        _BASE + '[worker]\ncommand = "cayu worker sync --until-idle"\nuntil_idle = true\n'
+        "woken_only_by_cloud = true\n"
+    )
+    assert manifest.runtime_payload()["worker"] == {
+        "command": "cayu worker sync --until-idle",
+        "until_idle": True,
+        "woken_only_by_cloud": True,
+    }
+    # Undeclared, nothing is sent, so the manifest digest stays as before.
+    assert CloudProjectManifest.loads(_BASE + _WORKER).runtime_payload()["worker"] == {
+        "command": "cayu worker sync"
+    }
+
+
+@pytest.mark.parametrize("key", ["until_idle", "woken_only_by_cloud"])
+def test_only_the_worker_takes_the_until_idle_declarations(key) -> None:
+    with pytest.raises(CloudApiError, match=f"unsupported fields: {key}"):
+        CloudProjectManifest.loads(_BASE + f'[web]\ncommand = "web"\nport = 8000\n{key} = true\n')

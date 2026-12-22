@@ -294,6 +294,26 @@ polling an outside service or continuing sessions it finds stalled, also runs
 only when something else starts the worker; keep a worker that depends on it
 running.
 
+## worker-until-idle-flag-missing
+
+`WORKER_UNTIL_IDLE_FLAG_MISSING` is a `cayu check --deploy` warning:
+`cayu-cloud.toml` declares `[worker] until_idle = true`, but the `[worker]`
+command is a `cayu worker` (or `python -m cayu worker`, any path to either)
+without `--until-idle`. The key tells Cayu Cloud to run the worker only when
+woken and to stop its run once a later release serves; only the flag makes the
+entrypoint run until idle and print its result. Without it each run keeps going,
+prints nothing Cloud reads, and lasts until a deploy, restart or pause stops it.
+
+The fix follows what the check reads in the entrypoint, as for the codes above.
+When it supports `--until-idle`, add the flag to the command. When it doesn't,
+remove the key so the worker keeps running, or make it return the result of
+`run_task_worker_until_idle` when `worker_until_idle_requested()` is true and
+then add the flag. When it creates tasks itself that no pause creates, remove the
+key, as for `worker-until-idle-strands-work`. When the check can't read it, run
+`cayu worker NAME --until-idle` once to find out.
+A fix that removes the key, or the flag, also removes `woken_only_by_cloud` when
+it is declared: Cayu Cloud accepts that key only on a worker that runs until idle.
+
 ## worker-command-invalid
 
 `WORKER_COMMAND_INVALID` is a `cayu check --deploy` error: `cayu worker` would

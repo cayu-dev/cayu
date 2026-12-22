@@ -476,6 +476,86 @@ def test_a_hand_set_flag_on_a_worker_whose_tasks_no_pause_creates_is_a_warning(
     ]
 
 
+def test_a_declared_until_idle_without_the_flag_is_a_warning(tmp_path: Path) -> None:
+    # `[worker] until_idle = true` changes how Cloud runs the worker, not the process: only
+    # the flag makes the entrypoint run until idle and print its result.
+    fits = _project(tmp_path / "fits", source=_UNTIL_IDLE_WORKER)
+    for command in (
+        "cayu worker keeper",
+        "/app/.venv/bin/cayu worker keeper",
+        "python -m cayu worker keeper",
+        "/usr/bin/python3.12 -m cayu worker keeper",
+    ):
+        (finding,) = worker_wake_findings(fits, command, until_idle=True)
+        assert finding.code == "WORKER_UNTIL_IDLE_FLAG_MISSING"
+        assert finding.severity.value == "warning"
+        assert finding.hint == (
+            "Add --until-idle to the command (`cayu worker keeper --until-idle`), or remove "
+            "[worker] until_idle so the worker keeps running."
+        )
+    for command in ("cayu worker keeper --until-idle", "python -m cayu worker keeper --until"):
+        assert worker_wake_findings(fits, command, until_idle=True) == ()
+    # A wrapper isn't a form Cloud reads, so nothing is said about it.
+    assert worker_wake_findings(fits, "uv run cayu worker keeper", until_idle=True) == ()
+
+
+def test_the_missing_flag_fix_follows_what_the_entrypoint_can_do(tmp_path: Path) -> None:
+    # An entrypoint that doesn't answer the flag would fail with it: the flag alone is no fix.
+    unsupported = _project(tmp_path / "unsupported")
+    (finding,) = worker_wake_findings(unsupported, "cayu worker keeper", until_idle=True)
+    assert finding.code == "WORKER_UNTIL_IDLE_FLAG_MISSING"
+    assert finding.hint.startswith("Remove [worker] until_idle so the worker keeps running.")
+    assert "worker_until_idle_requested() is true" in finding.hint
+    # One that creates its own tasks would leave them waiting if it ran only when woken.
+    sweeps = _project(tmp_path / "sweeps", source=_SWEEPING_WORKER)
+    (finding,) = worker_wake_findings(sweeps, "cayu worker keeper", until_idle=True)
+    assert finding.code == "WORKER_UNTIL_IDLE_FLAG_MISSING"
+    assert finding.hint.startswith("Remove [worker] until_idle so the worker keeps running:")
+    assert "--until-idle to the command" not in finding.hint
+
+
+def test_with_until_idle_declared_the_fix_that_keeps_the_worker_running_names_the_key(
+    tmp_path: Path,
+) -> None:
+    sweeps = _project(tmp_path / "sweeps", source=_SWEEPING_WORKER)
+    (finding,) = worker_wake_findings(sweeps, "cayu worker keeper --until-idle", until_idle=True)
+    assert finding.code == "WORKER_UNTIL_IDLE_STRANDS_WORK"
+    assert "remove --until-idle and [worker] until_idle so" in finding.hint
+    unsupported = _project(tmp_path / "unsupported")
+    (finding,) = worker_wake_findings(
+        unsupported, "cayu worker keeper --until-idle", until_idle=True
+    )
+    assert finding.code == "WORKER_UNTIL_IDLE_UNSUPPORTED"
+    assert finding.hint.endswith("or remove --until-idle and [worker] until_idle.")
+
+
+def test_the_keep_running_fix_also_names_a_declared_woken_only_by_cloud(tmp_path: Path) -> None:
+    # Cloud refuses woken_only_by_cloud on a worker that doesn't run until idle, so removing
+    # only the other key or the flag would leave a manifest the next deploy refuses.
+    sweeps = _project(tmp_path / "sweeps", source=_SWEEPING_WORKER)
+    (finding,) = worker_wake_findings(
+        sweeps, "cayu worker keeper", until_idle=True, woken_only_by_cloud=True
+    )
+    assert finding.code == "WORKER_UNTIL_IDLE_FLAG_MISSING"
+    assert finding.hint.startswith(
+        "Remove [worker] until_idle and woken_only_by_cloud so the worker keeps running:"
+    )
+    (finding,) = worker_wake_findings(
+        sweeps, "cayu worker keeper --until-idle", until_idle=True, woken_only_by_cloud=True
+    )
+    assert finding.code == "WORKER_UNTIL_IDLE_STRANDS_WORK"
+    assert (
+        "remove --until-idle, [worker] until_idle and woken_only_by_cloud so the worker keeps"
+        in finding.hint
+    )
+    unsupported = _project(tmp_path / "unsupported")
+    (finding,) = worker_wake_findings(
+        unsupported, "cayu worker keeper --until-idle", woken_only_by_cloud=True
+    )
+    assert finding.code == "WORKER_UNTIL_IDLE_UNSUPPORTED"
+    assert finding.hint.endswith("or remove --until-idle and [worker] woken_only_by_cloud.")
+
+
 def test_the_types_compared_are_the_values_module_constants_bind(tmp_path: Path) -> None:
     # The sweep and the hook name the type through constants of different modules.
     project = _project(

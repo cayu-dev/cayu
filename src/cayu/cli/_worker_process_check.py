@@ -20,10 +20,11 @@ itself must also be created where it arises, or no task is due to start the work
 from __future__ import annotations
 
 import ast
+import re
 import shlex
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, TypeGuard
 
 from cayu.cli._python_source import (
@@ -62,6 +63,19 @@ _Function = ast.FunctionDef | ast.AsyncFunctionDef
 
 def is_cayu_worker_command(command: str | None) -> bool:
     return _words(command)[:2] == ("cayu", "worker")
+
+
+def cayu_worker_arguments(words: Sequence[str]) -> list[str] | None:
+    """The arguments after `cayu worker` of a command Cayu Cloud reads as one, or None for any
+    other command: `cayu worker ...` or `python -m cayu worker ...`, any path to either
+    program, with no shell or other wrapper looked into."""
+
+    program = PurePosixPath(words[0]).name if words else ""
+    if program == "cayu" and list(words[1:2]) == ["worker"]:
+        return list(words[2:])
+    if re.fullmatch(r"python[0-9.]*", program) and list(words[1:4]) == ["-m", "cayu", "worker"]:
+        return list(words[4:])
+    return None
 
 
 def worker_command_findings(
@@ -141,7 +155,12 @@ def worker_command_findings(
 
 
 def worker_wake_findings(
-    root: Path, command: str, *, path: str = "cayu-cloud.toml:[worker].command"
+    root: Path,
+    command: str,
+    *,
+    path: str = "cayu-cloud.toml:[worker].command",
+    until_idle: bool = False,
+    woken_only_by_cloud: bool = False,
 ) -> tuple[ProjectDiagnostic, ...]:
     """Whether Cayu Cloud can start ``command``, a `cayu worker` command, only when
     work is due.
@@ -151,13 +170,19 @@ def worker_wake_findings(
     command with the flag is a warning when the entrypoint doesn't answer it (each run
     would fail) or creates tasks itself that no pause creates (that work would wait),
     and information when the check can't read the entrypoint to tell. An invalid
-    command is left to :func:`worker_command_findings`.
+    command is left to :func:`worker_command_findings`. ``until_idle`` is the manifest's
+    ``[worker] until_idle = true``: Cloud then runs the worker only when woken, but only the
+    flag makes the entrypoint run until idle, so a command without it is a warning, and the
+    fixes that keep the worker running name the key as well as the flag, and
+    ``woken_only_by_cloud`` when it is declared, since Cloud refuses that key on a worker
+    that doesn't run until idle.
     """
 
-    if not is_cayu_worker_command(command):
+    arguments = cayu_worker_arguments(_words(command))
+    if arguments is None:
         return ()
     try:
-        args = parse_worker_arguments(_words(command)[2:])
+        args = parse_worker_arguments(arguments)
         project = resolve_worker_project(args.name, start=root)
     except (ProjectError, WorkerError):
         return ()
@@ -185,6 +210,14 @@ def worker_wake_findings(
             ),
         )
     worker = f"worker {args.name!r} ({target})"
+    remove = _keep_running_removals(
+        flag=True, until_idle=until_idle, woken_only_by_cloud=woken_only_by_cloud
+    )
+    if until_idle and not args.until_idle:
+        keep_running = _keep_running_removals(
+            flag=False, until_idle=True, woken_only_by_cloud=woken_only_by_cloud
+        )
+        return (_flag_missing(command, args.name, worker, fit, keep_running, path=path),)
     if not args.until_idle:
         if fit != "fits":
             return ()
@@ -217,7 +250,7 @@ def worker_wake_findings(
                 ),
                 hint=(
                     "When worker_until_idle_requested() is true, return the result of "
-                    "run_task_worker_until_idle from the entrypoint, or remove --until-idle."
+                    f"run_task_worker_until_idle from the entrypoint, or remove {remove}."
                 ),
                 anchor="worker-until-idle-unsupported",
             ),
@@ -257,12 +290,70 @@ def worker_wake_findings(
                 hint=(
                     "Create the tasks where the work arises, as PauseTimers in `cayu guide "
                     "long-running` does from after_session_interrupted, or remove "
-                    "--until-idle so the worker keeps running."
+                    f"{remove} so the worker keeps running."
                 ),
                 anchor="worker-until-idle-strands-work",
             ),
         )
     return ()
+
+
+def _keep_running_removals(*, flag: bool, until_idle: bool, woken_only_by_cloud: bool) -> str:
+    """What to remove so a worker keeps running: the flag, `[worker] until_idle` and
+    `woken_only_by_cloud`, each only when the worker has it."""
+
+    removals: list[str] = []
+    if flag:
+        removals.append("--until-idle")
+    if until_idle:
+        removals.append("[worker] until_idle")
+    if woken_only_by_cloud:
+        removals.append("woken_only_by_cloud" if until_idle else "[worker] woken_only_by_cloud")
+    if len(removals) == 1:
+        return removals[0]
+    return ", ".join(removals[:-1]) + " and " + removals[-1]
+
+
+def _flag_missing(
+    command: str, name: str, worker: str, fit: UntilIdleFit, removals: str, *, path: str
+) -> ProjectDiagnostic:
+    """`[worker] until_idle = true` beside a `cayu worker` command without `--until-idle`:
+    Cloud runs the worker only when woken, but the entrypoint never runs until idle. The fix
+    follows what :func:`until_idle_fit` found the entrypoint can do."""
+
+    with_flag = f"`{shlex.join(('cayu', 'worker', name))} --until-idle`"
+    keep_running = f"remove {removals} so the worker keeps running"
+    if fit == "fits":
+        hint = f"Add --until-idle to the command ({with_flag}), or {keep_running}."
+    elif fit == "unsupported":
+        hint = (
+            f"{keep_running[0].upper()}{keep_running[1:]}. Or, to run it until idle, return "
+            "the result of run_task_worker_until_idle from the entrypoint when "
+            f"worker_until_idle_requested() is true, and run it as {with_flag}."
+        )
+    elif fit == "creates-own-tasks":
+        hint = (
+            f"{keep_running[0].upper()}{keep_running[1:]}: its entrypoint creates tasks "
+            "itself, and no pause hook creates them, so a worker run only when woken would "
+            "leave that work waiting (see worker-until-idle-strands-work)."
+        )
+    else:
+        hint = (
+            f"Run {with_flag} once: if the entrypoint supports the flag, add it to the "
+            f'command; if it fails with "doesn\'t support --until-idle", {keep_running}.'
+        )
+    return _finding(
+        "WORKER_UNTIL_IDLE_FLAG_MISSING",
+        severity=DiagnosticSeverity.WARNING,
+        path=path,
+        message=(
+            f"cayu-cloud.toml declares [worker] until_idle, but `{command}` runs {worker} "
+            "without --until-idle, so it never exits when idle or prints the result Cayu "
+            "Cloud reads: each run keeps going until a deploy, restart or pause stops it."
+        ),
+        hint=hint,
+        anchor="worker-until-idle-flag-missing",
+    )
 
 
 def _single_process_fix(name: str, source: str) -> str:

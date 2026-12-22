@@ -524,6 +524,8 @@ provider's key yourself, the key as a secret (`cayu cloud env set NAME --secret`
   worker may settle its lost claim: one declared the only worker, or one whose ids come
   from `cloud_worker_id` ([how](triggering-runs.md#when-a-worker-dies-mid-task)). An older
   Cloud doesn't say which release a run is on, and nothing is printed.
+  A worker that declares `until_idle = true` has its run handed over instead
+  ([below](#handing-a-run-over-on-a-deploy)).
 - Work that must keep going without requests therefore belongs in `[worker]`:
   polling an inbox or a queue, task workers (`run_task_worker`), timers, and event
   watchers. Declare it in `[tool.cayu.workers]` and `cayu cloud init` writes it as
@@ -574,11 +576,33 @@ replaces a run the same way. A deploy doesn't wait for, or refuse on, a restarta
 the run holds; it still does for any other. Declare it only when the worker's tasks can be
 stopped and run again ([what that asks of a
 task](../src/cayu/guides/lost-worker.md#hand-the-task-over-on-a-deploy)).
+For a `cayu worker` command the key doesn't replace the flag: only `--until-idle` makes
+the entrypoint run until idle, and `cayu check --deploy` warns
+(`WORKER_UNTIL_IDLE_FLAG_MISSING`) when the key is declared without it.
+
+```toml
+[worker]
+command = "cayu worker sync --until-idle"
+until_idle = true
+woken_only_by_cloud = true
+```
+
+A command that isn't `cayu worker` may declare it too, when it behaves as
+`--until-idle` does: it prints the whole result of `run_task_worker_until_idle` as one
+JSON line at the end of its output (`print(result.model_dump_json(), flush=True)`), as
+`cayu worker` does, so Cloud reads every wake time in it, `next_expiry_at` as well as
+`next_available_at` ([run due tasks and exit](project-workers.md#run-due-tasks-and-exit)).
 
 `woken_only_by_cloud = true` declares that all of the worker's work reaches it through
 Cloud, so Cloud doesn't wake it every fifteen minutes when it can't read the Agent's
 schedule. It needs a worker that runs until idle. Both keys take only `true`, and
 `until_idle` can't be combined with `drain_seconds`.
+A worker runs until idle when it declares `until_idle = true`, or when its command is
+one Cloud reads as `cayu worker NAME --until-idle`: `cayu worker` or `python -m cayu
+worker`, any path to either, with the flag before any `--` and no wrapper such as
+`uv run` or `sh -c`. `cayu check --deploy` and `cayu cloud deploy` refuse a manifest
+that breaks these rules. A manifest without the keys sends the same payload as
+before, and a Cayu Cloud release that predates them refuses them.
 
 ### Draining the worker a deploy replaces
 
@@ -3359,6 +3383,8 @@ source it reports a command without `--until-idle` for a worker init would write
 `WORKER_UNTIL_IDLE_STRANDS_WORK`, a warning, when the entrypoint creates tasks that no
 pause creates, as above, and `WORKER_UNTIL_IDLE_UNVERIFIED`, information, when the check
 can't read the entrypoint. `cayu cloud deploy` blocks on none of these.
+A command without the flag in a manifest that declares `[worker] until_idle = true` gets
+`WORKER_UNTIL_IDLE_FLAG_MISSING`, a warning, instead of these, and doesn't block either.
 
 `cayu cloud deploy` and `cayu cloud init --check` run the same worker check before
 uploading anything, with the same codes and hints, for worker-only Agents too. Either

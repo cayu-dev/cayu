@@ -18,7 +18,7 @@ import tempfile
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import TypeGuard, cast
 from urllib.parse import quote, unquote, urlsplit
 
@@ -181,16 +181,13 @@ def _runs_until_idle(command: str) -> bool:
     `cayu worker ...` or `python -m cayu worker ...` (any path to either), the flag, or an
     unambiguous prefix of it, before any `--`."""
 
+    from cayu.cli._worker_process_check import cayu_worker_arguments
+
     try:
-        words = shlex.split(command)
+        options = cayu_worker_arguments(shlex.split(command))
     except ValueError:
         return False
-    program = PurePosixPath(words[0]).name if words else ""
-    if program == "cayu" and words[1:2] == ["worker"]:
-        options = words[2:]
-    elif program.startswith("python") and words[1:4] == ["-m", "cayu", "worker"]:
-        options = words[4:]
-    else:
+    if options is None:
         return False
     options = options[: options.index("--")] if "--" in options else options
     return any(

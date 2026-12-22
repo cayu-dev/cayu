@@ -357,7 +357,12 @@ def _cloud_manifest_findings(root: Path) -> tuple[ProjectDiagnostic, ...]:
         command_findings = worker_command_findings(
             root, manifest.worker.command, manifest.runtime_environment or {}
         )
-        wake_findings = worker_wake_findings(root, manifest.worker.command)
+        wake_findings = worker_wake_findings(
+            root,
+            manifest.worker.command,
+            until_idle=manifest.worker.until_idle,
+            woken_only_by_cloud=manifest.worker.woken_only_by_cloud,
+        )
         seen = {(item.code, item.path) for item in command_findings}
         findings += command_findings + tuple(
             item for item in wake_findings if (item.code, item.path) not in seen
