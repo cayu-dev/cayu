@@ -1976,7 +1976,21 @@ class SessionEngine(BeforeStopPolicies):
             messages: list[Message] | None = None
             prompt_contribution_manifest: PromptContributionManifest | None = None
 
-            async def abandon_cancelled_setup(cancellation: BaseException) -> None:
+            async def abandon_cancelled_setup() -> None:
+                # Once the session is terminal, settlement skips the abandonment callback.
+                if ledger.before_abandonment is not None:
+                    await ledger.before_abandonment()
+                await self._session_finalization.finalize_abandoned_session_by_id(
+                    session.id,
+                    propagate_interaction_publication_rejection=True,
+                    registered_agent=registered_agent,
+                    registered_environment=registered_environment,
+                    execution_profile=execution_profile,
+                    invocation_context=invocation_context,
+                    active_run=active_factory_run,
+                )
+
+            async def settle_cancelled_setup(cancellation: BaseException) -> None:
                 async def settle_pre_run_deadline_task() -> None:
                     await self._session_tasks.fail_task_for_execution_deadline(
                         task_id=request.task_id,
@@ -1991,18 +2005,7 @@ class SessionEngine(BeforeStopPolicies):
                 await self._recovery_ownership.run_cleanup_steps(
                     authoritative_failure=cancellation,
                     steps=(
-                        (
-                            "cancelled pre-run session finalization",
-                            lambda: self._session_finalization.finalize_abandoned_session_by_id(
-                                session.id,
-                                propagate_interaction_publication_rejection=True,
-                                registered_agent=registered_agent,
-                                registered_environment=registered_environment,
-                                execution_profile=execution_profile,
-                                invocation_context=invocation_context,
-                                active_run=active_factory_run,
-                            ),
-                        ),
+                        ("cancelled pre-run session finalization", abandon_cancelled_setup),
                         (
                             "cancelled pre-run task deadline finalization",
                             settle_pre_run_deadline_task,
@@ -2265,7 +2268,7 @@ class SessionEngine(BeforeStopPolicies):
                         yield event
                     setup_returned = True
                     return
-                await abandon_cancelled_setup(cancellation)
+                await settle_cancelled_setup(cancellation)
                 raise
             except TerminalEventPublicationUncertain:
                 raise
@@ -2382,7 +2385,7 @@ class SessionEngine(BeforeStopPolicies):
                     lambda: self._session_control.interrupt_requested(session.id),
                     cancellation_baseline=baseline,
                 ):
-                    await abandon_cancelled_setup(exc)
+                    await settle_cancelled_setup(exc)
                     raise
                 if binding_finalize_explicit_cancellation(exc) is not None:
 
