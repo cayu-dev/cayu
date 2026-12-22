@@ -3560,15 +3560,17 @@ class IncompleteSessionRecovery:
     async def _closed_approval_task(self, session: Session, task_id: str | None) -> Task | None:
         """Load the approval's task only while attached to this session incarnation."""
 
-        if self._task_store is None or task_id is None:
+        if task_id is None:
             return None
+        if self._task_store is None:
+            raise RuntimeError("Attached approval failure requires a task store.")
         task = await self._task_store.load_task(task_id)
         if (
             task is None
             or task.session_id != session.id
             or task.session_instance_id != session.instance_id
         ):
-            return None
+            raise RuntimeError("Cannot verify the closed approval's attached task.")
         return task
 
     async def _settle_closed_approval_failure(
