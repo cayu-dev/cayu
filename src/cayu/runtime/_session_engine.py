@@ -8755,7 +8755,9 @@ class SessionEngine(BeforeStopPolicies):
                         outcome_state.session
                     )
                     if structured_output is not None:
-                        yield await emit_structured_event(
+                        # Persist the verdict before yielding either event: the consumer
+                        # can close the stream as soon as it sees validating.
+                        validating_event = await emit_structured_event(
                             event_with_execution_profile_authority(
                                 _structured_output_validating_event(
                                     session=outcome_state.session,
@@ -8803,6 +8805,7 @@ class SessionEngine(BeforeStopPolicies):
                                 )
                                 if active_run is not None:
                                     active_run.structured_output_pending = False
+                                yield validating_event
                                 yield validated_event
                                 if finish_decision is not None:
                                     async for event in finish_interruption(pending=False):
@@ -8880,7 +8883,7 @@ class SessionEngine(BeforeStopPolicies):
                                 break
                         else:
                             validation = structured_output_tool_required_validation()
-                        yield await emit_structured_event(
+                        failed_event = await emit_structured_event(
                             event_with_execution_profile_authority(
                                 _structured_output_event(
                                     event_type=EventType.STRUCTURED_OUTPUT_FAILED,
@@ -8897,6 +8900,8 @@ class SessionEngine(BeforeStopPolicies):
                                 execution_profile,
                             )
                         )
+                        yield validating_event
+                        yield failed_event
                         if finish_decision is not None:
                             async for event in finish_interruption(pending=True):
                                 yield event
