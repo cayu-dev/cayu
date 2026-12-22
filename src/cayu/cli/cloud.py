@@ -5213,6 +5213,7 @@ def _deploy_handoff_warnings(
         drain_warnings,
         interrupted_tasks_warning,
         task_check_unsupported_notice,
+        worker_run_warnings,
     )
 
     warnings: list[str] = []
@@ -5224,13 +5225,14 @@ def _deploy_handoff_warnings(
         )
         if warning is not None:
             warnings.append(warning)
-    if not (
+    serves = (
         waited
-        and replaced
         and isinstance(service, dict)
         and service.get("deployment_id") == deployment.get("id")
-    ):
-        return warnings
+    )
+    if not (serves and replaced):
+        # A run left on an earlier Release is what goes on now, whichever command replaced it.
+        return [*warnings, *(worker_run_warnings(service) if serves and service else [])]
     release = deployment
     if reread and isinstance(running_tasks, dict) and running_tasks.get("tasks"):
         # What Cloud recorded about the held tasks once it published this release.
@@ -5247,6 +5249,7 @@ def _deploy_handoff_warnings(
         if notice is not None:
             warnings.append(notice)
     warnings.extend(drain_warnings(service, replaced_by=str(deployment.get("id"))))
+    warnings.extend(worker_run_warnings(service))
     return warnings
 
 
@@ -6611,7 +6614,11 @@ def _service(
             _raise_paused_without_service(exc, arguments, application_id)
             raise
         _service_status(result)
-        from cayu.cli._cloud_worker_handoff import drain_warnings, worker_exits_report
+        from cayu.cli._cloud_worker_handoff import (
+            drain_warnings,
+            worker_exits_report,
+            worker_run_warnings,
+        )
 
         result = {
             **with_last_request_at(result),
@@ -6622,6 +6629,7 @@ def _service(
 
         warnings = [
             *drain_warnings(result),
+            *worker_run_warnings(result),
             *(
                 warning
                 for warning in (
@@ -6635,6 +6643,11 @@ def _service(
             return {"operation": "service.status", "result": result, "warnings": warnings}
     elif action in {"restart", "sleep", "wake"}:
         result = change("POST", f"{path}/{action}")
+        if action == "restart":
+            from cayu.cli._cloud_worker_handoff import worker_run_warnings
+
+            if warnings := worker_run_warnings(result, restarted=True):
+                return {"operation": "service.restart", "result": result, "warnings": warnings}
     elif action == "redeploy":
         return _redeploy(arguments, client=client, application_id=application_id)
     elif action in {"pause", "resume"}:

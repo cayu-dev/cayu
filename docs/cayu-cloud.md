@@ -514,6 +514,16 @@ provider's key yourself, the key as a secret (`cayu cloud env set NAME --secret`
   type the Agent schedules, `cayu.session-wake.v1` and the external-wait types
   included where it uses them. Any other worker never sleeps: Cloud keeps it
   running and restarts it if it exits.
+- A run of such a worker that is going when a new release is published finishes on
+  the release it started from, so a fix you deploy doesn't reach the task it holds.
+  `deploy`, `service status` and `service restart` warn while that lasts, naming the
+  run's release and start time (`run_release` and `run_started_at` under `result.wake`,
+  or under `result.service.wake` for `deploy`). To stop it sooner, run `service pause` and
+  then `service resume`: Cloud starts a worker of the serving release once the task's
+  lease has expired. A restartable task can then run again from its saved steps, when a
+  worker may settle its lost claim: one declared the only worker, or one whose ids come
+  from `cloud_worker_id` ([how](triggering-runs.md#when-a-worker-dies-mid-task)). An older
+  Cloud doesn't say which release a run is on, and nothing is printed.
 - Work that must keep going without requests therefore belongs in `[worker]`:
   polling an inbox or a queue, task workers (`run_task_worker`), timers, and event
   watchers. Declare it in `[tool.cayu.workers]` and `cayu cloud init` writes it as

@@ -138,6 +138,49 @@ def drain_warnings(
     return lines
 
 
+def worker_run_warnings(service: Mapping[str, Any], *, restarted: bool = False) -> list[str]:
+    """What the worker run going now doesn't have: the serving Release's code, or the restart.
+
+    A worker run with ``--until-idle`` finishes on the Release it started from: neither a later
+    Release nor a restart replaces it, unless its worker declares that Cloud stops it. The
+    service's ``wake`` names that Release; an older Cloud doesn't send it, and then nothing is
+    said. With ``restarted``, ``service`` is what a restart answered.
+    """
+
+    wake = service.get("wake")
+    if not isinstance(wake, Mapping) or wake.get("running") is not True:
+        return []
+    release, serving = wake.get("run_release"), wake.get("run_on_serving_release")
+    if not isinstance(release, str) or not isinstance(serving, bool):
+        return []
+    started = wake.get("run_started_at")
+    since = f" started {started}" if isinstance(started, str) else ""
+    if wake.get("run_stops_when_replaced") is True:
+        if serving and not restarted:
+            return []
+        return [
+            f"A worker run{since} is still on Release {release}. Cayu Cloud is stopping it and "
+            f"starts a run of the serving Release {service.get('deployment_id')} after it."
+        ]
+    if not serving:
+        said = (
+            f"A worker run{since} is still on Release {release}; it finishes on its own. The "
+            f"serving Release is {service.get('deployment_id')}."
+        )
+    elif restarted:
+        said = f"A worker run{since} is still going; it finishes on its own."
+    else:
+        return []
+    if restarted:
+        said += " This restart didn't replace it."
+    return [
+        f"{said} To stop it now, run `cayu cloud service pause` and then `cayu cloud service "
+        "resume`. A restartable task it holds can then run again on the serving Release and "
+        "reuse the steps it saved, once a worker may settle the lost claim (`cayu guide "
+        "lost-worker` says when); any other task is left for the Agent to settle."
+    ]
+
+
 WORKER_EXITS_UNSUPPORTED = (
     "This Cayu Cloud doesn't report worker exits yet; the Agent itself can read them at "
     "CAYU_WORKER_EXITS_URL."

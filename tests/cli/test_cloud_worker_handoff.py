@@ -23,6 +23,7 @@ from cayu.cli._cloud_worker_handoff import (
     drain_warnings,
     interrupted_tasks_warning,
     task_check_unsupported_notice,
+    worker_run_warnings,
 )
 
 NOW = datetime(2026, 10, 29, 3, 15, tzinfo=UTC)
@@ -57,6 +58,71 @@ def test_a_drain_is_named_with_its_deadline_and_the_time_left() -> None:
     # An older Cloud sends no drains; a malformed entry is skipped.
     assert drain_warnings({}, now=NOW) == []
     assert drain_warnings({"worker_drains": [{"replaced_by": "x"}, "x"]}, now=NOW) == []
+
+
+WAKE = {
+    "running": True,
+    "run_release": "dep_old",
+    "run_started_at": "2026-10-29T01:00:00Z",
+    "run_on_serving_release": False,
+    "run_stops_when_replaced": False,
+}
+
+
+def test_a_worker_run_on_an_earlier_release_is_named_with_what_would_replace_it() -> None:
+    service = {"deployment_id": "dep_new", "wake": WAKE}
+    (left,) = worker_run_warnings(service)
+    assert left.startswith(
+        "A worker run started 2026-10-29T01:00:00Z is still on Release dep_old; it finishes on "
+        "its own. The serving Release is dep_new."
+    )
+    assert "service pause" in left and "service resume" in left
+    assert "restart" not in left.split("To stop it now")[0]
+    (restarted,) = worker_run_warnings(service, restarted=True)
+    assert "This restart didn't replace it." in restarted
+
+    # On the serving Release only a restart has something to say.
+    current = {"deployment_id": "dep_new", "wake": {**WAKE, "run_on_serving_release": True}}
+    assert worker_run_warnings(current) == []
+    (going,) = worker_run_warnings(current, restarted=True)
+    assert "still going" in going and "This restart didn't replace it." in going
+
+    # Cloud replaces this one itself.
+    stopped = {"deployment_id": "dep_new", "wake": {**WAKE, "run_stops_when_replaced": True}}
+    (stopping,) = worker_run_warnings(stopped)
+    assert "is stopping it" in stopping and "pause" not in stopping
+    same = {"deployment_id": "dep_new", "wake": {**stopped["wake"], "run_on_serving_release": True}}
+    assert worker_run_warnings(same) == []
+    (again,) = worker_run_warnings(same, restarted=True)
+    assert "is stopping it" in again and "didn't replace" not in again
+
+    # No run, an older Cloud, or a worker Cloud doesn't wake.
+    for wake in ({**WAKE, "running": False}, {"running": True}, None):
+        assert worker_run_warnings({"wake": wake}, restarted=True) == []
+
+
+def test_status_and_restart_say_which_release_the_run_is_on(monkeypatch, capsys) -> None:
+    service = {
+        "application_id": "acme-agent",
+        "deployment_id": "dep_new",
+        "issues": [],
+        "status": "running",
+        "wake": WAKE,
+    }
+    for action in ("status", "restart"):
+        output = _run(
+            monkeypatch,
+            capsys,
+            _StatusCloud(release={}, service=service),
+            "service",
+            action,
+            "--application",
+            "acme-agent",
+        )
+        (warning,) = output["warnings"]
+        assert "still on Release dep_old" in warning
+        assert ("This restart didn't replace it." in warning) is (action == "restart")
+        assert output["result"]["wake"] == WAKE
 
 
 def test_interrupted_tasks_and_a_cloud_without_the_task_check_are_reported() -> None:
@@ -144,6 +210,8 @@ class _StatusCloud:
             return self.service
         if "/deployments/" in path:
             return self.release
+        if path.endswith("/service/restart"):
+            return self.service
         raise AssertionError(path)
 
 
@@ -288,6 +356,16 @@ def test_a_published_deploy_reports_what_its_check_did_with_the_tasks_read_befor
     assert listed.startswith("1 task is claimed or running")
     assert interrupted.startswith("1 task the previous worker held was interrupted")
     assert draining.startswith("Draining: release dep_old's worker")
+    left_going = {**published, "wake": WAKE}
+    *_, run = warnings(_StatusCloud(release=release, service={}), service=left_going)
+    assert "still on Release dep_old" in run
+    # A rerun that found the release selected, and serving since, still says what goes on now.
+    assert warnings(
+        _StatusCloud(release=release, service={}), service=left_going, replaced=False
+    ) == [
+        listed,
+        run,
+    ]
     # Not waited for (--no-wait), or a rerun that found the release already serving: only the
     # tasks read before the upload.
     assert warnings(_StatusCloud(release=release, service={}), waited=False) == [listed]
