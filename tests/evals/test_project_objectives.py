@@ -865,10 +865,8 @@ def test_objectives_path_errors_keep_the_exact_message(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "surface",
     [
-        'scope = "restricted"',
         'scope = "whole_agent"\nbody_paths = ["prompts"]',
         'scope = "all"',
-        'scope = "restricted"\nprotected_paths = ["prompts"]',
         'scope = "whole_agent"\nprotected_paths = ["../other"]',
         'scope = "restricted"\nbody_paths = ["."]',
     ],
@@ -979,6 +977,21 @@ def test_no_paths_requests_the_whole_project_without_other_permissions(settings:
         _MINIMAL + '\n[mutable_surfaces]\nscope = "whole_agent"'
     )
     assert project_objectives_fingerprint(objectives) == project_objectives_fingerprint(explicit)
+
+
+@pytest.mark.parametrize("paths", ["", "\nbody_paths = []"])
+def test_restricted_scope_without_paths_grants_no_file_edits(tmp_path: Path, paths: str) -> None:
+    surface = f'scope = "restricted"{paths}'
+    objectives = project_objectives_from_toml(_MINIMAL + "\n[mutable_surfaces]\n" + surface)
+    assert objectives.mutable_surfaces.scope == "restricted"
+    assert objectives.mutable_surfaces.body_paths == ()
+    root = _project(tmp_path)
+    _rewrite(root / "cayu-objectives.toml", 'body_paths = ["prompts"]', surface)
+    declaration = load_project_improvement(root)
+    assert validate_project_improvement(declaration) == ()
+    assert not any(
+        declaration.allows_body_path(path) for path in ("new_module.py", "prompts/system.md")
+    )
 
 
 def test_null_scope_round_trips_like_an_omitted_scope() -> None:

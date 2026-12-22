@@ -253,7 +253,11 @@ def _report(
         )
     surface = declaration.objectives.mutable_surfaces
     if surface.scope:
-        roots = "project" if surface.scope == "whole_agent" else ", ".join(surface.body_paths)
+        roots = (
+            "project"
+            if surface.scope == "whole_agent"
+            else ", ".join(surface.body_paths) or "no files"
+        )
         report += (
             f"Requested file scope {surface.scope} ({terminal_safe(roots)})\n"
             f"Protected paths {terminal_safe(', '.join(declaration.protected_paths))}\n"

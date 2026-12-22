@@ -298,8 +298,7 @@ class MutableSurfacesV1(_PortableModel):
             raise ValueError("Scope paths must not contain ambiguous trailing dots or spaces.")
         if self.scope == "whole_agent" and self.body_paths:
             raise ValueError("whole_agent scope must omit body_paths.")
-        if self.scope == "restricted" and not self.body_paths:
-            raise ValueError("restricted scope requires at least one body path.")
+        # Restricted editing without body paths states that no file may change.
         if self.scope is None and self.protected_paths:
             raise ValueError("protected_paths requires an explicit scope.")
         return self

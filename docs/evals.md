@@ -578,6 +578,9 @@ protected_paths = ["policy/approved.txt"]
 
 For a smaller scope use `scope = "restricted"` and list one or more existing
 files or directories in `body_paths`. Omit `body_paths` for `whole_agent`.
+Restricted with no `body_paths`, or an empty list, permits no file edits.
+Without `scope`, an empty list and an omitted one both request the whole
+implementation, so state `scope` to say that no file may change.
 Both scopes accept `protected_paths`. Exclusions must exist. They take
 precedence even inside an editable directory. Replacing a parent of an
 excluded file is also forbidden. Module names reserved by the evaluator
