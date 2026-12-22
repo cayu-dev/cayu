@@ -28,6 +28,7 @@ _RECOVERY: ContextVar[tuple[ContinuationTicket, InvocationContext] | None] = Con
 def require_resolved_native_pause(checkpoint) -> None:
     """A retained pause belongs to its native resolver, not whole-turn replay."""
     from cayu.approvals.user_input import PENDING_USER_INPUT_CHECKPOINT_KEY
+    from cayu.approvals.wakes import require_no_pending_wake
     from cayu.sessions._pending_approval_reader import PENDING_TOOL_APPROVAL_CHECKPOINT_KEY
     from cayu.sessions.external_waits import ExternalWaitUnavailable
 
@@ -40,6 +41,7 @@ def require_resolved_native_pause(checkpoint) -> None:
         raise ExternalWaitUnavailable(
             "Resolve the native approval or user-input pause before external wait recovery."
         )
+    require_no_pending_wake(checkpoint, error_type=ExternalWaitUnavailable)
 
 
 def require_recovery_frontier(record: ContinuationRecord, session, checkpoint) -> None:
