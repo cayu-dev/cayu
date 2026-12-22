@@ -12,10 +12,11 @@ before a question, and a question before a tool round's recovery. Approvals and
 questions wait only in interrupted sessions, and a completed session's leftover
 round is an issue, not a recovery item. A delegated wait or a sleep is not an
 inbox item. The flags can't show one thing: a round that stopped on a tool a
-person must settle (``session.interrupted`` with ``manual_recovery_required``)
-is that tool's recovery, whatever the checkpoint still waits on. That is a
-handed-over wake whose continuation stopped there, and an approval or question
-round whose tool started and recorded no result. Those few sessions are found
+person must settle is that tool's recovery, whatever the checkpoint still waits
+on. That is a handed-over wake whose continuation stopped there
+(``session.interrupted`` with ``manual_recovery_required``), and an approval or
+question whose round resumed after it, started a tool and recorded no result
+(a ``session.resumed`` after the pause was asked). Those few sessions are found
 by their events and rebuilt the way the list builds them
 (``count_event_recoveries``).
 
@@ -136,7 +137,11 @@ def event_recovery_sessions_sql(
 
 
 def _stopped_for_recovery(dialect: Literal["sqlite", "postgres"]) -> str:
-    """Whether the checkpoint's session last stopped on a tool a person must settle."""
+    """Whether the checkpoint's session may wait on a tool a person must settle.
+
+    Its last stop names a manual recovery, or its round resumed after the newest
+    approval or question was asked, so only the list can classify it.
+    """
 
     required = (
         "json_type(event.payload_json, '$.manual_recovery_required') = 'true'"
@@ -149,7 +154,20 @@ def _stopped_for_recovery(dialect: Literal["sqlite", "postgres"]) -> str:
                 AND event.event_type = 'session.interrupted'
               ORDER BY event.sequence DESC
               LIMIT 1
-          ) IS TRUE)"""
+          ) IS TRUE OR EXISTS (
+              SELECT 1 FROM cayu_events AS resumed
+              WHERE resumed.session_id = cayu_checkpoints.session_id
+                AND resumed.event_type = 'session.resumed'
+                AND resumed.sequence > (
+                    SELECT gate.sequence FROM cayu_events AS gate
+                    WHERE gate.session_id = cayu_checkpoints.session_id
+                      AND gate.event_type IN (
+                          'session.awaiting_user_input', 'tool.call.approval_requested'
+                      )
+                    ORDER BY gate.sequence DESC
+                    LIMIT 1
+                )
+          ))"""
 
 
 async def count_event_recoveries(

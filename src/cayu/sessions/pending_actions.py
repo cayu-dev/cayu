@@ -1461,7 +1461,92 @@ def pending_action_from_records(
     records_desc: list[EventRecord],
     checkpoint: dict[str, Any] | None,
 ) -> PendingActionRecord | None:
-    """Project one current action from bounded action-specific event records."""
+    """Project one current action from bounded action-specific event records.
+
+    An approval or a question whose round went on to start a call that recorded no
+    result (its worker died, or its outcome is unknown) waits on that call's manual
+    recovery, which keeps the pause's identity: the pause stays until the call is
+    settled.
+    """
+    action = _current_action_from_records(session, records_desc, checkpoint)
+    if action is None or action.kind not in {
+        PendingActionKind.TOOL_APPROVAL,
+        PendingActionKind.USER_INPUT,
+    }:
+        return action
+    return _paused_round_manual_recovery(session, action, records_desc, checkpoint) or action
+
+
+def _paused_round_manual_recovery(
+    session: PendingActionSession,
+    pause: PendingActionRecord,
+    records_desc: list[EventRecord],
+    checkpoint: dict[str, Any] | None,
+) -> PendingActionRecord | None:
+    """The manual recovery of a call the pause's round started without a result."""
+
+    try:
+        pending_round = pending_action_evidence_round_from_checkpoint(checkpoint)
+    except (TypeError, ValueError, ValidationError):
+        return None
+    if pending_round is None or pending_round.tool_round_id != pause.round_id:
+        return None
+    evidence = _pending_tool_round_evidence(records_desc, pending_round)
+    if evidence.scope_conflicting:
+        return None
+    unresolved_ids = _unresolved_real_starts(records_desc, pending_round, evidence)
+    call = next(
+        (call for call in pending_round.tool_calls if call.tool_call_id in unresolved_ids), None
+    )
+    if call is None:
+        return None
+    # A recovery that left the call unknown interrupts the session again, naming the
+    # call: the latest such interruption raises the item anew, with the pause's identity.
+    source = next(
+        (
+            record
+            for record in records_desc
+            if record.sequence == pause.event.sequence
+            or (
+                record.sequence > pause.event.sequence
+                and record.event.type is EventType.SESSION_INTERRUPTED
+                and record.event.payload.get("tool_round_id") == pending_round.tool_round_id
+                and record.event.payload.get("tool_call_id") == call.tool_call_id
+            )
+        ),
+        None,
+    )
+    if source is None:
+        return None
+    return _action_from_record(
+        session=session,
+        record=source,
+        action_kind=PendingActionKind.MANUAL_RECOVERY,
+        title="Manual recovery required",
+        detail="Tool started but no terminal result was recorded.",
+        tool_name=call.tool_name,
+        approval_id=pause.approval_id,
+        input_id=pause.input_id,
+        round_id=pending_round.tool_round_id,
+        tool_call_id=call.tool_call_id,
+        question=pause.question,
+        options=pause.options,
+        source_linkage=_manual_recovery_source_linkage(
+            session,
+            source,
+            records_desc,
+            checkpoint,
+            tool_call_id=call.tool_call_id,
+            round_id=pending_round.tool_round_id,
+        ),
+    )
+
+
+def _current_action_from_records(
+    session: PendingActionSession,
+    records_desc: list[EventRecord],
+    checkpoint: dict[str, Any] | None,
+) -> PendingActionRecord | None:
     delegated = _delegated_action_from_records(session, records_desc, checkpoint)
     if delegated is not None:
         return delegated

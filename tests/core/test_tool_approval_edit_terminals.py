@@ -37,6 +37,7 @@ from cayu.runtime.tool_effects import (
     ToolEffectReconciliationRequest,
     ToolEffectReconciliationResult,
 )
+from cayu.sessions import PendingActionQuery
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
@@ -193,7 +194,7 @@ def test_dynamic_scope_manual_recovery_keeps_the_notice():
         assert store.failed_terminal_once and tool.calls == [{"to": "finance"}]
         from tests.core.test_session_wait_refusals import assert_checkpoint_wait_refused
 
-        from cayu.sessions import SessionApprovalCheckpointPending
+        from cayu.sessions import PendingActionKind, SessionApprovalCheckpointPending
 
         await assert_checkpoint_wait_refused(
             app,
@@ -201,7 +202,7 @@ def test_dynamic_scope_manual_recovery_keeps_the_notice():
             request.session_id,
             "assistant",
             SessionApprovalCheckpointPending,
-            action_kinds=(),
+            action_kinds=(PendingActionKind.MANUAL_RECOVERY,),
         )
         assert tool.calls == [{"to": "finance"}]
         events = await _drain(
@@ -217,6 +218,10 @@ def test_dynamic_scope_manual_recovery_keeps_the_notice():
             )
         )
         assert events[-1].type is EventType.SESSION_COMPLETED
+        settled = await store.query_pending_actions(
+            PendingActionQuery(session_id=request.session_id)
+        )
+        assert settled.actions == [] and settled.issues == []
         return await _terminal_and_result(app, request.session_id)
 
     terminal, result = asyncio.run(scenario())

@@ -1126,6 +1126,13 @@ class UserInputRecoveryRequest(BaseModel):
     answer_review_reference: HumanReviewReference | None = Field(
         default=None, repr=False, exclude_if=lambda value: value is None
     )
+    # The answer the round already resumed with, when someone else recovers it: it
+    # keeps who answered, why, and its structured value and artifacts, apart from
+    # this recovery's own ``resolved_by``, ``metadata``, ``structured`` and
+    # ``artifacts``. Its session, input and answer must be this request's.
+    accepted_answer: UserInputResponse | None = Field(
+        default=None, repr=False, exclude_if=lambda value: value is None
+    )
     session_id: str
     task_worker_id: str | None = None
     task_handoff_id: str | None = None
@@ -1166,6 +1173,13 @@ class UserInputRecoveryRequest(BaseModel):
     def validate_task_handoff_authority(self) -> UserInputRecoveryRequest:
         if self.task_handoff_id is not None and self.task_worker_id is None:
             raise ValueError("task_handoff_id requires task_worker_id.")
+        accepted = self.accepted_answer
+        if accepted is not None and (
+            accepted.session_id,
+            accepted.input_id,
+            accepted.answer,
+        ) != (self.session_id, self.input_id, self.answer):
+            raise ValueError("accepted_answer must be this request's session, input and answer.")
         return self
 
     @field_validator("resolved_by")
@@ -1241,6 +1255,11 @@ def copy_user_input_recovery_request(
         session_id=request.session_id,
         task_worker_id=request.task_worker_id,
         task_handoff_id=request.task_handoff_id,
+        accepted_answer=(
+            None
+            if request.accepted_answer is None
+            else copy_user_input_response(request.accepted_answer)
+        ),
         input_id=request.input_id,
         answer=request.answer,
         tool_call_id=request.tool_call_id,
@@ -1472,9 +1491,33 @@ def _user_input_request_payload(
 
 def user_input_answer_request_digest(
     request: UserInputResponse | UserInputRecoveryRequest,
+    *,
+    claimed: str | None = None,
 ) -> str:
-    """Bind the answer and continuation semantics shared by both entrances."""
+    """Bind the answer and continuation semantics shared by both entrances.
 
+    It binds who answered (subject, tenant, source), as the answer's resume event names
+    them, never the caller's per-request auth claims, which no event records. ``claimed``
+    is the digest a claim already holds: one an earlier release bound with the caller's
+    claims is returned when the request reproduces it, so an answer claimed across an
+    upgrade still matches.
+    """
+
+    current = _user_input_answer_digest(request, with_claims=False)
+    if (
+        claimed is not None
+        and claimed != current
+        and claimed == _user_input_answer_digest(request, with_claims=True)
+    ):
+        return claimed
+    return current
+
+
+def _user_input_answer_digest(
+    request: UserInputResponse | UserInputRecoveryRequest, *, with_claims: bool
+) -> str:
+    if isinstance(request, UserInputRecoveryRequest) and request.accepted_answer is not None:
+        return _user_input_answer_digest(request.accepted_answer, with_claims=with_claims)
     copied, document = _user_input_request_payload(request)
     answer_document = {
         field_name: document[field_name]
@@ -1488,6 +1531,8 @@ def user_input_answer_request_digest(
             "resolved_by",
         )
     }
+    if not with_claims and answer_document["resolved_by"] is not None:
+        answer_document["resolved_by"] = {**answer_document["resolved_by"], "claims": {}}
     if isinstance(copied, UserInputRecoveryRequest) and copied.answer_review_reference is not None:
         answer_document["review_reference"] = copied.answer_review_reference.model_dump(mode="json")
     elif "review_reference" in document:
@@ -1495,6 +1540,25 @@ def user_input_answer_request_digest(
     return sha256(
         canonical_durable_json_bytes(answer_document, "user_input_answer_request")
     ).hexdigest()
+
+
+def restates_answer_only(response: UserInputResponse | UserInputRecoveryRequest) -> bool:
+    """Whether a response names only who answered and what, leaving how the round
+    continues (its limits and model settings) to the answer's claim. A reviewed answer
+    is never restated, as the inbox can't restate one."""
+
+    return all(
+        getattr(response, name) is None
+        for name in (
+            "review_reference",
+            "max_steps",
+            "limits",
+            "budget_limits",
+            "retry_policy",
+            "structured_output",
+            "thinking",
+        )
+    )
 
 
 def user_input_resolution_request_digest(
@@ -1512,6 +1576,8 @@ def user_input_resolution_request_digest(
             operation["answer_review_reference"] = copied.answer_review_reference.model_dump(
                 mode="json"
             )
+        if copied.accepted_answer is not None:
+            operation["accepted_answer"] = user_input_answer_request_digest(copied.accepted_answer)
         operation.update(
             {
                 "tool_call_id": copied.tool_call_id,

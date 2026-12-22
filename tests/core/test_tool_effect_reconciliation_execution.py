@@ -14,10 +14,12 @@ from cayu.runtime._tool_effect_reconciliation import (
 )
 from cayu.runtime._tool_effect_state import ToolEffectConflict, ToolEffectStateOwner
 from cayu.runtime.tool_effects import (
+    TOOL_EFFECT_RECONCILIATION_REASON_MAX_CHARS,
     ToolEffectReconciliationContext,
     ToolEffectReconciliationRegistration,
     ToolEffectReconciliationRequest,
     ToolEffectReconciliationResult,
+    operator_attested_reconciler,
     tool_effect_arguments_digest,
 )
 from cayu.sessions.memory import InMemorySessionStore
@@ -29,9 +31,14 @@ async def _setup(reconciler, **spec_changes):
     registered = _register(
         ToolEffectReconciliationRegistration(reconciler=reconciler, spec=_spec(**spec_changes))
     )
+    record, request, state_owner = await _uncertain_call(registered.fingerprint)
+    return registered, record, request, state_owner
+
+
+async def _uncertain_call(reconciler_fingerprint):
     store = InMemorySessionStore()
     intent = (await _intent(store)).model_copy(
-        update={"reconciler_fingerprint": registered.fingerprint}
+        update={"reconciler_fingerprint": reconciler_fingerprint}
     )
     state_owner = ToolEffectStateOwner(store)
     prepared = await state_owner.prepare(intent, run_epoch=0)
@@ -53,7 +60,7 @@ async def _setup(reconciler, **spec_changes):
         expected_revision=record.revision,
         receipt=_receipt(intent),
     )
-    return registered, record, request, state_owner
+    return record, request, state_owner
 
 
 class _Echo:
@@ -460,3 +467,41 @@ def test_context_refuses_arguments_its_digest_does_not_bind():
     assert ToolEffectReconciliationContext(
         **{**fields, "arguments": {"channel": "C1"}}
     ).arguments == {"channel": "C1"}
+
+
+def test_a_reconciliation_reason_is_bounded_in_characters_as_the_inbox_bounds_it():
+    async def scenario():
+        _record, request, _ = await _uncertain_call("a" * 64)
+        fields = request.model_dump(
+            exclude={"receipt", "loop_policies", "lookup"}, exclude_none=True
+        )
+        fields["lookup"] = True
+        multibyte = "確" * (TOOL_EFFECT_RECONCILIATION_REASON_MAX_CHARS // 2)
+        assert ToolEffectReconciliationRequest(**fields, reason=multibyte).reason == multibyte
+        with pytest.raises(ValueError, match="character limit"):
+            ToolEffectReconciliationRequest(
+                **fields, reason="x" * (TOOL_EFFECT_RECONCILIATION_REASON_MAX_CHARS + 1)
+            )
+
+    asyncio.run(scenario())
+
+
+def test_an_operator_attestation_needs_the_evidence_its_schema_names():
+    async def scenario():
+        intent = await _intent(InMemorySessionStore())
+        attested = _receipt(intent).model_copy(update={"source": "operator"})
+        reconciler = operator_attested_reconciler(
+            receipt_schema="deployment",
+            result_schema={
+                "type": "object",
+                "properties": {"version": {"type": "integer"}},
+                "required": ["version"],
+                "additionalProperties": False,
+            },
+        ).reconciler
+        bare = await reconciler.reconcile(context=None, receipt=attested)
+        assert (bare.outcome, bare.receipt) == ("conflict", None)
+        named = attested.model_copy(update={"structured": {"version": 3}})
+        assert (await reconciler.reconcile(context=None, receipt=named)).outcome == "completed"
+
+    asyncio.run(scenario())

@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from hashlib import sha256
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cayu._validation import copy_durable_json_value, require_durable_clean_nonblank
+from cayu._validation import (
+    canonical_durable_json_bytes,
+    copy_durable_json_value,
+    require_durable_clean_nonblank,
+)
 
 RESOLUTION_ACTOR_RESERVED_SUBJECT_PREFIX = "cayu:"
 
 
 EXPIRY_RESOLUTION_ACTOR_SUBJECT = "cayu:approval-expiry"
+
+#: A recovered call's terminal-event field naming who recovered it and why, as a digest.
+#: It is internal: public views never show it, so it binds the reason the secret-scope
+#: policy may withhold from them, and an identical retry is recognised either way.
+RESOLUTION_DECISION_DIGEST_FIELD = "resolution_decision_digest"
 
 
 class ResolutionActorSource(StrEnum):
@@ -106,3 +116,20 @@ def resolution_actor_payload(actor: ResolutionActor | None) -> dict[str, Any] | 
     if actor is None:
         return None
     return actor.model_dump(mode="json", exclude={"claims"})
+
+
+def resolution_decision_digest(actor: ResolutionActor | None, reason: str | None) -> str:
+    """The private identity of an operator decision: who made it and why."""
+
+    return sha256(
+        canonical_durable_json_bytes(
+            {"resolved_by": resolution_actor_payload(actor), "reason": reason},
+            "resolution_decision",
+        )
+    ).hexdigest()
+
+
+def resolution_decision_fields(actor: ResolutionActor | None, reason: str | None) -> dict[str, str]:
+    """The terminal-event field recording an operator decision's private identity."""
+
+    return {RESOLUTION_DECISION_DIGEST_FIELD: resolution_decision_digest(actor, reason)}

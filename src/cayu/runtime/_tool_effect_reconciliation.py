@@ -11,6 +11,9 @@ from typing import Any
 
 from cayu._task_wait import unexpected_child_cancellation_error
 from cayu._validation import canonical_bounded_durable_json_bytes
+from cayu.approvals.actors import resolution_actor_payload, resolution_decision_fields
+from cayu.runtime._approval_support import public_resolution_audit_fields
+from cayu.runtime._invocation_secrets import SecretResolutionScope
 from cayu.runtime._tool_effect_state import ToolEffectConflict, ToolEffectRecord, _copy_model
 from cayu.runtime.tool_effects import (
     TOOL_EFFECT_RECEIPT_MAX_BYTES,
@@ -391,6 +394,38 @@ def _matching_arguments(arguments: Mapping[str, Any] | None, digest: str) -> dic
 
 def _unsupported() -> ToolEffectReconciliationResult:
     return ToolEffectReconciliationResult(outcome="unsupported", observation="outcome_unknown")
+
+
+def reconciliation_attribution(
+    request: ToolEffectReconciliationRequest,
+    *,
+    secret_resolution_scope: SecretResolutionScope,
+    redactor: SecretRedactor,
+) -> dict[str, Any]:
+    """Who asked and why, under the names manual recovery records, when a person did.
+
+    It goes on the validated receipt and the terminal event; the start and observation
+    events are exact evidence of the effect record and never carry it. The reason is
+    published as manual recovery publishes it: only under a static secret scope. The
+    private digest of both lets the person's identical retry replay either way.
+    """
+    if request.resolved_by is None and request.reason is None:
+        return {}
+    public_reason = public_resolution_audit_fields(
+        secret_resolution_scope=secret_resolution_scope,
+        reason=request.reason,
+        metadata={},
+        redactor=redactor,
+    )["reason"]
+    return {
+        **(
+            {}
+            if request.resolved_by is None
+            else {"resolved_by": resolution_actor_payload(request.resolved_by)}
+        ),
+        **({} if public_reason is None else {"reason": public_reason}),
+        **resolution_decision_fields(request.resolved_by, request.reason),
+    }
 
 
 def reconciliation_request_digest(request: ToolEffectReconciliationRequest) -> str:

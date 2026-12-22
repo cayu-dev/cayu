@@ -4,6 +4,7 @@ from typing import Any
 
 from cayu.events import Event, EventType
 from cayu.messages import Message
+from cayu.sessions._tool_call_evidence import TOOL_EVIDENCE_CONFLICT_PAYLOAD_KEY
 from cayu.sessions.pending_action_contracts import (
     MAX_PENDING_ACTION_LEDGER_EVENTS_PER_CALL,
     MAX_PENDING_ACTION_TOOL_CALLS,
@@ -964,6 +965,91 @@ async def assert_pending_action_store_conformance(store: SessionStore) -> None:
         assert tagged_ledger.actions[0].kind == PendingActionKind.MANUAL_RECOVERY
         assert tagged_ledger.actions[0].tool_call_id == tool_call_id
         assert tagged_ledger.issues == []
+
+    # A round that resumed after its approval or answer and then crashed inside a
+    # call waits on that call's recovery, which keeps the pause's identity. The same
+    # round with contradictory tool evidence is still invalid.
+    for pause_key in ("approval_id", "input_id"):
+        for conflicting in (False, True):
+            session_id = f"conformance_{pause_key}_crashed_round" + (
+                "_conflict" if conflicting else ""
+            )
+            pause_id, gating_call = f"{session_id}_pause", f"{session_id}_gate"
+            crashed_call = f"{session_id}_charge"
+            if pause_key == "approval_id":
+                checkpoint = _approval_checkpoint(pause_id, gating_call, "deploy")
+                checkpoint["pending_tool_approval"]["tool_calls"].append(
+                    _pending_call(crashed_call, "charge")
+                )
+                gate = _approval_request_event(
+                    event_id=f"{session_id}_request",
+                    session_id=session_id,
+                    approval_id=pause_id,
+                    tool_call_id=gating_call,
+                    tool_name="deploy",
+                )
+                gate.payload["approval"]["tool_calls"] = checkpoint["pending_tool_approval"][
+                    "tool_calls"
+                ]
+            else:
+                checkpoint = _input_checkpoint(pause_id, gating_call, "Deploy?")
+                checkpoint["pending_user_input"]["tool_calls"].append(
+                    _pending_call(crashed_call, "charge")
+                )
+                gate = Event(
+                    id=f"{session_id}_request",
+                    type=EventType.SESSION_AWAITING_USER_INPUT,
+                    session_id=session_id,
+                    payload={
+                        **_tool_round_identity_payload(),
+                        "input_id": pause_id,
+                        "tool_call_id": gating_call,
+                        "question": "Deploy?",
+                        "options": ["yes", "no"],
+                    },
+                )
+            started = Event(
+                id=f"{session_id}_started",
+                type=EventType.TOOL_CALL_STARTED,
+                session_id=session_id,
+                tool_name="charge",
+                payload={
+                    **_tool_round_identity_payload(),
+                    "tool_call_id": crashed_call,
+                    "arguments": {},
+                    pause_key: pause_id,
+                },
+            )
+            # A stop that found the round's tool evidence contradictory says so.
+            contradicted = Event(
+                id=f"{session_id}_contradicted",
+                type=EventType.SESSION_INTERRUPTED,
+                session_id=session_id,
+                payload={
+                    **_tool_round_identity_payload(),
+                    TOOL_EVIDENCE_CONFLICT_PAYLOAD_KEY: True,
+                },
+            )
+            await create(
+                session_id,
+                status=SessionStatus.INTERRUPTED,
+                events=[gate, started, *([contradicted] if conflicting else [])],
+                checkpoint=checkpoint,
+            )
+            crashed = await store.query_pending_actions(PendingActionQuery(session_id=session_id))
+            if conflicting:
+                assert crashed.actions == []
+                assert [issue.code for issue in crashed.issues] == ["source_invalid"]
+                continue
+            assert crashed.issues == []
+            [recovery] = crashed.actions
+            assert recovery.kind is PendingActionKind.MANUAL_RECOVERY
+            assert (recovery.round_id, recovery.tool_call_id, recovery.tool_name) == (
+                _TOOL_ROUND_ID,
+                crashed_call,
+                "charge",
+            )
+            assert getattr(recovery, pause_key) == pause_id
 
     # Checkpoint state is replaceable. Clearing and then reintroducing the same
     # durable identifier must behave identically in memory and in SQL stores.

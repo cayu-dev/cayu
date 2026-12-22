@@ -35,6 +35,7 @@ from cayu.runtime import _resume_ledger as resume_ledger
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_results as tool_results
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
+from cayu.runtime._invocation_secrets import SecretResolutionScope
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
@@ -289,6 +290,23 @@ def checkpoint_with_approval_resolution_intent(
         mode="json"
     )
     return copied
+
+
+def public_resolution_audit_fields(
+    *,
+    secret_resolution_scope: SecretResolutionScope,
+    reason: str | None,
+    metadata: dict[str, Any],
+    redactor: SecretRedactor,
+) -> dict[str, Any]:
+    """Project operator audit text only with positive static-scope evidence."""
+
+    if secret_resolution_scope != "static":
+        return {"reason": None, "metadata": {}}
+    return {
+        "reason": reason,
+        **bounded_resolution_metadata_payload(metadata, redactor=redactor),
+    }
 
 
 def bounded_resolution_metadata_payload(

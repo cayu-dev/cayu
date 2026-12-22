@@ -19817,7 +19817,9 @@
             "unavailable",
             "not_settleable",
             "conflict",
-            "profile_changed"
+            "profile_changed",
+            "evidence_rejected",
+            "outcome_still_unknown"
           ],
           "title": "Code",
           "type": "string"
@@ -20077,6 +20079,7 @@
               "approve",
               "deny",
               "answer",
+              "recover",
               "dismiss",
               "keep",
               "drop",
@@ -20161,6 +20164,17 @@
             }
           ],
           "title": "Question"
+        },
+        "recovery": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/InboxRecovery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What recovering this recovery item takes; null for other kinds and for a recovery item that can only be dismissed."
         },
         "session_id": {
           "anyOf": [
@@ -20561,9 +20575,48 @@
       "title": "InboxProfileAdoption",
       "type": "object"
     },
+    "InboxRecovery": {
+      "additionalProperties": false,
+      "description": "What recovering a recovery item takes.\n\n``evidence``: ``lookup`` (send nothing and Cayu asks the external system through\nthe tool's reconciler, or send ``structured`` naming the effect), ``structured``\n(send ``structured`` naming the effect), or ``outcome`` (the call has no effect\nrecord: send ``outcome`` and ``message``, and optionally ``structured``, saying\nwhat happened). On the reconciler's paths the reconciler checks the evidence and\nthe call's result is its own answer, not the person's text.",
+      "properties": {
+        "answer_required": {
+          "default": false,
+          "description": "The call was in a question's round whose answer isn't on record: send the question's ``answer`` too.",
+          "title": "Answer Required",
+          "type": "boolean"
+        },
+        "evidence": {
+          "enum": [
+            "lookup",
+            "structured",
+            "outcome"
+          ],
+          "title": "Evidence",
+          "type": "string"
+        },
+        "evidence_schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The JSON Schema ``structured`` must match: the reconciler's result schema, naming the fields that point at the effect. Null for ``outcome``.",
+          "title": "Evidence Schema"
+        }
+      },
+      "required": [
+        "evidence"
+      ],
+      "title": "InboxRecovery",
+      "type": "object"
+    },
     "InboxSettleRequest": {
       "additionalProperties": false,
-      "description": "A person's decision on one inbox item.\n\n``approve`` and ``deny`` settle an approval. Every decision accepts an optional\ndurable ``reason``.\n``approve`` can carry the changed ``arguments`` the tool runs with, or an\n``approval_revision`` naming an edit the application stored itself.\n``answer`` settles a question. ``dismiss`` settles a recovery item by\nabandoning its session, or an approval or question whose session can't resume\nby closing that session, and requires a ``reason``. ``keep`` and ``drop``\nsettle a knowledge proposal, and ``acknowledge`` a notice. An approval can\ncarry ``profile_adoption`` to settle after an upgrade changed the\napplication's execution profile.\n``review_reference`` is\nrequired when the application configures a human-review policy; read it from\n``GET /api/sessions/{id}/human-review``.\nTask-linked approvals and questions require ordinary worker/handoff authority,\nor explicit ``task_continuation=\"claim\"`` to acquire a new workerless handoff.\nControlled claims never borrow an active worker's authority.",
+      "description": "A person's decision on one inbox item.\n\n``approve`` and ``deny`` settle an approval. Every decision accepts an optional\ndurable ``reason``.\n``approve`` can carry the changed ``arguments`` the tool runs with, or an\n``approval_revision`` naming an edit the application stored itself.\n``answer`` settles a question. ``recover`` settles a recovery item with the\nevidence its ``recovery`` names (``structured``, or ``outcome`` and ``message``)\nand a ``reason``, continuing its session; when its ``recovery.answer_required``\nit also takes the question's ``answer``. ``dismiss`` settles a recovery item by\nabandoning its session, or an approval or question whose session can't resume\nby closing that session, and requires a ``reason``. ``keep`` and ``drop``\nsettle a knowledge proposal, and ``acknowledge`` a notice. An approval can\ncarry ``profile_adoption`` to settle after an upgrade changed the\napplication's execution profile.\n``review_reference`` is\nrequired when the application configures a human-review policy; read it from\n``GET /api/sessions/{id}/human-review``.\nTask-linked approvals and questions require ordinary worker/handoff authority,\nor explicit ``task_continuation=\"claim\"`` to acquire a new workerless handoff.\nControlled claims never borrow an active worker's authority.",
       "properties": {
         "answer": {
           "anyOf": [
@@ -20604,6 +20657,7 @@
             "approve",
             "deny",
             "answer",
+            "recover",
             "dismiss",
             "keep",
             "drop",
@@ -20611,6 +20665,33 @@
           ],
           "title": "Decision",
           "type": "string"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "maxLength": 16384,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Message"
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "completed",
+                "failed"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Outcome"
         },
         "profile_adoption": {
           "anyOf": [
@@ -20643,6 +20724,18 @@
               "type": "null"
             }
           ]
+        },
+        "structured": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Structured"
         },
         "task_continuation": {
           "anyOf": [

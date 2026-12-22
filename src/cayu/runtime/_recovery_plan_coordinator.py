@@ -860,7 +860,9 @@ class RecoveryPlanCoordinator:
                         action_ref=evidence.action_ref,
                     )
                 )
-                if effect is None:
+                # Marking runs the tool round's recovery, which a call in an
+                # approval's or question's round can't take.
+                if effect is None and action.approval_id is None and action.input_id is None:
                     allowed_actions.extend(
                         (
                             RecoveryPlanAction.TOOL_MARK_COMPLETED,

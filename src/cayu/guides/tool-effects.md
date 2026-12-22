@@ -295,6 +295,10 @@ need it.
 A reconciler never guesses. It answers `completed` only with positive evidence
 tied to the call, and leaves the call unknown (`not_found`, `conflict` or
 `unsupported`) whenever the system can't prove it either way.
+A person who recovers a call from the inbox can send a pointer to the effect, which
+reaches the reconciler as a `source="operator"` receipt. Check every receipt against
+the downstream system before answering `completed`: a reconciler that accepts a
+receipt as given lets a person's word settle the call.
 
 `slack_post_message` from `cayu.connectors.slack` carries one. Each post holds
 Slack message metadata with a digest of the call's idempotency key (never the
@@ -368,6 +372,41 @@ one that failed settles it `failed` with a `partial` observation, since a
 procedure may have committed part of its work; one still running is
 `not_found` and `retryable`. A receipt naming a `statement_handle` is checked
 against the statement the marker finds.
+
+### Let a person attest a call
+
+Some external effects have no system to ask: a call to a partner who confirms by
+phone, a device with no read API. A person's word alone never settles such a
+call. To let it, register `operator_attested_reconciler` for that tool; it is off
+unless you do:
+
+```python
+from cayu.runtime import operator_attested_reconciler
+
+app.register_agent(
+    spec,
+    tools=[book_courier],
+    tool_effect_reconcilers={
+        "book_courier": operator_attested_reconciler(
+            receipt_schema="acme.courier.booking",
+            result_schema={
+                "type": "object",
+                "properties": {"booking_ref": {"type": "string"}},
+                "required": ["booking_ref"],
+                "additionalProperties": False,
+            },
+        )
+    },
+)
+```
+
+The person who recovers the call (the inbox's `recover`
+decision) names its result in `structured`, which must match `result_schema`, and
+the call settles `completed` with that result. The receipt keeps
+`source: "operator"`, and the call's terminal event names the person and their
+reason (`resolved_by`, `reason`), so the audit says a person attested it. It does
+no lookups and accepts only operator receipts. A call binds its reconciler when it
+is dispatched, so registering it covers later calls, not ones already unknown.
 
 ## Inspect a receipt-reconciliation target
 

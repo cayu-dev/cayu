@@ -211,17 +211,23 @@ def _gate_request_projection(request, redactor):
 
 def gate_input_response_from_recovery(request: UserInputRecoveryRequest) -> UserInputResponse:
     """Project an authenticated recovery's accepted answer, not its tool outcome."""
+    accepted = request.accepted_answer
+    answered = request if accepted is None else accepted
     return UserInputResponse(
-        review_reference=request.answer_review_reference or request.review_reference,
+        review_reference=(
+            request.answer_review_reference or request.review_reference
+            if accepted is None
+            else accepted.review_reference
+        ),
         session_id=request.session_id,
         task_worker_id=request.task_worker_id,
         task_handoff_id=request.task_handoff_id,
         input_id=request.input_id,
         answer=request.answer,
-        structured=request.structured,
-        artifacts=request.artifacts,
-        metadata=request.metadata,
-        resolved_by=request.resolved_by,
+        structured=answered.structured,
+        artifacts=answered.artifacts,
+        metadata=answered.metadata,
+        resolved_by=answered.resolved_by,
         max_steps=request.max_steps,
         limits=request.limits,
         budget_limits=request.budget_limits,

@@ -5,7 +5,9 @@ alias), the source event of the pause and its human-attention identity, or a
 knowledge entry and revision, or a notice key and occurrence. Every read
 re-derives the exact pending action, proposal or notice from durable state,
 and every settle goes through the Runtime's exact-action APIs with the
-verified caller as the decider. Dismissing a
+verified caller as the decider. Recovering a recovery item reconciles its call
+through the tool's reconciler, or records the outcome a person gives for a call
+with no effect record, and continues its session. Dismissing a
 recovery item abandons its session (``CayuApp.abandon_session``), and
 dismissing an approval or question closes its session
 (``CayuApp.close_session``), recording the person and reason either way.
@@ -17,7 +19,7 @@ import base64
 import binascii
 import hashlib
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
@@ -28,20 +30,30 @@ from pydantic import ValidationError
 from cayu._application_provider_registry import ProviderNotRegistered
 from cayu._event_schema import private_event_linkage_value
 from cayu.approvals.actors import (
+    RESOLUTION_DECISION_DIGEST_FIELD,
     ResolutionActor,
     ResolutionActorSource,
     resolution_actor_payload,
+    resolution_decision_digest,
 )
 from cayu.approvals.review import HumanReviewDenied
 from cayu.approvals.revisions import approval_revision_metadata
-from cayu.approvals.tools import ToolApprovalDecision, ToolApprovalRequest
+from cayu.approvals.tools import (
+    ToolApprovalDecision,
+    ToolApprovalRecoveryOutcome,
+    ToolApprovalRecoveryRequest,
+    ToolApprovalRequest,
+)
 from cayu.approvals.user_input import (
     USER_INPUT_DECISION_REASON_KEY,
+    UserInputRecoveryRequest,
     UserInputResponse,
+    pending_user_input_from_checkpoint,
+    user_input_answer_request_digest,
     user_input_lifecycle_authority_from_checkpoint,
     user_input_resolution_request_digest,
 )
-from cayu.events import EventType
+from cayu.events import Event, EventType
 from cayu.execution_profiles import (
     ExecutionProfileAdoptionIntent,
     ExecutionProfileComponentClass,
@@ -62,6 +74,7 @@ from cayu.runtime._session_abandonment import (
     abandoned_session_from_checkpoint,
     stranded_approval_denial,
 )
+from cayu.runtime._tool_effect_state import ToolEffectRecord, ToolEffectStateOwner
 from cayu.runtime.execution_profiles import (
     ExecutionProfileMismatchError,
     ExecutionProfileRunSettingsMismatch,
@@ -72,6 +85,11 @@ from cayu.runtime.human_attention import (
     HumanAttentionRequest,
     manual_recovery_settlement,
     observe_human_attention,
+)
+from cayu.runtime.tool_effects import (
+    ToolEffectConflict,
+    ToolEffectReceipt,
+    ToolEffectReconciliationRequest,
 )
 from cayu.server._artifact_query import read_titles
 from cayu.server._inbox_access import PENDING_KINDS, InboxAccessGate, has_full_access
@@ -97,6 +115,7 @@ from cayu.server.inbox import (
     InboxKnowledgeEntry,
     InboxPage,
     InboxProfileAdoption,
+    InboxRecovery,
     InboxSettledDecision,
     InboxSettlement,
     InboxSettleRequest,
@@ -112,7 +131,12 @@ from cayu.sessions._inbox_item_ids import (
     inbox_notice_item_id,
     inbox_session_item_id,
 )
-from cayu.sessions._pending_approval_reader import approval_resolution_intent_from_checkpoint
+from cayu.sessions._pending_approval_reader import (
+    approval_resolution_intent_from_checkpoint,
+    pending_approval_from_checkpoint,
+)
+from cayu.sessions._pending_tool_round_reader import pending_tool_round_from_checkpoint
+from cayu.sessions._staged_tool_terminal_reader import staged_terminal_events
 from cayu.sessions._terminal_evidence import _INTERRUPTION_TYPE_USER_INPUT_REQUIRED
 from cayu.sessions.checkpoints import CheckpointCompatibilityError
 from cayu.sessions.event_queries import EventOrder, EventQuery
@@ -121,12 +145,23 @@ from cayu.sessions.pending_action_contracts import (
     PendingActionQuery,
     PendingActionRecord,
     PendingActionResultTooLarge,
+    PendingActionSession,
     human_attention_id,
 )
-from cayu.sessions.pending_actions import manual_recovery_action_id, manual_recovery_identity
+from cayu.sessions.pending_actions import (
+    manual_recovery_action_id,
+    manual_recovery_identity,
+    pending_action_evidence_round_from_checkpoint,
+)
 from cayu.sessions.queries import decode_session_cursor
-from cayu.sessions.records import EventRecord, PendingActionKind, Session, SessionStatusConflict
+from cayu.sessions.records import (
+    EventRecord,
+    PendingActionKind,
+    Session,
+    SessionStatusConflict,
+)
 from cayu.storage._knowledge_rejection import DROP_OPERATION_ANNOTATION, REJECTION_METADATA_KEY
+from cayu.tools.rounds import ToolRoundRecoveryRequest
 
 if TYPE_CHECKING:
     from fastapi.params import Depends
@@ -201,6 +236,33 @@ class _KnowledgeLocator:
 class _NoticeLocator:
     key: str
     occurrence: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ClaimedQuestion:
+    """The answer a call's question already received, as its claim binds it."""
+
+    # The claimed answer's digest, which a rebuilt answer must equal; ``None`` when
+    # the claim doesn't decode, so nothing can be rebuilt.
+    digest: str | None = None
+    # The fields of that answer, when its round's result reads it back.
+    answer: dict[str, Any] | None = None
+    # Who answered and why, from each resume naming the question: what a person
+    # restating an answer the round can't read back is checked against.
+    attributions: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _RecoveryRoute:
+    """How a recovery item's call is recovered: with no effect record, by the
+    person's outcome; with one, through its matching registered reconciler."""
+
+    offer: InboxRecovery
+    record: ToolEffectRecord | None = None
+    # The registered reconciler's detached spec, for a call with an effect record.
+    spec: dict[str, Any] | None = None
+    # The answer the call's question already received, for a call in its round.
+    question: _ClaimedQuestion | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -482,6 +544,13 @@ _QUESTION_PROFILE_CHANGED = (
 )
 
 
+_RECOVERY_PROFILE_CHANGED = (
+    "This call was made before the application changed ({changes}), and a recovery "
+    "can't continue under the update. Recover it from a server running the configuration "
+    "it was made under, or dismiss it, which ends the session."
+)
+
+
 def _refused_settlement(
     kind: str, exc: HTTPException, body: InboxSettleRequest
 ) -> tuple[InboxConflictCode, str]:
@@ -491,6 +560,7 @@ def _refused_settlement(
     to be settled again with ``profile_adoption``. A refused adoption, or one
     already requested, stays a plain conflict. A question adopts a
     change to Cayu alone by itself and no other, and a session whose provider this server doesn't have can't continue here.
+    A recovery adopts no change either.
     """
 
     cause = exc.__cause__
@@ -502,14 +572,27 @@ def _refused_settlement(
         ExecutionProfileRunSettingsMismatch,
     ):
         return "conflict", str(exc.detail)
-    if kind == "question":
+    if kind in ("question", "recovery"):
         changes = ", ".join(component.value for component in cause.changed_component_classes)
-        return "not_settleable", _QUESTION_PROFILE_CHANGED.format(changes=changes)
+        template = _QUESTION_PROFILE_CHANGED if kind == "question" else _RECOVERY_PROFILE_CHANGED
+        return "not_settleable", template.format(changes=changes)
     if body.profile_adoption is None and not _NOT_ADOPTABLE.intersection(
         cause.changed_component_classes
     ):
         return "profile_changed", str(exc.detail)
     return "conflict", str(exc.detail)
+
+
+def _require_review_recipient(body: InboxSettleRequest, auth_context: AuthContext | None) -> None:
+    review = body.review_reference
+    if review is not None and (
+        auth_context is None
+        or review.context.recipient != auth_context.subject
+        or review.context.tenant != auth_context.tenant
+    ):
+        raise HTTPException(
+            status_code=403, detail="Human-review recipient does not match authentication."
+        )
 
 
 def _state_conflict(state: InboxItemState) -> HTTPException:
@@ -767,6 +850,7 @@ def inbox_operations(
         kind: InboxItemKind,
         action: PendingActionRecord,
         titles: dict[str, str | None] | None = None,
+        recovery: InboxRecovery | None = None,
     ) -> InboxItem:
         assert action.attention_id is not None
         projected = _serialize_pending_action(cayu_app, action)
@@ -796,9 +880,234 @@ def inbox_operations(
             else None,
             question=projected["question"],
             options=projected["options"],
-            decisions=inbox_decisions(kind, action.session.execution_deadline),
+            decisions=(
+                ["dismiss"]
+                if kind == "recovery" and recovery is None
+                else inbox_decisions(kind, action.session.execution_deadline)
+            ),
+            recovery=recovery,
             execution_deadline=action.session.execution_deadline,
         )
+
+    async def listed_item(
+        kind: InboxItemKind,
+        action: PendingActionRecord,
+        titles: dict[str, str | None] | None = None,
+    ) -> InboxItem:
+        """A pending item; a recovery item says whether and how it can be recovered."""
+
+        recovery = None
+        if kind == "recovery" and action.round_id is not None and action.tool_call_id is not None:
+            try:
+                # The listed identity, so a page never loads its sessions one by one.
+                route = await recovery_route(
+                    action.session,
+                    action.round_id,
+                    action.tool_call_id,
+                    input_id=action.input_id,
+                )
+            except (RuntimeError, ValueError):
+                # A record or checkpoint that doesn't decode leaves the item to dismiss;
+                # it never fails the listing.
+                route = None
+            recovery = None if route is None else route.offer
+        return pending_item(kind, action, titles, recovery)
+
+    def retains_paused_round(checkpoint: dict[str, Any] | None) -> bool:
+        """Whether the checkpoint keeps a paused round recovery can continue: one that
+        recorded its invocation's step bound, as manual recovery requires."""
+
+        try:
+            for read in (
+                pending_tool_round_from_checkpoint,
+                pending_approval_from_checkpoint,
+                pending_user_input_from_checkpoint,
+            ):
+                pending = read(checkpoint)
+                if pending is not None:
+                    return pending.max_steps is not None or pending.max_steps_unbounded is True
+        except (RuntimeError, TypeError, ValueError):
+            return False
+        return False
+
+    async def recovery_route(
+        session: Session | PendingActionSession,
+        round_id: str,
+        tool_call_id: str,
+        *,
+        input_id: str | None = None,
+    ) -> _RecoveryRoute | None:
+        """How the call can be recovered, or ``None`` when it can only be dismissed.
+
+        A call with no effect record (a lost terminal write, a crashed approval or
+        question round) takes the person's outcome. An external call takes evidence
+        only when the tool's reconciler is registered here with the fingerprint the
+        call was dispatched under; a person's word alone never settles it. A call in
+        an answered question's round carries that answer: read back from the round,
+        or, for an external call, restated by the person and checked against who
+        answered it.
+        """
+
+        try:
+            record = await ToolEffectStateOwner(session_store).resolve_call(
+                session, tool_round_id=round_id, tool_call_id=tool_call_id
+            )
+        except ToolEffectConflict:
+            return None
+
+        async def checkpoint() -> dict[str, Any] | None:
+            try:
+                return await session_store.load_checkpoint(session.id)
+            except (RuntimeError, TypeError, ValueError):
+                return None
+
+        if record is None:
+            # Manual recovery continues the paused round the checkpoint keeps; a session
+            # that failed without one can only be dismissed.
+            loaded = await checkpoint()
+            if not retains_paused_round(loaded):
+                return None
+            question = (
+                None if input_id is None else await answered_question(session, loaded, input_id)
+            )
+            if question is not None and question.answer is None:
+                return None
+            return _RecoveryRoute(
+                InboxRecovery(
+                    evidence="outcome", answer_required=input_id is not None and question is None
+                ),
+                question=question,
+            )
+        agent = cayu_app._agents.get(record.intent.agent_name)
+        tool = None if agent is None else agent.tools.get(record.intent.tool_name)
+        reconciler = None if tool is None else tool.effect_reconciler
+        if reconciler is None or reconciler.fingerprint != record.intent.reconciler_fingerprint:
+            return None
+        pause_id = record.intent.pause_id
+        question = (
+            None
+            if pause_id is None
+            else await answered_question(session, await checkpoint(), pause_id)
+        )
+        if question is not None and question.answer is None and not question.attributions:
+            return None
+        spec = reconciler.material()
+        return _RecoveryRoute(
+            InboxRecovery(
+                evidence="lookup" if spec["supports_lookup"] else "structured",
+                evidence_schema=spec["result_schema"],
+                answer_required=pause_id is not None
+                and (question is None or question.answer is None),
+            ),
+            record,
+            spec,
+            question,
+        )
+
+    async def answered_question(
+        session: Session | PendingActionSession,
+        checkpoint: dict[str, Any] | None,
+        input_id: str,
+    ) -> _ClaimedQuestion | None:
+        """The answer the round's question already received, or ``None`` before one.
+
+        It is read back from the question's call result and the resume naming who
+        answered and why, so the person recovering a crashed call needn't repeat
+        someone else's. A claim that doesn't decode, or names another question,
+        has no answer to read back or restate.
+        """
+
+        try:
+            _pending, intent = user_input_lifecycle_authority_from_checkpoint(checkpoint)
+        except (RuntimeError, TypeError, ValueError):
+            return _ClaimedQuestion()
+        if intent is None:
+            return None
+        if intent.input_id != input_id:
+            return _ClaimedQuestion(digest=intent.answer_request_digest)
+        try:
+            pending_round = pending_action_evidence_round_from_checkpoint(checkpoint)
+            records = await session_store.query_events(
+                EventQuery(
+                    session_id=session.id,
+                    event_types=(EventType.TOOL_CALL_COMPLETED, EventType.SESSION_RESUMED),
+                    model_step_id=intent.model_step_id,
+                )
+            )
+        except (RuntimeError, TypeError, ValueError):
+            return _ClaimedQuestion(digest=intent.answer_request_digest)
+        answered = [
+            *(record.event for record in records),
+            *(() if pending_round is None else staged_terminal_events(pending_round)),
+        ]
+        # The answer's own resume names who answered and why; a later recovery's
+        # resume names the recoverer, which the claim's digest tells apart.
+        attributions = tuple(
+            {
+                "resolved_by": event.payload.get("resolved_by"),
+                "reason": event.payload.get("reason"),
+            }
+            for event in answered
+            if event.type is EventType.SESSION_RESUMED and event.payload.get("input_id") == input_id
+        )
+        question = _ClaimedQuestion(digest=intent.answer_request_digest, attributions=attributions)
+        result = next(
+            (
+                event.payload.get("result")
+                for event in answered
+                if event.type is EventType.TOOL_CALL_COMPLETED
+                and event.payload.get("tool_call_id") == intent.tool_call_id
+                and event.payload.get("input_id") == input_id
+            ),
+            None,
+        )
+        if not isinstance(result, dict):
+            return question
+        answer = claimed_answer(
+            session,
+            question,
+            input_id,
+            answer=result.get("content"),
+            structured=result.get("structured"),
+            artifacts=result.get("artifacts") or [],
+        )
+        # An answer read back that rebuilds under none of its attributions (a reviewed
+        # one, or one whose reason was withheld) can't be restated either.
+        return replace(question, answer=answer, attributions=() if answer is None else attributions)
+
+    def claimed_answer(
+        session: Session | PendingActionSession,
+        question: _ClaimedQuestion,
+        input_id: str,
+        *,
+        answer: Any,
+        structured: Any = None,
+        artifacts: list[Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """The answer's fields under whichever of its attributions the claim binds,
+        or ``None`` when none rebuilds the claimed answer exactly."""
+
+        for attribution in question.attributions:
+            reason = attribution["reason"]
+            fields = {
+                "session_id": cayu_app.project_session_id_for_exposure(session.id),
+                "input_id": input_id,
+                "answer": answer,
+                "structured": structured,
+                "artifacts": artifacts or [],
+                "metadata": {} if reason is None else {USER_INPUT_DECISION_REASON_KEY: reason},
+                "resolved_by": attribution["resolved_by"],
+            }
+            try:
+                # The claim binds the private session id, which recovery resolves to.
+                digest = user_input_answer_request_digest(
+                    UserInputResponse.model_validate({**fields, "session_id": session.id})
+                )
+            except ValueError:
+                continue
+            if digest == question.digest:
+                return fields
+        return None
 
     # ── Approvals, questions and recovery items ──────────────────────────────
 
@@ -889,8 +1198,11 @@ def inbox_operations(
                 )
         return None
 
-    async def claimed_settlement(item: _SessionItem) -> InboxSettlement | None:
-        """The durable decision event and its attribution, including recovered sibling calls."""
+    async def claimed_record(
+        item: _SessionItem,
+    ) -> tuple[EventRecord, InboxSettledDecision] | None:
+        """The durable decision event and the decision it records, including recovered
+        sibling calls."""
 
         reference = item.reference
         after = reference.source_sequence
@@ -925,7 +1237,6 @@ def inbox_operations(
             )
             for record in records:
                 payload = record.event.payload
-                attribution = payload
                 decision: InboxSettledDecision | None = None
                 if record.event.type is EventType.SESSION_FAILED:
                     if (
@@ -934,8 +1245,6 @@ def inbox_operations(
                         else _abandons_call(payload, reference)
                     ):
                         decision = "dismiss"
-                        metadata = payload.get("metadata")
-                        attribution = metadata if isinstance(metadata, dict) else {}
                 elif item.kind == "approval" and payload.get("approval_id") == reference.action_id:
                     if payload.get("expired") is True:
                         decision = "expire"
@@ -953,20 +1262,31 @@ def inbox_operations(
                 ):
                     decision = _RESOLVED_DECISIONS[item.kind]
                 if decision is not None:
-                    return InboxSettlement(
-                        decision=decision,
-                        decided_by=_decider(cayu_app.redact_json(attribution.get("resolved_by"))),
-                        decided_at=record.event.timestamp,
-                        reason=cayu_app.redact_json(attribution.get("reason"))
-                        if type(attribution.get("reason")) is str
-                        else None,
-                    )
+                    return record, decision
             if len(records) < _CLAIM_SCAN_PAGE:
                 break
             after = records[-1].sequence
-        else:
-            return None
-        return await failed_round_dismissal(item) if item.kind == "recovery" else None
+        return None
+
+    async def claimed_settlement(item: _SessionItem) -> InboxSettlement | None:
+        """The durable decision and its attribution, or a failed session's dismissal."""
+
+        claimed = await claimed_record(item)
+        if claimed is None:
+            return await failed_round_dismissal(item) if item.kind == "recovery" else None
+        record, decision = claimed
+        attribution = record.event.payload
+        if record.event.type is EventType.SESSION_FAILED:
+            metadata = attribution.get("metadata")
+            attribution = metadata if isinstance(metadata, dict) else {}
+        return InboxSettlement(
+            decision=decision,
+            decided_by=_decider(cayu_app.redact_json(attribution.get("resolved_by"))),
+            decided_at=record.event.timestamp,
+            reason=cayu_app.redact_json(attribution.get("reason"))
+            if type(attribution.get("reason")) is str
+            else None,
+        )
 
     async def failed_round_dismissal(item: _SessionItem) -> InboxSettlement | None:
         """The dismissal of a call whose session had already failed when it was abandoned.
@@ -997,7 +1317,7 @@ def inbox_operations(
     async def session_item_state(item: _SessionItem) -> InboxItemState:
         if item.pending is not None:
             titles = await session_titles([item.pending])
-            return _pending_state(pending_item(item.kind, item.pending, titles))
+            return _pending_state(await listed_item(item.kind, item.pending, titles))
         public_session_id = cayu_app.project_session_id_for_exposure(item.session.id)
         locator = _SessionLocator(
             item.kind,
@@ -1169,6 +1489,8 @@ def inbox_operations(
                 detail=f"A {item.kind} accepts {' or '.join(INBOX_DECISIONS[item.kind])}.",
             )
         if item.kind == "recovery":
+            if body.decision == "recover":
+                return await recover_recovery_item(item, body, auth_context)
             return await dismiss_recovery_item(item, body, auth_context)
         if item.kind == "approval" and (
             item.reference.round_id is None or item.reference.tool_call_id is None
@@ -1178,14 +1500,7 @@ def inbox_operations(
                 "This approval has no durable round identity. Open it in the Developer dashboard.",
                 await session_item_state(item),
             )
-        if body.review_reference is not None and (
-            auth_context is None
-            or body.review_reference.context.recipient != auth_context.subject
-            or body.review_reference.context.tenant != auth_context.tenant
-        ):
-            raise HTTPException(
-                status_code=403, detail="Human-review recipient does not match authentication."
-            )
+        _require_review_recipient(body, auth_context)
         try:
             await cayu_app.require_human_review_resolution_authority(
                 item.session.id, body.review_reference
@@ -1250,6 +1565,454 @@ def inbox_operations(
             raise _state_conflict(settled)
         return InboxSettleResponse(replayed=False, item=settled)
 
+    async def recover_recovery_item(
+        item: _SessionItem, body: InboxSettleRequest, auth_context: AuthContext | None
+    ) -> InboxSettleResponse:
+        """Recover a recovery item's call with the evidence its ``recovery`` names.
+
+        An external call goes to ``CayuApp.reconcile_tool_effect``: a lookup, or the
+        person's ``structured`` pointer as an operator receipt the tool's reconciler
+        checks. Its id and time come from the item, the person and the pointer, so a
+        retry is the same request. A call with no effect record takes the person's
+        outcome through ``CayuApp.recover_tool_round``. Either way the person and
+        reason are recorded on the call's terminal event and the session continues.
+        """
+
+        assert body.reason is not None
+        actor = _inbox_actor(auth_context)
+        _require_review_recipient(body, auth_context)
+        if item.pending is None:
+            return await settled_recovery(item, actor, body.reason)
+        reference = item.reference
+        route = (
+            None
+            if reference.round_id is None or reference.tool_call_id is None
+            else await recovery_route(
+                item.session,
+                reference.round_id,
+                reference.tool_call_id,
+                input_id=item.pending.input_id,
+            )
+        )
+        if route is None:
+            raise _conflict(
+                "not_settleable",
+                "This call can't be recovered here: it is an external call whose tool has no "
+                "reconciler registered for it, or its session kept no paused round to "
+                "continue. Dismiss it, or register a reconciler for later calls.",
+                await session_item_state(item),
+            )
+        if route.offer.answer_required and body.answer is None:
+            raise _conflict(
+                "not_settleable",
+                "This call was in a question's round: send the question's answer with it.",
+                await session_item_state(item),
+            )
+        loop_policies = await continuation_loop_policies(item.session.id)
+        stream = (
+            manual_recovery(item, route, body, actor, loop_policies)
+            if route.record is None
+            else cayu_app.reconcile_tool_effect(
+                reconciliation_request(item, route, body, actor, loop_policies)
+            )
+        )
+        ended: list[Event] = []
+        started = False
+        # A check that couldn't finish in a paused round interrupts the session
+        # instead of raising: the interruption after the check started is its outcome.
+        interrupted: list[Event] = []
+
+        def until(event: Event) -> bool:
+            nonlocal started
+            if event.type in (
+                EventType.TOOL_EFFECT_RECONCILIATION_OBSERVED,
+                EventType.TOOL_EFFECT_RECONCILIATION_CONFLICT,
+            ):
+                ended.append(event)
+            elif event.type is EventType.TOOL_EFFECT_RECONCILIATION_STARTED:
+                started = True
+            elif event.type is EventType.SESSION_INTERRUPTED and started:
+                interrupted.append(event)
+            # The call's terminal event is the durable claim naming the person.
+            return event.type in (
+                EventType.TOOL_CALL_COMPLETED,
+                EventType.TOOL_CALL_FAILED,
+            ) and (
+                event.payload.get("effect_reconciled") is True
+                or event.payload.get("manual_recovery") is True
+            )
+
+        failure: list[Exception] = []
+
+        async def watched() -> AsyncIterator[Event]:
+            try:
+                async for event in stream:
+                    yield event
+            except Exception as exc:
+                failure.append(exc)
+                raise
+
+        try:
+            await _accepted_detached_mutation(
+                watched(),
+                cayu_app=cayu_app,
+                session_id=item.session.id,
+                until=until,
+                conflict_error_types=(RuntimeError, TimeoutError, ValueError, HumanReviewDenied),
+            )
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            failure.append(exc)
+        state = await session_item_state(replace(item, pending=None))
+        if state.settlement is not None:
+            return await settled_recovery(item, actor, body.reason, state, replayed=False)
+        # A check that leaves the call unknown interrupts the session again, which
+        # raises the same attention under a new item id; the refusal names that item.
+        current = await pending_attention(item)
+        if current is None:
+            if failure:
+                # Another recovery of this call holds the session; its outcome is the item's.
+                raise _conflict(
+                    "conflict",
+                    "Another recovery of this call is running. Read the item again for its "
+                    "outcome.",
+                    state,
+                )
+            raise _state_conflict(state)
+        code, message = recovery_refusal(ended, interrupted, failure, body)
+        raise _conflict(code, message, current)
+
+    async def pending_attention(item: _SessionItem) -> InboxItemState | None:
+        """The item now pending for the same attention, whichever pause raised it."""
+
+        try:
+            page = await session_store.query_pending_actions(
+                PendingActionQuery(session_id=item.session.id, limit=_PENDING_SCAN_LIMIT)
+            )
+        except (CheckpointCompatibilityError, PendingActionResultTooLarge):
+            return None
+        for action in page.actions:
+            if (
+                action.attention_id == item.reference.attention_id
+                and PENDING_KINDS.get(action.kind) == item.kind
+            ):
+                titles = await session_titles([action])
+                return _pending_state(await listed_item(item.kind, action, titles))
+        return None
+
+    def manual_recovery(
+        item: _SessionItem,
+        route: _RecoveryRoute,
+        body: InboxSettleRequest,
+        actor: ResolutionActor | None,
+        loop_policies: tuple[LoopPolicy, ...],
+    ) -> AsyncIterator[Event]:
+        """The person's outcome for a call with no effect record, through the entrance
+        its pause names: the question's, the approval's or the tool round's."""
+
+        if body.outcome is None or body.message is None:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "This call has no effect record: say what happened with outcome and "
+                    "message (and optionally structured)."
+                ),
+            )
+        if body.answer is not None and not route.offer.answer_required:
+            raise HTTPException(
+                status_code=422,
+                detail="answer applies only to an item whose recovery.answer_required is true.",
+            )
+        action = item.pending
+        assert action is not None
+        assert action.round_id is not None and action.tool_call_id is not None
+        fields: dict[str, Any] = {
+            "session_id": cayu_app.project_session_id_for_exposure(action.session.id),
+            "task_worker_id": body.task_worker_id,
+            "task_handoff_id": body.task_handoff_id,
+            "tool_call_id": action.tool_call_id,
+            "outcome": ToolApprovalRecoveryOutcome(body.outcome),
+            "message": body.message,
+            "structured": body.structured,
+            "reason": body.reason,
+            "resolved_by": actor,
+            "loop_policies": loop_policies,
+        }
+        if action.input_id is not None:
+            # The answer the round resumed with keeps its own identity; the person and
+            # reason recovering the call are this request's.
+            answered = None if route.question is None else route.question.answer
+            accepted = (
+                None
+                if answered is None
+                else UserInputResponse.model_validate({**answered, "loop_policies": loop_policies})
+            )
+            answer = body.answer if accepted is None else accepted.answer
+            assert answer is not None
+            return cayu_app.recover_user_input(
+                UserInputRecoveryRequest(
+                    review_reference=body.review_reference,
+                    accepted_answer=accepted,
+                    input_id=action.input_id,
+                    answer=answer,
+                    **fields,
+                )
+            )
+        if action.approval_id is not None:
+            return cayu_app.recover_tool_approval(
+                ToolApprovalRecoveryRequest(
+                    review_reference=body.review_reference,
+                    approval_id=action.approval_id,
+                    tool_round_id=action.round_id,
+                    **fields,
+                )
+            )
+        if body.review_reference is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="review_reference applies to a call in an approval's or question's round.",
+            )
+        return cayu_app.recover_tool_round(
+            ToolRoundRecoveryRequest(round_id=action.round_id, **fields)
+        )
+
+    def recovery_answer(
+        item: _SessionItem,
+        route: _RecoveryRoute,
+        body: InboxSettleRequest,
+        actor: ResolutionActor | None,
+    ) -> dict[str, Any] | None:
+        """The answer an external call in a question's round resumes the round with.
+
+        One the round reads back is taken as it is. One it can't is the person's
+        restatement under its original answerer's identity and reason, which the
+        claim binds; the recoverer's own are the reconciliation's. An unanswered
+        question takes the person's answer as theirs.
+        """
+
+        assert route.record is not None
+        pause_id = route.record.intent.pause_id
+        question = route.question
+        if pause_id is None or body.answer is None:
+            return None if question is None else question.answer
+        if question is None:
+            return {
+                "review_reference": body.review_reference,
+                "session_id": cayu_app.project_session_id_for_exposure(item.session.id),
+                "input_id": pause_id,
+                "answer": body.answer,
+                "metadata": {USER_INPUT_DECISION_REASON_KEY: body.reason},
+                "resolved_by": actor,
+            }
+        answer = claimed_answer(item.session, question, pause_id, answer=body.answer)
+        if answer is None:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "answer isn't the answer this question already received: send exactly "
+                    "that answer. One given with a review, structured data, artifacts or other "
+                    "metadata, or whose reason the audit withheld, can't be restated, so its "
+                    "call can only be dismissed."
+                ),
+            )
+        return answer
+
+    def reconciliation_request(
+        item: _SessionItem,
+        route: _RecoveryRoute,
+        body: InboxSettleRequest,
+        actor: ResolutionActor | None,
+        loop_policies: tuple[LoopPolicy, ...],
+    ) -> ToolEffectReconciliationRequest:
+        """The reconciliation for an external call, from private authority.
+
+        The person's evidence is a pointer: the server fills the receipt's identity,
+        schema and outcome, and the reconciler's own answer is the call's result.
+        """
+
+        assert route.record is not None and route.spec is not None
+        assert item.pending is not None and body.reason is not None
+        intent = route.record.intent
+        spec = route.spec
+        if body.outcome is not None:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "This call is checked by its tool's reconciler: send structured naming "
+                    "the effect, not outcome and message. The call's result is the "
+                    "reconciler's answer."
+                ),
+            )
+        if body.structured is None and not spec["supports_lookup"]:
+            raise HTTPException(
+                status_code=422,
+                detail="This call's reconciler can't look it up: send structured naming the effect.",
+            )
+        if body.structured is not None:
+            from jsonschema import Draft202012Validator
+
+            error = next(
+                iter(Draft202012Validator(spec["result_schema"]).iter_errors(body.structured)),
+                None,
+            )
+            if error is not None:
+                # Name where it failed and what the schema wanted, never the value.
+                where = "/".join(str(part) for part in error.absolute_path) or "the object"
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"structured doesn't match this call's evidence schema at {where} "
+                        f"({error.validator}); see the item's recovery.evidence_schema."
+                    ),
+                )
+        if body.answer is not None and not route.offer.answer_required:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "answer applies only to an item whose recovery.answer_required is true: "
+                    "a call in a question's round whose answer isn't on record."
+                ),
+            )
+        public_session_id = cayu_app.project_session_id_for_exposure(item.session.id)
+        answer = recovery_answer(item, route, body, actor)
+        receipt = None
+        if body.structured is not None:
+            decider = resolution_actor_payload(actor)
+            receipt = ToolEffectReceipt(
+                receipt_id="inbox-"
+                + hashlib.sha256(
+                    json.dumps(
+                        [item.reference.attention_id, decider, body.structured],
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode()
+                ).hexdigest()[:48],
+                receipt_schema=spec["receipt_schema"],
+                receipt_schema_version=spec["receipt_schema_version"],
+                tool_call_id=intent.tool_call_id,
+                idempotency_key=intent.idempotency_key,
+                tool_name=intent.tool_name,
+                outcome="completed",
+                message=json.dumps(body.structured, sort_keys=True, separators=(",", ":")),
+                structured=body.structured,
+                # The recovery item's own time, so a retried submission is the same receipt.
+                observed_at=item.pending.event.event.timestamp,
+                source="operator",
+            )
+        return ToolEffectReconciliationRequest(
+            review_reference=body.review_reference,
+            session_id=public_session_id,
+            session_instance_id=intent.session_instance_id,
+            tool_round_id=intent.tool_round_id,
+            tool_call_id=intent.tool_call_id,
+            tool_name=intent.tool_name,
+            idempotency_key=intent.idempotency_key,
+            expected_run_epoch=item.session.run_epoch,
+            expected_revision=route.record.revision,
+            receipt=receipt,
+            lookup=receipt is None,
+            task_worker_id=body.task_worker_id,
+            task_handoff_id=body.task_handoff_id,
+            resolved_by=actor,
+            reason=body.reason,
+            loop_policies=loop_policies,
+            user_input_response=None
+            if answer is None
+            else UserInputResponse.model_validate(
+                {
+                    **answer,
+                    "task_worker_id": body.task_worker_id,
+                    "task_handoff_id": body.task_handoff_id,
+                    "loop_policies": loop_policies,
+                }
+            ),
+        )
+
+    def recovery_refusal(
+        ended: list[Event],
+        interrupted: list[Event],
+        failure: list[Exception],
+        body: InboxSettleRequest,
+    ) -> tuple[InboxConflictCode, str]:
+        """Why a recovery left the item pending, without echoing the person's evidence."""
+
+        if ended:
+            result = ended[-1].payload.get("result")
+            outcome = result.get("outcome") if isinstance(result, dict) else None
+            if ended[-1].type is EventType.TOOL_EFFECT_RECONCILIATION_CONFLICT:
+                return (
+                    "evidence_rejected",
+                    (
+                        "The tool's reconciler found what the external system holds "
+                        "conflicts with this call."
+                        if body.structured is None
+                        else "The tool's reconciler found the evidence doesn't match this call."
+                    )
+                    + " The call's outcome is still unknown and the item waits again.",
+                )
+            return (
+                "outcome_still_unknown",
+                f"The tool's reconciler couldn't tell what the call did ({outcome}). The "
+                "item waits again: check again later, or send structured naming the effect.",
+            )
+        if interrupted:
+            error = interrupted[-1].payload.get("error")
+            # As below: a lookup names what it couldn't read, a pointer check its kind.
+            what = (
+                cayu_app.redact_json(error)
+                if body.structured is None and isinstance(error, str)
+                else interrupted[-1].payload.get("error_type", "an interruption")
+            )
+            return (
+                "outcome_still_unknown",
+                f"The tool's reconciler couldn't finish: {what.rstrip('.')}. The item waits again.",
+            )
+        if failure:
+            exc = failure[-1]
+            if any(isinstance(error, HumanReviewDenied) for error in failure):
+                return (
+                    "not_settleable",
+                    "The application's human-review policy must authorize recovering this "
+                    "call: send the review_reference of a review issued to you.",
+                )
+            if isinstance(exc, HTTPException):
+                return _refused_settlement("recovery", exc, body)
+            # A lookup's own failure names what it couldn't read; a check of the person's
+            # pointer is named only by its kind, so the pointer is never echoed.
+            what = cayu_app.redact_json(str(exc)) if body.structured is None else type(exc).__name__
+            return (
+                "outcome_still_unknown",
+                f"The tool's reconciler couldn't finish: {what} The item waits again.",
+            )
+        return "conflict", "The recovery wasn't recorded. The item stays pending."
+
+    async def settled_recovery(
+        item: _SessionItem,
+        actor: ResolutionActor | None,
+        reason: str,
+        state: InboxItemState | None = None,
+        *,
+        replayed: bool = True,
+    ) -> InboxSettleResponse:
+        """Answer a recover once the item is settled: this person's recovery with this
+        reason replays, and anything else is refused with who settled it.
+
+        The call's terminal event records the decision as a private digest, since the
+        secret-scope policy can withhold the reason from the public settlement.
+        """
+
+        if state is None:
+            state = await session_item_state(item)
+        settled = state.settlement
+        if settled is not None and settled.decision == "recover":
+            claimed = await claimed_record(item)
+            if claimed is not None and claimed[0].event.payload.get(
+                RESOLUTION_DECISION_DIGEST_FIELD
+            ) == resolution_decision_digest(actor, reason):
+                return InboxSettleResponse(replayed=replayed, item=state)
+        raise _state_conflict(state)
+
     async def dismiss_recovery_item(
         item: _SessionItem, body: InboxSettleRequest, auth_context: AuthContext | None
     ) -> InboxSettleResponse:
@@ -1313,7 +2076,7 @@ def inbox_operations(
                 "not_settleable",
                 "This recovery item's session can't be abandoned now"
                 + (f": {refusal}" if refusal else ".")
-                + " Recover it in the Developer dashboard with the evidence of what happened.",
+                + " Recover it with the evidence of what happened.",
                 state if current is None else await session_item_state(current),
             )
         # Repeating the same person's dismissal with the same reason replays it.
@@ -1636,7 +2399,7 @@ def inbox_operations(
                 )
                 titles = await session_titles(permitted.actions)
                 items = [
-                    pending_item(kind, action, titles)
+                    await listed_item(kind, action, titles)
                     for action in permitted.actions
                     if (kind := _listed_kind(action)) is not None
                 ]
@@ -1670,7 +2433,7 @@ def inbox_operations(
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         titles = await session_titles(page.actions)
         items = [
-            pending_item(kind, action, titles)
+            await listed_item(kind, action, titles)
             for action in page.actions
             if (kind := _listed_kind(action)) is not None
         ]

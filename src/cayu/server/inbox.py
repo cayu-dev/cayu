@@ -25,7 +25,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cayu._validation import require_durable_clean_nonblank, require_durable_nonblank
+from cayu._validation import (
+    canonical_bounded_durable_json_bytes,
+    copy_durable_json_object,
+    require_durable_clean_nonblank,
+    require_durable_nonblank,
+)
 from cayu.approvals.actors import ResolutionActorSource
 from cayu.approvals.review import HumanReviewReference
 from cayu.approvals.revisions import ApprovalRevision
@@ -39,7 +44,9 @@ from cayu.notices import NoticeSeverity
 from cayu.server.auth import AuthContext
 
 InboxItemKind = Literal["approval", "question", "recovery", "knowledge", "notice"]
-InboxDecision = Literal["approve", "deny", "answer", "dismiss", "keep", "drop", "acknowledge"]
+InboxDecision = Literal[
+    "approve", "deny", "answer", "recover", "dismiss", "keep", "drop", "acknowledge"
+]
 # ``resolve``: the application resolved a notice before anyone acknowledged it.
 InboxSettledDecision = Literal[
     "approve",
@@ -58,6 +65,9 @@ InboxItemStatus = Literal["pending", "settled", "superseded", "unavailable"]
 # the decision did not adopt the current execution profile; settle it again with
 # ``profile_adoption``. A question can't adopt a change: it answers
 # ``not_settleable``, as does a session whose provider this server doesn't have.
+# ``evidence_rejected`` and ``outcome_still_unknown``: a recovery's reconciler found
+# the evidence doesn't match the call, or couldn't tell what happened; the item
+# stays pending.
 InboxConflictCode = Literal[
     "already_settled",
     "superseded",
@@ -66,6 +76,8 @@ InboxConflictCode = Literal[
     "not_settleable",
     "conflict",
     "profile_changed",
+    "evidence_rejected",
+    "outcome_still_unknown",
 ]
 InboxIssueCode = Literal[
     "source_too_large",
@@ -77,19 +89,26 @@ InboxIssueCode = Literal[
 
 INBOX_REASON_MAX_CHARS = 4096
 INBOX_ANSWER_MAX_CHARS = 16_384
+#: The largest ``structured`` evidence a recovery takes, as canonical JSON.
+INBOX_STRUCTURED_MAX_BYTES = 64 * 1024
 
-#: The decisions each kind of item accepts. A recovery item is recovered in the
-#: Developer dashboard, where the evidence of what happened can be supplied; the
-#: inbox can only dismiss it, which abandons its session (``CayuApp.abandon_session``).
+#: The decisions each kind of item accepts. A recovery item is recovered with the
+#: evidence its ``recovery`` names, when it lists ``recover``, or dismissed, which
+#: abandons its session (``CayuApp.abandon_session``).
 INBOX_DECISIONS: dict[str, tuple[InboxDecision, ...]] = {
     "approval": ("approve", "deny"),
     "question": ("answer",),
-    "recovery": ("dismiss",),
+    "recovery": ("recover", "dismiss"),
     "knowledge": ("keep", "drop"),
     "notice": ("acknowledge",),
 }
 #: Decisions that settle an item without continuing a session.
 _SESSIONLESS_DECISIONS = frozenset({"dismiss", "keep", "drop", "acknowledge"})
+#: Decisions that need a ``reason``.
+_REASONED_DECISIONS = frozenset({"dismiss", "recover"})
+#: Result controls that keep a failure unsettled (``manual_recovery_settlement``),
+#: so a recovered failure can't carry them.
+_UNSETTLED_FAILURE_CONTROLS = ("outcome_unknown", "manual_reconciliation_required")
 
 
 def inbox_decisions(
@@ -172,6 +191,34 @@ class InboxApproval(_InboxModel):
     )
 
 
+class InboxRecovery(_InboxModel):
+    """What recovering a recovery item takes.
+
+    ``evidence``: ``lookup`` (send nothing and Cayu asks the external system through
+    the tool's reconciler, or send ``structured`` naming the effect), ``structured``
+    (send ``structured`` naming the effect), or ``outcome`` (the call has no effect
+    record: send ``outcome`` and ``message``, and optionally ``structured``, saying
+    what happened). On the reconciler's paths the reconciler checks the evidence and
+    the call's result is its own answer, not the person's text.
+    """
+
+    evidence: Literal["lookup", "structured", "outcome"]
+    evidence_schema: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "The JSON Schema ``structured`` must match: the reconciler's result schema, "
+            "naming the fields that point at the effect. Null for ``outcome``."
+        ),
+    )
+    answer_required: bool = Field(
+        default=False,
+        description=(
+            "The call was in a question's round whose answer isn't on record: send the "
+            "question's ``answer`` too."
+        ),
+    )
+
+
 class InboxItem(_InboxModel):
     """One thing waiting on a person.
 
@@ -225,6 +272,13 @@ class InboxItem(_InboxModel):
     notice: InboxNotice | None = None
     decisions: list[InboxDecision] = Field(
         description="What this item accepts; empty when it is settled elsewhere."
+    )
+    recovery: InboxRecovery | None = Field(
+        default=None,
+        description=(
+            "What recovering this recovery item takes; null for other kinds and for a "
+            "recovery item that can only be dismissed."
+        ),
     )
     execution_deadline: ExecutionDeadlineReport | None = Field(
         default=None,
@@ -410,7 +464,10 @@ class InboxSettleRequest(_InboxModel):
     durable ``reason``.
     ``approve`` can carry the changed ``arguments`` the tool runs with, or an
     ``approval_revision`` naming an edit the application stored itself.
-    ``answer`` settles a question. ``dismiss`` settles a recovery item by
+    ``answer`` settles a question. ``recover`` settles a recovery item with the
+    evidence its ``recovery`` names (``structured``, or ``outcome`` and ``message``)
+    and a ``reason``, continuing its session; when its ``recovery.answer_required``
+    it also takes the question's ``answer``. ``dismiss`` settles a recovery item by
     abandoning its session, or an approval or question whose session can't resume
     by closing that session, and requires a ``reason``. ``keep`` and ``drop``
     settle a knowledge proposal, and ``acknowledge`` a notice. An approval can
@@ -429,6 +486,9 @@ class InboxSettleRequest(_InboxModel):
     arguments: dict[str, Any] | None = None
     approval_revision: ApprovalRevision | None = None
     answer: str | None = Field(default=None, max_length=INBOX_ANSWER_MAX_CHARS)
+    structured: dict[str, Any] | None = None
+    outcome: Literal["completed", "failed"] | None = None
+    message: str | None = Field(default=None, max_length=INBOX_ANSWER_MAX_CHARS)
     review_reference: HumanReviewReference | None = None
     task_worker_id: str | None = None
     task_handoff_id: str | None = None
@@ -440,10 +500,25 @@ class InboxSettleRequest(_InboxModel):
     def validate_task_authority(cls, value: str | None, info) -> str | None:
         return None if value is None else require_durable_clean_nonblank(value, info.field_name)
 
-    @field_validator("reason", "answer")
+    @field_validator("reason", "answer", "message")
     @classmethod
     def validate_text(cls, value: str | None, info) -> str | None:
         return None if value is None else require_durable_nonblank(value, info.field_name)
+
+    @field_validator("structured", mode="before")
+    @classmethod
+    def copy_structured(cls, value: Any) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        if type(value) is not dict:
+            raise ValueError("structured must be a JSON object.")
+        canonical_bounded_durable_json_bytes(
+            value,
+            "structured",
+            max_bytes=INBOX_STRUCTURED_MAX_BYTES,
+            max_nodes=INBOX_STRUCTURED_MAX_BYTES // 8,
+        )
+        return copy_durable_json_object(value, "structured")
 
     @field_validator("arguments", mode="before")
     @classmethod
@@ -468,10 +543,31 @@ class InboxSettleRequest(_InboxModel):
             raise ValueError("arguments and approval_revision require decision=approve.")
         if self.profile_adoption is not None and self.decision not in {"approve", "deny"}:
             raise ValueError("profile_adoption applies to approvals.")
-        if (self.answer is not None) != (self.decision == "answer"):
-            raise ValueError("answer is required for decision=answer and allowed only there.")
-        if self.decision == "dismiss" and self.reason is None:
-            raise ValueError("reason is required for decision=dismiss.")
+        if self.decision == "answer" and self.answer is None:
+            raise ValueError("answer is required for decision=answer.")
+        if self.answer is not None and self.decision not in {"answer", "recover"}:
+            raise ValueError("answer applies to decision=answer and decision=recover.")
+        if self.decision in _REASONED_DECISIONS and self.reason is None:
+            raise ValueError(f"reason is required for decision={self.decision}.")
+        if self.decision != "recover" and any(
+            value is not None for value in (self.structured, self.outcome, self.message)
+        ):
+            raise ValueError("structured, outcome and message apply to decision=recover.")
+        if (self.outcome is None) != (self.message is None):
+            raise ValueError("outcome and message go together.")
+        if (
+            self.outcome == "failed"
+            and self.structured is not None
+            and any(
+                self.structured.get(key, False) is not False for key in _UNSETTLED_FAILURE_CONTROLS
+            )
+        ):
+            raise ValueError(
+                "A recovered failure settles the call, so structured can't set "
+                "outcome_unknown or manual_reconciliation_required."
+            )
+        if self.decision == "recover" and self.task_continuation is not None:
+            raise ValueError("Controlled continuation applies to approvals and questions.")
         if self.review_reference is not None and self.decision in _SESSIONLESS_DECISIONS:
             raise ValueError("review_reference applies to approvals and questions.")
         if self.review_reference is not None and self.arguments is not None:

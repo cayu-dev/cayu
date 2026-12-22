@@ -30,7 +30,7 @@ An item has an `id`, a `kind` (`approval`, `question`, `recovery`, `notice` or `
 | --- | --- | --- |
 | `approval` | A tool call a `ToolPolicy` sent for approval. `detail` is the policy's `reason`; `tool_name` names the tool; `approval` says what kind of action it is and why it was asked (see [What an approval is for](#what-an-approval-is-for)). | `approve`, `deny` |
 | `question` | An `ask_user` call. `question` and `options` hold what the agent asked. | `answer` |
-| `recovery` | A tool call whose outcome is unknown after an interruption. | `dismiss`, when the session will never continue (see [Dismissing a recovery item](#dismissing-a-recovery-item)); otherwise recover it in the Developer dashboard, with the evidence of what happened |
+| `recovery` | A tool call whose outcome is unknown after an interruption. `recovery` says what recovering it takes. | `recover`, when the call can be checked or has no effect record (see [Recovering a recovery item](#recovering-a-recovery-item)); `dismiss`, when the session will never continue (see [Dismissing a recovery item](#dismissing-a-recovery-item)) |
 | `notice` | A notice the application raised (see [Notices](#notices)). `notice` names its `key`, `occurrence` and `severity` (`info`, `warning` or `error`); `title` is the notice's title and `detail` its whole text. | `acknowledge` |
 | `knowledge` | A knowledge entry waiting for review. `knowledge` names its `entry_id`, `revision` and `kind`; `title` is the entry's title, or the start of its text when it has none, and `detail` is the start of its text (up to 500 characters). | `keep`, `drop` |
 
@@ -397,12 +397,14 @@ Content-Type: application/json
 
 | Field | For | Meaning |
 | --- | --- | --- |
-| `decision` | all | `approve`, `deny`, `answer`, `keep` or `drop`; it must be one of the item's `decisions` (422 otherwise) |
+| `decision` | all | `approve`, `deny`, `answer`, `recover`, `keep` or `drop`; it must be one of the item's `decisions` (422 otherwise) |
 | `reason` | all | Optional rationale, durably bound to the decision; returned only when its public audit policy permits |
 | `arguments` | `approve` | The changed arguments the tool runs with: approve with changes. The tool's schema and policy check them again; a refused edit leaves the approval pending (409 `conflict`). |
 | `approval_revision` | `approve` | `{"proposed_digest", "approved_digest"}` naming an edit the application stored itself |
-| `answer` | `answer` | The answer to the question |
-| `review_reference` | `approve`, `deny`, `answer` | Required when the application configures a human-review policy; read it from `GET /api/sessions/{id}/human-review`. It can't be combined with `arguments`. |
+| `answer` | `answer`, `recover` | The answer to the question; for `recover`, only when the item's `recovery.answer_required` |
+| `structured` | `recover` | The evidence naming the call's effect, a JSON object (at most 64 KiB) matching `recovery.evidence_schema`; or, with `outcome`, the call's structured result |
+| `outcome`, `message` | `recover` | `completed` or `failed`, and the call's result text (at most 16,384 characters), for an item whose `recovery.evidence` is `outcome`; they go together |
+| `review_reference` | `approve`, `deny`, `answer`, `recover` | Required when the application configures a human-review policy; read it from `GET /api/sessions/{id}/human-review`. It can't be combined with `arguments`. For `recover`, only a call in an approval's or question's round takes it. |
 | `task_worker_id`, `task_handoff_id` | `approve`, `deny`, `answer` | Exact task continuation authority, as on the ordinary resolve routes. `task_handoff_id` requires `task_worker_id`. |
 | `task_continuation` | `approve`, `deny`, `answer` | Optional `"claim"` explicitly delegates a workerless interrupted task continuation to the runtime. Cannot be combined with worker/handoff IDs. |
 | `profile_adoption` | `approve`, `deny` | `{"idempotency_key", "reason"}`: settle an approval after an upgrade changed the application's execution profile (see below). The caller is the requester. Without authentication, `requested_by` names them, otherwise the request is recorded as `unauthenticated-local-development`. |
@@ -475,9 +477,11 @@ caller can show who decided instead:
 | `superseded` | It was replaced before it was settled |
 | `expired` | The approval expired before anyone decided it |
 | `unavailable` | Its state can't be read right now; try again |
-| `not_settleable` | A recovery item whose session can't be abandoned now (still active, a task still running, or waiting on something else); recover it in the Developer dashboard. Also a question asked before the application changed, which can't adopt the change (answer it from a server running the configuration it was asked under, or dismiss it), and an item whose session was started under a provider this server doesn't register |
+| `not_settleable` | A recovery item whose session can't be abandoned now (still active, a task still running, or waiting on something else); recover it instead. A recovery of an external call no matching reconciler can check, or of a call whose `recovery.answer_required` is true without the `answer`. Also a question asked before the application changed, which can't adopt the change (answer it from a server running the configuration it was asked under, or dismiss it), and an item whose session was started under a provider this server doesn't register |
 | `conflict` | The Runtime refused this decision and the item is still pending, for example an edit its schema rejects |
 | `profile_changed` | The application changed while the approval waited and the decision didn't adopt the change; settle again with `profile_adoption` |
+| `evidence_rejected` | The tool's reconciler found the recovery's evidence doesn't match the call; the item is raised again, in `detail.item` |
+| `outcome_still_unknown` | The tool's reconciler couldn't tell what the call did (nothing found, couldn't finish, or its wait ran out); the item is raised again, in `detail.item` |
 
 An unknown id and an item the inbox access rule hides both answer 404, so the routes
 don't reveal what exists.
@@ -521,6 +525,76 @@ settlement; repeating it replays. This applies to a session with no environment
 binding and no task of its own, such as a `propose_tool_call` proposal; any other
 session still answers 409 until the application version that proposed the call
 settles it.
+
+### Recovering a recovery item
+
+A recovery item that lists `recover` can be settled with the evidence of what the
+call did, and its session continues from the call's result. The item's `recovery`
+says what it takes:
+
+| `recovery.evidence` | The call | Send |
+| --- | --- | --- |
+| `lookup` | An `EXTERNAL` call whose tool has a reconciler that can look calls up | Nothing, and Cayu asks the external system through the reconciler; or `structured` naming the effect |
+| `structured` | An `EXTERNAL` call whose reconciler can only check evidence, such as an [`operator_attested_reconciler`](../src/cayu/guides/tool-effects.md#let-a-person-attest-a-call) | `structured` naming the effect |
+| `outcome` | A call with no effect record: a terminal write that was lost, or a call in an approval's or question's round | `outcome` and `message`, and optionally `structured`, saying what happened |
+
+`recovery.evidence_schema` is the reconciler's result schema: the fields that point at
+the effect, such as `{"channel", "ts", "thread_ts"}` for `slack_post_message`.
+`structured` must match it (422 otherwise, naming where it failed but never the
+value). The reconciler checks the pointer against the external system, and the
+call's result is the reconciler's own answer, not the person's text. A call
+that crashed in an approval's or question's round, after the pause was decided, is a
+recovery item too, and a question's item keeps its `question`. Its round already
+resumed with the answer on record, so the recovery reuses it. When that answer can't
+be read back, `recovery.answer_required` is true for an external call, so send the
+question's `answer` too: exactly as it was given, since it keeps the identity and
+reason of whoever gave it (one given with a review, structured data, artifacts or other
+metadata, or whose reason was withheld, can't be restated, and answers 422; nor can one
+an authenticated caller with auth claims gave before this release). A call with no
+effect record in an answered question's round takes `outcome` and `message` when the
+accepted answer can be read back; otherwise it lists only `dismiss`. Dismissing it is
+refused too (`not_settleable`), since its session can't be abandoned with no effect
+record to abandon, so it stays pending for the Developer dashboard.
+
+```http
+POST /api/inbox/{item_id}/settle
+
+{"decision": "recover", "reason": "Found the message in #ops.",
+ "structured": {"channel": "C0123", "ts": "1766300000.000100", "thread_ts": null}}
+```
+
+`reason` is required. The person and reason are recorded on the call's terminal
+event (`resolved_by`, `reason`), and the settlement reads `decision: "recover"`
+with them. As for a manual recovery, the reason is published only when the call's
+secret scope is static; otherwise `reason` is null. The settle answers once the call's result is durable; the session goes on
+in the background. With `ProxyIdentityAuth`, recovering requires a `full_access`
+role, as dismissing does, whether or not evidence is given.
+
+A person's word alone never settles an `EXTERNAL` call: the Runtime can't tell
+whether it happened, and settling it wrongly could repeat a charge or a message. A
+recovery item for an external call whose tool has no reconciler, or a reconciler
+other than the one the call was made under, lists only `dismiss`, and `recover`
+answers 409 `not_settleable`. To let a person's word settle a tool's calls, register
+an `operator_attested_reconciler` for it; it applies to calls made afterwards.
+
+When the reconciler can't settle the call, the item stays pending and the settle
+answers 409: `evidence_rejected` when the reconciler found the evidence doesn't
+match the call, and `outcome_still_unknown` when it found nothing, couldn't finish,
+or its wait ran out (a reconciler can take up to 300 seconds). The message names the
+reconciler's outcome, never the evidence. The check interrupts the session again,
+so the item is raised anew under a new `id` with the same `attention_id`;
+`detail.item` is that item. A call made before the application changed (its execution
+profile differs) is refused with 409 `not_settleable`: a recovery adopts no change, so
+recover it from a server running the configuration it was made under, or dismiss it.
+
+The operator receipt Cayu builds from `structured` takes its id from the item, the
+person and the evidence, and its time from the item, so the receipt the reconciler
+checks is the same however often it is sent. A second settle while the first is
+still being checked is refused with 409 `conflict`; read the item again for the
+outcome. Once settled, the same person's recovery with the same reason replays,
+whether or not the reason was published: the terminal event keeps a private digest of
+both. Anything else, including a dismissal, gets 409 `already_settled` with the
+settlement.
 
 ### Dismissing a recovery item
 

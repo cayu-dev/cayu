@@ -9103,18 +9103,25 @@ class CayuApp(
         await self._recovery_coordinator.require_human_review_resolution_authority(
             session_id, request.review_reference
         )
+        input_id = await self._resolve_public_action_linkage(
+            session_id=session_id,
+            value=request.input_id,
+            field_name="input_id",
+        )
+        accepted = request.accepted_answer
         request = copy_user_input_recovery_request(request).model_copy(
             update={
                 "session_id": session_id,
-                "input_id": await self._resolve_public_action_linkage(
-                    session_id=session_id,
-                    value=request.input_id,
-                    field_name="input_id",
-                ),
+                "input_id": input_id,
                 "tool_call_id": await self._resolve_public_action_linkage(
                     session_id=session_id,
                     value=request.tool_call_id,
                     field_name="tool_call_id",
+                ),
+                "accepted_answer": None
+                if accepted is None
+                else copy_user_input_response(accepted).model_copy(
+                    update={"session_id": session_id, "input_id": input_id}
                 ),
             },
         )

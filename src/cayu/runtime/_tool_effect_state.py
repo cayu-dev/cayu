@@ -59,7 +59,7 @@ from cayu.sessions._checkpoint_mutations import (
 )
 from cayu.sessions._operation_records import SessionOperationPublication
 from cayu.sessions.event_queries import EventQuery
-from cayu.sessions.records import Session
+from cayu.sessions.records import PendingActionSession, Session
 
 EffectState = Literal[
     "prepared",
@@ -454,12 +454,15 @@ class ToolEffectStateOwner:
     @timed_phase("effect_state")
     async def resolve_call(
         self,
-        session: Session,
+        session: Session | PendingActionSession,
         *,
         tool_round_id: str,
         tool_call_id: str,
     ) -> ToolEffectRecord | None:
         """Resolve store-owned evidence; this does not authenticate a supplied receipt."""
+        if session.instance_id is None:
+            # A listed session without an incarnation has no call scope to resolve.
+            return None
         key = _call_storage_key(session.id, session.instance_id, tool_round_id, tool_call_id)
         raw = await self._store.load_session_operation(session.id, key)
         if raw is None:

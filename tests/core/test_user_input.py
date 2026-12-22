@@ -4648,3 +4648,30 @@ def test_sqlite_input_recovery_uses_recorded_config_after_restart(tmp_path, miss
             await restarted_store.close()
 
     asyncio.run(exercise())
+
+
+def test_an_answers_digest_binds_who_answered_not_their_request_claims() -> None:
+    from cayu.approvals.actors import ResolutionActor, ResolutionActorSource
+
+    def answer(claims, subject="answerer"):
+        return UserInputResponse(
+            session_id="session",
+            input_id="input",
+            answer="Yes",
+            resolved_by=ResolutionActor(
+                subject=subject, source=ResolutionActorSource.HTTP_AUTH, claims=claims
+            ),
+        )
+
+    # A ProxyIdentityAuth caller's claims, which the resume event leaves out.
+    proxied = user_input_answer_request_digest(answer({"auth": "proxy-identity", "role": "member"}))
+    assert proxied == user_input_answer_request_digest(answer({}))
+    assert proxied != user_input_answer_request_digest(answer({}, subject="someone-else"))
+
+    # An answer an earlier release claimed with the caller's claims still matches its claim.
+    from cayu.approvals.user_input import _user_input_answer_digest
+
+    earlier = _user_input_answer_digest(answer({"role": "member"}), with_claims=True)
+    assert earlier != proxied
+    assert user_input_answer_request_digest(answer({"role": "member"}), claimed=earlier) == earlier
+    assert user_input_answer_request_digest(answer({"role": "admin"}), claimed=earlier) == proxied

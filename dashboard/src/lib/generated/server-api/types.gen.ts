@@ -14706,7 +14706,7 @@ export type InboxConflict = {
     /**
      * Code
      */
-    code: 'already_settled' | 'superseded' | 'expired' | 'unavailable' | 'not_settleable' | 'conflict' | 'profile_changed';
+    code: 'already_settled' | 'superseded' | 'expired' | 'unavailable' | 'not_settleable' | 'conflict' | 'profile_changed' | 'evidence_rejected' | 'outcome_still_unknown';
     item?: InboxItemState | null;
     /**
      * Message
@@ -14839,7 +14839,7 @@ export type InboxItem = {
      *
      * What this item accepts; empty when it is settled elsewhere.
      */
-    decisions: Array<'approve' | 'deny' | 'answer' | 'dismiss' | 'keep' | 'drop' | 'acknowledge'>;
+    decisions: Array<'approve' | 'deny' | 'answer' | 'recover' | 'dismiss' | 'keep' | 'drop' | 'acknowledge'>;
     /**
      * Detail
      */
@@ -14866,6 +14866,10 @@ export type InboxItem = {
      * Question
      */
     question?: string | null;
+    /**
+     * What recovering this recovery item takes; null for other kinds and for a recovery item that can only be dismissed.
+     */
+    recovery?: InboxRecovery | null;
     /**
      * Session Id
      */
@@ -15094,6 +15098,39 @@ export type InboxProfileAdoption = {
 };
 
 /**
+ * InboxRecovery
+ *
+ * What recovering a recovery item takes.
+ *
+ * ``evidence``: ``lookup`` (send nothing and Cayu asks the external system through
+ * the tool's reconciler, or send ``structured`` naming the effect), ``structured``
+ * (send ``structured`` naming the effect), or ``outcome`` (the call has no effect
+ * record: send ``outcome`` and ``message``, and optionally ``structured``, saying
+ * what happened). On the reconciler's paths the reconciler checks the evidence and
+ * the call's result is its own answer, not the person's text.
+ */
+export type InboxRecovery = {
+    /**
+     * Answer Required
+     *
+     * The call was in a question's round whose answer isn't on record: send the question's ``answer`` too.
+     */
+    answer_required?: boolean;
+    /**
+     * Evidence
+     */
+    evidence: 'lookup' | 'structured' | 'outcome';
+    /**
+     * Evidence Schema
+     *
+     * The JSON Schema ``structured`` must match: the reconciler's result schema, naming the fields that point at the effect. Null for ``outcome``.
+     */
+    evidence_schema?: {
+        [key: string]: unknown;
+    } | null;
+};
+
+/**
  * InboxSettleRequest
  *
  * A person's decision on one inbox item.
@@ -15102,7 +15139,10 @@ export type InboxProfileAdoption = {
  * durable ``reason``.
  * ``approve`` can carry the changed ``arguments`` the tool runs with, or an
  * ``approval_revision`` naming an edit the application stored itself.
- * ``answer`` settles a question. ``dismiss`` settles a recovery item by
+ * ``answer`` settles a question. ``recover`` settles a recovery item with the
+ * evidence its ``recovery`` names (``structured``, or ``outcome`` and ``message``)
+ * and a ``reason``, continuing its session; when its ``recovery.answer_required``
+ * it also takes the question's ``answer``. ``dismiss`` settles a recovery item by
  * abandoning its session, or an approval or question whose session can't resume
  * by closing that session, and requires a ``reason``. ``keep`` and ``drop``
  * settle a knowledge proposal, and ``acknowledge`` a notice. An approval can
@@ -15130,13 +15170,27 @@ export type InboxSettleRequest = {
     /**
      * Decision
      */
-    decision: 'approve' | 'deny' | 'answer' | 'dismiss' | 'keep' | 'drop' | 'acknowledge';
+    decision: 'approve' | 'deny' | 'answer' | 'recover' | 'dismiss' | 'keep' | 'drop' | 'acknowledge';
+    /**
+     * Message
+     */
+    message?: string | null;
+    /**
+     * Outcome
+     */
+    outcome?: 'completed' | 'failed' | null;
     profile_adoption?: InboxProfileAdoption | null;
     /**
      * Reason
      */
     reason?: string | null;
     review_reference?: HumanReviewReference | null;
+    /**
+     * Structured
+     */
+    structured?: {
+        [key: string]: unknown;
+    } | null;
     /**
      * Task Continuation
      */

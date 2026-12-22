@@ -268,6 +268,9 @@ def manual_recovery_settlement(event: Event) -> Literal["resolved", "cancelled"]
     payload = event.payload
     if event.type == EventType.TOOL_CALL_COMPLETED:
         return "resolved"
+    if event.type == EventType.TOOL_CALL_FAILED and payload.get("effect_reconciled") is True:
+        # A validated receipt said the external call failed: that is its outcome.
+        return "resolved"
     if event.type == EventType.TOOL_CALL_FAILED and payload.get("manual_recovery") is True:
         result = ToolResult.model_validate(payload.get("result"))
         # A committed operator failure settles the attention request,

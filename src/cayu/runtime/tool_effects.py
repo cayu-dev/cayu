@@ -29,6 +29,7 @@ from cayu._validation import (
     require_durable_clean_nonblank,
     require_durable_text,
 )
+from cayu.approvals.actors import ResolutionActor, copy_resolution_actor
 from cayu.approvals.review import HumanReviewContext, HumanReviewReference
 from cayu.approvals.user_input import UserInputResponse, copy_user_input_response
 from cayu.configuration import MAX_STEPS
@@ -44,6 +45,8 @@ from cayu.runtime.loop_policies import LoopPolicy, validate_loop_policies
 # for the call identity and receipt evidence published beside them.
 TOOL_EFFECT_RECEIPT_MAX_BYTES = DURABLE_EVENT_LIMITS.max_bytes - (256 * 1024)
 TOOL_EFFECT_RECEIPT_MAX_NODES = DURABLE_EVENT_LIMITS.max_nodes - 4096
+#: The longest ``ToolEffectReconciliationRequest.reason``, as an inbox decision's reason.
+TOOL_EFFECT_RECONCILIATION_REASON_MAX_CHARS = 4096
 
 
 class ToolEffectConflict(RuntimeError):
@@ -486,6 +489,13 @@ class ToolEffectReconciliationRequest(BaseModel):
     max_steps: StrictInt | None = Field(default=None, ge=1, le=MAX_STEPS)
     task_worker_id: StrictStr | None = None
     task_handoff_id: StrictStr | None = None
+    # Who asked and why, recorded on the reconciliation's events as manual recovery
+    # records them. A server stamps ``resolved_by`` from the verified caller. Left
+    # out of the request digest when unset, so earlier digests are unchanged.
+    resolved_by: ResolutionActor | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    reason: StrictStr | None = Field(default=None, exclude_if=lambda value: value is None)
 
     # Live collaborators are not serialized; see the ownership rules above.
     loop_policies: SkipJsonSchema[tuple[LoopPolicy, ...] | None] = Field(
@@ -547,6 +557,20 @@ class ToolEffectReconciliationRequest(BaseModel):
             else ToolEffectReconciliationContext.validate_identity(value, info)
         )
 
+    @field_validator("resolved_by")
+    @classmethod
+    def copy_resolved_by(cls, value: ResolutionActor | None) -> ResolutionActor | None:
+        return copy_resolution_actor(value)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if len(value) > TOOL_EFFECT_RECONCILIATION_REASON_MAX_CHARS:
+            raise ValueError("reason exceeds its character limit.")
+        return require_durable_text(value, "reason")
+
     @field_validator("receipt", mode="before")
     @classmethod
     def detach_receipt(cls, value):
@@ -578,3 +602,59 @@ class ToolEffectReconciliationRequest(BaseModel):
                     "user_input_response.loop_policies by object identity and order."
                 )
         return self
+
+
+#: The behavior identity of ``operator_attested_reconciler``; its spec's schemas tell
+#: one registration from another.
+_OPERATOR_ATTESTED_IDENTITY = ExecutionProfileBehaviorIdentity(
+    name="cayu.operator_attested_reconciler", behavior_version="1", implementation_version="1"
+)
+
+
+def operator_attested_reconciler(
+    *, receipt_schema: str, result_schema: dict[str, Any], receipt_schema_version: int = 1
+) -> ToolEffectReconciliationRegistration:
+    """Let a person's word settle a tool's unknown external calls; register it to opt in.
+
+    For an ``EXTERNAL`` tool with no system to ask: the person who recovers the call
+    names its result in ``structured``, which must match ``result_schema`` (a closed
+    object), and the call settles ``completed`` with that result. The receipt keeps
+    ``source="operator"`` and the reconciliation records the person, so the audit
+    says a person attested it. It accepts only operator receipts and does no lookups.
+    It applies to calls made after it is registered: a call binds its reconciler when
+    it is dispatched.
+    """
+
+    return ToolEffectReconciliationRegistration(
+        reconciler=_OperatorAttestedReconciler(),
+        spec=ToolEffectReconcilerSpec(
+            execution_profile_identity=_OPERATOR_ATTESTED_IDENTITY,
+            receipt_schema=receipt_schema,
+            receipt_schema_version=receipt_schema_version,
+            result_schema=result_schema,
+        ),
+    )
+
+
+class _OperatorAttestedReconciler:
+    """Accepts the operator receipt it is given; the runtime checks it against the call."""
+
+    async def reconcile(
+        self,
+        *,
+        context: ToolEffectReconciliationContext,
+        receipt: ToolEffectReceipt | None,
+    ) -> ToolEffectReconciliationResult:
+        if receipt is None:
+            return ToolEffectReconciliationResult(
+                outcome="unsupported", observation="outcome_unknown"
+            )
+        if (
+            receipt.source != "operator"
+            or receipt.outcome != "completed"
+            or receipt.structured is None
+        ):
+            return ToolEffectReconciliationResult(outcome="conflict", observation="outcome_unknown")
+        return ToolEffectReconciliationResult(
+            outcome="completed", observation="sent", receipt=receipt
+        )

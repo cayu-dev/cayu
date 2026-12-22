@@ -379,6 +379,7 @@ from cayu.runtime.tool_effects import (
 from cayu.runtime.tool_effects import (
     ToolEffectReconciliationTarget as ToolEffectReconciliationTarget,
 )
+from cayu.runtime.tool_effects import operator_attested_reconciler as operator_attested_reconciler
 
 __all__ = [
     "APP_MANIFEST_SCHEMA_VERSION",
@@ -588,6 +589,7 @@ __all__ = [
     "inspect_provider_operation",
     "local_execution_attempt_capability_evidence",
     "local_execution_parent_death_containment_platform_candidate",
+    "operator_attested_reconciler",
     "parse_public_authority_alias",
     "process_worker_environment",
     "public_authority_alias_codec_from_environment",

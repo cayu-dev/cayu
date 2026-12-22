@@ -398,6 +398,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
         "cayu.runtime.tool_effects",
         "ToolEffectReconciliationResult",
     ),
+    "operator_attested_reconciler": ("cayu.runtime.tool_effects", "operator_attested_reconciler"),
     "ToolEffectReconciliationTarget": (
         "cayu.runtime.tool_effects",
         "ToolEffectReconciliationTarget",
@@ -670,6 +671,7 @@ PUBLIC_NAMES = [
     "inspect_provider_operation",
     "local_execution_attempt_capability_evidence",
     "local_execution_parent_death_containment_platform_candidate",
+    "operator_attested_reconciler",
     "parse_public_authority_alias",
     "process_worker_environment",
     "public_authority_alias_codec_from_environment",

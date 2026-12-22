@@ -36,7 +36,11 @@ async def has_decision_overrides(request: HTTPConnection) -> bool:
         return False  # The route's body validation reports malformed JSON.
     if not isinstance(body, dict):
         return False
-    if template.endswith("/inbox/{item_id}/settle") and body.get("decision") == "dismiss":
+    # Dismissing ends a session, and recovering settles a call's unknown outcome.
+    if template.endswith("/inbox/{item_id}/settle") and body.get("decision") in (
+        "dismiss",
+        "recover",
+    ):
         return True
     if any(body.get(field) is not None for field in _EXECUTION_OVERRIDES):
         return True

@@ -6,6 +6,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from cayu.approvals.actors import RESOLUTION_DECISION_DIGEST_FIELD
 from cayu.artifacts.settlement import ArtifactWriteSettlementEvidence
 from cayu.egress.authority import EgressAuthorityTransitionState
 from cayu.events import SESSION_EXPORT_EVENT_FIELDS, SESSION_EXPORT_EVENT_TYPES, Event, EventType
@@ -2069,7 +2070,12 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         "tool_round_id",
         "tool_call_id",
         "approval_id",
-        owned_nested_paths=receipt_evidence_paths,
+        "resolved_by",
+        "reason",
+        RESOLUTION_DECISION_DIGEST_FIELD,
+        owned_nested_paths=receipt_evidence_paths | tool_actor_paths,
+        internal_keys={RESOLUTION_DECISION_DIGEST_FIELD},
+        exact_internal_keys={RESOLUTION_DECISION_DIGEST_FIELD},
         authority_keys=_MODEL_EXECUTION_AUTHORITY_KEYS | {"tool_call_id", "approval_id"},
         aliased_authority_keys={"approval_id", "tool_call_id", "tool_round_id"},
     )
@@ -2155,7 +2161,10 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
             "reason",
             "resolved_by",
             "tool_result_projection",
+            RESOLUTION_DECISION_DIGEST_FIELD,
             owned_nested_paths=_TOOL_EVENT_NESTED_PATHS | tool_actor_paths | receipt_evidence_paths,
+            internal_keys={RESOLUTION_DECISION_DIGEST_FIELD},
+            exact_internal_keys={RESOLUTION_DECISION_DIGEST_FIELD},
             authority_keys={
                 *_TOOL_LINKAGE_AUTHORITY_KEYS,
                 *_TARGETED_TOOL_INVOCATION_PUBLIC_AUTHORITY_KEYS,
