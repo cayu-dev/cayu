@@ -4921,6 +4921,7 @@ class SessionEngine(BeforeStopPolicies):
                     model_failover.plan.candidates,
                     strict=True,
                 ):
+                    candidate_provider.provider.preflight_model_target(model=target.model)
                     preflight_model_thinking(
                         provider=candidate_provider.provider,
                         model=target.model,
