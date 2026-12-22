@@ -6065,8 +6065,9 @@ def _read_secret_value(path: Path) -> str:
         value = value[:-1]
     if not value:
         raise CloudCommandError("secret_value_empty", "Secret values cannot be empty.")
-    if len(value) > 65_536:
-        raise CloudCommandError("secret_value_too_large", "Secret values are limited to 64 KiB.")
+    # The longest environment string Linux starts a process with; Cloud also counts the name.
+    if len(value) > 131_072:
+        raise CloudCommandError("secret_value_too_large", "Secret values are limited to 128 KiB.")
     return value
 
 

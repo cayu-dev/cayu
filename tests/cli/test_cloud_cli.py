@@ -582,6 +582,17 @@ def test_cloud_env_set_refuses_a_bad_change_before_asking_cloud(
     assert "private" not in str(refused.value)
 
 
+def test_a_cloud_secret_value_is_at_most_128_kib(tmp_path: Path) -> None:
+    value_file = tmp_path / "ca-bundle"
+    value_file.write_text("x" * 131_072 + "\n")
+    assert cloud_cli._read_secret_value(value_file) == "x" * 131_072
+
+    value_file.write_text("x" * 131_073)
+    with pytest.raises(cloud_cli.CloudCommandError, match="limited to 128 KiB") as refused:
+        cloud_cli._read_secret_value(value_file)
+    assert refused.value.category == "secret_value_too_large"
+
+
 def test_cloud_env_set_several_values_stops_on_an_older_cloud_without_changing_any(
     tmp_path: Path,
 ) -> None:
