@@ -19,6 +19,8 @@ queue until a read finds a place free; ``/capacity`` lists the queued ones in or
 away: running commands end ``failed`` with ``interrupted: "broker_handover"``, operations
 answer 503 ``sandbox_handover`` a given number of times, then the new owner serves it with
 the next ``owner_epoch``. ``lose_worker`` destroys a sandbox with ``worker_lost`` instead.
+Files move only as staged copies: ``staged_copies`` is what new sandboxes offer, at most
+``MAX_OPEN_COPIES`` are unfinished at once in a sandbox, and any other file route is a 404.
 """
 
 from __future__ import annotations
@@ -36,7 +38,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 
@@ -57,7 +58,8 @@ GUARANTEES_V1 = (
     "egress_only_via_broker",
 )
 EGRESS_DENY_BY_DEFAULT = "egress_deny_by_default"
-ARCHIVE_LIMIT = 8 * 1024 * 1024
+MAX_OPEN_COPIES = 4
+STAGED_COPIES = {"max_bytes": 5 * 1024 * 1024 * 1024, "sandbox_max_bytes": 20 * 1024 * 1024 * 1024}
 STORAGE_URL = "https://storage.example.test"
 
 
@@ -128,7 +130,6 @@ class FakeSandbox:
     copies: dict[str, dict[str, Any]] = field(default_factory=dict)
     staged_copies: dict[str, int] | None = None
     interactive_commands: bool = True
-    archive_encodings: tuple[str, ...] = ()
     image_identity: dict[str, Any] | None = None
     # Set while the sandbox waits in the queue for a place under the Agent's limit.
     queued_until: datetime | None = None
@@ -162,7 +163,6 @@ class FakeSandbox:
             "queued_until": None if self.queued_until is None else self.queued_until.isoformat(),
             "staged_copies": self.staged_copies,
             "interactive_commands": self.interactive_commands,
-            "archive_encodings": list(self.archive_encodings),
             "guarantees": {"version": self.guarantees_version, "items": list(self.guarantees)},
             "git": self.body.get("git"),
             "provenance": None
@@ -199,8 +199,6 @@ class FakeBroker:
         self.lifetime_refusals = 0
         # Seconds a start takes to register, so a cancel can overtake it.
         self.start_delay = 0.0
-        self.archive_limit = ARCHIVE_LIMIT
-        self.archive_gets = 0
         self.guarantees = GUARANTEES_V1
         # 2 reports Cloud's version 2 guarantees: the egress item on none and allowlist.
         self.guarantees_version = 1
@@ -211,13 +209,15 @@ class FakeBroker:
         self.git_bindings: set[str] = set()
         self.catalog = {"coding-python"}
         # What new sandboxes offer for staged copies; None offers none.
-        self.staged_copies: dict[str, int] | None = None
+        self.staged_copies: dict[str, int] | None = dict(STAGED_COPIES)
         # Staged copy-ins that fail after extracting part of their archive.
         self.fail_copy_ins = 0
+        # Copies, either way, that end ``copy_transient`` when they would run.
+        self.transient_copies = 0
+        # How many copies out were asked for.
+        self.copy_outs = 0
         # Whether new sandboxes run interactive commands; Cloud before them refuses the field.
         self.interactive_commands = True
-        # The compressions new sandboxes say they unpack on archive uploads.
-        self.archive_encodings: tuple[str, ...] = ()
         # Whether creates may name their provenance; Cloud before it refuses the field.
         self.provenance = True
         # Whether creates may ask places to stay free; Cloud before it refuses the field.
@@ -439,20 +439,6 @@ class FakeBroker:
                     404, json={"error": {"code": "x", "message": "", "detail": {}}}
                 )
             return await self._write_stdin(command, json.loads(request.content))
-        if action == ["archive"] and request.method == "PUT":
-            if len(request.content) > self.archive_limit:
-                return _error(413, "archive_too_large", {"bytes": len(request.content)})
-            target = sandbox.root / request.url.params.get("path", ".")
-            # A gzip upload unpacks whether or not the sandbox lists the encoding.
-            gzip = request.headers.get("content-encoding") == "gzip"
-            mode = "r:gz" if gzip else "r:"
-            with tarfile.open(fileobj=io.BytesIO(request.content), mode=mode) as archive:
-                members = archive.getmembers()
-                archive.extractall(target, filter="data")
-            return httpx.Response(200, json={"files": len(members), "bytes": len(request.content)})
-        if action == ["archive"] and request.method == "GET":
-            self.archive_gets += 1
-            return self._read_archive(sandbox, request)
         if action[:1] == ["copies"]:
             return self._copy(sandbox, request, action[1:])
         return httpx.Response(404, json={"error": {"code": "x", "message": "", "detail": {}}})
@@ -606,7 +592,6 @@ class FakeBroker:
             guarantees_version=self.guarantees_version,
             staged_copies=self.staged_copies,
             interactive_commands=self.interactive_commands,
-            archive_encodings=self.archive_encodings,
             image_identity=self.image_identities.get(body["image"]),
             queued_until=queued_until,
             application=application,
@@ -784,30 +769,6 @@ class FakeBroker:
                 os.killpg(process.pid, signal.SIGKILL)
             await process.wait()
 
-    def _read_archive(self, sandbox: FakeSandbox, request: httpx.Request) -> httpx.Response:
-        paths = request.url.params.get_list("path") or ["."]
-        excludes = set(request.url.params.get_list("exclude"))
-        buffer = io.BytesIO()
-        missing: list[str] = []
-        with tarfile.open(fileobj=buffer, mode="w:") as archive:
-            for path in paths:
-                source = sandbox.root / path
-                if not source.exists():
-                    missing.append(path)
-                    continue
-                archive.add(
-                    source,
-                    arcname=path,
-                    filter=lambda info: None if set(Path(info.name).parts) & excludes else info,
-                )
-        data = buffer.getvalue()
-        if len(data) > self.archive_limit:
-            return _error(413, "archive_too_large", {"bytes": len(data)})
-        headers = {"Content-Type": "application/x-tar"}
-        if missing:
-            headers["X-Cayu-Missing-Paths"] = ",".join(quote(item, safe="") for item in missing)
-        return httpx.Response(200, content=data, headers=headers)
-
     def _storage(self, request: httpx.Request) -> httpx.Response:
         self.storage_requests.append(request)
         key = request.url.path.lstrip("/")
@@ -830,20 +791,36 @@ class FakeBroker:
             existing = sandbox.copies.get(body["copy_id"])
             if existing is not None:
                 return httpx.Response(200, json=_copy_view(existing))
+            unfinished = {"awaiting_upload", "pending", "running"}
+            if sum(copy["status"] in unfinished for copy in sandbox.copies.values()) >= (
+                MAX_OPEN_COPIES
+            ):
+                return _error(409, "sandbox_busy")
             key = f"{sandbox.id}/{body['copy_id']}.tar"
             copy = {**body, "key": key, "status": "awaiting_upload", "missing": []}
             if body["direction"] == "in" and body["bytes"] > sandbox.staged_copies["max_bytes"]:
                 return _error(413, "copy_too_large", {"bytes": body["bytes"]})
             sandbox.copies[body["copy_id"]] = copy
             if body["direction"] == "out":
-                self._copy_out(sandbox, copy)
+                self.copy_outs += 1
+                if not self._ends_transient(copy):
+                    self._copy_out(sandbox, copy)
             return httpx.Response(202, json=_copy_view(copy))
         copy = sandbox.copies.get(action[0]) if action else None
         if copy is None:
             return httpx.Response(404, json={"error": {"code": "x", "message": "", "detail": {}}})
-        if action[1:] == ["commit"] and copy["status"] == "awaiting_upload":
+        committed = action[1:] == ["commit"] and copy["status"] == "awaiting_upload"
+        if committed and not self._ends_transient(copy):
             self._copy_in(sandbox, copy)
         return httpx.Response(200, json=_copy_view(copy))
+
+    def _ends_transient(self, copy: dict[str, Any]) -> bool:
+        if not self.transient_copies:
+            return False
+        self.transient_copies -= 1
+        self.objects.pop(copy["key"], None)
+        copy.update(status="failed", error={"code": "copy_transient", "message": "moved"})
+        return True
 
     def _copy_in(self, sandbox: FakeSandbox, copy: dict[str, Any]) -> None:
         data = self.objects.pop(copy["key"], None)
@@ -875,13 +852,18 @@ class FakeBroker:
 
     def _copy_out(self, sandbox: FakeSandbox, copy: dict[str, Any]) -> None:
         buffer = io.BytesIO()
+        excludes = set(copy["excludes"])
         with tarfile.open(fileobj=buffer, mode="w:") as archive:
             for path in copy["paths"] or ["."]:
                 source = sandbox.root / path
                 if not source.exists():
                     copy["missing"].append(path)
                     continue
-                archive.add(source, arcname=path)
+                archive.add(
+                    source,
+                    arcname=path,
+                    filter=lambda info: None if set(Path(info.name).parts) & excludes else info,
+                )
         data = buffer.getvalue()
         copy["bytes"] = len(data)
         assert sandbox.staged_copies is not None

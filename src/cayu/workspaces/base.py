@@ -982,7 +982,16 @@ class BoundedTarStreamReader(ABC):
     The destination is a binary stream, never a pathname. Implementations must
     preflight logical and archive limits before emitting archive bytes and must
     settle delegated reads before returning.
+
+    A reader that keeps archive data in this host's temporary files while it
+    writes ``destination`` sets ``spools_tar_stream``. ``SyncBinding`` then
+    reserves staging capacity for a second archive beside the destination, so
+    those files together must never hold more than the whole archive's bound:
+    ``max_archive_bytes``, or the content the other limits allow for ``paths``
+    plus its tar framing when that is less.
     """
+
+    spools_tar_stream: bool = False
 
     @abstractmethod
     async def read_tar_stream(

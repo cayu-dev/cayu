@@ -830,10 +830,9 @@ the provider's hosts.
 ### Keep what the CLI built
 
 The workspace comes back through the runner's workspace, not raw archives.
-`BrokeredSandboxWorkspace` splits a tree into archives within the broker's bound, both
-ways, so you don't chunk it yourself. Its listing and per-file limits are yours to set
-for the project, and where the sandbox offers no staged copies, each file must fit in
-one archive.
+`BrokeredSandboxWorkspace` moves a tree as staged copies, both ways, so you don't chunk
+it yourself. Its listing and per-file limits are yours to set
+for the project, and one file must fit in one of the sandbox's staged copies.
 
 Before you store the tree or hand it on, pass it through `redact_tar_stream` from
 `cayu.vaults`. Each secret in a text file becomes `[REDACTED_SECRET]`. The archive is

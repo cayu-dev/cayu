@@ -2794,8 +2794,7 @@
     "SandboxBrokerClient.wait_until_ready",
     "_CopyDeadline.passed",
     "_CopyDeadline.pause",
-    "_copy_deadline",
-    "_read_chunks"
+    "_copy_deadline"
   ],
   "cayu.sandbox_broker.coding:MAX_COMMAND_STDIN_BYTES": [
     "_reset_sandbox_workspace"
@@ -2808,12 +2807,6 @@
   ],
   "cayu.sandbox_broker.coding:_reset_sandbox_workspace": [
     "BrokeredSandboxCodingBinding._clean_target"
-  ],
-  "cayu.sandbox_broker.runner:MAX_ARCHIVE_BYTES": [
-    "BrokeredSandboxWorkspace.write_tar_stream",
-    "_ArchiveSink.fits",
-    "_ArchiveSink.sealed",
-    "_require_one_archive"
   ],
   "cayu.sandbox_broker.runner:_CANCEL_SETTLE_SECONDS": [
     "BrokeredSandboxRunner._settle_cancelled.<locals>.settle",

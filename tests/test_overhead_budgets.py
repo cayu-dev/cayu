@@ -15,6 +15,7 @@ tool boundaries. On SQLite it also counts the statements and commits they cost.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import inspect
 import math
 import shutil
@@ -68,7 +69,8 @@ if TYPE_CHECKING:
 # sandbox_commands  commands started in the sandbox
 # broker_requests   HTTP requests to the broker (each is a round trip)
 # command_kib       bytes of command start requests, argv included, in KiB rounded up
-# archive_uploads   tar archives sent to the sandbox; upload_kib is their size
+# archive_uploads   tar archives uploaded for the sandbox; upload_kib is their size
+#                   uncompressed, which doesn't depend on the zlib that sent them
 # target_cleans     passes that clear the target before copy-in
 # store_calls       session-store calls the Runtime awaits (not the store's own
 #                   nested calls)
@@ -98,11 +100,13 @@ BUDGETS: dict[str, dict[str, int]] = {
     "list_files": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 55},
     "exec_command": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 1},
     # Setup of the generated source tree (_SOURCE_FILES files, _SOURCE_BYTES bytes),
-    # then copy-back of the two files the tool calls changed.
+    # then copy-back of the two files the tool calls changed. A copy in is two broker
+    # requests, its start and its commit, beside the upload to storage; a copy out is one
+    # and the download. The fake answers each finished copy at once, so none is polled.
     "sandbox allocation": {"sandbox_commands": 0, "broker_requests": 2},
     "sandbox setup": {
         "sandbox_commands": 3,
-        "broker_requests": 7,
+        "broker_requests": 8,
         "command_kib": 111,
         "archive_uploads": 1,
         "upload_kib": 460,
@@ -115,7 +119,7 @@ BUDGETS: dict[str, dict[str, int]] = {
     "reused sandbox allocation": {"sandbox_commands": 0, "broker_requests": 1},
     "reused sandbox setup": {
         "sandbox_commands": 4,
-        "broker_requests": 9,
+        "broker_requests": 10,
         "command_kib": 118,
         "archive_uploads": 1,
         "upload_kib": 10,
@@ -241,10 +245,12 @@ class _BrokerMeter:
         self.broker = broker
         self.commands = 0
         self.requests = 0
+        self.stored = 0
 
     def mark(self) -> None:
         self.commands = len(self.broker.started)
         self.requests = len(self.broker.requests)
+        self.stored = len(self.broker.storage_requests)
 
     def take(self, *, archives: bool = False) -> tuple[dict[str, int], dict[str, Any]]:
         commands = self.broker.started[self.commands :]
@@ -262,10 +268,12 @@ class _BrokerMeter:
             "requests": dict(Counter(_request_label(request) for request in requests)),
         }
         if archives:
-            uploads = [request for request in requests if request.method == "PUT"]
+            stored = self.broker.storage_requests[self.stored :]
+            uploads = [request for request in stored if request.method == "PUT"]
             counts["archive_uploads"] = len(uploads)
-            counts["upload_kib"] = _kib(sum(len(request.content) for request in uploads))
-            breakdown["upload_bytes"] = [len(request.content) for request in uploads]
+            sizes = [len(gzip.decompress(request.content)) for request in uploads]
+            counts["upload_kib"] = _kib(sum(sizes))
+            breakdown["upload_bytes"] = sizes
         self.mark()
         return counts, breakdown
 

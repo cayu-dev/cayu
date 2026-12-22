@@ -6,20 +6,20 @@ import asyncio
 import contextlib
 import hashlib
 import io
-import logging
+import json
 import posixpath
 import re
 import secrets
 import tarfile
 import tempfile
 import zlib
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from typing import IO, Any, BinaryIO, Literal, TypeVar
-from urllib.parse import quote
+from typing import Any, BinaryIO, Protocol, TypeVar, cast
 
+from cayu._task_wait import run_thread_to_completion
 from cayu._validation import canonical_durable_json_bytes
 from cayu.environments.admission import (
     ExecutionAdmissionCandidate,
@@ -52,16 +52,17 @@ from cayu.runners.base import (
     copy_exec_command,
 )
 from cayu.sandbox_broker.client import (
+    _BUSY_RETRY_PAUSES,
+    _BUSY_RETRY_SECONDS,
     _HANDOVER_WAIT_SECONDS,
     JSON_OUTPUT_EXPANSION,
-    MAX_ARCHIVE_BYTES,
     MAX_ARCHIVE_PATHS,
+    MAX_COMMAND_ARGUMENT_BYTES,
     MAX_COMMAND_OUTPUT_BYTES,
     MAX_COMMAND_STDIN_BYTES,
     MAX_STDIO_CHUNK_BYTES,
     MAX_WAIT_SECONDS,
     MIN_COMMAND_OUTPUT_BYTES,
-    SandboxArchiveEncoding,
     SandboxArchiveTooLargeError,
     SandboxBrokerClient,
     SandboxBrokerError,
@@ -83,24 +84,20 @@ from cayu.sandbox_broker.client import (
 )
 from cayu.sandbox_broker.lease import SandboxLeaseKeeper
 from cayu.workspaces import RunnerWorkspace
+from cayu.workspaces._tar import tar_archive_size_bound
 from cayu.workspaces.base import TarStreamReadResult
 
 __all__ = [
     "BROKERED_SANDBOX_CANDIDATE",
-    "ArchiveCompressionMode",
     "BrokeredSandboxRunner",
     "BrokeredSandboxWorkspace",
-    "StagedCopiesMode",
     "sandbox_capability_claims",
-    "validate_archive_compression_mode",
 ]
 
-_LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
 BROKERED_SANDBOX_ROOT = "/workspace"
 #: Admission candidate and evidence subject for brokered sandboxes.
 BROKERED_SANDBOX_CANDIDATE = "cayu-cloud-sandbox"
-_BUSY_RETRY_SECONDS = 120.0
 _START_RECOVERY_SECONDS = 120.0
 _POLL_RECOVERY_GRACE_SECONDS = 120.0
 #: How long an abandoned command's stop is confirmed for, counted once its start has
@@ -126,22 +123,8 @@ _HANDOVER_NOTICE = (
 _REMAINING_LIFETIME_REFUSAL = re.compile(r"remaining lifetime \((\d+) seconds\)")
 _ADMISSION_PROBE_TIMEOUT_SECONDS = 10
 _SHA256_IDENTITY = re.compile(r"sha256:[0-9a-f]{64}\Z")
-# Leave room in each archive for tar headers, long-name records and padding.
-_ARCHIVE_MEMBER_OVERHEAD = 4 * 1024
-_ARCHIVE_END_BYTES = 1024
-_ARCHIVE_QUERY_BUDGET = 6 * 1024
-#: The largest file the brokered workspace can move in one archive.
-MAX_TRANSFER_FILE_BYTES = MAX_ARCHIVE_BYTES - 64 * 1024
 #: What a staged copy of one file may take beyond the file: its tar headers and padding.
 STAGED_FILE_OVERHEAD_BYTES = 64 * 1024
-#: When a brokered workspace uses the sandbox's staged copies.
-StagedCopiesMode = Literal["auto", "never", "always"]
-#: Whether a brokered workspace compresses the archives it uploads.
-ArchiveCompressionMode = Literal["auto", "gzip", "none"]
-# What one compressed archive may unpack to, well inside what a broker extracts per upload.
-_COMPRESSED_ARCHIVE_MAX_MEMBERS = 20_000
-_COMPRESSED_ARCHIVE_MAX_UNPACKED_BYTES = 256 * 1024 * 1024
-_GZIP_LEVEL = 6
 
 
 def sandbox_capability_claims(
@@ -480,50 +463,41 @@ class BrokeredSandboxRunner(Runner):
             ),
         )
 
-    async def put_archive(
-        self,
-        data: bytes,
-        *,
-        path: str | None = None,
-        encoding: SandboxArchiveEncoding | None = None,
-    ) -> dict:
-        """Extract a tar (gzip-compressed with ``encoding="gzip"``) under
-        ``/workspace/<path>`` through the broker."""
-
-        self._ensure_exec_open()
-        self._require_lease()
-        try:
-            return await self._client.put_archive(
-                self.sandbox.id, data, path=path, encoding=encoding
-            )
-        except (SandboxNotReadyError, SandboxNotFoundError) as error:
-            raise self._lease_lost(error) from None
-
-    async def get_archive(self, paths: Sequence[str]):
-        self._ensure_exec_open()
-        self._require_lease()
-        try:
-            return await self._client.get_archive(self.sandbox.id, paths=paths)
-        except (SandboxNotReadyError, SandboxNotFoundError) as error:
-            raise self._lease_lost(error) from None
-
     @property
     def staged_copies(self) -> SandboxStagedCopies | None:
-        """What the sandbox offers for staged copies, or None when only archives work."""
+        """What the sandbox offers for staged copies, or None when no files can be copied."""
 
         return self.sandbox.staged_copies
 
-    async def copy_in(
-        self, source: BinaryIO, *, size: int, sha256: str, path: str | None = None
-    ) -> SandboxCopy:
-        """Extract a tar of any size the sandbox's staged copies take, through storage."""
-
+    def _admit_copy(self) -> None:
         self._ensure_exec_open()
         self._require_lease()
+
+    async def copy_in(
+        self,
+        source: bytes | BinaryIO,
+        *,
+        size: int | None = None,
+        sha256: str | None = None,
+        path: str | None = None,
+    ) -> SandboxCopy:
+        """Extract a tar under ``/workspace/<path>``; see ``SandboxBrokerClient.copy_in``.
+
+        ``source`` is bytes or a binary stream of any size the sandbox's staged copies take.
+        Only a stream that can't seek needs its ``size`` and ``sha256``.
+        """
+
+        self._admit_copy()
         dispatch = _CopyInDispatch()
         try:
             return await self._client.copy_in(
-                self.sandbox.id, source, size=size, sha256=sha256, path=path, _dispatch=dispatch
+                self.sandbox.id,
+                source,
+                size=size,
+                sha256=sha256,
+                path=path,
+                _dispatch=dispatch,
+                _admit=self._admit_copy,
             )
         except (SandboxNotReadyError, SandboxNotFoundError) as error:
             raise self._lease_lost(error) from None
@@ -539,17 +513,26 @@ class BrokeredSandboxRunner(Runner):
         self,
         sink: BinaryIO,
         *,
-        max_bytes: int,
+        max_bytes: int | None = None,
         paths: Sequence[str] = (),
         excludes: Sequence[str] = (),
     ) -> SandboxCopy:
-        """Write a tar of ``paths`` to ``sink`` through storage; see ``SandboxBrokerClient``."""
+        """Write a tar of ``paths`` to ``sink``; see ``SandboxBrokerClient.copy_out``.
 
-        self._ensure_exec_open()
-        self._require_lease()
+        Without ``max_bytes`` the tar may be as large as the sandbox's staged copies take.
+        """
+
+        self._admit_copy()
+        if max_bytes is None and self.staged_copies is not None:
+            max_bytes = self.staged_copies.max_bytes
         try:
             return await self._client.copy_out(
-                self.sandbox.id, sink, max_bytes=max_bytes, paths=paths, excludes=excludes
+                self.sandbox.id,
+                sink,
+                max_bytes=max_bytes,
+                paths=paths,
+                excludes=excludes,
+                _admit=self._admit_copy,
             )
         except (SandboxNotReadyError, SandboxNotFoundError) as error:
             raise self._lease_lost(error) from None
@@ -742,7 +725,7 @@ class BrokeredSandboxRunner(Runner):
         busy_deadline = loop.time() + _BUSY_RETRY_SECONDS
         recovery_deadline = loop.time() + _START_RECOVERY_SECONDS
         handover_deadline = loop.time() + _HANDOVER_WAIT_SECONDS
-        delay = 0.25
+        delay, longest_delay = _BUSY_RETRY_PAUSES
         lifetime_retried = False
         while True:
             # Every dispatch, retries included, must pass the exec fence: another
@@ -810,7 +793,7 @@ class BrokeredSandboxRunner(Runner):
                     await self._settle_cancelled(command_id, dispatch)
                     raise
             await asyncio.sleep(delay)
-            delay = min(delay * 2, 2.0)
+            delay = min(delay * 2, longest_delay)
 
     async def _cancel_until_finished(self, command_id: str, deadline: float) -> SandboxCommand:
         command = await self._client.cancel_command(self.sandbox.id, command_id)
@@ -1144,68 +1127,33 @@ class _BrokeredInteractiveProcess(RunnerInteractiveProcess):
             await asyncio.sleep(1.0)
 
 
+#: The compression of a tree copied in. Moving bytes into the sandbox is the slow part, so
+#: a tree is worth compressing, but it is compressed twice, once to measure it and once to
+#: send it. zlib's fastest level already saves most of the bytes, and the few more a higher
+#: one saves don't pay for both passes, least of all on a slow CPU.
+_GZIP_LEVEL = 1
+#: The input the compressor gets at a time, in both passes. The upload reads as much at once.
+_GZIP_BLOCK_BYTES = 1024 * 1024
+
+
 class BrokeredSandboxWorkspace(RunnerWorkspace):
-    """``RunnerWorkspace`` whose bulk copies go through the broker's archive routes.
+    """``RunnerWorkspace`` whose bulk copies are the sandbox's staged copies.
 
-    File tools run through commands like any runner workspace. Copy-in
-    uploads the tree in archives of at most ``MAX_ARCHIVE_BYTES`` each, after
-    checking every member against the workspace's exclusions; copy-back reads
-    the named files in batches with the selective archive read, splitting a
-    batch the broker reports as too large.
-
-    ``staged_copies`` chooses when staged copies are used. With ``"auto"`` (the
-    default), where the sandbox offers them, a tree larger than one archive
-    goes in as one staged copy, and a file too large for one archive comes back
-    as one; a staged copy-in that fails while the runner stays usable is sent
-    again as split archives. With ``"never"`` only archives are used, so one
-    file must fit in one archive. ``"always"`` sends every copy-in, whatever
-    its size, as one staged copy and refuses a sandbox that offers none.
-
-    ``archive_compression`` chooses whether split archives are gzip-compressed,
-    so each carries several times more of the tree. With ``"auto"`` (the
-    default) they are where the sandbox lists ``"gzip"`` in its
-    ``archive_encodings``; ``"gzip"`` always compresses them, for a broker known
-    to unpack them that doesn't say so; ``"none"`` sends plain tar. A file too
-    incompressible to fit one compressed archive goes in a plain one. The next
-    archive is prepared while the current one uploads. Staged copies stay plain
-    tar.
+    File tools run through commands like any runner workspace. Copy-in sends
+    the tree as one staged copy, gzip-compressed, after checking every member against the
+    workspace's exclusions; copy-back reads the named files in batches, one
+    staged copy each, and halves a batch that is more than one copy may carry.
+    A sandbox whose record offers no staged copies is refused.
     """
 
-    def __init__(
-        self,
-        runner: BrokeredSandboxRunner,
-        *,
-        staged_copies: StagedCopiesMode = "auto",
-        archive_compression: ArchiveCompressionMode = "auto",
-        **kwargs: Any,
-    ) -> None:
+    #: Copy-back spools each batch to a temporary file beside the archive it writes.
+    spools_tar_stream = True
+
+    def __init__(self, runner: BrokeredSandboxRunner, **kwargs: Any) -> None:
         if not isinstance(runner, BrokeredSandboxRunner):
             raise TypeError("BrokeredSandboxWorkspace requires a BrokeredSandboxRunner.")
-        self.staged_copies = validate_staged_copies_mode(staged_copies)
-        self.archive_compression = validate_archive_compression_mode(archive_compression)
         super().__init__(runner, **kwargs)
         self._brokered_runner = runner
-
-    def _offered_staged_copies(self) -> SandboxStagedCopies | None:
-        """The sandbox's staged copies this workspace may use, or None."""
-
-        if self.staged_copies == "never":
-            return None
-        staged = self._brokered_runner.staged_copies
-        if staged is None and self.staged_copies == "always":
-            raise RuntimeError(
-                "staged_copies='always', but this sandbox broker offers no staged copies."
-            )
-        return staged
-
-    def _archive_encoding(self) -> SandboxArchiveEncoding | None:
-        """How split archives are compressed for this sandbox, or None for plain tar."""
-
-        if self.archive_compression == "none":
-            return None
-        if self.archive_compression == "gzip":
-            return "gzip"
-        return "gzip" if "gzip" in self._brokered_runner.sandbox.archive_encodings else None
 
     def tar_stream_writer(self):
         return self
@@ -1214,60 +1162,61 @@ class BrokeredSandboxWorkspace(RunnerWorkspace):
         return self
 
     async def write_tar_stream(self, source: BinaryIO, *, archive_bytes: int) -> None:
+        """Copy the tree in as one staged copy, a gzip tar, after checking every member.
+
+        A seekable source (``SyncBinding`` hands over its sealed, capacity-owned
+        archive) is read twice: once to check it and learn the compressed size
+        and digest, and once to compress it again as it is uploaded, so no host
+        copy is made beside it. Only a source that can't seek is spooled to a
+        host temporary file first, uncompressed; that spool is outside any
+        ``staging_capacity``. A tree gzip doesn't make smaller goes as it is.
+        """
+
         if isinstance(source, (str, bytes, bytearray, memoryview)) or not callable(
             getattr(source, "read", None)
         ):
             raise TypeError("BrokeredSandboxWorkspace tar source must be a binary stream.")
         if type(archive_bytes) is not int or archive_bytes < 0:
             raise ValueError("BrokeredSandboxWorkspace archive_bytes must be a non-negative int.")
-        staged = self._offered_staged_copies()
-        if staged is not None and self.staged_copies == "always":
-            await self._write_staged(source, archive_bytes, staged)
-            return
-        # Include the splitter's conservative per-member allowance when selecting
-        # staging. Preserve split uploads when the tree exceeds the staged cap.
-        if (
-            staged is not None
-            and archive_bytes <= staged.max_bytes
-            and _sealed_size(archive_bytes + _ARCHIVE_MEMBER_OVERHEAD) > MAX_ARCHIVE_BYTES
-        ):
-            await self._write_staged(source, archive_bytes, staged)
-            return
-        await self._write_split(source, archive_bytes)
-
-    async def _write_split(self, source: BinaryIO, archive_bytes: int) -> None:
-        """Check every member, then upload the tree in archives of at most
-        ``MAX_ARCHIVE_BYTES`` each, so a refused tree uploads nothing."""
-
+        staged = require_staged_copies(self._brokered_runner.sandbox)
         if source.seekable():
-            origin = source.tell()
-            await asyncio.to_thread(self._spool_checked, source, archive_bytes, None, True)
-            source.seek(origin)
-            await self._put_archives(source, archive_bytes)
+            await self._send_checked(source, archive_bytes, staged, spool=None)
             return
         with tempfile.TemporaryFile() as spool:
-            await asyncio.to_thread(self._spool_checked, source, archive_bytes, spool, True)
-            spool.seek(0)
-            await self._put_archives(spool, archive_bytes)
+            await self._send_checked(source, archive_bytes, staged, spool=spool)
 
-    async def _put_archives(self, source: BinaryIO, archive_bytes: int) -> None:
-        """Upload the archives in order, preparing the next while one uploads."""
+    async def _send_checked(
+        self,
+        source: BinaryIO,
+        archive_bytes: int,
+        staged: SandboxStagedCopies,
+        *,
+        spool: BinaryIO | None,
+    ) -> None:
+        """Check the archive, writing it to ``spool`` if given, and copy it in from there."""
 
-        archives = self._split_archive(source, archive_bytes, self._archive_encoding())
-        prepared = asyncio.ensure_future(asyncio.to_thread(_next_archive, archives))
+        archive = source if spool is None else spool
+        origin = archive.tell()
         try:
-            # Shielded: cancelling the wait can't stop the thread preparing the archive.
-            while (archive := await asyncio.shield(prepared)) is not None:
-                prepared = asyncio.ensure_future(asyncio.to_thread(_next_archive, archives))
-                data, encoding = archive
-                await self._brokered_runner.put_archive(data, path=self.cwd, encoding=encoding)
+            checked = await run_thread_to_completion(
+                self._spool_checked, source, archive_bytes, spool
+            )
+            archive.seek(origin)
+            sent, size, digest = archive, archive_bytes, checked.sha256
+            if checked.gzip_bytes < archive_bytes:
+                size, digest = checked.gzip_bytes, checked.gzip_sha256
+                sent = cast("BinaryIO", _GzipReader(archive, archive_bytes, gzip_bytes=size))
+            if size > staged.max_bytes:
+                form = "plain" if sent is archive else f"gzip, {archive_bytes} uncompressed"
+                raise RuntimeError(
+                    f"Workspace archive of {size} bytes as sent ({form}) exceeds the sandbox's "
+                    f"staged copy limit (staged_copies.max_bytes) of {staged.max_bytes} bytes."
+                )
+            # The broker checks the upload against this digest, so a source that
+            # changed between the passes is refused rather than extracted.
+            await self._brokered_runner.copy_in(sent, size=size, sha256=digest, path=self.cwd)
         finally:
-            # The generator can't be closed while a thread still advances it.
-            if not prepared.done():
-                await asyncio.wait({prepared})
-            if not prepared.cancelled():
-                prepared.exception()
-            archives.close()
+            archive.seek(origin)
 
     async def read_tar_stream(
         self,
@@ -1289,82 +1238,100 @@ class BrokeredSandboxWorkspace(RunnerWorkspace):
             if posixpath.isabs(path) or path == ".." or path.startswith("../"):
                 raise ValueError("Workspace tar paths must be relative.")
             self._require_path_allowed(path)
+        staged = require_staged_copies(self._brokered_runner.sandbox)
         budget = _CopyBackBudget(
             per_file=self.default_read_limit_bytes if max_file_bytes is None else max_file_bytes,
             total_limit=max_total_bytes,
         )
+        # The most the whole archive may take, which is what ``SyncBinding`` reserves for
+        # it, and again for a batch's spool (``spools_tar_stream``).
+        content = budget.per_file * len(requested)
+        if max_total_bytes is not None:
+            content = min(content, max_total_bytes)
+        archive_bound = tar_archive_size_bound(content, requested)
+        if max_archive_bytes is not None:
+            archive_bound = min(archive_bound, max_archive_bytes)
         sink = _CountingWriter(destination, limit=max_archive_bytes)
         with tarfile.open(fileobj=sink, mode="w|", format=tarfile.PAX_FORMAT) as archive:
-            for batch in _query_batches(requested, prefix=self.cwd):
-                await self._stream_batch(batch, archive, budget)
+            for batch in _copy_back_batches(requested, prefix=self._copy_prefix):
+                await self._stream_batch(batch, archive, budget, staged, archive_bound)
         return TarStreamReadResult(archive_bytes=sink.written)
+
+    @property
+    def _copy_prefix(self) -> str:
+        """What turns a path of this workspace into one under ``/workspace``."""
+
+        return "" if self.cwd is None else self.cwd.rstrip("/") + "/"
 
     async def _stream_batch(
         self,
         batch: tuple[str, ...],
         destination: tarfile.TarFile,
         budget: _CopyBackBudget,
+        staged: SandboxStagedCopies,
+        archive_bound: int,
     ) -> None:
         """Copy one batch into ``destination`` under the transfer limits.
 
-        At most one broker archive (``MAX_ARCHIVE_BYTES``) is held at a time,
-        and every member is checked against the per-file and total limits
-        before its content is read, so files grown in the sandbox after the
-        manifest can't make the Agent buffer more than one archive plus the
-        limits allow.
+        Each copy is spooled to a temporary file and bounded by the content the
+        limits still allow plus its tar framing, and every member is checked
+        against the per-file and total limits before its content is read, so
+        files grown in the sandbox after the manifest can't make the Agent
+        spool or buffer more than the limits allow.
+
+        A spool never holds more than ``archive_bound``, the whole archive's: a
+        batch is part of the tree, but ``max_archive_bytes`` or longer names
+        (``cwd`` leads them in the sandbox) could take its own bound past that.
+        One spool is open at a time, since a refused batch closes its own before
+        its halves are read.
         """
 
-        prefix = "" if self.cwd is None else self.cwd.rstrip("/") + "/"
-        try:
-            result = await self._brokered_runner.get_archive([prefix + path for path in batch])
-        except SandboxArchiveTooLargeError:
-            # Split and keep going: members are checked against the limits as
-            # they arrive, and tar framing makes the reported size no measure
-            # of file content.
-            if len(batch) == 1:
-                staged = self._offered_staged_copies()
-                if staged is None:
-                    raise RuntimeError(
-                        f"Workspace file is larger than one broker archive: {batch[0]}"
-                    ) from None
-                await self._stream_staged(batch[0], destination, budget, staged)
-                return
-            middle = len(batch) // 2
-            await self._stream_batch(batch[:middle], destination, budget)
-            await self._stream_batch(batch[middle:], destination, budget)
-            return
-        self._absorb(io.BytesIO(result.data), result.missing_paths, batch, destination, budget)
-
-    async def _stream_staged(
-        self,
-        path: str,
-        destination: tarfile.TarFile,
-        budget: _CopyBackBudget,
-        staged: SandboxStagedCopies,
-    ) -> None:
-        """Copy back one file too large for an archive as a staged copy, within the limits."""
-
-        prefix = "" if self.cwd is None else self.cwd.rstrip("/") + "/"
-        file_limit = budget.per_file + STAGED_FILE_OVERHEAD_BYTES
-        limit = min(staged.max_bytes, file_limit)
+        paths = [self._copy_prefix + path for path in batch]
+        framing = tar_archive_size_bound(0, paths)
+        by_files = budget.per_file * len(batch) + framing
+        allowed = (
+            by_files if budget.remaining is None else min(by_files, budget.remaining + framing)
+        )
+        limit = min(staged.max_bytes, allowed, archive_bound)
         with tempfile.TemporaryFile() as spool:
             try:
-                copy = await self._brokered_runner.copy_out(
-                    spool, max_bytes=limit, paths=[prefix + path]
-                )
+                copy = await self._brokered_runner.copy_out(spool, max_bytes=limit, paths=paths)
             except SandboxArchiveTooLargeError as error:
-                if error.code == "copy_too_large" or limit < file_limit:
-                    # The sandbox's staged copies, not the transfer limits, stopped it.
+                refused_here = error.code != "copy_too_large"
+                if refused_here and (error.bytes or 0) > allowed:
+                    # The transfer limits stopped it: a file is over its own, or all are together.
+                    if allowed == by_files or (error.bytes or 0) > by_files:
+                        which = (
+                            "Workspace file" if len(batch) == 1 else "One of these workspace files"
+                        )
+                        raise RuntimeError(
+                            f"{which} exceeds max_file_bytes={budget.per_file}: "
+                            + ", ".join(batch)[:500]
+                        ) from None
+                    raise budget.total_exceeded() from None
+                # The sandbox's staged copies or the archive's bound stopped it, which
+                # fewer files may fit.
+                if len(batch) == 1 and refused_here and limit < staged.max_bytes:
+                    raise RuntimeError(
+                        f"Workspace transfer exceeds its archive limit of {archive_bound} "
+                        f"bytes: {batch[0]}"
+                    ) from None
+                if len(batch) == 1:
                     raise RuntimeError(
                         "Workspace file is larger than the sandbox's staged copies allow "
                         f"({staged.max_bytes} bytes per copy, {staged.sandbox_max_bytes} per "
-                        f"sandbox): {path}"
+                        f"sandbox): {batch[0]}"
                     ) from None
-                raise RuntimeError(
-                    f"Workspace file exceeds max_file_bytes={budget.per_file}: {path}"
-                ) from None
-            spool.seek(0)
-            self._absorb(spool, copy.missing, (path,), destination, budget)
+            else:
+                spool.seek(0)
+                # Even when cancelled, the thread has finished with both files before they close.
+                await run_thread_to_completion(
+                    self._absorb, spool, copy.missing, batch, destination, budget
+                )
+                return
+        middle = len(batch) // 2
+        for half in (batch[:middle], batch[middle:]):
+            await self._stream_batch(half, destination, budget, staged, archive_bound)
 
     def _absorb(
         self,
@@ -1376,7 +1343,7 @@ class BrokeredSandboxWorkspace(RunnerWorkspace):
     ) -> None:
         """Move the batch's files from one broker archive into ``destination``."""
 
-        prefix = "" if self.cwd is None else self.cwd.rstrip("/") + "/"
+        prefix = self._copy_prefix
         if missing:
             raise FileNotFoundError(
                 "Workspace files disappeared before copy-back: " + ", ".join(sorted(missing))[:500]
@@ -1407,89 +1374,22 @@ class BrokeredSandboxWorkspace(RunnerWorkspace):
         if found != wanted:
             raise RuntimeError("Broker archive did not return every requested file.")
 
-    async def _write_staged(
-        self, source: BinaryIO, archive_bytes: int, staged: SandboxStagedCopies
-    ) -> None:
-        """Copy the tree in as one staged copy, after checking every member.
-
-        A seekable source (``SyncBinding`` hands over its sealed, capacity-owned
-        archive) is checked in one pass and uploaded from its start in a
-        second, so no host copy is made beside it. Only a source that can't
-        seek is spooled to a host temporary file first; that spool is outside
-        any ``staging_capacity``.
-
-        With ``staged_copies="auto"``, a staged copy that fails while the runner
-        stays usable is sent again as split archives. A failed copy can leave
-        part of the same tree extracted; the archives write every member again
-        over it. A copy whose stop the broker can't confirm closes the runner,
-        so it is never raced.
-        """
-
-        if archive_bytes > staged.max_bytes:
-            raise RuntimeError(
-                f"Workspace archive of {archive_bytes} bytes exceeds the broker's staged copy "
-                f"limit of {staged.max_bytes} bytes."
-            )
-        if source.seekable():
-            origin = source.tell()
-            digest = await asyncio.to_thread(self._spool_checked, source, archive_bytes, None)
-            # The broker checks the upload against this digest, so a source that
-            # changed between the passes is refused rather than extracted.
-            source.seek(origin)
-            await self._copy_in_or_split(source, origin, archive_bytes, digest)
-            return
-        with tempfile.TemporaryFile() as spool:
-            digest = await asyncio.to_thread(self._spool_checked, source, archive_bytes, spool)
-            spool.seek(0)
-            await self._copy_in_or_split(spool, 0, archive_bytes, digest)
-
-    async def _copy_in_or_split(
-        self, source: BinaryIO, origin: int, archive_bytes: int, digest: str
-    ) -> None:
-        try:
-            await self._brokered_runner.copy_in(
-                source, size=archive_bytes, sha256=digest, path=self.cwd
-            )
-            return
-        except SandboxLeaseLostError:
-            raise
-        except SandboxBrokerError as error:
-            if self.staged_copies != "auto" or not _exec_usable(self._brokered_runner):
-                raise
-            _LOGGER.warning(
-                "Staged copy-in to brokered sandbox %s failed (%s); sending the workspace "
-                "as split archives instead.",
-                self._brokered_runner.sandbox_id,
-                error.code or type(error).__name__,
-            )
-            failure = error
-        source.seek(origin)
-        try:
-            await self._write_split(source, archive_bytes)
-        except Exception as split_error:
-            # A file too large for one archive can only move staged; report why
-            # staging failed too.
-            split_error.add_note(
-                f"The workspace was sent as split archives after its staged copy failed "
-                f"({failure.code or type(failure).__name__})."
-            )
-            raise
-
     def _spool_checked(
         self,
         source: BinaryIO,
         archive_bytes: int,
         spool: BinaryIO | None,
-        split: bool = False,
-    ) -> str:
-        """Read the archive, checking its members as the split path does, and return its
-        SHA-256. With a ``spool`` every byte is written there; without one ``source``
-        must be seekable, and is read again to check what follows its last member.
-        With ``split`` every file must also fit one broker archive."""
+    ) -> _CheckedArchive:
+        """Read the archive, checking its members and measuring it plain and compressed.
+
+        With a ``spool`` every byte is written there; without one ``source`` must be
+        seekable, and is read again to check what follows its last member.
+        """
 
         origin = source.tell() if spool is None else 0
         limited = _LimitedReader(source, archive_bytes)
-        tee = _TeeReader(limited, spool)
+        compressed = _GzipMeasure()
+        tee = _TeeReader(limited, *([] if spool is None else [spool]), compressed)
         with tarfile.open(fileobj=tee, mode="r|") as incoming:
             for member in incoming:
                 name = posixpath.normpath(member.name)
@@ -1502,8 +1402,6 @@ class BrokeredSandboxWorkspace(RunnerWorkspace):
                     raise ValueError("Workspace archive members must be relative files.")
                 if member.isreg():
                     self._require_path_allowed(name)
-                    if split:
-                        _require_one_archive(name, member.size)
             parsed_bytes = incoming.offset
             while tee.read(1 << 16):
                 pass
@@ -1519,147 +1417,21 @@ class BrokeredSandboxWorkspace(RunnerWorkspace):
             remaining -= len(trailing)
             if any(trailing):
                 raise ValueError("Workspace archive has unvalidated trailing content.")
-        return tee.hexdigest()
-
-    def _split_archive(
-        self, source: BinaryIO, archive_bytes: int, encoding: SandboxArchiveEncoding | None
-    ) -> Generator[_SplitArchive]:
-        """The tree as archives of at most ``MAX_ARCHIVE_BYTES`` each, gzip-compressed
-        with ``encoding="gzip"``, prepared one at a time."""
-
-        limited = _LimitedReader(source, archive_bytes)
-        sink: _ArchiveSink | None = None
-        with tarfile.open(fileobj=limited, mode="r|") as incoming:
-            for member in incoming:
-                name = posixpath.normpath(member.name)
-                if (
-                    posixpath.isabs(member.name)
-                    or name == ".."
-                    or name.startswith("../")
-                    or not (member.isreg() or member.isdir())
-                ):
-                    raise ValueError("Workspace archive members must be relative files.")
-                if member.isreg():
-                    self._require_path_allowed(name)
-                    _require_one_archive(name, member.size)
-                needed = _ARCHIVE_MEMBER_OVERHEAD + _padded(member.size)
-                if sink is not None and not sink.fits(needed):
-                    yield sink.sealed()
-                    sink = None
-                if sink is None:
-                    sink = _ArchiveSink(encoding)
-                    if encoding is not None and not sink.fits(needed):
-                        # A file too incompressible for a compressed archive goes in a plain one.
-                        sink = _ArchiveSink(None)
-                sink.add(member, incoming.extractfile(member) if member.isreg() else None)
-                if encoding is not None and sink.encoding is None:
-                    # Only the file that needed it travels plain.
-                    yield sink.sealed()
-                    sink = None
-            # Consume the end-of-archive padding so the size check sees every byte.
-            while limited.read(1 << 16):
-                pass
-        if limited.read_bytes != archive_bytes:
-            raise RuntimeError("Workspace archive stream did not match its declared size.")
-        if sink is not None:
-            yield sink.sealed()
-
-
-#: One split archive: its bytes and how they're compressed.
-_SplitArchive = tuple[bytes, SandboxArchiveEncoding | None]
-
-
-def _next_archive(archives: Generator[_SplitArchive]) -> _SplitArchive | None:
-    return next(archives, None)
-
-
-def _require_one_archive(name: str, size: int) -> None:
-    if _sealed_size(_ARCHIVE_MEMBER_OVERHEAD + _padded(size)) > MAX_ARCHIVE_BYTES:
-        raise RuntimeError(f"Workspace file is larger than one broker archive: {name[:200]}")
-
-
-def _deflate_bound(size: int) -> int:
-    """Upper bound of the gzip bytes deflating ``size`` more bytes adds, trailer included.
-
-    zlib bounds one deflate at ``size + size/4096 + size/16384 + 13`` plus its
-    wrapper; this leaves more room.
-    """
-
-    return size + (size >> 10) + 1024
-
-
-class _ArchiveSink(io.RawIOBase):
-    """Where one split archive is written: as plain tar, or through a gzip compressor.
-
-    ``fits`` bounds the sealed archive by the bytes already compressed plus what
-    deflating the rest could take, and flushes the compressor to learn the real
-    size only when that bound doesn't fit.
-    """
-
-    def __init__(self, encoding: SandboxArchiveEncoding | None) -> None:
-        self.encoding = encoding
-        self._buffer = io.BytesIO()
-        self._compressor = (
-            None if encoding is None else zlib.compressobj(_GZIP_LEVEL, zlib.DEFLATED, 31)
+        compressed.finish()
+        return _CheckedArchive(
+            sha256=tee.hexdigest(),
+            gzip_bytes=compressed.size,
+            gzip_sha256=compressed.hexdigest(),
         )
-        self._written = 0
-        self._unflushed = 0
-        self._members = 0
-        self._unpacked = 0
-        self._archive = tarfile.TarFile(fileobj=self, mode="w", format=tarfile.PAX_FORMAT)
 
-    def writable(self) -> bool:
-        return True
 
-    # tarfile writes through write and reads its starting offset from tell.
-    def write(self, data) -> int:
-        self._written += len(data)
-        if self._compressor is None:
-            self._buffer.write(data)
-        else:
-            self._buffer.write(self._compressor.compress(data))
-            self._unflushed += len(data)
-        return len(data)
+@dataclass(frozen=True)
+class _CheckedArchive:
+    """What an archive's first pass learned: its digest, and its size and digest as gzip."""
 
-    def tell(self) -> int:
-        return self._written
-
-    def fits(self, needed: int) -> bool:
-        """Whether a member taking ``needed`` tar bytes still fits once the archive is sealed."""
-
-        if self._compressor is None:
-            return _sealed_size(self._written + needed) <= MAX_ARCHIVE_BYTES
-        if (
-            self._members >= _COMPRESSED_ARCHIVE_MAX_MEMBERS
-            or self._unpacked + needed > _COMPRESSED_ARCHIVE_MAX_UNPACKED_BYTES
-        ):
-            return False
-        # Sealing adds the end-of-archive blocks and padding to a whole tar record.
-        more = needed + _ARCHIVE_END_BYTES + tarfile.RECORDSIZE
-        if self._bound(more) <= MAX_ARCHIVE_BYTES:
-            return True
-        if not self._unflushed:
-            return False
-        self._buffer.write(self._compressor.flush(zlib.Z_SYNC_FLUSH))
-        self._unflushed = 0
-        return self._bound(more) <= MAX_ARCHIVE_BYTES
-
-    def _bound(self, more: int) -> int:
-        return self._buffer.tell() + _deflate_bound(self._unflushed + more)
-
-    def add(self, member: tarfile.TarInfo, content: IO[bytes] | None) -> None:
-        self._archive.addfile(member, content)
-        self._members += 1
-        self._unpacked += member.size if member.isreg() else 0
-
-    def sealed(self) -> _SplitArchive:
-        self._archive.close()
-        if self._compressor is not None:
-            self._buffer.write(self._compressor.flush())
-        data = self._buffer.getvalue()
-        if len(data) > MAX_ARCHIVE_BYTES:
-            raise RuntimeError("A workspace archive outgrew its bound while being compressed.")
-        return data, self.encoding
+    sha256: str
+    gzip_bytes: int
+    gzip_sha256: str
 
 
 @dataclass
@@ -1669,8 +1441,8 @@ class _CopyBackBudget:
     total: int = 0
 
     @property
-    def remaining(self) -> float:
-        return float("inf") if self.total_limit is None else self.total_limit - self.total
+    def remaining(self) -> int | None:
+        return None if self.total_limit is None else self.total_limit - self.total
 
     def total_exceeded(self) -> RuntimeError:
         return RuntimeError(f"Workspace transfer exceeds max_total_bytes={self.total_limit}.")
@@ -1678,7 +1450,7 @@ class _CopyBackBudget:
     def admit(self, path: str, size: int) -> None:
         if size > self.per_file:
             raise RuntimeError(f"Workspace file exceeds max_file_bytes={self.per_file}: {path}")
-        if size > self.remaining:
+        if self.remaining is not None and size > self.remaining:
             raise self.total_exceeded()
         self.total += size
 
@@ -1707,12 +1479,16 @@ class _LimitedReader(io.RawIOBase):
         return len(data)
 
 
-class _TeeReader(io.RawIOBase):
-    """Reads through ``source``, hashing every byte and copying it into ``sink`` if given."""
+class _Sink(Protocol):
+    def write(self, data: bytes, /) -> object: ...
 
-    def __init__(self, source: io.RawIOBase, sink: BinaryIO | None) -> None:
+
+class _TeeReader(io.RawIOBase):
+    """Reads through ``source``, hashing every byte and copying it into each of ``sinks``."""
+
+    def __init__(self, source: io.RawIOBase, *sinks: _Sink) -> None:
         self._source = source
-        self._sink = sink
+        self._sinks = sinks
         self._digest = hashlib.sha256()
 
     def readable(self) -> bool:
@@ -1721,8 +1497,8 @@ class _TeeReader(io.RawIOBase):
     def read(self, size: int = -1) -> bytes:
         data = self._source.read(size)
         if data:
-            if self._sink is not None:
-                self._sink.write(data)
+            for sink in self._sinks:
+                sink.write(data)
             self._digest.update(data)
         return data
 
@@ -1733,6 +1509,119 @@ class _TeeReader(io.RawIOBase):
 
     def hexdigest(self) -> str:
         return self._digest.hexdigest()
+
+
+class _GzipEncoder:
+    """Compresses a stream so that the same bytes in give the same bytes out.
+
+    A deflate implementation may choose differently when its input is cut
+    differently, so the input reaches it in blocks of one size however it was
+    read. zlib writes the gzip header itself, with no name and a zero mtime.
+    """
+
+    def __init__(self) -> None:
+        self._deflate = zlib.compressobj(_GZIP_LEVEL, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+        self._pending = bytearray()
+
+    def feed(self, data: bytes) -> bytes:
+        self._pending += data
+        compressed = bytearray()
+        while len(self._pending) >= _GZIP_BLOCK_BYTES:
+            compressed += self._deflate.compress(self._pending[:_GZIP_BLOCK_BYTES])
+            del self._pending[:_GZIP_BLOCK_BYTES]
+        return bytes(compressed)
+
+    def finish(self) -> bytes:
+        return self._deflate.compress(self._pending) + self._deflate.flush()
+
+
+class _GzipMeasure:
+    """Learns the size and SHA-256 of what is written to it, compressed, and keeps none of it."""
+
+    def __init__(self) -> None:
+        self._encoder = _GzipEncoder()
+        self._digest = hashlib.sha256()
+        self.size = 0
+
+    def write(self, data: bytes) -> None:
+        self._count(self._encoder.feed(data))
+
+    def finish(self) -> None:
+        self._count(self._encoder.finish())
+
+    def hexdigest(self) -> str:
+        return self._digest.hexdigest()
+
+    def _count(self, compressed: bytes) -> None:
+        self.size += len(compressed)
+        self._digest.update(compressed)
+
+
+class _GzipReader(io.RawIOBase):
+    """Reads ``archive_bytes`` of ``source``, from where it stands, compressed on the way.
+
+    It seeks only to its start, to be sent again, and then compresses from
+    ``source``'s start too. ``gzip_bytes`` is what the first pass measured; a source that
+    has changed so that it comes to another size raises instead of ending early or late.
+    """
+
+    def __init__(self, source: BinaryIO, archive_bytes: int, *, gzip_bytes: int) -> None:
+        self._source = source
+        self._origin = source.tell()
+        self._archive_bytes = archive_bytes
+        self._gzip_bytes = gzip_bytes
+        self._restart()
+
+    def _restart(self) -> None:
+        self._encoder = _GzipEncoder()
+        self._unread = self._archive_bytes
+        self._ready = bytearray()
+        self._finished = False
+        self._position = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._position
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence != io.SEEK_SET or offset != 0:
+            raise io.UnsupportedOperation("A compressed archive seeks only to its start.")
+        self._source.seek(self._origin)
+        self._restart()
+        return 0
+
+    def read(self, size: int | None = -1) -> bytes:
+        everything = size is None or size < 0
+        while not self._finished and (everything or len(self._ready) < size):
+            self._compress_more()
+        data = bytes(self._ready if everything else self._ready[:size])
+        del self._ready[: len(data)]
+        self._position += len(data)
+        return data
+
+    def readinto(self, buffer) -> int:
+        data = self.read(len(buffer))
+        buffer[: len(data)] = data
+        return len(data)
+
+    def _compress_more(self) -> None:
+        if self._unread:
+            data = self._source.read(min(_GZIP_BLOCK_BYTES, self._unread))
+            if not data:
+                raise RuntimeError("Workspace archive stream did not match its declared size.")
+            self._unread -= len(data)
+            self._ready += self._encoder.feed(data)
+        else:
+            self._ready += self._encoder.finish()
+            self._finished = True
+        size = self._position + len(self._ready)
+        if size > self._gzip_bytes or (self._finished and size != self._gzip_bytes):
+            raise RuntimeError("Workspace archive changed while it was being copied in.")
 
 
 class _CountingWriter(io.RawIOBase):
@@ -1753,32 +1642,15 @@ class _CountingWriter(io.RawIOBase):
         return size
 
 
-def validate_archive_compression_mode(value: object) -> ArchiveCompressionMode:
-    if value == "auto" and type(value) is str:
-        return "auto"
-    if value == "gzip" and type(value) is str:
-        return "gzip"
-    if value == "none" and type(value) is str:
-        return "none"
-    raise ValueError("archive_compression must be 'auto', 'gzip' or 'none'.")
+def require_staged_copies(sandbox: SandboxRecord) -> SandboxStagedCopies:
+    """The sandbox's staged copies, the only way files move in and out of it."""
 
-
-def validate_staged_copies_mode(value: object) -> StagedCopiesMode:
-    if value == "auto" and type(value) is str:
-        return "auto"
-    if value == "never" and type(value) is str:
-        return "never"
-    if value == "always" and type(value) is str:
-        return "always"
-    raise ValueError("staged_copies must be 'auto', 'never' or 'always'.")
-
-
-def _exec_usable(runner: BrokeredSandboxRunner) -> bool:
-    try:
-        runner._ensure_exec_open()
-    except RuntimeError:
-        return False
-    return True
+    if sandbox.staged_copies is None:
+        raise RuntimeError(
+            f"Brokered sandbox {sandbox.id} offers no staged copies (its record's staged_copies "
+            "is empty), so no files can be copied in or out of it."
+        )
+    return sandbox.staged_copies
 
 
 def _refused_remaining_lifetime(error: SandboxBrokerRefusedError) -> int | None:
@@ -1832,29 +1704,26 @@ def _kill_receipt(status: str) -> dict[str, Any]:
     )
 
 
-def _padded(size: int) -> int:
-    return (size + 511) // 512 * 512
+def _copy_back_batches(paths: tuple[str, ...], *, prefix: str) -> list[tuple[str, ...]]:
+    """Group paths so each staged copy names at most what one copy out may.
 
-
-def _sealed_size(member_bytes: int) -> int:
-    """Upper bound of a sealed archive: members, terminator, then padding to a tar record."""
-
-    return -(-(member_bytes + _ARCHIVE_END_BYTES) // tarfile.RECORDSIZE) * tarfile.RECORDSIZE
-
-
-def _query_batches(paths: tuple[str, ...], *, prefix: str | None) -> list[tuple[str, ...]]:
-    """Group paths so each archive read stays within the broker's path and URL bounds."""
+    The broker hands the paths to the sandbox as one process argument, the JSON list
+    ``json.dumps`` writes, so the list is held to an argument's bytes as well.
+    """
 
     batches: list[tuple[str, ...]] = []
     current: list[str] = []
-    budget = 0
+    argument_bytes = len("[]")
     for path in paths:
-        cost = len(quote(f"{prefix or ''}/{path}", safe="")) + len("&path=")
-        if current and (len(current) >= MAX_ARCHIVE_PATHS or budget + cost > _ARCHIVE_QUERY_BUDGET):
+        # A path and the ", " before the next one.
+        cost = len(json.dumps(prefix + path)) + len(", ")
+        if current and (
+            len(current) >= MAX_ARCHIVE_PATHS or argument_bytes + cost > MAX_COMMAND_ARGUMENT_BYTES
+        ):
             batches.append(tuple(current))
-            current, budget = [], 0
+            current, argument_bytes = [], len("[]")
         current.append(path)
-        budget += cost
+        argument_bytes += cost
     if current:
         batches.append(tuple(current))
     return batches

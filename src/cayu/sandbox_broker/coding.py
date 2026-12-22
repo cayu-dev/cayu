@@ -109,15 +109,11 @@ from cayu.sandbox_broker.queue import (
 )
 from cayu.sandbox_broker.runner import (
     BROKERED_SANDBOX_CANDIDATE,
-    MAX_TRANSFER_FILE_BYTES,
     STAGED_FILE_OVERHEAD_BYTES,
-    ArchiveCompressionMode,
     BrokeredSandboxRunner,
     BrokeredSandboxWorkspace,
-    StagedCopiesMode,
+    require_staged_copies,
     sandbox_capability_claims,
-    validate_archive_compression_mode,
-    validate_staged_copies_mode,
 )
 from cayu.workspaces import LocalWorkspace, RunnerWorkspace, Workspace
 from cayu.workspaces._workspace_origin import metadata_with_workspace_origin
@@ -717,17 +713,10 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     ``setup_command_timeout_s`` (default 600 s); a failure ends with a
     masked tail of the command's output.
 
-    ``staged_copies`` chooses when the workspace moves through the sandbox's
-    staged copies (see ``BrokeredSandboxWorkspace``): ``"auto"`` (the default)
-    where needed, falling back to split archives when a staged copy-in fails;
-    ``"never"``; or ``"always"``, which refuses a sandbox without them. Without
-    ``transfer_limits`` the largest file follows each sandbox: what its staged
-    copies carry where it offers them, otherwise one broker archive.
-
-    ``archive_compression`` chooses whether the split archives copy-in uploads
-    are gzip-compressed (see ``BrokeredSandboxWorkspace``): ``"auto"`` (the
-    default) where the sandbox says it unpacks them, ``"gzip"`` always, or
-    ``"none"``.
+    The workspace moves through the sandbox's staged copies (see
+    ``BrokeredSandboxWorkspace``); a sandbox that offers none is refused and
+    destroyed. Without ``transfer_limits`` the largest file follows each
+    sandbox: what one of its staged copies carries.
 
     ``toolchain_profile`` binds every sandbox to one neutral
     ``CodingToolchainProfile``, so ``run_check`` and ``run_command`` with that
@@ -787,8 +776,6 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         workspace_setup_commands: Sequence[str] = (),
         toolchain_profile: CodingToolchainProfile | None = None,
         setup_command_timeout_s: int = DEFAULT_BROKERED_SETUP_COMMAND_TIMEOUT_SECONDS,
-        staged_copies: StagedCopiesMode = "auto",
-        archive_compression: ArchiveCompressionMode = "auto",
         knowledge_store: KnowledgeStore | None = None,
         knowledge_access_scope: KnowledgeAccessScope | None = None,
         workspace_repository: str | None = None,
@@ -824,24 +811,13 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             validate_git_egress(owned_repositories, egress, owned_hosts)
         if type(image) is not str or not image.strip():
             raise ValueError("image must name a sandbox catalog entry.")
-        owned_staged_copies = validate_staged_copies_mode(staged_copies)
-        owned_archive_compression = validate_archive_compression_mode(archive_compression)
-        # Without explicit limits, the largest file follows what each sandbox
-        # can carry: its staged copies where it offers them, else one archive.
+        # Without explicit limits, the largest file follows what each sandbox's
+        # staged copies carry.
         self._max_file_bytes_follow_sandbox = transfer_limits is None
         if transfer_limits is None:
-            transfer_limits = SandboxWorkspaceTransferLimits(max_file_bytes=MAX_TRANSFER_FILE_BYTES)
+            transfer_limits = SandboxWorkspaceTransferLimits()
         elif type(transfer_limits) is not SandboxWorkspaceTransferLimits:
             raise TypeError("transfer_limits must be SandboxWorkspaceTransferLimits.")
-        elif (
-            owned_staged_copies == "never"
-            and transfer_limits.max_file_bytes > MAX_TRANSFER_FILE_BYTES
-        ):
-            raise ValueError(
-                f"transfer_limits.max_file_bytes={transfer_limits.max_file_bytes} needs staged "
-                f"copies, which staged_copies='never' turns off; one broker archive carries "
-                f"files of at most {MAX_TRANSFER_FILE_BYTES} bytes."
-            )
         if type(ready_timeout_s) not in {int, float} or ready_timeout_s <= 0:
             raise ValueError("ready_timeout_s must be positive.")
         if type(git_baseline) is not bool:
@@ -895,8 +871,6 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         self.renew_every_s = renew_every_s
         self.git_baseline = git_baseline
         self.setup_command_timeout_s = validate_setup_command_timeout(setup_command_timeout_s)
-        self.staged_copies: StagedCopiesMode = owned_staged_copies
-        self.archive_compression: ArchiveCompressionMode = owned_archive_compression
         #: Whether and how sandboxes outlive their sessions; ``None`` destroys each.
         self.reuse = reuse
         #: The pool shared with other factories, or ``None`` when this factory keeps its own.
@@ -954,8 +928,6 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             "workspace_setup_commands": self.workspace_setup_commands,
             "toolchain_profile": self.toolchain_profile,
             "setup_command_timeout_s": self.setup_command_timeout_s,
-            "staged_copies": self.staged_copies,
-            "archive_compression": self.archive_compression,
             "knowledge_store": self._knowledge_store,
             "knowledge_access_scope": self._knowledge_access_scope,
             "reuse": self.reuse,
@@ -1491,27 +1463,17 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         return remaining >= reuse.min_lifetime_seconds
 
     def _require_transfer_capacity(self, sandbox: SandboxRecord) -> None:
-        """Refuse a sandbox that can't move the largest file the limits allow.
+        """Refuse a sandbox that can't move files, or the largest one explicit limits allow."""
 
-        One archive carries a file of up to ``MAX_TRANSFER_FILE_BYTES``; a larger
-        one moves only as a staged copy, which the install must offer and size.
-        With ``staged_copies="always"`` the sandbox must offer staged copies.
-        """
-
-        staged = sandbox.staged_copies
-        if self.staged_copies == "always" and staged is None:
-            raise RuntimeError(
-                "staged_copies='always', but this sandbox broker offers no staged copies."
-            )
-        limits = self.transfer_limits
-        if self._max_file_bytes_follow_sandbox or limits.max_file_bytes <= MAX_TRANSFER_FILE_BYTES:
+        staged = require_staged_copies(sandbox)
+        if self._max_file_bytes_follow_sandbox:
             return
-        needed = limits.max_file_bytes + STAGED_FILE_OVERHEAD_BYTES
-        if staged is None or staged.max_bytes < needed:
+        needed = self.transfer_limits.max_file_bytes + STAGED_FILE_OVERHEAD_BYTES
+        if staged.max_bytes < needed:
             raise RuntimeError(
-                f"transfer_limits.max_file_bytes={limits.max_file_bytes} needs staged copies of "
-                f"at least {needed} bytes, which this sandbox broker doesn't offer; one broker "
-                f"archive carries files of at most {MAX_TRANSFER_FILE_BYTES} bytes."
+                f"transfer_limits.max_file_bytes={self.transfer_limits.max_file_bytes} needs "
+                f"staged copies of at least {needed} bytes, and this sandbox's carry at most "
+                f"{staged.max_bytes} (its staged_copies.max_bytes)."
             )
 
     async def _allocate(self, request: EnvironmentFactoryRequest) -> SandboxRecord:
@@ -1605,18 +1567,11 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         """The largest file one session moves through this sandbox."""
 
         limits = self.transfer_limits
-        staged = sandbox.staged_copies
-        if (
-            not self._max_file_bytes_follow_sandbox
-            or staged is None
-            or self.staged_copies == "never"
-        ):
+        if not self._max_file_bytes_follow_sandbox:
             return limits.max_file_bytes
         # A file moves alone as one staged copy, beside its tar framing.
-        return max(
-            limits.max_file_bytes,
-            min(staged.max_bytes - STAGED_FILE_OVERHEAD_BYTES, limits.max_total_bytes),
-        )
+        staged = require_staged_copies(sandbox)
+        return min(staged.max_bytes - STAGED_FILE_OVERHEAD_BYTES, limits.max_total_bytes)
 
     def _binding(
         self,
@@ -1628,8 +1583,6 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         limits = self.transfer_limits
         excluded = self._excluded
         excluded_patterns = self._excluded_patterns
-        staged_copies = self.staged_copies
-        archive_compression = self.archive_compression
 
         def target_plan(context: SyncBindingContext) -> SyncTargetWorkspacePlan:
             runner = context.runner
@@ -1638,8 +1591,6 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             return SyncTargetWorkspacePlan(
                 workspace=BrokeredSandboxWorkspace(
                     runner,
-                    staged_copies=staged_copies,
-                    archive_compression=archive_compression,
                     workspace_id=f"brokered-sandbox:{context.session_id}",
                     excluded_directory_names=excluded,
                     excluded_path_patterns=excluded_patterns,
@@ -1824,7 +1775,6 @@ def _configuration_fingerprint(factory: BrokeredSandboxCodingEnvironmentFactory)
         "egress": factory.egress,
         "sync_back": factory.sync_back,
         "git_baseline": factory.git_baseline,
-        "staged_copies": factory.staged_copies,
         "transfer_limits": {
             "max_files": limits.max_files,
             # Without explicit limits it follows each sandbox's staged copies.
@@ -1921,10 +1871,8 @@ class BrokeredCodingBackendOptions:
     broker: SandboxBrokerClient | None = None
     labels: Mapping[str, str] | None = None
     git_baseline: bool = True
-    staged_copies: StagedCopiesMode = "auto"
     #: How long a create may wait in Cloud's queue for capacity (see the factory).
     queue_seconds: int = 0
-    archive_compression: ArchiveCompressionMode = "auto"
     #: Keep sandboxes between sessions (see the factory); ``None`` destroys each.
     reuse: BrokeredSandboxReuse | None = None
 
@@ -1936,8 +1884,6 @@ class BrokeredCodingBackendOptions:
             raise TypeError("broker must be a SandboxBrokerClient or None.")
         if type(self.git_baseline) is not bool:
             raise TypeError("git_baseline must be a bool.")
-        validate_staged_copies_mode(self.staged_copies)
-        validate_archive_compression_mode(self.archive_compression)
         validate_queue_seconds(self.queue_seconds)
         if self.reuse is not None and type(self.reuse) is not BrokeredSandboxReuse:
             raise TypeError("reuse must be a BrokeredSandboxReuse or None.")
@@ -2057,8 +2003,6 @@ def brokered_coding_backend(context: Any) -> Any:
             transfer_limits=options.transfer_limits,
             git_baseline=options.git_baseline,
             toolchain_profile=profile,
-            staged_copies=options.staged_copies,
-            archive_compression=options.archive_compression,
             queue_seconds=options.queue_seconds,
             reuse=options.reuse,
             knowledge_store=knowledge_store,

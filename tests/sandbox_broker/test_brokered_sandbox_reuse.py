@@ -535,7 +535,7 @@ def test_detach_refuses_while_a_cancelled_command_is_settling(tmp_path: Path) ->
 
 
 def _uploads(broker: FakeBroker) -> int:
-    return len([call for call in broker.calls if call[0] == "PUT"])
+    return len([request for request in broker.storage_requests if request.method == "PUT"])
 
 
 def test_a_reused_sandbox_receives_only_the_files_that_changed(tmp_path: Path) -> None:

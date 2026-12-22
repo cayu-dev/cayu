@@ -211,14 +211,13 @@ def test_each_request_carries_the_request_timeout(override: float | None, monkey
     assert seen == {"c1": expected + 20, "renew": expected}
 
 
-def test_archive_transfers_back_off_longer_than_other_retries(monkeypatch) -> None:
+def test_a_retryable_answer_is_asked_again_after_quick_pauses(monkeypatch) -> None:
     pauses = _sleep_recorder(monkeypatch)
     sent: list[str] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
         sent.append(f"{request.method} {request.url.path.rsplit('/', 1)[-1]}")
-        # The broker's transfer wait ran out; the contract makes the retry safe.
-        return httpx.Response(503, json={"error": {"code": "operation_timed_out"}})
+        return httpx.Response(503, text="")
 
     client = SandboxBrokerClient(
         SandboxBrokerSettings(api_url=API_URL, application_id=APPLICATION, token=TOKEN),
@@ -232,12 +231,9 @@ def test_archive_transfers_back_off_longer_than_other_retries(monkeypatch) -> No
         return list(pauses)
 
     async def scenario():
-        transfer = [2.0, 4.0, 8.0]
-        assert await failing(client.put_archive("sbx_1", _tar({"a": b"1"}))) == transfer
-        assert await failing(client.get_archive("sbx_1", paths=["a"])) == transfer
-        # Other calls, interactive stdio included, keep their quick retries.
         quick = [0.5, 1.0, 2.0]
         assert await failing(client.renew("sbx_1", lease_seconds=60)) == quick
+        assert await failing(client.start_copy_out("sbx_1", "out", paths=["a"])) == quick
         assert await failing(client.write_command_stdin("sbx_1", "c1", offset=0)) == quick
         assert await failing(client.read_command_stdout("sbx_1", "c1", offset=0)) == quick
         # A call that must not be replayed is still sent once.
@@ -291,29 +287,6 @@ def test_a_starting_sandbox_is_seen_ready_soon_without_many_reads(
     assert len(reads) == read_count
 
 
-def test_a_lost_transfer_answer_is_retried_with_the_transfer_backoff(monkeypatch) -> None:
-    pauses = _sleep_recorder(monkeypatch)
-    answers = iter([httpx.ReadTimeout("slow"), httpx.ReadTimeout("slow")])
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        answer = next(answers, None)
-        if answer is not None:
-            raise answer
-        return httpx.Response(200, json={"files": 1, "bytes": 1})
-
-    client = SandboxBrokerClient(
-        SandboxBrokerSettings(api_url=API_URL, application_id=APPLICATION, token=TOKEN),
-        transport=httpx.MockTransport(handler),
-    )
-
-    async def scenario():
-        assert await client.put_archive("sbx_1", _tar({"a": b"1"})) == {"files": 1, "bytes": 1}
-        await client.aclose()
-
-    asyncio.run(scenario())
-    assert pauses == [2.0, 4.0]
-
-
 def test_a_handover_answer_is_asked_again_after_the_pause_it_names(monkeypatch) -> None:
     pauses = _sleep_recorder(monkeypatch)
     answers = iter(["3", "3"])
@@ -326,7 +299,8 @@ def test_a_handover_answer_is_asked_again_after_the_pause_it_names(monkeypatch) 
                 json={"error": {"code": "sandbox_handover", "message": "moving", "detail": {}}},
                 headers={"Retry-After": retry_after},
             )
-        return httpx.Response(200, json={"files": 1, "bytes": 1})
+        assert request.method == "POST" and request.url.path.endswith("/copies")
+        return httpx.Response(202, json={"copy_id": "out", "direction": "out", "status": "pending"})
 
     client = SandboxBrokerClient(
         SandboxBrokerSettings(api_url=API_URL, application_id=APPLICATION, token=TOKEN),
@@ -335,7 +309,7 @@ def test_a_handover_answer_is_asked_again_after_the_pause_it_names(monkeypatch) 
 
     async def scenario():
         # A handover doesn't use up the quick retries: it waits as long as the broker asks.
-        assert await client.put_archive("sbx_1", _tar({"a": b"1"})) == {"files": 1, "bytes": 1}
+        assert (await client.start_copy_out("sbx_1", "out")).status == "pending"
         await client.aclose()
 
     asyncio.run(scenario())
@@ -846,13 +820,12 @@ def test_a_session_copies_in_runs_tools_through_the_broker_and_copies_back(
     assert (source / "calc.py").read_bytes() == b"def add(a, b):\n    return a - b\n"
     assert sandbox.status == "destroyed" and sandbox.destroy_reason == "requested"
     assert sandbox.body["egress"] == {"mode": "public_web"}
-    # Copy-in used one archive upload with the executable bit, and copy-back
-    # read the changed file with the selective archive read.
-    assert [call for call in broker.calls if call[0] == "PUT"] == [
-        ("PUT", f"/{sandbox.id}/archive")
-    ]
+    # Copy-in was one staged copy with the executable bit, and copy-back another
+    # that named only the changed file.
+    copy_in, copy_out = sandbox.copies.values()
+    assert (copy_in["direction"], copy_out["direction"]) == ("in", "out")
+    assert copy_out["paths"] == ["calc_fixed.py"]
     assert os.access(sandbox.root / "run.sh", os.X_OK)
-    assert broker.archive_gets == 1
 
     # Each environment operation records how long its steps took.
     def steps(event_type: EventType) -> list[str]:
@@ -920,7 +893,7 @@ def test_copy_back_reads_only_the_files_the_session_changed(tmp_path: Path) -> N
     assert snapshot.metadata["unchanged_files"] >= 1
     assert (source / "calc.py").read_bytes() == b"def add(a, b):\n    return a + b\n"
     assert os.access(source / "run.sh", os.X_OK)
-    assert broker.archive_gets == 1
+    assert broker.copy_outs == 1
     assert broker.live() == []
 
 
@@ -1252,257 +1225,11 @@ def test_a_resumed_session_gets_a_fresh_sandbox_each_turn(tmp_path: Path) -> Non
     assert len(broker.sandboxes) == 2 and broker.live() == []
 
 
-def test_large_trees_move_in_several_archives(tmp_path: Path, monkeypatch) -> None:
-    limit = 64 * 1024
-    monkeypatch.setattr(runner_module, "MAX_ARCHIVE_BYTES", limit)
-    broker = FakeBroker(tmp_path / "cloud")
-    broker.archive_limit = limit
-    source = tmp_path / "source"
-    source.mkdir()
-    names = [f"data/part-{index}.bin" for index in range(10)]
-    (source / "data").mkdir()
-    for index, name in enumerate(names):
-        (source / name).write_bytes(bytes([index]) * 20_000)
-
-    async def scenario():
-        runner = await _ready_runner(broker)
-        workspace = BrokeredSandboxWorkspace(runner)
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w:") as archive:
-            for name in names:
-                archive.add(source / name, arcname=name)
-        data = buffer.getvalue()
-        await workspace.write_tar_stream(io.BytesIO(data), archive_bytes=len(data))
-        puts = [call for call in broker.calls if call[0] == "PUT"]
-        assert len(puts) >= 4
-        # Every upload, padding to the tar record included, fit the bound.
-        sizes = [len(request.content) for request in broker.requests if request.method == "PUT"]
-        assert max(sizes) <= limit
-        for name in names:
-            assert (broker.sandboxes[runner.sandbox_id].root / name).read_bytes() == (
-                source / name
-            ).read_bytes()
-        # Reading them back splits the batch the broker reports as too large.
-        sink = io.BytesIO()
-        result = await workspace.read_tar_stream(names, sink, max_file_bytes=limit)
-        assert result.archive_bytes == len(sink.getvalue())
-        assert broker.archive_gets > 1
-        with tarfile.open(fileobj=io.BytesIO(sink.getvalue()), mode="r:") as archive:
-            members = {member.name: member for member in archive}
-            assert sorted(members) == sorted(names)
-            assert members[names[3]].uname == "cayu.git-mode.v1"
-            assert archive.extractfile(names[3]).read() == bytes([3]) * 20_000
-        with pytest.raises(FileNotFoundError, match="data/gone.txt"):
-            await workspace.read_tar_stream(["data/gone.txt"], io.BytesIO())
-        await runner.close()
-
-    asyncio.run(scenario())
-
-
-def _text_tree(count: int, size: int) -> dict[str, bytes]:
-    # Source-like files: compressible, but not one repeated byte.
-    return {
-        f"src/module_{index}.py": b"".join(
-            f"def function_{index}_{line}(value):\n    return value + {line}\n".encode()
-            for line in range(size // 48)
-        )[:size]
-        for index in range(count)
-    }
-
-
-def _puts(broker: FakeBroker) -> list[httpx.Request]:
-    return [request for request in broker.requests if request.method == "PUT"]
-
-
-@pytest.mark.parametrize(
-    ("offered", "mode", "compressed"),
-    [
-        (("gzip",), "auto", True),
-        ((), "auto", False),
-        ((), "gzip", True),
-        (("gzip",), "none", False),
-    ],
-)
-def test_split_archives_are_compressed_where_the_sandbox_unpacks_them(
-    tmp_path: Path, monkeypatch, offered: tuple[str, ...], mode: str, compressed: bool
-) -> None:
-    limit = 64 * 1024
-    monkeypatch.setattr(runner_module, "MAX_ARCHIVE_BYTES", limit)
-    broker = FakeBroker(tmp_path / "cloud")
-    broker.archive_limit = limit
-    broker.archive_encodings = offered
-    files = _text_tree(40, 12_000)
-
-    async def scenario():
-        runner = await _ready_runner(broker)
-        workspace = BrokeredSandboxWorkspace(runner, archive_compression=mode)
-        data = _tar(files)
-        await workspace.write_tar_stream(io.BytesIO(data), archive_bytes=len(data))
-        await runner.close()
-        return runner.sandbox_id
-
-    sandbox_id = asyncio.run(scenario())
-    puts = _puts(broker)
-    assert all(len(request.content) <= limit for request in puts)
-    encodings = {request.headers.get("content-encoding") for request in puts}
-    if compressed:
-        # 480 KB of source moves in a couple of archives instead of nine.
-        assert encodings == {"gzip"} and len(puts) <= 2
-    else:
-        assert encodings == {None} and len(puts) >= 8
-    for name, content in files.items():
-        assert (broker.sandboxes[sandbox_id].root / name).read_bytes() == content
-
-
-def test_an_incompressible_file_goes_in_a_plain_archive(tmp_path: Path, monkeypatch) -> None:
-    limit = 64 * 1024
-    monkeypatch.setattr(runner_module, "MAX_ARCHIVE_BYTES", limit)
-    broker = FakeBroker(tmp_path / "cloud")
-    broker.archive_limit = limit
-    broker.archive_encodings = ("gzip",)
-    # Fits one plain archive, but not the bound a compressed one must allow for.
-    noise = os.urandom(54_000)
-    files = {"a.py": b"print('a')\n" * 100, "noise.bin": noise, "z.py": b"print('z')\n" * 100}
-
-    async def scenario():
-        runner = await _ready_runner(broker)
-        workspace = BrokeredSandboxWorkspace(runner)
-        data = _tar(files)
-        await workspace.write_tar_stream(io.BytesIO(data), archive_bytes=len(data))
-        await runner.close()
-        return runner.sandbox_id
-
-    sandbox_id = asyncio.run(scenario())
-    puts = _puts(broker)
-    assert [request.headers.get("content-encoding") for request in puts] == ["gzip", None, "gzip"]
-    assert all(len(request.content) <= limit for request in puts)
-    for name, content in files.items():
-        assert (broker.sandboxes[sandbox_id].root / name).read_bytes() == content
-
-
-@pytest.mark.parametrize("compression", ["gzip", "none"])
-def test_a_tree_with_a_file_too_large_for_an_archive_uploads_nothing(
-    tmp_path: Path, monkeypatch, compression: str
-) -> None:
-    limit = 64 * 1024
-    monkeypatch.setattr(runner_module, "MAX_ARCHIVE_BYTES", limit)
-    broker = FakeBroker(tmp_path / "cloud")
-    broker.archive_limit = limit
-    files = {**_text_tree(20, 12_000), "zz/huge.bin": b"x" * limit}
-
-    async def scenario():
-        runner = await _ready_runner(broker)
-        workspace = BrokeredSandboxWorkspace(
-            runner, staged_copies="never", archive_compression=compression
-        )
-        data = _tar(files)
-        with pytest.raises(RuntimeError, match="larger than one broker archive: zz/huge.bin"):
-            await workspace.write_tar_stream(io.BytesIO(data), archive_bytes=len(data))
-        # A source that can't seek is checked from a spool, just the same.
-        unseekable = io.BufferedReader(io.BytesIO(data))
-        unseekable.seekable = lambda: False
-        with pytest.raises(RuntimeError, match="larger than one broker archive"):
-            await workspace.write_tar_stream(unseekable, archive_bytes=len(data))
-        await runner.close()
-
-    asyncio.run(scenario())
-    assert _puts(broker) == []
-
-
-@pytest.mark.parametrize("stop", ["failure", "cancel"])
-def test_a_stopped_upload_stops_the_archives_still_being_prepared(
-    tmp_path: Path, monkeypatch, stop: str
-) -> None:
-    limit = 64 * 1024
-    monkeypatch.setattr(runner_module, "MAX_ARCHIVE_BYTES", limit)
-    broker = FakeBroker(tmp_path / "cloud")
-    broker.archive_limit = limit
-    files = _text_tree(40, 12_000)
-
-    async def scenario():
-        runner = await _ready_runner(broker)
-        sent = []
-        original = runner.put_archive
-        second = asyncio.Event()
-
-        async def put_archive(data, **options):
-            if sent:
-                second.set()
-                if stop == "failure":
-                    raise SandboxBrokerUnavailableError("the broker went away")
-                await asyncio.Event().wait()
-            sent.append(await original(data, **options))
-            return sent[-1]
-
-        runner.put_archive = put_archive
-        workspace = BrokeredSandboxWorkspace(runner, archive_compression="none")
-        data = _tar(files)
-        upload = asyncio.ensure_future(
-            workspace.write_tar_stream(io.BytesIO(data), archive_bytes=len(data))
-        )
-        await second.wait()
-        if stop == "cancel":
-            upload.cancel()
-        expected = SandboxBrokerUnavailableError if stop == "failure" else asyncio.CancelledError
-        with pytest.raises(expected):
-            await upload
-        await runner.close()
-        return sent
-
-    assert len(asyncio.run(scenario())) == 1
-
-
-def test_a_factory_hands_its_archive_compression_to_every_session(tmp_path: Path) -> None:
-    source = _project(tmp_path)
-    broker = FakeBroker(tmp_path / "cloud")
-    broker.archive_encodings = ("gzip",)
-    with pytest.raises(ValueError, match="archive_compression"):
-        _factory(broker, source, archive_compression="zstd")
-    factory = _factory(broker, source)
-    assert factory.archive_compression == "auto"
-    plain = factory.with_source_workspace(LocalWorkspace(source, workspace_id="other"))
-    assert plain.archive_compression == "auto"
-
-    async def scenario(chosen):
-        result = await chosen.create(_request())
-        bound = await _bind(result)
-        await result.environment.binding.finalize(bound, outcome="interrupted")
-
-    asyncio.run(scenario(factory))
-    asyncio.run(scenario(_factory(broker, source, archive_compression="none")))
-    first, second = _puts(broker)
-    assert first.headers.get("content-encoding") == "gzip"
-    assert second.headers.get("content-encoding") is None
-
-
-def test_archive_encodings_keep_only_what_the_client_knows() -> None:
+def test_a_record_that_still_names_archive_encodings_is_read() -> None:
     base = {"id": "s", "image": "coding-python", "egress": {"mode": "none"}, "status": "ready"}
-    record = client_module.SandboxRecord.model_validate
-    assert record(base).archive_encodings == ()
-    assert record({**base, "archive_encodings": ["gzip"]}).archive_encodings == ("gzip",)
-    assert record({**base, "archive_encodings": ["zstd", "gzip", 1]}).archive_encodings == ("gzip",)
-    for value in (None, "gzip", {"gzip": True}):
-        assert record({**base, "archive_encodings": value}).archive_encodings == ()
-
-
-def test_a_gzip_archive_upload_says_so_and_must_be_gzip(tmp_path: Path) -> None:
-    broker = FakeBroker(tmp_path / "cloud")
-
-    async def scenario():
-        runner = await _ready_runner(broker)
-        client = broker.client()
-        with pytest.raises(ValueError, match="gzip magic"):
-            await client.put_archive(runner.sandbox_id, _tar({"a": b"1"}), encoding="gzip")
-        with pytest.raises(ValueError, match="encoding"):
-            await client.put_archive(runner.sandbox_id, b"\x1f\x8b", encoding="zstd")
-        compressed = gzip.compress(_tar({"a.txt": b"1"}))
-        assert (await runner.put_archive(compressed, encoding="gzip"))["files"] == 1
-        await runner.close()
-
-    asyncio.run(scenario())
-    (put,) = _puts(broker)
-    assert put.headers["content-type"] == "application/x-tar"
-    assert put.headers["content-encoding"] == "gzip"
+    for value in (["gzip"], None, {"gzip": True}):
+        record = client_module.SandboxRecord.model_validate({**base, "archive_encodings": value})
+        assert record.id == "s" and not hasattr(record, "archive_encodings")
 
 
 @pytest.mark.parametrize("argument", ["", " ", "\n"])
@@ -1564,44 +1291,45 @@ def test_command_env_matches_the_brokers_limits(env: dict[str, str], refusal: st
             client_module.validate_command_shape(["true"], env, None)
 
 
-def test_copy_back_enforces_the_limits_before_buffering(tmp_path: Path, monkeypatch) -> None:
-    limit = 64 * 1024
-    monkeypatch.setattr(runner_module, "MAX_ARCHIVE_BYTES", limit)
+def test_copy_back_enforces_the_limits_before_downloading(tmp_path: Path) -> None:
     broker = FakeBroker(tmp_path / "cloud")
     names = [f"grown-{index}.bin" for index in range(10)]
+
+    def downloads() -> int:
+        return len([request for request in broker.storage_requests if request.method == "GET"])
 
     async def scenario():
         runner = await _ready_runner(broker)
         root = broker.sandboxes[runner.sandbox_id].root
         for name in names:
             # Files the sandbox grew after the manifest was taken.
-            (root / name).write_bytes(b"x" * 20_000)
+            (root / name).write_bytes(b"x" * 200_000)
         workspace = BrokeredSandboxWorkspace(runner)
-        # Split batches are streamed one archive at a time, and the read stops
-        # at the first member past the total budget.
-        broker.archive_limit = limit
-        with pytest.raises(RuntimeError, match="max_total_bytes=30000"):
-            await workspace.read_tar_stream(names, io.BytesIO(), max_total_bytes=30_000)
-        assert broker.archive_gets < len(names)
-        # Tar framing never counts as content: files that fit the limits
-        # exactly are read even when their combined archive needs a split.
+        # What the limits can't take is refused by its size, before it is downloaded.
+        with pytest.raises(RuntimeError, match="max_total_bytes=300000"):
+            await workspace.read_tar_stream(names, io.BytesIO(), max_total_bytes=300_000)
+        with pytest.raises(RuntimeError, match=r"One of these .*max_file_bytes=1000: grown-0"):
+            await workspace.read_tar_stream(names, io.BytesIO(), max_file_bytes=1000)
+        with pytest.raises(RuntimeError, match=r"^Workspace file .*max_file_bytes=1000: grown-0"):
+            await workspace.read_tar_stream(names[:1], io.BytesIO(), max_file_bytes=1000)
+        assert (broker.copy_outs, downloads()) == (3, 0)
+        # Tar framing never counts as content: files that fit the limits exactly are read.
         exact = names[:3]
-        broker.archive_gets = 0
         sink = io.BytesIO()
         await workspace.read_tar_stream(
-            exact, sink, max_file_bytes=20_000, max_total_bytes=3 * 20_000
+            exact, sink, max_file_bytes=200_000, max_total_bytes=3 * 200_000
         )
-        assert broker.archive_gets > 1
         with tarfile.open(fileobj=io.BytesIO(sink.getvalue()), mode="r:") as archive:
             assert sorted(member.name for member in archive) == sorted(exact)
-        # Within one archive, a member over the budget is refused before it is read.
-        broker.archive_limit = 8 * 1024 * 1024
-        sink = io.BytesIO()
-        with pytest.raises(RuntimeError, match="max_total_bytes=30000"):
-            await workspace.read_tar_stream(names[:3], sink, max_total_bytes=30_000)
-        assert len(sink.getvalue()) < 2 * 20_000
-        with pytest.raises(RuntimeError, match="max_file_bytes=1000"):
-            await workspace.read_tar_stream(names[:1], io.BytesIO(), max_file_bytes=1000)
+        # An overrun that hides in the framing's allowance is refused member by member.
+        (root / "small").write_bytes(b"x" * 1500)
+        (root / "other").write_bytes(b"x" * 1500)
+        for limits, message in (
+            ({"max_file_bytes": 1000}, "max_file_bytes=1000: small"),
+            ({"max_total_bytes": 2000}, "max_total_bytes=2000"),
+        ):
+            with pytest.raises(RuntimeError, match=message):
+                await workspace.read_tar_stream(["small", "other"], io.BytesIO(), **limits)
         await runner.close()
 
     asyncio.run(scenario())
@@ -1617,12 +1345,9 @@ def _tar(files: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
-def test_large_trees_and_files_move_as_staged_copies(tmp_path: Path, monkeypatch) -> None:
+def test_trees_and_files_move_as_staged_copies(tmp_path: Path) -> None:
     limit = 64 * 1024
-    monkeypatch.setattr(runner_module, "MAX_ARCHIVE_BYTES", limit)
     broker = FakeBroker(tmp_path / "cloud")
-    broker.archive_limit = limit
-    broker.staged_copies = {"max_bytes": 8 * 1024 * 1024, "sandbox_max_bytes": 32 * 1024 * 1024}
     big = os.urandom(3 * limit)
     files = {"repo/README.md": b"# repo\n", "repo/objects/pack.bin": big}
 
@@ -1634,16 +1359,15 @@ def test_large_trees_and_files_move_as_staged_copies(tmp_path: Path, monkeypatch
         await workspace.write_tar_stream(io.BytesIO(data), archive_bytes=len(data))
         root = broker.sandboxes[runner.sandbox_id].root
         assert (root / "repo/objects/pack.bin").read_bytes() == big
-        # One staged copy, no archive uploads, and the storage never saw the broker credential.
-        assert [call for call in broker.calls if call[0] == "PUT"] == []
+        # One staged copy, and the storage never saw the broker credential.
         assert [call[1].split("/")[2:] for call in broker.calls if call[0] == "POST"][-2:] == [
             ["copies"],
             ["copies", next(iter(broker.sandboxes[runner.sandbox_id].copies)), "commit"],
         ]
         (upload,) = [request for request in broker.storage_requests if request.method == "PUT"]
         assert "authorization" not in upload.headers
-        assert upload.content == data
-        # A file too large for one archive comes back as one staged copy.
+        assert gzip.decompress(upload.content) == data
+        # A file comes back as one staged copy.
         sink = io.BytesIO()
         await workspace.read_tar_stream(["repo/objects/pack.bin"], sink, max_file_bytes=len(big))
         with tarfile.open(fileobj=io.BytesIO(sink.getvalue()), mode="r:") as archive:
@@ -1659,65 +1383,6 @@ def test_large_trees_and_files_move_as_staged_copies(tmp_path: Path, monkeypatch
         with pytest.raises(ValueError, match="relative files"):
             await workspace.write_tar_stream(io.BytesIO(escaping), archive_bytes=len(escaping))
         await runner.close()
-
-    asyncio.run(scenario())
-
-
-def test_staged_copies_mode_chooses_how_the_workspace_moves(tmp_path: Path, monkeypatch) -> None:
-    limit = 64 * 1024
-    monkeypatch.setattr(runner_module, "MAX_ARCHIVE_BYTES", limit)
-    broker = FakeBroker(tmp_path / "cloud")
-    broker.archive_limit = limit
-    broker.staged_copies = {"max_bytes": 8 * 1024 * 1024, "sandbox_max_bytes": 32 * 1024 * 1024}
-    # Larger than one archive in all, but every file fits in one.
-    files = {f"repo/part-{index}.bin": os.urandom(limit // 2) for index in range(4)}
-    data = _tar(files)
-
-    def archive_puts() -> int:
-        return len([call for call in broker.calls if call[0] == "PUT"])
-
-    def staged_uploads() -> int:
-        return len([request for request in broker.storage_requests if request.method == "PUT"])
-
-    async def scenario():
-        runner = await _ready_runner(broker)
-        root = broker.sandboxes[runner.sandbox_id].root
-        # auto: a staged copy-in that fails part-way is sent again as archives.
-        broker.fail_copy_ins = 1
-        await BrokeredSandboxWorkspace(runner).write_tar_stream(
-            io.BytesIO(data), archive_bytes=len(data)
-        )
-        assert staged_uploads() == 1 and archive_puts() > 1
-        assert {name: (root / name).read_bytes() for name in files} == files
-        # never: archives only, even where staged copies are offered.
-        uploads, puts = staged_uploads(), archive_puts()
-        never = BrokeredSandboxWorkspace(runner, staged_copies="never")
-        await never.write_tar_stream(io.BytesIO(data), archive_bytes=len(data))
-        assert staged_uploads() == uploads and archive_puts() > puts
-        (root / "big.bin").write_bytes(os.urandom(2 * limit))
-        with pytest.raises(RuntimeError, match="larger than one broker archive"):
-            await never.read_tar_stream(["big.bin"], io.BytesIO(), max_file_bytes=4 * limit)
-        # always: even a small tree moves as one staged copy, and a failed one
-        # is not sent again.
-        uploads, puts = staged_uploads(), archive_puts()
-        always = BrokeredSandboxWorkspace(runner, staged_copies="always")
-        small = _tar({"small.txt": b"small"})
-        await always.write_tar_stream(io.BytesIO(small), archive_bytes=len(small))
-        assert staged_uploads() == uploads + 1 and archive_puts() == puts
-        assert (root / "small.txt").read_bytes() == b"small"
-        broker.fail_copy_ins = 1
-        with pytest.raises(SandboxCopyFailedError):
-            await always.write_tar_stream(io.BytesIO(data), archive_bytes=len(data))
-        await runner.close()
-        broker.staged_copies = None
-        plain = await _ready_runner(broker)
-        with pytest.raises(RuntimeError, match="offers no staged copies"):
-            await BrokeredSandboxWorkspace(plain, staged_copies="always").write_tar_stream(
-                io.BytesIO(small), archive_bytes=len(small)
-            )
-        await plain.close()
-        with pytest.raises(ValueError, match="staged_copies"):
-            BrokeredSandboxWorkspace(plain, staged_copies="sometimes")  # type: ignore[arg-type]
 
     asyncio.run(scenario())
 
@@ -1791,14 +1456,18 @@ def test_staged_urls_must_be_https_without_credentials() -> None:
             client_module._staged_url(url)
 
 
-def test_files_larger_than_one_archive_need_staged_copies(tmp_path: Path) -> None:
+def test_a_sandbox_without_large_enough_staged_copies_is_refused(tmp_path: Path) -> None:
     limits = SandboxWorkspaceTransferLimits(max_file_bytes=16 * 1024 * 1024)
     broker = FakeBroker(tmp_path / "cloud")
-    factory = _factory(broker, _project(tmp_path), transfer_limits=limits)
-    with pytest.raises(RuntimeError, match="needs staged copies"):
+    project = _project(tmp_path)
+    broker.staged_copies = None
+    for factory in (_factory(broker, project), _factory(broker, project, transfer_limits=limits)):
+        with pytest.raises(RuntimeError, match="offers no staged copies"):
+            asyncio.run(factory.create(_request()))
+    broker.staged_copies = {"max_bytes": 16 * 1024 * 1024, "sandbox_max_bytes": 64 * 1024 * 1024}
+    with pytest.raises(RuntimeError, match="needs staged copies of at least"):
         asyncio.run(factory.create(_request()))
-    (sandbox,) = broker.sandboxes.values()
-    assert sandbox.status == "destroyed"
+    assert len(broker.sandboxes) == 3 and broker.live() == []
     broker.staged_copies = {"max_bytes": 32 * 1024 * 1024, "sandbox_max_bytes": 64 * 1024 * 1024}
 
     async def scenario():
@@ -1822,8 +1491,6 @@ def test_the_default_file_limit_follows_the_sandboxs_staged_copies(tmp_path: Pat
 
     async def scenario():
         default = _factory(broker, project)
-        # Without staged copies a file must fit in one archive.
-        assert await file_limit(default, "plain") == runner_module.MAX_TRANSFER_FILE_BYTES
         broker.staged_copies = {
             "max_bytes": 32 * 1024 * 1024,
             "sandbox_max_bytes": 64 * 1024 * 1024,
@@ -1831,30 +1498,15 @@ def test_the_default_file_limit_follows_the_sandboxs_staged_copies(tmp_path: Pat
         assert await file_limit(default, "staged") == (
             32 * 1024 * 1024 - runner_module.STAGED_FILE_OVERHEAD_BYTES
         )
-        # Explicit limits and staged_copies="never" keep their own bound.
+        # Explicit limits keep their own bound.
         explicit = _factory(
             broker,
             project,
             transfer_limits=SandboxWorkspaceTransferLimits(max_file_bytes=1024 * 1024),
         )
         assert await file_limit(explicit, "explicit") == 1024 * 1024
-        never = _factory(broker, project, staged_copies="never")
-        assert await file_limit(never, "never") == runner_module.MAX_TRANSFER_FILE_BYTES
 
     asyncio.run(scenario())
-    with pytest.raises(ValueError, match="staged_copies='never'"):
-        _factory(
-            broker,
-            project,
-            staged_copies="never",
-            transfer_limits=SandboxWorkspaceTransferLimits(max_file_bytes=16 * 1024 * 1024),
-        )
-    broker.staged_copies = None
-    always = _factory(broker, project, staged_copies="always")
-    with pytest.raises(RuntimeError, match="offers no staged copies"):
-        asyncio.run(always.create(_request("always")))
-    assert broker.sandboxes[next(reversed(broker.sandboxes))].status == "destroyed"
-    assert always.execution_profile_identity != _factory(broker, project).execution_profile_identity
 
 
 def test_a_tiny_workspace_finalizes_beside_an_8_gib_staged_copy_limit(tmp_path: Path) -> None:
@@ -2967,13 +2619,13 @@ def test_a_start_during_a_handover_waits_for_the_new_owner(tmp_path: Path) -> No
     asyncio.run(scenario())
 
 
-def test_archives_and_renewals_ride_out_a_handover(tmp_path: Path) -> None:
+def test_copies_and_renewals_ride_out_a_handover(tmp_path: Path) -> None:
     broker = FakeBroker(tmp_path / "cloud")
 
     async def scenario():
         runner = await _ready_runner(broker, renew_every_s=30)
         await broker.hand_over(runner.sandbox_id, answers=1)
-        assert (await runner.put_archive(_tar({"a.txt": b"1"})))["files"] == 1
+        assert (await runner.copy_in(_tar({"a.txt": b"1"}))).files == 1
         await broker.hand_over(runner.sandbox_id, answers=1)
         renewals = broker.renewals
         await runner.lease_keeper.renew_now()
@@ -3083,7 +2735,7 @@ def test_failed_setup_destroys_the_sandbox(tmp_path: Path) -> None:
     assert sandbox.status == "destroyed"
 
 
-def test_the_client_covers_the_read_and_archive_routes(tmp_path: Path) -> None:
+def test_the_client_covers_the_read_and_copy_routes(tmp_path: Path) -> None:
     broker = FakeBroker(tmp_path / "cloud")
 
     async def scenario():
@@ -3091,21 +2743,20 @@ def test_the_client_covers_the_read_and_archive_routes(tmp_path: Path) -> None:
         (image,) = await client.list_images()
         assert image.name == "coding-python" and image.guarantees.has("unprivileged_commands")
         runner = await _ready_runner(broker)
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w:") as archive:
-            info = tarfile.TarInfo("notes/a.txt")
-            info.size = 2
-            archive.addfile(info, io.BytesIO(b"hi"))
-        await runner.put_archive(buffer.getvalue())
-        result = await client.get_archive(runner.sandbox_id, paths=["notes", "missing.txt"])
-        assert result.missing_paths == ("missing.txt",)
-        with tarfile.open(fileobj=io.BytesIO(result.data), mode="r:") as archive:
+        await runner.copy_in(_tar({"notes/a.txt": b"hi", "notes/.venv/b": b"no"}))
+        sink = io.BytesIO()
+        copy = await client.copy_out(
+            runner.sandbox_id, sink, paths=["notes", "missing.txt"], excludes=[".venv"]
+        )
+        assert copy.missing == ("missing.txt",)
+        with tarfile.open(fileobj=io.BytesIO(sink.getvalue()), mode="r:") as archive:
             assert archive.extractfile("notes/a.txt").read() == b"hi"
+            assert not [name for name in archive.getnames() if ".venv" in name]
         sandboxes, cursor = await client.list_sandboxes(status="ready")
         assert [record.id for record in sandboxes] == [runner.sandbox_id] and cursor is None
         assert await client.events(runner.sandbox_id) == []
         with pytest.raises(ValueError, match="inside /workspace"):
-            await client.get_archive(runner.sandbox_id, paths=["../etc"])
+            await client.copy_out(runner.sandbox_id, io.BytesIO(), paths=["../etc"])
         await runner.close()
         await client.aclose()
 
@@ -3150,32 +2801,6 @@ def test_the_agent_needs_no_cloud_provider_credential(tmp_path: Path, monkeypatc
     assert probe.stdout.strip() == "[]", probe.stdout
 
 
-@pytest.mark.parametrize("above_staged_cap", [False, True])
-def test_staged_selection_preserves_archive_boundaries(tmp_path, above_staged_cap):
-    broker = FakeBroker(tmp_path / "cloud")
-    broker.staged_copies = {"max_bytes": 16 * 1024 * 1024, "sandbox_max_bytes": 64 * 1024 * 1024}
-    files = (
-        {f"file{i}": b"x" * (1024 * 1024) for i in range(20)}
-        if above_staged_cap
-        else {"near-limit": b"x" * (8 * 1024 * 1024 - 4096)}
-    )
-
-    async def scenario():
-        runner = await _ready_runner(broker)
-        archive = _tar(files)
-        await BrokeredSandboxWorkspace(runner).write_tar_stream(
-            io.BytesIO(archive), archive_bytes=len(archive)
-        )
-        root = broker.sandboxes[runner.sandbox_id].root
-        for name, content in files.items():
-            assert (root / name).read_bytes() == content
-        uploads = [request for request in broker.storage_requests if request.method == "PUT"]
-        assert len(uploads) == (0 if above_staged_cap else 1)
-        await runner.close()
-
-    asyncio.run(scenario())
-
-
 def test_failed_staged_copy_size_uses_archive_too_large_error(tmp_path):
     broker = FakeBroker(tmp_path / "cloud")
     broker.staged_copies = {"max_bytes": 64 * 1024, "sandbox_max_bytes": 1024 * 1024}
@@ -3209,7 +2834,7 @@ def test_staged_archive_rejects_unparsed_trailing_members(tmp_path, separator, s
         workspace = BrokeredSandboxWorkspace(runner)
         source = io.BytesIO(raw) if seekable else io.BufferedReader(_Unseekable(raw))
         with pytest.raises(ValueError, match="unvalidated trailing"):
-            await workspace._write_staged(source, len(raw), runner.staged_copies)
+            await workspace.write_tar_stream(source, archive_bytes=len(raw))
         assert not broker.storage_requests
         assert not (broker.sandboxes[runner.sandbox_id].root / "link").exists()
         await runner.close()
@@ -3596,10 +3221,7 @@ def test_the_interactive_offer_tolerates_its_possible_shapes() -> None:
 
 
 def test_a_staged_copy_over_the_sandbox_budget_says_so(tmp_path, monkeypatch) -> None:
-    limit = 64 * 1024
-    monkeypatch.setattr(runner_module, "MAX_ARCHIVE_BYTES", limit)
     broker = FakeBroker(tmp_path / "cloud")
-    broker.archive_limit = limit
     broker.staged_copies = {"max_bytes": 256 * 1024, "sandbox_max_bytes": 1024 * 1024}
 
     async def scenario():
@@ -3652,12 +3274,10 @@ def test_a_staged_copy_in_spools_only_a_source_that_cannot_seek(tmp_path, monkey
     async def scenario():
         runner = await _ready_runner(broker)
         source = io.BytesIO(data) if seekable else io.BufferedReader(_Unseekable(data))
-        await BrokeredSandboxWorkspace(runner)._write_staged(
-            source, len(data), runner.staged_copies
-        )
+        await BrokeredSandboxWorkspace(runner).write_tar_stream(source, archive_bytes=len(data))
         assert (broker.sandboxes[runner.sandbox_id].root / "a.txt").read_bytes() == b"a" * 1000
         (upload,) = [request for request in broker.storage_requests if request.method == "PUT"]
-        assert upload.content == data
+        assert gzip.decompress(upload.content) == data
         assert len(spools) == (0 if seekable else 1)
         await runner.close()
 

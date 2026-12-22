@@ -4611,7 +4611,8 @@ def _sync_archive_builder_transient_reservation_bound(
     archive_reservation: int,
 ) -> int:
     if source_stream is not None:
-        return 0
+        # A reader that spools holds at most one more archive beside the one it writes.
+        return archive_reservation if source_stream.spools_tar_stream else 0
     if isinstance(source, BoundedTarReader):
         return archive_reservation
     return max(

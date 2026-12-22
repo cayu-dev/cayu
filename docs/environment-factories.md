@@ -658,12 +658,11 @@ and `setup_command_timeout_s`, next to its `git_baseline`; its container has
 no network, so there they suit Git and file changes rather than installs.
 
 On Cayu Cloud a broker request passes the portal (which waits 35 seconds), API
-Gateway (30 seconds) and the broker's own wait for an archive transfer (up to 20
+Gateway (30 seconds) and the broker's own wait for a command or a copy (up to 20
 seconds, inside the gateway's bound). The 45-second default outlasts all of them,
 so the client gets that hop's answer instead of timing out first. A lost or
-retryable answer is retried three times, 0.5, 1 and 2 seconds apart; archive
-reads and writes wait 2, 4 and 8 seconds, so a busy sandbox broker has time to
-catch up. Calls that mustn't be replayed blindly, such as starting a command,
+retryable answer is retried three times, 0.5, 1 and 2 seconds apart.
+Calls that mustn't be replayed blindly, such as starting a command,
 are still sent once and recovered by the runner.
 
 Each session creates one sandbox. Its lease starts when the sandbox is ready,
@@ -677,52 +676,41 @@ for a start still in flight, then has 30 seconds to confirm the stop; a cancel
 answered later than that is still read once to confirm it. The factory waits up
 to 330 seconds for the sandbox (`ready_timeout_s`), since Cloud fails one still
 provisioning after five minutes, plus `queue_seconds` when it may queue (see
-below). Copy-in and copy-back use the broker's archive routes. Copy-in
-checks every member, then uploads the tree in archives of at most 8 MiB,
-preparing the next archive while one uploads. Where the sandbox record lists
-`"gzip"` in `archive_encodings`, the archives are gzip-compressed and the 8 MiB
-bounds the compressed bytes, so a source tree of about 140 MB goes in four
-uploads of about 24 MB in all instead of seventeen of 138 MB.
-`archive_compression` chooses this: `"auto"` (the default) as described,
-`"gzip"` to compress for a broker that unpacks gzip without listing it, or
-`"none"`. A file too incompressible to fit one compressed archive goes in a
-plain one. Copy-back reads the changed
-files by name, in batches, splitting any batch the broker reports as too
-large. So a tree of any size moves, but without staged copies one file must
-fit in one archive (just under 8 MiB).
+below).
 
-Where the install offers staged copies (the sandbox record's
-`staged_copies`), a tree larger than one archive goes in as one staged copy:
-the factory checks every member, uploads the tar straight to a signed URL for
-one object in the install's storage, and the broker extracts it after
-checking its size and SHA-256. A changed file too large for one archive comes
-back the same way. The storage URL gets only the archive and the headers the
-broker signed, never the sandbox credential, and nothing in the sandbox sees
-it. Without `transfer_limits`, the largest file follows each sandbox: what one
-staged copy carries (its `max_bytes` less 64 KiB of tar framing) where it
-offers them, and one archive's worth otherwise. An explicit
-`transfer_limits.max_file_bytes` may also exceed 8 MiB; a sandbox that can't
-carry a file that large through staged copies is refused at setup and
-destroyed. A file the sandbox's staged copies can't carry back fails copy-back
-naming those limits, not `max_file_bytes`.
+Files move one way, as staged copies, so the install has to offer them (the
+sandbox record's `staged_copies`); a sandbox that offers none is refused at setup
+and destroyed. Copy-in checks every member, uploads the tree as one gzip tar (or
+plain, when compressing doesn't make it smaller) straight to a signed URL for one
+object in the install's storage, and the broker
+extracts it after checking its size and SHA-256. The tree is compressed as it is
+uploaded, so no compressed copy is kept on the host. A tree whose upload is larger than
+`staged_copies.max_bytes` fails before anything is uploaded, naming that limit and
+the size it would have sent. The files a session changed come back uncompressed.
+Copy-back reads the changed files by name, up to 1,000 to a copy, and halves a
+batch that is larger than one staged copy carries. The storage URL gets only the
+archive and the headers the broker signed, never the sandbox credential, and
+nothing in the sandbox sees it. An unchanged tree makes the same archive byte for
+byte, so a broker that kept the last one can skip the upload.
 
-`staged_copies` chooses when staged copies are used. With `"auto"` (the
-default) they are used as described above, and a staged copy-in that fails
-while the runner is still usable is sent again as split archives; a failed
-copy can leave part of the same tree extracted, and the archives write every
-member again over it. A copy whose stop the broker can't confirm closes the
-runner instead, so the two never race. `"never"` uses only archives, so one
-file must fit in one archive. `"always"` sends every copy-in as one staged
-copy, however small, so a tree larger than one staged copy fails, and it
-refuses a sandbox that doesn't offer staged copies.
-`BrokeredSandboxWorkspace` takes the same options. The tree goes up straight from the
+Without `transfer_limits`, the largest file follows each sandbox: what one staged
+copy carries (its `max_bytes` less 64 KiB of tar framing). With an explicit
+`transfer_limits.max_file_bytes`, a sandbox whose staged copies can't carry a file
+that large is refused at setup. A file that outgrew the sandbox's staged copies
+fails copy-back naming that limit, not `max_file_bytes`.
+
+A copy the broker ends with `copy_transient` changed nothing that a second one
+wouldn't write again, so it is started again under a new id until the copy's own
+deadline (ten minutes plus a second per MiB). A sandbox runs a few copies at a
+time; one that finds no free slot waits for it up to two minutes, as a command
+does. The tree goes up straight from the
 binding's staged archive, which `staging_capacity` already accounts for, so no
 second host copy is made; only a caller of
 `BrokeredSandboxWorkspace.write_tar_stream` whose source can't seek gets its
 archive spooled to a host temporary file first. While a staged copy is handed
-in and runs, a broker outage is retried until the copy's own deadline (ten
-minutes plus a second per MiB), as commands are; only a copy still unconfirmed
-then closes the runner for good. File tools and commands run as broker
+in and runs, a broker outage is retried until that same deadline, as for
+commands; a copy in still unconfirmed then closes the runner for good, and so
+does one whose start was sent and never answered. File tools and commands run as broker
 commands.
 
 A sandbox can also fetch private repositories itself without holding their
@@ -744,10 +732,13 @@ identity. A Cloud that doesn't broker git credentials refuses the create with
 
 The parts work on their own too. An Agent that clones a private repository
 itself can hand the sandbox the checkout, `.git` included, without the
-repository credential: `BrokeredSandboxRunner.copy_in(source, size=...,
-sha256=..., path="repo")` (or `SandboxBrokerClient.copy_in`) moves a tar of
-any size the install allows, and `copy_out(sink, max_bytes=..., paths=[...])`
-reads one back and checks its digest. A failed copy raises
+repository credential: `BrokeredSandboxRunner.copy_in(source, path="repo")` (or
+`SandboxBrokerClient.copy_in`) moves a tar of any size the install allows, given
+as `bytes` or a binary stream, plain or gzip-compressed, and
+`copy_out(sink, paths=[...])` reads one back
+and checks its digest. A stream that can't seek needs its `size` and `sha256`
+too, and is sent only once. `max_bytes` refuses a larger copy out; without it the
+sandbox's own limit applies. A failed copy raises
 `SandboxCopyFailedError` with the broker's error code, and its message adds the broker's
 own words for where and why it failed. The sandbox is destroyed when the session's
 binding finalizes, or when setup fails. If copy-back fails, the factory keeps
@@ -1026,7 +1017,7 @@ Each part also works alone:
   (`port_forward_capability()` is `None`), so `runner_port_forward` can't reach
   a gateway on the Agent's host from one;
 - `BrokeredSandboxWorkspace` is a `RunnerWorkspace` whose bulk copies use the
-  broker's archive routes.
+  sandbox's staged copies.
 
 None of them imports a provider SDK or reads a cloud credential.
 

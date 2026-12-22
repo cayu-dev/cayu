@@ -475,7 +475,6 @@
     "cayu.sandbox_broker.coding",
     "cayu.sandbox_broker.lease",
     "cayu.sandbox_broker.queue",
-    "cayu.sandbox_broker.runner",
     "cayu.server",
     "cayu.server._eval_trial_claims",
     "cayu.server._request_timing",

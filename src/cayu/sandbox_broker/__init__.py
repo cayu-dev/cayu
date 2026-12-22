@@ -6,8 +6,8 @@ The parts compose but each works alone:
 - ``SandboxLeaseKeeper`` renews one sandbox's lease.
 - ``BrokeredSandboxRunner`` is a ``Runner`` over one sandbox, with interactive processes
   where the broker offers them.
-- ``BrokeredSandboxWorkspace`` is a ``RunnerWorkspace`` whose bulk copies use the broker's
-  archives, and its staged copies for trees and files larger than one archive.
+- ``BrokeredSandboxWorkspace`` is a ``RunnerWorkspace`` whose bulk copies are the sandbox's
+  staged copies.
 - ``report_sandbox_queue_position`` reports a queued create's place in Cloud's queue as
   environment lifecycle progress.
 - ``BrokeredSandboxCodingEnvironmentFactory`` assembles them into per-session coding sandboxes.
@@ -22,8 +22,6 @@ from cayu.sandbox_broker.client import (
     BROKER_TOKEN_ENV,
     SandboxAgentBrokerListener,
     SandboxAllocationFailedError,
-    SandboxArchive,
-    SandboxArchiveEncoding,
     SandboxArchiveTooLargeError,
     SandboxBrokerClient,
     SandboxBrokerError,
@@ -78,10 +76,8 @@ from cayu.sandbox_broker.coding import (
 from cayu.sandbox_broker.lease import SandboxLeaseKeeper
 from cayu.sandbox_broker.queue import report_sandbox_queue_position
 from cayu.sandbox_broker.runner import (
-    ArchiveCompressionMode,
     BrokeredSandboxRunner,
     BrokeredSandboxWorkspace,
-    StagedCopiesMode,
     sandbox_capability_claims,
 )
 
@@ -95,7 +91,6 @@ __all__ = [
     "BROKER_APPLICATION_ID_ENV",
     "BROKER_REQUEST_TIMEOUT_ENV",
     "BROKER_TOKEN_ENV",
-    "ArchiveCompressionMode",
     "BrokeredCodingBackendOptions",
     "BrokeredSandboxCodingBinding",
     "BrokeredSandboxCodingEnvironmentFactory",
@@ -105,8 +100,6 @@ __all__ = [
     "BrokeredSandboxWorkspace",
     "SandboxAgentBrokerListener",
     "SandboxAllocationFailedError",
-    "SandboxArchive",
-    "SandboxArchiveEncoding",
     "SandboxArchiveTooLargeError",
     "SandboxBrokerClient",
     "SandboxBrokerError",
@@ -144,7 +137,6 @@ __all__ = [
     "SandboxStagedCopies",
     "SandboxStdinWrite",
     "SandboxStdoutChunk",
-    "StagedCopiesMode",
     "report_sandbox_queue_position",
     "sandbox_capability_claims",
     "validate_egress_hosts",

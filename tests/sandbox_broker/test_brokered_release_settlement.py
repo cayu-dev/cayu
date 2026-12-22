@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -64,13 +65,14 @@ class _EditTool(Tool):
 class _RefusingBroker(FakeBroker):
     """Refuses every copy-back read with Cloud's 403 ``scope_required``."""
 
-    refuse_archive_reads = True
+    refuse_copies_out = True
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         if (
-            self.refuse_archive_reads
-            and request.method == "GET"
-            and request.url.path.endswith("/archive")
+            self.refuse_copies_out
+            and request.method == "POST"
+            and request.url.path.endswith("/copies")
+            and json.loads(request.content)["direction"] == "out"
         ):
             self.requests.append(request)
             return _error(403, "scope_required")
@@ -194,7 +196,7 @@ def test_a_refused_finalize_holds_the_workspace_only_until_the_sandbox_is_gone(
                 for event in await sessions.store.load_events("first")
                 if event.type == EventType.ENVIRONMENT_LIFECYCLE_PROGRESS
             ]
-            broker.refuse_archive_reads = False
+            broker.refuse_copies_out = False
             third = await sessions.run("third")
             # The failed session itself isn't left with a completion it can't finish.
             resumed = await sessions.run("first", resume=True)

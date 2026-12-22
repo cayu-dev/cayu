@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -100,13 +101,14 @@ class _EditTool(Tool):
 class _RefusingBroker(FakeBroker):
     """Once armed, refuses every copy-back read, so the sandbox is retained."""
 
-    refuse_archive_reads = False
+    refuse_copies_out = False
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         if (
-            self.refuse_archive_reads
-            and request.method == "GET"
-            and request.url.path.endswith("/archive")
+            self.refuse_copies_out
+            and request.method == "POST"
+            and request.url.path.endswith("/copies")
+            and json.loads(request.content)["direction"] == "out"
         ):
             self.requests.append(request)
             return _error(403, "scope_required")
@@ -239,7 +241,7 @@ class _Harness:
         # From now on copy-back is refused: the queued run fails and its
         # sandbox is kept for a finalize retry until the broker reports it
         # destroyed, which the test holds back.
-        self.broker.refuse_archive_reads = True
+        self.broker.refuse_copies_out = True
         return await self.submit("first")
 
 

@@ -2,7 +2,7 @@
 
 The client knows only the wire contract: it creates a sandbox from a catalog
 image, polls it, renews its lease, starts, polls and cancels commands (including interactive stdio), copies
-archives in and out, moves larger trees as staged copies, and destroys it. It
+files in and out as staged copies, and destroys it. It
 holds a broker credential (the Agent's sandbox token or an Organization API
 key), never a cloud-provider credential, endpoint or image identity, and it
 imports no provider SDK. A staged copy's signed storage URL is sent only the
@@ -15,18 +15,20 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import io
 import json
 import logging
 import os
 import re
 import secrets
 import ssl
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from math import isfinite
 from typing import Annotated, Any, BinaryIO, Literal, get_args
-from urllib.parse import quote, unquote, urlencode, urlsplit
+from urllib.parse import quote, urlsplit
 
 import certifi
 import httpx
@@ -39,6 +41,8 @@ from pydantic import (
     model_validator,
 )
 
+from cayu._task_wait import run_thread_to_completion
+from cayu._version import __version__
 from cayu.releases import RELEASE_ID_ENV
 from cayu.runners.base import CommandEndedBy
 
@@ -47,7 +51,6 @@ __all__ = [
     "BROKER_APPLICATION_ID_ENV",
     "BROKER_REQUEST_TIMEOUT_ENV",
     "BROKER_TOKEN_ENV",
-    "MAX_ARCHIVE_BYTES",
     "MAX_COMMAND_ARGUMENT_BYTES",
     "MAX_COMMAND_ARGV_BYTES",
     "MAX_COMMAND_ENV_BYTES",
@@ -64,8 +67,6 @@ __all__ = [
     "MIN_LEASE_SECONDS",
     "SandboxAgentBrokerListener",
     "SandboxAllocationFailedError",
-    "SandboxArchive",
-    "SandboxArchiveEncoding",
     "SandboxArchiveTooLargeError",
     "SandboxBrokerClient",
     "SandboxBrokerError",
@@ -137,7 +138,6 @@ MAX_COMMAND_ARGUMENT_BYTES = 131_071
 #: ``MAX_COMMAND_ARGUMENT_BYTES``, as Linux holds each environment string.
 MAX_COMMAND_ENV_ITEMS = 1_000
 MAX_COMMAND_ENV_BYTES = 256 * 1024
-MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
 MAX_ARCHIVE_PATHS = 1_000
 MAX_ARCHIVE_EXCLUDES = 50
 #: The most one interactive stdin write carries, or one stdout read returns.
@@ -172,6 +172,8 @@ _STARTING_POLL_WINDOW_SECONDS = 5.0
 _READY_POLL_SECONDS = 1.0
 _LABEL_KEY = re.compile(r"[a-z0-9_.-]{1,63}")
 _COMMAND_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+#: The longest id ``_COMMAND_ID`` takes, for a command or a copy.
+_MAX_ID_CHARS = 128
 _MAX_LABELS = 10
 _MAX_LABEL_VALUE = 200
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -185,13 +187,14 @@ _SPECIAL_USE_LABELS = frozenset(
 _GIT_PATH_SEGMENT = re.compile(r"[A-Za-z0-9._-]{1,100}")
 _MAX_GIT_PATH_SEGMENTS = 10
 _RETRY_DELAYS_SECONDS = (0.5, 1.0, 2.0)
-#: The pauses before retrying an archive read or write, which the sandbox's broker
-#: carries out while the request waits (up to 20 s): one that failed may have held that
-#: broker for the whole wait, so the retry gives it time to catch up. Interactive stdio
-#: keeps the quick retries, since a person or an agent waits on each answer.
-_TRANSFER_RETRY_DELAYS_SECONDS = (2.0, 4.0, 8.0)
 #: The pause between attempts once a call retries a broker outage past its quick retries.
 _OUTAGE_RETRY_SECONDS = 1.0
+#: How long a command or a staged copy the sandbox has no free slot for waits for one, and
+#: the pauses between its attempts: the first, doubled each time up to the last.
+_BUSY_RETRY_SECONDS = 120.0
+_BUSY_RETRY_PAUSES = (0.25, 2.0)
+#: The product each broker request names, so the broker can tell Runtime versions apart.
+_USER_AGENT = f"cayu/{__version__} python-httpx/{httpx.__version__}"
 #: How long a call waits out a sandbox moving between broker owners. A broker that stops
 #: hands its sandboxes over at once; one that is lost lets its hold lapse after a minute,
 #: and another broker adopts the sandbox on its next pass.
@@ -231,9 +234,6 @@ _KNOWN_CODES = frozenset(
 SandboxEgressMode = Literal["none", "public_web", "allowlist"]
 _EGRESS_MODES = ("none", "public_web", "allowlist")
 SandboxStatus = Literal["provisioning", "ready", "destroying", "destroyed", "failed"]
-#: How an archive upload may be compressed beyond plain tar.
-SandboxArchiveEncoding = Literal["gzip"]
-_ARCHIVE_ENCODINGS: frozenset[str] = frozenset({"gzip"})
 CommandStatus = Literal["running", "exited", "timed_out", "cancelled", "failed"]
 CopyStatus = Literal["awaiting_upload", "pending", "running", "done", "failed", "expired"]
 #: The limits a sandbox holds a place under, in the order a create checks them.
@@ -241,6 +241,15 @@ SandboxCapacityScope = Literal["agent", "organization", "install"]
 # A count in a capacity answer: a JSON integer, never a bool, float or string.
 _Count = Annotated[int, Field(strict=True, ge=0)]
 _STAGED_CHUNK_BYTES = 1024 * 1024
+#: Refusals of a copy's start that the broker gives only once it has looked for the copy_id
+#: and found no copy this request started. It checks the credential, the body and whether
+#: the install offers staged copies before that, and anything in front of the broker can
+#: answer without a code, so no other refusal says what became of an earlier attempt.
+_COPY_NOT_STARTED_CODES = frozenset(
+    {"sandbox_busy", "sandbox_not_ready", "copy_too_large", "copy_id_conflict"}
+)
+#: Transport errors from before the request was sent: no connection was made or free.
+_UNSENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 #: A staged copy waits at least this long, plus a second per MiB, to finish.
 _COPY_TIMEOUT_FLOOR_SECONDS = 600.0
 _COPY_BYTES_PER_SECOND = 1024 * 1024
@@ -248,7 +257,13 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class SandboxBrokerError(RuntimeError):
-    """A broker call failed. ``code`` is the contract's error code when one was returned."""
+    """A broker call failed. ``code`` is the contract's error code when one was returned.
+
+    ``outcome_unknown`` is true when the request may have been applied all the same: this
+    answer, or an attempt before it that was sent and never answered, leaves that open.
+    """
+
+    outcome_unknown: bool = False
 
     def __init__(
         self,
@@ -265,7 +280,7 @@ class SandboxBrokerError(RuntimeError):
 
 
 class SandboxBrokerRefusedError(SandboxBrokerError):
-    """The broker definitively refused the request with a contract code; nothing changed."""
+    """The broker or something before it refused the request; this attempt changed nothing."""
 
 
 class SandboxQuotaExceededError(SandboxBrokerRefusedError):
@@ -314,7 +329,7 @@ class SandboxKeepFreeUnsupportedError(SandboxBrokerRefusedError):
 
 
 class SandboxArchiveTooLargeError(SandboxBrokerRefusedError):
-    """An archive is over the per-request bound; ``bytes`` is what it would take."""
+    """A staged copy is over the limit it was held to; ``bytes`` is what it would take."""
 
     @property
     def bytes(self) -> int | None:
@@ -331,7 +346,7 @@ class SandboxNotReadyError(SandboxBrokerRefusedError):
 
 
 class SandboxBusyError(SandboxBrokerRefusedError):
-    """The sandbox already runs its maximum number of commands; this one did not start."""
+    """The sandbox has its maximum of commands or unfinished copies; this one did not start."""
 
 
 class SandboxBrokerUnavailableError(SandboxBrokerError):
@@ -623,9 +638,6 @@ class SandboxRecord(BaseModel):
     #: Whether the broker runs interactive commands in this sandbox. A broker that
     #: doesn't say so refuses them, so its absence means it doesn't.
     interactive_commands: bool = False
-    #: The compressions the broker unpacks on archive uploads, such as ``"gzip"``. A broker
-    #: that doesn't say so takes only plain tar.
-    archive_encodings: tuple[SandboxArchiveEncoding, ...] = ()
     guarantees: SandboxGuarantees | None = None
     image_identity: SandboxImageIdentity | None = None
     #: The repositories the sandbox fetches with brokered git credentials; ``None`` without
@@ -677,15 +689,6 @@ class SandboxRecord(BaseModel):
         # ``true``, or an object describing the offer as ``staged_copies`` does.
         # Any other shape offers nothing rather than invalidating the record.
         return value is True or isinstance(value, Mapping)
-
-    @field_validator("archive_encodings", mode="before")
-    @classmethod
-    def _archive_encodings_known(cls, value: Any) -> Any:
-        # Encodings this client doesn't know, or any other shape, are left out rather
-        # than invalidating the record.
-        if not isinstance(value, list | tuple):
-            return ()
-        return tuple(item for item in value if type(item) is str and item in _ARCHIVE_ENCODINGS)
 
 
 class SandboxImage(BaseModel):
@@ -947,14 +950,6 @@ class SandboxStdoutChunk:
     offset: int
     data: bytes = field(repr=False)
     eof: bool
-
-
-@dataclass(frozen=True)
-class SandboxArchive:
-    """A tar read from a sandbox, and the named paths that did not exist."""
-
-    data: bytes = field(repr=False)
-    missing_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1266,6 +1261,8 @@ def relative_workspace_path(path: str | None) -> str | None:
 
 @dataclass
 class _CopyInDispatch:
+    """Whether a copy in may still be extracting; each new attempt starts it over."""
+
     mutation_possible: bool = False
     settled: bool = False
 
@@ -1274,7 +1271,7 @@ class SandboxBrokerClient:
     """Async client for one Agent's ``/v1/applications/{agent}/sandboxes`` routes.
 
     Every call is replay-safe by the contract (create by idempotency key, a
-    command by its ``command_id``, archive upload by its body), so transient
+    command by its ``command_id``, a staged copy by its ``copy_id``), so transient
     failures are retried a few times: transport errors, and responses without
     a contract code whose status is 408, 429 or 5xx. Any other 4xx without a
     code (a revoked credential's 401, another Agent's 404) is terminal.
@@ -1825,89 +1822,6 @@ class SandboxBrokerClient:
             raise SandboxBrokerError("Sandbox broker stdout answer exceeds max_bytes.")
         return SandboxStdoutChunk(offset=offset, data=data, eof=eof)
 
-    # Archives -------------------------------------------------------------
-
-    async def put_archive(
-        self,
-        sandbox_id: str,
-        data: bytes,
-        *,
-        path: str | None = None,
-        encoding: SandboxArchiveEncoding | None = None,
-    ) -> dict:
-        """Extract a tar of at most ``MAX_ARCHIVE_BYTES`` under ``/workspace/<path>``.
-
-        With ``encoding="gzip"`` the tar is gzip-compressed and ``MAX_ARCHIVE_BYTES``
-        bounds the compressed bytes; send it only to a sandbox whose record lists
-        ``"gzip"`` in ``archive_encodings``, or to a broker known to unpack it.
-        """
-
-        if type(data) is not bytes:
-            raise TypeError("Sandbox archive must be bytes.")
-        if len(data) > MAX_ARCHIVE_BYTES:
-            raise ValueError(f"Sandbox archive exceeds {MAX_ARCHIVE_BYTES} bytes.")
-        headers = {"Content-Type": "application/x-tar"}
-        if encoding is not None:
-            if encoding not in _ARCHIVE_ENCODINGS:
-                raise ValueError("Sandbox archive encoding must be 'gzip' or None.")
-            if not data.startswith(b"\x1f\x8b"):
-                raise ValueError("A gzip sandbox archive must start with the gzip magic bytes.")
-            headers["Content-Encoding"] = encoding
-        body, _ = await self._json(
-            "PUT",
-            self._sandbox_url(sandbox_id) + "/archive",
-            params={"path": relative_workspace_path(path) or "."},
-            content=data,
-            headers=headers,
-            transfer=True,
-        )
-        if not isinstance(body, dict):
-            raise SandboxBrokerError("Sandbox broker archive upload has an unexpected shape.")
-        return body
-
-    async def get_archive(
-        self,
-        sandbox_id: str,
-        *,
-        paths: Sequence[str] = (),
-        excludes: Sequence[str] = (),
-    ) -> SandboxArchive:
-        """Read a tar of ``paths`` (files or directories; default the whole workspace).
-
-        ``excludes`` names directory names skipped wherever they occur. Paths
-        that don't exist are reported in ``missing_paths``. Beyond the
-        per-request bound it raises ``SandboxArchiveTooLargeError`` carrying
-        the size the paths would take.
-        """
-
-        if len(paths) > MAX_ARCHIVE_PATHS:
-            raise ValueError(f"Sandbox archive reads name at most {MAX_ARCHIVE_PATHS} paths.")
-        if len(excludes) > MAX_ARCHIVE_EXCLUDES:
-            raise ValueError(f"Sandbox archive reads exclude at most {MAX_ARCHIVE_EXCLUDES} names.")
-        query: list[tuple[str, str]] = [
-            ("path", relative_workspace_path(path) or ".") for path in paths
-        ]
-        for name in excludes:
-            if type(name) is not str or not name or "/" in name:
-                raise ValueError("Sandbox archive excludes must be directory names.")
-            query.append(("exclude", name))
-        url = self._sandbox_url(sandbox_id) + "/archive"
-        if query:
-            url += "?" + urlencode(query)
-        data, headers = await self._request(
-            "GET",
-            url,
-            headers={"Accept": "application/x-tar"},
-            max_bytes=MAX_ARCHIVE_BYTES + 64 * 1024,
-            transfer=True,
-        )
-        missing = tuple(
-            unquote(item.strip())
-            for item in headers.get("x-cayu-missing-paths", "").split(",")
-            if item.strip()
-        )
-        return SandboxArchive(data=data, missing_paths=missing)
-
     # Staged copies --------------------------------------------------------
 
     async def start_copy_in(
@@ -2033,83 +1947,209 @@ class SandboxBrokerClient:
     async def download_staged(
         self, transfer: SandboxSignedTransfer, sink: BinaryIO, *, size: int, sha256: str
     ) -> None:
-        """Write the staged object to ``sink``, checking it is ``size`` bytes of ``sha256``."""
+        """Write the staged object to ``sink``, checking it is ``size`` bytes of ``sha256``.
+
+        A seekable sink is written again from where it stood after a transport error.
+        """
 
         if transfer.method != "GET":
             raise SandboxBrokerError("A staged download must be a GET.")
-        digest = hashlib.sha256()
-        received = 0
-        try:
-            async with (
-                self._connection() as http,
-                http.stream(
-                    "GET",
-                    _staged_url(transfer.url),
-                    headers=transfer.headers,
-                    timeout=self.settings.request_timeout_s,
-                ) as response,
-            ):
-                if response.status_code >= 300:
-                    raise SandboxBrokerError(
-                        f"Staged download answered HTTP {response.status_code}.",
-                        status=response.status_code,
-                    )
-                async for chunk in response.aiter_bytes():
-                    received += len(chunk)
-                    if received > size:
-                        raise SandboxBrokerError("The staged copy is larger than reported.")
-                    digest.update(chunk)
-                    sink.write(chunk)
-        except httpx.TransportError as exc:
-            raise SandboxBrokerUnavailableError(
-                f"Staged download failed: {type(exc).__name__}."
-            ) from None
-        if received != size or digest.hexdigest() != sha256:
-            raise SandboxBrokerError("The staged copy doesn't match its size and digest.")
+        url = _staged_url(transfer.url)
+        seekable = getattr(sink, "seekable", None)
+        start = sink.tell() if callable(seekable) and seekable() else None
+        attempts = 1 + len(_RETRY_DELAYS_SECONDS) if start is not None else 1
+        for attempt in range(attempts):
+            if start is not None and attempt:
+                sink.seek(start)
+            digest = hashlib.sha256()
+            received = 0
+            try:
+                async with (
+                    self._connection() as http,
+                    http.stream(
+                        "GET",
+                        url,
+                        headers=transfer.headers,
+                        timeout=self.settings.request_timeout_s,
+                    ) as response,
+                ):
+                    if response.status_code >= 300:
+                        raise SandboxBrokerError(
+                            f"Staged download answered HTTP {response.status_code}.",
+                            status=response.status_code,
+                        )
+                    async for chunk in response.aiter_bytes():
+                        received += len(chunk)
+                        if received > size:
+                            raise SandboxBrokerError("The staged copy is larger than reported.")
+                        digest.update(chunk)
+                        sink.write(chunk)
+            except httpx.TransportError as exc:
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(_RETRY_DELAYS_SECONDS[attempt])
+                    continue
+                raise SandboxBrokerUnavailableError(
+                    f"Staged download failed: {type(exc).__name__}."
+                ) from None
+            if received != size or digest.hexdigest() != sha256:
+                raise SandboxBrokerError("The staged copy doesn't match its size and digest.")
+            return
 
     async def copy_in(
         self,
         sandbox_id: str,
-        source: BinaryIO,
+        source: bytes | BinaryIO,
         *,
-        size: int,
-        sha256: str,
+        size: int | None = None,
+        sha256: str | None = None,
         path: str | None = None,
         copy_id: str | None = None,
         timeout_s: float | None = None,
         _dispatch: _CopyInDispatch | None = None,
+        _admit: Callable[[], None] | None = None,
     ) -> SandboxCopy:
         """Upload a tar and extract it under ``/workspace/<path>``; returns the done copy.
 
-        ``source`` holds the archive (``size`` bytes, SHA-256 ``sha256``). A
-        failed copy raises ``SandboxCopyFailedError``.
+        ``source`` is the archive, as bytes or a binary stream read from where it stands. A
+        plain or a gzip-compressed tar will do; it is sent as given.
+        ``size`` and ``sha256`` are measured when left out, which needs a stream that can
+        seek. While four copies are unfinished in the sandbox, the copy waits for a slot.
+
+        A failed copy raises ``SandboxCopyFailedError``. One that failed with
+        ``copy_transient`` (nothing is wrong with the archive, for example because the
+        sandbox changed broker) is first started again, under an id derived from
+        ``copy_id``, until the copy's deadline: ``timeout_s`` from when it was first handed
+        in, by default ten minutes plus a second per MiB. That too needs a source that can
+        be sent again: bytes, or a stream that can seek.
         """
 
         dispatch = _CopyInDispatch() if _dispatch is None else _dispatch
+        if type(source) is bytes:
+            source = io.BytesIO(source)
+        elif isinstance(source, (str, bytes, bytearray, memoryview)) or not callable(
+            getattr(source, "read", None)
+        ):
+            raise TypeError("A staged copy's source must be bytes or a binary stream.")
         copy_id = copy_id or f"cayu-{secrets.token_hex(16)}"
         origin = source.tell() if source.seekable() else None
-        copy = await self.start_copy_in(sandbox_id, copy_id, size=size, sha256=sha256, path=path)
-        dispatch.mutation_possible = copy.status in {"pending", "running"}
-        if copy.status == "awaiting_upload":
-            if copy.upload is None:
-                raise SandboxBrokerError("The broker returned a copy without its upload.")
+        if size is None or sha256 is None:
+            if origin is None:
+                raise ValueError(
+                    "A staged copy from a stream that can't seek needs its size and sha256."
+                )
             try:
-                await self.upload_staged(copy.upload, source, size=size)
-            except SandboxBrokerError as error:
-                if error.status != 403 or origin is None:
-                    raise
-                # The signed URL lapsed while the archive was sent; a read signs a fresh one.
+                measured_size, measured_sha256 = await run_thread_to_completion(
+                    _measured, source, size
+                )
+            finally:
                 source.seek(origin)
-                fresh = await self.get_copy(sandbox_id, copy_id)
-                if fresh.upload is None:
+            size = measured_size if size is None else size
+            sha256 = measured_sha256 if sha256 is None else sha256
+        deadline: _CopyDeadline | None = None
+        failure: SandboxCopyFailedError | None = None
+        attempt = 0
+        while True:
+            start = partial(
+                self.start_copy_in,
+                sandbox_id,
+                _attempt_copy_id(copy_id, attempt),
+                size=size,
+                sha256=sha256,
+                path=path,
+            )
+            copy = await self._start_copy(start, dispatch=dispatch, admit=_admit, deadline=deadline)
+            uploaded = copy.status == "awaiting_upload"
+            if uploaded:
+                await self._upload_copy(sandbox_id, copy, source, origin=origin, size=size)
+                if failure is not None and deadline is not None and deadline.passed():
+                    # Nothing was handed in, so the sandbox runs nothing of this attempt.
+                    raise failure
+            if deadline is None:
+                # It runs from when the copy is first handed in, through any outage after
+                # and every attempt.
+                deadline = _copy_deadline(size, timeout_s)
+            if uploaded:
+                copy = await self._commit_uploaded_copy(
+                    sandbox_id, copy.copy_id, dispatch, deadline
+                )
+            dispatch.settled = copy.status not in {"pending", "running", "awaiting_upload"}
+            try:
+                return await self._finished_copy(
+                    sandbox_id, copy, deadline=deadline, _dispatch=dispatch
+                )
+            except SandboxCopyFailedError as error:
+                if origin is None or not await _start_again(error, deadline, attempt):
                     raise
-                await self.upload_staged(fresh.upload, source, size=size)
-        # The copy's deadline runs from when it is handed in, through any outage after.
-        deadline = _copy_deadline(size, timeout_s)
-        if copy.status == "awaiting_upload":
-            copy = await self._commit_uploaded_copy(sandbox_id, copy_id, dispatch, deadline)
-        dispatch.settled = copy.status not in {"pending", "running", "awaiting_upload"}
-        return await self._finished_copy(sandbox_id, copy, deadline=deadline, _dispatch=dispatch)
+                failure = error
+            source.seek(origin)
+            attempt += 1
+
+    async def _start_copy(
+        self,
+        start: Callable[[], Awaitable[SandboxCopy]],
+        *,
+        dispatch: _CopyInDispatch | None = None,
+        admit: Callable[[], None] | None = None,
+        deadline: _CopyDeadline | None = None,
+    ) -> SandboxCopy:
+        """Start one copy, waiting for a slot while the sandbox has no free one.
+
+        A copy started again has its ``deadline`` already, and waits no longer than that.
+
+        ``admit`` runs before each request and raises when the caller may no longer use
+        the sandbox. ``dispatch`` records what the request may have set going: a copy in
+        whose archive the broker still keeps starts at once, without an upload.
+        """
+
+        loop = asyncio.get_running_loop()
+        busy_deadline = loop.time() + _BUSY_RETRY_SECONDS
+        if deadline is not None:
+            busy_deadline = min(busy_deadline, deadline.at)
+        delay, longest = _BUSY_RETRY_PAUSES
+        dispatch = _CopyInDispatch() if dispatch is None else dispatch
+        while True:
+            if admit is not None:
+                admit()
+            dispatch.settled = False
+            dispatch.mutation_possible = True
+            try:
+                copy = await start()
+            except (TypeError, ValueError):
+                # Invalid arguments were never sent.
+                dispatch.mutation_possible = False
+                raise
+            except SandboxBrokerRefusedError as error:
+                # This attempt started nothing, but one before it may have gone unanswered.
+                dispatch.mutation_possible = (
+                    error.outcome_unknown and error.code not in _COPY_NOT_STARTED_CODES
+                )
+                if not isinstance(error, SandboxBusyError) or loop.time() >= busy_deadline:
+                    raise
+            except SandboxBrokerUnavailableError as error:
+                dispatch.mutation_possible = error.outcome_unknown
+                raise
+            else:
+                dispatch.mutation_possible = copy.status in {"pending", "running"}
+                return copy
+            await asyncio.sleep(max(0.0, min(delay, busy_deadline - loop.time())))
+            delay = min(delay * 2, longest)
+
+    async def _upload_copy(
+        self, sandbox_id: str, copy: SandboxCopy, source: BinaryIO, *, origin: int | None, size: int
+    ) -> None:
+        if copy.upload is None:
+            raise SandboxBrokerError("The broker returned a copy without its upload.")
+        try:
+            await self.upload_staged(copy.upload, source, size=size)
+        except SandboxBrokerError as error:
+            if error.status != 403 or origin is None:
+                raise
+            # The signed URL lapsed while the archive was sent; a read signs a fresh one.
+            source.seek(origin)
+            fresh = await self.get_copy(sandbox_id, copy.copy_id)
+            if fresh.upload is None:
+                raise
+            await self.upload_staged(fresh.upload, source, size=size)
 
     async def _commit_uploaded_copy(
         self, sandbox_id: str, copy_id: str, dispatch: _CopyInDispatch, deadline: _CopyDeadline
@@ -2140,28 +2180,54 @@ class SandboxBrokerClient:
         sandbox_id: str,
         sink: BinaryIO,
         *,
-        max_bytes: int,
+        max_bytes: int | None = None,
         paths: Sequence[str] = (),
         excludes: Sequence[str] = (),
         copy_id: str | None = None,
         timeout_s: float | None = None,
+        _admit: Callable[[], None] | None = None,
     ) -> SandboxCopy:
         """Write a tar of ``paths`` to ``sink``; returns the done copy (with ``missing``).
 
         A tar over ``max_bytes`` raises ``SandboxArchiveTooLargeError`` with its
-        size before anything is downloaded.
+        size before anything is downloaded; without ``max_bytes`` only the broker's own
+        limit applies (the sandbox's ``staged_copies.max_bytes``).
+
+        It waits for a slot and starts a ``copy_transient`` copy again as ``copy_in`` does,
+        until ``timeout_s`` after its first start (by default ten minutes plus a second per
+        MiB of the largest tar it may be). Nothing is written to ``sink`` before the copy
+        is done, so any sink will do.
         """
 
-        if type(max_bytes) is not int or max_bytes < 1:
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 1):
             raise ValueError("Staged copy max_bytes must be a positive integer.")
         copy_id = copy_id or f"cayu-{secrets.token_hex(16)}"
-        copy = await self.start_copy_out(sandbox_id, copy_id, paths=paths, excludes=excludes)
-        copy = await self._finished_copy(
-            sandbox_id, copy, deadline=_copy_deadline(max_bytes, timeout_s)
-        )
+        deadline: _CopyDeadline | None = None
+        attempt = 0
+        while True:
+            start = partial(
+                self.start_copy_out,
+                sandbox_id,
+                _attempt_copy_id(copy_id, attempt),
+                paths=paths,
+                excludes=excludes,
+            )
+            copy = await self._start_copy(start, admit=_admit, deadline=deadline)
+            if deadline is None:
+                largest = max_bytes
+                if largest is None and timeout_s is None and copy.status in {"pending", "running"}:
+                    largest = await self._largest_copy(sandbox_id)
+                deadline = _copy_deadline(largest or 0, timeout_s)
+            try:
+                copy = await self._finished_copy(sandbox_id, copy, deadline=deadline)
+                break
+            except SandboxCopyFailedError as error:
+                if not await _start_again(error, deadline, attempt):
+                    raise
+            attempt += 1
         if copy.size is None or copy.sha256 is None:
             raise SandboxBrokerError("The broker returned a copy without its size and digest.")
-        if copy.size > max_bytes:
+        if max_bytes is not None and copy.size > max_bytes:
             raise SandboxArchiveTooLargeError(
                 f"The staged copy is {copy.size} bytes, over {max_bytes}.",
                 code="archive_too_large",
@@ -2171,6 +2237,15 @@ class SandboxBrokerClient:
             raise SandboxBrokerError("The staged copy's download is no longer available.")
         await self.download_staged(copy.download, sink, size=copy.size, sha256=copy.sha256)
         return copy
+
+    async def _largest_copy(self, sandbox_id: str) -> int | None:
+        """The largest staged copy the sandbox's record says it takes, when it can be read."""
+
+        try:
+            staged = (await self.get(sandbox_id)).staged_copies
+        except SandboxBrokerUnavailableError:
+            return None
+        return None if staged is None else staged.max_bytes
 
     async def _finished_copy(
         self,
@@ -2273,26 +2348,23 @@ class SandboxBrokerClient:
         max_bytes: int,
         payload: Any = None,
         params: Mapping[str, str] | None = None,
-        content: bytes | None = None,
-        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
         retry: bool = True,
-        transfer: bool = False,
     ) -> tuple[bytes, httpx.Headers]:
         """Send one request, retrying a lost or retryable answer unless ``retry`` is false.
 
-        ``transfer`` marks an archive read or write, which the broker carries out
-        while the request waits; it backs off longer between attempts.
+        When it gives up, the error's ``outcome_unknown`` covers every attempt.
         """
 
         request_headers = {
             "Authorization": f"Bearer {self.settings.token}",
             "Accept": "application/json",
-            **(headers or {}),
+            "User-Agent": _USER_AGENT,
         }
         timeout = self.settings.request_timeout_s if timeout_s is None else timeout_s
-        delays = _TRANSFER_RETRY_DELAYS_SECONDS if transfer else _RETRY_DELAYS_SECONDS
+        delays = _RETRY_DELAYS_SECONDS
         attempts = 1 + len(delays) if retry else 1
+        outcome_unknown = False
         loop = asyncio.get_running_loop()
         handover_deadline = loop.time() + _HANDOVER_WAIT_SECONDS
         attempt = 0
@@ -2305,7 +2377,6 @@ class SandboxBrokerClient:
                         url,
                         json=payload,
                         params=params,
-                        content=content,
                         headers=request_headers,
                         timeout=timeout,
                     ) as response,
@@ -2321,18 +2392,20 @@ class SandboxBrokerClient:
                     status = response.status_code
                     response_headers = response.headers
             except httpx.TransportError as exc:
+                # Without a connection nothing was sent; after that the broker may have it.
+                outcome_unknown = outcome_unknown or not isinstance(exc, _UNSENT_ERRORS)
                 if attempt + 1 < attempts:
                     await asyncio.sleep(delays[attempt])
                     attempt += 1
                     continue
-                # A refused connection never reached the broker; anything later might have.
                 raise SandboxBrokerUnavailableError(
                     f"Sandbox broker request failed: {type(exc).__name__}.",
-                    outcome_unknown=not isinstance(exc, httpx.ConnectError),
+                    outcome_unknown=outcome_unknown,
                 ) from None
             if status < 400:
                 return bytes(body), response_headers
             error = _broker_error(status, bytes(body), response_headers)
+            outcome_unknown = error.outcome_unknown = outcome_unknown or error.outcome_unknown
             if isinstance(error, SandboxHandoverError):
                 # Nothing was done, so even a call that mustn't be resent blindly may ask
                 # again; one that doesn't retry leaves that to its caller.
@@ -2380,6 +2453,44 @@ def _copy_deadline(size: int, timeout_s: float | None) -> _CopyDeadline:
     return _CopyDeadline(limit=limit, at=asyncio.get_running_loop().time() + limit)
 
 
+async def _start_again(
+    error: SandboxCopyFailedError, deadline: _CopyDeadline, attempt: int
+) -> bool:
+    """Whether a failed copy may be started again, after the pause that comes first."""
+
+    if error.code != "copy_transient" or deadline.passed():
+        return False
+    await asyncio.sleep(deadline.pause(attempt))
+    return not deadline.passed()
+
+
+def _attempt_copy_id(copy_id: str, attempt: int) -> str:
+    """The id of a copy's ``attempt``: its own, then ones that name it, within the length."""
+
+    if attempt == 0:
+        return copy_id
+    suffix = f".retry-{attempt}"
+    if len(copy_id) + len(suffix) > _MAX_ID_CHARS:
+        # Two long ids can share their start, so a cut one carries its digest.
+        suffix = f".{hashlib.sha256(copy_id.encode()).hexdigest()[:16]}{suffix}"
+    return copy_id[: _MAX_ID_CHARS - len(suffix)] + suffix
+
+
+def _measured(source: BinaryIO, size: int | None) -> tuple[int, str]:
+    """The size and SHA-256 of ``source`` from where it stands: ``size`` bytes, or to its end."""
+
+    digest = hashlib.sha256()
+    measured = 0
+    while size is None or measured < size:
+        wanted = _STAGED_CHUNK_BYTES if size is None else min(_STAGED_CHUNK_BYTES, size - measured)
+        chunk = source.read(wanted)
+        if not chunk:
+            break
+        digest.update(chunk)
+        measured += len(chunk)
+    return measured, digest.hexdigest()
+
+
 def _copy_id(copy_id: str) -> str:
     if type(copy_id) is not str or _COMMAND_ID.fullmatch(copy_id) is None:
         raise ValueError("Sandbox copy_id must be 1 to 128 of [A-Za-z0-9._:-].")
@@ -2402,7 +2513,8 @@ def _staged_url(url: str) -> str:
 async def _read_chunks(source: BinaryIO, size: int) -> AsyncIterator[bytes]:
     remaining = size
     while remaining > 0:
-        chunk = await asyncio.to_thread(source.read, min(_STAGED_CHUNK_BYTES, remaining))
+        # A cancelled upload leaves no thread reading the caller's stream.
+        chunk = await run_thread_to_completion(source.read, min(_STAGED_CHUNK_BYTES, remaining))
         if not chunk:
             raise SandboxBrokerError("The staged archive is shorter than its size.")
         remaining -= len(chunk)
