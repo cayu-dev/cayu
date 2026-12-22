@@ -6535,21 +6535,24 @@ A Cayu Cloud from before slot events refuses slots that carry them. The Agent th
 slots without their events and logs a warning naming the slots whose events Cloud won't send;
 once the install is upgraded, restart or redeploy the Agent.
 
-An Organization admin turns the App's events on once, signed in as a person:
+An Organization admin turns the App's events on once, signed in as a person. First, in the
+App's settings on GitHub, switch **Webhook: Active** on with a temporary URL: GitHub's API
+can't turn an App's webhook on, and `enable` fails with `github_webhook_config_failed` until it
+is. Then run `enable` with `--replace`, which is safe here because the temporary URL isn't a real
+destination; without it, the command refuses to overwrite a webhook that's in use:
 
 ```console
-$ cayu cloud connections github-events enable my-github-app
+$ cayu cloud connections github-events enable my-github-app --replace
 The GitHub App of my-github-app now sends its webhook to https://api.cloud.example/v1/hooks/github/con_0123456789abcdef01234567.
-In the App's settings on GitHub, tick the webhook Active, grant the read permission each event needs and subscribe to those events; each installation's owner then accepts the new permissions.
+In the App's settings on GitHub, grant the read permission each event needs and subscribe to those events; each installation's owner then accepts the new permissions.
 ```
 
 Cloud sets the App's one webhook to that address with a new secret it keeps; nobody sees the
 secret. Then, in GitHub:
 
-1. In the App's settings, tick **Webhook: Active**; the URL is already Cloud's.
-2. Under **Permissions**, grant the read permission each event needs (Pull requests: Read for
+1. Under **Permissions**, grant the read permission each event needs (Pull requests: Read for
    `pull_request`), and under **Subscribe to events** tick the matching events (Pull request).
-3. The owner of each installation accepts the new permissions; until then GitHub sends those
+2. The owner of each installation accepts the new permissions; until then GitHub sends those
    events for that installation to nobody.
 
 Running `enable` again rotates the secret; deliveries signed with the one before still verify
@@ -6559,7 +6562,7 @@ fails with:
 | Code | Meaning |
 | --- | --- |
 | `github_webhook_in_use` | The App's webhook goes elsewhere. Check its current destination in GitHub before using `--replace`: moving it to Cloud stops deliveries to the previous destination. |
-| `github_webhook_config_failed` | GitHub refused the webhook (422), or couldn't be reached or failed itself (502). The CLI shows GitHub's answer and the next step when possible, or a general explanation when the message contains an address. Fix the problem and run the command again. |
+| `github_webhook_config_failed` | The App's webhook is off, so switch it on in GitHub with a temporary URL and run the command with `--replace`; or GitHub refused the webhook (422), or couldn't be reached or failed itself (502). The CLI shows GitHub's answer and the next step when possible, or a general explanation when the message contains an address. Fix the problem and run the command again. |
 | `github_events_unavailable` | The connection isn't a GitHub App's, or this install can't take its events. |
 | `connection_not_ready` | Cloud hasn't read the App yet: `cayu cloud connections check NAME`. |
 | `connection_not_found` | The Organization has no connection by that name: `cayu cloud connections list`. |

@@ -25,6 +25,7 @@ from tests.cli.test_cloud_api_keys import cloud as _cloud
 
 from cayu.cli import _cloud_connections, _cloud_sign_in, main
 from cayu.cli import cloud as cloud_cli
+from cayu.cli._cloud_agent_homes import Organization
 
 cloud = _cloud
 
@@ -3642,7 +3643,8 @@ def test_github_events_enable_says_where_the_webhook_goes_and_whats_left(
     assert "Test Organization (org_test)" in written.err
     first, second = written.out.splitlines()
     assert first == f"The GitHub App of my-github-app now sends its webhook to {_HOOK}."
-    assert second.startswith("In the App's settings on GitHub, tick the webhook Active")
+    assert second.startswith("In the App's settings on GitHub, grant the read permission")
+    assert "Active" not in second
 
 
 def test_github_events_enable_replace_moves_a_webhook_that_goes_elsewhere(
@@ -3686,7 +3688,7 @@ def test_github_events_enable_takes_the_organization_after_the_connection() -> N
                 "send the App's events to my-github-app instead.",
             ),
             "github_webhook_in_use",
-            "instead. `cayu cloud connections github-events enable my-github-app --replace` "
+            "instead. `cayu cloud --organization org_test connections github-events enable my-github-app --replace` "
             "moves it.",
         ),
         # Cloud names the address the webhook goes to, which the CLI doesn't repeat.
@@ -3698,7 +3700,7 @@ def test_github_events_enable_takes_the_organization_after_the_connection() -> N
             ),
             "github_webhook_in_use",
             "HTTP 409: The App's webhook goes to another address, and an App has one. "
-            "`cayu cloud connections github-events enable my-github-app --replace` moves it.",
+            "`cayu cloud --organization org_test connections github-events enable my-github-app --replace` moves it.",
         ),
         (
             _refusal(
@@ -3708,8 +3710,24 @@ def test_github_events_enable_takes_the_organization_after_the_connection() -> N
                 "settings on GitHub.",
             ),
             "github_webhook_config_failed",
-            "HTTP 422: GitHub didn't set the App's webhook, or couldn't be reached. Check the "
-            "App on GitHub, then run this again.",
+            "HTTP 422: GitHub didn't set the App's webhook, which may be off, or couldn't be "
+            "reached. Check the App on GitHub and run this again; if its webhook is off, switch "
+            "it on with a temporary URL and run "
+            "`cayu cloud --organization org_test connections github-events enable my-github-app --replace`.",
+        ),
+        # A webhook that is off: Cloud's message names the URL to keep, which the CLI doesn't
+        # repeat, so the advice to switch it on comes from the CLI.
+        (
+            _refusal(
+                422,
+                "github_webhook_config_failed",
+                "GitHub answered 404 for the App's webhook: it is off, and GitHub's API can't "
+                "turn it on. Turn the App's webhook on in its GitHub settings, then run this "
+                f"again: as is with the URL {_HOOK}, or with replace for any other URL.",
+            ),
+            "github_webhook_config_failed",
+            "if its webhook is off, switch it on with a temporary URL and run "
+            "`cayu cloud --organization org_test connections github-events enable my-github-app --replace`.",
         ),
         (
             _refusal(
@@ -3733,8 +3751,10 @@ def test_github_events_enable_takes_the_organization_after_the_connection() -> N
         (
             _refusal(502, "github_webhook_config_failed", "GitHub answered 503 at https://x."),
             "github_webhook_config_failed",
-            "HTTP 502: GitHub didn't set the App's webhook, or couldn't be reached. Check the "
-            "App on GitHub, then run this again.",
+            "HTTP 502: GitHub didn't set the App's webhook, which may be off, or couldn't be "
+            "reached. Check the App on GitHub and run this again; if its webhook is off, switch "
+            "it on with a temporary URL and run "
+            "`cayu cloud --organization org_test connections github-events enable my-github-app --replace`.",
         ),
         (
             _refusal(
@@ -3753,7 +3773,7 @@ def test_github_events_enable_takes_the_organization_after_the_connection() -> N
                 "Cloud hasn't read my-github-app's App yet: check the connection first.",
             ),
             "connection_not_ready",
-            "first. `cayu cloud connections check my-github-app` reads the App.",
+            "first. `cayu cloud --organization org_test connections check my-github-app` reads the App.",
         ),
         (
             _refusal(403, "person_required", "Turn events on signed in as a person."),
@@ -3783,6 +3803,44 @@ def test_github_events_enable_reports_why_cloud_refused(
     assert output["error"]["code"] == code
     assert output["error"]["message"].endswith(said)
     assert not any(request.url.path == "/v1/connections-status" for request in fake.requests)
+
+
+def test_github_events_enable_retry_acts_where_this_one_did(
+    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Another Organization may have a connection of the same name: a copied retry without
+    # this command's context and Organization would move that App's webhook instead.
+    monkeypatch.setattr(
+        cloud_cli,
+        "_acting_organization",
+        lambda client: Organization(api_url=client.api_url, id="org_acme", name="Acme"),
+    )
+    context = tmp_path / "acme staging.json"
+    context.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ready",
+                "api_url": "https://cloud.example",
+                "login_file": "login.json",
+            }
+        )
+    )
+    cloud(
+        {
+            _GITHUB_EVENTS: _refusal(
+                422, "github_webhook_config_failed", "GitHub answered 503 at https://x."
+            )
+        }
+    )
+
+    code, output = _run(["--context", str(context), *_ENABLE, "--organization", "org_acme"], capsys)
+
+    assert code != 0
+    assert output["error"]["message"].endswith(
+        f"run `cayu cloud --context '{context}' --organization org_acme connections "
+        "github-events enable my-github-app --replace`."
+    )
 
 
 def test_github_events_enable_on_a_cloud_that_predates_them_says_so(

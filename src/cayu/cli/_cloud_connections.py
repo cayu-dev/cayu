@@ -76,6 +76,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import re
+import shlex
 import sys
 import webbrowser
 from collections.abc import Callable, Collection, Mapping
@@ -586,10 +587,13 @@ def add_connections_parsers(
         help="Point the App's webhook at Cayu Cloud with a new secret (admins, as a person).",
         description=(
             "Point the connection's GitHub App webhook at Cayu Cloud with a new secret, which "
-            "Cloud keeps and never shows. Running it again rotates the secret. Then, in the "
-            "App's settings on GitHub, tick the webhook Active, grant the read permission each "
-            "event needs and subscribe to those events; each installation's owner accepts the "
-            "new permissions."
+            "Cloud keeps and never shows. First switch the App's webhook on in its settings on "
+            "GitHub with a temporary URL, since GitHub's API can't, then run this with --replace, "
+            "which is safe as that URL isn't a real destination; without it, this refuses to "
+            "overwrite a webhook that's in use. This sets the URL and secret. "
+            "Running it again rotates the secret. Afterwards, in the App's settings, grant the "
+            "read permission each event needs and subscribe to those events; each "
+            "installation's owner accepts the new permissions."
         ),
     )
     enable.add_argument("name", metavar="CONNECTION")
@@ -1020,9 +1024,9 @@ def render_github_events(outcome: Mapping[str, Any]) -> str | None:
     return "\n".join(
         (
             f"The GitHub App of {connection} now sends its webhook to {url}.",
-            "In the App's settings on GitHub, tick the webhook Active, grant the read permission "
-            "each event needs and subscribe to those events; each installation's owner then "
-            "accepts the new permissions.",
+            "In the App's settings on GitHub, grant the read permission each event needs and "
+            "subscribe to those events; each installation's owner then accepts the new "
+            "permissions.",
         )
     )
 
@@ -1862,26 +1866,41 @@ def _github_events_enabled(
             if meaning is None or (isinstance(message, str) and message in str(exc))
             else f"Cayu Cloud API returned HTTP {exc.status_code}: {meaning}"
         )
+        replace = _acting_here(arguments, "github-events", "enable", arguments.name, "--replace")
         if exc.code == "github_webhook_in_use":
+            raise _hinted(exc, f"`{replace}` moves it.", said=said) from None
+        if exc.code == "github_webhook_config_failed" and said is not None:
             raise _hinted(
                 exc,
-                f"`cayu cloud connections github-events enable {arguments.name} --replace` "
-                "moves it.",
+                "Check the App on GitHub and run this again; if its webhook is off, switch it on "
+                f"with a temporary URL and run `{replace}`.",
                 said=said,
             ) from None
-        if exc.code == "github_webhook_config_failed" and said is not None:
-            raise _hinted(exc, "Check the App on GitHub, then run this again.", said=said) from None
         if exc.code == "connection_not_ready":
             raise _hinted(
-                exc, f"`cayu cloud connections check {arguments.name}` reads the App."
+                exc, f"`{_acting_here(arguments, 'check', arguments.name)}` reads the App."
             ) from None
         raise
+
+
+def _acting_here(arguments: argparse.Namespace, *words: str) -> str:
+    """`cayu cloud connections` ``words`` in the Cloud context and Organization this command
+    acted in, so a copied command can't act on another Organization's connection of the same
+    name."""
+
+    from cayu.cli._cloud_case_retry import cloud_options
+
+    context = [] if arguments.context is None else ["--context", str(arguments.context)]
+    scope = [*context, "--organization", arguments._cloud_acting.id]
+    return shlex.join(["cayu", "cloud", *cloud_options(scope), "connections", *words])
 
 
 #: What Cloud's refusals of `github-events enable` mean, for when its message can't be shown.
 _GITHUB_EVENTS_REFUSED = {
     "github_webhook_in_use": "The App's webhook goes to another address, and an App has one.",
-    "github_webhook_config_failed": "GitHub didn't set the App's webhook, or couldn't be reached.",
+    "github_webhook_config_failed": (
+        "GitHub didn't set the App's webhook, which may be off, or couldn't be reached."
+    ),
 }
 
 
