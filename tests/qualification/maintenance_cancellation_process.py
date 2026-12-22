@@ -28,6 +28,7 @@ from cayu.tasks.queries import TaskQuery
 from cayu.tasks.records import TaskStatus
 from cayu.tasks.worker import run_task_worker
 from tests.coding_scaffold_fixtures import admit_fixture_image
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 from tests.qualification.repository_maintenance_delivery_case import build_journey_http
 from tests.qualification.repository_maintenance_toolchain import maintenance_toolchain
 from tests.qualification.test_repository_maintenance_application import scripted_journey_budget
@@ -156,7 +157,7 @@ async def run(root, action, old_pid):
                     handler,
                     worker_id="fixture-process",
                     query=TaskQuery(type="maintenance.coding"),
-                    lease_seconds=1,
+                    lease_seconds=LOST_WORKER_LEASE_SECONDS,
                     max_tasks=1,
                     recover_interrupted_handoffs=False,
                 )
@@ -167,10 +168,11 @@ async def run(root, action, old_pid):
             )
             assert identity.model_dump(mode="json") == identity_data
             task = await tasks.load_task(identity.task_id)
-            for _ in range(100):
-                if task.lease_expires_at is None or task.lease_expires_at <= datetime.now(UTC):
-                    break
-                await asyncio.sleep(0.05)
+            if task.lease_expires_at is not None and task.lease_expires_at > datetime.now(UTC):
+                # The killed worker held a long lease so a slow renewal couldn't end it
+                # before the barrier; let it run out on the store's clock instead.
+                await expire_lost_worker_lease(tasks, identity.task_id)
+                task = await tasks.load_task(identity.task_id)
             await tasks.reclaim_expired(query=TaskQuery(type="maintenance.coding"))
             module = importlib.import_module("operations.maintenance_reconciliation")
 
