@@ -362,3 +362,106 @@ def test_a_restart_cap_needs_restart_or_cloud_settlement() -> None:
         False, 5, reconcile_abandoned_after_s=None, cloud_exit_settlement=True
     )
     assert cap == 5
+
+
+def test_a_run_whose_pod_cloud_found_deleted_is_settled_and_a_plain_gone_one_is_not(
+    tmp_path: Path,
+) -> None:
+    def gone(marker: str, **fields) -> WorkerExit:
+        return WorkerExit(f"containerd://{marker[0]}", "gone", run_marker=marker, **fields)
+
+    proven, unproven = "a" * 32, "b" * 32
+
+    async def scenario() -> None:
+        clock = _Clock()
+        store = SQLiteTaskStore(tmp_path / "tasks.db", ownership_clock=clock)
+        for task_id, marker in (("proven", proven), ("unproven", unproven)):
+            await _started_claim(
+                store,
+                task_id,
+                worker_id_for_run("jobs", f"cayu-worker-run:{marker}"),
+                restartable=True,
+            )
+        clock.value += timedelta(seconds=LEASE_SECONDS + 1)
+        await store.reclaim_expired(query=TaskQuery(type="scan"))
+        record = _record(
+            gone(proven, stop_requested_at=STOPPED_AT, ended_by="pod_deleted"),
+            # Cloud asked it to stop too, but nothing shows that it did.
+            gone(unproven, stop_requested_at=STOPPED_AT),
+        )
+        (settled,) = await reconcile_tasks_of_exited_workers(store, record, settlement="restart")
+        assert (settled.id, settled.status) == ("proven", TaskStatus.PENDING)
+        (restart,) = settled.restart_history
+        assert (
+            f"cloud-worker-pod-deleted:stop-requested-at:{STOPPED_AT.isoformat()}"
+            in restart.evidence_id
+        )
+        await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_kubernetes_run_tells_cloud_its_marker_and_pod_once(tmp_path: Path, caplog) -> None:
+    import json
+
+    log = tmp_path / "termination-log"
+    environ = {
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1",
+        "CAYU_WORKER_EXITS_URL": EXITS_URL,
+        "CAYU_ATTENTION_HANDOFF_TOKEN": "agent-token",
+        "HOSTNAME": "jobs-worker-1",
+    }
+
+    def start(answer: int | Exception, **changes) -> list[httpx.Request]:
+        seen: list[httpx.Request] = []
+
+        def cloud(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if isinstance(answer, Exception):
+                raise answer
+            return httpx.Response(answer)
+
+        log.write_text("", encoding="utf-8")
+        exits_module._process_reference_read = False
+        for name in ("jobs", "timers"):
+            worker_id = asyncio.run(
+                cloud_worker_id(
+                    name,
+                    environ | changes,
+                    termination_log=log,
+                    transport=httpx.MockTransport(cloud),
+                )
+            )
+            # Whatever Cloud answers, the worker has its id.
+            assert worker_id == worker_id_for_run(name, log.read_text(encoding="utf-8"))
+        return seen
+
+    (request,) = start(204)
+    assert (request.method, str(request.url)) == (
+        "POST",
+        "https://cloud.example.test/v1/agent-worker/run",
+    )
+    assert request.headers["authorization"] == "Bearer agent-token"
+    assert json.loads(request.content) == {
+        "run_marker": log.read_text(encoding="utf-8").removeprefix("cayu-worker-run:"),
+        "instance": "jobs-worker-1",
+    }
+    # Another process of the same container run reads the marker, and has nothing to report.
+    exits_module._process_reference_read = False
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("already reported")
+
+    asyncio.run(
+        cloud_worker_id("jobs", environ, termination_log=log, transport=httpx.MockTransport(refuse))
+    )
+    assert caplog.text == ""
+    # A Cloud that predates the report says nothing worth a warning.
+    assert len(start(404)) == 1
+    assert caplog.text == ""
+    assert start(204, HOSTNAME="") == []
+    assert len(start(503)) == 1
+    assert "HTTP 503" in caplog.text
+    start(httpx.ConnectError("down"))
+    assert "ConnectError" in caplog.text
+    assert "agent-token" not in caplog.text

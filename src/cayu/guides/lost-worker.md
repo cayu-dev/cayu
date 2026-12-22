@@ -134,8 +134,12 @@ others reuse it, so every process of that run is matched. Outside Cayu Cloud
 run markers; on one that doesn't, no Kubernetes task matches and nothing is
 settled. Only tasks whose `worker_id` names a run the record shows `stopped`
 are settled, with validator `cayu.cloud.worker-exit` and evidence naming the
-stop. `gone` entries count only with `accept_gone=True`, because an instance
-that left the platform's view proves nothing about how it ended. Tasks held by
+stop. A `gone` entry counts when Cloud found the run's whole pod deleted after the
+stop it asked for (`ended_by` is `pod_deleted`), which is how a worker that outlasts
+its grace in a pause or a deploy usually ends. For that, `cloud_worker_id` also sends
+Cloud the run's marker and pod name once, as the worker starts. Any other `gone` entry
+counts only with `accept_gone=True`, because an instance that left the platform's view
+proves nothing about how it ended. Tasks held by
 an id without a run digest are left alone. This works with any number of
 workers, since each task is matched to its own worker's run.
 

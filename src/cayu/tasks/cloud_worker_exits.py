@@ -11,6 +11,8 @@ instance and how it stopped, and the Agent reads that record at
   a random run marker in its container's termination-message file, shared by every
   process of that container run, which the kubelet hands to Cloud only after the
   container exited. Outside Cayu Cloud it reads and writes nothing.
+  On Kubernetes it also tells Cloud that marker, with the pod's name, once per run: a pod
+  Cloud deletes takes its termination message with it.
 - :func:`cloud_worker_id` builds a task worker id that carries that reference (as a
   digest), so a task's ``worker_id`` says which run held it.
 - :func:`read_cloud_worker_exits` reads Cloud's record.
@@ -69,6 +71,11 @@ except ImportError:  # pragma: no cover - Windows
 
 #: Where Cayu Cloud binds the Agent's worker exit record.
 WORKER_EXITS_URL_ENVIRONMENT = "CAYU_WORKER_EXITS_URL"
+#: The Agent route beside the exit record where a run reports its marker.
+_WORKER_RUN_ROUTE = "run"
+#: ``ended_by`` of a ``gone`` instance whose whole pod Cloud found deleted after its requested
+#: stop's grace: its containers ended.
+_POD_DELETED = "pod_deleted"
 #: The validator :func:`reconcile_tasks_of_exited_workers` records.
 CLOUD_WORKER_EXIT_VALIDATOR_ID = "cayu.cloud.worker-exit"
 CLOUD_WORKER_EXIT_VALIDATOR_VERSION = "1"
@@ -106,6 +113,9 @@ class WorkerExit:
     ``state`` is ``stopping``, ``stopped`` or ``gone``. ``run_marker`` is the marker a
     Kubernetes run wrote, once Cloud saw that run exit; it needs a Cayu Cloud that
     records worker run markers, and is ``None`` on ECS and on older Clouds.
+    ``stop_requested_at`` is when the platform asked it to stop (a deploy, a pause, a
+    node going away), ``None`` when it ended by itself. ``ended_by`` is how Cloud
+    established that a ``gone`` instance ended, ``None`` when nothing shows it did.
     """
 
     instance: str
@@ -114,6 +124,14 @@ class WorkerExit:
     reason: str | None = None
     exit_code: int | None = None
     run_marker: str | None = None
+    stop_requested_at: datetime | None = None
+    ended_by: str | None = None
+
+    @property
+    def ended(self) -> bool:
+        """Whether Cloud knows the instance ended: it saw it stop, or found its pod deleted."""
+
+        return self.state == "stopped" or (self.state == "gone" and self.ended_by == _POD_DELETED)
 
     def run_references(self) -> frozenset[str]:
         """The run references this entry names."""
@@ -146,8 +164,9 @@ async def worker_run_reference(
     the container's ``termination_log``: the first process of a container run writes
     it, under a file lock, and every later process of the same run reuses it, since
     the kubelet creates the file afresh for each container start. Cloud learns the
-    marker only once the container exited, and only a Cayu Cloud that records worker
-    run markers reports it. When neither can be read it is ``None``. The reference is
+    marker from that file once the container exited, and from the report this sends it
+    (best effort: an older Cloud answers 404, and a failed one is logged), which is what
+    it has of a run whose pod it deleted. When neither can be read it is ``None``. The reference is
     read once per process and then reused.
     """
 
@@ -160,7 +179,10 @@ async def worker_run_reference(
     if on_cloud and metadata_uri:
         reference = await _ecs_task_arn(metadata_uri, transport)
     elif on_cloud and environ.get(_KUBERNETES_ENVIRONMENT, "").strip():
-        reference = _write_run_marker(termination_log)
+        reference, created = _write_run_marker(termination_log)
+        if reference is not None and created:
+            # One report per container run: its other processes read the same marker.
+            await _report_run_marker(reference, environ, transport)
     _process_reference, _process_reference_read = reference, True
     return reference
 
@@ -236,10 +258,11 @@ async def read_cloud_worker_exits(
 def exited_run_references(record: WorkerExitRecord, *, accept_gone: bool = False) -> frozenset[str]:
     """The run references the record shows exited.
 
-    Only ``stopped`` entries count: the platform reported the exit. ``gone`` (the
-    instance left the platform's view before Cloud saw it stop) proves nothing on its
-    own; ``accept_gone=True`` counts it too, for a deployment whose platform removes an
-    instance only after it stopped.
+    ``stopped`` entries count: the platform reported the exit. So does a ``gone`` one
+    whose pod Cloud found deleted after the stop it asked for (``ended_by``
+    ``pod_deleted``). Any other ``gone`` (the instance left the platform's view before
+    Cloud saw it stop) proves nothing on its own; ``accept_gone=True`` counts it too, for
+    a deployment whose platform removes an instance only after it stopped.
     """
 
     references: set[str] = set()
@@ -249,8 +272,9 @@ def exited_run_references(record: WorkerExitRecord, *, accept_gone: bool = False
 
 
 def _exited_entries(record: WorkerExitRecord, *, accept_gone: bool) -> Iterator[WorkerExit]:
-    states = {"stopped", "gone"} if accept_gone else {"stopped"}
-    return (entry for entry in record.exits if entry.state in states)
+    return (
+        entry for entry in record.exits if entry.ended or (accept_gone and entry.state == "gone")
+    )
 
 
 def worker_run_stopped(
@@ -619,9 +643,14 @@ def _exit_evidence(record: WorkerExitRecord, *, accept_gone: bool) -> dict[str, 
     # The evidence id per run digest: which state Cloud recorded, and when it stopped.
     evidence: dict[str, str] = {}
     for entry in _exited_entries(record, accept_gone=accept_gone):
-        when = "unknown" if entry.stopped_at is None else entry.stopped_at.isoformat()
+        if entry.state == "gone" and entry.ended:
+            # Cloud never saw it stop, only that it was asked to and that the pod then went.
+            said, at = "cloud-worker-pod-deleted:stop-requested-at", entry.stop_requested_at
+        else:
+            said, at = f"cloud-worker-{entry.state}-at", entry.stopped_at
+        when = "unknown" if at is None else at.isoformat()
         for reference in entry.run_references():
-            evidence.setdefault(_run_digest(reference), f"cloud-worker-{entry.state}-at:{when}")
+            evidence.setdefault(_run_digest(reference), f"{said}:{when}")
     return evidence
 
 
@@ -652,8 +681,44 @@ async def _ecs_task_arn(
     return arn if isinstance(arn, str) and arn.startswith("arn:") else None
 
 
-def _write_run_marker(termination_log: Path) -> str | None:
-    """The container run's marker: the one already in the file, or a new one written now."""
+async def _report_run_marker(
+    reference: str, environ: Mapping[str, str], transport: httpx.AsyncBaseTransport | None
+) -> None:
+    """Tell Cloud this run's marker and its pod, once. Never raises: without the report the run
+    is still recognised from its termination message when Cloud sees it stop."""
+
+    url = environ.get(WORKER_EXITS_URL_ENVIRONMENT, "").strip()
+    token = environ.get(TOKEN_ENVIRONMENT, "").strip()
+    # The kubelet sets the container's hostname to its pod's name.
+    pod = environ.get("HOSTNAME", "").strip()
+    base, slash, _ = url.rpartition("/")
+    if not (token and pod and slash):
+        return
+    try:
+        async with httpx.AsyncClient(
+            timeout=_REQUEST_TIMEOUT_SECONDS, transport=transport, follow_redirects=False
+        ) as client:
+            response = await client.post(
+                f"{base}/{_WORKER_RUN_ROUTE}",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"run_marker": reference.removeprefix(RUN_MARKER_PREFIX), "instance": pod},
+            )
+        # 404 and 405: a Cayu Cloud that predates the report.
+        if response.status_code in (404, 405) or response.is_success:
+            return
+        failure = f"HTTP {response.status_code}"
+    except Exception as exc:
+        failure = type(exc).__name__
+    logger.warning(
+        "Cayu Cloud didn't take this worker run's marker (%s). If its pod is deleted, a task it "
+        "held may wait for a declared single worker or a person.",
+        failure,
+    )
+
+
+def _write_run_marker(termination_log: Path) -> tuple[str | None, bool]:
+    """The container run's marker, and whether this call wrote it: the one already in the file,
+    or a new one written now."""
 
     try:
         # Only an existing file: the kubelet mounts it, and nothing else may stand in for it.
@@ -665,15 +730,15 @@ def _write_run_marker(termination_log: Path) -> str | None:
             if existing.startswith(RUN_MARKER_PREFIX) and _is_marker(
                 existing[len(RUN_MARKER_PREFIX) :]
             ):
-                return existing
+                return existing, False
             marker = f"{RUN_MARKER_PREFIX}{secrets.token_hex(16)}"
             file.seek(0)
             file.truncate()
             file.write(marker)
             file.flush()
-            return marker
+            return marker, True
     except OSError:
-        return None
+        return None, False
 
 
 def _parse_record(response: httpx.Response) -> WorkerExitRecord:
@@ -699,6 +764,7 @@ def _parse_record(response: httpx.Response) -> WorkerExitRecord:
         marker = item.get("run_marker")
         exit_code = item.get("exit_code")
         reason = item.get("reason")
+        ended_by = item.get("ended_by")
         exits.append(
             WorkerExit(
                 instance=instance,
@@ -707,6 +773,8 @@ def _parse_record(response: httpx.Response) -> WorkerExitRecord:
                 reason=reason if isinstance(reason, str) else None,
                 exit_code=exit_code if type(exit_code) is int else None,
                 run_marker=marker if isinstance(marker, str) and _is_marker(marker) else None,
+                stop_requested_at=_instant(item.get("stop_requested_at")),
+                ended_by=ended_by if isinstance(ended_by, str) else None,
             )
         )
     return WorkerExitRecord(exits=tuple(exits), looked_at=_instant(body.get("looked_at")))
