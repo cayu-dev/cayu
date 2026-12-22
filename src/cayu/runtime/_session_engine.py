@@ -64,7 +64,6 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
-from decimal import Decimal
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -7268,6 +7267,7 @@ class SessionEngine(BeforeStopPolicies):
                     invocation_context=invocation_context,
                     reconcile_transition_cancellation=False,
                     finish_up=finish_decision is not None,
+                    publish_interruption=publish_limit_interruption,
                 ):
                     yield event
 
@@ -8337,26 +8337,11 @@ class SessionEngine(BeforeStopPolicies):
                     if limit_evaluation.decision is not None:
                         return
                     if structured_output is not None and limits.on_limit == "finish":
-                        finish_decision = limit_evaluation.finish or budget_evaluation.finish
-                        if max_steps is not None and step >= max_steps:
-                            finish_decision = StopDecision(
-                                limit=StopLimit.MODEL_STEPS,
-                                maximum=max_steps,
-                                actual=step,
-                                message="Finishing in the final allowed model step.",
-                            )
-                        remaining = current_execution_deadline().remaining_seconds()
-                        if (
-                            finish_decision is None
-                            and remaining is not None
-                            and remaining <= limits.finish_reserve_seconds
-                        ):
-                            finish_decision = StopDecision(
-                                limit=StopLimit.EXECUTION_DEADLINE,
-                                maximum=limits.finish_reserve_seconds,
-                                actual=Decimal(str(remaining)),
-                                message="Finishing within the remaining execution deadline.",
-                            )
+                        finish_decision = limit_gate.model_step_finish_decision(
+                            step=step,
+                            max_steps=max_steps,
+                            proposed=limit_evaluation.finish or budget_evaluation.finish,
+                        )
                     request_variant = (
                         RequestVariant.STRUCTURED_OUTPUT_REPAIR
                         if structured_output_retries
@@ -8533,7 +8518,15 @@ class SessionEngine(BeforeStopPolicies):
                         yield event
                     finish_decision = limit_evaluation.decision or finish_decision
                 else:
-                    async for event in self._session_finalization.apply_limit_evaluation(
+                    # On a recovered tool-call stop, cancellation during transition
+                    # replay belongs to recovery. Don't fence a successor with an
+                    # owed outcome before that transition is acknowledged.
+                    recovery_handoff = (
+                        run_ledger is None
+                        and limit_evaluation.decision is not None
+                        and limit_evaluation.decision.limit is StopLimit.TOOL_CALLS
+                    )
+                    limit_events = self._session_finalization.apply_limit_evaluation(
                         evaluation=limit_evaluation,
                         session=outcome_state.session,
                         registered_agent=registered_agent,
@@ -8547,8 +8540,18 @@ class SessionEngine(BeforeStopPolicies):
                         active_run=active_run,
                         execution_profile=execution_profile,
                         invocation_context=invocation_context,
-                    ):
+                        publish_interruption=(
+                            None if recovery_handoff else publish_limit_interruption
+                        ),
+                    )
+                    async for event in limit_events:
+                        if recovery_handoff and event.type is EventType.INTERACTION_INTERRUPTED:
+                            # Only the turn and terminal event remain at this yield.
+                            decided_outcome = limit_events
+                            retain_decided_outcome()
                         yield event
+                    if recovery_handoff:
+                        decided_outcome_published()
                     if limit_evaluation.decision is not None:
                         return
                 (
@@ -8590,6 +8593,7 @@ class SessionEngine(BeforeStopPolicies):
                         execution_profile=execution_profile,
                         invocation_context=invocation_context,
                         elapsed_stop=elapsed_stop,
+                        publish_elapsed_stop=publish_limit_interruption,
                     ):
                         yield event
                     if budget_evaluation.check is not None or elapsed_stop is not None:

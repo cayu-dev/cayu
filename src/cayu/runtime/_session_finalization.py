@@ -3682,6 +3682,7 @@ class SessionFinalization:
         active_run: ActiveSessionRun[SessionUsageTracker] | None = None,
         execution_profile: ExecutionProfileIdentity | None,
         invocation_context: InvocationContext | None = None,
+        publish_interruption: Callable[[Event, bool], AsyncGenerator[Event, None]] | None = None,
     ) -> AsyncGenerator[Event, None]:
         for event in evaluation.events:
             yield event
@@ -3707,6 +3708,7 @@ class SessionFinalization:
             execution_profile=execution_profile,
             invocation_context=invocation_context,
             reconcile_transition_cancellation=False,
+            publish_interruption=publish_interruption,
         ):
             yield event
 
@@ -3727,6 +3729,7 @@ class SessionFinalization:
         execution_profile: ExecutionProfileIdentity | None,
         invocation_context: InvocationContext | None = None,
         elapsed_stop: LimitEvaluation | None = None,
+        publish_elapsed_stop: Callable[[Event, bool], AsyncGenerator[Event, None]] | None = None,
     ) -> AsyncGenerator[Event, None]:
         if elapsed_stop is not None:
             # The run's elapsed limit passed during the check
@@ -3745,6 +3748,7 @@ class SessionFinalization:
                 active_run=active_run,
                 execution_profile=execution_profile,
                 invocation_context=invocation_context,
+                publish_interruption=publish_elapsed_stop,
             ):
                 yield event
             return

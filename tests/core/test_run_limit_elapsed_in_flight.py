@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -35,6 +36,7 @@ from cayu.events import Event, EventType
 from cayu.messages import Message
 from cayu.providers import ModelRequest, ModelStreamEvent
 from cayu.runtime._elapsed_limit import ElapsedLimitExpired, elapsed_limit_stream
+from cayu.runtime._run_limits import RunLimitGate
 from cayu.runtime._tool_execution import _tool_timer
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionStatus
@@ -287,6 +289,48 @@ def test_model_step_in_flight_is_cut_at_the_elapsed_limit(monkeypatch, on_limit)
         assert terminal.payload["structured_output_pending"] is (on_limit == "finish")
         session = await app.session_store.load("slow-model")
         assert session is not None and session.status is SessionStatus.INTERRUPTED
+
+    run_on_virtual_clock(monkeypatch, scenario)
+
+
+@pytest.mark.parametrize("delay_at", ["consumer", "budget_check"])
+def test_close_at_post_model_elapsed_limit_settles_the_turn(monkeypatch, delay_at):
+    async def slow_budget_check(*args, **kwargs):
+        await asyncio.sleep(2)
+        pytest.fail("The elapsed limit should have cancelled the budget check.")
+
+    async def scenario(loop: VirtualClockLoop) -> None:
+        provider = SlowStepProvider([text_answer()], delays=[LIMIT_SECONDS - 1])
+        request = RunRequest(
+            agent_name="reviewer",
+            session_id="post-model-limit",
+            messages=[Message.text("user", "Review the fix.")],
+            max_steps=None,
+            limits=RunLimits(max_elapsed_seconds=LIMIT_SECONDS),
+        )
+        async with app_with(provider) as app:
+            async with aclosing(app.run(request)) as stream:
+                async for event in stream:
+                    if event.type is EventType.MODEL_COMPLETED:
+                        # The model timer is disarmed with one second left.
+                        if delay_at == "consumer":
+                            await asyncio.sleep(2)
+                        else:
+                            monkeypatch.setattr(RunLimitGate, "evaluate_budget", slow_budget_check)
+                    if event.type is EventType.INTERACTION_INTERRUPTED:
+                        break
+                else:
+                    pytest.fail("Missing interaction.interrupted")
+            assert await app.drain_recovery_cleanups(timeout_s=5)
+            assert await app.drain_environment_cleanups(timeout_s=5)
+            events = await app.session_store.load_events(request.session_id)
+            assert only(events, EventType.MODEL_COMPLETED)
+            assert only(events, EventType.INTERACTION_INTERRUPTED)
+            reached = only(events, EventType.SESSION_LIMIT_REACHED)
+            assert reached.payload["limit"] == "elapsed_seconds"
+            terminal = only(events, EventType.SESSION_INTERRUPTED)
+            assert terminal.payload["limit"] == "elapsed_seconds"
+            assert only(events, EventType.TURN_COMPLETED)
 
     run_on_virtual_clock(monkeypatch, scenario)
 

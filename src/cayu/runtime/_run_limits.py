@@ -6215,6 +6215,32 @@ class RunLimitGate:
             message=f"Run limit reached: elapsed_seconds {actual} >= {maximum}.",
         )
 
+    def model_step_finish_decision(
+        self, *, step: int, max_steps: int | None, proposed: StopDecision | None
+    ) -> StopDecision | None:
+        """The last allowed step wins, then a run or budget limit, then the deadline."""
+        if max_steps is not None and step >= max_steps:
+            return StopDecision(
+                limit=StopLimit.MODEL_STEPS,
+                maximum=max_steps,
+                actual=step,
+                message="Finishing in the final allowed model step.",
+            )
+        return proposed or self._deadline_finish_decision(
+            current_execution_deadline().remaining_seconds()
+        )
+
+    def _deadline_finish_decision(self, remaining: float | None) -> StopDecision | None:
+        reserve = self._limits.finish_reserve_seconds
+        if remaining is None or remaining > reserve:
+            return None
+        return StopDecision(
+            limit=StopLimit.EXECUTION_DEADLINE,
+            maximum=reserve,
+            actual=Decimal(str(remaining)),
+            message="Finishing within the remaining execution deadline.",
+        )
+
     def tool_cutoff_decision(self) -> StopDecision | None:
         """The finishing stop for tool dispatch once only the finishing reserve is left.
 
@@ -6241,14 +6267,7 @@ class RunLimitGate:
                 actual=int(self._elapsed_seconds()),
                 message="Finishing before the elapsed-time limit.",
             )
-        if deadline_left is not None and deadline_left <= reserve:
-            return StopDecision(
-                limit=StopLimit.EXECUTION_DEADLINE,
-                maximum=reserve,
-                actual=Decimal(str(deadline_left)),
-                message="Finishing within the remaining execution deadline.",
-            )
-        return None
+        return self._deadline_finish_decision(deadline_left)
 
     async def evaluate_limits(
         self,

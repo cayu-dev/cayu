@@ -2669,6 +2669,45 @@ def test_recovery_limit_cancellation_consumes_committed_transition_handoff(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("close_at", [EventType.INTERACTION_INTERRUPTED, EventType.TURN_COMPLETED])
+def test_recovery_limit_close_finishes_acknowledged_transition(close_at: EventType) -> None:
+    async def run() -> None:
+        store = CommitThenLoseAndBlockInterruptedTransitionStore()
+        store.release_second_attempt.set()
+        provider = ApprovalLimitProvider()
+        tool = LimitedSideEffectTool()
+        async with CayuApp(session_store=store, enable_logging=False) as app:
+            app.register_provider(provider, default=True)
+            app.register_agent(
+                AgentSpec(name="assistant", model="fake-model"),
+                tools=[tool],
+                tool_policy=RequireLimitedToolApprovalPolicy(),
+            )
+            session_id = "sess_recovery_limit_close"
+            request = await _approval_limit_request(app, session_id=session_id)
+            baseline = len(await store.load_events(session_id))
+            async with contextlib.aclosing(app.resolve_tool_approval(request)) as stream:
+                async for event in stream:
+                    if event.type is close_at:
+                        break
+                else:
+                    pytest.fail(f"Missing {close_at}")
+            assert await app.drain_recovery_cleanups(timeout_s=5)
+            assert await app.drain_environment_cleanups(timeout_s=5)
+            assert store.attempts == 2
+            assert len(provider.requests) == 2
+            assert tool.calls == [{"ordinal": 1}]
+            events = (await store.load_events(session_id))[baseline:]
+            types = [event.type for event in events]
+            assert types.count(EventType.SESSION_LIMIT_REACHED) == 1
+            assert types.count(EventType.INTERACTION_INTERRUPTED) == 1
+            assert types.count(EventType.TURN_COMPLETED) == 1
+            (terminal,) = [event for event in events if event.type is EventType.SESSION_INTERRUPTED]
+            assert terminal.payload["limit"] == "tool_calls"
+
+    asyncio.run(run())
+
+
 def test_runtime_cancellation_during_transition_fanout_preserves_committed_outcome() -> None:
     async def run() -> None:
         store = InMemorySessionStore()
