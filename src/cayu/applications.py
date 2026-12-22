@@ -1479,7 +1479,9 @@ class CayuApp(
             fork_lineage_tools=lambda owner, session: (
                 self._agent_registry.require_fork_lineage_tools(owner, session)
             ),
-            fork_caps=lambda *key: self._agent_registry.fork_lineage_budget_limits(*key),
+            fork_caps=lambda *key: self._agent_registry.fork_lineage_budget_limits(
+                *key, clock=self._clock
+            ),
             fork_cap_pricing=lambda owner: self._agent_registry.price_fork_controller_caps(owner),
             session_caps=self.knowledge_recheck_caps.limits,
             session_cap_pricing=self.knowledge_recheck_caps.price,

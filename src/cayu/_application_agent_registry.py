@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import replace
+from datetime import datetime
 from itertools import islice
 from types import MappingProxyType
 
@@ -977,7 +978,7 @@ class ApplicationAgentRegistry:
         return allowed
 
     def fork_lineage_budget_limits(
-        self, owner: str | None, session_id: str, instance_id: str
+        self, owner: str | None, session_id: str, instance_id: str, *, clock: Callable[[], datetime]
     ) -> tuple[_EffectiveBudgetLimit, ...]:
         """Gate and cap model steps of a session whose fork lineage ``owner`` owns.
 
@@ -987,7 +988,7 @@ class ApplicationAgentRegistry:
         controllers = self._fork_controllers
         if owner in self._priced_fork_controllers:
             controllers = {**controllers, owner: self._priced_fork_controllers[owner][1]}
-        return fork_lineage_budget_limits(owner, session_id, instance_id, controllers)
+        return fork_lineage_budget_limits(owner, session_id, instance_id, controllers, clock=clock)
 
     @property
     def fork_tool_call_limits(self) -> dict[str, int]:

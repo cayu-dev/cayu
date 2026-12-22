@@ -143,6 +143,7 @@ controller's own bearer token, never the Developer dashboard login.
 | `CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS` | The caps' reservation: the most input tokens one model step may use. Needs `FORK_BUDGET_USD` or `TOTAL_BUDGET_USD`, and each of them needs it. |
 | `CAYU_FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS` | The caps' reservation: the most output tokens one model step may use. Needs `FORK_BUDGET_USD` or `TOTAL_BUDGET_USD`, and each of them needs it. |
 | `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_USD` | Optional. The [controller total](#a-total-across-the-controllers-forks) in US dollars. It needs the two reservation variables and shares them and the price book with the per-fork cap when that is set too. |
+| `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_PERIOD` | Optional. Set to `month` for a [monthly total](#a-new-total-for-each-period). Requires `TOTAL_BUDGET_USD` and excludes `TOTAL_BUDGET_EPOCH`. |
 | `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH` | Optional. The total's [epoch](#a-new-total-for-each-period): a name for the period the total is for. Each epoch charges its own ledger, so changing it starts the total from nothing. Needs `TOTAL_BUDGET_USD`. |
 | `CAYU_FORK_CONTROLLER_PRICE_BOOK` | Optional. The path to a price-book JSON file (as `dump_price_book` writes and `load_price_book` reads) that prices both the per-fork cap and the total instead of the bundled book and any Gateway prices. It is read once at startup. Needs `FORK_BUDGET_USD` or `TOTAL_BUDGET_USD`. |
 
@@ -545,6 +546,21 @@ without one, through the same entrances and checks:
   tighter of the two.
 
 #### A new total for each period
+
+For automatic monthly renewal set `total_budget_period="month"` with a
+`total_budget_limit`. All forks of the controller share one ledger for the
+UTC calendar month. The host chooses the month when it admits a model step.
+An outstanding reservation stays in that month even if its receipt arrives
+later. The next month starts with the configured amount. Unused amounts
+expire. Changing the amount or restarting the host keeps the same ledger,
+and each fork's own lifetime cap still applies.
+
+The enrollment reports the current month as its epoch in `YYYY-MM` form.
+A monthly ledger is distinct from a manually named epoch, even one with that
+name. Switching between the two starts separate accounting. Configure the
+same policy and clock on all workers. Deploy a Runtime that understands the
+period before setting it on a host. Omit the period for a lifetime total or
+a manually named epoch.
 
 Some hosts grant a total for a period and later grant a new one: the first
 ends when it expires or is spent, and the next should start from nothing. The

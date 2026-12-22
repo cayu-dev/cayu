@@ -54,7 +54,9 @@ def total_budget_limit(amount: str = TOTAL):
 def _total_id(app) -> str:
     from cayu.fork_controllers import fork_controller_total_budget_limits
 
-    [limit] = fork_controller_total_budget_limits(app._agent_registry.fork_controller(CONTROLLER))
+    [limit] = fork_controller_total_budget_limits(
+        app._agent_registry.fork_controller(CONTROLLER), clock=app._clock
+    )
     return limit.budget_limit_id
 
 
@@ -812,3 +814,73 @@ def test_reserved_for_reads_only_attempts_that_reserved_against_the_limit(sessio
     reserved = _in_store(session_store_case, scenario)
     assert reserved.totals.total_cost == Decimal("0.15")
     assert reserved.cursor is None
+
+
+def test_monthly_total_uses_one_ledger_per_admission_month(session_store_case):
+    from datetime import UTC, datetime
+
+    import cayu.fork_controllers as controllers
+
+    class Clock:
+        current = datetime(2026, 12, 31, 23, 59, tzinfo=UTC)
+
+    async def scenario(store, ledger):
+        def build(provider, amount="0.15"):
+            return _host_app(
+                store,
+                provider,
+                toolset=_controller_toolset()[0],
+                total_budget_limit=total_budget_limit(amount),
+                total_budget_period="month",
+                clock=lambda: Clock.current,
+                budget_ledger=ledger,
+            )[0]
+
+        provider = GatedProvider([_completed("closed"), _completed("held")], hold=1)
+        app = build(provider)
+        await _run_trunk(app)
+        controller = app.fork_controller_access(SUBJECT)
+        for name in ("fork-a", "fork-b", "fork-c"):
+            await _drain(controller.fork(_fork_request(name)))
+        december = _total_id(app)
+        assert controller.enrollment().total_budget_limit.epoch == "2026-12"
+        registered = app._agent_registry.fork_controller(CONTROLLER)
+        [per_fork] = controllers.fork_controller_budget_limits(registered, "fork-a", "first")
+        held = asyncio.create_task(_drain(controller.resume(_invocation("fork-a"))))
+        try:
+            await asyncio.wait_for(provider.holding.wait(), timeout=30)
+            other = ScriptedProvider([_completed("fresh")])
+            restarted = build(other)
+            assert _total_id(restarted) == _total_id(build(other, "0.30")) == december
+            attempts = restarted.fork_controller_access(SUBJECT)
+            blocked = await _drain(attempts.resume(_invocation("fork-b")))
+            assert _limit_reached(blocked) and not other.requests
+            Clock.current = datetime(2027, 1, 1, tzinfo=UTC)
+            january = _total_id(app)
+            assert controller.enrollment().total_budget_limit.epoch == "2027-01"
+            [same] = controllers.fork_controller_budget_limits(registered, "fork-a", "first")
+            assert same.budget_limit_id == per_fork.budget_limit_id
+            assert january != december and _total_id(restarted) == january
+            fresh = await _drain(attempts.resume(_invocation("fork-c")))
+            assert EventType.MODEL_COMPLETED in {e.type for e in fresh}
+        finally:
+            provider.release.set()
+            await held
+        settled = {
+            record.event.payload["budget_limit_id"]
+            for record in await store.query_events(
+                EventQuery(session_id="fork-a", event_type=EventType.BUDGET_RECONCILED)
+            )
+        }
+        assert december in settled and january not in settled
+        assert len(other.requests) == 1
+
+    _with_ledger(session_store_case, scenario)
+
+
+def test_a_month_is_not_a_manual_epoch_with_the_same_label():
+    from cayu.budgets.base import fork_controller_total_namespace
+
+    assert fork_controller_total_namespace(
+        "evaluator", "USD", "2027-01", monthly=True
+    ) != fork_controller_total_namespace("evaluator", "USD", "2027-01")

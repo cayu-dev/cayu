@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import aclosing, suppress
 from dataclasses import KW_ONLY, dataclass, replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal
@@ -188,6 +189,8 @@ class ForkController:
     ``total_budget_epoch`` is optional and needs ``total_budget_limit``: each
     epoch keeps the total in its own ledger, so a host that grants a new total
     for a new period sets a new epoch and the new total starts from nothing.
+    Alternatively, total_budget_period="month" selects the UTC calendar month
+    at step admission. The per-fork cap always lasts for the fork's lifetime.
     ``host_tool_rule`` is optional: with it a fork may also hold the tools the
     rule admits from its agent's current registration (``ForkHostToolRule``),
     so the allowance follows every release without a list of names.
@@ -227,6 +230,7 @@ class ForkController:
     fork_budget_limit: BudgetLimit | None = None
     total_budget_limit: BudgetLimit | None = None
     total_budget_epoch: str | None = None
+    total_budget_period: Literal["month"] | None = None
     host_tool_rule: ForkHostToolRule | None = None
     excluded_host_tools: tuple[str, ...] = ()
     simulate_host_tools: bool = False
@@ -235,6 +239,13 @@ class ForkController:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", validate_fork_controller_name(self.name, "name"))
+        if self.total_budget_period is not None:
+            if self.total_budget_period != "month":
+                raise ValueError("total_budget_period must be 'month' when set.")
+            if self.total_budget_limit is None:
+                raise ValueError("total_budget_period needs total_budget_limit.")
+            if self.total_budget_epoch is not None:
+                raise ValueError("Use either total_budget_period or total_budget_epoch.")
         if self.total_budget_epoch is not None:
             object.__setattr__(
                 self,
@@ -429,14 +440,25 @@ def _budget_limit_view(limit: BudgetLimit | None) -> ForkBudgetLimitView | None:
     return ForkBudgetLimitView(max_estimated_cost=limit.max_estimated_cost, currency=limit.currency)
 
 
-def _total_budget_limit_view(controller: ForkController) -> ForkTotalBudgetLimitView | None:
+def _total_epoch(controller: ForkController, clock: Callable[[], datetime] | None) -> str | None:
+    # Resolve at admission, never at registration or receipt time.
+    # The reservation and its settlement retain the resolved limit identity.
+    if controller.total_budget_period == "month":
+        now = datetime.now(UTC) if clock is None else clock().astimezone(UTC)
+        return now.strftime("%Y-%m")
+    return controller.total_budget_epoch
+
+
+def _total_budget_limit_view(
+    controller: ForkController, clock: Callable[[], datetime]
+) -> ForkTotalBudgetLimitView | None:
     limit = controller.total_budget_limit
     if limit is None:
         return None
     return ForkTotalBudgetLimitView(
         max_estimated_cost=limit.max_estimated_cost,
         currency=limit.currency,
-        epoch=controller.total_budget_epoch,
+        epoch=_total_epoch(controller, clock),
     )
 
 
@@ -589,7 +611,7 @@ class ForkControllerAccess:
             served_tools=controller.served_tool_names,
             allow_model_runs=controller.allow_model_runs,
             fork_budget_limit=_budget_limit_view(controller.fork_budget_limit),
-            total_budget_limit=_total_budget_limit_view(controller),
+            total_budget_limit=_total_budget_limit_view(controller, self.__app._clock),
             agent_availability=tuple(
                 self._agent_availability(agent) for agent in controller.agents
             ),
@@ -1202,6 +1224,8 @@ def fork_controller_budget_limits(
 
 def fork_controller_total_budget_limits(
     controller: ForkController,
+    *,
+    clock: Callable[[], datetime] | None = None,
 ) -> tuple[_EffectiveBudgetLimit, ...]:
     """Return the controller's total, with one ledger identity for its whole lineage.
 
@@ -1222,7 +1246,10 @@ def fork_controller_total_budget_limits(
     return _effective_budget_limits(
         (limit,),
         identity_namespace=fork_controller_total_namespace(
-            controller.name, limit.currency, controller.total_budget_epoch
+            controller.name,
+            limit.currency,
+            _total_epoch(controller, clock),
+            monthly=controller.total_budget_period == "month",
         ),
     )
 
@@ -1232,6 +1259,8 @@ def fork_lineage_budget_limits(
     session_id: str,
     instance_id: str,
     controllers: Mapping[str, ForkController],
+    *,
+    clock: Callable[[], datetime],
 ) -> tuple[_EffectiveBudgetLimit, ...]:
     """Budget limits the host adds to every model step of a session with this lineage owner.
 
@@ -1254,7 +1283,7 @@ def fork_lineage_budget_limits(
     require_fork_controller_model_runs(controller)
     return (
         *fork_controller_budget_limits(controller, session_id, instance_id),
-        *fork_controller_total_budget_limits(controller),
+        *fork_controller_total_budget_limits(controller, clock=clock),
     )
 
 

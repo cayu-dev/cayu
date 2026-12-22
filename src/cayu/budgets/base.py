@@ -3387,7 +3387,7 @@ _FORK_CONTROLLER_TOTAL_NAMESPACE_PREFIX = "fork_controller_total:"
 
 
 def fork_controller_total_namespace(
-    controller: str, currency: str, epoch: str | None = None
+    controller: str, currency: str, epoch: str | None = None, *, monthly: bool = False
 ) -> str:
     """Name the one ledger identity a controller's total shares across its lineage.
 
@@ -3403,6 +3403,11 @@ def fork_controller_total_namespace(
     parts = [controller, currency]
     if epoch is not None:
         parts.append(require_clean_nonblank(epoch, "epoch"))
+    if monthly:
+        # An explicit epoch named like a month is still a different grant.
+        if epoch is None:
+            raise ValueError("A monthly controller total needs its resolved month.")
+        parts.append("month")
     return _FORK_CONTROLLER_TOTAL_NAMESPACE_PREFIX + json.dumps(parts, separators=(",", ":"))
 
 

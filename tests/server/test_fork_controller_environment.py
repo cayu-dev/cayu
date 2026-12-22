@@ -634,3 +634,19 @@ def test_a_rule_that_admits_nothing_starts_the_server(environ) -> None:
     assert response.json()["agent_host_tools"] == [
         {"agent": AGENT, "host_tools": [], "by_rule": []}
     ]
+
+
+def test_the_environment_can_request_a_monthly_total_but_not_two_periods() -> None:
+    field = "CAYU_FORK_CONTROLLER_TOTAL_BUDGET_PERIOD"
+    assert field in FORK_CONTROLLER_ENVIRONMENT_VARIABLES
+    configured = fork_controller_from_environment(_environment(**_TOTAL_ONLY, **{field: "month"}))
+    assert configured is not None
+    assert configured.controller.total_budget_period == "month"
+    for values in (
+        {field: "month"},
+        {**_TOTAL_ONLY, field: ""},
+        {**_TOTAL_ONLY, field: "week"},
+        {**_TOTAL_ONLY, field: "month", "CAYU_FORK_CONTROLLER_TOTAL_BUDGET_EPOCH": "manual"},
+    ):
+        with pytest.raises(ValueError, match="(?i)total_budget_period"):
+            fork_controller_from_environment(_environment(**values))
