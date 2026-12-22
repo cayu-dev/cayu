@@ -486,6 +486,7 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "compound_setting_up"),
         (409, "sandbox_limit_below_mission"),
         (409, "sealed_cohort_spent"),
+        (409, "confirmed_cases_unavailable"),
         (409, "too_many_open_missions"),
         (503, "compound_gateway_required"),
         (503, "compound_grants_required"),

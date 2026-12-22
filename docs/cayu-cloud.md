@@ -4363,8 +4363,11 @@ does. A Cayu Cloud without the route answers that it doesn't offer retrying case
 
 Cases proposed for an Agent, by Compass's case writers or from the Agent's own eval suite, wait at
 the Organization's case service until a developer or admin confirms each one (storing it in
-development or held-out; no Compound mission or Cayu Cloud eval runs these cases yet) or discards
-it with a reason:
+development or held-out) or discards it with a reason. Confirmation alone does not add cases
+to a mission or eval. On a Cloud that supports it, a signed-in person can use
+`cayu cloud compound start --require-confirmed-cases` to require confirmed cases alongside
+the Release's own tests. Check `confirmed_cases` in mission readiness for availability.
+If Cloud cannot attach them, it refuses the start.
 
 ```console
 cayu cloud cases list --application example-agent

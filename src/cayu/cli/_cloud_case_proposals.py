@@ -74,10 +74,10 @@ _MAX_ACTIVITY_READS = 2 * _DEFAULT_PAGE
 _SESSION_PAGES = _MAX_ACTIVITY_READS // _DEFAULT_PAGE
 #: Revisions and decision ids are shown whole: a digest and its prefix.
 _ID_LIMIT = 100
-#: Warning shown alongside review counts and confirmations until missions run review cases.
-_NO_MISSION_RUNS_WARNING = (
-    "No Compound mission or Cayu Cloud eval runs these cases: a mission is judged by the evals "
-    "the Agent declares."
+#: Confirmation and mission selection are separate decisions.
+_CONFIRMATION_NOTE = (
+    "Confirmation stores cases. To require them on a mission where supported, use "
+    "`cayu cloud compound start --require-confirmed-cases`."
 )
 _DECLARED_ONLY_COVERAGE = "A mission uses the Release's own tests. It runs 0 cases from review."
 _UNCHECKED_COVERAGE = "Coverage not checked"
@@ -141,7 +141,7 @@ def add_review_parsers(
         help="Confirm proposed cases so the case service stores them.",
         description=(
             "Confirm each case as it is listed now so the case service stores it. "
-            f"{_NO_MISSION_RUNS_WARNING} Needs a developer or admin signed in with "
+            f"{_CONFIRMATION_NOTE} Needs a developer or admin signed in with "
             "`cayu cloud login`."
         ),
     )
@@ -674,7 +674,7 @@ def render_review(output: Mapping[str, Any]) -> str:
             f"Mission coverage: {coverage_line}",
         ]
         if show_warning:
-            lines.append(_NO_MISSION_RUNS_WARNING)
+            lines.append(_CONFIRMATION_NOTE)
         if not cards:
             return "\n".join(lines)
         if development:
@@ -719,7 +719,7 @@ def render_review(output: Mapping[str, Any]) -> str:
         for item in result["items"]
     ]
     if operation == "cases.confirm":
-        decided_lines.append(_NO_MISSION_RUNS_WARNING)
+        decided_lines.append(_CONFIRMATION_NOTE)
     return "\n".join(decided_lines)
 
 

@@ -296,8 +296,8 @@ def test_list_shows_the_counts_and_tells_proposals_apart(
     )
     assert lines[1] == "Mission coverage: Coverage not checked"
     assert lines[2] == (
-        "No Compound mission or Cayu Cloud eval runs these cases: a mission is judged by the evals "
-        "the Agent declares."
+        "Confirmation stores cases. To require them on a mission where supported, use "
+        "`cayu cloud compound start --require-confirmed-cases`."
     )
     assert lines[4].split() == ["CASE", "PROPOSED", "SUITE", "FROM"]
     assert lines[5].startswith(f"{_CASE_A}  2026-12-10 09:30:00Z  support")
@@ -583,8 +583,8 @@ def test_confirm_records_each_case_on_its_listed_revisions(
     assert out.splitlines() == [
         f"Confirmed {_CASE_A} (decision {'1' * 64})",
         f"Confirmed {_CASE_B} (decision {'2' * 64})",
-        "No Compound mission or Cayu Cloud eval runs these cases: a mission is judged by the evals "
-        "the Agent declares.",
+        "Confirmation stores cases. To require them on a mission where supported, use "
+        "`cayu cloud compound start --require-confirmed-cases`.",
     ]
     first, second = fake.decisions()
     assert json.loads(first.content) == {
@@ -1266,8 +1266,8 @@ def test_list_renders_mission_coverage_and_preserves_json(
     )
     assert lines[1] == expected_coverage
     warning = (
-        "No Compound mission or Cayu Cloud eval runs these cases: a mission is judged by the evals "
-        "the Agent declares."
+        "Confirmation stores cases. To require them on a mission where supported, use "
+        "`cayu cloud compound start --require-confirmed-cases`."
     )
     assert (warning in lines) is expect_warning
 

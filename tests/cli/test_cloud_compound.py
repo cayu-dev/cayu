@@ -99,8 +99,9 @@ def test_help_lists_every_mission_command(capsys: pytest.CaptureFixture[str]) ->
         assert command in help_text
 
 
+@pytest.mark.parametrize("required", [False, True])
 def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
-    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, required: bool
 ) -> None:
     brief = tmp_path / "brief.json"
     brief.write_text(json.dumps(_BRIEF))
@@ -126,6 +127,7 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
             str(brief),
             "--budget",
             str(budget),
+            *(["--require-confirmed-cases"] if required else []),
             "--acceptance-dimension",
             "cost",
             "--idempotency-key",
@@ -146,6 +148,7 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
             "brief": _BRIEF,
             "budget": {"max_cost_microunits": 50_000_000},
             "acceptance_dimension": "cost",
+            **({"require_confirmed_cases": True} if required else {}),
         },
         "start-1",
     )
@@ -182,6 +185,7 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
             "This Organization turned on its own Compound, which Cayu Cloud is still setting "
             "up, so missions can't start yet.",
         ),
+        (409, "confirmed_cases_unavailable", "Cloud cannot attach confirmed cases."),
         (
             409,
             "sealed_cohort_spent",

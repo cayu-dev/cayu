@@ -142,6 +142,14 @@ def add_compound_parser(
         ),
     )
     start.add_argument(
+        "--require-confirmed-cases",
+        action="store_true",
+        help=(
+            "Require confirmed cases alongside the Release's tests. Sign in as a person. "
+            "If Cloud cannot attach them, the mission won't start."
+        ),
+    )
+    start.add_argument(
         "--without-pre-spend-approval",
         action="store_true",
         help="Start spending at once where the Compound host can't pause for plan approval.",
@@ -411,6 +419,8 @@ def compound_command(
             payload["eval_target"] = arguments.eval_target
         if arguments.acceptance_dimension is not None:
             payload["acceptance_dimension"] = arguments.acceptance_dimension
+        if arguments.require_confirmed_cases:
+            payload["require_confirmed_cases"] = True
         if arguments.without_pre_spend_approval:
             payload["without_pre_spend_approval"] = True
         if arguments.adopt_mission_id is not None:
