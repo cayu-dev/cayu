@@ -105,6 +105,8 @@ class RacingCloud:
             return {"failure": None, "items": []}
         if method == "GET" and path.endswith("/service"):
             return {"deployment_id": self.current, "issues": [], "status": "running"}
+        if method == "GET" and path.endswith("/models"):
+            return {}
         raise AssertionError(f"unexpected Cloud request: {method} {path}")
 
 

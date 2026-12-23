@@ -375,6 +375,7 @@ def test_the_build_and_the_rollout_are_followed_as_for_a_local_deploy(
                 httpx.Response(200, json=_release(status="promoted", runtime=runtime)),
             ],
             ("GET", f"{_APP}/service"): [httpx.Response(200, json=service)],
+            ("GET", f"{_APP}/models"): [httpx.Response(200, json={})],
         }
     )
 

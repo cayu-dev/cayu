@@ -15,11 +15,13 @@ connections, so a bare 404 is reported as connections being off (`_connections_s
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+import shlex
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_auth import CloudAuthError
 from cayu.cli._cloud_connections import _connections_served, _hinted, _yes_no
 from cayu.cli._cloud_reference import APPLICATION_HELP
 from cayu.cli._cloud_settings import _table
@@ -110,6 +112,65 @@ def _reset(arguments: argparse.Namespace, client: CloudApiClient, agent: str | N
 
 #: The `gateway models` actions on an Agent's models, by action.
 AGENT_MODEL_ACTIONS = {"list": _list, "use": _use, "reset": _reset}
+
+
+def unapproved_model_warnings(
+    client: CloudApiClient,
+    *,
+    application_id: str,
+    service: Mapping[str, Any] | None,
+    suggestion: tuple[Sequence[str], Sequence[str]] = (("cayu", "cloud"), ()),
+) -> list[str]:
+    """For `deploy` and `service status`: each model the serving Release names whose calls the
+    Gateway refuses, because nobody approved it for the Agent.
+
+    ``suggestion`` makes the command it suggests act where this one did: how it starts, `cayu
+    cloud` with the context and Organization this one used, and the environment variables this
+    one read that no option repeats.
+
+    Read once and best effort: the deploy or the status stands without it. Nothing is said for an
+    Agent on its own model provider, which isn't gated, or while Cloud lists another Release.
+    """
+
+    release = None if service is None else service.get("deployment_id")
+    if not isinstance(release, str):
+        return []
+    try:
+        listing = client.request("GET", _models(application_id))
+    except (CloudApiError, CloudAuthError):
+        return []
+    if not isinstance(listing, Mapping) or listing.get("release_id") != release:
+        return []
+    approved = listing.get("approved_models")
+    items = listing.get("items")
+    if not isinstance(approved, list) or not isinstance(items, list):
+        return []
+    choices = ", ".join(str(model) for model in approved)
+    prefix, relied_on = suggestion
+    # First, so nobody pastes the command before reading it: without them it can act elsewhere.
+    keep = (
+        f"With {' and '.join(relied_on)} set as for this command, choose" if relied_on else "Choose"
+    )
+    warnings = []
+    for item in items:
+        if not isinstance(item, Mapping) or item.get("declared") is not True:
+            continue
+        slot, model = item.get("slot"), item.get("model")
+        if item.get("approved") is not False or not isinstance(model, str):
+            continue
+        origin = "chosen for it" if item.get("source") == "bound" else "its default in the code"
+        options = ["--application", application_id, "--slot", str(slot)]
+        use = shlex.join([*prefix, "gateway", "models", "use", "MODEL", *options])
+        remedy = (
+            f"Approved models: {choices}. {keep} one with `{use}`."
+            if choices
+            else "No model is approved for the Agent yet; an Organization admin approves them."
+        )
+        warnings.append(
+            f"The Agent's model `{slot}` uses {model} ({origin}), which isn't approved for it, "
+            f"so its model calls fail. {remedy}"
+        )
+    return warnings
 
 
 def _agent(agent: str | None) -> str:

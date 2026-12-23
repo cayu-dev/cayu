@@ -103,6 +103,8 @@ class Client:
                     **({"source": "explicit"} if "session_policy" in kwargs["payload"] else {}),
                 },
             }
+        if path.endswith("/models"):
+            return {}
         if path.endswith("/timeline"):
             return {
                 "failure": {

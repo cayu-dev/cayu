@@ -140,6 +140,8 @@ class ReusingCloud:
                 else:
                     self.service = {**self.service, "status": "running"}
             return dict(self.service)
+        if method == "GET" and path.endswith("/models"):
+            return {}
         raise AssertionError(f"unexpected Cloud request: {method} {path}")
 
     def count(self, method: str, suffix: str) -> int:

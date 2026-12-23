@@ -212,6 +212,8 @@ class _StatusCloud:
             return self.release
         if path.endswith("/service/restart"):
             return self.service
+        if path.endswith("/models"):
+            return {}
         raise AssertionError(path)
 
 

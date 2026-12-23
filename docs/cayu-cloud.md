@@ -495,6 +495,10 @@ the install's catalog serves, under the install's default spending caps.
 whether each of its models is among them, and an admin changes them with
 [`cayu cloud gateway models set`](#models). A slot whose model isn't approved refuses
 new sessions with `model_not_approved`.
+A deploy that waits for its service and `cayu cloud service status` warn about each such slot,
+with its model, the approved models and the command that chooses one.
+Cloud learns a release's slots shortly after it is ready, so a deploy can end before it
+could warn; `service status` afterwards says.
 
 On an install without a Gateway, Cloud sets none of these: set `CAYU_PROVIDER` and the
 provider's key yourself, the key as a secret (`cayu cloud env set NAME --secret`).

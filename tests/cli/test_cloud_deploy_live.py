@@ -115,6 +115,8 @@ class SwitchingCloud:
             if isinstance(service, CloudApiError):
                 raise service
             return service
+        if method == "GET" and path.endswith("/models"):
+            return {}
         raise AssertionError(f"unexpected Cloud request: {method} {path}")
 
     def service_reads(self) -> int:

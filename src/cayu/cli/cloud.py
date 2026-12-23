@@ -5122,6 +5122,17 @@ def _deploy(
         replaced=selected_before != deployment.get("id"),
     )
     warnings.extend(_tool_guard_warnings(result))
+    if wait_live and service is not None and service.get("deployment_id") == deployment.get("id"):
+        from cayu.cli._cloud_gateway_agent_models import unapproved_model_warnings
+
+        warnings.extend(
+            unapproved_model_warnings(
+                client,
+                application_id=str(application["id"]),
+                service=service,
+                suggestion=_suggestion_prefix(arguments),
+            )
+        )
     if warnings:
         response["warnings"] = warnings
     try:
@@ -6606,6 +6617,7 @@ def _service(
             _raise_paused_without_service(exc, arguments, application_id)
             raise
         _service_status(result)
+        from cayu.cli._cloud_gateway_agent_models import unapproved_model_warnings
         from cayu.cli._cloud_worker_handoff import (
             drain_warnings,
             worker_exits_report,
@@ -6629,6 +6641,12 @@ def _service(
                     fenced_tasks_warning(result, application_id),
                 )
                 if warning is not None
+            ),
+            *unapproved_model_warnings(
+                client,
+                application_id=application_id,
+                service=result,
+                suggestion=_suggestion_prefix(arguments),
             ),
         ]
         if warnings:
