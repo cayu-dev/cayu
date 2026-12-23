@@ -21,10 +21,12 @@ from typing import TYPE_CHECKING
 from cayu._exception_groups import iter_exception_tree
 from cayu.runtime._run_exit import RunExitKind, classify_run_exit
 from cayu.tasks._cancellation import _cancellation_drain_holds
+from cayu.tasks._deferral import DeferralAttemptFenced, DeferralEventClosed
 from cayu.tasks._execution_settlement import (
     TaskExecutionSettlement,
     pending_task_execution_settlements,
 )
+from cayu.tasks._terminalization import _task_terminalization_error_is_acknowledgement_ambiguous
 from cayu.tasks.cancellation import (
     _task_cancellation_requested,
     _task_retry_cancellation_requested,
@@ -258,6 +260,7 @@ async def release_drained_claim(
     failure: Exception | None,
     settle_cancellation: Callable[[], Awaitable[None]],
     release_failure_message: str,
+    defer_seconds: float | None = None,
 ) -> bool:
     """Return a claim no handler is left to drain to the queue.
 
@@ -275,7 +278,18 @@ async def release_drained_claim(
     release_error: Exception | None = None
     for _attempt in range(_DRAINED_RELEASE_ATTEMPTS):
         try:
-            await task_store.release_task(task_id, worker_id, claim_generation=claim_generation)
+            if defer_seconds is None:
+                await task_store.release_task(task_id, worker_id, claim_generation=claim_generation)
+            else:
+                await task_store.release_task(
+                    task_id,
+                    worker_id,
+                    claim_generation=claim_generation,
+                    defer_seconds=defer_seconds,
+                )
+        except (DeferralAttemptFenced, DeferralEventClosed):
+            # These refusals need a worker disposition, never a release retry.
+            raise
         except TaskTerminalizationConflict:
             await settle_cancellation()
             return False
@@ -310,6 +324,11 @@ async def release_drained_claim(
         except asyncio.CancelledError as cancellation:
             raise cancellation from failure
         except Exception as error:
+            if (
+                defer_seconds is not None
+                and not _task_terminalization_error_is_acknowledgement_ambiguous(error)
+            ):
+                raise
             release_error = error
             continue
         return True

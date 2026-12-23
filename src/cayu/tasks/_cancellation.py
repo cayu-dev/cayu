@@ -54,22 +54,27 @@ from cayu.tasks.terminalization import (
     TaskTerminalizationReceipt,
     TaskTerminalizationRequest,
     TaskTerminalKind,
+    _LocalExecutionAttemptBlocked,
     prepare_task_terminalization,
 )
 
 
-def _task_cancellation_idempotency_key(task_id: str, worker_id: str) -> str:
+def _task_cancellation_idempotency_key(
+    task_id: str, worker_id: str, *, reclaim_generation: int | None = None
+) -> str:
     """The terminalization key of a worker's durable cancellation request for a task."""
 
     identity = canonical_durable_json_bytes(
         {
             "schema": "cayu.task-cancellation.v1",
+            **({} if reclaim_generation is None else {"reclaimed_generation": reclaim_generation}),
             "task_id": task_id,
             "worker_id": worker_id,
         },
         "task_cancellation",
     )
-    return f"task-cancellation:v1:{sha256(identity).hexdigest()}"
+    prefix = "task-cancellation" if reclaim_generation is None else "task-reclaim"
+    return f"{prefix}:v1:{sha256(identity).hexdigest()}"
 
 
 def _task_cancellation_requested_task(
@@ -77,6 +82,7 @@ def _task_cancellation_requested_task(
     *,
     error: dict[str, Any] | None,
     updated_at: datetime,
+    reclaim_generation: int | None = None,
 ) -> Task:
     """Fence an ordinary active task until its worker terminalizes cancellation."""
 
@@ -120,7 +126,9 @@ def _task_cancellation_requested_task(
         if error is None
         else copy_durable_json_object(error, "error")
     )
-    cancellation_idempotency_key = _task_cancellation_idempotency_key(task.id, task.worker_id)
+    cancellation_idempotency_key = _task_cancellation_idempotency_key(
+        task.id, task.worker_id, reclaim_generation=reclaim_generation
+    )
     requested_at = normalize_utc_datetime(updated_at, "updated_at")
     requested_event = _task_cancellation_requested_event(
         task,
@@ -141,11 +149,34 @@ def _task_cancellation_requested_task(
     )
 
 
+def _deferrable_root(task: Task) -> bool:
+    return (
+        task.status is TaskStatus.CLAIMED
+        and task.restartable
+        and task.started_at is not None
+        and task.session_id is None
+        and task.interrupted_handoff_id is None
+        and task.schedule is None
+    )
+
+
+def _reclaim_dispatched_task(task: Task, *, updated_at: datetime) -> Task:
+    # Only reclaim can mint proof that G+1 is still draining G. A hold and
+    # resume can also produce G+1 with the same worker, start time and lease.
+    requested = _expired_dispatched_task_cancellation(
+        task,
+        updated_at=updated_at,
+        reclaim_generation=task.claim_generation if _deferrable_root(task) else None,
+    )
+    return requested.model_copy(update={"claim_generation": task.claim_generation + 1})
+
+
 def _expired_dispatched_task_cancellation(
     task: Task,
     *,
     updated_at: datetime,
     error: dict[str, Any] | None = None,
+    reclaim_generation: int | None = None,
 ) -> Task:
     """Retain an expired dispatched claim until positive quiescence evidence exists."""
 
@@ -168,6 +199,7 @@ def _expired_dispatched_task_cancellation(
         task,
         error=cancellation_error,
         updated_at=updated_at,
+        reclaim_generation=reclaim_generation,
     )
 
 
@@ -178,9 +210,9 @@ def _cancellation_drain_holds(task: Task, *, worker_id: str, claim_generation: i
     dispatched claim keeps its worker and lease, requests cancellation and advances
     the generation by exactly one. A new holder claims a row whose release, reclaim
     or handoff already advanced the generation, so it is at least two ahead, possibly
-    under the same name. Verified-work holds release the worker without advancing
-    it, so a claim after such a hold can be one ahead; a caller that must tell it
-    from the fence also compares the start time, which the resume moves.
+    under the same name. A hold can release the worker without advancing it.
+    For restartable roots even the start marker can survive a hold and resume.
+    Use _root_drain_holds to distinguish such a successor from reclaim.
     """
 
     if task.worker_id != worker_id:
@@ -368,12 +400,36 @@ def _validated_task_cancellation(
     return terminalization, requested_event
 
 
+def _root_drain_holds(task: Task, original: Task) -> bool:
+    if (
+        not _deferrable_root(task)
+        or task.id != original.id
+        or task.worker_id != original.worker_id
+        or task.started_at != original.started_at
+    ):
+        return False
+    if task.claim_generation == original.claim_generation:
+        return True
+    return (
+        task.claim_generation == original.claim_generation + 1
+        and original.worker_id is not None
+        and _task_cancellation_requested(task)
+        and task.status_payload is not None
+        and task.status_payload.get("terminalization_idempotency_key")
+        == _task_cancellation_idempotency_key(
+            original.id, original.worker_id, reclaim_generation=original.claim_generation
+        )
+    )
+
+
 def _reconciled_task_cancellation(
     task: Task,
     request: TaskCancellationReconciliationRequest,
     *,
     request_sha256: str,
     committed_at: datetime,
+    observed: Task | None,
+    blocked: bool,
 ) -> TaskCancellationReconciliationResult:
     """Build a cancelled terminal receipt with bounded reconciliation evidence."""
 
@@ -383,6 +439,10 @@ def _reconciled_task_cancellation(
         request,
         now=committed_at,
     )
+    if observed is not None and not _root_drain_holds(task, observed):
+        raise TaskTerminalizationConflict("Automatic cancellation lacks a clear, matching claim.")
+    if observed is not None and blocked:
+        raise _LocalExecutionAttemptBlocked("Automatic cancellation lacks a clear, matching claim.")
     durable_actor = copy_resolution_actor(request.reconciled_by)
     if durable_actor is None:  # pragma: no cover - required request invariant
         raise AssertionError("Task cancellation reconciliation lost actor provenance.")

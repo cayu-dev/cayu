@@ -21,7 +21,7 @@ from cayu.tasks.records import (
     _validate_task_retry_reconciliation_identity,
     copy_task,
 )
-from cayu.tasks.terminalization import TaskTerminalizationConflict
+from cayu.tasks.terminalization import TaskTerminalizationConflict, _LocalExecutionAttemptBlocked
 
 if TYPE_CHECKING:
     from cayu.tasks.store import TaskStore
@@ -241,7 +241,7 @@ def _restarted_task(
 
 
 def _abandoned_restarted_task(
-    task: Task, request: AbandonedTaskRestartRequest, *, now: datetime
+    task: Task, request: AbandonedTaskRestartRequest, *, now: datetime, blocked: bool
 ) -> Task:
     """Requeue a fenced task whose expired claim ``request`` names, or raise.
 
@@ -289,6 +289,10 @@ def _abandoned_restarted_task(
         )
     if request.original_lease_expires_at > now:
         raise TaskClaimLost("The abandoned worker's lease has not expired yet.")
+    if blocked:
+        # A limit error permits cancellation based on exit alone. An unknown
+        # effect must keep its request until independently reconciled.
+        raise _LocalExecutionAttemptBlocked("A local execution attempt prevents abandoned restart.")
     limit = task_restart_limit(task, request.max_restarts)
     used = abandoned_restarts_used(task)
     planned = request.evidence_id.startswith(PLANNED_STOP_EVIDENCE_PREFIX)

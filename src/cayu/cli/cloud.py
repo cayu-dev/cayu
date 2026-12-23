@@ -583,8 +583,8 @@ class _CloudServicePublicationError(CloudApiError):
                         + f" interrupted with `{retry_command}`, or {wait_step}. "
                         "Any unfinished sessions named by the retry may not resume on this "
                         "release. A task held by a worker that has stopped never finishes: "
-                        f"settle those with `{settle_command}` and retry, instead of "
-                        "interrupting them."
+                        f"use `{settle_command}` for eligible tasks and check any still "
+                        "waiting before retrying."
                     )
                     commands["settle_fenced"] = settle_command
                 else:

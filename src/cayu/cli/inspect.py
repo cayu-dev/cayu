@@ -244,32 +244,38 @@ def _inspect_fenced_tasks(
 ) -> int:
     from cayu.runtime.manifest import APP_MANIFEST_SCHEMA_VERSION
     from cayu.tasks.abandoned import (
+        _execution_checks_for_fenced_tasks,
         abandoned_task_settlement,
         has_cancellation_fence,
         held_after_worker_loss,
     )
     from cayu.tasks.queries import TaskOrder, TaskQuery
 
-    async def load() -> list[Any]:
+    async def load() -> tuple[list[Any], dict[str, str]]:
         try:
             if app.task_store is None:
                 raise ProjectError("The project has no task store.")
-            return await app.task_store.list_tasks(
+            listed = await app.task_store.list_tasks(
                 TaskQuery(
                     fenced_after_worker_loss=True,
                     limit=_FENCED_TASK_LIMIT,
                     order_by=TaskOrder.UPDATED_AT_ASC,
                 )
             )
+            # Keep the store's lease clock, but guard against stores ignoring the filter.
+            tasks = [task for task in listed if held_after_worker_loss(task)]
+            return tasks, await _execution_checks_for_fenced_tasks(app.task_store, tasks)
         finally:
             await app.aclose()
             close = getattr(app.task_store, "close", None)
             if close is not None:
                 await close()
 
-    # The store decides lease expiry by its own clock; this only guards against
-    # a custom store that doesn't apply the filter.
-    tasks = [task for task in asyncio.run(load()) if held_after_worker_loss(task)]
+    tasks, checks = asyncio.run(load())
+
+    def advice(task: Any) -> str:
+        return checks.get(task.id) or abandoned_task_settlement(task)
+
     complete = len(tasks) < _FENCED_TASK_LIMIT
     if output_format == "json":
         _print_json(
@@ -286,7 +292,7 @@ def _inspect_fenced_tasks(
                         "error_code": _fence_error_code(task),
                         "session_id": task.session_id,
                         "retry_series": task.retry_series is not None,
-                        "settle": abandoned_task_settlement(task),
+                        "settle": advice(task),
                     }
                     for task in tasks
                 ],
@@ -310,7 +316,7 @@ def _inspect_fenced_tasks(
             f"- {task.id} ({task.type}): worker {task.worker_id} lease expired "
             f"{task.lease_expires_at.isoformat()}" + (f" [{code}]" if code else "")
         )
-        lines.append(f"  To settle: {abandoned_task_settlement(task)}.")
+        lines.append(f"  To settle: {advice(task)}.")
     print("\n".join(lines))
     return 0
 

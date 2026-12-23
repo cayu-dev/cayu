@@ -401,7 +401,7 @@ def test_a_session_failure_settles_its_cancellation_when_a_renewal_lands_before_
         terminalize = terminalization_module._terminalize_claimed_task
         renewals = []
 
-        async def renew_before_cancellation(task_store, request):
+        async def renew_before_cancellation(task_store, request, *, deferred=False):
             if request.kind is TaskTerminalKind.CANCELLED and not renewals:
                 current = await tasks.load_task(request.task_id)
                 renewed = await tasks.heartbeat(
@@ -411,7 +411,7 @@ def test_a_session_failure_settles_its_cancellation_when_a_renewal_lands_before_
                     extend_seconds=600,
                 )
                 renewals.append((current.lease_expires_at, renewed.lease_expires_at))
-            return await terminalize(task_store, request)
+            return await terminalize(task_store, request, deferred=deferred)
 
         monkeypatch.setattr(
             terminalization_module, "_terminalize_claimed_task", renew_before_cancellation

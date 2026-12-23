@@ -346,6 +346,7 @@ from cayu.tasks.until_idle import worker_until_idle_requested as worker_until_id
 from cayu.tasks.work_receipts import (
     CompletionDecisionApplicationReceipt as CompletionDecisionApplicationReceipt,
 )
+from cayu.tasks.worker import TaskDeferred as TaskDeferred
 from cayu.tasks.worker import TaskHandlerOutcome as TaskHandlerOutcome
 from cayu.tasks.worker import complete_managed_task as complete_managed_task
 from cayu.tasks.worker import fail_managed_task as fail_managed_task

@@ -36,6 +36,10 @@ class TaskTerminalizationConflict(ValueError):
     """An idempotency key is already bound to another terminalization intent."""
 
 
+class _LocalExecutionAttemptBlocked(TaskTerminalizationConflict):
+    """A local execution attempt prevents automatic recovery of the observed claim."""
+
+
 class TaskTerminalKind(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"

@@ -65,6 +65,30 @@ Task inspection exposes its event association. In-memory, SQLite and PostgreSQL
 implement the same atomic admission and terminal-state contract. A storage
 revision fences older workers that would ignore event execution deadlines.
 
+## Dispatching restartable roots
+
+After the store acknowledges execution start and access checks pass, the worker
+checks the opened claim and event together before invoking the handler. This
+applies to unattached, unscheduled restartable roots, including their first
+dispatch and later dispatches after a delay. An active event can use its last
+admitted attempt. A cancellation request, a lost lease or a closed event
+prevents dispatch. A change after the store decision can race with invocation.
+Workers continue to monitor cancellation and event expiry during renewal.
+
+Custom task stores claiming `supports_task_event_execution` for these roots
+must implement `check_claimed_task_event(opened)`. Return the current task and
+event as detached snapshots from one atomic operation. Match the task, worker,
+claim generation, start marker and invocation. After acquiring the locks,
+check the current lease against store ownership time and persist any expiry
+using event time. A renewal of the same generation may change the lease.
+Raise `TaskClaimLost` on supersession or an expired lease that would otherwise
+permit dispatch. Return a confirmed cancellation or closed event for cleanup.
+
+Adapters must forward the whole operation to the store that owns both records.
+Separate reads can race. The default raises `NotImplementedError` and the worker
+handles it as a failure, acknowledging the opened execution without calling
+the handler.
+
 ## Proof
 
 `tests/core/test_task_event_execution.py` covers identity, concurrent admission,

@@ -44,6 +44,7 @@ from time import monotonic
 from cayu._clock import normalize_utc_datetime
 from cayu._validation import require_clean_nonblank
 from cayu.approvals.tools import ResolutionActor, ResolutionActorSource
+from cayu.tasks._cancellation import _deferrable_root
 from cayu.tasks._lease_clock import reports_lease_clock
 from cayu.tasks.cancellation import (
     _TASK_CANCELLATION_REQUESTED_REASON,
@@ -62,7 +63,7 @@ from cayu.tasks.restart import (
     task_restart_limit,
 )
 from cayu.tasks.store import TaskStore
-from cayu.tasks.terminalization import TaskTerminalizationConflict
+from cayu.tasks.terminalization import TaskTerminalizationConflict, _LocalExecutionAttemptBlocked
 
 #: The validator ``run_task_worker(reconcile_abandoned_after_s=...)`` records.
 SINGLE_WORKER_VALIDATOR_ID = "cayu.task-worker.single-worker"
@@ -194,6 +195,47 @@ def has_cancellation_fence(task: Task) -> bool:
         and task.worker_id is not None
         and task.lease_expires_at is not None
     )
+
+
+async def _execution_checks_for_fenced_tasks(
+    task_store: TaskStore, tasks: Iterable[Task]
+) -> dict[str, str]:
+    """Return the checks a person must make for this page before automatic recovery."""
+    # Reclamation skips any blocked started claim. Once a cancellation is recorded,
+    # only a deferrable root checks attempts on automatic restart or cancellation.
+    candidates = [
+        task
+        for task in tasks
+        if task.session_id is None
+        and task.retry_series is None
+        and (not has_cancellation_fence(task) or _deferrable_root(task))
+    ]
+    if not candidates:
+        return {}
+    # A quiescent attempt can still have an unknown external effect, so the
+    # containment recovery list cannot answer this question.
+    blocked = await task_store._local_execution_blocked_task_ids([t.id for t in candidates])
+    if blocked is None:
+        return {
+            task.id: "check whether local execution or its effects prevent automatic recovery"
+            for task in candidates
+        }
+    # The lookup reports a retry fence, not whether a receipt can still arrive.
+    verify = "verify the old worker and command can no longer act and check external effects"
+    reconcile = "call reconcile_abandoned_task_cancellation with evidence for the same claim"
+    return {
+        task.id: (
+            f"{verify}, then {reconcile}"
+            if has_cancellation_fence(task)
+            else "retry reclamation only if a pending attempt gets a retry-admissible receipt. "
+            f"A terminal unknown outcome cannot be replaced. To cancel, {verify}. "
+            "Call request_claimed_task_cancellation with the observed worker_id, "
+            "claim_generation and an explicit operator reason. Stop if the claim changes. "
+            f"Otherwise {reconcile}"
+        )
+        for task in candidates
+        if task.id in blocked
+    }
 
 
 def abandoned_task_settlement(task: Task) -> str:
@@ -426,6 +468,10 @@ async def reconcile_abandoned_tasks(
     whose fence expired-claim reclamation hasn't recorded yet: a later call
     settles it once a task worker (or ``TaskStore.reclaim_expired``) has.
 
+    Built-in stores leave an unscheduled restartable root fenced while a local
+    execution attempt blocks retry. Worker exit alone cannot resolve its effects.
+    Once independently checked, use ``reconcile_abandoned_task_cancellation``.
+
     With ``settlement="restart"``, a task created with ``restartable=True`` is
     requeued through ``restart_abandoned_task`` instead, with the same validator
     and evidence: it returns ``pending`` with ``restart_count`` one higher and a
@@ -480,6 +526,14 @@ def _settleable(task: Task, *, live_worker_ids: frozenset[str]) -> bool:
     )
 
 
+_FenceKey = tuple[str, int, datetime | None]
+
+
+def _fence_key(task: Task) -> _FenceKey:
+    # A replacement claim can reuse the same worker and expiry.
+    return task.id, task.claim_generation, task.lease_expires_at
+
+
 async def _settle_abandoned(
     task_store: TaskStore,
     tasks: Iterable[Task],
@@ -492,6 +546,7 @@ async def _settle_abandoned(
     on_restart_limit_reached: RestartLimitHandler | None = None,
     evidence_for: Callable[[Task], str] | None = None,
     planned: Callable[[Task], bool] | None = None,
+    blocked: set[_FenceKey] | None = None,
 ) -> list[Task]:
     from cayu.tasks.worker import _reconcile_observed_abandoned_task_cancellation
     from cayu.tasks.worker_stops import forget_task_worker_stop, tasks_of_stopped_workers
@@ -551,8 +606,11 @@ async def _settle_abandoned(
                 validator_version=validator_version,
                 evidence_id=evidence_id,
                 reconciled_by=reconciled_by,
+                automatic=True,
             )
         except (TaskTerminalizationConflict, TaskClaimLost) as exc:
+            if blocked is not None and isinstance(exc, _LocalExecutionAttemptBlocked):
+                blocked.add(_fence_key(task))
             logger.info("Fenced task %s was not reconciled: %s", task.id, exc)
             continue
         settled.append(result)
@@ -611,19 +669,19 @@ class FencedTaskMonitor:
             fallback="reconcile_abandoned_after_s counts from this process's first sight",
         )
         # Without the store's lease clock: when this process first saw each task fenced.
-        self._first_seen: dict[tuple[str, datetime | None], float] = {}
+        self._first_seen: dict[_FenceKey, float] = {}
         self._settlement = abandoned_task_settlement_choice(settlement)
         self._max_restarts = validate_max_restarts(max_restarts, "max_restarts")
         self._next_offset = 0
-        self._reported: set[tuple[str, datetime | None]] = set()
+        self._reported: set[_FenceKey] = set()
         # When each fenced task this worker will settle becomes due, by the store's clock.
-        self._settle_at: dict[tuple[str, datetime | None], datetime] = {}
+        self._settle_at: dict[_FenceKey, datetime] = {}
         # Fenced tasks this worker won't settle: someone must act.
-        self._unsettleable: set[tuple[str, datetime | None]] = set()
+        self._unsettleable: set[_FenceKey] = set()
         # The latest scan stopped at its limit with more fenced tasks to read.
         self._pass_unfinished = False
         # Tasks seen since the scan that started at offset zero.
-        self._traversal_seen: set[tuple[str, datetime | None]] = set()
+        self._traversal_seen: set[_FenceKey] = set()
 
     async def scan(self) -> list[Task]:
         """Settle eligible fenced tasks and warn about the others; return the settled ones."""
@@ -639,7 +697,7 @@ class FencedTaskMonitor:
         if start == 0:
             self._traversal_seen = set()
         fenced = [task for task in tasks if has_cancellation_fence(task)]
-        seen = {(task.id, task.lease_expires_at) for task in fenced}
+        seen = {_fence_key(task) for task in fenced}
         settled: list[Task] = []
         waiting = (
             []
@@ -650,7 +708,8 @@ class FencedTaskMonitor:
                 if _settleable(task, live_worker_ids=frozenset({self._worker_id}))
             ]
         )
-        waiting_keys = {(task.id, task.lease_expires_at) for task in waiting}
+        waiting_keys = {_fence_key(task) for task in waiting}
+        blocked: set[_FenceKey] = set()
         self._unsettleable |= seen - waiting_keys
         if self._after_s is not None and waiting:
             due = (
@@ -667,7 +726,12 @@ class FencedTaskMonitor:
                 settlement=self._settlement,
                 max_restarts=self._max_restarts,
                 on_restart_limit_reached=self._on_restart_limit_reached,
+                blocked=blocked,
             )
+            # Replace a pre-due forecast once, when the store first refuses recovery.
+            self._reported -= blocked - self._unsettleable
+            self._unsettleable -= waiting_keys
+            self._unsettleable |= blocked
             # Settled tasks left the list, so continue that many earlier.
             self._next_offset = max(self._next_offset - len(settled), 0)
             for task in settled:
@@ -699,10 +763,8 @@ class FencedTaskMonitor:
                     self._after_s,
                 )
         settled_ids = {task.id for task in settled}
-        settled_keys = {
-            (task.id, task.lease_expires_at) for task in fenced if task.id in settled_ids
-        }
-        await self._warn([task for task in fenced if task.id not in settled_ids])
+        settled_keys = {_fence_key(task) for task in fenced if task.id in settled_ids}
+        await self._warn([task for task in fenced if task.id not in settled_ids], blocked)
         self._traversal_seen |= seen - settled_keys
         if next_offset is None:
             # A full pass over the scope ended: forget tasks it no longer found
@@ -723,7 +785,7 @@ class FencedTaskMonitor:
         due = []
         for task in waiting:
             assert task.lease_expires_at is not None
-            key = (task.id, task.lease_expires_at)
+            key = _fence_key(task)
             remaining_s = after_s - (as_of - task.lease_expires_at).total_seconds()
             if remaining_s <= 0:
                 # Due now: a settlement that loses a race leaves no stale time behind.
@@ -742,7 +804,7 @@ class FencedTaskMonitor:
         observed_at = self._clock()
         due = []
         for task in waiting:
-            first_seen = self._first_seen.setdefault((task.id, task.lease_expires_at), observed_at)
+            first_seen = self._first_seen.setdefault(_fence_key(task), observed_at)
             if observed_at - first_seen >= after_s:
                 due.append(task)
         return due
@@ -769,13 +831,13 @@ class FencedTaskMonitor:
 
         return bool(self._unsettleable)
 
-    async def _warn(self, fenced: list[Task]) -> None:
+    async def _warn(self, fenced: list[Task], blocked: set[_FenceKey]) -> None:
         from cayu.tasks.worker_stops import tasks_of_stopped_workers
 
-        new = [task for task in fenced if (task.id, task.lease_expires_at) not in self._reported]
+        new = [task for task in fenced if _fence_key(task) not in self._reported]
         stopped = await tasks_of_stopped_workers(self._task_store, new)
         for task in new:
-            self._reported.add((task.id, task.lease_expires_at))
+            self._reported.add(_fence_key(task))
             assert task.lease_expires_at is not None
             logger.warning(
                 "Task %s (type %s) is fenced: worker %s stopped renewing its lease at %s "
@@ -786,7 +848,12 @@ class FencedTaskMonitor:
                 task.worker_id,
                 task.lease_expires_at.isoformat(),
                 task.status.value,
-                self._next_step(task, stopped=task.id in stopped),
+                (
+                    "A local execution attempt blocks automatic recovery. Check its effects "
+                    "before calling reconcile_abandoned_task_cancellation"
+                    if _fence_key(task) in blocked
+                    else self._next_step(task, stopped=task.id in stopped)
+                ),
             )
 
     def _next_step(self, task: Task, *, stopped: bool = False) -> str:
@@ -799,6 +866,8 @@ class FencedTaskMonitor:
                 "settle it with reconcile_abandoned_task_cancellation once its handler stopped"
             )
         wait = f"once {self._after_s:g} seconds have passed since its lease expired"
+        if task.restartable:
+            wait += " if no local execution attempt blocks recovery"
         if self._settlement is AbandonedTaskSettlement.RESTART:
             if not task.restartable:
                 return (

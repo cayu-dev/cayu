@@ -346,7 +346,8 @@ class TaskStore(ABC):
     supports_task_worker_stops: ClassVar[bool] = False
     # Requires automatic event association before invocation fingerprinting,
     # atomic admission of roots and native successors, terminal transition
-    # accounting, and the store-clock maintenance/remaining-time methods below.
+    # accounting, store-clock maintenance/remaining time, and for restartable
+    # event roots, the atomic check_claimed_task_event dispatch decision.
     supports_task_event_execution: ClassVar[bool] = False
     supports_verified_work_contracts: ClassVar[bool] = False
     supports_completion_verifier_dispatches: ClassVar[bool] = False
@@ -704,6 +705,15 @@ class TaskStore(ABC):
         """Load one local execution attempt by immutable identity."""
 
         raise NotImplementedError("This TaskStore does not support local execution attempts.")
+
+    async def _local_execution_blocked_task_ids(
+        self, task_ids: Sequence[str]
+    ) -> frozenset[str] | None:
+        """Which listed tasks have a retry fence, or None if the store cannot tell.
+
+        This read is advisory. Automatic recovery checks again at the write.
+        """
+        return None if self.supports_local_execution_attempts else frozenset()
 
     async def list_unsettled_local_execution_attempts(
         self,
@@ -1262,6 +1272,12 @@ class TaskStore(ABC):
             "This TaskStore does not support idempotent task terminalization."
         )
 
+    async def _terminalize_task(
+        self, request: TaskTerminalizationRequest, *, deferred: bool
+    ) -> Task:
+        """Built-in stores check deferred execution evidence in the terminal write."""
+        return await self.terminalize_task(request)
+
     async def load_task_terminalization_receipt(
         self,
         task_id: str,
@@ -1432,6 +1448,12 @@ class TaskStore(ABC):
             "This TaskStore does not support ordinary task cancellation reconciliation."
         )
 
+    async def _reconcile_task_cancellation(
+        self, request: TaskCancellationReconciliationRequest, *, observed: Task | None
+    ) -> TaskCancellationReconciliationResult:
+        """Built-in stores check automatic drain evidence in the reconciliation write."""
+        return await self.reconcile_task_cancellation(request)
+
     async def settle_task_retry_attempt(
         self,
         request: TaskRetrySettlementRequest,
@@ -1452,6 +1474,17 @@ class TaskStore(ABC):
     async def task_event_remaining_seconds(self, retry_key: str) -> float | None:
         """Return the event's remaining wall time from the store's clock."""
         raise NotImplementedError("This TaskStore does not enforce event execution budgets.")
+
+    async def check_claimed_task_event(self, opened: Task) -> tuple[Task, TaskRetryKeyState]:
+        """Check one opened restartable root and refresh its event atomically.
+
+        Event-capable stores serving these tasks must return detached snapshots
+        from one decision after all lock waits. Require the same worker, generation,
+        start marker and event. Only a live lease may return an active event
+        without a cancellation request. Persist event expiry before returning.
+        This host-only check neither opens execution nor renews the lease.
+        """
+        raise NotImplementedError("This TaskStore cannot check a claimed task and event together.")
 
     async def refresh_task_retry_key(self, retry_key: str) -> TaskRetryKeyState | None:
         """Persist deadline exhaustion using authoritative store time, without a submission."""
@@ -1779,8 +1812,15 @@ class TaskStore(ABC):
         *,
         lease_expires_at: datetime | None = None,
         claim_generation: int | None = None,
+        defer_seconds: float | None = None,
     ) -> Task:
         """Release the live claim ``claim_generation`` names back to pending.
+
+        With a positive finite ``defer_seconds``, require the generation and
+        an ordinary unattached restartable task without a managed schedule.
+        Check the event and execution fences under the same lock and set
+        ``available_at`` from the store's availability clock. This keeps the
+        existing attempt and releases any concurrency key.
 
         Raise ``TaskClaimLost`` if the worker and generation (or, deprecated,
         the exact lease expiry) no longer identify the live claim.

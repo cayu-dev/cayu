@@ -12,19 +12,30 @@ from tests.core.task_invocation_fixtures import task_backed_session_invocation
 
 import cayu.external_wait_tasks as external_wait_tasks
 from cayu import CayuApp
-from cayu.runtime import ModelCompletionManualRecoveryRequired
+from cayu.runtime import (
+    LocalExecutionAttemptRequest,
+    ModelCompletionManualRecoveryRequired,
+    build_local_execution_attempt_authority,
+)
 from cayu.sessions.records import SessionStatus
 from cayu.storage.migrations import SchemaMode
 from cayu.storage.sqlite import SQLiteTaskStore
 from cayu.storage.tasks_postgres import PostgresTaskStore
 from cayu.tasks import (
     TaskCreate,
+    TaskDeferred,
     TaskQuery,
     TaskStatus,
+    reconcile_abandoned_task_cancellation,
+    run_task_worker,
     run_task_worker_until_idle,
 )
 from cayu.tasks import worker as task_worker
-from cayu.tasks.abandoned import RECONCILE_ABANDONED_AFTER_ENV
+from cayu.tasks.abandoned import (
+    RECONCILE_ABANDONED_AFTER_ENV,
+    AbandonedTaskSettlement,
+    FencedTaskMonitor,
+)
 from cayu.tasks.memory import InMemoryTaskStore
 from cayu.tasks.records import Task
 from cayu.tasks.store import TaskStore
@@ -110,6 +121,142 @@ async def _until_idle(app, store, task_type: str, **options):
         ),
         timeout=_EXIT_TIMEOUT_S,
     )
+
+
+async def _blocked_fence(app, store, *, restart):
+    job = await store.create_task(TaskCreate(type="scan", restartable=True, event_id="event"))
+
+    async def prepare(app, task, worker_id):
+        authority = build_local_execution_attempt_authority(
+            app=app,
+            task=task,
+            worker_id=worker_id,
+            request=LocalExecutionAttemptRequest(effect_lineage_id="effect", argv=("job",)),
+        )
+        await store.prepare_local_execution_attempt(authority)
+        return TaskDeferred(delay_seconds=10)
+
+    if restart:
+        claim = await store.claim_task("original")
+        entered = await store.mark_claimed_task_execution_started(
+            job.id, "original", claim_generation=claim.claim_generation
+        )
+        await prepare(app, entered, "original")
+        code = "task_worker_lease_authority_lost"
+        await store.request_claimed_task_cancellation(
+            job.id, "original", claim_generation=entered.claim_generation, error={"code": code}
+        )
+    else:
+        await run_task_worker(app, store, prepare, worker_id="original", max_tasks=1)
+        code = "task_deferral_execution_fenced"
+    row = await store.load_task(job.id)
+    assert (
+        row.status_reason == "cancellation_requested"
+        and row.status_payload["error"]["code"] == code
+    )
+    return row
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("restart", [False, True], ids=["cancel", "restart"])
+def test_until_idle_reports_a_local_attempt_blocking_due_recovery(
+    backend, tmp_path, restart, caplog
+):
+    async def run():
+        clock = _Clock()
+        store = _store(backend, tmp_path, clock)
+        async with CayuApp(task_store=store, enable_logging=False) as app:
+            row = await _blocked_fence(app, store, restart=restart)
+            clock.value = row.lease_expires_at + timedelta(seconds=1)
+            caplog.clear()
+            result = await _until_idle(
+                app, store, "scan", reconcile_abandoned_after_s=1, restart_abandoned=restart
+            )
+            assert await store.load_task(row.id) == row
+            assert result.idle and result.handled == 0 and not result.maintenance_required
+            assert result.next_expiry_at is None and result.next_available_at is None
+            assert result.attention_required
+            warnings = [
+                record.getMessage()
+                for record in caplog.records
+                if record.levelno == logging.WARNING and row.id in record.getMessage()
+            ]
+            assert len(warnings) == 1
+            assert "local execution attempt" in warnings[0] and "effect" in warnings[0]
+            assert "reconcile_abandoned_task_cancellation" in warnings[0]
+            assert "will settle" not in warnings[0] and "will restart" not in warnings[0]
+
+    asyncio.run(asyncio.wait_for(run(), _EXIT_TIMEOUT_S))
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("restart", [False, True], ids=["cancel", "restart"])
+def test_monitor_warns_once_when_recovery_is_blocked_then_forgets_the_row(
+    backend, tmp_path, restart, caplog
+):
+    async def run():
+        clock = _Clock()
+        store = _store(backend, tmp_path, clock)
+        async with CayuApp(task_store=store, enable_logging=False) as app:
+            row = await _blocked_fence(app, store, restart=restart)
+            monitor = FencedTaskMonitor(
+                store,
+                worker_id="other",
+                query=TaskQuery(type="scan"),
+                reconcile_abandoned_after_s=2,
+                settlement=AbandonedTaskSettlement.RESTART
+                if restart
+                else AbandonedTaskSettlement.CANCEL,
+            )
+            clock.value = row.lease_expires_at + timedelta(seconds=1)
+            assert await monitor.scan() == []
+            assert not monitor.attention_required
+            assert monitor.next_settle_at == row.lease_expires_at + timedelta(seconds=2)
+            assert "if no local execution attempt blocks recovery" in caplog.text
+            caplog.clear()
+            clock.value = monitor.next_settle_at
+            for _ in range(2):
+                assert await monitor.scan() == []
+                assert monitor.attention_required and monitor.next_settle_at is None
+            assert caplog.text.count("reconcile_abandoned_task_cancellation") == 1
+            settled = await reconcile_abandoned_task_cancellation(
+                store, row.id, validator_id="app", validator_version="1", evidence_id="checked"
+            )
+            assert settled.status is TaskStatus.CANCELLED
+            assert await monitor.scan() == []
+            assert not monitor.attention_required and monitor.next_settle_at is None
+
+    asyncio.run(asyncio.wait_for(run(), _EXIT_TIMEOUT_S))
+
+
+def test_an_outdated_observation_of_a_blocked_task_is_still_an_ordinary_race(monkeypatch, caplog):
+    async def run():
+        clock = _Clock()
+        store = InMemoryTaskStore(clock=clock, ownership_clock=clock)
+        async with CayuApp(task_store=store, enable_logging=False) as app:
+            row = await _blocked_fence(app, store, restart=False)
+            clock.value = row.lease_expires_at + timedelta(seconds=1)
+            monitor = FencedTaskMonitor(
+                store,
+                worker_id="other",
+                query=TaskQuery(type="scan"),
+                reconcile_abandoned_after_s=1,
+            )
+            assert await monitor.scan() == [] and monitor.attention_required
+            caplog.clear()
+
+            async def stale_listing(query):
+                # The worker and lease match, but the listed generation did not own this attempt.
+                return [row.model_copy(update={"claim_generation": row.claim_generation - 1})]
+
+            monkeypatch.setattr(store, "list_tasks", stale_listing)
+            assert await monitor.scan() == []
+            assert not monitor.attention_required and monitor.next_settle_at is None
+            assert await store.load_task(row.id) == row
+            assert "is fenced" in caplog.text
+            assert "reconcile_abandoned_task_cancellation" not in caplog.text
+
+    asyncio.run(asyncio.wait_for(run(), _EXIT_TIMEOUT_S))
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])

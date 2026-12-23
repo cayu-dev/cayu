@@ -45,6 +45,7 @@ from cayu.tasks.abandoned import (
     CLOUD_EXIT_SETTLEMENT_ENV,
     AbandonedTaskSettlement,
     RestartLimitHandler,
+    _execution_checks_for_fenced_tasks,
     _list_fenced,
     _settle_abandoned,
     _settleable,
@@ -468,7 +469,8 @@ async def fenced_tasks_report(
     - ``session_recovery``: it is attached to a session, so a task worker's session recovery
       settles it as cancelled once the session can be interrupted, unless the session needs
       a person or waits on a subagent;
-    - ``person``: none of these will, so someone must.
+    - ``person``: automatic settlement isn't assured. Check any unresolved local
+      execution and its effects even when Cloud knows the worker stopped.
 
     ``settleable`` is whether it is sure to settle without a person (the first two), and ``settles_as`` is
     then ``restart`` (requeued) or ``cancel``.
@@ -489,7 +491,9 @@ async def _fenced_listing(
 
     tasks = await _fenced_page(task_store)
     declarations = await _single_workers(task_store)
-    planned = await _planned_stops(task_store, tasks, record)
+    page = tasks[:FENCED_TASKS_REPORT_MAX]
+    planned = await _planned_stops(task_store, page, record)
+    checks = await _execution_checks_for_fenced_tasks(task_store, page)
     restarts = _restarts(task_store)
     return {
         key: [
@@ -499,8 +503,9 @@ async def _fenced_listing(
                 declarations or (),
                 restarts=restarts,
                 planned=task.id in planned,
+                needs_check=task.id in checks,
             )
-            for task in tasks[:FENCED_TASKS_REPORT_MAX]
+            for task in page
         ],
         "truncated": len(tasks) > FENCED_TASKS_REPORT_MAX,
         "single_workers": "unknown" if declarations is None else "read",
@@ -515,7 +520,8 @@ async def settle_fenced_tasks_report(
 ) -> dict[str, object]:
     """Settle the fenced tasks whose worker run Cloud recorded as stopped.
 
-    Restartable tasks are requeued when the store can, the rest cancelled. It first runs
+    Eligible restartable tasks are requeued when the store can, the rest of the
+    eligible tasks cancelled. Local execution can block either outcome. It first runs
     expired-claim reclamation once, as a task worker would, so a started claim whose
     fence no worker recorded yet is settled too. The shape
     ``POST /api/fenced-tasks/settle`` serves: ``settled``, ``waiting`` and ``worker_exits``.
@@ -608,12 +614,15 @@ def _report_item(
     *,
     restarts: bool,
     planned: bool = False,
+    needs_check: bool = False,
 ) -> dict[str, object]:
     settles_by, settles_at, settles_as = "person", None, None
     if task.session_id is not None and task.retry_series is None:
         # Never settled from the exit record or by a declared single worker, only with its
         # session (`_settle_expired_owner_cancellation` in the task worker).
         settles_by, settles_as = "session_recovery", "cancel"
+    elif needs_check:
+        settles_by = "person"
     elif stopped and task.retry_series is None:
         settles_by = "cloud_exit_record"
         settles_as = _settles_as(task, restarts, DEFAULT_MAX_ABANDONED_RESTARTS, planned)

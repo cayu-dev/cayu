@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
+from functools import partial
 from hashlib import sha256
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -47,6 +48,7 @@ from cayu._exception_groups import (
 from cayu._task_wait import (
     await_shielded_task_outcome,
     capture_awaitable_outcome,
+    redeliver_task_cancellation,
     restore_task_cancellation_requests,
     unexpected_child_cancellation_error,
 )
@@ -126,7 +128,16 @@ from cayu.sessions.pending_action_contracts import PendingActionQuery
 from cayu.sessions.records import Session, SessionStatus
 from cayu.tasks._cancellation import (
     _cancellation_drain_holds,
+    _deferrable_root,
+    _root_drain_holds,
     _task_cancellation_terminalization_request,
+)
+from cayu.tasks._deferral import (
+    HANDLER_TIME_LIMIT_FENCE_CODE,
+    DeferralAttemptFenced,
+    DeferralEventClosed,
+    DeferralRecoveryPending,
+    deferral_delay,
 )
 from cayu.tasks._event_budget_warnings import EventBudgetCheck, with_event_budget_expiry
 from cayu.tasks._execution_settlement import (
@@ -138,10 +149,12 @@ from cayu.tasks._own_tasks import is_own_task, note_running_worker, probe_as_wor
 from cayu.tasks._process_stop import process_stop_event, process_stopping
 from cayu.tasks._schedule_wakeup import next_schedule_wake_at, observe_schedule_wakeup
 from cayu.tasks._task_run_settlement import (
+    _DRAINED_RELEASE_ATTEMPTS,
     UnstartedClaim,
     acknowledge_stopped_handler,
     acknowledge_undispatched_continuation,
     cancellation_carried_by,
+    release_drained_claim,
     release_unstarted_claims,
 )
 from cayu.tasks._terminalization import (
@@ -208,7 +221,12 @@ from cayu.tasks.retry import (
     _task_retry_requested_cancellation_settlement,
     _task_retry_runtime_terminal_request,
 )
-from cayu.tasks.retry_budgets import enforce_task_event_deadline, reconcile_task_event_deadlines
+from cayu.tasks.retry_budgets import (
+    TaskRetryKeyStatus,
+    _closed_task_event_error,
+    enforce_task_event_deadline,
+    reconcile_task_event_deadlines,
+)
 from cayu.tasks.single_worker import record_single_worker
 from cayu.tasks.store import TaskReclaimResult, TaskStore
 from cayu.tasks.terminalization import (
@@ -273,6 +291,26 @@ class TaskHandlerOutcome(StrEnum):
     SESSION_INTERRUPTED = "session_interrupted"
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TaskDeferred:
+    """Return an unscheduled restartable root task to pending after the callback stops.
+
+    The store measures the delay from release. The task keeps its event budget
+    and gives up its concurrency key, so check prerequisites again on dispatch.
+    A local execution attempt that still blocks retry leaves the claim under
+    cancellation for reconciliation after its effects have been checked.
+    """
+
+    delay_seconds: float
+
+    def __post_init__(self) -> None:
+        deferral_delay(self.delay_seconds)
+
+
+_TaskHandlerResult = TaskHandlerOutcome | TaskRetryAttemptReport | TaskDeferred | None
+_DisposeDelayOrTimeout = Callable[[TaskDeferred | None, Exception | None], Awaitable[bool]]
+
+
 class _TaskHeartbeatOutcome(StrEnum):
     STOPPED = "stopped"
     TERMINAL = "terminal"
@@ -282,7 +320,7 @@ class _TaskHeartbeatOutcome(StrEnum):
 
 TaskHandler = Callable[
     ["CayuApp", Task, str],
-    Awaitable[TaskHandlerOutcome | TaskRetryAttemptReport | None],
+    Awaitable[_TaskHandlerResult],
 ]
 RecoveredInterruptedTaskHandler = Callable[
     ["CayuApp", Task, str],
@@ -295,7 +333,6 @@ _TASK_FAILURE_TRUNCATION_MARKER = "\u2026[truncated]"
 # A cancelled handler that is still running this long after the grace period
 # (never less than this floor) gets a durable cancellation request.
 _HANDLER_STOP_WAIT_FLOOR_SECONDS = 1.0
-_HANDLER_TIME_LIMIT_FENCE_CODE = "task_handler_timeout"
 _INTERRUPTED_HANDOFF_MAX_ATTEMPTS = 3
 _INTERRUPTED_HANDOFF_INITIAL_BACKOFF_SECONDS = 0.05
 _INTERRUPTED_HANDOFF_MAX_BACKOFF_SECONDS = 1.0
@@ -430,6 +467,7 @@ async def _reconcile_observed_abandoned_task_cancellation(
     validator_version: str,
     evidence_id: str,
     reconciled_by: ResolutionActor | None,
+    automatic: bool = False,
 ) -> Task:
     """Cancel the exact fenced claim ``current`` shows; the store refuses a changed claim."""
 
@@ -480,6 +518,11 @@ async def _reconcile_observed_abandoned_task_cancellation(
         evidence_id=evidence_id,
         evidence_sha256=evidence_sha256,
     )
+    if automatic and _deferrable_root(current):
+        result = await _retry_ambiguous_recovery(
+            lambda: task_store._reconcile_task_cancellation(request, observed=current)
+        )
+        return result.task
     return (await task_store.reconcile_task_cancellation(request)).task
 
 
@@ -539,6 +582,8 @@ class _TaskCancellationDelivery:
     interrupt_after_s: float | None
     # Whether the callback is still running and nothing else has cancelled it yet.
     may_interrupt: Callable[[], bool]
+    stopped_before_interrupt: Callable[[], bool]
+    app: CayuApp
     time_limit: HandlerTimeLimit | None
 
 
@@ -643,6 +688,8 @@ async def run_task_worker(
     ``app.run(...)`` so the runtime completes/fails the task. If that run ends at
     a durable interrupted boundary, return ``TaskHandlerOutcome.SESSION_INTERRUPTED``
     so the helper validates the session and releases only the task's worker lease.
+    Return ``TaskDeferred(delay_seconds=...)`` to defer an unattached restartable
+    root task without a managed schedule. This consumes no retry or restart.
 
     - ``query`` scopes which tasks this worker claims (e.g. by type / assigned agent).
     - ``lease_seconds`` is the claim lease; the lease is re-extended at ~1/3 of it.
@@ -1987,8 +2034,7 @@ async def _handle_with_heartbeat_owned(
         )
     )
     handler_error: Exception | None = None
-    pending_runtime_task_failure: RuntimeTaskFailureTerminalizationPending | None = None
-    handler_outcome: TaskHandlerOutcome | TaskRetryAttemptReport | None = None
+    handler_outcome: _TaskHandlerResult = None
     interrupted_authority_loss = False
     retry_elapsed = retry_deadline_elapsed
     retry_cancellation_requested = cancellation_requested
@@ -1998,6 +2044,39 @@ async def _handle_with_heartbeat_owned(
     heartbeat_authority_failure: Exception | None = None
     ownership_settled = False
     pending_failure: BaseException | None = None
+
+    async def settle_delay_or_timeout(
+        outcome: TaskDeferred | None, error: Exception | None = None, *, owner_shielded: bool
+    ) -> None:
+        if time_limit is not None and (time_limit.cancelled or time_limit.expired):
+            await _fail_task_for_handler_time_limit(
+                app,
+                task_store,
+                task,
+                worker_id,
+                time_limit,
+                error,
+                lease_authority,
+                event_state=event_state,
+                owner_shielded=owner_shielded,
+            )
+        else:
+            assert outcome is not None
+            await _defer_stopped_task(app, task_store, task, worker_id, outcome, lease_authority)
+
+    async def dispose_delay_or_timeout(
+        outcome: TaskDeferred | None, error: Exception | None = None
+    ) -> bool:
+        # Normal return and shutdown use the same deadline under their respective shields.
+        return await _dispose_within_deadline(
+            app,
+            task,
+            lease_authority,
+            lease_seconds,
+            settle_delay_or_timeout(outcome, error, owner_shielded=True),
+            stop_heartbeat=stop_heartbeat,
+        )
+
     try:
         if not retry_elapsed and not retry_cancellation_requested:
             try:
@@ -2013,6 +2092,7 @@ async def _handle_with_heartbeat_owned(
                     stop_heartbeat=stop_heartbeat,
                     lease_authority=lease_authority,
                     settlement=settlement,
+                    dispose_delay_or_timeout=dispose_delay_or_timeout,
                     time_limit=time_limit,
                     event_deadline=event_deadline,
                     event_dispatch_deadline=event_dispatch_deadline,
@@ -2044,9 +2124,6 @@ async def _handle_with_heartbeat_owned(
                 if recover_interrupted_authority_loss and _is_authority_loss(exc):
                     interrupted_authority_loss = True
                 else:
-                    pending_runtime_task_failure = (
-                        runtime_task_failure_terminalization_pending_from_error(exc)
-                    )
                     handler_error = exc
 
         if retry_elapsed or retry_cancellation_requested:
@@ -2071,7 +2148,20 @@ async def _handle_with_heartbeat_owned(
                     # which renewals keep.
                     # The write has bounded retries, but the shielded lookup needs its own bound.
                     deadline_s = max(float(lease_seconds), _MIN_TASK_DISPOSITION_DEADLINE_S)
+                    root = _deferrable_root(task)
+                    delay = settlement.result if type(settlement.result) is TaskDeferred else None
+                    timed_out = time_limit is not None and time_limit.cancelled
                     async with asyncio.timeout(deadline_s):
+                        if root and delay is None and not timed_out:
+                            # A final dispatch refusal can outlive the opened claim's lease.
+                            await _settle_ordinary_task_cancellation_after_quiescence(
+                                task_store,
+                                task.id,
+                                worker_id,
+                                claim_generation=lease_authority.claim_generation,
+                                original=task,
+                            )
+                            return
                         current = await task_store.load_task(task.id)
                     if current is None:
                         raise RuntimeError(
@@ -2093,6 +2183,11 @@ async def _handle_with_heartbeat_owned(
                         raise RuntimeError(
                             "Task cancellation lost its durable request after handler quiescence."
                         )
+                    if root:
+                        # Cancellation can reach the heartbeat before the callback stops.
+                        async with asyncio.timeout(deadline_s):
+                            await settle_delay_or_timeout(delay, owner_shielded=True)
+                        return
                     await _terminalize_claimed_task_or_detect_peer_winner(
                         task_store,
                         request,
@@ -2170,23 +2265,23 @@ async def _handle_with_heartbeat_owned(
             )
             return
 
+        shutdown_refusal, pending_runtime_task_failure, own_limit, worker_timeout = (
+            _classify_handler_exit(app, time_limit, handler_outcome, handler_error)
+        )
+        delay = handler_outcome if type(handler_outcome) is TaskDeferred else None
+        shield_disposition = delay is not None or (
+            worker_timeout and not shutdown_refusal and _deferrable_root(task)
+        )
+
         async def finalize_handler_outcome() -> None:
             nonlocal handler_error
 
             if handler_error is not None:
-                # Only this worker's own closing app counts as shutdown: a refusal
-                # from another, closed app is an ordinary handler failure.
-                # TaskGroup may wrap refusals, but a mixed group must retain
-                # ordinary handler or cleanup failures instead of requeuing.
-                if (
-                    _is_shutdown_refusal(handler_error)
-                    and app.lifecycle_state != "open"
-                    and await _settle_task_refused_by_shutdown(
-                        task_store,
-                        task.id,
-                        worker_id,
-                        lease_authority,
-                    )
+                if shutdown_refusal and await _settle_task_refused_by_shutdown(
+                    task_store,
+                    task.id,
+                    worker_id,
+                    lease_authority,
                 ):
                     handler_error = None
                     return
@@ -2201,7 +2296,6 @@ async def _handle_with_heartbeat_owned(
                     )
                     handler_error = None
                     return
-                own_limit = _handlers_own_time_limit(handler_error, time_limit)
                 if own_limit is not None:
                     # A HandlerTimeLimit the handler set itself ended it: the same
                     # evidence, and the same retryable attempt, as the worker's.
@@ -2218,20 +2312,14 @@ async def _handle_with_heartbeat_owned(
                         own_limit=True,
                     )
                     return
-                if time_limit is not None and time_limit.expired:
-                    fail = _fail_task_for_handler_time_limit(
-                        app,
-                        task_store,
-                        task,
-                        worker_id,
-                        time_limit,
-                        handler_error,
-                        lease_authority,
-                        event_state=event_state,
-                    )
-                    handler_error = None
-                    await fail
-                    return
+            if worker_timeout or delay is not None:
+                # Preserve cleanup diagnostics whether the handler raised or returned.
+                settle = settle_delay_or_timeout(
+                    delay, handler_error, owner_shielded=shield_disposition
+                )
+                handler_error = None
+                await settle
+            elif handler_error is not None:
                 failure_payload = _task_failure_payload(app, handler_error)
                 handler_error = None
                 if event_state is not None and failure_payload.get("code") == (
@@ -2269,18 +2357,6 @@ async def _handle_with_heartbeat_owned(
                     )
             elif handler_outcome is TaskHandlerOutcome.SESSION_INTERRUPTED:
                 await _handoff_interrupted_session(app, task_store, lease_authority)
-            elif handler_outcome is None and time_limit is not None and time_limit.expired:
-                # Returning after the limit without settling is still a timeout.
-                await _fail_task_for_handler_time_limit(
-                    app,
-                    task_store,
-                    task,
-                    worker_id,
-                    time_limit,
-                    None,
-                    lease_authority,
-                    event_state=event_state,
-                )
             elif handler_outcome is not None:
                 await _safe_fail(
                     app,
@@ -2302,15 +2378,27 @@ async def _handle_with_heartbeat_owned(
                 )
 
         if task.retry_series is None:
-            if not await _dispose_within_deadline(
+            disposition = _dispose_within_deadline(
                 app,
                 task,
                 lease_authority,
                 lease_seconds,
                 finalize_handler_outcome(),
                 stop_heartbeat=stop_heartbeat,
-            ):
-                return
+            )
+            if shield_disposition:
+                # Shield the bounded operation. Its own timeout must still cancel the write.
+                (
+                    ownership_settled,
+                    disposition_cancellation,
+                ) = await _complete_task_retry_terminalization_resisting_cancellation(
+                    disposition,
+                    label="deferral" if delay is not None else "timeout",
+                    cancellation_baseline=cancellation_baseline,
+                    owner_cancellation=None,
+                )
+            else:
+                ownership_settled = await disposition
         else:
             (
                 _receipt,
@@ -2321,8 +2409,8 @@ async def _handle_with_heartbeat_owned(
                 cancellation_baseline=cancellation_baseline,
                 owner_cancellation=None,
             )
-        ownership_settled = True
-        if task.retry_series is not None and disposition_cancellation is not None:
+            ownership_settled = True
+        if disposition_cancellation is not None:
             raise disposition_cancellation
     except BaseException as exc:
         pending_failure = exc
@@ -2469,6 +2557,47 @@ def _require_task_lease_expires_at(task: Task) -> datetime:
     return task.lease_expires_at
 
 
+async def _check_deferrable_event_dispatch(
+    task_store: TaskStore,
+    task: Task,
+    worker_id: str,
+    lease_seconds: int,
+    retry_key: str,
+) -> None:
+    """Check the opened claim and event after access admission, before user code."""
+    from cayu.resource_access import _runtime_owned_store_access
+    from cayu.tasks._deferral import require_dispatch_claim
+    from cayu.tasks.retry_budgets import TaskRetryKeyState
+
+    async with _runtime_owned_store_access():
+        # The locked pair decides dispatch. Changes after that decision are concurrent.
+        current, state = await task_store.check_claimed_task_event(copy_task(task))
+        require_dispatch_claim(task, current)
+        if current.worker_id != worker_id:
+            raise TaskClaimLost("Task execution changed workers before dispatch.")
+        if _task_cancellation_requested(current):
+            raise _TaskRetryCancellationRequested()
+        if type(state) is not TaskRetryKeyState or state.retry_key != retry_key:
+            raise RuntimeError("Task event association has no matching durable budget record.")
+        if state.status is TaskRetryKeyStatus.ACTIVE:
+            return
+
+        async def request() -> bool:
+            async with asyncio.timeout(max(float(lease_seconds), _MIN_TASK_DISPOSITION_DEADLINE_S)):
+                return await _request_deferral_cancellation(
+                    task_store, task, worker_id, _closed_task_event_error(task, state)
+                )
+
+        requested, cancellation = await _complete_task_retry_terminalization_resisting_cancellation(
+            request(), label="cancellation", cancellation_baseline=0, owner_cancellation=None
+        )
+        if cancellation is not None:
+            raise cancellation
+        if not requested:
+            raise TaskClaimLost("Task event cancellation lost its claim before dispatch.")
+        raise _TaskRetryCancellationRequested()
+
+
 async def _await_task_handler(
     app: CayuApp,
     task_store: TaskStore,
@@ -2482,11 +2611,12 @@ async def _await_task_handler(
     stop_heartbeat: asyncio.Event,
     lease_authority: _TaskLeaseAuthority,
     settlement: TaskExecutionSettlement,
+    dispose_delay_or_timeout: _DisposeDelayOrTimeout,
     time_limit: HandlerTimeLimit | None,
     event_deadline: ExecutionDeadline | None,
     event_dispatch_deadline: float | None,
     cancellation_grace_s: float | None = None,
-) -> TaskHandlerOutcome | TaskRetryAttemptReport | None:
+) -> _TaskHandlerResult:
     forwarded_handler_cancellation = False
     # The callback may mutate its view. Settlement must remain bound to the
     # exact execution entered by this worker, not callback-authored authority.
@@ -2502,6 +2632,10 @@ async def _await_task_handler(
     cancellation = _TaskCancellationDelivery(
         signal=TaskCancellationSignal(),
         interrupt_after_s=cancellation_grace_s,
+        app=app,
+        stopped_before_interrupt=lambda: (
+            callback_done.done() and not forwarded_handler_cancellation
+        ),
         may_interrupt=lambda: (
             not callback_done.done()
             and not forwarded_handler_cancellation
@@ -2510,7 +2644,7 @@ async def _await_task_handler(
         time_limit=time_limit,
     )
 
-    async def invoke_handler() -> TaskHandlerOutcome | TaskRetryAttemptReport | None:
+    async def invoke_handler() -> _TaskHandlerResult:
         from cayu.deadlines import task_event_deadline_scope
         from cayu.knowledge.access import session_knowledge_labels
         from cayu.resource_access import execution_access
@@ -2553,6 +2687,30 @@ async def _await_task_handler(
                     )
                 ),
             ):
+                # Restartable tasks already exclude graphs, retry series and verified work.
+                key = settlement_authority.invocation.event_retry_key
+                if (
+                    key is not None
+                    and task_store.supports_task_event_execution
+                    and task.restartable
+                    and task.session_id is None
+                    and task.interrupted_handoff_id is None
+                    and task.schedule is None
+                ):
+                    await _check_deferrable_event_dispatch(
+                        task_store, settlement_authority, worker_id, lease_seconds, key
+                    )
+                    if heartbeat_task.done():
+                        if heartbeat_task.result() is _TaskHeartbeatOutcome.CANCELLATION_REQUESTED:
+                            raise _TaskRetryCancellationRequested()
+                        raise TaskClaimLost("Task heartbeat ended before handler dispatch.")
+                    deadline = lease_authority.deadline_monotonic
+                    if deadline is None or monotonic() >= deadline:
+                        raise TaskClaimLost("Event inspection consumed the lease before dispatch.")
+                    if cancellation.signal.requested:
+                        raise _TaskRetryCancellationRequested()
+                    if time_limit is not None and time_limit.expired:
+                        raise ExecutionDeadlineExceeded(time_limit.deadline, "handler")
                 # Entry acknowledgements and access admission can exhaust the event.
                 # A scheduled timeout cannot prevent the callback's initial effects.
                 if event_dispatch_deadline is not None and monotonic() >= event_dispatch_deadline:
@@ -2561,7 +2719,7 @@ async def _await_task_handler(
                 result = await handler(app, handler_view, worker_id)
         return result
 
-    async def owned_handler() -> TaskHandlerOutcome | TaskRetryAttemptReport | None:
+    async def owned_handler() -> _TaskHandlerResult:
         settlement.dispatching()
         try:
             result = await invoke_handler()
@@ -2603,10 +2761,9 @@ async def _await_task_handler(
                 lease_authority=lease_authority,
                 lease_seconds=lease_seconds,
                 owner_cancellation=owner_cancellation,
-                handler_cancellation_delivered=(
-                    forwarded_handler_cancellation
-                    or (time_limit is not None and time_limit.cancelled)
-                ),
+                cancellation=cancellation,
+                settlement=settlement,
+                dispose_delay_or_timeout=dispose_delay_or_timeout,
             )
             return
         await _drain_ordinary_task_handler_under_cancellation_fence(
@@ -2618,6 +2775,7 @@ async def _await_task_handler(
             stop_heartbeat,
             lease_authority=lease_authority,
             lease_seconds=lease_seconds,
+            settlement=settlement,
             cancellation_error={"code": code},
             primary_failure=owner_cancellation,
             owner_cancellation=owner_cancellation,
@@ -2647,16 +2805,18 @@ async def _await_task_handler(
                 )
             )
         )
+    process_handback = False
     try:
         if (
             await _process_stop_came_first(task, handler_task, heartbeat_task)
             # A limit that already fired owns the handler: it fails the task as it would.
             and (time_limit is None or not time_limit.cancelled)
         ):
-            if time_limit is not None:
-                # Its timer would cancel the handler's cleanup a second time.
-                time_limit._disarm_cancellation()
-            await _hand_back_at_process_stop(
+            # Once process stop wins, caller cancellation joins the whole handback.
+            # Re-entering ordinary shutdown would start another disposition deadline.
+            process_handback = True
+            stopping = asyncio.CancelledError("The worker process is stopping.")
+            handback = _hand_back_at_process_stop(
                 task_store,
                 task,
                 worker_id,
@@ -2665,7 +2825,36 @@ async def _await_task_handler(
                 stop_heartbeat,
                 lease_authority=lease_authority,
                 lease_seconds=lease_seconds,
+                cancellation=cancellation,
+                settlement=settlement,
+                dispose_delay_or_timeout=dispose_delay_or_timeout,
+                stopping=stopping,
             )
+            # A cancelled store response belongs to handback, never to a new
+            # handler failure. Keep earlier cleanup evidence even if readback exits.
+            joined = await await_shielded_task_outcome(asyncio.create_task(handback))
+            caller, error = joined.cancellation, joined.error
+            failure = exception_cause(stopping)
+            if error is not None:
+                if failure is not None:
+                    _attach_task_worker_secondary_failure(
+                        error, failure, label="Process stop bookkeeping failures"
+                    )
+                if caller is None or not isinstance(error, (Exception, asyncio.CancelledError)):
+                    restore_task_cancellation_requests(
+                        joined.cancellation_requests_consumed, cancellation=caller
+                    )
+                    raise error from exception_cause(error)
+                failure = error
+            if caller is not None:
+                if failure is not None:
+                    _attach_task_worker_secondary_failure(
+                        caller, failure, label="Process stop cleanup failures"
+                    )
+                await redeliver_task_cancellation(
+                    joined.cancellation_requests_consumed, cancellation=caller
+                )
+                raise caller from exception_cause(caller)
             raise _TaskHandedBack
         completed, _pending = await asyncio.wait(
             (handler_task, heartbeat_task),
@@ -2704,9 +2893,11 @@ async def _await_task_handler(
                             stop_heartbeat,
                             lease_authority=lease_authority,
                             lease_seconds=lease_seconds,
+                            settlement=settlement,
                             cancellation_error={"code": "task_worker_lease_authority_lost"},
                             primary_failure=heartbeat_failure,
                             cancellation=cancellation,
+                            dispose_delay_or_timeout=dispose_delay_or_timeout,
                         )
                     else:
                         await _drain_retry_task_handler_under_cancellation_fence(
@@ -2797,6 +2988,8 @@ async def _await_task_handler(
             )
         return await handler_task
     except BaseExceptionGroup as grouped_failure:
+        if process_handback:
+            raise
         if task.retry_series is None:
             grouped_cancellation = cancellation_carried_by(
                 grouped_failure, cancellation_baseline=cancellation_baseline
@@ -2862,6 +3055,8 @@ async def _await_task_handler(
             ) from grouped_failure
         raise
     except asyncio.CancelledError as owner_cancellation:
+        if process_handback:
+            raise
         # A nested continuation has its own supervisor task, but an enclosing
         # handler interrupt cancels only this owner task. Forward it before the
         # ordinary shutdown fence drains the child. Check all enclosing signals:
@@ -2946,6 +3141,7 @@ async def _fail_task_for_handler_time_limit(
     *,
     event_state: TaskRetryKeyState | None = None,
     own_limit: bool = False,
+    owner_shielded: bool = False,
 ) -> None:
     """Fail a task whose handler outlived its time limit; log it if the failure landed.
 
@@ -2972,6 +3168,8 @@ async def _fail_task_for_handler_time_limit(
         lease_expires_at=lease_authority.lease_expires_at,
         lease_authority=lease_authority,
         retryable=True,
+        timeout_claim=task if not own_limit and _deferrable_root(task) else None,
+        owner_shielded=owner_shielded,
         handoff_id=task.interrupted_handoff_id,
     ):
         return
@@ -3039,7 +3237,7 @@ async def _fence_handler_that_outlives_its_time_limit(
             worker_id,
             app.redact_json(
                 {
-                    "code": _HANDLER_TIME_LIMIT_FENCE_CODE,
+                    "code": HANDLER_TIME_LIMIT_FENCE_CODE,
                     "error": "ExecutionDeadlineExceeded",
                     "message": "The task handler kept running after its time limit cancelled it.",
                     "session_ids": list(time_limit.session_ids),
@@ -3120,8 +3318,12 @@ async def _hand_back_at_process_stop(
     *,
     lease_authority: _TaskLeaseAuthority,
     lease_seconds: int,
+    cancellation: _TaskCancellationDelivery,
+    settlement: TaskExecutionSettlement,
+    dispose_delay_or_timeout: _DisposeDelayOrTimeout,
+    stopping: asyncio.CancelledError,
 ) -> None:
-    """Cancel a restartable task's handler and requeue the task, as the process is going.
+    """Join process handback, retaining cleanup evidence on the process stop.
 
     Waiting for the handler instead would leave a long one running until the process is
     killed, and its task claimed until the lease expires. The stop is recorded beside the
@@ -3136,7 +3338,6 @@ async def _hand_back_at_process_stop(
         requested_at=datetime.now(UTC),
     )
     recorded = asyncio.create_task(record_task_worker_stop(task_store, stop))
-    stopping = asyncio.CancelledError("The worker process is stopping.")
     try:
         await _restart_task_handler_after_shutdown(
             task_store,
@@ -3148,15 +3349,20 @@ async def _hand_back_at_process_stop(
             lease_authority=lease_authority,
             lease_seconds=lease_seconds,
             owner_cancellation=stopping,
-            handler_cancellation_delivered=False,
+            cancellation=cancellation,
+            settlement=settlement,
+            dispose_delay_or_timeout=dispose_delay_or_timeout,
         )
     finally:
-        await asyncio.shield(recorded)
-    failure = stopping.__cause__
+        await recorded
     try:
         current = await task_store.load_task(task.id)
     except Exception as error:
-        failure, current = error, task
+        _attach_task_worker_secondary_failure(
+            stopping, error, label="Process stop readback failures"
+        )
+        current = task
+    failure = exception_cause(stopping)
     if (
         current is not None
         and current.status not in _TERMINAL_TASK_STATUSES
@@ -3198,9 +3404,11 @@ async def _restart_task_handler_after_shutdown(
     lease_authority: _TaskLeaseAuthority,
     lease_seconds: int,
     owner_cancellation: asyncio.CancelledError,
-    handler_cancellation_delivered: bool,
+    cancellation: _TaskCancellationDelivery,
+    settlement: TaskExecutionSettlement,
+    dispose_delay_or_timeout: _DisposeDelayOrTimeout,
 ) -> None:
-    """Cancel a restartable root handler on owner shutdown, then requeue it.
+    """Join a restartable root on shutdown, then settle its timeout, delay or restart.
 
     Only fresh root attempts come here; a restartable continuation of an
     interrupted session drains like any other continuation. ``restartable=True``
@@ -3223,7 +3431,35 @@ async def _restart_task_handler_after_shutdown(
         lease_authority=lease_authority,
     )
 
-    async def settle() -> None:
+    async def settle(handler_failure: BaseException | None, *, stopped: bool) -> None:
+        # The hard timer can fire after shutdown selects handback. Check who
+        # cancelled the callback, since the soft deadline can pass during
+        # shutdown cleanup even with the timer disarmed.
+        limit = cancellation.time_limit
+        result = settlement.result
+        delay = result if type(result) is TaskDeferred else None
+        error = handler_failure if isinstance(handler_failure, Exception) else None
+        timed_out = limit is not None and limit.cancelled
+        # A stopped callback can still be acknowledging. Only ordinary
+        # returns and exceptions follow the normal soft timeout decision.
+        ordinary_exit = not handler_task.cancelled() and (
+            handler_failure is None or error is not None
+        )
+        if stopped and ordinary_exit and not timed_out and limit is not None and limit.expired:
+            refusal, _, _, timeout = _classify_handler_exit(cancellation.app, limit, result, error)
+            timed_out = timeout and not refusal
+        if delay is not None or timed_out:
+            try:
+                await dispose_delay_or_timeout(delay, error)
+            finally:
+                stop_heartbeat.set()
+                heartbeat = await capture_awaitable_outcome(lambda: heartbeat_task)
+                if heartbeat.error is not None:
+                    _attach_task_worker_secondary_failure(
+                        owner_cancellation, heartbeat.error, label="Disposition heartbeat failure"
+                    )
+            return
+
         stop_heartbeat.set()
         await heartbeat_task
         async with lease_authority.lock:
@@ -3252,6 +3488,7 @@ async def _restart_task_handler_after_shutdown(
                 task.id,
                 worker_id,
                 claim_generation=lease_authority.claim_generation,
+                original=task if _deferrable_root(task) else None,
             )
 
     async def cleanup() -> None:
@@ -3264,12 +3501,14 @@ async def _restart_task_handler_after_shutdown(
             and heartbeat_task.exception() is None
             and heartbeat_task.result() is _TaskHeartbeatOutcome.TERMINAL
         )
-        # An enclosing handler may already have interrupted this handler.
-        # A second cancel would abort the asynchronous cleanup we must join.
-        # An internal asyncio.timeout cancellation is not a worker stop request:
-        # its context manager can consume it, so only our own delivery counts.
-        if not terminal_heartbeat and not handler_cancellation_delivered:
-            handler_task.cancel()
+        # The callback can finish or its timer can fire while cleanup is queued.
+        # Only a shutdown interrupt replaces the timer. Post-terminal cleanup
+        # still needs its deadline, and a finished callback may be acknowledging.
+        stopped = _deferrable_root(task) and cancellation.stopped_before_interrupt()
+        if not terminal_heartbeat and not handler_task.done() and cancellation.may_interrupt():
+            interrupted = handler_task.cancel()
+            if interrupted and cancellation.time_limit is not None:
+                cancellation.time_limit._disarm_cancellation()
         handler_failure: BaseException | None = None
         try:
             await handler_task
@@ -3278,7 +3517,7 @@ async def _restart_task_handler_after_shutdown(
         except BaseException as error:
             handler_failure = error
         try:
-            await settle()
+            await settle(handler_failure, stopped=stopped)
         except BaseException as settlement_failure:
             if handler_failure is not None:
                 _attach_task_worker_secondary_failure(
@@ -3775,10 +4014,12 @@ async def _drain_ordinary_task_handler_under_cancellation_fence(
     *,
     lease_authority: _TaskLeaseAuthority,
     lease_seconds: int,
+    settlement: TaskExecutionSettlement,
     cancellation_error: dict[str, Any],
     primary_failure: BaseException,
     owner_cancellation: asyncio.CancelledError | None = None,
     cancellation: _TaskCancellationDelivery | None = None,
+    dispose_delay_or_timeout: _DisposeDelayOrTimeout | None = None,
 ) -> None:
     """Fence an ordinary task durably until its handler is positively quiescent."""
 
@@ -3828,12 +4069,23 @@ async def _drain_ordinary_task_handler_under_cancellation_fence(
         # lease live until it has committed.
         if cancellation_requested:
             try:
-                await _settle_ordinary_task_cancellation_after_quiescence(
-                    task_store,
-                    task.id,
-                    worker_id,
-                    claim_generation=lease_authority.claim_generation,
-                )
+                limit = cancellation.time_limit if cancellation is not None else None
+                delay = settlement.result if type(settlement.result) is TaskDeferred else None
+                if (
+                    dispose_delay_or_timeout is not None
+                    and _deferrable_root(task)
+                    and limit is not None
+                    and (limit.cancelled or (delay is not None and limit.expired))
+                ):
+                    await dispose_delay_or_timeout(delay, None)
+                else:
+                    await _settle_ordinary_task_cancellation_after_quiescence(
+                        task_store,
+                        task.id,
+                        worker_id,
+                        claim_generation=lease_authority.claim_generation,
+                        original=task if _deferrable_root(task) else None,
+                    )
             except (GeneratorExit, KeyboardInterrupt, SystemExit):
                 raise
             except BaseException as exc:
@@ -3994,6 +4246,7 @@ async def _settle_ordinary_task_cancellation_after_quiescence(
     worker_id: str,
     *,
     claim_generation: int,
+    original: Task | None = None,
 ) -> None:
     """Settle the exact cancellation after this runtime observed natural quiescence.
 
@@ -4002,7 +4255,7 @@ async def _settle_ordinary_task_cancellation_after_quiescence(
     cancellation request.
     """
 
-    current = await task_store.load_task(task_id)
+    current = await _load_disposition_task(task_store, task_id, original)
     if (
         current is None
         or current.status in _TERMINAL_TASK_STATUSES
@@ -4018,20 +4271,27 @@ async def _settle_ordinary_task_cancellation_after_quiescence(
             claim_generation=claim_generation,
         )
         if terminalization is None:
+            # A timeout can lose its lease after the handler attached a session.
+            if original is not None and not _root_drain_holds(current, original):
+                return
             raise TaskTerminalizationConflict(
                 "Ordinary task drain lost its durable cancellation request."
             )
-        with contextlib.suppress(TaskClaimLost, TaskTerminalizationConflict):
+        try:
             await _terminalize_claimed_task_or_detect_peer_winner(
-                task_store,
-                terminalization,
+                task_store, terminalization, deferred=original is not None
             )
-        current = await task_store.load_task(task_id)
+            return
+        except DeferralRecoveryPending:
+            return
+        except (TaskClaimLost, TaskTerminalizationConflict):
+            current = await _load_disposition_task(task_store, task_id, original)
     # The claim's lease lapsed (reclaim may have fenced it): settle it as owner-lost,
     # with this runtime's observed quiescence as the evidence.
     if (
         current is None
         or current.status in _TERMINAL_TASK_STATUSES
+        or (original is not None and not _root_drain_holds(current, original))
         or current.lease_expires_at is None
         or not _task_cancellation_requested(current)
         or not _cancellation_drain_holds(
@@ -4068,7 +4328,37 @@ async def _settle_ordinary_task_cancellation_after_quiescence(
         evidence_id=f"task-worker-quiescence:{evidence_sha256}",
         evidence_sha256=evidence_sha256,
     )
-    await task_store.reconcile_task_cancellation(request)
+    if original is None:
+        await task_store.reconcile_task_cancellation(request)
+        return
+    await _retry_ambiguous_recovery(
+        lambda: task_store._reconcile_task_cancellation(request, observed=original)
+    )
+
+
+async def _load_disposition_task(
+    task_store: TaskStore, task_id: str, original: Task | None
+) -> Task | None:
+    """Retry a transient read only for the joined root's guarded disposition."""
+    if original is None:
+        return await task_store.load_task(task_id)
+    return await _retry_ambiguous_recovery(lambda: task_store.load_task(task_id))
+
+
+async def _retry_ambiguous_recovery(
+    operation: Callable[[], Awaitable[_StoreResultT]],
+) -> _StoreResultT:
+    """Repeat only a read or an exact, receipt-backed reconciliation."""
+    for attempt in range(_DRAINED_RELEASE_ATTEMPTS):
+        try:
+            return await operation()
+        except Exception as exc:
+            if (
+                attempt + 1 == _DRAINED_RELEASE_ATTEMPTS
+                or not _task_terminalization_error_is_acknowledgement_ambiguous(exc)
+            ):
+                raise
+    raise AssertionError("Recovery exhausted its attempts without an outcome.")
 
 
 def _owner_lost_cancellation_request(
@@ -6443,6 +6733,26 @@ def _task_failure_payload(app: CayuApp, exc: Exception) -> dict[str, Any]:
     }
 
 
+def _classify_handler_exit(
+    app: CayuApp,
+    limit: HandlerTimeLimit | None,
+    result: _TaskHandlerResult,
+    error: Exception | None,
+) -> tuple[bool, RuntimeTaskFailureTerminalizationPending | None, HandlerTimeLimit | None, bool]:
+    """Classify the joined callback before normal disposition or shutdown handback."""
+    pending = (
+        runtime_task_failure_terminalization_pending_from_error(error)
+        if error is not None
+        else None
+    )
+    refusal = error is not None and _is_shutdown_refusal(error) and app.lifecycle_state != "open"
+    own = _handlers_own_time_limit(error, limit) if error is not None and pending is None else None
+    timeout = (
+        result is None and pending is None and own is None and limit is not None and limit.expired
+    )
+    return refusal, pending, own, timeout
+
+
 def _handlers_own_time_limit(
     handler_error: Exception, worker_limit: HandlerTimeLimit | None
 ) -> HandlerTimeLimit | None:
@@ -6545,12 +6855,14 @@ async def _safe_fail_payload(
     lease_authority: _TaskLeaseAuthority | None = None,
     handoff_id: str | None = None,
     retryable: bool = False,
+    timeout_claim: Task | None = None,
+    owner_shielded: bool = False,
 ) -> bool:
     """Fail a live claimed task; return whether this call recorded the failure."""
 
     if claim_generation is None and lease_authority is not None:
         claim_generation = lease_authority.claim_generation
-    task = await task_store.load_task(task_id)
+    task = await _load_disposition_task(task_store, task_id, timeout_claim)
     if task is None or task.status not in {TaskStatus.CLAIMED, TaskStatus.RUNNING}:
         return False
     if task.retry_series is not None:
@@ -6604,12 +6916,29 @@ async def _safe_fail_payload(
                     claim_generation,
                 ),
             ),
-            terminalize_cancellation=_terminalize_worker_cancellation,
+            # The outer shield already joins caller cancellation. A second shield
+            # would also resist the disposition deadline. Keep the effect fence.
+            terminalize_cancellation=(
+                partial(_terminalize_claimed_task, deferred=True)
+                if timeout_claim is not None and owner_shielded
+                else _terminalize_worker_cancellation
+            ),
+            deferred=timeout_claim is not None,
         )
         if peer_terminalization_won:
             return False
+    except DeferralRecoveryPending:
+        return False
     except TaskClaimLost as lost:
         _log_lost_disposition(app, task_id, claim_generation, lost)
+        if timeout_claim is not None:
+            await _settle_ordinary_task_cancellation_after_quiescence(
+                task_store,
+                task_id,
+                worker_id,
+                claim_generation=timeout_claim.claim_generation,
+                original=timeout_claim,
+            )
         return False
     except ValueError:
         if task_store.supports_idempotent_terminalization:
@@ -6735,6 +7064,124 @@ def _worker_failure_terminalization_key(
         "task_worker_failure",
     )
     return f"task-worker-failure:v2:{sha256(identity).hexdigest()}"
+
+
+async def _request_deferral_cancellation(
+    task_store: TaskStore, task: Task, worker_id: str, error: dict[str, Any]
+) -> bool:
+    """Read back an ambiguous request under the existing disposition deadline.
+
+    Only the original generation may write. Reclaim's drain fence is read-only here.
+    """
+    for attempt in range(_DRAINED_RELEASE_ATTEMPTS):
+        try:
+            current = await task_store.request_claimed_task_cancellation(
+                task.id, worker_id, claim_generation=task.claim_generation, error=error
+            )
+        except TaskClaimLost:
+            return False
+        except Exception as exc:
+            if not _task_terminalization_error_is_acknowledgement_ambiguous(exc):
+                raise
+            current = await _retry_ambiguous_recovery(lambda: task_store.load_task(task.id))
+            if current is None:
+                raise
+            if (
+                current.status is not TaskStatus.CLAIMED
+                or current.worker_id != worker_id
+                or current.claim_generation != task.claim_generation
+                or current.started_at is None
+                or current.started_at != task.started_at
+            ):
+                return False
+            if not _task_cancellation_requested(current):
+                if attempt + 1 == _DRAINED_RELEASE_ATTEMPTS:
+                    raise
+                continue
+        return _task_cancellation_requested(current)
+    raise AssertionError("Deferral request exhausted its attempts without an outcome.")
+
+
+async def _defer_stopped_task(
+    app: CayuApp,
+    task_store: TaskStore,
+    task: Task,
+    worker_id: str,
+    outcome: TaskDeferred,
+    lease_authority: _TaskLeaseAuthority,
+) -> None:
+    """Dispose only the original generation while its heartbeat is still running."""
+    generation = task.claim_generation
+
+    async def settle_cancellation() -> None:
+        await _settle_ordinary_task_cancellation_after_quiescence(
+            task_store,
+            task.id,
+            worker_id,
+            claim_generation=generation,
+            original=task if _deferrable_root(task) else None,
+        )
+
+    try:
+        delay = outcome.delay_seconds
+        # None selects immediate release and would bypass the store's deferral checks.
+        deferral_delay(delay)
+        if task.retry_series is not None:
+            raise ValueError("Retry-series tasks cannot defer.")
+        await release_drained_claim(
+            task_store,
+            task_id=task.id,
+            worker_id=worker_id,
+            claim_generation=generation,
+            defer_seconds=delay,
+            failure=None,
+            settle_cancellation=settle_cancellation,
+            release_failure_message="Task deferral failed.",
+        )
+    except DeferralAttemptFenced as blocked:
+        # The attempt may still be running or its external effect unknown.
+        # Leave the started claim for evidence-based cancellation reconciliation.
+        recovery: dict[str, Any] = {
+            "code": "task_deferral_execution_fenced",
+            "message": (
+                "A local execution attempt blocked deferral. Verify quiescence and "
+                "external effects before reconciling cancellation after lease expiry."
+            ),
+        }
+        event = blocked.event
+        if event is not None and event.status is not TaskRetryKeyStatus.ACTIVE:
+            reason = event.given_up_reason
+            recovery["code"] = "event_completed" if reason is None else "event_" + reason.value
+            recovery["retry_key"] = event.retry_key
+            if reason is TaskRetrySeriesDisposition.ELAPSED_EXHAUSTED:
+                with_event_budget_expiry(recovery, task, event)
+        await _request_deferral_cancellation(task_store, task, worker_id, recovery)
+    except DeferralEventClosed as closed:
+        state = closed.state
+        reason = state.given_up_reason
+        if reason is None:
+            # A sibling succeeded. Request cancellation only on this exact
+            # generation, preserving a concurrent operator's original reason.
+            if await _request_deferral_cancellation(
+                task_store,
+                task,
+                worker_id,
+                {"code": "event_completed", "retry_key": state.retry_key},
+            ):
+                await settle_cancellation()
+            return
+        payload = _task_failure_payload(app, closed)
+        payload["code"] = "event_" + reason.value
+        if reason is TaskRetrySeriesDisposition.ELAPSED_EXHAUSTED:
+            with_event_budget_expiry(payload, task, state)
+        await _safe_fail_payload(
+            app, task_store, task.id, worker_id, payload, lease_authority=lease_authority
+        )
+    except ValueError as error:
+        # The ordinary failure disposition honors cancellation committed before release.
+        await _safe_fail(
+            app, task_store, task.id, worker_id, error, lease_authority=lease_authority
+        )
 
 
 async def _safe_fail_unfinished(

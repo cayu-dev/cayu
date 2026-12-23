@@ -11,6 +11,12 @@ from cayu.tasks._cancellation import (
     _task_cancellation_idempotency_key,
     _task_cancellation_terminalization_request,
 )
+from cayu.tasks._deferral import DeferralRecoveryPending
+from cayu.tasks.cancellation import (
+    TaskCancellationReconciliation,
+    TaskCancellationReconciliationResult,
+    _task_cancellation_requested,
+)
 from cayu.tasks.records import (
     _TERMINAL_TASK_STATUSES,
     Task,
@@ -47,6 +53,16 @@ async def terminalize_task_with_retry(
 ) -> TaskTerminalizationRetryResult:
     """Terminalize once, reconciling only acknowledgement-ambiguous failures."""
 
+    return await _terminalize_task_with_retry(task_store, request, policy=policy, deferred=False)
+
+
+async def _terminalize_task_with_retry(
+    task_store: TaskStore,
+    request: TaskTerminalizationRequest,
+    *,
+    policy: TaskTerminalizationRetryPolicy | None = None,
+    deferred: bool,
+) -> TaskTerminalizationRetryResult:
     if not isinstance(task_store, TaskStore):
         raise TypeError("task_store must be a TaskStore instance.")
     if not task_store.supports_idempotent_terminalization:
@@ -70,9 +86,13 @@ async def terminalize_task_with_retry(
         )
         try:
             task = await asyncio.wait_for(
-                task_store.terminalize_task(attempt_request),
+                task_store._terminalize_task(attempt_request, deferred=True)
+                if deferred
+                else task_store.terminalize_task(attempt_request),
                 timeout=policy.attempt_timeout_seconds,
             )
+            if deferred and _task_cancellation_requested(task):
+                raise DeferralRecoveryPending
             return TaskTerminalizationRetryResult(
                 task=task,
                 attempt_count=attempt,
@@ -337,11 +357,13 @@ async def _receipt_after_scrub(receipt: _R, reread: Awaitable[_R | None], *, tim
 async def _terminalize_claimed_task(
     task_store: TaskStore,
     request: TaskTerminalizationRequest,
+    *,
+    deferred: bool = False,
 ) -> Task:
     """Use receipt-safe terminalization when supported, with a legacy fallback."""
 
     if task_store.supports_idempotent_terminalization:
-        return (await terminalize_task_with_retry(task_store, request)).task
+        return (await _terminalize_task_with_retry(task_store, request, deferred=deferred)).task
 
     request, _request_sha256 = prepare_task_terminalization(request)
     if request.kind is TaskTerminalKind.CANCELLED:
@@ -396,6 +418,7 @@ async def _terminalize_claimed_task_or_detect_peer_winner(
     request: TaskTerminalizationRequest,
     *,
     terminalize_cancellation: _TerminalizeCancellation | None = None,
+    deferred: bool = False,
 ) -> bool:
     """Terminalize the claim, or conservatively identify a peer winner.
 
@@ -407,7 +430,10 @@ async def _terminalize_claimed_task_or_detect_peer_winner(
     request, _request_sha256 = prepare_task_terminalization(request)
     try:
         _, settled_by_request = await _settle_claim_or_requested_cancellation(
-            task_store, request, terminalize_cancellation=terminalize_cancellation
+            task_store,
+            request,
+            terminalize_cancellation=terminalize_cancellation,
+            deferred=deferred,
         )
     except TaskTerminalizationConflict:
         if not task_store.supports_idempotent_terminalization:
@@ -449,6 +475,7 @@ async def _settle_claim_or_requested_cancellation(
     *,
     cancellation_claim_generation: int | None = None,
     terminalize_cancellation: _TerminalizeCancellation | None = None,
+    deferred: bool = False,
 ) -> tuple[Task, bool]:
     """The terminal task, and whether the owner's cancellation request settled it.
 
@@ -466,7 +493,7 @@ async def _settle_claim_or_requested_cancellation(
         cancellation_claim_generation = request.claim_generation
 
     try:
-        return await _terminalize_claimed_task(task_store, request), False
+        return await _terminalize_claimed_task(task_store, request, deferred=deferred), False
     except TaskTerminalizationConflict:
         if not task_store.supports_idempotent_terminalization or request.worker_id is None:
             raise
@@ -481,15 +508,42 @@ async def _settle_claim_or_requested_cancellation(
         if task is None:
             raise
         if task.status is TaskStatus.CANCELLED:
-            receipt = await task_store.load_task_terminalization_receipt(
-                task.id, _task_cancellation_idempotency_key(task.id, request.worker_id)
+            reclaimed = (
+                task.restartable
+                and task.schedule is None
+                and task.session_id is None
+                and cancellation_claim_generation is not None
+                and task.claim_generation != cancellation_claim_generation
             )
+            if reclaimed and task.claim_generation != cancellation_claim_generation + 1:
+                raise
+            key = _task_cancellation_idempotency_key(
+                task.id,
+                request.worker_id,
+                reclaim_generation=cancellation_claim_generation if reclaimed else None,
+            )
+            receipt = await task_store.load_task_terminalization_receipt(task.id, key)
             if (
                 receipt is None
                 or receipt.kind is not TaskTerminalKind.CANCELLED
                 or receipt.worker_id != request.worker_id
+                or receipt.idempotency_key != key
+                or receipt.task_id != task.id
+                or receipt.task != task
             ):
                 raise
+            if reclaimed:
+                reconciliation = (task.status_payload or {}).get("cancellation_reconciliation")
+                if not reconciliation:
+                    raise
+                evidence = TaskCancellationReconciliation.model_validate(reconciliation)
+                TaskCancellationReconciliationResult(
+                    request_sha256=evidence.request_sha256,
+                    task=task,
+                    terminalization_receipt=receipt,
+                    reconciliation=evidence,
+                    committed_at=receipt.committed_at,
+                )
             return task, True
         if task.interrupted_handoff_id != request.handoff_id or (
             # A generation-fenced request's lease is ignored: its claim's

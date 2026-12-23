@@ -96,7 +96,8 @@ from cayu.storage._postgres_verified_work import (
 )
 from cayu.tasks import _verified_work_policy as verified_work_support
 from cayu.tasks._cancellation import (
-    _expired_dispatched_task_cancellation,
+    _deferrable_root,
+    _reclaim_dispatched_task,
     _reconciled_task_cancellation,
     _reconciled_task_retry_cancellation,
     _task_cancellation_requested_task,
@@ -111,6 +112,14 @@ from cayu.tasks._claim_fence import (
     fenced_claim_lease,
     released_claim_lease,
     validate_claim_generation,
+)
+from cayu.tasks._deferral import (
+    checked_dispatch_event,
+    deferred_availability,
+    deferred_recovery,
+    dispatch_event_key,
+    refuse_fenced_deferral,
+    require_dispatch_claim,
 )
 from cayu.tasks._failure_scrub import (
     TaskFailureScrub,
@@ -856,6 +865,11 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
             self._local_execution_retry_fence_scope(task),
         )
 
+    async def _locked_local_execution_blocked(self, cur: Any, task: Task) -> bool:
+        # A separate READ COMMITTED statement sees commits made during either lock wait.
+        await self._lock_local_execution_retry_fence(cur, task)
+        return await self._local_execution_attempt_fences_task(cur, task)
+
     async def _local_execution_attempt_fences_task(
         self,
         cur: Any,
@@ -1047,6 +1061,16 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
             record = await self._load_local_execution_attempt_row(cur, attempt_id)
         return None if record is None else record.model_copy(deep=True)
+
+    async def _local_execution_blocked_task_ids(self, task_ids: Sequence[str]) -> frozenset[str]:
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT DISTINCT task_id FROM cayu_local_execution_attempts "
+                "WHERE NOT retry_admissible AND task_id = ANY(%s)",
+                (list(task_ids),),
+            )
+            return frozenset(row[0] for row in await cur.fetchall())
 
     async def list_unsettled_local_execution_attempts(
         self,
@@ -1408,22 +1432,54 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
             now = await self._verified_evidence_now(cur)
             return None if deadline is None else max(0.0, (deadline - now).total_seconds())
 
+    async def check_claimed_task_event(self, opened: Task) -> tuple[Task, TaskRetryKeyState]:
+        key = await dispatch_event_key(opened)
+        await self._ensure_ready()
+
+        async def operation(conn: Any, cur: Any) -> tuple[Task, TaskRetryKeyState]:
+            del conn
+            await self._lock_verified_work_task(cur, opened.id)
+            current = await self._load_task_locked(cur, opened.id)
+            fence = require_dispatch_claim(opened, current)
+            await self._lock_verified_work_identity(cur, "retry-key", key)
+            # The owned transaction gives this statement a fresh snapshot after the wait.
+            state = await self._load_task_retry_key_row(cur, key)
+            now = await self._database_now(cur)
+            updated = checked_dispatch_event(
+                fence,
+                current,
+                state,
+                event_now=self._clock() if self._clock_is_injected else now,
+                lease_now=now,
+            )
+            await self._persist_event_expiry(cur, state, updated)
+            return current, updated
+
+        return await self._run_owned_mutation(operation)
+
     async def refresh_task_retry_key(self, retry_key: str) -> TaskRetryKeyState | None:
         retry_key = await unscoped_task_retry_key(retry_key)
         await self._ensure_ready()
         async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            # Read the winner after the key lock, even under a stronger session default.
+            await cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             await self._lock_verified_work_identity(cur, "retry-key", retry_key)
             state = await self._load_task_retry_key_row(cur, retry_key)
             if state is None:
                 return None
             updated = expire_task_retry_key(state, now=await self._verified_evidence_now(cur))
-            if updated is not state:
-                await cur.execute(
-                    "UPDATE cayu_task_retry_keys SET state_json = %s WHERE retry_key = %s",
-                    (updated.model_dump_json(), retry_key),
-                )
+            await self._persist_event_expiry(cur, state, updated)
             await conn.commit()
             return updated
+
+    async def _persist_event_expiry(
+        self, cur: Any, state: TaskRetryKeyState | None, updated: TaskRetryKeyState
+    ) -> None:
+        if updated is not state:
+            await cur.execute(
+                "UPDATE cayu_task_retry_keys SET state_json = %s WHERE retry_key = %s",
+                (updated.model_dump_json(), updated.retry_key),
+            )
 
     async def expired_task_event_ids(self, *, limit: int = 100) -> list[str]:
         await unscoped_task_retry_key("maintenance")
@@ -3149,11 +3205,18 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
             )
 
     async def terminalize_task(self, request: TaskTerminalizationRequest) -> Task:
+        return await self._terminalize_task(request, deferred=False)
+
+    async def _terminalize_task(
+        self, request: TaskTerminalizationRequest, *, deferred: bool
+    ) -> Task:
         request, request_sha256 = prepare_task_terminalization(request)
         await self._ensure_ready()
         async with PostgresTimingScope(self._pool.connection()) as conn:
             try:
                 async with conn.cursor() as cur:
+                    if deferred:
+                        await cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                     task = await self._load_task_locked(cur, request.task_id)
 
                     await cur.execute(
@@ -3200,7 +3263,17 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                         raise TaskTerminalizationConflict(
                             "Task is terminal without the matching terminalization receipt."
                         )
+                    if deferred:
+                        blocked = await self._locked_local_execution_blocked(cur, task)
                     now = await self._database_now(cur)
+                    if deferred:
+                        recovery = deferred_recovery(task, request, blocked=blocked, now=now)
+                        if recovery is not None:
+                            if recovery is not task:
+                                await self._update_task_snapshot(cur, recovery)
+                                await self._record_task_transition(cur, task, recovery)
+                            await conn.commit()
+                            return recovery
                     _ensure_task_terminalization_lease_authority(task, request, now=now)
                     fenced_handoff_id = (
                         request.handoff_id
@@ -4095,6 +4168,11 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         self,
         request: TaskCancellationReconciliationRequest,
     ) -> TaskCancellationReconciliationResult:
+        return await self._reconcile_task_cancellation(request, observed=None)
+
+    async def _reconcile_task_cancellation(
+        self, request: TaskCancellationReconciliationRequest, *, observed: Task | None
+    ) -> TaskCancellationReconciliationResult:
         request, request_sha256 = prepare_task_cancellation_reconciliation(request)
         from cayu.storage._postgres_task_graphs import lock_task_graphs
 
@@ -4102,6 +4180,8 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         async with PostgresTimingScope(self._pool.connection()) as conn:
             try:
                 async with conn.cursor() as cur:
+                    if observed is not None:
+                        await cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                     await lock_task_graphs(cur, (request.task_id,))
                     await cur.execute(
                         f"SELECT {pg_support.TASK_COLUMNS} FROM cayu_tasks "
@@ -4195,10 +4275,16 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                         await conn.commit()
                         raise _rejected_task_cancellation_reconciliation(rejection)
 
+                    blocked = False
+                    if observed is not None:
+                        blocked = await self._locked_local_execution_blocked(cur, task)
+                        now = await self._database_now(cur)
                     result = _reconciled_task_cancellation(
                         task,
                         request,
                         request_sha256=request_sha256,
+                        observed=observed,
+                        blocked=blocked,
                         committed_at=now,
                     )
                     settled = result.task
@@ -5878,6 +5964,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         await self._ensure_ready()
         async with PostgresTimingScope(self._pool.connection()) as conn:
             async with conn.cursor() as cur:
+                await cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 task = await self._load_task_locked(cur, request.task_id)
                 await cur.execute(
                     "SELECT 1 FROM cayu_work_attempt_admissions WHERE task_id = %s LIMIT 1",
@@ -5886,7 +5973,11 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                 if await cur.fetchone() is not None:
                     raise WorkAttemptExecutionClaimLost("Admitted work attempts cannot restart.")
                 updated = _abandoned_restarted_task(
-                    task, request, now=await self._database_now(cur)
+                    task,
+                    request,
+                    blocked=_deferrable_root(task)
+                    and await self._locked_local_execution_blocked(cur, task),
+                    now=await self._database_now(cur),
                 )
                 if updated is not task:
                     await self._update_task_snapshot(cur, updated)
@@ -5901,6 +5992,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         *,
         lease_expires_at: datetime | None = None,
         claim_generation: int | None = None,
+        defer_seconds: float | None = None,
     ) -> Task:
         task_id = require_clean_nonblank(task_id, "task_id")
         worker_id = require_clean_nonblank(worker_id, "worker_id")
@@ -5914,8 +6006,28 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         await self._ensure_ready()
         async with PostgresTimingScope(self._pool.connection()) as conn:
             async with conn.cursor() as cur:
+                if defer_seconds is not None:
+                    # Reads after waiting for attempt and event locks need fresh snapshots.
+                    await cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 task = await self._load_task_locked(cur, task_id)
+                available_at = event_now = event = None
+                fenced = False
+                if defer_seconds is not None:
+                    fenced = await self._locked_local_execution_blocked(cur, task)
+                    key = task.invocation.event_retry_key
+                    if key is not None:
+                        await self._lock_verified_work_identity(cur, "retry-key", key)
+                        event = await self._load_task_retry_key_row(cur, key)
+                # Sample both clocks after the task, attempt and event lock waits.
                 now = await self._database_now(cur)
+                if fenced:
+                    refuse_fenced_deferral(
+                        task,
+                        worker_id,
+                        claim_generation,
+                        self._clock() if self._clock_is_injected else now,
+                        event,
+                    )
                 _ensure_owned_active_task_lease(task, worker_id, now=now)
                 expected_lease = released_claim_lease(
                     task,
@@ -5933,6 +6045,15 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     raise WorkAttemptExecutionClaimLost(
                         "Admitted work attempts release ownership through proposal publication."
                     )
+                if defer_seconds is not None:
+                    event_now = self._clock() if self._clock_is_injected else now
+                    available_at = deferred_availability(
+                        task,
+                        claim_generation=claim_generation,
+                        delay_seconds=defer_seconds,
+                        now=event_now,
+                        event=event,
+                    )
                 await cur.execute(
                     f"""
                     UPDATE cayu_tasks
@@ -5941,6 +6062,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                         lease_expires_at = NULL,
                         claim_generation = claim_generation + 1,
                         started_at = NULL,
+                        available_at = COALESCE(%s, available_at),
                         updated_at = %s
                     WHERE id = %s AND worker_id = %s AND status = %s
                       AND session_id IS NULL
@@ -5951,6 +6073,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     """,
                     (
                         str(TaskStatus.PENDING),
+                        available_at,
                         now,
                         task_id,
                         worker_id,
@@ -5971,7 +6094,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     )
                 assert row is not None
                 updated = pg_support.task_from_row(row)
-                await self._record_task_transition(cur, task, updated)
+                await self._record_task_transition(cur, task, updated, event_now=event_now)
             await conn.commit()
             return updated.model_copy(deep=True)
 
@@ -6189,10 +6312,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                         assert now is not None
                         if task.started_at is not None:
                             # The lost holder no longer owns the claim it may still drain.
-                            updated = _expired_dispatched_task_cancellation(
-                                task,
-                                updated_at=now,
-                            ).model_copy(update={"claim_generation": task.claim_generation + 1})
+                            updated = _reclaim_dispatched_task(task, updated_at=now)
                         else:
                             updated = task.model_copy(
                                 update={

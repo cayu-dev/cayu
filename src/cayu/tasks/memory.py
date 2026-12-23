@@ -95,7 +95,9 @@ from cayu.runtime.work_attempt_lifecycle import (
 )
 from cayu.sessions.invocation import SessionInvocationBinding
 from cayu.tasks._cancellation import (
+    _deferrable_root,
     _expired_dispatched_task_cancellation,
+    _reclaim_dispatched_task,
     _reconciled_task_cancellation,
     _reconciled_task_retry_cancellation,
     _task_cancellation_requested_task,
@@ -110,6 +112,14 @@ from cayu.tasks._claim_fence import (
     fenced_claim_lease,
     released_claim_lease,
     validate_claim_generation,
+)
+from cayu.tasks._deferral import (
+    checked_dispatch_event,
+    deferred_availability,
+    deferred_recovery,
+    dispatch_event_key,
+    refuse_fenced_deferral,
+    require_dispatch_claim,
 )
 from cayu.tasks._failure_scrub import (
     TaskFailureScrub,
@@ -2437,6 +2447,21 @@ class InMemoryTaskStore(TaskStore):
                 None if deadline is None else max(0.0, (deadline - self._clock()).total_seconds())
             )
 
+    async def check_claimed_task_event(self, opened: Task) -> tuple[Task, TaskRetryKeyState]:
+        key = await dispatch_event_key(opened)
+        async with self._lock:
+            current = self._require_task(opened.id)
+            fence = require_dispatch_claim(opened, current)
+            updated = checked_dispatch_event(
+                fence,
+                current,
+                self._task_retry_keys.get(key),
+                event_now=self._clock(),
+                lease_now=self._ownership_clock(),
+            )
+            self._task_retry_keys[key] = updated
+            return current.model_copy(deep=True), updated.model_copy(deep=True)
+
     async def refresh_task_retry_key(self, retry_key: str) -> TaskRetryKeyState | None:
         retry_key = await _unscoped_task_retry_key(retry_key)
         async with self._lock:
@@ -3428,6 +3453,11 @@ class InMemoryTaskStore(TaskStore):
             )
 
     async def terminalize_task(self, request: TaskTerminalizationRequest) -> Task:
+        return await self._terminalize_task(request, deferred=False)
+
+    async def _terminalize_task(
+        self, request: TaskTerminalizationRequest, *, deferred: bool
+    ) -> Task:
         request, request_sha256 = prepare_task_terminalization(request)
         receipt_key = (request.task_id, request.idempotency_key)
         async with self._lock:
@@ -3459,6 +3489,17 @@ class InMemoryTaskStore(TaskStore):
                     "Task is terminal without the matching terminalization receipt."
                 )
             committed_at = self._ownership_clock()
+            if deferred:
+                recovery = deferred_recovery(
+                    task,
+                    request,
+                    blocked=self._task_has_unsettled_local_execution_attempt(task.id),
+                    now=committed_at,
+                )
+                if recovery is not None:
+                    if recovery is not task:
+                        self._store_task(recovery)
+                    return recovery.model_copy(deep=True)
             _ensure_task_terminalization_lease_authority(
                 task,
                 request,
@@ -3920,6 +3961,11 @@ class InMemoryTaskStore(TaskStore):
         self,
         request: TaskCancellationReconciliationRequest,
     ) -> TaskCancellationReconciliationResult:
+        return await self._reconcile_task_cancellation(request, observed=None)
+
+    async def _reconcile_task_cancellation(
+        self, request: TaskCancellationReconciliationRequest, *, observed: Task | None
+    ) -> TaskCancellationReconciliationResult:
         request, request_sha256 = prepare_task_cancellation_reconciliation(request)
         receipt_key = (request.task_id, request.cancellation_idempotency_key)
         rejection_key = (request.task_id, request.reconciliation_idempotency_key)
@@ -3968,6 +4014,9 @@ class InMemoryTaskStore(TaskStore):
                 task,
                 request,
                 request_sha256=request_sha256,
+                observed=observed,
+                blocked=observed is not None
+                and self._task_has_unsettled_local_execution_attempt(task.id),
                 committed_at=now,
             )
             self._store_task(
@@ -4671,7 +4720,13 @@ class InMemoryTaskStore(TaskStore):
             task = self._require_task(request.task_id)
             if request.task_id in self._latest_admission_id_by_task:
                 raise WorkAttemptExecutionClaimLost("Admitted work attempts cannot restart.")
-            updated = _abandoned_restarted_task(task, request, now=self._ownership_clock())
+            updated = _abandoned_restarted_task(
+                task,
+                request,
+                blocked=_deferrable_root(task)
+                and self._task_has_unsettled_local_execution_attempt(task.id),
+                now=self._ownership_clock(),
+            )
             if updated is not task:
                 self._store_task(updated)
             return updated.model_copy(deep=True)
@@ -4683,13 +4738,25 @@ class InMemoryTaskStore(TaskStore):
         *,
         lease_expires_at: datetime | None = None,
         claim_generation: int | None = None,
+        defer_seconds: float | None = None,
     ) -> Task:
         task_id = require_clean_nonblank(task_id, "task_id")
         worker_id = require_clean_nonblank(worker_id, "worker_id")
         claim_generation = validate_claim_generation(claim_generation)
         async with self._lock:
             now = self._ownership_clock()
-            task = self._require_owned_leased_task(task_id, worker_id, now=now)
+            task = self._require_task(task_id)
+            if defer_seconds is not None and self._task_has_unsettled_local_execution_attempt(
+                task_id
+            ):
+                refuse_fenced_deferral(
+                    task,
+                    worker_id,
+                    claim_generation,
+                    self._clock(),
+                    self._task_retry_keys.get(task.invocation.event_retry_key or ""),
+                )
+            _ensure_owned_active_task_lease(task, worker_id, now=now)
             released_claim_lease(
                 task,
                 worker_id,
@@ -4713,6 +4780,17 @@ class InMemoryTaskStore(TaskStore):
                 raise TaskTerminalizationConflict(
                     "Task cancellation is still draining under its current owner."
                 )
+            available_at = task.available_at
+            event_now = None
+            if defer_seconds is not None:
+                event_now = self._clock()
+                available_at = deferred_availability(
+                    task,
+                    claim_generation=claim_generation,
+                    delay_seconds=defer_seconds,
+                    now=event_now,
+                    event=self._task_retry_keys.get(task.invocation.event_retry_key or ""),
+                )
             updated = task.model_copy(
                 update={
                     "status": TaskStatus.PENDING,
@@ -4720,10 +4798,14 @@ class InMemoryTaskStore(TaskStore):
                     "lease_expires_at": None,
                     "claim_generation": task.claim_generation + 1,
                     "started_at": None,
+                    "available_at": available_at,
                     "updated_at": now,
                 }
             )
-            self._store_task(updated)
+            if event_now is None:
+                self._store_task(updated)
+            else:
+                self._store_task(updated, event_now=event_now)
             return updated.model_copy(deep=True)
 
     async def release_attached_task_worker(
@@ -4805,14 +4887,7 @@ class InMemoryTaskStore(TaskStore):
             reclaimed: list[Task] = []
             for task in expired[:max_reclaims]:
                 if task.started_at is not None:
-                    requested = _expired_dispatched_task_cancellation(
-                        task,
-                        updated_at=now,
-                    )
-                    # The lost holder no longer owns the claim it may still drain.
-                    self._store_task(
-                        requested.model_copy(update={"claim_generation": task.claim_generation + 1})
-                    )
+                    self._store_task(_reclaim_dispatched_task(task, updated_at=now))
                     continue
                 updated = task.model_copy(
                     update={
@@ -4934,6 +5009,15 @@ class InMemoryTaskStore(TaskStore):
         async with self._lock:
             record = self._local_execution_attempts.get(attempt_id)
             return None if record is None else record.model_copy(deep=True)
+
+    async def _local_execution_blocked_task_ids(self, task_ids: Sequence[str]) -> frozenset[str]:
+        wanted = frozenset(task_ids)
+        async with self._lock:
+            return frozenset(
+                record.authority.task_id
+                for record in self._local_execution_attempts.values()
+                if record.authority.task_id in wanted and not record.retry_admissible
+            )
 
     async def list_unsettled_local_execution_attempts(
         self,
@@ -5476,6 +5560,7 @@ class InMemoryTaskStore(TaskStore):
         *,
         schedule_operation_id: str | None = None,
         settled_execution: Task | None = None,
+        event_now: datetime | None = None,
     ) -> None:
         from cayu.tasks._memory_graphs import store_graph_task
 
@@ -5486,13 +5571,20 @@ class InMemoryTaskStore(TaskStore):
             settled_execution=settled_execution,
         ):
             return
-        self._store_task_without_graph(task, schedule_operation_id=schedule_operation_id)
+        self._store_task_without_graph(
+            task, schedule_operation_id=schedule_operation_id, event_now=event_now
+        )
 
     def _store_task_without_graph(
-        self, task: Task, *, schedule_operation_id: str | None = None
+        self,
+        task: Task,
+        *,
+        schedule_operation_id: str | None = None,
+        event_now: datetime | None = None,
     ) -> None:
         self._publish_prepared_task_write(
-            self._prepare_task_write(task, schedule_operation_id=schedule_operation_id)
+            self._prepare_task_write(task, schedule_operation_id=schedule_operation_id),
+            event_now=event_now,
         )
 
     def _prepare_task_write(

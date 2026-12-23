@@ -505,9 +505,22 @@ async def unscoped_task_retry_key(retry_key: str) -> str:
     return retry_key
 
 
+def _closed_task_event_error(task: Any, state: TaskRetryKeyState) -> dict[str, Any]:
+    from cayu.tasks._event_budget_warnings import with_event_budget_expiry
+
+    if state.status is TaskRetryKeyStatus.SUCCEEDED:
+        reason = "event_completed"
+    else:
+        assert state.given_up_reason is not None
+        reason = "event_" + state.given_up_reason.value
+    error: dict[str, Any] = {"code": reason, "retry_key": state.retry_key}
+    if reason == "event_elapsed_exhausted":
+        with_event_budget_expiry(error, task, state)
+    return error
+
+
 async def enforce_task_event_deadline(task_store: Any, task: Any) -> Any:
     """Request owned cancellation; terminal task evidence still requires cleanup."""
-    from cayu.tasks._event_budget_warnings import with_event_budget_expiry
     from cayu.tasks.cancellation import (
         _task_cancellation_requested,
         _task_retry_cancellation_requested,
@@ -526,14 +539,8 @@ async def enforce_task_event_deadline(task_store: Any, task: Any) -> Any:
         raise RuntimeError("Task event association has no durable budget record.")
     if state.status is TaskRetryKeyStatus.ACTIVE:
         return task
-    reason = (
-        "event_completed"
-        if state.status is TaskRetryKeyStatus.SUCCEEDED
-        else ("event_" + state.given_up_reason.value)
-    )
-    error: dict[str, Any] = {"code": reason, "retry_key": state.retry_key}
-    if reason == "event_elapsed_exhausted":
-        with_event_budget_expiry(error, task, state)
+    error = _closed_task_event_error(task, state)
+    reason = error["code"]
     logging.getLogger(__name__).warning(
         "Event execution budget closed; requesting cancellation (%s).%s",
         reason,

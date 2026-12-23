@@ -106,7 +106,9 @@ from cayu.storage._task_worker_stop_schema import TASK_WORKER_STOP_REVISION
 from cayu.storage.targets import require_sqlite_store_allowed
 from cayu.tasks import _verified_work_policy as verified_work_support
 from cayu.tasks._cancellation import (
+    _deferrable_root,
     _expired_dispatched_task_cancellation,
+    _reclaim_dispatched_task,
     _reconciled_task_cancellation,
     _reconciled_task_retry_cancellation,
     _task_cancellation_requested_task,
@@ -121,6 +123,14 @@ from cayu.tasks._claim_fence import (
     fenced_claim_lease,
     released_claim_lease,
     validate_claim_generation,
+)
+from cayu.tasks._deferral import (
+    checked_dispatch_event,
+    deferred_availability,
+    deferred_recovery,
+    dispatch_event_key,
+    refuse_fenced_deferral,
+    require_dispatch_claim,
 )
 from cayu.tasks._failure_scrub import (
     TaskFailureScrub,
@@ -894,6 +904,15 @@ class SQLiteTaskStore(TaskStore):
         async with self._lock:
             record = self._load_local_execution_attempt_unlocked(attempt_id)
             return None if record is None else record.model_copy(deep=True)
+
+    async def _local_execution_blocked_task_ids(self, task_ids: Sequence[str]) -> frozenset[str]:
+        async with self._lock:
+            rows = self._connection.execute(
+                "SELECT DISTINCT task_id FROM cayu_local_execution_attempts "
+                "WHERE retry_admissible = 0 AND task_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(task_ids)),),
+            ).fetchall()
+            return frozenset(row[0] for row in rows)
 
     async def list_unsettled_local_execution_attempts(
         self,
@@ -3887,6 +3906,23 @@ class SQLiteTaskStore(TaskStore):
                 None if deadline is None else max(0.0, (deadline - self._clock()).total_seconds())
             )
 
+    async def check_claimed_task_event(self, opened: Task) -> tuple[Task, TaskRetryKeyState]:
+        key = await dispatch_event_key(opened)
+        async with self._lock:
+            with self._verified_transaction_unlocked():
+                current = self._require_task_unlocked(opened.id)
+                fence = require_dispatch_claim(opened, current)
+                state = self._load_task_retry_key_unlocked(key)
+                updated = checked_dispatch_event(
+                    fence,
+                    current,
+                    state,
+                    event_now=self._clock(),
+                    lease_now=self._ownership_clock(),
+                )
+                self._persist_event_expiry_unlocked(state, updated)
+                return current, updated
+
     async def refresh_task_retry_key(self, retry_key: str) -> TaskRetryKeyState | None:
         retry_key = await unscoped_task_retry_key(retry_key)
         async with self._lock:
@@ -3895,12 +3931,17 @@ class SQLiteTaskStore(TaskStore):
                 if state is None:
                     return None
                 updated = expire_task_retry_key(state, now=self._clock())
-                if updated is not state:
-                    self._connection.execute(
-                        "UPDATE cayu_task_retry_keys SET state_json = ? WHERE retry_key = ?",
-                        (updated.model_dump_json(), retry_key),
-                    )
+                self._persist_event_expiry_unlocked(state, updated)
                 return updated
+
+    def _persist_event_expiry_unlocked(
+        self, state: TaskRetryKeyState | None, updated: TaskRetryKeyState
+    ) -> None:
+        if updated is not state:
+            self._connection.execute(
+                "UPDATE cayu_task_retry_keys SET state_json = ? WHERE retry_key = ?",
+                (updated.model_dump_json(), updated.retry_key),
+            )
 
     async def expired_task_event_ids(self, *, limit: int = 100) -> list[str]:
         await unscoped_task_retry_key("maintenance")
@@ -5463,7 +5504,22 @@ class SQLiteTaskStore(TaskStore):
                 claim_generation=managed.claim_generation,
             )
 
+    def _local_execution_fences_deferral(self, task_id: str) -> bool:
+        return (
+            self._connection.execute(
+                "SELECT 1 FROM cayu_local_execution_attempts "
+                "WHERE task_id = ? AND retry_admissible = 0 LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            is not None
+        )
+
     async def terminalize_task(self, request: TaskTerminalizationRequest) -> Task:
+        return await self._terminalize_task(request, deferred=False)
+
+    async def _terminalize_task(
+        self, request: TaskTerminalizationRequest, *, deferred: bool
+    ) -> Task:
         request, request_sha256 = prepare_task_terminalization(request)
         async with self._lock:
             try:
@@ -5508,6 +5564,19 @@ class SQLiteTaskStore(TaskStore):
                         "Task is terminal without the matching terminalization receipt."
                     )
                 now = self._ownership_clock()
+                if deferred:
+                    recovery = deferred_recovery(
+                        task,
+                        request,
+                        blocked=self._local_execution_fences_deferral(task.id),
+                        now=now,
+                    )
+                    if recovery is not None:
+                        if recovery is not task:
+                            self._update_task_snapshot_unlocked(recovery)
+                            self._record_task_transition_unlocked(task, recovery)
+                        self._connection.commit()
+                        return recovery
                 _ensure_task_terminalization_lease_authority(task, request, now=now)
                 fenced_handoff_id = (
                     request.handoff_id
@@ -6230,6 +6299,11 @@ class SQLiteTaskStore(TaskStore):
         self,
         request: TaskCancellationReconciliationRequest,
     ) -> TaskCancellationReconciliationResult:
+        return await self._reconcile_task_cancellation(request, observed=None)
+
+    async def _reconcile_task_cancellation(
+        self, request: TaskCancellationReconciliationRequest, *, observed: Task | None
+    ) -> TaskCancellationReconciliationResult:
         request, request_sha256 = prepare_task_cancellation_reconciliation(request)
         async with self._lock:
             try:
@@ -6318,6 +6392,8 @@ class SQLiteTaskStore(TaskStore):
                     task,
                     request,
                     request_sha256=request_sha256,
+                    observed=observed,
+                    blocked=observed is not None and self._local_execution_fences_deferral(task.id),
                     committed_at=now,
                 )
                 settled = result.task
@@ -7612,7 +7688,13 @@ class SQLiteTaskStore(TaskStore):
                 self._raise_if_governed_work_attempt_admission(
                     request.task_id, "Admitted work attempts cannot restart."
                 )
-                updated = _abandoned_restarted_task(task, request, now=self._ownership_clock())
+                updated = _abandoned_restarted_task(
+                    task,
+                    request,
+                    blocked=_deferrable_root(task)
+                    and self._local_execution_fences_deferral(task.id),
+                    now=self._ownership_clock(),
+                )
                 if updated is not task:
                     self._update_task_snapshot_unlocked(updated)
                     self._record_task_transition_unlocked(task, updated)
@@ -7625,6 +7707,7 @@ class SQLiteTaskStore(TaskStore):
         *,
         lease_expires_at: datetime | None = None,
         claim_generation: int | None = None,
+        defer_seconds: float | None = None,
     ) -> Task:
         task_id = require_clean_nonblank(task_id, "task_id")
         worker_id = require_clean_nonblank(worker_id, "worker_id")
@@ -7633,6 +7716,15 @@ class SQLiteTaskStore(TaskStore):
             with self._verified_transaction_unlocked():
                 now = self._ownership_clock()
                 task = self._require_task_unlocked(task_id)
+                event = None
+                if defer_seconds is not None:
+                    key = task.invocation.event_retry_key
+                    if key is not None:
+                        event = self._load_task_retry_key_unlocked(key)
+                    if self._local_execution_fences_deferral(task_id):
+                        refuse_fenced_deferral(
+                            task, worker_id, claim_generation, self._clock(), event
+                        )
                 _ensure_owned_active_task_lease(task, worker_id, now=now)
                 expected_lease = released_claim_lease(
                     task,
@@ -7652,6 +7744,16 @@ class SQLiteTaskStore(TaskStore):
                     raise WorkAttemptExecutionClaimLost(
                         "Admitted work attempts release ownership through proposal publication."
                     )
+                available_at = event_now = None
+                if defer_seconds is not None:
+                    event_now = self._clock()
+                    available_at = deferred_availability(
+                        task,
+                        claim_generation=claim_generation,
+                        delay_seconds=defer_seconds,
+                        now=event_now,
+                        event=event,
+                    )
                 cursor = self._connection.execute(
                     """
                     UPDATE cayu_tasks
@@ -7660,6 +7762,7 @@ class SQLiteTaskStore(TaskStore):
                         lease_expires_at = NULL,
                         claim_generation = claim_generation + 1,
                         started_at = NULL,
+                        available_at = COALESCE(?, available_at),
                         updated_at = ?
                     WHERE id = ? AND worker_id = ? AND status = ?
                       AND session_id IS NULL
@@ -7672,6 +7775,7 @@ class SQLiteTaskStore(TaskStore):
                     """,
                     (
                         str(TaskStatus.PENDING),
+                        sqlite_records.format_optional_datetime(available_at),
                         sqlite_records.format_datetime(now),
                         task_id,
                         worker_id,
@@ -7690,7 +7794,7 @@ class SQLiteTaskStore(TaskStore):
                     )
                     self._raise_task_release_error(task_id, worker_id, now=now)
                 updated = self._require_task_unlocked(task_id)
-                self._record_task_transition_unlocked(task, updated)
+                self._record_task_transition_unlocked(task, updated, event_now=event_now)
                 return updated.model_copy(deep=True)
 
     async def release_attached_task_worker(
@@ -7826,10 +7930,7 @@ class SQLiteTaskStore(TaskStore):
                     task = self._require_task_unlocked(task_id)
                     if task.started_at is not None:
                         # The lost holder no longer owns the claim it may still drain.
-                        requested = _expired_dispatched_task_cancellation(
-                            task,
-                            updated_at=now,
-                        ).model_copy(update={"claim_generation": task.claim_generation + 1})
+                        requested = _reclaim_dispatched_task(task, updated_at=now)
                         self._update_task_snapshot_unlocked(requested)
                         self._record_task_transition_unlocked(task, requested)
                         continue

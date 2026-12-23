@@ -163,6 +163,18 @@ isn't stuck, so there is no need to cancel it and queue its work again. A worker
 declaration in the task store when it starts, so the answer is right while no worker runs;
 the record settles nothing itself.
 
+Even when Cloud recorded the worker's exit, a local command may have changed an
+external system. If its outcome is unknown and blocks recovery, the report says
+`person`. Without a cancellation request, reclamation can proceed if a pending
+attempt gets a receipt that permits retry. A terminal unknown receipt is immutable.
+
+To cancel, verify the old worker and command can no longer act and check external
+effects. If no request exists, call `request_claimed_task_cancellation` with the
+observed `worker_id`, `claim_generation` and an explicit reason such as
+`error={"code": "operator"}`. Stop if the claim changes. For the same claim, call
+`reconcile_abandoned_task_cancellation` with `validator_id`, `validator_version`
+and `evidence_id` identifying the check and its evidence.
+
 A restarted task goes back to `pending` with the same id and input,
 `restart_count` one higher, a `TaskRestartRecord` (reason `WORKER_LOST`)
 appended to `task.restart_history`, and `status_payload["restart"]` naming the

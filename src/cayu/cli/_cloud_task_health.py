@@ -29,7 +29,7 @@ def fenced_tasks_warning(service: Mapping[str, Any], application: str = "AGENT")
         "pause stops the worker during a task. No worker runs them again until they are settled, "
         "which may happen by itself. "
         f"`cayu task fenced --application {application}` says how and when for each: from Cayu "
-        "Cloud's record that its worker's run stopped (`--settle` does those now), by the "
+        "Cloud's record that its worker's run stopped (`--settle` handles eligible tasks), by the "
         "Agent's own worker when it declares it is the only one "
         "(`--reconcile-abandoned-after-seconds`), or by a person, for whom "
         "`cayu inspect --fenced-tasks` gives the step."

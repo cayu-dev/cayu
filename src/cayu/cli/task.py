@@ -399,7 +399,7 @@ def add_task_parser(subparsers: Any) -> None:
         description=(
             "List the tasks still claimed after their worker stopped renewing its lease, "
             "with whether Cayu Cloud recorded that the worker's run stopped. With --settle, "
-            "settle the ones it did: restartable tasks are requeued, the rest cancelled. "
+            "restart or cancel eligible tasks. Unresolved local execution can block both. "
             "Settling needs the Agent's own view of Cloud's worker exit record, so use it "
             "with --application. Only tasks whose worker id came from cloud_worker_id match."
         ),
@@ -407,8 +407,8 @@ def add_task_parser(subparsers: Any) -> None:
     fenced_parser.add_argument(
         "--settle",
         action="store_true",
-        help="Settle the fenced tasks whose worker run Cayu Cloud recorded as stopped, and say "
-        "how the others will be settled.",
+        help="Settle eligible tasks whose worker run Cayu Cloud recorded as stopped, and "
+        "report which tasks still need attention.",
     )
     add_read_target_options(fenced_parser)
     add_output_options(fenced_parser, formats=("table", "json"), default="table")
@@ -838,11 +838,12 @@ def _fenced_next_steps(report: dict[str, Any], *, settle: bool) -> list[str]:
         # A server that predates the field can't say either.
         unknown = report.get("single_workers", "unknown") == "unknown"
         lines.append(
-            f"{_tasks(count)} waiting for a person: `cayu inspect --fenced-tasks` gives the step "
-            "for each, and `cayu guide lost-worker` the ways to have the next ones settled."
+            f"{_tasks(count)} waiting for a person. Check any local execution and its external "
+            "effects before reconciliation. `cayu inspect --fenced-tasks` gives the step for "
+            "each. See `cayu guide lost-worker` for recovery options."
             + (
                 " The Agent can't say whether a worker declares it is the only one "
-                "(`reconcile_abandoned_after_s`); one that does settles them itself."
+                "(`reconcile_abandoned_after_s`)."
                 if unknown
                 else ""
             )
