@@ -155,6 +155,12 @@ class ToolInvocationResources:
         self._clock = clock
         self._detached_secret_resolutions: set[asyncio.Task[Any]] = set()
 
+    async def _session_store_identity(self) -> str | None:
+        try:
+            return await self._session_store.read_store_identity()
+        except NotImplementedError:
+            return None
+
     def detached_environment_work(self) -> set[asyncio.Future[Any]]:
         return set(self._detached_secret_resolutions)
 
@@ -299,6 +305,7 @@ class ToolInvocationResources:
             metadata=ctx_metadata,
         )
         tool_context._bind_runtime_clock(self._clock)
+        tool_context._bind_runtime_session_store_identity(self._session_store_identity)
         agent_names = declared_agent_runs(registered_tool.tool)
         if agent_names:
             tool_context._bind_runtime_agents(

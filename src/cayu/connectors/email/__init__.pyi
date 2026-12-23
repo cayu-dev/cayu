@@ -5,3 +5,6 @@ from cayu.connectors.email.client import EmailAttachment as EmailAttachment
 from cayu.connectors.email.client import EmailClient as EmailClient
 from cayu.connectors.email.client import EmailContent as EmailContent
 from cayu.connectors.email.client import EmailError as EmailError
+from cayu.connectors.email.toolkit import approval_policy as approval_policy
+from cayu.connectors.email.toolkit import review_fields as review_fields
+from cayu.connectors.email.toolkit import tools as tools

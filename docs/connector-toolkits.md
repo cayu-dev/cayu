@@ -39,6 +39,8 @@ connectors and the scopes the chosen tools need
 | `snowflake` | `snowflake` | none (the role decides); `write_slot` is declared for `snowflake_execute` |
 | `github` | `github-app` | `metadata:read` and each tool's permissions (`github_read_pull` also `contents:read` and `actions:read`, `github_list_pulls` also `actions:read`); the write tools' on `write_slot` |
 
+The email toolkit, for the Agent's own address, has [a page of its own](agent-email.md).
+
 When tools of several toolkits share a slot, the declaration takes their scopes together, the
 connectors they all accept and the description of the first tool registered with it, unless
 `require_connection` gives one. Toolkits whose connectors share none can't share a slot.

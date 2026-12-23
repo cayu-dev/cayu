@@ -1,4 +1,4 @@
-"""An Agent's own email address from code, through an application's ``email`` connection slot.
+"""An Agent's own email address from code and as tools, through an application's ``email`` connection slot.
 
 ``EmailClient(client=None, slot="email")`` sends mail as the Agent's address and takes, lists and
 reads the mail it received, each call raising ``EmailError`` with the refusal's code. A ``send``
@@ -6,6 +6,10 @@ names a ``key`` that makes it the same send however often it is repeated, and ``
 one up. The hosting service keeps the address, the mail and the list of allowed senders, and the
 application holds no mail credential: it needs a Cayu Cloud that serves agent email.
 ``cayu.connectors.email.testing.FakeEmail`` answers a test's calls from memory and sends nothing.
+``tools(client=None, slot="email")`` answers ``email_take_mail``, ``email_list_mail`` and
+``email_read_mail``; with ``include_writes=True`` also ``email_send`` and
+``email_propose_sender``. ``approval_policy(inner)`` asks for approval before each send;
+``review_fields()`` shows the approver all of it. See ``docs/agent-email.md``.
 """
 
 from typing import Any as _Any

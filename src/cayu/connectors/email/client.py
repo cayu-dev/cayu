@@ -44,8 +44,8 @@ class EmailError(Exception):
     ``ambiguous`` is true only for a send whose answer was lost: it may have been sent. Send it
     again with the same ``key`` and the same message, which is safe however often. A refusal means
     only that the refused call sent nothing: an earlier call with the same key may have, as
-    ``send_key_reused`` says. So a refused or unanswered send is never a reason to send its message
-    under another key."""
+    ``send_key_reused`` says. So never send a message under another key after a call that sends it
+    went unanswered, also when a repeat of that call is then refused."""
 
     def __init__(
         self,

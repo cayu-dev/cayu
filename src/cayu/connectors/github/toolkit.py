@@ -430,7 +430,7 @@ def _fitting(build: Callable[[int], dict[str, Any]]) -> ToolResult:
     """The answer ``build(limit)`` makes with the longest text limit that fits."""
 
     for limit in _TEXT_LIMITS:
-        result = _common.answer_result(_storable(build(limit)))
+        result = _common.answer_result(_common.storable(build(limit)))
         if _common.answer_fits(result):
             return result
     raise _too_large()
@@ -439,24 +439,10 @@ def _fitting(build: Callable[[int], dict[str, Any]]) -> ToolResult:
 def _fitted(answer: dict[str, Any]) -> ToolResult:
     """``answer`` when it fits."""
 
-    result = _common.answer_result(_storable(answer))
+    result = _common.answer_result(_common.storable(answer))
     if _common.answer_fits(result):
         return result
     raise _too_large()
-
-
-def _storable(value: Any) -> Any:
-    """``value`` with every string a tool result can store: a NUL GitHub's text may hold is
-    written as ``\\x00``, and a lone surrogate as ``?``."""
-
-    if isinstance(value, str):
-        text = value.replace("\x00", "\\x00")
-        return text.encode("utf-8", "replace").decode("utf-8")
-    if isinstance(value, dict):
-        return {key: _storable(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_storable(item) for item in value]
-    return value
 
 
 def _too_large() -> _Failed:
@@ -823,7 +809,7 @@ class _ReadJobLog(_GitHubTool):
                 )
             ) from None
         shown = _CONTROL.sub(lambda found: f"\\x{ord(found[0]):02x}", _ANSI.sub("", log))
-        every = _storable(shown).splitlines()
+        every = _common.storable(shown).splitlines()
         tail = "\n".join(every[-lines:])
         truncated = len(every) > lines or len(tail) > _LOG_CHARACTERS
         tail = tail[-_LOG_CHARACTERS:]
@@ -959,7 +945,7 @@ class _ReadFile(_GitHubTool):
         return ctx.max_terminal_payload_bytes or terminal_payload_limit(self.RESULT_BYTES)
 
     def _within(self, ctx: ToolContext, answer: dict[str, Any]) -> ToolResult:
-        result = _common.answer_result(_storable(answer))
+        result = _common.answer_result(_common.storable(answer))
         if not tool_result_fits(result, self._bound(ctx)):
             raise _too_large()
         return result

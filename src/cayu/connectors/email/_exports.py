@@ -6,6 +6,9 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "EmailClient": ("cayu.connectors.email.client", "EmailClient"),
     "EmailContent": ("cayu.connectors.email.client", "EmailContent"),
     "EmailError": ("cayu.connectors.email.client", "EmailError"),
+    "approval_policy": ("cayu.connectors.email.toolkit", "approval_policy"),
+    "review_fields": ("cayu.connectors.email.toolkit", "review_fields"),
+    "tools": ("cayu.connectors.email.toolkit", "tools"),
 }
 
 PUBLIC_NAMES = sorted(EXPORTS)

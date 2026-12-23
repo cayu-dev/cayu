@@ -842,6 +842,11 @@
           "EmailClient",
           "EmailContent",
           "EmailError"
+        ],
+        "cayu.connectors.email.toolkit": [
+          "approval_policy",
+          "review_fields",
+          "tools"
         ]
       },
       "identities": {},
@@ -5785,6 +5790,17 @@
         "slack",
         "snowflake"
       ]
+    },
+    "cayu.connectors.email.testing": {
+      "defined_in": {
+        "cayu.connectors.email.testing": [
+          "Call",
+          "FakeEmail",
+          "SentEmail"
+        ]
+      },
+      "identities": {},
+      "present": []
     },
     "cayu.connectors.github.testing": {
       "defined_in": {

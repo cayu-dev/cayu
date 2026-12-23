@@ -1251,6 +1251,9 @@ class ToolContext(BaseModel):
     _runtime_knowledge_publication_scope: KnowledgePublicationScope | None = PrivateAttr(
         default=None
     )
+    _runtime_session_store_identity: Callable[[], Awaitable[str | None]] | None = PrivateAttr(
+        default=None
+    )
     #: An ``UnreportedKnowledgeReads`` the runtime binds for a call that has a store.
     _runtime_knowledge_reads: Any = PrivateAttr(default=None)
 
@@ -1322,6 +1325,25 @@ class ToolContext(BaseModel):
         """
 
         return datetime.now(UTC) if self._runtime_clock is None else self._runtime_clock()
+
+    def _bind_runtime_session_store_identity(
+        self, read: Callable[[], Awaitable[str | None]]
+    ) -> None:
+        if self._runtime_session_store_identity is not None:
+            raise RuntimeError("Runtime session store identity is already bound.")
+        self._runtime_session_store_identity = read
+
+    async def session_store_identity(self) -> str | None:
+        """The identity of the session store that holds ``session_id``
+        (``SessionStore.read_store_identity``), read when asked.
+
+        A session id is unique only in its store, so a tool that hands one to another system
+        to find the session again gives both. ``None`` for a store without an identity, and
+        outside the runtime.
+        """
+
+        read = self._runtime_session_store_identity
+        return None if read is None else await read()
 
     def _bind_runtime_inference(self, inference: InferenceInvoker) -> None:
         if self._runtime_inference is not None:

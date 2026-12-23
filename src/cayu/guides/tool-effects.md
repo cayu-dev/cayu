@@ -323,6 +323,16 @@ it couldn't read and why; the call stays unknown, and a later lookup or a
 receipt can settle it. When the runtime's wait itself runs out, the caller gets
 `ToolEffectReconciliationTimeout` and the lookup stops at its next Slack call.
 
+`email_send` from `cayu.connectors.email` carries one too. The email service
+records a send under its key, a digest of the call's idempotency key, before it
+hands the message over, so a lookup asks for that key alone and needs neither
+`arguments` nor `dispatched_at`. It answers `completed` when the service says
+the message was sent. A message in any other state, or none under the key,
+leaves the call unknown (`not_found`) and is `retryable`: a send still on its
+way can be recorded after the lookup. A receipt whose `structured` names the message's `id` is
+checked the same way, and is a `conflict` when that isn't the message under the
+key.
+
 `github_comment` from `cayu.connectors.github` carries one too. Each comment
 ends with a hidden marker (`call_marker`) holding a digest of the call's
 idempotency key. A lookup reads the comments of each repository the toolkit was

@@ -214,6 +214,19 @@ def answer_result(answer: Mapping[str, Any]) -> ToolResult:
     )
 
 
+def storable(value: Any) -> Any:
+    """``value`` with every string one a tool result can store: a NUL a connector's text may hold
+    is written as ``\\x00``, and a lone surrogate as ``?``."""
+
+    if isinstance(value, str):
+        return value.replace("\x00", "\\x00").encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, dict):
+        return {storable(name): storable(item) for name, item in value.items()}
+    if isinstance(value, list):
+        return [storable(item) for item in value]
+    return value
+
+
 def answer_fits(result: ToolResult) -> bool:
     """Whether the model's answer is within its budget and the whole result within the
     tool's declared terminal payload."""

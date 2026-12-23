@@ -137,6 +137,7 @@ authoritative only where a maintained guide points to the implementation or the
 - [Hosted-search source diagnostics](hosted-search-source-diagnostics.md)
 - [Responses output-index collision diagnostics](responses-output-index-investigation.md)
 - [Connector toolkits: Slack, Snowflake, SAP and GitHub](connector-toolkits.md)
+- [An Agent's own email](agent-email.md)
 - [AWS MicroVM checkpoint syscall support request](evidence/aws-lambda-microvm-kcmp-support-request.md)
 - [AWS credentials](aws-credentials.md)
 - [Glossary](glossary.md)
