@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
 from cayu._resource_access_errors import ResourceAccessDenied
-from cayu._task_wait import ConsumedCancellationScope
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
     canonical_durable_json_bytes,
@@ -33,7 +32,17 @@ from cayu.resource_access import (
     require_dispatch,
 )
 from cayu.runtime._checkpoint_store import load_runtime_session_checkpoint_snapshot
-from cayu.runtime._delegated_event_stream import _close_delegated_event_stream
+from cayu.runtime._continuation_deadline import require_settled_resume_deadline
+from cayu.runtime._delivery_outcome import (
+    _CompletedDeliveryProof,
+    _probe_original_interaction_completion,
+)
+from cayu.runtime._delivery_support import (
+    _DeliveryInstanceMismatch,
+    _drain_delivery,
+    _matches_delivery_source,
+    _require_sha256,
+)
 from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
     invocation_checkpoint_state_sha256,
@@ -74,16 +83,6 @@ class _SettledDeliveryProbeStatus(StrEnum):
     ADMITTED = "admitted"
     SUPERSEDED = "superseded"
     UNKNOWN = "unknown"
-
-
-def _require_sha256(value: object, name: str) -> str:
-    if (
-        type(value) is not str
-        or len(value) != 64
-        or any(c not in "0123456789abcdef" for c in value)
-    ):
-        raise ValueError(f"{name} must be a lowercase SHA-256 digest.")
-    return value
 
 
 def _validate_target(session_id: str, instance_id: str, epoch: object) -> None:
@@ -193,11 +192,12 @@ class _SettledDeliveryElection:
 
 @dataclass(frozen=True, slots=True)
 class _SettledDeliveryProbeResult:
-    """Read-only admission classification; never claims completion."""
+    """Read-only admission classification with optional original-turn completion proof."""
 
     status: _SettledDeliveryProbeStatus
     admitted_run_epoch: int | None = None
     interaction_id: str | None = None
+    completion: _CompletedDeliveryProof | None = None
 
 
 class _SettledDeliveryOwner(Protocol):
@@ -251,8 +251,6 @@ class _SettledDeliveryHandoff:
         if nonce is None:
             raise _SettledDeliveryUncertain("Elected delivery lacks an attempt nonce.")
         target = command.target_active_profile
-        expected_msg = [self.message.model_dump(mode="json")]
-        actual_msg = [m.model_dump(mode="json") for m in command.interaction_source_messages]
         if (
             (command.session_id, command.expected_session_instance_id, command.expected_run_epoch)
             != (self.pin.session_id, self.pin.session_instance_id, self.pin.expected_run_epoch)
@@ -261,7 +259,9 @@ class _SettledDeliveryHandoff:
             or command.interaction_started_event.interaction_id != self.interaction_id
             or (target.session_id, target.run_epoch, target.interaction_id)
             != (self.pin.session_id, self.pin.expected_run_epoch + 1, self.interaction_id)
-            or actual_msg != expected_msg
+            or not _matches_delivery_source(
+                self.app, self.pin.text, self.message, command.interaction_source_messages
+            )
         ):
             raise _SettledDeliveryConflict("Prepared admission drifted from pinned target/intent.")
         prep = _SettledDeliveryPreparation(
@@ -351,10 +351,8 @@ async def _load_authorized_no_write_snapshot(
             if caller_bounds is None:
                 caller_bounds = await effective_bounds(caller, caller_policy)
                 inspections.append(caller_bounds)
-    instance_mismatch = False
 
     def validate_locked(locked: Session) -> None:
-        nonlocal instance_mismatch
         for bounds in inspections:
             bounds.require_action(locked, "inspect_state")
         if caller_bounds is not None:
@@ -364,8 +362,7 @@ async def _load_authorized_no_write_snapshot(
         ) and binding != locked.invocation.resource_access:
             raise ResourceAccessDenied()
         if locked.instance_id != pin.session_instance_id:
-            instance_mismatch = True
-            raise _SettledDeliveryConflict("instance_mismatch")
+            raise _DeliveryInstanceMismatch
 
     try:
         # Match the private checkpoint view hashed by native invocation admission.
@@ -376,10 +373,8 @@ async def _load_authorized_no_write_snapshot(
                 persist_migration=False,
                 validate_locked_session=validate_locked,
             )
-    except _SettledDeliveryConflict:
-        if instance_mismatch:
-            return None
-        raise
+    except _DeliveryInstanceMismatch:
+        return None
     except KeyError:
         if inspections or binding is not None:
             raise ResourceAccessDenied() from None
@@ -439,8 +434,36 @@ async def _probe_settled_delivery_tracked(
     if matched is None or matched.active_profile.interaction_id != preparation.interaction_id:
         return _SettledDeliveryProbeResult(_SettledDeliveryProbeStatus.UNKNOWN)
 
+    async def recheck():
+        refreshed = await _load_authorized_no_write_snapshot(app, pin=pin, context=context)
+        if refreshed is None:
+            return None
+        r_session, r_checkpoint, _ = refreshed
+        try:
+            r_matched = reconcile_invocation_admission_from_state(
+                r_session,
+                r_checkpoint,
+                session_id=sid,
+                session_instance_id=inst,
+                expected_run_epoch=epoch,
+                command_sha256=preparation.command_sha256,
+                profile_sha256=preparation.profile_sha256,
+            )
+        except (InvocationLifecycleCommandConflict, SessionRunFenced):
+            return None
+        if r_matched is None or r_matched.active_profile != matched.active_profile:
+            return None
+        return r_session, r_checkpoint
+
+    completion = await _probe_original_interaction_completion(
+        app,
+        session=session,
+        checkpoint=checkpoint,
+        active_profile=matched.active_profile,
+        recheck_snapshot=recheck,
+    )
     return _SettledDeliveryProbeResult(
-        _SettledDeliveryProbeStatus.ADMITTED, epoch + 1, preparation.interaction_id
+        _SettledDeliveryProbeStatus.ADMITTED, epoch + 1, preparation.interaction_id, completion
     )
 
 
@@ -473,6 +496,17 @@ async def _deliver_settled_text_resume_admitted(
     caller_binding = current_binding()
     caller_policy = _current_execution_policy()
     preflight = await _load_authorized_no_write_snapshot(app, pin=pin, context=context)
+    current_execution_deadline().require_admission("resume")
+    # A later epoch may be the result of this very delivery. Its deadline
+    # cannot decide whether the original admission can be probed.
+    if (
+        preflight is not None
+        and preflight[0].run_epoch == pin.expected_run_epoch
+        and preflight[0].status is SessionStatus.COMPLETED
+    ):
+        await require_settled_resume_deadline(app.session_store, preflight[0], preflight[1] or {})
+    if current_cancellation_requests():
+        raise asyncio.CancelledError()
     try:
         election = await owner.elect_delivery(pin)
     except (_SettledDeliveryConflict, _SettledDeliveryUncertain):
@@ -516,11 +550,7 @@ async def _deliver_settled_text_resume_admitted(
         participant_context=context,
     )
     del request
-    # The drain never yields to the caller. Keep interruption cleanup inside this run.
-    with ConsumedCancellationScope().step():
-        async with _close_delegated_event_stream(stream) as owned_stream:
-            async for event in owned_stream:
-                await app._project_emitted_event_for_public_api(event)
+    await _drain_delivery(app, stream)
     return None
 
 

@@ -1696,20 +1696,14 @@ class SessionStore(ABC):
             "This session store does not support interaction-transition receipt lookup."
         )
 
-    async def load_historical_interaction_settlement(
+    async def _load_historical_interaction_settlement_receipt(
         self,
         session_id: str,
         *,
         expected_session_instance_id: str,
         expected_event: Event,
         expected_profile: ExecutionProfileIdentity,
-    ) -> InteractionTransitionReceiptResult:
-        """Read exact prior settlement evidence without granting run authority.
-
-        Unlike invocation release lookup, this permits a later current epoch.
-        It cannot release a fence or authorize a historical invocation: callers
-        must separately acquire their own execution or mutation authority.
-        """
+    ) -> interaction_receipts._InteractionTransitionReceipt:
         session_id = require_clean_nonblank(session_id, "session_id")
         expected_session_instance_id = SessionInvocationBinding.validate_session_instance_id(
             expected_session_instance_id
@@ -1739,6 +1733,28 @@ class SessionStore(ABC):
             or active.run_epoch >= current.run_epoch
         ):
             raise SessionRunFenced("Historical interaction settlement has conflicting lineage.")
+        return receipt
+
+    async def load_historical_interaction_settlement(
+        self,
+        session_id: str,
+        *,
+        expected_session_instance_id: str,
+        expected_event: Event,
+        expected_profile: ExecutionProfileIdentity,
+    ) -> InteractionTransitionReceiptResult:
+        """Read exact prior settlement evidence without granting run authority.
+
+        Unlike invocation release lookup, this permits a later current epoch.
+        It cannot release a fence or authorize a historical invocation: callers
+        must separately acquire their own execution or mutation authority.
+        """
+        receipt = await self._load_historical_interaction_settlement_receipt(
+            session_id,
+            expected_session_instance_id=expected_session_instance_id,
+            expected_event=expected_event,
+            expected_profile=expected_profile,
+        )
         return InteractionTransitionReceiptResult(
             session=receipt.session,
             transition=interaction_receipts._interaction_transition_spec_from_receipt(receipt),

@@ -7229,9 +7229,19 @@ class CayuApp(
         participant_permit_commitment: str | None = None,
         execution_to_wait: _ExecutionToWait | _ExternalExecutionToWait | None = None,
         producer_output: _ProducerExecution | None = None,
+        creation_handoff: Any = None,
     ) -> AsyncGenerator[Event, None]:
         if type(request) is not RunRequest:
             raise TypeError("Runtime run requires a RunRequest.")
+        if creation_handoff is not None:
+            from cayu.runtime._first_delivery import _FirstDeliveryHandoff
+
+            if (
+                type(creation_handoff) is not _FirstDeliveryHandoff
+                or creation_handoff.app is not self
+            ):
+                raise PermissionError("First-message creation requires the exact private handoff.")
+            creation_handoff.validate_request(request)
         request = with_event_base_deadline(request)
         if "execution_deadline" in request.model_fields_set:
             request = request.model_copy(
@@ -7314,6 +7324,7 @@ class CayuApp(
             execution_to_wait=execution_to_wait,
             producer_output=producer_output,
             on_admitted=admission.observe,
+            creation_handoff=creation_handoff,
         )
         if binding is not None:
             stream = guard_stream(

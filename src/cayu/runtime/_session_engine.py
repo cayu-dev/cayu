@@ -1313,9 +1313,12 @@ class SessionEngine(BeforeStopPolicies):
         execution_to_wait: _ExecutionToWait | _ExternalExecutionToWait | None = None,
         producer_output: _ProducerExecution | None = None,
         on_admitted: Callable[[Session], None] | None = None,
+        creation_handoff: Any = None,
     ) -> AsyncGenerator[Event, None]:
         if type(pause_after_initial_transcript) is not bool:
             raise TypeError("pause_after_initial_transcript must be a bool.")
+        if creation_handoff is not None:
+            creation_handoff.validate_run(request, participant_execution_key, execution_to_wait)
         if producer_output is not None and (
             type(producer_output) is not _ProducerExecution
             or producer_output.app._runtime_session_store is not self.session_store
@@ -1704,6 +1707,8 @@ class SessionEngine(BeforeStopPolicies):
                     creation_command, external_execution
                 )
             else:
+                if creation_handoff is not None:
+                    await creation_handoff.prepare_creation(creation_command, invocation_context)
                 admission_baseline = current_cancellation_requests()
                 try:
                     created = await self.session_store.apply_invocation_lifecycle_command(
@@ -1720,6 +1725,8 @@ class SessionEngine(BeforeStopPolicies):
                     raise
             if type(created) is not InvocationMutationResult:
                 raise RuntimeError("Invocation create returned an invalid result.")
+            if creation_handoff is not None and created.replayed:
+                return
             session = created.session
             invocation_context = invocation_context.with_admitted_session(session)
         else:

@@ -1,0 +1,144 @@
+"""Private shared read-only completion evidence reader for managed deliveries.
+
+Proves only that one exact originally admitted interaction completed and
+released at its original admitted epoch via an ordinary status-changing
+settlement (never recovery, rebind, deferred status, or queued handoff).
+Returns ``None`` whenever positive proof is missing, pruned, or changed, and
+grants no execution, recovery, or task authority.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from cayu.events import EventType
+from cayu.resource_access import _runtime_owned_store_access
+from cayu.sessions._execution_profile_checkpoint import ActiveInvocationExecutionProfile
+from cayu.sessions._invocation_lifecycle import _historical_completed_release_from_state
+from cayu.sessions.authority import SessionRunFenced
+from cayu.sessions.event_queries import EventOrder, EventQuery
+from cayu.sessions.records import Session, SessionStatus
+
+if TYPE_CHECKING:
+    from cayu.applications import CayuApp
+
+
+@dataclass(frozen=True, slots=True)
+class _CompletedDeliveryProof:
+    """Content-free historical proof that one original admitted turn completed."""
+
+    session_id: str
+    session_instance_id: str
+    interaction_id: str
+    admitted_run_epoch: int
+    released_run_epoch: int
+    completion_event_id: str
+
+
+async def _probe_original_interaction_completion(
+    app: CayuApp,
+    *,
+    session: Session,
+    checkpoint: dict[str, Any] | None,
+    active_profile: ActiveInvocationExecutionProfile,
+    recheck_snapshot: Callable[[], Awaitable[tuple[Session, dict[str, Any] | None] | None]],
+) -> _CompletedDeliveryProof | None:
+    """Return exact content-free original-turn completion proof or ``None``."""
+    try:
+        release = _historical_completed_release_from_state(
+            session,
+            checkpoint,
+            session_id=session.id,
+            session_instance_id=session.instance_id,
+            active_profile=active_profile,
+        )
+    except (RuntimeError, SessionRunFenced, TypeError, ValueError):
+        return None
+    if release is None:
+        return None
+
+    store = app._runtime_session_store
+    async with _runtime_owned_store_access():
+        try:
+            records = await store.query_events(
+                EventQuery(
+                    session_id=session.id,
+                    interaction_id=active_profile.interaction_id,
+                    event_type=EventType.INTERACTION_COMPLETED,
+                    order_by=EventOrder.SEQUENCE_DESC,
+                    limit=2,
+                )
+            )
+        except NotImplementedError:
+            return None
+        if len(records) != 1:
+            return None
+        completion_event = records[0].event
+        if (
+            completion_event.session_id != session.id
+            or completion_event.interaction_id != active_profile.interaction_id
+            or completion_event.type is not EventType.INTERACTION_COMPLETED
+        ):
+            return None
+        loader = getattr(store, "_load_historical_interaction_settlement_receipt", None)
+        if not callable(loader):
+            return None
+        try:
+            receipt = await loader(
+                session.id,
+                expected_session_instance_id=session.instance_id,
+                expected_event=completion_event,
+                expected_profile=active_profile.profile,
+            )
+        except (KeyError, NotImplementedError, RuntimeError, SessionRunFenced, ValueError):
+            return None
+
+    if (
+        receipt.recovery_claim_id is not None
+        or receipt.invocation_active_profile != active_profile
+        or receipt.invocation_authority_state not in {None, "active"}
+        or not receipt.status_changed
+        or receipt.to_status is not SessionStatus.COMPLETED
+        or receipt.session.status is not SessionStatus.COMPLETED
+        or receipt.session.run_epoch != active_profile.run_epoch
+        or receipt.event != completion_event
+        or (
+            receipt.terminal_event is not None
+            and receipt.terminal_event.type is not EventType.SESSION_COMPLETED
+        )
+    ):
+        return None
+
+    rechecked = await recheck_snapshot()
+    if rechecked is None:
+        return None
+    final_session, final_checkpoint = rechecked
+    if (
+        final_session.id != session.id
+        or final_session.instance_id != session.instance_id
+        or final_session.run_epoch < release.session.run_epoch
+    ):
+        return None
+    try:
+        final_release = _historical_completed_release_from_state(
+            final_session,
+            final_checkpoint,
+            session_id=session.id,
+            session_instance_id=session.instance_id,
+            active_profile=active_profile,
+        )
+    except (RuntimeError, SessionRunFenced, TypeError, ValueError):
+        return None
+    if final_release != release:
+        return None
+
+    return _CompletedDeliveryProof(
+        session_id=session.id,
+        session_instance_id=session.instance_id,
+        interaction_id=active_profile.interaction_id,
+        admitted_run_epoch=active_profile.run_epoch,
+        released_run_epoch=release.session.run_epoch,
+        completion_event_id=completion_event.id,
+    )

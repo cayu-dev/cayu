@@ -426,6 +426,20 @@ def _has_pending_pause(checkpoint: dict[str, Any]) -> bool:
     )
 
 
+async def require_settled_resume_deadline(
+    store: SessionStore, session: Session, checkpoint: dict[str, Any]
+) -> None:
+    """Check a new text turn without the planner's possible pre-admission write."""
+    if not _has_pending_pause(checkpoint):
+        replacement = await continuation_deadline_replacement(
+            store, session, None, human_decision=False, checkpoint=checkpoint
+        )
+        if replacement is not None and _replaces_deadlines(store):
+            # The calculation already checked the rebound event and independent limit.
+            return
+    resumed_execution_deadline(session.execution_deadline).require_admission("resume")
+
+
 class _ParticipantExecutionOwner(Protocol):
     @property
     def _require_participant_execution(

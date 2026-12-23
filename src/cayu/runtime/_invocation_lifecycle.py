@@ -117,6 +117,9 @@ from cayu.sessions._invocation_lifecycle import (
     _ExternalExecutionOrigin as _ExternalExecutionOrigin,
 )
 from cayu.sessions._invocation_lifecycle import (
+    _historical_completed_release_from_state as _historical_completed_release_from_state,
+)
+from cayu.sessions._invocation_lifecycle import (
     _invocation_lifecycle_command_identity as _invocation_lifecycle_command_identity,
 )
 from cayu.sessions._invocation_lifecycle import (
@@ -148,6 +151,9 @@ from cayu.sessions._invocation_lifecycle import _receipt_ledger_material as _rec
 from cayu.sessions._invocation_lifecycle import _receipt_ledger_session as _receipt_ledger_session
 from cayu.sessions._invocation_lifecycle import (
     _receipt_parent_matches_session as _receipt_parent_matches_session,
+)
+from cayu.sessions._invocation_lifecycle import (
+    _reconcile_invocation_creation_profile_from_state as _reconcile_invocation_creation_profile_from_state,
 )
 from cayu.sessions._invocation_lifecycle import (
     _ReleaseInvocationAuthority as _ReleaseInvocationAuthority,

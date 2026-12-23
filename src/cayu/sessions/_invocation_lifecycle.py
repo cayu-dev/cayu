@@ -1885,6 +1885,71 @@ def _require_released_invocation_command_receipt(
     return receipt
 
 
+def _historical_completed_release_from_state(
+    session: Session,
+    checkpoint: dict[str, Any] | None,
+    *,
+    session_id: str,
+    session_instance_id: str,
+    active_profile: ActiveInvocationExecutionProfile,
+) -> InvocationReleaseResult | None:
+    """Authenticate one historical COMPLETED RELEASE receipt, including after later turns."""
+
+    if type(session) is not Session or type(active_profile) is not ActiveInvocationExecutionProfile:
+        raise TypeError("Historical release check requires Session and active profile.")
+    if (
+        session.id != session_id
+        or session.instance_id != session_instance_id
+        or active_profile.session_id != session_id
+    ):
+        raise SessionRunFenced("Historical release check belongs to another session incarnation.")
+    released_run_epoch = active_profile.run_epoch + 1
+    if session.run_epoch < released_run_epoch:
+        return None
+    receipt = _invocation_lifecycle_receipt_from_checkpoint(
+        checkpoint,
+        command_identity=(
+            f"{InvocationLifecycleCommandKind.RELEASE.value}:"
+            f"{session_id}:{session_instance_id}:{active_profile.run_epoch}"
+        ),
+    )
+    if receipt is None:
+        return None
+    if (
+        receipt.kind is not InvocationLifecycleCommandKind.RELEASE
+        or receipt.session_id != session_id
+        or receipt.session_instance_id != session_instance_id
+        or receipt.result_session.id != session_id
+        or receipt.result_session.instance_id != session_instance_id
+        or receipt.result_session.run_epoch != released_run_epoch
+    ):
+        raise RuntimeError("Durable invocation release receipt conflicts with its session.")
+    if (
+        receipt.active_profile != active_profile
+        or receipt.result_session.status is not SessionStatus.COMPLETED
+    ):
+        return None
+    _require_receipt_result_matches_immutable_session_fields(receipt.result_session, session)
+    if (
+        receipt.active_profile.profile.schema_version >= 6
+        and receipt.active_profile.profile.runtime_build_provenance
+        != runtime_build_provenance_identity(receipt.result_session.runtime_build_provenance)
+    ):
+        raise RuntimeError("Durable invocation release receipt forged build provenance.")
+    if session.run_epoch == released_run_epoch:
+        _require_receipt_result_matches_live_session(receipt, session)
+        if (
+            session.status is not SessionStatus.COMPLETED
+            or active_invocation_execution_profile_from_checkpoint(checkpoint) != active_profile
+        ):
+            return None
+    return InvocationReleaseResult(
+        session=receipt.result_session,
+        active_profile=receipt.active_profile,
+        replayed=True,
+    )
+
+
 def require_released_invocation_command_authority(
     session: Session,
     checkpoint: dict[str, Any] | None,
@@ -2528,6 +2593,24 @@ def reconcile_invocation_creation_from_state(
         record_sha256=receipt.record_sha256,
         expectation=expected,
     )
+
+
+def _reconcile_invocation_creation_profile_from_state(
+    session: Session | None,
+    checkpoint: dict[str, Any] | None,
+    expected: InvocationCreationExpectation,
+) -> tuple[InvocationCreationProof, ActiveInvocationExecutionProfile] | None:
+    """Return validated CREATE proof alongside its authenticated active invocation profile."""
+
+    proof = reconcile_invocation_creation_from_state(session, checkpoint, expected)
+    if proof is None:
+        return None
+    receipt = _invocation_lifecycle_receipt_from_checkpoint(
+        checkpoint, command_identity=proof.command_identity
+    )
+    if receipt is None:
+        return None
+    return proof, receipt.active_profile
 
 
 def _apply_checkpoint_patch(
