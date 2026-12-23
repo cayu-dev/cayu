@@ -7711,6 +7711,7 @@ class SessionEngine(BeforeStopPolicies):
                     active_run=active_run,
                     execution_profile=execution_profile,
                     invocation_context=invocation_context,
+                    publish_interruption=publish_limit_interruption,
                 ):
                     yield event
                 if evaluation.decision is not None:
@@ -8332,6 +8333,7 @@ class SessionEngine(BeforeStopPolicies):
                         active_run=active_run,
                         execution_profile=execution_profile,
                         invocation_context=invocation_context,
+                        publish_interruption=publish_limit_interruption,
                     ):
                         yield event
                     if limit_evaluation.decision is not None:

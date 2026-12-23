@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -668,8 +669,10 @@ def test_replay_does_not_execute_unstarted_sibling(request, sqlite_resources, tm
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("limit", ["elapsed", "tool_calls"])
-def test_replay_obeys_session_limits(limit, request, sqlite_resources, tmp_path):
+@pytest.mark.parametrize(
+    ("limit", "early_close"), [("elapsed", False), ("elapsed", True), ("tool_calls", False)]
+)
+def test_replay_obeys_session_limits(limit, early_close, request, sqlite_resources, tmp_path):
     async def scenario():
         async with _stores("sqlite", request, sqlite_resources) as (store, reopen):
             receipt = tmp_path / "limited-receipt"
@@ -704,11 +707,17 @@ def test_replay_obeys_session_limits(limit, request, sqlite_resources, tmp_path)
                 lease_seconds=1.5,
                 clock=lambda: now,
             )
-            events = await _consume(
-                app.resume(
-                    ResumeRequest(session_id=sid, messages=[Message.text("user", "Any update?")])
-                )
-            )
+            resume = ResumeRequest(session_id=sid, messages=[Message.text("user", "Any update?")])
+            events = []
+            async with aclosing(app.resume(resume)) as stream:
+                async for event in stream:
+                    events.append(event)
+                    if early_close and event.type is EventType.INTERACTION_INTERRUPTED:
+                        break
+            if early_close:
+                assert events[-1].type is EventType.INTERACTION_INTERRUPTED
+                assert await app.drain_recovery_cleanups(timeout_s=5)
+                assert await app.drain_environment_cleanups(timeout_s=5)
             if limit == "tool_calls":
                 # This is the same logical call, already counted by its start;
                 # replay must not charge a second call against the one-call limit.
@@ -723,6 +732,13 @@ def test_replay_obeys_session_limits(limit, request, sqlite_resources, tmp_path)
             [reached] = [e for e in events if e.type is EventType.SESSION_LIMIT_REACHED]
             assert reached.payload["limit"] == "elapsed_seconds"
             stored = await app.session_store.load_events(sid)
+            types = [e.type for e in stored]
+            assert types[types.index(EventType.SESSION_LIMIT_REACHED) :] == [
+                EventType.SESSION_LIMIT_REACHED,
+                EventType.INTERACTION_INTERRUPTED,
+                EventType.TURN_COMPLETED,
+                EventType.SESSION_INTERRUPTED,
+            ]
             assert not any(e.type is EventType.TOOL_CALL_COMPLETED for e in stored)
             [failed] = [e for e in stored if e.type is EventType.TOOL_CALL_FAILED]
             assert failed.payload["result"]["structured"]["outcome_unknown"] is True
