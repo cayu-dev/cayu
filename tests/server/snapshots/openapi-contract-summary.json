@@ -35682,6 +35682,141 @@
       "title": "TaskStatusCounts",
       "type": "object"
     },
+    "TaskStepClaimSummary": {
+      "additionalProperties": false,
+      "description": "A claim saved before a step's outside effect (``TaskSteps.act_once``).",
+      "properties": {
+        "claimed_at": {
+          "format": "date-time",
+          "title": "Claimed At",
+          "type": "string"
+        },
+        "data": {
+          "title": "Data"
+        },
+        "result_saved": {
+          "title": "Result Saved",
+          "type": "boolean"
+        },
+        "token": {
+          "title": "Token",
+          "type": "string"
+        }
+      },
+      "required": [
+        "token",
+        "claimed_at",
+        "result_saved"
+      ],
+      "title": "TaskStepClaimSummary",
+      "type": "object"
+    },
+    "TaskStepPage": {
+      "additionalProperties": false,
+      "description": "One page of a task's saved steps, by step name; claims sort by their stored name.",
+      "properties": {
+        "next_after": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Next After"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/components/schemas/TaskStepSummary"
+          },
+          "title": "Steps",
+          "type": "array"
+        },
+        "task_id": {
+          "title": "Task Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "steps"
+      ],
+      "title": "TaskStepPage",
+      "type": "object"
+    },
+    "TaskStepRecord": {
+      "additionalProperties": false,
+      "description": "One saved step result.",
+      "properties": {
+        "result": {
+          "title": "Result"
+        },
+        "saved_at": {
+          "format": "date-time",
+          "title": "Saved At",
+          "type": "string"
+        },
+        "step": {
+          "title": "Step",
+          "type": "string"
+        },
+        "task_id": {
+          "title": "Task Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "step",
+        "result",
+        "saved_at"
+      ],
+      "title": "TaskStepRecord",
+      "type": "object"
+    },
+    "TaskStepSummary": {
+      "additionalProperties": false,
+      "description": "One saved step, or with ``claim`` the claim on one (``result_bytes`` is then null).",
+      "properties": {
+        "claim": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/TaskStepClaimSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Result Bytes"
+        },
+        "saved_at": {
+          "format": "date-time",
+          "title": "Saved At",
+          "type": "string"
+        },
+        "step": {
+          "title": "Step",
+          "type": "string"
+        }
+      },
+      "required": [
+        "step",
+        "saved_at"
+      ],
+      "title": "TaskStepSummary",
+      "type": "object"
+    },
     "TaskTypeSpec": {
       "additionalProperties": false,
       "description": "A host-declared task input contract; execution remains worker-owned.",
@@ -49281,6 +49416,115 @@
             "content": {
               "application/json": {
                 "$ref": "#/components/schemas/ApiTaskSeries"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/task-steps": {
+      "get": {
+        "operation_id": "list_task_steps_api_task_steps_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/TaskStepPage"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/task-steps/result": {
+      "get": {
+        "operation_id": "task_step_api_task_steps_result_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "step",
+            "required": true,
+            "schema": {
+              "title": "Step",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/TaskStepRecord"
               }
             }
           },

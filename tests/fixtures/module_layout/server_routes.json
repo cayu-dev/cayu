@@ -100,6 +100,8 @@
   "GET /api/fenced-tasks name=fenced_tasks class=_BoundedControlPlaneRequestRoute GET=fenced_tasks_api_fenced_tasks_get",
   "POST /api/fenced-tasks/settle name=settle_fenced_tasks class=_BoundedControlPlaneRequestRoute POST=settle_fenced_tasks_api_fenced_tasks_settle_post",
   "GET /api/tasks/{task_id}/progress name=task_progress class=_BoundedControlPlaneRequestRoute GET=task_progress_api_tasks__task_id__progress_get",
+  "GET /api/task-steps name=list_task_steps class=_BoundedControlPlaneRequestRoute GET=list_task_steps_api_task_steps_get",
+  "GET /api/task-steps/result name=task_step class=_BoundedControlPlaneRequestRoute GET=task_step_api_task_steps_result_get",
   "GET /api/tasks/counts/check name=check_task_counts class=_BoundedControlPlaneRequestRoute GET=check_task_counts_api_tasks_counts_check_get",
   "GET /api/tasks/{task_id}/dependents name=dependents class=_BoundedControlPlaneRequestRoute GET=dependents_api_tasks__task_id__dependents_get",
   "POST /api/tasks/{task_id}/scrub-error name=scrub_task_error class=_BoundedControlPlaneRequestRoute POST=scrub_task_error_api_tasks__task_id__scrub_error_post",

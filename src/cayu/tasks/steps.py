@@ -103,12 +103,18 @@ def optional_task_step_key(value: object, field_name: str) -> str | None:
 def encode_task_step_result(result: Any) -> str:
     """Return the canonical stored JSON text for ``result``, refusing oversized values."""
 
+    return task_step_result_bytes(result).decode("utf-8")
+
+
+def task_step_result_bytes(result: Any) -> bytes:
+    """The UTF-8 bytes of that text."""
+
     return canonical_bounded_durable_json_bytes(
         result,
         "task step result",
         max_bytes=TASK_STEP_RESULT_MAX_BYTES,
         max_nodes=DURABLE_METADATA_LIMITS.max_nodes,
-    ).decode("utf-8")
+    )
 
 
 def task_step_list_limit(value: object) -> int:

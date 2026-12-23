@@ -295,7 +295,8 @@ PostgreSQL's shared pool, so it adds no connections), and a `CayuApp` built on
 those stores uses it. An app that builds its stores another way passes
 `CayuApp(task_step_store=...)` with a `SQLiteTaskStepStore` or
 `PostgresTaskStepStore` on that database;
-`InMemoryTaskStepStore` is for tests. `steps.forget(name)` makes the next run
+`InMemoryTaskStepStore` is for tests. `cayu task steps TASK_ID` lists what a task
+saved, and `--step NAME` shows one result. `steps.forget(name)` makes the next run
 repeat one step, and `steps.clear()` drops a task's saved steps. Clear them
 only after the task is complete, so a loss during cleanup doesn't throw away
 the progress a restart would reuse.

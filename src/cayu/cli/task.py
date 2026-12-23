@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import shlex
 import sys
 import time
 from enum import StrEnum
@@ -27,6 +28,7 @@ from cayu.cli._read_targets import (
 from cayu.tasks._value_filters import TaskValueFilters
 from cayu.tasks.operations import OPERATION_ID_METADATA_KEY
 from cayu.tasks.records import TaskStatus
+from cayu.tasks.steps import TASK_STEP_LIST_MAX
 
 if TYPE_CHECKING:
     from cayu.cli._task_readers import TaskReader
@@ -425,6 +427,34 @@ def add_task_parser(subparsers: Any) -> None:
     add_output_options(show_parser, formats=("table", "json"), default="table")
     _add_field_options(show_parser)
 
+    steps_parser = commands.add_parser(
+        "steps",
+        help="List the steps a task's handler saved, or show one step's result.",
+        description=(
+            "List the steps a task's handler saved (`task_steps`): when, how large each "
+            "result is, and each claim made before an outside effect with whether a result "
+            "followed. --step NAME shows that step's result."
+        ),
+    )
+    steps_parser.add_argument("task_id")
+    steps_parser.add_argument("--step", metavar="NAME", help="Show this step with its result.")
+    steps_parser.add_argument(
+        "--after", metavar="NAME", help="List from after this name: a page's `next_after`."
+    )
+    steps_parser.add_argument(
+        "--limit",
+        type=_step_page_limit,
+        default=100,
+        help=f"Steps per page, 1-{TASK_STEP_LIST_MAX} (default: 100).",
+    )
+    add_read_target_options(steps_parser)
+    add_output_options(steps_parser, formats=("table", "json"), default="table")
+    _add_field_options(
+        steps_parser,
+        "With --step, print only this field of its result, a dotted path such as `error` or "
+        "`items.0.title` (a number picks a list item). Printed as JSON unless --raw is given.",
+    )
+
     wait_parser = commands.add_parser(
         "wait",
         help="Wait until a task ends, then show it.",
@@ -457,16 +487,15 @@ def add_task_parser(subparsers: Any) -> None:
     _add_field_options(wait_parser)
 
 
-def _add_field_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--field",
-        metavar="PATH",
-        help=(
-            "Print only this field of the task, a dotted path into the task as `--json` shows "
-            "it under `task`, such as `result.markdown` or `result.items.0.title` (a number "
-            "picks a list item). Printed as JSON unless --raw is given."
-        ),
-    )
+def _add_field_options(
+    parser: argparse.ArgumentParser,
+    field_help: str = (
+        "Print only this field of the task, a dotted path into the task as `--json` shows "
+        "it under `task`, such as `result.markdown` or `result.items.0.title` (a number "
+        "picks a list item). Printed as JSON unless --raw is given."
+    ),
+) -> None:
+    parser.add_argument("--field", metavar="PATH", help=field_help)
     parser.add_argument(
         "--raw",
         action="store_true",
@@ -530,6 +559,13 @@ def run_task(args: argparse.Namespace) -> int:
     if getattr(args, "raw", False) and args.field is None:
         print("error: --raw prints one field; add --field PATH.", file=sys.stderr)
         return 2
+    if args.task_command == "steps":
+        if args.field is not None and args.step is None:
+            print("error: --field reads one step's result; add --step NAME.", file=sys.stderr)
+            return 2
+        if args.after is not None and args.step is not None:
+            print("error: --after pages the list; leave it out with --step.", file=sys.stderr)
+            return 2
     if args.task_command == "list":
         metadata = [*args.metadata_filters, *([] if args.run is None else [("run", args.run)])]
         if args.operation_id is not None:
@@ -572,6 +608,8 @@ async def _run_task_command(args: argparse.Namespace, target: ReadTarget) -> int
             return await _fenced_tasks(args, reader)
         if args.task_command == "wait":
             return await _wait_for_task(args, reader)
+        if args.task_command == "steps":
+            return await _task_steps(args, reader)
         return await _show_task(args, reader)
     finally:
         await reader.close()
@@ -824,6 +862,63 @@ async def _show_task(args: argparse.Namespace, reader: TaskReader) -> int:
     return 0
 
 
+async def _task_steps(args: argparse.Namespace, reader: TaskReader) -> int:
+    from cayu.cli.session import _redact_sensitive
+
+    head = {"schema_version": CLI_SCHEMA_VERSION, "source": reader.source}
+    if args.step is not None:
+        step = await reader.task_step(args.task_id, args.step)
+        if step is None:
+            raise ValueError(f"Task {args.task_id} saved no step {args.step!r}.")
+        step = {**step, "result": _redact_sensitive(step["result"])}
+        if args.field is not None:
+            value = value_at_field(step["result"], args.field, f"Step {args.step!r}", "the result")
+            _print_field(value, raw=args.raw)
+        elif args.output_format == "json":
+            print(json.dumps({**head, "step": step}, ensure_ascii=False, sort_keys=True))
+        else:
+            print(terminal_safe(f"{step['step']}, saved {step['saved_at']}"))
+            result = json.dumps(step["result"], ensure_ascii=False, indent=2, sort_keys=True)
+            print(terminal_safe(result, keep_lines=True))
+        return 0
+    page = await reader.task_steps(args.task_id, after=args.after, limit=args.limit)
+    for item in page["steps"]:
+        if claim := item["claim"]:
+            # By value: the claim's own `token` is a reference, not a secret.
+            claim.update(
+                token=_redact_sensitive(claim["token"]), data=_redact_sensitive(claim["data"])
+            )
+    if args.output_format == "json":
+        print(json.dumps({**head, **page}, ensure_ascii=False, sort_keys=True))
+        return 0
+    results = [item for item in page["steps"] if item["claim"] is None]
+    claims = [item for item in page["steps"] if item["claim"] is not None]
+    if not page["steps"]:
+        print("No saved steps." if args.after is None else "No more saved steps.")
+    print_table(("step", "saved_at", "result_bytes"), results)
+    if claims:
+        print("\nClaims" if results else "Claims")
+        print_table(
+            ("step", "claimed_at", "result_saved", "token", "data"),
+            [
+                {
+                    "step": item["step"],
+                    **item["claim"],
+                    "result_saved": "yes" if item["claim"]["result_saved"] else "no",
+                    "data": (
+                        None
+                        if item["claim"]["data"] is None
+                        else json.dumps(item["claim"]["data"], ensure_ascii=False, sort_keys=True)
+                    ),
+                }
+                for item in claims
+            ],
+        )
+    if page["next_after"] is not None:
+        print(f"More steps can follow; add --after {shlex.quote(page['next_after'])}.")
+    return 0
+
+
 async def _wait_for_task(args: argparse.Namespace, reader: TaskReader) -> int:
     """Read the task until it ends or ``--wait-seconds`` pass, then show it.
 
@@ -982,23 +1077,29 @@ class TaskFieldMissing(ValueError):
 
 
 def task_field(task: dict[str, Any], path: str) -> object:
-    """The value at the dotted ``path`` in ``task``; a number part picks a list item.
+    """The value at the dotted ``path`` in ``task`` (:func:`value_at_field`)."""
 
-    Raises `TaskFieldMissing` naming the first part the task doesn't have, and `ValueError`
+    return value_at_field(task, path, f"Task {task.get('id')}", "the task")
+
+
+def value_at_field(root: object, path: str, owner: str, root_name: str) -> object:
+    """The value at the dotted ``path`` in ``root``; a number part picks a list item.
+
+    Raises `TaskFieldMissing` naming the first part ``owner`` doesn't have, and `ValueError`
     for a path that isn't one.
     """
 
     parts = path.split(".")
     if not path or any(not part for part in parts):
         raise ValueError(f"--field must be a dotted path such as result.markdown, not {path!r}.")
-    value: object = task
+    value: Any = root
     for index, part in enumerate(parts):
         if isinstance(value, dict) and part in value:
             value = value[part]
         elif isinstance(value, list) and part.isdigit() and int(part) < len(value):
             value = value[int(part)]
         else:
-            where = ".".join(parts[:index]) or "the task"
+            where = ".".join(parts[:index]) or root_name
             if isinstance(value, list):
                 kind = f" ({where} is a list of {len(value)} items)"
             elif value is None:
@@ -1007,9 +1108,7 @@ def task_field(task: dict[str, Any], path: str) -> object:
                 kind = f" ({where} is not an object)"
             else:
                 kind = ""
-            raise TaskFieldMissing(
-                f"Task {task.get('id')} has no field {path}: {where} has no {part!r}{kind}."
-            )
+            raise TaskFieldMissing(f"{owner} has no field {path}: {where} has no {part!r}{kind}.")
     return value
 
 
@@ -1413,6 +1512,13 @@ def _page_limit(value: str) -> int:
     limit = _nonnegative_int(value)
     if not 1 <= limit < MAX_TASK_PAGE:
         raise argparse.ArgumentTypeError(f"must be between 1 and {MAX_TASK_PAGE - 1}")
+    return limit
+
+
+def _step_page_limit(value: str) -> int:
+    limit = _nonnegative_int(value)
+    if not 1 <= limit <= TASK_STEP_LIST_MAX:
+        raise argparse.ArgumentTypeError(f"must be between 1 and {TASK_STEP_LIST_MAX}")
     return limit
 
 

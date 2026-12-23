@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from cayu.sessions.store import SessionStore
     from cayu.tasks.progress import TaskProgress, TaskProgressStore
     from cayu.tasks.records import Task
+    from cayu.tasks.step_reading import TaskStepSource
+    from cayu.tasks.steps import TaskStepRecord
     from cayu.tasks.store import TaskStore
 
 # The server's task list takes at most this many rows per page (`TaskQuery.limit`).
@@ -139,6 +141,17 @@ class TaskReader(Protocol):
         none or the source keeps no progress."""
         ...
 
+    async def task_steps(
+        self, task_id: str, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        """One page of the task's saved steps and claims (``TaskStepPage``)."""
+        ...
+
+    async def task_step(self, task_id: str, step: str) -> dict[str, Any] | None:
+        """One saved step with its result (``TaskStepRecord``), or ``None`` when the task
+        saved no such step."""
+        ...
+
     async def close(self) -> None: ...
 
 
@@ -180,6 +193,57 @@ class SQLiteProgressReader:
         return None
 
 
+class SQLiteStepReader:
+    """Reads saved task steps from a SQLite file without writing to it, as
+    :class:`SQLiteProgressReader` does; a database without the steps table has none."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    async def load_step(self, task_id: str, step: str) -> TaskStepRecord | None:
+        from cayu.tasks.steps import task_step_ids
+
+        rows = await self._read("task_id = ? AND step = ?", task_step_ids(task_id, step))
+        return rows[0] if rows else None
+
+    async def list_steps(
+        self, task_id: str, *, after: str | None = None, limit: int = 100
+    ) -> list[TaskStepRecord]:
+        from cayu.tasks.steps import optional_task_step_key, task_step_key, task_step_list_limit
+
+        after = optional_task_step_key(after, "after")
+        return await self._read(
+            "task_id = ? AND (? IS NULL OR step > ?) ORDER BY step LIMIT ?",
+            (task_step_key(task_id, "task_id"), after, after, task_step_list_limit(limit)),
+        )
+
+    async def _read(self, where: str, values: tuple[Any, ...]) -> list[TaskStepRecord]:
+        import asyncio
+        import sqlite3
+
+        from cayu.storage._task_step_schema import TASK_STEPS_TABLE
+        from cayu.tasks.steps import task_step_record
+
+        def read() -> list[tuple[Any, ...]]:
+            connection = sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=ro", uri=True)
+            try:
+                known = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    (TASK_STEPS_TABLE,),
+                ).fetchone()
+                if known is None:
+                    return []
+                return connection.execute(
+                    "SELECT task_id, step, result_json, saved_at_ms "
+                    f"FROM {TASK_STEPS_TABLE} WHERE {where}",
+                    values,
+                ).fetchall()
+            finally:
+                connection.close()
+
+        return [task_step_record(*row) for row in await asyncio.to_thread(read)]
+
+
 class StoreTaskReader:
     """Reads a ``TaskStore`` the caller opened, and its sessions from ``sessions`` when
     given; ``close`` closes both."""
@@ -191,10 +255,12 @@ class StoreTaskReader:
         source: dict[str, Any],
         sessions: SessionStore | None = None,
         progress: TaskProgressStore | SQLiteProgressReader | None = None,
+        steps: TaskStepSource | None = None,
     ) -> None:
         self._store = store
         self._sessions = sessions
         self._progress = progress
+        self._steps = steps
         self.source = source
 
     async def task_progress(self, task_id: str) -> dict[str, Any] | None:
@@ -208,6 +274,38 @@ class StoreTaskReader:
             # A database from before progress was kept has none.
             return None
         return None if progress is None else progress.model_dump(mode="json")
+
+    async def _require_task(self, task_id: str) -> None:
+        if await self.load_task(task_id) is None:
+            raise ValueError(f"Task not found: {task_id}")
+
+    async def task_steps(
+        self, task_id: str, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        from cayu.storage.migrations import SchemaTooOld
+        from cayu.tasks.step_reading import TaskStepPage, read_task_steps
+
+        if self._steps is None:
+            raise ValueError("This task source keeps no saved steps.")
+        await self._require_task(task_id)
+        try:
+            page = await read_task_steps(self._steps, task_id, after=after, limit=limit)
+        except SchemaTooOld:
+            # A database from before steps were kept has none.
+            page = TaskStepPage(task_id=task_id, steps=())
+        return page.model_dump(mode="json")
+
+    async def task_step(self, task_id: str, step: str) -> dict[str, Any] | None:
+        from cayu.storage.migrations import SchemaTooOld
+
+        if self._steps is None:
+            raise ValueError("This task source keeps no saved steps.")
+        await self._require_task(task_id)
+        try:
+            record = await self._steps.load_step(task_id, step)
+        except SchemaTooOld:
+            return None
+        return None if record is None else record.model_dump(mode="json")
 
     async def list_tasks(self, request: TaskListRequest) -> list[dict[str, Any]]:
         from cayu.tasks.index import TaskIndexQuery
@@ -319,7 +417,7 @@ class StoreTaskReader:
         return await read_sessions_event_loop_lag(self._sessions, session_ids)
 
     async def close(self) -> None:
-        for store in (self._store, self._sessions, self._progress):
+        for store in (self._store, self._sessions, self._progress, self._steps):
             close = getattr(store, "close", None)
             if close is not None:
                 await close()
@@ -525,6 +623,50 @@ class ApiTaskReader:
             )
         return body
 
+    @staticmethod
+    def _steps_not_read(task_id: str, answer: CayuApiNotFound) -> Exception:
+        # Asked with the steps rather than before them: a task's own route takes no slash.
+        if answer.detail == "Task was not found.":
+            return ValueError(f"Task not found: {task_id}")
+        return answer
+
+    async def task_steps(
+        self, task_id: str, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        from cayu.tasks.step_reading import TaskStepPage
+
+        query = {"task_id": task_id, "limit": str(limit)}
+        if after is not None:
+            query["after"] = after
+        try:
+            body = self._api.get("/task-steps", query=query, resource="task steps")
+        except CayuApiNotFound as exc:
+            raise self._steps_not_read(task_id, exc) from None
+        try:
+            return TaskStepPage.model_validate(body).model_dump(mode="json")
+        except ValueError:
+            raise CayuApiError(
+                "not_cayu", f"{self._api.description} returned invalid task steps."
+            ) from None
+
+    async def task_step(self, task_id: str, step: str) -> dict[str, Any] | None:
+        from cayu.tasks.step_reading import TASK_STEP_MISSING
+        from cayu.tasks.steps import TaskStepRecord
+
+        query = {"task_id": task_id, "step": step}
+        try:
+            body = self._api.get("/task-steps/result", query=query, resource="task steps")
+        except CayuApiNotFound as exc:
+            if exc.detail == TASK_STEP_MISSING:
+                return None
+            raise self._steps_not_read(task_id, exc) from None
+        try:
+            return TaskStepRecord.model_validate(body).model_dump(mode="json")
+        except ValueError:
+            raise CayuApiError(
+                "not_cayu", f"{self._api.description} returned an invalid task step."
+            ) from None
+
     async def close(self) -> None:
         self._api.close()
 
@@ -589,6 +731,7 @@ def open_store_task_reader(target: SessionStoreTarget) -> StoreTaskReader:
             source={"kind": "sqlite", "path": str(path)},
             sessions=_session_store(target),
             progress=SQLiteProgressReader(path),
+            steps=SQLiteStepReader(path),
         )
     if target.postgres_dsn is None:
         raise AssertionError("Resolved Postgres target has no DSN.")
@@ -598,6 +741,7 @@ def open_store_task_reader(target: SessionStoreTarget) -> StoreTaskReader:
         target.postgres_dsn, schema_mode=schema.SchemaMode.VALIDATE, read_only=True
     )
     from cayu.storage.task_progress_postgres import PostgresTaskProgressReader
+    from cayu.storage.task_steps_postgres import PostgresTaskStepStore
 
     return StoreTaskReader(
         store,
@@ -606,6 +750,7 @@ def open_store_task_reader(target: SessionStoreTarget) -> StoreTaskReader:
         progress=PostgresTaskProgressReader(
             target.postgres_dsn, schema_mode=schema.SchemaMode.VALIDATE
         ),
+        steps=PostgresTaskStepStore(target.postgres_dsn, schema_mode=schema.SchemaMode.VALIDATE),
     )
 
 

@@ -696,6 +696,15 @@ step's external effect happen only once: the worker can be lost after the
 effect and before the save, so a step that writes to another system still needs
 an idempotency key there, or a claim.
 
+`cayu task steps TASK_ID` lists a task's saved steps: when each was saved, how large
+its result is, and each claim with its token, its data and whether a result followed.
+`--step NAME` shows one step's result, and `--field PATH` one value in it. It reads the
+same sources as `cayu task show`. `GET /api/task-steps?task_id=ID` returns the list in
+pages, without results, and `GET /api/task-steps/result?task_id=ID&step=NAME` one step with
+its result; both answer 404 when the app keeps no step store. A list with a step whose name
+holds one of the app's secrets is refused with 409. The dashboard's task page has
+them under Steps.
+
 ### Report progress
 
 A task that works through many units can say how far it got. Keep a progress

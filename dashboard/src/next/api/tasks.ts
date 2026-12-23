@@ -8,6 +8,8 @@ import type {
   TaskReplayAvailability,
   TaskReplayBody,
   TaskStatus,
+  TaskStepPage,
+  TaskStepRecord,
 } from "@/lib/generated/server-api"
 import { json as read } from "./http"
 
@@ -40,6 +42,10 @@ export const fetchTaskDependents = (id: string, cursor?: string, signal?: AbortS
     `/tasks/${encodeURIComponent(id)}/dependents${taskQueryString({ limit: 50, cursor })}`,
     { signal },
   )
+export const fetchTaskSteps = (id: string, after?: string, signal?: AbortSignal) =>
+  read<TaskStepPage>(`/task-steps${taskQueryString({ task_id: id, after })}`, { signal })
+export const fetchTaskStep = (id: string, step: string, signal?: AbortSignal) =>
+  read<TaskStepRecord>(`/task-steps/result${taskQueryString({ task_id: id, step })}`, { signal })
 /** The most ids one `GET /tasks?ids=` request reads. */
 export const TASK_BATCH_MAX = 100
 export const fetchTasksByIds = (ids: string[], signal?: AbortSignal) =>

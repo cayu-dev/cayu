@@ -210,6 +210,8 @@ _READ_AND_DECIDE_ROUTES: Final = frozenset(
             "/tasks/{task_id}/schedule/events",
             "/tasks/{task_id}/dependents",
             "/tasks/{task_id}/progress",
+            "/task-steps",
+            "/task-steps/result",
         )
     }
     | {

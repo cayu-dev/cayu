@@ -26217,6 +26217,95 @@ export type TaskStatusCounts = {
 };
 
 /**
+ * TaskStepClaimSummary
+ *
+ * A claim saved before a step's outside effect (``TaskSteps.act_once``).
+ */
+export type TaskStepClaimSummary = {
+    /**
+     * Claimed At
+     */
+    claimed_at: string;
+    /**
+     * Data
+     */
+    data?: unknown;
+    /**
+     * Result Saved
+     */
+    result_saved: boolean;
+    /**
+     * Token
+     */
+    token: string;
+};
+
+/**
+ * TaskStepPage
+ *
+ * One page of a task's saved steps, by step name; claims sort by their stored name.
+ */
+export type TaskStepPage = {
+    /**
+     * Next After
+     */
+    next_after?: string | null;
+    /**
+     * Steps
+     */
+    steps: Array<TaskStepSummary>;
+    /**
+     * Task Id
+     */
+    task_id: string;
+};
+
+/**
+ * TaskStepRecord
+ *
+ * One saved step result.
+ */
+export type TaskStepRecord = {
+    /**
+     * Result
+     */
+    result: unknown;
+    /**
+     * Saved At
+     */
+    saved_at: string;
+    /**
+     * Step
+     */
+    step: string;
+    /**
+     * Task Id
+     */
+    task_id: string;
+};
+
+/**
+ * TaskStepSummary
+ *
+ * One saved step, or with ``claim`` the claim on one (``result_bytes`` is then null).
+ */
+export type TaskStepSummary = {
+    claim?: TaskStepClaimSummary | null;
+    /**
+     * Result Bytes
+     */
+    result_bytes?: number | null;
+    /**
+     * Saved At
+     */
+    saved_at: string;
+    /**
+     * Step
+     */
+    step: string;
+};
+
+/**
  * TaskTypeSpec
  *
  * A host-declared task input contract; execution remains worker-owned.
@@ -36553,6 +36642,78 @@ export type ResumeTaskSeriesApiTaskSeriesSeriesIdResumePostResponses = {
 };
 
 export type ResumeTaskSeriesApiTaskSeriesSeriesIdResumePostResponse = ResumeTaskSeriesApiTaskSeriesSeriesIdResumePostResponses[keyof ResumeTaskSeriesApiTaskSeriesSeriesIdResumePostResponses];
+
+export type ListTaskStepsApiTaskStepsGetData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Task Id
+         */
+        task_id: string;
+        /**
+         * After
+         */
+        after?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/task-steps';
+};
+
+export type ListTaskStepsApiTaskStepsGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ListTaskStepsApiTaskStepsGetError = ListTaskStepsApiTaskStepsGetErrors[keyof ListTaskStepsApiTaskStepsGetErrors];
+
+export type ListTaskStepsApiTaskStepsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: TaskStepPage;
+};
+
+export type ListTaskStepsApiTaskStepsGetResponse = ListTaskStepsApiTaskStepsGetResponses[keyof ListTaskStepsApiTaskStepsGetResponses];
+
+export type TaskStepApiTaskStepsResultGetData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Task Id
+         */
+        task_id: string;
+        /**
+         * Step
+         */
+        step: string;
+    };
+    url: '/api/task-steps/result';
+};
+
+export type TaskStepApiTaskStepsResultGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type TaskStepApiTaskStepsResultGetError = TaskStepApiTaskStepsResultGetErrors[keyof TaskStepApiTaskStepsResultGetErrors];
+
+export type TaskStepApiTaskStepsResultGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: TaskStepRecord;
+};
+
+export type TaskStepApiTaskStepsResultGetResponse = TaskStepApiTaskStepsResultGetResponses[keyof TaskStepApiTaskStepsResultGetResponses];
 
 export type TaskTypesApiTaskTypesGetData = {
     body?: never;

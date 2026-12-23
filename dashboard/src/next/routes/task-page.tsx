@@ -38,6 +38,7 @@ import {
 } from "./common"
 import { ValueView } from "./session/value-view"
 import { TaskActions } from "./task-actions"
+import { TaskSteps } from "./task-steps"
 
 const HOLDS: { hold: TaskHold; label: string; verb: string; icon: typeof Pause }[] = [
   { hold: "pause", label: "Pause", verb: "Pause task", icon: Pause },
@@ -528,6 +529,8 @@ function TaskPageView({ taskId }: { taskId: string }) {
             <ValueView label={null} value={task.error} />
           </Section>
         )}
+
+        {!services.prototype && <TaskSteps taskId={task.id} live={live} at={at} />}
 
         {task.schedule && (
           <Section title="Schedule">

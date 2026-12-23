@@ -24,6 +24,8 @@ from cayu.tasks.progress import TaskProgress
 from cayu.tasks.queries import TaskOrder, TaskQuery
 from cayu.tasks.records import TaskStatus
 from cayu.tasks.scheduling import TaskScheduleConflict
+from cayu.tasks.step_reading import TASK_STEP_MISSING, TaskStepPage, read_task_steps
+from cayu.tasks.steps import TASK_STEP_LIST_MAX, TaskStepRecord, TaskStepStore
 
 if TYPE_CHECKING:
     from fastapi import APIRouter
@@ -258,6 +260,88 @@ def register_task_controls_routes(
         if progress is None:
             raise HTTPException(404, "The task reported no progress.")
         return progress.model_copy(update={"note": cayu_app.redact_json(progress.note)})
+
+    async def step_store(task_id: str) -> TaskStepStore:
+        store = cayu_app.task_step_store
+        if store is None:
+            raise HTTPException(404, "Task step store is not configured.")
+        if cayu_app.task_store is None or await cayu_app.task_store.load_task(task_id) is None:
+            raise HTTPException(404, "Task was not found.")
+        return store
+
+    def require_shown(*names: str | None) -> None:
+        # A masked name would find nothing when it is passed back, and one shown as it is
+        # would give the secret away.
+        if any(name is not None and cayu_app.redact_json(name) != name for name in names):
+            raise HTTPException(
+                409,
+                "A step's name or the task's id holds one of the app's secrets, so the steps "
+                "can't be shown here.",
+            )
+
+    # The task and the step are query values: either may hold a slash.
+    @router.get(
+        "/task-steps",
+        response_model=TaskStepPage,
+        dependencies=protected,
+        description=(
+            "The steps a task's handler saved, by step name: when, how large each result is, "
+            "and each claim with whether a result followed. Read a result from "
+            "`GET /task-steps/result`. Pass `next_after` as `after` for the next page. 404 "
+            "when the app keeps no step store. `cayu task steps` reads it."
+        ),
+    )
+    async def list_task_steps(
+        task_id: NonBlankString,
+        after: str | None = None,
+        limit: int = Query(default=100, ge=1, le=TASK_STEP_LIST_MAX),
+    ):
+        store = await step_store(task_id)
+        try:
+            page = await read_task_steps(store, task_id, after=after, limit=limit)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        require_shown(task_id, page.next_after, *(item.step for item in page.steps))
+        return page.model_copy(
+            update={
+                "steps": tuple(
+                    item
+                    if item.claim is None
+                    else item.model_copy(
+                        update={
+                            # By value: the claim's own `token` is a reference, not a secret.
+                            "claim": item.claim.model_copy(
+                                update={
+                                    "token": cayu_app.redact_json(item.claim.token),
+                                    "data": cayu_app.redact_json(item.claim.data),
+                                }
+                            )
+                        }
+                    )
+                    for item in page.steps
+                )
+            }
+        )
+
+    @router.get(
+        "/task-steps/result",
+        response_model=TaskStepRecord,
+        dependencies=protected,
+        description=(
+            "One step a task's handler saved, with its result. 404 when it saved no such "
+            "step or the app keeps no step store."
+        ),
+    )
+    async def task_step(task_id: NonBlankString, step: str):
+        store = await step_store(task_id)
+        try:
+            record = await store.load_step(task_id, step)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if record is None:
+            raise HTTPException(404, TASK_STEP_MISSING)
+        require_shown(task_id, step)
+        return record.model_copy(update={"result": cayu_app.redact_json(record.result)})
 
     @router.get(
         "/tasks/counts/check",

@@ -262,6 +262,14 @@ class _CloudTaskReader:
         # The agent-read route doesn't forward the progress route.
         return await self._login.task_progress(task_id)
 
+    async def task_steps(
+        self, task_id: str, *, after: str | None = None, limit: int = 100
+    ) -> dict[str, Any]:
+        return await self._login.task_steps(task_id, after=after, limit=limit)
+
+    async def task_step(self, task_id: str, step: str) -> dict[str, Any] | None:
+        return await self._login.task_step(task_id, step)
+
     async def latest_tasks(self, request: TaskLatestRequest) -> list[dict[str, Any]]:
         return await self._read(lambda reader: reader.latest_tasks(request))
 
