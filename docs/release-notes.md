@@ -1,5 +1,244 @@
 # Release notes
 
+## v0.33.0
+
+Upgrade: Run `cayu storage migrate` before deploying: storage moves from
+revision 172 to 173, which adds one nullable column to `cayu_task_progress`.
+Task progress stores need it; session and task stores still open revision 172.
+The compatibility floor stays 161, so 0.32.0 keeps working on the migrated
+storage. A stored execution profile names the Runtime version, so before
+upgrading or rolling back, let turns queued through `TaskStoreDispatcher` and
+parents waiting in the foreground for a subagent finish on the version that
+started them; with an `ExecutionProfilePolicy`, also let sessions that sleep or
+wait for an answer finish. After that, a deploy can be rolled back to 0.32.0 by
+redeploying it. Server
+contract stays 95 and app manifest schema stays 20. Read Breaking changes if
+scripts read plain `cayu cloud inbox list`, if people decide approvals through
+open human reviews across the upgrade, or if you call `codex_proxy_overrides`
+yourself.
+
+### Breaking changes
+
+- `cayu cloud inbox list` prints Cayu Cloud's own records of what waits instead
+  of reading every Agent. An Agent's rows lack `decisions` and may have
+  `title: null`, and the result no longer lists `agents`. Use
+  `cayu cloud inbox list --from-agents` for the old listing. A Cayu Cloud
+  without those records answers `inbox_records_unsupported`.
+- A human review can show more than before: a one-line summary chosen by its
+  policy, which `ToolArgumentReview` sets from a `title` argument or the first
+  listed one, and long values whole. `HumanReviewField.text` has no length limit
+  of its own, the view's fields together may take 1 MiB (was 16 KiB), and
+  `ToolArgumentReview` shows each argument in one field instead of pieces such as
+  "body (1/8)". A review reference taken before the upgrade no longer matches
+  when the view now has a summary or a long argument: inspect the review again
+  before deciding. A client that shows review fields has to show each one whole:
+  one that cuts them would let a person approve text they haven't seen. Rolling
+  back is the same: inspect open reviews again on 0.32.0.
+- `codex_proxy_overrides` no longer sets Codex's project-doc and web-search
+  switches. `CodexAgentAdapter` sets them for every run, with or without a proxy;
+  a launch that uses the overrides without the adapter has to set them itself.
+
+### Added
+
+- `CAYU_HUMAN_REVIEW_KEY`: a human review policy such as `ToolArgumentReview`,
+  and the knowledge review wait seal, work without an alias keyring when it is
+  set. It is the unpadded base64url encoding of 32 to 512 random bytes, read once
+  when the app is built. An explicit `binding_key` and the alias keyring still
+  take precedence. The key binds no store; changing it only makes open reviews
+  stale. `cayu keys generate --review-key` makes one, with `--keys-only`,
+  `--env-file` and `--replace` as for a keyring.
+- `POST /api/inbox/{item_id}/ask` and `cayu inbox ask ITEM_ID "QUESTION"` ask the
+  agent about a waiting approval or question without deciding it, and `GET` on
+  the route reads the conversation. The answer comes from a fork of the paused
+  session with no tools, charged to the paused session's budget. With the managed
+  setting `inbox.ask_tools` (or `CayuApp(inbox_ask_tools=True)`), the fork may also
+  use the agent's own tools that declare no effect and never need approval.
+- `GET /api/inbox?review_purpose=` returns each approval's review summary,
+  checked like the review itself, and `cayu inbox list` shows it.
+  `ScopedInboxAccess.list` and `client.js` `listInbox` take `review_purpose`.
+- `cayu inbox show` and `GET /api/inbox/{id}` show what a recovery item's call ran
+  (`command_summary`): program names and one effect class (`read_only`,
+  `local_write`, `network`, `push` or `unknown`), never arguments.
+  `runner.exec.started` records it, and `cayu session tools` adds a `summary` per
+  runner command and `unfinished_runner_commands`.
+- `cayu cloud inbox count`, `list --unread`, `list --fyi`, `mark-read`,
+  `mark-unread` and `acknowledge`, on a Cayu Cloud that supports them. A
+  decision records whether a person or an agent made it: Claude Code, Codex and
+  Antigravity are recognized, and any other or nested agent names itself with
+  `--acting-agent NAME[:SESSION]` or `CAYU_ACTING_AGENT`. `cayu inbox decisions`
+  and its Cloud form print it and filter with `--actor-type` and
+  `--acting-agent`. A decision without a clear actor, such as from a
+  noninteractive script without an agent marker or from nested agents with
+  several markers, has a null `actor_type` and matches neither actor type.
+- An Agent's own email address: `cayu.connectors.email` (`EmailClient`,
+  `email.tools(...)` with `email_take_mail`, `email_list_mail`,
+  `email_read_mail` and, with `include_writes=True`, `email_send` and
+  `email_propose_sender`), `email.approval_policy` and `email.review_fields`. A
+  lost send is settled by repeating it under the same key, so a message never
+  goes twice. `on_connection_event("email", events=[...])` routes `mail.new`,
+  `mail.reply`, `mail.bounced` and `mail.complained` to tasks.
+  `cayu.connectors.email.testing.FakeEmail` tests it. It needs a Cayu Cloud that
+  serves agent email. See `docs/agent-email.md`.
+- `ToolContext.session_store_identity()` and `ConnectionCallError.detail`.
+- `require_connection(..., settings=...)` carries a JSON object for the slot's
+  connector in the manifest and the registration; a slot without settings is
+  unchanged. 0.32.0 can't parse a manifest with slot settings. `cayu check
+  --json` reports `connection_slots`.
+- `set_progress(..., note=...)` and `report_task_progress(app, note=...)` say what
+  a running task is on, beside its counts. `cayu task show`,
+  `GET /api/tasks/{task_id}/progress` and Cayu Cloud's activity show it, and a
+  generated app's Task runs page shows a running run's progress.
+- `cayu task steps TASK_ID` lists a task's saved steps and claims, marking a
+  claim with no result, and `--step NAME` (with `--field PATH`) shows one step's
+  result. `GET /api/task-steps?task_id=` and `GET /api/task-steps/result` read
+  them with the app's secrets redacted, and the dashboard's task page has a
+  Steps section.
+- `TaskCreationDefaults(retry_key=..., retry_key_input=...)` makes the same
+  input one task of a declared type at a time. Another `POST /api/tasks` or
+  `cayu task create` operation, or `create_task_once`, returns the key's queued,
+  running or completed task with `"created": false`. A retry of the operation
+  that created the task, such as after a lost response, returns it with
+  `"created": true`, as the first time. A task created by `POST /api/tasks` or
+  `cayu task create`, or by `create_task_once` with its default of one attempt,
+  gets one attempt for its key, so while it is queued or running a plain
+  `create_task` for the key raises `TaskRetryBudgetExhausted`; its subclass
+  `TaskRetryKeyHeld` only when attempts remain. Once the task
+  completed, a plain `create_task` raises `TaskEventAlreadyCompleted`. The store
+  decides it in the inserting transaction.
+  Such a type can't be used in a graph or a series, and its tasks aren't offered
+  for replay.
+- `open_application_stores(..., task_progress=True)` builds the task progress
+  store on the same database and pool, and a `CayuApp` on those stores uses it.
+  It is off by default.
+- Declared tasks, replays and graph tasks keep their operation id in metadata as
+  `cayu_operation_id`, and `cayu task list --operation-id X` finds them, whoever
+  created them. The CLI refuses a server that lacks the `task_operation_ids`
+  contract surface.
+- `cayu.testing.FakeSandboxBroker`: the in-memory sandbox broker Cayu's own tests
+  use, with `broker.client()` and `await broker.runner()`. It isolates nothing.
+  `cayu guide untrusted-code` shows it.
+- A Cayu Cloud sandbox's work survives a replaced worker:
+  `runner.exec(..., timeout_s=..., command_id=...)` names a command, so a new
+  runner over the same sandbox waits for the first run instead of running it
+  again (another command under a used id gets `command_id_conflict`), and a
+  named command keeps running when its caller is cancelled.
+  `list_sandboxes(session=, task=, labels=, since=)` filters, raising when the
+  broker didn't apply a filter. `copy_out` downloads a finished copy again
+  without making a new one, and `BrokeredSandboxRunner.copy_out` takes
+  `copy_id`. `FakeSandboxBroker` supports all three.
+- `cayu.sessions.deliver_outside_content(app, OutsideContent(...))` adds content
+  that arrived later to a session once per key: queued while it runs or waits
+  for a person, and resuming it when it has finished. `takes_outside_content`
+  checks a session, and answers no for a collaboration participant's session,
+  which only an administrator's own resume continues.
+  `EnqueueSessionMessageRequest` takes `admit_idle` and `source_tool`. See `docs/runtime-contracts.md`.
+- `cayu.evals.agent_run_eval_target(build_app, key=, agent_name=)` builds a
+  workflow eval target that sends each case to one agent once in a fresh
+  application, and `WorkflowEvalExecution` takes `release`. Projects from
+  `cayu new` use it, so an improvement mission can score their evals with a host
+  scorer.
+- `ToolArgumentNumericAssertionSpec` (`tool_argument_numeric`) compares a tool
+  argument as a decimal in portable evals, with an optional exact unit suffix
+  and an inclusive absolute tolerance.
+- `ClaudeAgentAdapter(setting_sources=("project",))` and
+  `CodexAgentAdapter(project_docs=True, web_search=True)` let external agents
+  read the project's `CLAUDE.md` or `AGENTS.md`, and Codex search the web. The
+  defaults are unchanged.
+- Fork controllers take `total_budget_period="month"` (or
+  `CAYU_FORK_CONTROLLER_TOTAL_BUDGET_PERIOD=month`) for a total that renews each
+  UTC month. Deploy this Runtime on every worker before setting it.
+- `cayu cloud eval run --target` runs a Release's own evaluation without a local
+  corpus. `cayu cloud cases edit` corrects a proposed case's expected answer
+  before it is confirmed. `cayu cloud cases allowance`, `set-portable-allowance`
+  and `withdraw-portable-allowance` manage portable submission allowances.
+- `HumanAttentionHandoff` hands pending knowledge proposals (ids and times, never
+  their text) to a receiver that opts in with `"knowledge": true`, and
+  `hand_off_changes()` sends them from a process that runs neither the repair
+  loop nor an until-idle worker. See `docs/runtime-contracts.md`.
+- `on_connection_event(..., check=, confirm=, default=)`: `check` is an async
+  function of the delivery that runs before its task exists, and `confirm` one
+  that runs on every send once the task is kept, so it has to be safe to repeat.
+  Raising `cayu.server.cloud_webhooks.DeliveryRefused` answers 404 and Cloud drops
+  the delivery; any other exception answers 503 and Cloud sends it again. A
+  refusal or failure in `check` creates no task; after one in `confirm` the task
+  is kept and runs, and a repeat finds it. With `default=True` a handler takes only those of its
+  events that no other handler of the slot takes. `Tool.on_registered` lets a
+  toolkit's tool act on the application when an agent is registered with it.
+- An approval can send back `knowledge_seen`, the `knowledge_relied_on.digest`
+  of the knowledge its approver was shown: `cayu inbox approve --knowledge-seen
+  DIGEST` (`cayu inbox show` prints the digest), `POST /api/inbox/{item_id}/settle`,
+  `POST /api/tool-approvals/resolve` and the route that approves and remembers a
+  grant. When the call no longer rests on what was shown, the answer is 409
+  `knowledge_changed`, nothing is approved and the call keeps waiting. Without
+  the field nothing is compared. The dashboard's approval card sends it once its
+  knowledge section was opened.
+- `PullChecks.superseded`, `CheckWorkflowRun.workflow_id` and
+  `CheckWorkflowRun.event` in the GitHub connector, and `workflow_id` on
+  `cayu.connectors.github.testing.WorkflowRun`.
+
+### Changed
+
+- `PullChecks.state`, `failed` and `failed_names`, and the `github_pull` tool's
+  `checks` and `failed_checks`, leave out a cancelled check that a later run of the
+  same workflow, started by the same event, replaced.
+- `cayu cloud deploy` and `cayu cloud service status` warn about each model the
+  serving release declares that the Organization hasn't approved, with the
+  command that chooses one.
+- `cayu check --deploy` no longer warns that a worker run with `--until-idle`
+  strands a follow-up task whose type the worker claims, and `cayu cloud init`
+  then writes `--until-idle` for it.
+- A tool call proposed by application code builds its context without the
+  agent's context policy and is priced at zero, so adaptive compaction and a
+  strict budget no longer refuse it before its approval reaches a person.
+- A session closed or abandoned while it waits on a person reports that request
+  as `cancelled` to the attention receiver; a decision already given stays
+  `resolved`.
+- `cayu cloud connections add` checks `--name` after the app is known, so a model
+  kind gets its `gateway providers add` hint. `gateway providers list` shows no
+  models in use for a provider that is off.
+- `cayu cloud connections github-events enable` says to switch the GitHub App's
+  webhook on first, since GitHub's API can't.
+- Recovering an ordinary tool round attached to a task needs that task in the
+  application's task store, and refuses before calling the reconciler when it is
+  missing or doesn't match.
+- `cayu check`'s hint for a tool that always asks a person says to add
+  `[[mandatory_controls]]` for it, and that `scope = "whole_agent"` can stay.
+- `cayu cloud gateway models fallback PROVIDER` and `pin --provider PROVIDER`
+  take any provider id of lowercase letters, digits and hyphens, starting with a
+  letter or digit, instead of only
+  `openai` and `bedrock-role` (and `cayu` and `auto` for `pin`), so a provider
+  Cayu Cloud adds, such as `anthropic`, needs no new CLI. Another id, and
+  `fallback cayu` or `fallback auto`, is refused as invalid input before
+  anything is sent. Cayu Cloud refuses a provider it doesn't serve with 400
+  `unsupported_request`; when Cloud gives no reason of its own, the CLI keeps
+  that code and adds which provider was refused and that nothing changed. `gateway models providers` labels
+  `anthropic` as Anthropic.
+- A coding run through an external agent no longer ends with an error after
+  100,000 observations or 64 MiB of them, nor a Codex run after 100,000 transport
+  lines or 64 MiB: its deadline and budget end it. One observation, and one Codex
+  line, stays limited to 8 MiB. With `raw_events` on, a long run stores as much as
+  its CLI wrote.
+
+### Fixed
+
+- A coding CLI that dies mid-run now says why: when Cayu Cloud hands its sandbox
+  to another broker, `ExternalAgentError` and the task's error carry
+  `codes={"interrupted": "broker_handover"}`
+  (`RunnerInteractiveProcess.interrupted`), and when it exits without a result
+  after reporting a used-up quota window, the error carries the quota codes and
+  `retry_at`.
+- A refused resume no longer shortens a sleeping session's stored deadline on
+  the built-in stores, and a competing caller can't replace the admitted turn's
+  deadline.
+- A resume that hits an exhausted session token cap keeps its `turn.completed`
+  and `session.interrupted` events when the stream is closed early.
+- Retrying a failed approval close no longer restores the allowance of tool
+  calls made under a newly adopted run limit.
+- `close_session` succeeds when a sweep takes the session over while it finishes,
+  and recovery reports `skipped_active` instead of raising.
+- A fork controller whose execution deadline expired before the first event
+  answers 422 `execution_deadline_expired`.
+
 ## v0.32.0
 
 Upgrade: Run `cayu storage migrate` before deploying: storage moves from
