@@ -221,6 +221,10 @@ class ProviderOperationInterruptionAuthority:
     invocation_context: InvocationContext
 
 
+class _FutureModelStage(RuntimeError):
+    """The stage is newer than the session used to validate it."""
+
+
 class ModelCompletionRecovery:
     """Reconcile durable model work without session-engine or recovery orchestration."""
 
@@ -2447,7 +2451,7 @@ class ModelCompletionRecovery:
         if stage.session_id != session.id:
             raise RuntimeError("The active model-completion stage belongs to another session.")
         if stage.source_run_epoch > session.run_epoch:
-            raise RuntimeError(
+            raise _FutureModelStage(
                 "The active model-completion stage was prepared by a future run epoch."
             )
 

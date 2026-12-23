@@ -14,6 +14,7 @@ from tests.core.test_sleep_until import _app as sleep_app
 from tests.core.test_sleep_until import _Clock, _sleeping
 
 from cayu import AgentSpec, CayuApp, Event, EventType, Message, RunRequest, TurnRequest, send_turn
+from cayu.approvals.tools import ResolutionActor, ResolutionActorSource
 from cayu.deadlines import (
     EXECUTION_DEADLINE_METADATA_KEYS,
     TASK_EVENT_BINDING_METADATA_KEY,
@@ -27,9 +28,11 @@ from cayu.environments.base import Environment, EnvironmentSpec
 from cayu.environments.bindings import BoundWorkspace, WorkspaceBinding
 from cayu.evals.testing import ScriptedModelProvider
 from cayu.providers import ModelProvider, ModelStreamEvent
+from cayu.runtime.execution_profiles import ExecutionProfileAdoptionIntent
 from cayu.sessions import (
     InMemorySessionStore,
     ResumeRequest,
+    SessionApprovalCheckpointPending,
     SessionExecutionInProgress,
     SessionRunFenced,
     SessionStatus,
@@ -57,6 +60,14 @@ from cayu.tasks.session_wakes import (
     session_wake_attempts,
 )
 from cayu.tasks.worker import complete_managed_task
+
+
+def make_intent(key: str, reason: str = "Adopt once"):
+    return ExecutionProfileAdoptionIntent(
+        idempotency_key=key,
+        reason=reason,
+        requested_by=ResolutionActor(subject="maintainer", source=ResolutionActorSource.REQUEST),
+    )
 
 
 async def _drain_resume(app, session_id: str, **kwargs) -> list:
@@ -479,6 +490,350 @@ def test_event_rebind_and_blocked_race_and_legacy_adapter(
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    "phase,outcome",
+    [
+        (phase, outcome)
+        for phase in ("initial", "before_repair", "before_claim")
+        for outcome in (
+            "in_flight",
+            "tool",
+            "exact",
+            "mismatch",
+            "different_key",
+            "approval",
+            "approval_mismatch",
+        )
+    ]
+    + [
+        (phase, outcome)
+        for phase in ("stage_read", "failover_stage", "before_reconcile")
+        for outcome in ("in_flight", "approval", "approval_actor")
+    ],
+)
+def test_resume_competing_admission_on_checkpoint_reload(
+    phase, outcome, sqlite_resources, monkeypatch
+) -> None:
+    from tests.runtime.runtime_tool_support import SideEffectTool
+
+    from cayu.providers.base import _preflight_provider_portable_messages
+    from cayu.sessions import ModelFailoverPolicy, ModelTarget
+    from cayu.sessions.event_queries import EventQuery
+    from cayu.tools import AlwaysRequireApprovalToolPolicy
+
+    async def scenario() -> None:
+        async with sqlite_resources as resources, AsyncExitStack() as stack:
+            store = resources.own(SQLiteSessionStore(resources.path("sessions.db")))
+            app = await stack.enter_async_context(
+                CayuApp(session_store=store, enable_logging=False)
+            )
+            paused, release, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            observed: list[ExecutionDeadline] = []
+            stage_read = phase in ("stage_read", "failover_stage")
+            dispatched, captured = asyncio.Event(), asyncio.Event()
+
+            approval = outcome.startswith("approval")
+            use_tool = approval or outcome == "tool"
+
+            class GatedTool(SideEffectTool):
+                async def run(self, ctx, args):
+                    release.set()
+                    await asyncio.wait_for(finish.wait(), 5)
+                    return await super().run(ctx, args)
+
+            class GatedProvider(ModelProvider):
+                name = "gated"
+
+                def preflight_portable_messages(self, *, model, messages, tools):
+                    _preflight_provider_portable_messages(
+                        model=model,
+                        messages=messages,
+                        tools=tools,
+                        supports_system_messages=True,
+                        supports_tool_history=True,
+                        supports_tool_definitions=True,
+                        supports_file_attachments=False,
+                    )
+
+                async def stream(self, request):
+                    if paused.is_set():
+                        observed.append(current_execution_deadline())
+                        if stage_read:
+                            dispatched.set()
+                            await asyncio.wait_for(captured.wait(), 5)
+                        if use_tool and len(observed) == 1:
+                            yield ModelStreamEvent.tool_call(
+                                id="call", name="side_effect", arguments={}
+                            )
+                            yield ModelStreamEvent.completed({"finish_reason": "tool_calls"})
+                            return
+                        if outcome == "in_flight":
+                            release.set()
+                            await asyncio.wait_for(finish.wait(), 5)
+                    yield ModelStreamEvent.text_delta("ok")
+                    yield ModelStreamEvent.completed()
+
+            app.register_provider(GatedProvider(), default=True)
+            tool = GatedTool()
+            app.register_agent(
+                AgentSpec(name="plain", model="plain"),
+                tools=[tool] if use_tool else [],
+                tool_policy=AlwaysRequireApprovalToolPolicy() if approval else None,
+            )
+            sid = "checkpoint-reload"
+            policy = None
+            if phase == "failover_stage":
+                policy = ModelFailoverPolicy(
+                    fallbacks=(ModelTarget(provider_name="gated", model="fallback"),)
+                )
+            await _run(
+                app, sid, "plain", execution_deadline=ExecutionDeadline.after(600), failover=policy
+            )
+            prior = await store.load(sid)
+            winner = ExecutionDeadline.after(1200, source="winner")
+            loser = ExecutionDeadline.after(1800, source="loser")
+
+            win_request: dict = {"execution_deadline": winner}
+            stale_request: dict = {"execution_deadline": loser}
+            if outcome not in ("in_flight", "tool"):
+                win_request["profile_adoption"] = make_intent("adopt")
+                stale_request = win_request.copy()
+                if outcome == "mismatch":
+                    stale_request["execution_deadline"] = loser
+                elif outcome == "different_key":
+                    stale_request["profile_adoption"] = make_intent("other")
+                elif outcome == "approval_mismatch":
+                    stale_request["profile_adoption"] = make_intent("adopt", "Different reason")
+                elif outcome == "approval_actor":
+                    intent = make_intent("adopt")
+                    actor = intent.requested_by.model_copy(update={"subject": "another"})
+                    stale_request["profile_adoption"] = intent.model_copy(
+                        update={"requested_by": actor}
+                    )
+            if policy is not None:
+                win_request["failover"] = stale_request["failover"] = policy
+
+            async def snapshot():
+                return (
+                    await store.load(sid),
+                    await store.load_checkpoint(sid),
+                    await store.load_transcript(sid),
+                    await store.query_events(EventQuery(session_id=sid)),
+                    await store.load_active_model_completion_stage(sid),
+                )
+
+            # Hold a real preflight result until the winner enters a model or
+            # tool call, or releases its run after completion or approval pause.
+            if phase == "initial":
+                owner = app._session_engine
+                method = "_latest_tool_exposure_profile_id"
+            elif phase == "before_repair" or stage_read:
+                owner = app._session_engine._model_completion_recovery
+                method = "load_model_completion_boundary"
+            else:
+                owner = app._terminal_finalization
+                method = "reconcile_before_continuation"
+            original = getattr(owner, method)
+
+            before = after = None
+
+            async def pause_once(*args, **kwargs):
+                nonlocal before
+                if paused.is_set():
+                    return await original(*args, **kwargs)
+                if stage_read:
+                    # Keep the real in-flight stage until the winner has paused.
+                    load = store.load_active_model_completion_stage
+
+                    async def hold_stage(sid):
+                        nonlocal before
+                        if paused.is_set():
+                            return await load(sid)
+                        paused.set()
+                        await asyncio.wait_for(dispatched.wait(), 5)
+                        active = await load(sid)
+                        assert active.stage.source_run_epoch == prior.run_epoch + 1
+                        captured.set()
+                        await asyncio.wait_for(release.wait(), 5)
+                        before = await snapshot()
+                        return active
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(store, "load_active_model_completion_stage", hold_stage)
+                        try:
+                            return await original(*args, **kwargs)
+                        finally:
+                            captured.set()
+                if phase != "before_reconcile":
+                    result = await original(*args, **kwargs)
+                paused.set()
+                await asyncio.wait_for(release.wait(), 5)
+                before = await snapshot()
+                if phase == "before_reconcile":
+                    return await original(*args, **kwargs)
+                return result
+
+            async def stale_resume():
+                nonlocal after
+                try:
+                    return await _drain_resume(app, sid, **stale_request)
+                finally:
+                    try:
+                        after = await snapshot()
+                    finally:
+                        finish.set()
+
+            async def winning_resume():
+                try:
+                    await asyncio.wait_for(paused.wait(), 5)
+                    return await _drain_resume(app, sid, **win_request)
+                finally:
+                    release.set()
+
+            with monkeypatch.context() as patched:
+                patched.setattr(owner, method, pause_once)
+                stale, events = await asyncio.gather(
+                    stale_resume(), winning_resume(), return_exceptions=True
+                )
+            terminal = EventType.SESSION_INTERRUPTED if approval else EventType.SESSION_COMPLETED
+            assert isinstance(events, list) and events[-1].type is terminal, events
+            assert before is not None and before == after
+            if outcome in ("in_flight", "tool"):
+                assert before[0].status is SessionStatus.RUNNING
+                assert before[0].run_epoch == prior.run_epoch + 1
+                if outcome == "tool":
+                    assert "pending_tool_round" in before[1]
+                    assert tool.calls == [{}]
+            else:
+                assert before[0].run_epoch == prior.run_epoch + 2
+                if approval:
+                    assert before[0].status is SessionStatus.INTERRUPTED
+                    assert "pending_tool_approval" in before[1]
+                    assert "session_run_operation" not in before[1]
+                    with pytest.raises(SessionApprovalCheckpointPending):
+                        await _drain_resume(app, sid)
+                    assert await snapshot() == before
+                    assert not tool.calls
+                else:
+                    assert before[0].status is SessionStatus.COMPLETED
+            if outcome in ("exact", "approval"):
+                decisions = [
+                    record
+                    for record in before[3]
+                    if record.event.type is EventType.SESSION_EXECUTION_PROFILE_DECIDED
+                    and record.event.payload.get("idempotency_identity") == "adopt"
+                ]
+                assert len(decisions) == 1
+                decision = decisions[0]
+                payload = dict(decision.event.payload)
+                payload.pop("adoption_request_fingerprint")
+                assert isinstance(stale, list) and len(stale) == 1, stale
+                assert stale[0].type is EventType.SESSION_EXECUTION_PROFILE_DECIDED
+                assert stale[0].id == f"cayu_event_{decision.sequence}"
+                assert stale[0].payload == payload
+            elif outcome in ("mismatch", "approval_mismatch", "approval_actor"):
+                assert isinstance(stale, ValueError), stale
+                assert "idempotency key was already used for a different request" in str(stale)
+            else:
+                assert isinstance(stale, SessionRunFenced), stale
+            saved = await store.load(sid)
+            assert saved.run_epoch == prior.run_epoch + 2
+            assert len(observed) == (2 if outcome == "tool" else 1)
+            for deadline in (*observed, saved.execution_deadline):
+                assert deadline.expires_at == winner.expires_at
+                assert deadline.source == winner.source
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["before_activation", "after_activation", "missing"])
+def test_interrupted_resume_checks_owner_when_interaction_closes(phase, monkeypatch) -> None:
+    import contextvars
+
+    from tests.core.test_model_completion_recovery import (
+        _RecordingProvider,
+        _register_runtime,
+        _stage_completed_model_boundary,
+    )
+
+    from cayu.sessions.event_queries import EventQuery
+    from cayu.sessions.interactions import InteractionStatus
+
+    async def scenario() -> None:
+        store = InMemorySessionStore()
+        sid = "interrupted-resume"
+        provider = _RecordingProvider(
+            [[ModelStreamEvent.text_delta("continued"), ModelStreamEvent.completed()]]
+        )
+        staged = await _stage_completed_model_boundary(
+            store, session_id=sid, provider_name=provider.name
+        )
+
+        async def snapshot():
+            return (
+                await store.load(sid),
+                await store.load_checkpoint(sid),
+                await store.load_transcript(sid),
+                await store.query_events(EventQuery(session_id=sid)),
+                await store.load_active_model_completion_stage(sid),
+                await store.load_deferred_interaction_input(sid),
+            )
+
+        async with (
+            _register_runtime(store, provider) as stale,
+            _register_runtime(store, provider) as winner,
+        ):
+            await store.release_run_fence(sid)
+            await store.update_status(sid, SessionStatus.INTERRUPTED)
+            owner, method = (
+                (stale._session_finalization, "activate_latest_open_interaction")
+                if phase != "after_activation"
+                else (stale._session_engine, "_require_active_egress_profile_cutover")
+            )
+            original = getattr(type(owner), method)
+            before = None
+
+            async def close_interaction():
+                await original(owner, sid)
+                closed = await owner.emit_interaction_state(
+                    session=await store.load(sid),
+                    registered_agent=stale._get_registered_agent("assistant"),
+                    environment_name=None,
+                    event_type=EventType.INTERACTION_COMPLETED,
+                    status=InteractionStatus.COMPLETED,
+                )
+                assert closed is not None
+
+            async def complete_first(self, *args, **kwargs):
+                nonlocal before
+                if self is owner and phase == "missing":
+                    # Close the original interaction without a competing invocation.
+                    await asyncio.create_task(close_interaction())
+                elif self is owner:
+                    events = await asyncio.create_task(
+                        _drain_resume(winner, sid), context=contextvars.Context()
+                    )
+                    assert events[-1].type is EventType.SESSION_COMPLETED
+                    before = await snapshot()
+                return await original(self, *args, **kwargs)
+
+            monkeypatch.setattr(type(owner), method, complete_first)
+            if phase == "missing":
+                with pytest.raises(RuntimeError, match="recovery state has no open interaction"):
+                    await _drain_resume(stale, sid)
+                assert not provider.requests
+                active = await store.load_active_model_completion_stage(sid)
+                assert active is not None and active.stage == staged.stage
+                return
+            with pytest.raises(SessionRunFenced):
+                await _drain_resume(stale, sid)
+            assert before is not None and before == await snapshot()
+            assert before[4] is None
+            assert len(provider.requests) == 1
+
+    asyncio.run(scenario())
+
+
 def test_live_completion_absent_replaced_and_status_source_fences(monkeypatch) -> None:
     async def scenario() -> None:
         store = InMemorySessionStore()
@@ -580,28 +935,29 @@ def test_live_completion_absent_replaced_and_status_source_fences(monkeypatch) -
     asyncio.run(scenario())
 
 
-def test_own_and_competing_terminal_repair_deadline_ownership(sqlite_resources) -> None:
-    from unittest.mock import patch
-
+async def seed_unfinalized(store: SQLiteSessionStore, app, sid: str) -> None:
     from tests.core._execution_profile_fixtures import (
         profiled_session_identity,
         run_request_with_registered_tool_ceiling,
     )
 
-    async def seed_unfinalized(store: SQLiteSessionStore, app, sid: str) -> None:
-        await store.create(
-            run_request_with_registered_tool_ceiling(
-                app, agent_name="plain", session_id=sid, messages=[Message.text("user", "start")]
-            ),
-            identity=profiled_session_identity(
-                provider_name="scripted", model="plain", agent_name="plain", app=app
-            ),
-        )
-        await store.append_transcript_messages(sid, [Message.text("user", "start")])
-        await store.append_event(
-            sid, Event(type=EventType.SESSION_STARTED, session_id=sid, agent_name="plain")
-        )
-        await store.update_status(sid, SessionStatus.COMPLETED)
+    await store.create(
+        run_request_with_registered_tool_ceiling(
+            app, agent_name="plain", session_id=sid, messages=[Message.text("user", "start")]
+        ),
+        identity=profiled_session_identity(
+            provider_name="scripted", model="plain", agent_name="plain", app=app
+        ),
+    )
+    await store.append_transcript_messages(sid, [Message.text("user", "start")])
+    await store.append_event(
+        sid, Event(type=EventType.SESSION_STARTED, session_id=sid, agent_name="plain")
+    )
+    await store.update_status(sid, SessionStatus.COMPLETED)
+
+
+def test_own_and_competing_terminal_repair_deadline_ownership(sqlite_resources) -> None:
+    from unittest.mock import patch
 
     async def scenario() -> None:
         async with sqlite_resources as resources, AsyncExitStack() as stack:
@@ -643,6 +999,68 @@ def test_own_and_competing_terminal_repair_deadline_ownership(sqlite_resources) 
                 )
             comp = await store.load("comp-repair")
             assert comp.run_epoch == 2 and comp.execution_deadline.expires_at is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("key", ["adopt", "other"])
+def test_keyed_resume_losing_terminal_repair_replays_only_exact_decision(
+    key, sqlite_resources, monkeypatch
+) -> None:
+    from cayu.sessions.event_queries import EventQuery
+
+    def make_app(store):
+        app = CayuApp(session_store=store, enable_logging=False)
+        provider = ScriptedModelProvider(
+            [ModelStreamEvent.text_delta("ok"), ModelStreamEvent.completed()]
+        )
+        app.register_provider(provider, default=True)
+        app.register_agent(AgentSpec(name="plain", model="plain"))
+        return app
+
+    async def scenario() -> None:
+        async with sqlite_resources as resources, AsyncExitStack() as stack:
+            store = resources.own(SQLiteSessionStore(resources.path("repair.db")))
+            other = resources.own(SQLiteSessionStore(resources.path("repair.db")))
+            app = await stack.enter_async_context(make_app(store))
+            winner = await stack.enter_async_context(make_app(other))
+            sid = "keyed-repair"
+            await seed_unfinalized(store, app, sid)
+            finalization = app._terminal_finalization
+            repair = type(finalization).repair_owned
+            decisions = []
+
+            async def complete_first(self, **kwargs):
+                if self is finalization:
+                    events = await _drain_resume(
+                        winner, sid, expected_run_epoch=0, profile_adoption=make_intent("adopt")
+                    )
+                    assert events[-1].type is EventType.SESSION_COMPLETED
+                    decisions.extend(
+                        record
+                        for record in await other.query_events(EventQuery(session_id=sid))
+                        if record.event.type is EventType.SESSION_EXECUTION_PROFILE_DECIDED
+                    )
+                return await repair(self, **kwargs)
+
+            monkeypatch.setattr(type(finalization), "repair_owned", complete_first)
+            stale = _drain_resume(app, sid, expected_run_epoch=0, profile_adoption=make_intent(key))
+            if key == "adopt":
+                (replay,) = await stale
+                (decision,) = decisions
+                assert replay.type is EventType.SESSION_EXECUTION_PROFILE_DECIDED
+                assert replay.id == f"cayu_event_{decision.sequence}"
+                payload = dict(decision.event.payload)
+                payload.pop("adoption_request_fingerprint")
+                assert replay.payload == payload
+            else:
+                with pytest.raises(
+                    SessionRunFenced,
+                    match="expected run epoch 0, but the session moved to 4 during terminal repair",
+                ):
+                    await stale
+            assert len(decisions) == 1
+            assert (await store.load(sid)).run_epoch == 4
 
     asyncio.run(scenario())
 
@@ -1407,9 +1825,7 @@ def test_concurrent_profile_adoption_pre_prepare_replays_exact_decision_and_fenc
 ) -> None:
     import contextvars
 
-    from cayu.approvals.tools import ResolutionActor, ResolutionActorSource
     from cayu.events import event_durable_sequence
-    from cayu.runtime.execution_profiles import ExecutionProfileAdoptionIntent
     from cayu.sessions.event_queries import EventQuery
 
     async def scenario() -> None:
@@ -1431,15 +1847,6 @@ def test_concurrent_profile_adoption_pre_prepare_replays_exact_decision_and_fenc
             app.register_provider(ScriptedModelProvider(response_factory=respond), default=True)
             app.register_agent(AgentSpec(name="plain", model="plain"))
             await stack.enter_async_context(app)
-
-            def make_intent(key: str, reason: str = "Adopt once"):
-                return ExecutionProfileAdoptionIntent(
-                    idempotency_key=key,
-                    reason=reason,
-                    requested_by=ResolutionActor(
-                        subject="maintainer", source=ResolutionActorSource.REQUEST
-                    ),
-                )
 
             async def stored_decision_oracle(sid: str, key: str):
                 decisions = [

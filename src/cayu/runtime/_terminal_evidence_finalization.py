@@ -191,6 +191,14 @@ _RECOVERY_RESUMABLE_SESSION_STATUSES = {
 }
 
 
+class _ActiveTerminalWork(RuntimeError):
+    """Terminal inspection encountered active work."""
+
+
+class _TerminalRepairFenced(SessionRunFenced):
+    """The expected terminal repair did not release the inspected epoch."""
+
+
 class TerminalEvidenceFinalization:
     """Inspect, repair and settle terminal publication under shared recovery claims.
 
@@ -1318,7 +1326,7 @@ class TerminalEvidenceFinalization:
         ):
             return session, checkpoint
         if self._session_control.has_active_tasks(session.id, exclude_current_control_task=True):
-            raise RuntimeError(
+            raise _ActiveTerminalWork(
                 f"Session has active work while terminal evidence is incomplete: {session.id}"
             )
         repair_result = await self.repair_owned(
@@ -1336,7 +1344,7 @@ class TerminalEvidenceFinalization:
         if expected_run_epoch is not None and (
             not won_repair or current.run_epoch != expected_run_epoch + 2
         ):
-            raise SessionRunFenced(
+            raise _TerminalRepairFenced(
                 f"Resume expected run epoch {expected_run_epoch}, but the session moved to "
                 f"{current.run_epoch} during terminal repair."
             )

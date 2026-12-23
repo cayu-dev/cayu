@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cayu.approvals.user_input import (
     user_input_lifecycle_authority_from_checkpoint,
 )
 from cayu.approvals.wakes import require_no_pending_wake
+from cayu.egress.transitions import (
+    EgressAuthorityTransitionConflict,
+    SessionCheckpointEgressAuthorityTransitionStore,
+)
 from cayu.runtime import _prompt_transition, _session_operation_state
 from cayu.runtime._interruption_coordinator import (
     _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY,
@@ -18,6 +22,14 @@ from cayu.runtime.provider_operations import (
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions._checkpoint_publication import _initial_transcript_pending_interaction_id
+from cayu.sessions._execution_profile_checkpoint import (
+    ActiveInvocationExecutionProfile,
+    active_invocation_execution_profile_from_checkpoint,
+    active_invocation_execution_profile_is_released,
+)
+from cayu.sessions._invocation_lifecycle import invocation_lifecycle_receipt_history_present
+from cayu.sessions._terminal_evidence import _session_run_operation_from_checkpoint
+from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.records import (
     Session,
     SessionApprovalCheckpointPending,
@@ -26,6 +38,13 @@ from cayu.sessions.records import (
     SessionWakeCheckpointPending,
 )
 from cayu.vaults.redaction import SecretRedactor
+
+if TYPE_CHECKING:
+    from cayu.egress.transitions import EgressAuthorityTransitionRecord
+    from cayu.events import Event
+    from cayu.execution_profiles import ExecutionProfileIdentity
+    from cayu.runtime._session_engine import SessionEngine
+    from cayu.runtime._session_run.resume_preparation import _ResumePreparation
 
 
 class _ExpiredIncompleteRecoveryClaim(Exception):
@@ -39,6 +58,87 @@ _RESUMABLE_SESSION_STATUSES = {
     SessionStatus.FAILED,
     SessionStatus.INTERRUPTED,
 }
+
+
+def _require_released_predecessor(session: Session, checkpoint: dict[str, Any] | None) -> None:
+    profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
+    if profile is None and invocation_lifecycle_receipt_history_present(checkpoint):
+        raise SessionRunFenced("Session resume lost its durable predecessor invocation authority.")
+    if profile is not None and not active_invocation_execution_profile_is_released(
+        profile, session_id=session.id, run_epoch=session.run_epoch
+    ):
+        raise SessionRunFenced(
+            "The previous invocation still owns terminal hooks or trailing cleanup."
+        )
+
+
+def _newer_resume_profile(
+    session: Session,
+    checkpoint: dict[str, Any] | None,
+    repair_fence: SessionRunFenced | None = None,
+) -> ActiveInvocationExecutionProfile | None:
+    """Identify a newer owner before interpreting its tool round or approval."""
+    profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
+    if profile is None or profile.run_epoch <= session.run_epoch:
+        return None
+    if profile.session_id != session.id or _session_run_operation_from_checkpoint(checkpoint):
+        raise repair_fence or SessionRunFenced("A newer run claimed the session during resume.")
+    return profile
+
+
+async def _check_resume_owner(
+    engine: SessionEngine,
+    preparation: _ResumePreparation,
+    session: Session,
+    checkpoint: dict[str, Any] | None,
+    candidate: ExecutionProfileIdentity | None,
+    repair_fence: SessionRunFenced | None,
+) -> Event | None:
+    """Before egress cutover, only a released winner can supply a replay."""
+    newer = _newer_resume_profile(session, checkpoint, repair_fence)
+    if newer is None:
+        return None
+    decision = await _replay_after_conflict(engine, preparation, candidate, None, newer)
+    if decision is None:
+        raise repair_fence or SessionRunFenced("A newer run claimed the session during resume.")
+    return decision
+
+
+async def _replay_after_conflict(
+    engine: SessionEngine,
+    preparation: _ResumePreparation,
+    candidate: ExecutionProfileIdentity | None,
+    egress: EgressAuthorityTransitionRecord | None,
+    newer: ActiveInvocationExecutionProfile | None = None,
+) -> Event | None:
+    """Require the original instance and proof of release for a newer checkpoint."""
+    original = preparation.loaded_session
+    store = engine.session_store
+    if egress is not None:
+        transition = await SessionCheckpointEgressAuthorityTransitionStore(store).load(original.id)
+        if transition != egress:
+            raise EgressAuthorityTransitionConflict(
+                "The exact egress authority transition changed before invocation admission."
+            )
+    intent = preparation.request.profile_adoption
+    if intent is None or candidate is None:
+        return None
+    current = await store.load(original.id)
+    if current is None or current.instance_id != original.instance_id:
+        return None
+    if newer is not None and not active_invocation_execution_profile_is_released(
+        newer, session_id=current.id, run_epoch=current.run_epoch
+    ):
+        return None
+    return await engine._replay_execution_profile_decision(
+        session=current,
+        candidate_profile=candidate,
+        intent=intent,
+        adoption_request_fingerprint=preparation.adoption_request_fingerprint,
+        expected_session_instance_id=original.instance_id,
+        expected_run_epoch=current.run_epoch if newer is not None else None,
+        participant_context=preparation.participant_context,
+    )
 
 
 def _reject_pending_provider_operation_disposition(

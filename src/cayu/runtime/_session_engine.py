@@ -104,7 +104,7 @@ from cayu.runtime._interaction_events import (
 from cayu.runtime._model_completion_contracts import (
     ModelCompletionManualRecoveryRequired,
 )
-from cayu.runtime._model_completion_recovery import ModelCompletionRecovery
+from cayu.runtime._model_completion_recovery import ModelCompletionRecovery, _FutureModelStage
 from cayu.runtime._outcome_decision_settlement import completed_outcome
 from cayu.runtime._pending_tool_round_recovery import PendingToolRoundRecovery
 from cayu.runtime._policy_wire import decode as decode_policy_evidence
@@ -159,7 +159,11 @@ from cayu.runtime._task_execution_admission import (
 from cayu.runtime._terminal_event_publication import (
     TerminalEventPublication,
 )
-from cayu.runtime._terminal_evidence_finalization import TerminalEvidenceFinalization
+from cayu.runtime._terminal_evidence_finalization import (
+    TerminalEvidenceFinalization,
+    _ActiveTerminalWork,
+    _TerminalRepairFenced,
+)
 from cayu.runtime._transcript_view import (
     DurableTranscript,
     effective_projection_cursor,
@@ -514,20 +518,13 @@ from cayu.runtime.tool_completion import (
     ToolCompletionPolicy,
     ToolCompletionResult,
 )
-from cayu.sessions._checkpoint_mutations import (
-    runtime_publication_checkpoint_mutation,
-)
-from cayu.sessions._checkpoint_preservation import (
-    _invocation_lifecycle_authority_read_scope,
-)
-from cayu.sessions._checkpoint_publication import (
-    _initial_transcript_pending_interaction_id,
-)
+from cayu.sessions._checkpoint_mutations import runtime_publication_checkpoint_mutation
+from cayu.sessions._checkpoint_preservation import _invocation_lifecycle_authority_read_scope
+from cayu.sessions._checkpoint_publication import _initial_transcript_pending_interaction_id
 from cayu.sessions._deadline_replacement import ExecutionDeadlineAdmission
 from cayu.sessions._execution_profile_checkpoint import (
     ActiveInvocationExecutionProfile,
     active_invocation_execution_profile_from_checkpoint,
-    active_invocation_execution_profile_is_released,
     execution_profile_from_session_metadata,
     model_failover_progress_for_session,
 )
@@ -556,7 +553,6 @@ from cayu.sessions._invocation_lifecycle import (
     InvocationMutationResult,
     PreparedInvocationBinding,
     RejectInvocationCommand,
-    invocation_lifecycle_receipt_history_present,
 )
 from cayu.sessions._invocation_scope import (
     _activate_session_interaction,
@@ -4043,6 +4039,7 @@ class SessionEngine(BeforeStopPolicies):
                 ),
             )
 
+        candidate_execution_profile: ExecutionProfileIdentity | None = None
         if request.profile_adoption is not None:
             replay_model = (
                 requested_target.model
@@ -4060,11 +4057,11 @@ class SessionEngine(BeforeStopPolicies):
                     max_total_attempts=inherited.plan.max_total_attempts,
                 )
             if replay_policy is None:
-                replay_candidate_profile = current_resume_profile(
+                candidate_execution_profile = current_resume_profile(
                     request.max_steps, registered_provider, replay_model
                 )
             else:
-                replay_candidate_profile = (
+                candidate_execution_profile = (
                     execution_profile_admission.resolve_model_failover_execution_profile(
                         policy=replay_policy,
                         primary=ModelTarget(
@@ -4080,7 +4077,7 @@ class SessionEngine(BeforeStopPolicies):
                 )
             replayed_profile_decision = await self._replay_execution_profile_decision(
                 session=loaded_session,
-                candidate_profile=replay_candidate_profile,
+                candidate_profile=candidate_execution_profile,
                 intent=request.profile_adoption,
                 adoption_request_fingerprint=adoption_request_fingerprint,
                 expected_session_instance_id=loaded_session.instance_id,
@@ -4346,6 +4343,37 @@ class SessionEngine(BeforeStopPolicies):
                 )
             return updated_checkpoint
 
+        async def check_resume_owner(
+            checkpoint: dict[str, Any] | None, fence: SessionRunFenced | None = None
+        ) -> Event | None:
+            return await _session_checkpoint_admission._check_resume_owner(
+                self, preparation, loaded_session, checkpoint, candidate_execution_profile, fence
+            )
+
+        async def read_boundary(op: Awaitable[_OperationResultT]) -> _OperationResultT | Event:
+            try:
+                return await op
+            except (_FutureModelStage, _ActiveTerminalWork, _TerminalRepairFenced) as error:
+                repair_fence = error if isinstance(error, _TerminalRepairFenced) else None
+                if repair_fence is not None and request.profile_adoption is None:
+                    raise
+                latest = await self.session_store.load_checkpoint(loaded_session.id)
+                replay = await check_resume_owner(latest, repair_fence)
+                if replay is None:
+                    raise
+                return replay
+
+        async def reconcile_prompts(
+            checkpoint: dict[str, Any] | None, *, persist: bool
+        ) -> dict[str, Any] | None:
+            return await _prompt_transition._reconcile_committed_prompt_transition_intents(
+                session_store=self.session_store,
+                source_session_id=loaded_session.id,
+                checkpoint=checkpoint,
+                clock=self._clock,
+                persist=persist,
+            )
+
         def claim_resumable_checkpoint(
             current_session: Session,
             current_checkpoint: dict[str, Any] | None,
@@ -4373,14 +4401,19 @@ class SessionEngine(BeforeStopPolicies):
                 queue_task_id=queue_task_id,
             )
 
+        load_stage = self._model_completion_recovery.load_model_completion_boundary
         # Report deterministic checkpoint conflicts before claiming the session,
         # then repeat the same validation inside the atomic transition below so a
         # concurrent checkpoint update cannot bypass the guard.
         if request.failover is not None:
             recovery_checkpoint = await self.session_store.load_checkpoint(loaded_session.id)
-            recovery_stage = await self._model_completion_recovery.load_model_completion_boundary(
-                loaded_session
-            )
+            if (replay := await check_resume_owner(recovery_checkpoint)) is not None:
+                yield replay
+                return
+            recovery_stage = await read_boundary(load_stage(loaded_session))
+            if isinstance(recovery_stage, Event):
+                yield recovery_stage
+                return
             if (
                 recovery_stage is not None
                 or pending_round_reader.pending_tool_round_from_checkpoint(
@@ -4404,39 +4437,21 @@ class SessionEngine(BeforeStopPolicies):
         await require_no_incomplete_recovery_claim()
         await settle_expired_session_operation()
         checkpoint = await self.session_store.load_checkpoint(loaded_session.id)
-        checkpoint = await _prompt_transition._reconcile_committed_prompt_transition_intents(
-            session_store=self.session_store,
-            source_session_id=loaded_session.id,
-            checkpoint=checkpoint,
-            clock=self._clock,
-            persist=False,
-        )
+        if (replay := await check_resume_owner(checkpoint)) is not None:
+            yield replay
+            return
+        checkpoint = await reconcile_prompts(checkpoint, persist=False)
         validate_resumable_checkpoint(loaded_session, checkpoint)
-        active_invocation_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
-        if active_invocation_profile is None and invocation_lifecycle_receipt_history_present(
-            checkpoint
-        ):
-            raise SessionRunFenced(
-                "Session resume lost its durable predecessor invocation authority."
-            )
-        if active_invocation_profile is not None and not (
-            active_invocation_execution_profile_is_released(
-                active_invocation_profile,
-                session_id=loaded_session.id,
-                run_epoch=loaded_session.run_epoch,
-            )
-        ):
-            raise SessionRunFenced(
-                "The previous invocation still owns terminal hooks or trailing cleanup."
-            )
+        _session_checkpoint_admission._require_released_predecessor(loaded_session, checkpoint)
         # An in-flight provider dispatch has an ambiguous external outcome and
         # must reject resume without mutating the session. Check that boundary
         # before terminal-evidence reconciliation, which may perform a fenced
         # repair and advance the durable run epoch.
         model_failover: execution_profile_admission.ModelFailoverProfileResolution | None = None
-        active_model_completion_boundary = (
-            await self._model_completion_recovery.load_model_completion_boundary(loaded_session)
-        )
+        active_model_completion_boundary = await read_boundary(load_stage(loaded_session))
+        if isinstance(active_model_completion_boundary, Event):
+            yield active_model_completion_boundary
+            return
         if active_model_completion_boundary is None:
             pending_model_completion = False
         else:
@@ -4486,12 +4501,14 @@ class SessionEngine(BeforeStopPolicies):
                 "Contracted tasks require the verifier-aware execution entrance."
             ) from None
         checkpoint = await self.session_store.load_checkpoint(loaded_session.id)
-        checkpoint = await _prompt_transition._reconcile_committed_prompt_transition_intents(
-            session_store=self.session_store,
-            source_session_id=loaded_session.id,
-            checkpoint=checkpoint,
-            clock=self._clock,
-        )
+        if (replay := await check_resume_owner(checkpoint)) is not None:
+            yield replay
+            return
+        reconciled = await reconcile_prompts(checkpoint, persist=True)
+        if reconciled is not checkpoint and (replay := await check_resume_owner(reconciled)):
+            yield replay
+            return
+        checkpoint = reconciled
         validate_resumable_checkpoint(loaded_session, checkpoint)
         deadline_admission = preparation.deadline_admission
 
@@ -4507,19 +4524,25 @@ class SessionEngine(BeforeStopPolicies):
                     update={"expected_run_epoch": repaired.run_epoch}
                 )
 
-        (
-            loaded_session,
-            checkpoint,
-        ) = await self._terminal_finalization.reconcile_before_continuation(
-            session=loaded_session,
-            checkpoint=checkpoint,
-            expected_run_epoch=(
-                loaded_session.run_epoch
-                if request.expected_run_epoch is not None or deadline_admission is not None
-                else None
-            ),
-            on_own_repair=advance_after_own_repair if deadline_admission is not None else None,
+        reconciled_session = await read_boundary(
+            self._terminal_finalization.reconcile_before_continuation(
+                session=loaded_session,
+                checkpoint=checkpoint,
+                expected_run_epoch=(
+                    loaded_session.run_epoch
+                    if request.expected_run_epoch is not None or deadline_admission is not None
+                    else None
+                ),
+                on_own_repair=advance_after_own_repair if deadline_admission is not None else None,
+            )
         )
+        if isinstance(reconciled_session, Event):
+            yield reconciled_session
+            return
+        loaded_session, checkpoint = reconciled_session
+        if (replay := await check_resume_owner(checkpoint)) is not None:
+            yield replay
+            return
         validate_resumable_checkpoint(loaded_session, checkpoint)
 
         require_foreground_checkpoint(loaded_session, checkpoint)
@@ -4548,7 +4571,6 @@ class SessionEngine(BeforeStopPolicies):
             capability_ceiling=effective_tool_capability_ceiling,
         )
         candidate_runtime_identity: SessionRuntimeIdentity | None = None
-        candidate_execution_profile: ExecutionProfileIdentity | None = None
         execution_profile_decision: ExecutionProfileDecision | None = None
         if not continuing_recovery_boundary:
             candidate_runtime_identity = SessionRuntimeIdentity(
@@ -5020,6 +5042,10 @@ class SessionEngine(BeforeStopPolicies):
                 loaded_session.id
             )
             if interaction_id is None:
+                latest = await self.session_store.load_checkpoint(loaded_session.id)
+                newer = _session_checkpoint_admission._newer_resume_profile(loaded_session, latest)
+                if newer is not None:
+                    raise SessionRunFenced("A newer run claimed the session during resume.")
                 raise RuntimeError(
                     "Pending model or tool recovery state has no open interaction. "
                     "Pre-interaction prerelease recovery state is unsupported."
@@ -5190,106 +5216,103 @@ class SessionEngine(BeforeStopPolicies):
         egress_profile_activation = (
             None if egress_environment_handoff is None else egress_environment_handoff.transition
         )
-        # Egress cutover is a durable mutation that may advance the checkpoint
-        # before invocation admission.  Admission must bind the resulting
-        # state, rather than the snapshot loaded before that mutation.  A
-        # competing write after this reload is still rejected by the atomic
-        # command's expected checkpoint digest.
-        checkpoint = await self.session_store.load_checkpoint(loaded_session.id)
-        checkpoint = await _prompt_transition._reconcile_committed_prompt_transition_intents(
-            session_store=self.session_store,
-            source_session_id=loaded_session.id,
-            checkpoint=checkpoint,
-            clock=self._clock,
-            persist=False,
-        )
-        admission_source_active_profile = active_invocation_execution_profile_from_checkpoint(
-            checkpoint
-        )
-        require_foreground_checkpoint(loaded_session, checkpoint)
-        if registered_environment is not None:
-            # Admission below binds this checkpoint digest, closing the race
-            # with a snapshot reservation after the initial read-only check.
-            _require_execution_snapshot_binding(
-                execution_snapshot_registry(checkpoint), registered_environment
-            )
-        claimed_checkpoint = claim_resumable_checkpoint(loaded_session, checkpoint)
-        if target_changed:
-            # Publish new model positions atomically with the target change.
-            claimed_checkpoint = remap_model_positions_in_checkpoint(
-                claimed_checkpoint, position_map=recall_anchor_index_map
-            )
-        if required_foreground_terminal is not None and required_foreground_continuation is None:
-            existing_terminal = claimed_checkpoint.get(FOREGROUND_CHILD_TERMINAL_KEY)
-            selected_terminal = required_foreground_terminal.model_dump(mode="json")
-            if existing_terminal is not None and existing_terminal != selected_terminal:
-                raise SessionRunFenced(
-                    "Foreground continuation selected a different child outcome."
+        newer = None
+        at_admission = False
+        try:
+            # Reload after egress cutover and check ownership before interpreting approvals.
+            checkpoint = await self.session_store.load_checkpoint(loaded_session.id)
+            newer = _session_checkpoint_admission._newer_resume_profile(loaded_session, checkpoint)
+            if newer is not None:
+                raise SessionRunFenced("A newer run claimed the session during resume.")
+            checkpoint = await reconcile_prompts(checkpoint, persist=False)
+            predecessor = active_invocation_execution_profile_from_checkpoint(checkpoint)
+            require_foreground_checkpoint(loaded_session, checkpoint)
+            if registered_environment is not None:
+                # Admission below binds this checkpoint digest, closing the race
+                # with a snapshot reservation after the initial read-only check.
+                _require_execution_snapshot_binding(
+                    execution_snapshot_registry(checkpoint), registered_environment
                 )
-            claimed_checkpoint[FOREGROUND_CHILD_TERMINAL_KEY] = selected_terminal
-        target_active_profile = ActiveInvocationExecutionProfile(
-            session_id=loaded_session.id,
-            interaction_id=interaction_id,
-            run_epoch=loaded_session.run_epoch + 1,
-            profile=invocation_profile,
-        )
-        invocation_profile = target_active_profile.profile
-        target_model = (
-            requested_target.model
-            if target_changed and requested_target is not None
-            else loaded_session.model
-        )
-        adopted_runtime_identity: SessionRuntimeIdentity | None = None
-        if (
-            execution_profile_decision is not None
-            and execution_profile_decision.kind is ExecutionProfileDecisionKind.ADOPTED
-            and ExecutionProfileComponentClass.RUNTIME
-            in execution_profile_decision.changed_component_classes
-        ):
-            if candidate_runtime_identity is None:
-                raise AssertionError(
-                    "Runtime profile adoption lost its complete candidate identity."
+            claimed_checkpoint = claim_resumable_checkpoint(loaded_session, checkpoint)
+            if target_changed:
+                # Publish new model positions atomically with the target change.
+                claimed_checkpoint = remap_model_positions_in_checkpoint(
+                    claimed_checkpoint, position_map=recall_anchor_index_map
                 )
-            adopted_runtime_identity = copy_session_runtime_identity(candidate_runtime_identity)
-        prepared_invocation_context = _authenticated_invocation_context(
-            active_profile=target_active_profile,
-            binding=PreparedInvocationBinding(
+            if (
+                required_foreground_terminal is not None
+                and required_foreground_continuation is None
+            ):
+                existing_terminal = claimed_checkpoint.get(FOREGROUND_CHILD_TERMINAL_KEY)
+                selected_terminal = required_foreground_terminal.model_dump(mode="json")
+                if existing_terminal is not None and existing_terminal != selected_terminal:
+                    raise SessionRunFenced(
+                        "Foreground continuation selected a different child outcome."
+                    )
+                claimed_checkpoint[FOREGROUND_CHILD_TERMINAL_KEY] = selected_terminal
+            target_active_profile = ActiveInvocationExecutionProfile(
                 session_id=loaded_session.id,
-                session_instance_id=loaded_session.instance_id,
                 interaction_id=interaction_id,
                 run_epoch=loaded_session.run_epoch + 1,
-                agent_name=loaded_session.agent_name,
-                provider_name=registered_provider.name,
-                model=target_model,
-                runtime_name=(
-                    loaded_session.runtime_name
-                    if adopted_runtime_identity is None
-                    else adopted_runtime_identity.runtime_name
+                profile=invocation_profile,
+            )
+            invocation_profile = target_active_profile.profile
+            target_model = (
+                requested_target.model
+                if target_changed and requested_target is not None
+                else loaded_session.model
+            )
+            adopted_runtime_identity: SessionRuntimeIdentity | None = None
+            if (
+                execution_profile_decision is not None
+                and execution_profile_decision.kind is ExecutionProfileDecisionKind.ADOPTED
+                and ExecutionProfileComponentClass.RUNTIME
+                in execution_profile_decision.changed_component_classes
+            ):
+                if candidate_runtime_identity is None:
+                    raise AssertionError(
+                        "Runtime profile adoption lost its complete candidate identity."
+                    )
+                adopted_runtime_identity = copy_session_runtime_identity(candidate_runtime_identity)
+            prepared_invocation_context = _authenticated_invocation_context(
+                active_profile=target_active_profile,
+                binding=PreparedInvocationBinding(
+                    session_id=loaded_session.id,
+                    session_instance_id=loaded_session.instance_id,
+                    interaction_id=interaction_id,
+                    run_epoch=loaded_session.run_epoch + 1,
+                    agent_name=loaded_session.agent_name,
+                    provider_name=registered_provider.name,
+                    model=target_model,
+                    runtime_name=(
+                        loaded_session.runtime_name
+                        if adopted_runtime_identity is None
+                        else adopted_runtime_identity.runtime_name
+                    ),
+                    runtime_version=(
+                        loaded_session.runtime_version
+                        if adopted_runtime_identity is None
+                        else adopted_runtime_identity.runtime_version
+                    ),
+                    runtime_build_provenance=(
+                        loaded_session.runtime_build_provenance
+                        if adopted_runtime_identity is None
+                        else adopted_runtime_identity.runtime_build_provenance
+                    ),
+                    environment_name=_environment_name(registered_environment),
                 ),
-                runtime_version=(
-                    loaded_session.runtime_version
-                    if adopted_runtime_identity is None
-                    else adopted_runtime_identity.runtime_version
-                ),
-                runtime_build_provenance=(
-                    loaded_session.runtime_build_provenance
-                    if adopted_runtime_identity is None
-                    else adopted_runtime_identity.runtime_build_provenance
-                ),
-                environment_name=_environment_name(registered_environment),
-            ),
-            validated_profile=invocation_profile,
-            registered_agent=registered_agent,
-            registered_provider=registered_provider,
-            registered_environment=registered_environment,
-            runtime_hooks=self._runtime_hooks,
-            loop_policies=self._loop_policies,
-            request_loop_policies=request.loop_policies,
-            budget_policy=budget_policy,
-            tool_capability_ceiling=effective_tool_capability_ceiling,
-            targeted_tool_grants=prepared_targeted_tool_grants,
-        )
-        try:
+                validated_profile=invocation_profile,
+                registered_agent=registered_agent,
+                registered_provider=registered_provider,
+                registered_environment=registered_environment,
+                runtime_hooks=self._runtime_hooks,
+                loop_policies=self._loop_policies,
+                request_loop_policies=request.loop_policies,
+                budget_policy=budget_policy,
+                tool_capability_ceiling=effective_tool_capability_ceiling,
+                targeted_tool_grants=prepared_targeted_tool_grants,
+            )
+            at_admission = True
             if preparation.deadline_blocked:
                 raise SessionRunFenced(
                     f"Session {loaded_session.id} changed before resume could be admitted."
@@ -5325,7 +5348,7 @@ class SessionEngine(BeforeStopPolicies):
                 model_transition=model_transition,
                 execution_profile_decision=execution_profile_decision,
                 adopted_runtime_identity=adopted_runtime_identity,
-                expected_active_profile=admission_source_active_profile,
+                expected_active_profile=predecessor,
                 deadline_admission=deadline_admission,
             )
             if execution_to_wait is not None:
@@ -5367,36 +5390,17 @@ class SessionEngine(BeforeStopPolicies):
                     _deactivate_session_interaction(loaded_session.id)
                 return
             session = admission_result.session
-        except (SessionRunFenced, SessionStatusConflict, ValueError) as admission_error:
-            if egress_profile_activation is not None:
-                current_egress_transition = await SessionCheckpointEgressAuthorityTransitionStore(
-                    self.session_store
-                ).load(loaded_session.id)
-                if current_egress_transition != egress_profile_activation:
-                    if continuing_recovery_boundary:
-                        _deactivate_session_interaction(loaded_session.id)
-                    raise EgressAuthorityTransitionConflict(
-                        "The exact egress authority transition changed before invocation admission."
-                    ) from admission_error
-            if request.profile_adoption is not None and candidate_execution_profile is not None:
-                current_session = await self.session_store.load(loaded_session.id)
-                if (
-                    current_session is not None
-                    and current_session.instance_id == loaded_session.instance_id
-                ):
-                    replayed_profile_decision = await self._replay_execution_profile_decision(
-                        session=current_session,
-                        candidate_profile=candidate_execution_profile,
-                        intent=request.profile_adoption,
-                        adoption_request_fingerprint=adoption_request_fingerprint,
-                        expected_session_instance_id=loaded_session.instance_id,
-                        participant_context=participant_context,
-                    )
-                    if replayed_profile_decision is not None:
-                        yield replayed_profile_decision
-                        return
+        except (SessionRunFenced, SessionStatusConflict, ValueError):
             if continuing_recovery_boundary:
                 _deactivate_session_interaction(loaded_session.id)
+            if newer is None and not at_admission:
+                raise
+            replay = await _session_checkpoint_admission._replay_after_conflict(
+                self, preparation, candidate_execution_profile, egress_profile_activation, newer
+            )
+            if replay is not None:
+                yield replay
+                return
             raise
         except BaseException:
             if continuing_recovery_boundary:
