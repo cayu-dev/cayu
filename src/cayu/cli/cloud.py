@@ -128,6 +128,7 @@ from cayu.cli._cloud_gateway_delegations import DelegationError
 from cayu.cli._cloud_gateway_providers import WRITES as GATEWAY_PROVIDER_WRITES
 from cayu.cli._cloud_hosts import add_hosts_parser, hosts_command
 from cayu.cli._cloud_inbox import DECISIONS as INBOX_DECISIONS
+from cayu.cli._cloud_inbox import MARKS as INBOX_MARKS
 from cayu.cli._cloud_inbox import add_inbox_parser, inbox_command
 from cayu.cli._cloud_kept_changes import (
     KeptChangeRefusalError,
@@ -298,6 +299,8 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("console", "deploy"): "agent_slug",
     # A decision on an inbox item acts on the Agent whose item it is.
     **{("inbox", action): "agent" for action in INBOX_DECISIONS},
+    # The person's own marks, in the Inbox of the Organization acted in.
+    **{("inbox", action): "organization" for action in INBOX_MARKS},
     ("eval", "run"): "agent",
     ("eval", "runs", "cancel"): "agent",
     ("eval", "baseline"): "agent",

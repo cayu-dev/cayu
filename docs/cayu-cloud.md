@@ -71,7 +71,7 @@ top-level commands are:
 - `console list|insights|activity|create|rename|delete|show|stop|retry|wake|preview|instruct|answer|events|diff|restore|source|pull|push|deploy|pull-request|deploy-merged`
   for [Console projects](#console-projects), including
   [working on one with your own coding agent](#working-on-a-console-project-locally);
-- `inbox list|show|approve|deny|answer|dismiss|keep|drop|decisions` for
+- `inbox list|count|mark-read|mark-unread|show|approve|deny|answer|dismiss|keep|drop|decisions` for
   [what your Agents are waiting on a person for](#the-organizations-inbox);
 - `eval run|runs|compare|baseline` to [run an Agent's evals](#running-an-agents-evals) and
   read its eval runs;
@@ -6246,6 +6246,8 @@ Cloud](#approvals-in-cayu-cloud)); Cloud records that they wait, not what they a
 ```console
 cayu cloud inbox count
 cayu cloud inbox list
+cayu cloud inbox list --unread
+cayu cloud inbox mark-read ID ID
 cayu cloud inbox list --from-agents
 cayu cloud inbox list --application my-agent
 cayu cloud inbox show ITEM_ID --application my-agent
@@ -6267,6 +6269,12 @@ cayu cloud inbox decisions --application my-agent --since 2d --outcome failed --
   (`application_id`), `since` and `title`, and the `page` that decides it when that isn't the
   Inbox. An `agent` item has no `title`: `show` its `item_id` to read what it asks, which wakes
   a sleeping Agent. `products` says when each product's list was last read.
+- **Read and unread.** Cloud keeps which items each person has opened, so an item says whether
+  you have (`seen`), `count` says how many you haven't (`unseen`), and `list --unread` lists only
+  those. Opening an item in the portal marks it; `mark-read` and `mark-unread` take one or more
+  `id`s from the list and do the same from here. Marks are yours alone and decide nothing. An
+  API key has none (`person_required`), and a Cloud that keeps no marks answers
+  `inbox_marks_unsupported`.
 - **Reading the Agents.** Knowledge proposals and notices are only on the Agents, so they aren't
   in that list. `list --from-agents` reads every active Agent you may see: each item with what it
   asks and the `decisions` it takes, `agents` saying which were read and why any weren't

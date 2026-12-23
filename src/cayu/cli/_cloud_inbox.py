@@ -4,7 +4,8 @@ Each command calls Cayu Cloud's inbox routes with the `cayu cloud login` (or a s
 context's API key) and prints one JSON document. `list` and `count` read what waits from Cloud's
 own records (`GET /v1/inbox/rows` and `/v1/inbox/count`), which wakes no Agent and says nothing of
 what an Agent's item asks. `list --from-agents` reads the Agents instead (`GET /v1/inbox`), and
-`list --application` one Agent's own inbox. A decision is carried to the
+`list --application` one Agent's own inbox. `mark-read` and `mark-unread` keep which rows the
+person has opened (`POST /v1/inbox/seen`), as the portal's Inbox shows them. A decision is carried to the
 Agent as the signed-in person (`POST /v1/applications/{id}/inbox/{item_id}/settle`), and
 `decisions` lists Cloud's records of the decisions it carried and what each Agent answered.
 
@@ -51,6 +52,8 @@ from cayu.cli._inbox_client import (
 
 #: The decisions an item takes, each a command of its own.
 DECISIONS = ("approve", "deny", "answer", "recover", "dismiss", "keep", "drop")
+#: What marks items as opened by the person, or not.
+MARKS = ("mark-read", "mark-unread")
 _APPLICATION_HELP = "The Agent's name, slug or id."
 _RECOVER_HELP = (
     " The item's `recovery`, which `show` prints, says what it takes: nothing for a lookup, "
@@ -105,11 +108,38 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
             "Agent is read, and woken, only when one of its sessions waits for a person."
         ),
     )
+    where.add_argument(
+        "--unread",
+        action="store_true",
+        help="Only what you haven't opened, in the portal or by `mark-read`.",
+    )
     actions.add_parser(
         "count",
         help="How many items `list` has, without waking an Agent.",
-        description="How many items `cayu cloud inbox list` has, from Cayu Cloud's own records.",
+        description=(
+            "How many items `cayu cloud inbox list` has (`waiting`), and how many of them you "
+            "haven't opened (`unseen`), from Cayu Cloud's own records."
+        ),
     )
+    for name, what in (
+        ("mark-read", "Mark items as opened by you."),
+        ("mark-unread", "Mark items as not opened by you."),
+    ):
+        mark = actions.add_parser(
+            name,
+            help=what,
+            description=(
+                f"{what} The marks are yours alone and the portal's Inbox shows the same ones. "
+                "Marking decides nothing. An API key has no marks. Prints how many items wait "
+                "(`waiting`) and how many of them you haven't opened (`unseen`)."
+            ),
+        )
+        mark.add_argument(
+            "row_ids",
+            nargs="+",
+            metavar="ID",
+            help="An item's `id` in `cayu cloud inbox list` (not its `item_id`).",
+        )
 
     show = actions.add_parser(
         "show",
@@ -234,7 +264,12 @@ def inbox_command(
             return _answer(action, client.request("GET", _agent(application_id)))
         if arguments.from_agents:
             return _answer(action, client.request("GET", "/v1/inbox"))
+        if arguments.unread:
+            _require_person(client)
+            return _answer(action, _unread(_records(client, "rows")))
         return _answer(action, _records(client, "rows"))
+    if action in MARKS:
+        return _answer(action, _mark(client, arguments.row_ids, seen=action == "mark-read"))
     if action == "decisions":
         return _answer(action, _decisions(arguments, client, application_id))
     assert application_id is not None
@@ -270,15 +305,60 @@ def _records(client: CloudApiClient, what: str) -> dict[str, Any]:
     try:
         return client.request("GET", f"/v1/inbox/{what}")
     except CloudApiError as exc:
-        # Neither route takes a name that could be missing, so a 404 or 405 that gives no
-        # reason of its own means the route itself is.
-        if exc.status_code in {404, 405} and exc.code is None and not exc.structured:
+        if _no_such_route(exc):
             raise CloudApiError(
                 "inbox_records_unsupported",
                 "This Cayu Cloud doesn't list what waits from its own records yet. "
                 "`cayu cloud inbox list --from-agents` reads the Agents.",
                 status_code=exc.status_code,
             ) from None
+        raise
+
+
+def _no_such_route(exc: CloudApiError) -> bool:
+    """Whether this Cloud lacks the route, for one that takes no name that could be missing: a
+    404 or 405 that gives no reason of its own."""
+
+    return exc.status_code in {404, 405} and exc.code is None and not exc.structured
+
+
+def _marks_unsupported(status_code: int | None = None) -> CloudApiError:
+    return CloudApiError(
+        "inbox_marks_unsupported",
+        "This Cayu Cloud doesn't keep which items you have opened yet.",
+        status_code=status_code,
+    )
+
+
+def _require_person(client: CloudApiClient) -> None:
+    """Refuse an API key, whose list Cloud answers with every item unopened."""
+
+    if client.request("GET", "/v1/me").get("authentication") == "api_key":
+        raise CloudApiError(
+            "person_required",
+            "Only a signed-in person has opened items; an API key has none. List them without "
+            "--unread, or sign in with `cayu cloud login`.",
+            status_code=403,
+            code="person_required",
+        )
+
+
+def _unread(rows: dict[str, Any]) -> dict[str, Any]:
+    """Cloud's list with only what the person hasn't opened."""
+
+    items = rows.get("items")
+    items = items if isinstance(items, list) else []
+    if any(not isinstance(item, dict) or not isinstance(item.get("seen"), bool) for item in items):
+        raise _marks_unsupported()
+    return {**rows, "items": [item for item in items if not item["seen"]]}
+
+
+def _mark(client: CloudApiClient, row_ids: list[str], *, seen: bool) -> dict[str, Any]:
+    try:
+        return client.request("POST", "/v1/inbox/seen", payload={"ids": row_ids, "seen": seen})
+    except CloudApiError as exc:
+        if _no_such_route(exc):
+            raise _marks_unsupported(exc.status_code) from None
         raise
 
 

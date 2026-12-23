@@ -60,7 +60,7 @@ def test_help_lists_every_inbox_command(capsys: pytest.CaptureFixture[str]) -> N
 
     assert raised.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
-    for command in ("list", "count", "show", *DECISIONS, "decisions"):
+    for command in ("list", "count", "mark-read", "mark-unread", "show", *DECISIONS, "decisions"):
         assert command in help_text
     assert "cayu inbox --application NAME" in help_text
 
@@ -133,6 +133,68 @@ def test_a_refusal_with_its_own_reason_is_not_taken_for_a_missing_route(
 
     assert code != 0
     assert refused["error"]["category"] != "inbox_records_unsupported", refused
+
+
+def test_unread_lists_what_the_person_has_not_opened_and_marking_sends_the_rows(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    opened, new = {"id": "row-1", "seen": True}, {"id": "row-2", "seen": False}
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", "/v1/inbox/rows"): httpx.Response(200, json={"items": [opened, new]}),
+            ("POST", "/v1/inbox/seen"): httpx.Response(200, json={"waiting": 2, "unseen": 0}),
+        }
+    )
+
+    code, unread = _run(["list", "--unread"], capsys)
+    assert (code, unread["result"]["items"]) == (0, [new]), unread
+
+    for command, seen in (("mark-read", True), ("mark-unread", False)):
+        # A mark is kept in one Organization, so the command names it and says where it acted.
+        code, marked = _run([command, "row-1", "row-2", "--organization", "org_test"], capsys)
+        assert (code, marked["operation"]) == (0, f"inbox.{command}"), marked
+        assert marked["result"] == {"waiting": 2, "unseen": 0}
+        assert marked["organization"]["id"] == "org_test", marked
+        sent = json.loads(fake.requests[-1].content)
+        assert sent == {"ids": ["row-1", "row-2"], "seen": seen}
+
+
+@pytest.mark.parametrize("command", [["list", "--unread"], ["mark-read", "row-1"]])
+def test_a_cloud_that_keeps_no_marks_says_so(
+    cloud, capsys: pytest.CaptureFixture[str], command: list[str]
+) -> None:
+    cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", "/v1/inbox/rows"): httpx.Response(200, json={"items": [{"id": "row-1"}]}),
+            ("POST", "/v1/inbox/seen"): httpx.Response(405, json={"detail": "Method Not Allowed"}),
+        }
+    )
+
+    code, refused = _run(command, capsys)
+
+    assert (code, refused["error"]["category"]) == (2, "inbox_marks_unsupported"), refused
+
+
+def test_an_api_key_has_opened_nothing_to_list_by(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key = {"organization_id": "org_1", "authentication": "api_key"}
+    rows = {"items": [{"id": "row-1", "seen": False}]}
+    cloud(
+        {
+            ("GET", _ME): httpx.Response(200, json=key),
+            ("GET", "/v1/inbox/rows"): httpx.Response(200, json=rows),
+        }
+    )
+
+    code, refused = _run(["list", "--unread"], capsys)
+    assert (code, refused["error"]["category"]) == (2, "person_required"), refused
+    code, listed = _run(["list"], capsys)
+    assert (code, listed["result"]) == (0, rows), listed
 
 
 def test_list_takes_one_agent_or_all_of_them(capsys: pytest.CaptureFixture[str]) -> None:
