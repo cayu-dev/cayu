@@ -388,3 +388,35 @@ jobs:
             --title "$GITHUB_REF_NAME" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             "${release_flags[@]}"
+
+  # The scheduled scaffold check fails while main's scaffold is ahead of PyPI. Run it again
+  # on the version just published, so that failure doesn't stand until the next night. The
+  # public repository does it once its release exists. The private mirror never publishes:
+  # its release tag is pushed after publication, and this job runs once the skipped
+  # publication jobs settle. A prerelease isn't what `pip install cayu` installs, so it
+  # changes nothing there.
+  scaffold-check:
+    name: Check main's scaffold against the release
+    if: >-
+      !cancelled() &&
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.package-build.outputs.prerelease == 'false' &&
+      (needs.github-release.result == 'success' ||
+      (github.event.repository.private && needs.github-release.result == 'skipped'))
+    needs: [package-build, github-release]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_ANCILLARY || '["ubuntu-latest"]') }}
+    timeout-minutes: 5
+    # The check is a drift signal, so failing to start it doesn't fail a release.
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the scaffold check on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run scaffold-release.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref main \
+            -f version="${GITHUB_REF_NAME#v}"

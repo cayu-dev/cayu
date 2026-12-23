@@ -73,6 +73,7 @@ def test_release_jobs_pin_every_external_action_to_immutable_commit() -> None:
             "generated-projects",
             "publish",
             "github-release",
+            "scaffold-check",
         )
         for reference in _action_references(_job_block(workflow, job_name))
         if not reference.startswith("./")
@@ -98,6 +99,7 @@ def test_pull_requests_and_manual_runs_keep_selected_high_value_gates() -> None:
         "generated-projects",
         "publish",
         "github-release",
+        "scaffold-check",
     }
     for core_job in ("static", "python-tests"):
         assert "startsWith(github.ref, 'refs/tags/v')" not in _job_block(workflow, core_job)
@@ -544,6 +546,24 @@ def test_draft_prs_skip_every_independent_worker_before_allocation() -> None:
     for name in ("sqlite-cancellation", "fault-injection", "dashboard"):
         assert "needs: verification-scope" in _job_block(workflow, name)
     assert "needs: [verification-scope, package-build]" in _job_block(workflow, "package")
+
+
+def test_a_release_reruns_the_scaffold_check_where_it_was_published_or_mirrored() -> None:
+    block = _job_block(_CI_WORKFLOW.read_text(), "scaffold-check")
+    condition = block.split("needs:", 1)[0]
+    assert "github.event_name == 'push'" in condition
+    assert "startsWith(github.ref, 'refs/tags/v')" in condition
+    assert "needs.package-build.outputs.prerelease == 'false'" in condition
+    assert "needs.github-release.result == 'success'" in condition
+    assert (
+        "github.event.repository.private && needs.github-release.result == 'skipped'" in condition
+    )
+    assert "continue-on-error: true" in block
+    assert "actions: write" in block
+    assert "contents:" not in block
+    assert "gh workflow run scaffold-release.yml" in block
+    assert "--ref main" in block
+    assert "actions: write" not in _job_block(_CI_WORKFLOW.read_text(), "github-release")
 
 
 def test_manual_tag_validation_cannot_publish() -> None:

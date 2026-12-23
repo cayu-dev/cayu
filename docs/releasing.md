@@ -70,7 +70,12 @@ Leave release notes unchanged until preparation of the next release.
 The scheduled/manual `Main scaffold against latest release` workflow generates a
 project from `main` and runs its tests against the latest PyPI Cayu in an isolated
 environment. It reports scaffold/release drift without gating publication: new
-scaffold APIs can make it fail until their matching release is published.
+scaffold APIs can make it fail until their matching release is published. For a
+release that isn't a prerelease, CI's `Check main's scaffold against the release` job
+dispatches it on the released version, so the failure clears with the release: in the
+public repository once the GitHub release exists, and in the private mirror when the
+release tag is pushed there. Push the tag to the private mirror only after PyPI has the
+release, because the check waits about five minutes for the version.
 
 CI retains the shared wheel and source archives for three days so package checks,
 approval, and publication consume the same bytes. Complete approval within that

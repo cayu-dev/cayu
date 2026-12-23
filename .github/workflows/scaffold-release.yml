@@ -1,11 +1,18 @@
 name: Main scaffold against latest release
 
 # This is a drift signal, not a publication prerequisite: new scaffold APIs can
-# deliberately precede their release. A failure stays visible until publication.
+# deliberately precede their release. A failure stays visible until publication:
+# CI's "Check main's scaffold against the release" job dispatches this workflow with
+# the released version, so the signal clears then and not at the next scheduled run.
 on:
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:
+    inputs:
+      version:
+        description: Cayu version to install from PyPI (default, the latest release)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -26,9 +33,24 @@ jobs:
           uv sync --frozen --python 3.13
           uv run --no-sync cayu new release-proof --dir "$RUNNER_TEMP" --provider neutral --execution none
       - name: Install the latest release in an isolated environment
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           uv venv --python 3.13 "$RUNNER_TEMP/release-runtime"
-          uv pip install --python "$RUNNER_TEMP/release-runtime/bin/python" --default-index https://pypi.org/simple 'cayu[postgres,server]' pytest
+          requirement='cayu[postgres,server]'
+          attempts=1
+          if test -n "$RELEASE_VERSION"; then
+            # A version just published can take a few minutes to reach PyPI's index.
+            requirement="${requirement}==$RELEASE_VERSION"
+            attempts=10
+          fi
+          for attempt in $(seq "$attempts"); do
+            if uv pip install --python "$RUNNER_TEMP/release-runtime/bin/python" --default-index https://pypi.org/simple --refresh "$requirement" pytest; then
+              exit 0
+            fi
+            if test "$attempt" -lt "$attempts"; then sleep 30; fi
+          done
+          exit 1
       - name: Verify installed origin and run the generated tests
         working-directory: ${{ runner.temp }}/release-proof
         env:
