@@ -285,8 +285,10 @@ leaves the flag out for such a worker and says why.
 
 `WORKER_UNTIL_IDLE_STRANDS_WORK` is a `cayu check --deploy` warning: the
 `[worker]` command uses `--until-idle`, but its entrypoint creates tasks itself
-when it runs (it builds a `TaskCreate`), and no runtime hook built in the app
-factory creates tasks of the same `type` from `after_session_interrupted`.
+when it runs (it builds a `TaskCreate` outside its task handler, or in the handler
+with a `type` the worker's `query` doesn't claim), and no runtime
+hook built in the app factory creates tasks of the same `type` from
+`after_session_interrupted`.
 Cayu Cloud starts such a worker only when a task is already due, so the work
 those tasks are for, such as the timers of a pause a sweep would find, waits
 until something else starts it. Create the tasks where the work arises, as
@@ -295,6 +297,16 @@ keeps running. The check compares the `type` each `TaskCreate` passes, as a
 literal or a name a project module binds to one. A hook whose task types it
 can't read, such as one that builds them in a method of its own, counts as
 creating them.
+
+A task the handler creates is fine when this worker claims its type: the run handles it
+or reports when it is due, so Cloud starts the worker again then. The run reports no other
+task. Give the worker's `query` and each `TaskCreate` their types as literals or as a
+project module's constants; when the check can't read them, the warning says that it
+can't tell. The check
+finds a handler written inside the entrypoint, or inside a project function that returns
+it, when it reaches `run_task_worker_until_idle` by name, as a lambda, or through a
+variable or parameter. It counts any other function written there as the entrypoint's,
+and a handler that is also called or passed anywhere else.
 
 The check sees only tasks. Work the entrypoint finds any other way, such as
 polling an outside service or continuing sessions it finds stalled, also runs

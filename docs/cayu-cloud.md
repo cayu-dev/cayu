@@ -3397,8 +3397,8 @@ reads the entrypoint's source without importing it; see
 source it reports a command without `--until-idle` for a worker init would write it for
 (`WORKER_RUNS_CONTINUOUSLY`, information) and one with the flag whose entrypoint doesn't
 (`WORKER_UNTIL_IDLE_UNSUPPORTED`, a warning). A command with the flag also gets
-`WORKER_UNTIL_IDLE_STRANDS_WORK`, a warning, when the entrypoint creates tasks that no
-pause creates, as above, and `WORKER_UNTIL_IDLE_UNVERIFIED`, information, when the check
+`WORKER_UNTIL_IDLE_STRANDS_WORK`, a warning, when the entrypoint creates tasks outside its
+task handler, or in it with a type the worker's query doesn't claim, that no pause creates, as above, and `WORKER_UNTIL_IDLE_UNVERIFIED`, information, when the check
 can't read the entrypoint. `cayu cloud deploy` blocks on none of these.
 A command without the flag in a manifest that declares `[worker] until_idle = true` gets
 `WORKER_UNTIL_IDLE_FLAG_MISSING`, a warning, instead of these, and doesn't block either.

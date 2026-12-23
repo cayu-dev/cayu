@@ -20,10 +20,11 @@ itself must also be created where it arises, or no task is due to start the work
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 import shlex
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypeGuard
 
@@ -49,16 +50,22 @@ _SINGLE_PROCESS_OPTION = "reconcile_abandoned_after_s"
 # What an entrypoint that answers `--until-idle` calls: it asks whether the run was
 # requested, then returns the result of a run until idle.
 _UNTIL_IDLE_NAMES = frozenset({"worker_until_idle_requested", "run_task_worker_until_idle"})
+# What an entrypoint passes its task handler to, and where: `(app, task_store, handler)`.
+_WORKER_LOOPS = frozenset({"run_task_worker", "run_task_worker_until_idle"})
+_HANDLER_POSITION = 2
+# A worker query that claims tasks of every type.
+_ANY_TYPE: frozenset[str | None] = frozenset({"*"})
 # The request a task is created from (cayu.tasks.TaskCreate): an entrypoint that builds
-# one creates tasks itself when it runs.
+# one, outside its task handler, creates tasks itself when it runs.
 _TASK_REQUEST = "TaskCreate"
 # The RuntimeHook event of a session pausing for an approval or a question, and the
 # hook context's method that creates a task in the store.
 _PAUSE_EVENT = "after_session_interrupted"
 _CREATE_TASK = "create_task"
 
-UntilIdleFit = Literal["fits", "unsupported", "unknown", "creates-own-tasks"]
+UntilIdleFit = Literal["fits", "unsupported", "unknown", "creates-own-tasks", "unread-follow-ups"]
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
+_Comprehension = ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
 
 
 def is_cayu_worker_command(command: str | None) -> bool:
@@ -281,7 +288,9 @@ def worker_wake_findings(
                 path=path,
                 message=(
                     f"`{command}` runs {worker} until idle, but its entrypoint creates "
-                    "tasks itself when it runs (it builds a TaskCreate), and no runtime "
+                    "tasks itself when it runs (it builds a TaskCreate outside its task "
+                    "handler, or in the handler with a type the worker's query doesn't "
+                    "claim), and no runtime "
                     "hook built in the app factory creates tasks of the same type when a "
                     "session pauses. Cayu Cloud starts the worker only when a task is "
                     "due, so the work those tasks are for waits until something else "
@@ -291,6 +300,28 @@ def worker_wake_findings(
                     "Create the tasks where the work arises, as PauseTimers in `cayu guide "
                     "long-running` does from after_session_interrupted, or remove "
                     f"{remove} so the worker keeps running."
+                ),
+                anchor="worker-until-idle-strands-work",
+            ),
+        )
+    if fit == "unread-follow-ups":
+        return (
+            _finding(
+                "WORKER_UNTIL_IDLE_STRANDS_WORK",
+                severity=DiagnosticSeverity.WARNING,
+                path=path,
+                message=(
+                    f"`{command}` runs {worker} until idle, and its task handler creates "
+                    "tasks. The check can't tell whether this worker claims them, because it "
+                    "can't read their type or the worker's query. A task of a type the "
+                    "worker claims is fine. Any other waits until something else starts "
+                    "its worker."
+                ),
+                hint=(
+                    "Name the types in a TaskQuery passed to the worker loop, as text or as "
+                    "constants of the project, and give each TaskCreate its type the same "
+                    f"way. If the worker doesn't claim one of them, remove {remove} so the "
+                    "worker keeps running."
                 ),
                 anchor="worker-until-idle-strands-work",
             ),
@@ -336,6 +367,12 @@ def _flag_missing(
             f"{keep_running[0].upper()}{keep_running[1:]}: its entrypoint creates tasks "
             "itself, and no pause hook creates them, so a worker run only when woken would "
             "leave that work waiting (see worker-until-idle-strands-work)."
+        )
+    elif fit == "unread-follow-ups":
+        hint = (
+            f"If the worker claims every task its handler creates, add --until-idle to the "
+            f"command ({with_flag}); otherwise {keep_running}. The check can't read their "
+            "type or the worker's query to tell (see worker-until-idle-strands-work)."
         )
     else:
         hint = (
@@ -433,13 +470,17 @@ def until_idle_fit(root: Path, factory_target: str | None, target: str) -> Until
     the entrypoint doesn't answer the flag (:func:`worker_supports_until_idle`);
     ``"unknown"``: the check can't read the entrypoint to tell.
     ``"creates-own-tasks"``: the entrypoint, or a project function it calls by name,
-    builds a ``TaskCreate``, so it creates tasks itself when it runs, such as timers for
+    builds a ``TaskCreate`` outside its task handler, so it creates tasks itself when it runs, such as timers for
     the pauses a sweep finds, and nothing shows that they are also created where the
     work arises: run until idle, it would start only for tasks that already exist. A
     runtime hook that the app factory (``factory_target``) constructs, whose
     ``after_session_interrupted`` creates tasks through its context, creates them when
     a session pauses, so the worker fits once that hook creates every task ``type`` the
-    entrypoint does, or creates tasks whose types the check can't read. ``"fits"`` otherwise. Only the project's own modules are read,
+    entrypoint does, or creates tasks whose types the check can't read. A task the
+    handler creates counts too when the worker's ``query`` doesn't claim its type: the
+    run handles such a follow-up, or reports when it is due, only for tasks it claims.
+    ``"unread-follow-ups"``: the check can't read the query or a follow-up's type to
+    tell. ``"fits"`` otherwise. Only the project's own modules are read,
     without importing them.
     """
 
@@ -449,13 +490,25 @@ def until_idle_fit(root: Path, factory_target: str | None, target: str) -> Until
         return "unknown"
     if not supported:
         return "unsupported"
-    created = {_task_type(sources, source, node) for source, node in nodes if _builds_task(node)}
-    if not created:
+    source, entry = nodes[0]
+    if not isinstance(entry, _Function):
+        return "unknown"
+    search = _HandlerSearch(sources, nodes)
+    handlers = search.handlers()
+    created = {
+        _task_type(sources, module, node)
+        for module, node in sources.reachable(source, entry, handlers)
+        if _builds_task(node)
+    }
+    unclaimed, unread = search.follow_ups(handlers)
+    if not created and not unclaimed and not unread:
         return "fits"
     covered = _pause_task_types(sources, factory_target)
-    if covered is not None and not created <= covered:
+    if covered is None:
+        return "fits"
+    if not created | unclaimed <= covered:
         return "creates-own-tasks"
-    return "fits"
+    return "fits" if unread <= covered else "unread-follow-ups"
 
 
 def _until_idle_support(
@@ -486,11 +539,49 @@ class _Source:
     # Each name a top-level `from module import name` binds, with the absolute module
     # and the name there.
     imported: dict[str, tuple[str, str]]
+    # Each name a top-level `import module` binds, with the module it stands for.
+    modules: dict[str, str]
+    # The module's names that more than one statement gives something different, such as an
+    # import in each branch of an ``if``: which one counts is known only when it runs.
+    unsettled: frozenset[str]
+    # The node each node is written in.
+    parents: dict[ast.AST, ast.AST]
+    # The module's names a function may set, with ``global``.
+    reset: frozenset[str]
+    # The names whose value the module changes in place: ``query.types = ...``.
+    changed: frozenset[str]
 
     def imports_in(self, function: ast.AST) -> dict[str, tuple[str, str]]:
         """The names the `from` imports inside ``function`` bind there."""
 
         return _from_imports(self.package, ast.walk(function))
+
+    def bindings(self, name: ast.Name) -> tuple[ast.AST | None, list[ast.AST | None]]:
+        """The function, lambda, comprehension or class that binds ``name`` where it is used,
+        ``None`` for the module, and what each binding there gives it: a value, an import or
+        a definition, or ``None`` for one the check can't read, such as a parameter."""
+
+        inner: ast.AST = name
+        in_function = False
+        scope = self.parents.get(name)
+        while scope is not None:
+            if isinstance(scope, _Function | ast.Lambda):
+                # A default, an annotation or a decorator is read outside the function.
+                within = (
+                    inner in scope.body if isinstance(scope, _Function) else inner is scope.body
+                )
+                in_function = in_function or within
+            else:
+                # A class's names aren't its methods' names.
+                within = isinstance(scope, _Comprehension) or (
+                    isinstance(scope, ast.ClassDef) and inner in scope.body and not in_function
+                )
+            if within:
+                found = [value for bound, value in _bound_in(scope) if bound == name.id]
+                if found:
+                    return scope, found
+            inner, scope = scope, self.parents.get(scope)
+        return None, [None] if name.id in self.reset else []
 
 
 class _Sources:
@@ -514,6 +605,7 @@ class _Sources:
                 raise SourceRecursionError(relative) from exc
             parts = tuple(name.split("."))
             package = parts if path is not None and path.name == "__init__.py" else parts[:-1]
+            changed = frozenset() if tree is None else frozenset(_changed_names(tree))
             self._read[name] = (
                 None
                 if tree is None
@@ -521,8 +613,26 @@ class _Sources:
                     name=name,
                     package=package,
                     tree=tree,
-                    constants=_module_constants(tree),
+                    constants={
+                        name: value
+                        for name, value in _module_constants(tree).items()
+                        if name not in changed
+                    },
                     imported=_from_imports(package, _module_level(tree)),
+                    modules=_module_imports(_module_level(tree)),
+                    unsettled=frozenset(_unsettled_names(package, tree)),
+                    parents={
+                        child: node
+                        for node in ast.walk(tree)
+                        for child in ast.iter_child_nodes(node)
+                    },
+                    reset=frozenset(
+                        name
+                        for node in ast.walk(tree)
+                        if isinstance(node, ast.Global)
+                        for name in node.names
+                    ),
+                    changed=changed,
                 )
             )
         return self._read[name]
@@ -538,6 +648,7 @@ class _Sources:
         if local is not None and name in local:
             module, name = local[name]
         seen: set[tuple[str, str]] = set()
+        settled = True
         while (module, name) not in seen:
             seen.add((module, name))
             source = self.module(module)
@@ -550,28 +661,62 @@ class _Sources:
                     and statement.name == name
                 ):
                     return source, statement
+            settled = settled and name not in source.unsettled
             value = source.constants.get(name)
             if isinstance(value, ast.Name):
                 name = value.id
             elif value is not None:
-                return source, value
+                return (source, value) if settled else None
             elif name in source.imported:
                 module, name = source.imported[name]
             else:
                 return None
         return None
 
-    def reachable(self, source: _Source, start: _Function) -> list[tuple[_Source, ast.AST]]:
-        """Every node of ``start`` and of the project functions it calls by name, each
-        with the module it is in."""
+    def resolve(self, source: _Source, name: ast.Name) -> tuple[_Source, ast.AST] | None:
+        """What ``name`` means where it is used: the definition or the value its one binding
+        gives it, in the function it is in or in the module. ``None`` when the check can't
+        read it, or it is bound more than once."""
 
-        pending: list[tuple[_Source, _Function]] = [(source, start)]
+        seen: set[ast.AST] = set()
+        while name not in seen:
+            seen.add(name)
+            _scope, found = source.bindings(name)
+            if name.id in source.changed:
+                return None
+            if not found:
+                return self.lookup(source.name, name.id)
+            if len(found) != 1:
+                return None
+            [value] = found
+            if isinstance(value, ast.ImportFrom):
+                imported = _imported_as(source, name)
+                return None if imported is None else self.lookup(*imported)
+            if not isinstance(value, ast.Name):
+                return None if value is None else (source, value)
+            name = value
+        return None
+
+    def reachable(
+        self,
+        source: _Source,
+        start: _Function | ast.Lambda,
+        without: frozenset[ast.AST] = frozenset(),
+        inside: _Function | None = None,
+    ) -> list[tuple[_Source, ast.AST]]:
+        """Every node of ``start`` and of the project functions it calls by name, each
+        with the module it is in, leaving out the ``without`` nodes and all in them.
+        ``inside``: the function ``start`` is written in, whose imports it can use."""
+
+        pending: list[tuple[_Source, _Function | ast.Lambda]] = [(source, start)]
         visited = {(source.name, start.lineno, start.col_offset)}
         nodes: list[tuple[_Source, ast.AST]] = []
         while pending:
             current, function = pending.pop()
-            local = current.imports_in(function)
-            for node in ast.walk(function):
+            local = current.imports_in(
+                function if inside is None or function is not start else inside
+            )
+            for node in _walk(function, without):
                 nodes.append((current, node))
                 if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
                     continue
@@ -586,6 +731,405 @@ class _Sources:
                     visited.add(key)
                     pending.append((module, called))
         return nodes
+
+
+def _walk(root: ast.AST, without: frozenset[ast.AST]) -> Iterable[ast.AST]:
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if node not in without:
+            yield node
+            pending.extend(ast.iter_child_nodes(node))
+
+
+@dataclass
+class _Trail:
+    """What the handler argument of the worker loop ``call``, in ``function``, leads to: the
+    functions it can be, and the names and the project functions it came through."""
+
+    source: _Source
+    function: _Function
+    call: ast.Call
+    found: set[ast.AST] = field(default_factory=set)
+    # The module and the function each is written in.
+    origin: dict[ast.AST, tuple[_Source, _Function]] = field(default_factory=dict)
+    names: set[tuple[_Function, str]] = field(default_factory=set)
+    builders: set[_Function] = field(default_factory=set)
+
+
+class _HandlerSearch:
+    """Finds the functions written inside other functions that only a worker loop runs, as
+    its task handler: passed by name or as a lambda, through a variable or a parameter, or
+    returned by a project function that builds it. One that is also called or passed
+    anywhere else can run without a task, so it isn't one of them. Any other handler isn't
+    inside code the entrypoint runs, or can't be told from it and so counts as part of it."""
+
+    def __init__(self, sources: _Sources, nodes: list[tuple[_Source, ast.AST]]) -> None:
+        self._sources = sources
+        self._functions: list[tuple[_Source, _Function]] = [
+            (module, node)
+            for module, node in nodes
+            if isinstance(node, _Function) and node in module.tree.body
+        ]
+        # The expressions a handler reaches a worker loop through.
+        self._followed: set[ast.AST] = set()
+        self._trails: list[_Trail] = []
+
+    def handlers(self) -> frozenset[ast.AST]:
+        for source, function in self._functions:
+            for call in _calls(function):
+                if not _is_worker_loop(function, call.func):
+                    continue
+                handler = _argument(call, _HANDLER_POSITION, "handler")
+                if handler is not None:
+                    trail = _Trail(source, function, call)
+                    self._trails.append(trail)
+                    self._follow(trail, source, function, handler)
+        only: set[ast.AST] = set()
+        elsewhere: set[ast.AST] = set()
+        for trail in self._trails:
+            (elsewhere if self._used_elsewhere(trail) else only).update(trail.found)
+        return frozenset(only - elsewhere)
+
+    def follow_ups(self, handlers: frozenset[ast.AST]) -> tuple[set[str | None], set[str | None]]:
+        """The types of the tasks ``handlers`` create that their worker's query doesn't
+        claim, and those the check can't match with it (``None``: the type isn't given by
+        keyword)."""
+
+        unclaimed: set[str | None] = set()
+        unread: set[str | None] = set()
+        for trail in self._trails:
+            created: set[str | None] = set()
+            for handler in trail.found & handlers:
+                if not isinstance(handler, _Function | ast.Lambda):
+                    continue
+                source, function = trail.origin[handler]
+                own = _own_type_tasks(source, handler)
+                created.update(
+                    _task_type(self._sources, module, node)
+                    for module, node in self._sources.reachable(source, handler, inside=function)
+                    if _builds_task(node) and node not in own
+                )
+            query = next((k.value for k in trail.call.keywords if k.arg == "query"), None)
+            if query is None and any(k.arg is None for k in trail.call.keywords):
+                # `**options` may hold one.
+                unread |= created
+                continue
+            claimed = _ANY_TYPE if query is None else self._claimed_types(trail.source, query)
+            if claimed is _ANY_TYPE:
+                continue
+            # Only values the check read can be compared: an expression may be the same type
+            # as another, and one written the same way elsewhere may be a different type.
+            known = {item for item in claimed or () if _is_literal(item)}
+            literal = claimed is not None and len(known) == len(claimed)
+            for item in created - known:
+                (unclaimed if literal and _is_literal(item) else unread).add(item)
+        return unclaimed, unread
+
+    def _claimed_types(
+        self,
+        source: _Source,
+        query: ast.expr,
+        seen: frozenset[ast.AST] = frozenset(),
+    ) -> frozenset[str | None] | None:
+        """The task types a worker's ``query`` claims, as :func:`_type_text` gives them;
+        ``_ANY_TYPE`` for one that doesn't filter, ``None`` for one the check can't read."""
+
+        if isinstance(query, ast.Constant) and query.value is None:
+            return _ANY_TYPE
+        if query in seen:
+            return None
+        seen |= {query}
+        if isinstance(query, ast.Name):
+            found = self._sources.resolve(source, query)
+            if found is None or not isinstance(found[1], ast.expr):
+                return None
+            return self._claimed_types(found[0], found[1], seen)
+        if not isinstance(query, ast.Call):
+            return None
+        if "TaskQuery" not in _used_name(query.func):
+            built = (
+                self._sources.resolve(source, query.func)
+                if isinstance(query.func, ast.Name)
+                else None
+            )
+            if built is None or not isinstance(built[1], _Function):
+                return None
+            returned = [
+                node.value
+                for node in _walk(built[1], frozenset(_nested_functions(built[1])))
+                if isinstance(node, ast.Return) and node.value is not None
+            ]
+            if len(returned) != 1:
+                return None
+            return self._claimed_types(built[0], returned[0], seen)
+        if query.args or any(item.arg not in {"type", "types"} for item in query.keywords):
+            return None
+        types: set[str | None] = set()
+        for item in query.keywords:
+            value: ast.AST = item.value
+            module = source
+            if item.arg == "type":
+                types.add(_type_text(self._sources, source, item.value))
+                continue
+            if isinstance(value, ast.Name):
+                named = self._sources.resolve(source, value)
+                # A list could be added to after it is set.
+                if named is None or not isinstance(named[1], ast.Tuple):
+                    return None
+                module, value = named
+            if (
+                not isinstance(value, (ast.Tuple, ast.List))
+                or not value.elts
+                or any(isinstance(element, ast.Starred) for element in value.elts)
+            ):
+                return None
+            types.update(_type_text(self._sources, module, element) for element in value.elts)
+        return frozenset(types) or _ANY_TYPE
+
+    def _used_elsewhere(self, trail: _Trail) -> bool:
+        # A handler that names itself still runs only for its task.
+        inside = frozenset(trail.found)
+        return any(
+            isinstance(node, ast.Name)
+            and node.id == name
+            and isinstance(node.ctx, ast.Load)
+            and node not in self._followed
+            for function, name in trail.names
+            for node in _walk(function, inside)
+        ) or any(
+            call not in self._followed
+            and isinstance(call.func, ast.Name)
+            and (called := self._called(source, function, call.func.id)) is not None
+            and called[1] in trail.builders
+            for source, function in self._functions
+            for call in _calls(function)
+        )
+
+    def _follow(self, trail: _Trail, source: _Source, function: _Function, value: ast.expr) -> None:
+        self._followed.add(value)
+        if isinstance(value, ast.Lambda):
+            trail.found.add(value)
+            trail.origin[value] = (source, function)
+        elif isinstance(value, ast.Await):
+            self._follow(trail, source, function, value.value)
+        elif isinstance(value, ast.BoolOp):
+            for item in value.values:
+                self._follow(trail, source, function, item)
+        elif isinstance(value, ast.IfExp):
+            self._follow(trail, source, function, value.body)
+            self._follow(trail, source, function, value.orelse)
+        elif isinstance(value, ast.Name) and (function, value.id) not in trail.names:
+            trail.names.add((function, value.id))
+            self._follow_name(trail, source, function, value.id)
+        elif isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            built = self._called(source, function, value.func.id)
+            if built is None or built[1] in trail.builders:
+                return
+            trail.builders.add(built[1])
+            for node in _walk(built[1], frozenset(_nested_functions(built[1]))):
+                if isinstance(node, ast.Return) and node.value is not None:
+                    self._follow(trail, built[0], built[1], node.value)
+
+    def _follow_name(self, trail: _Trail, source: _Source, function: _Function, name: str) -> None:
+        nested = [node for node in _nested_functions(function) if node.name == name]
+        if nested:
+            trail.found.update(nested)
+            trail.origin.update(dict.fromkeys(nested, (source, function)))
+            return
+        for value in _assigned(function, name):
+            self._follow(trail, source, function, value)
+        positional = [item.arg for item in (*function.args.posonlyargs, *function.args.args)]
+        if name not in positional and name not in {item.arg for item in function.args.kwonlyargs}:
+            return
+        position = positional.index(name) if name in positional else None
+        for module, caller in self._functions:
+            for call in _calls(caller):
+                if not isinstance(call.func, ast.Name):
+                    continue
+                called = self._called(module, caller, call.func.id)
+                if called is None or called[1] is not function:
+                    continue
+                passed = _argument(call, position, name)
+                if passed is not None:
+                    self._follow(trail, module, caller, passed)
+
+    def _called(
+        self, source: _Source, function: _Function, name: str
+    ) -> tuple[_Source, _Function] | None:
+        found = self._sources.lookup(source.name, name, source.imports_in(function))
+        if found is None or not isinstance(found[1], _Function):
+            return None
+        return found[0], found[1]
+
+
+def _changed_names(tree: ast.Module) -> Iterable[str]:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute | ast.Subscript) and isinstance(
+            node.ctx, ast.Store | ast.Del
+        ):
+            value = node.value
+            while isinstance(value, ast.Attribute | ast.Subscript):
+                value = value.value
+            if isinstance(value, ast.Name):
+                yield value.id
+
+
+def _unsettled_names(package: tuple[str, ...], tree: ast.Module) -> Iterable[str]:
+    given: dict[str, set[object]] = {}
+    for name, node in _bound_in(tree):
+        what: object = object()
+        if isinstance(node, ast.Import):
+            what = _module_imports([node]).get(name)
+        elif isinstance(node, ast.ImportFrom):
+            what = _from_imports(package, [node]).get(name)
+        given.setdefault(name, set()).add(what)
+    return (name for name, values in given.items() if len(values) > 1)
+
+
+def _bound_in(scope: ast.AST) -> Iterable[tuple[str, ast.AST | None]]:
+    """Each name the module, function, lambda, comprehension or class ``scope`` binds, once for
+    each binding, with the value, import or definition it gives, where there is one."""
+
+    pending: list[ast.AST]
+    if isinstance(scope, _Comprehension):
+        pending = [generator.target for generator in scope.generators]
+    elif isinstance(scope, ast.Lambda):
+        yield from ((node.arg, None) for node in ast.walk(scope.args) if isinstance(node, ast.arg))
+        pending = [scope.body]
+    elif isinstance(scope, _Function):
+        yield from ((node.arg, None) for node in ast.walk(scope.args) if isinstance(node, ast.arg))
+        pending = [*scope.body]
+        for node in ast.walk(scope):
+            # A function inside it that sets the name.
+            if isinstance(node, ast.Nonlocal):
+                yield from ((name, None) for name in node.names)
+    elif isinstance(scope, ast.ClassDef | ast.Module):
+        pending = [*scope.body]
+    else:
+        return
+    while pending:
+        node = pending.pop()
+        if isinstance(node, _Function | ast.ClassDef):
+            yield node.name, node
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, _Comprehension):
+            # Its own names stay in it, but `:=` binds in the function around it.
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.NamedExpr):
+                    yield inner.target.id, None
+            continue
+        value: ast.expr | None = None
+        targets: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets.extend(node.targets)
+            value = node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets.append(node.target)
+            value = node.value
+        named = [target for target in targets if isinstance(target, ast.Name)]
+        if value is not None:
+            yield from ((target.id, value) for target in named)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            yield node.id, None
+        elif isinstance(node, ast.Import | ast.ImportFrom):
+            yield from (
+                ((alias.asname or alias.name).partition(".")[0], node) for alias in node.names
+            )
+        elif isinstance(node, ast.Global | ast.Nonlocal):
+            yield from ((name, None) for name in node.names)
+        elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name:
+            yield node.name, None
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            yield node.rest, None
+        pending.extend(child for child in ast.iter_child_nodes(node) if child not in named)
+
+
+def _own_type_tasks(source: _Source, handler: _Function | ast.Lambda) -> set[ast.AST]:
+    """The ``TaskCreate`` calls in a task handler that give the new task the type of the one
+    it handles, which the worker claims: ``type=task.type``."""
+
+    given = [item.arg for item in (*handler.args.posonlyargs, *handler.args.args)][1:2]
+    if not given:
+        return set()
+    own: set[ast.AST] = set()
+    for node in ast.walk(handler):
+        if not _builds_task(node):
+            continue
+        value = next((item.value for item in node.keywords if item.arg == "type"), None)
+        if (
+            isinstance(value, ast.Attribute)
+            and value.attr == "type"
+            and isinstance(value.value, ast.Name)
+            and value.value.id == given[0]
+            # Not a name a loop or a function inside the handler binds, nor one it sets again.
+            and source.bindings(value.value) == (handler, [None])
+        ):
+            own.add(node)
+    return own
+
+
+def _is_worker_loop(function: _Function, called: ast.expr) -> bool:
+    """Whether ``called`` is a worker loop: by its name, or through a variable that
+    ``function`` sets to nothing else, as in ``run = run_task_worker_until_idle if
+    worker_until_idle_requested() else run_task_worker``."""
+
+    if not _WORKER_LOOPS.isdisjoint(_used_name(called)):
+        return True
+    if isinstance(called, ast.IfExp):
+        return _is_worker_loop(function, called.body) and _is_worker_loop(function, called.orelse)
+    if not isinstance(called, ast.Name):
+        return False
+    values = _assigned(function, called.id)
+    # A variable set from another isn't followed further.
+    return (
+        bool(values)
+        and all(not isinstance(value, ast.Name) or value.id in _WORKER_LOOPS for value in values)
+        and all(_is_worker_loop(function, value) for value in values)
+    )
+
+
+def _assigned(function: _Function, name: str) -> list[ast.expr]:
+    """Every value ``function`` assigns to the variable ``name``."""
+
+    values: list[ast.expr] = []
+    for node in ast.walk(function):
+        if isinstance(node, ast.Assign):
+            targets: list[ast.expr] = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        if node.value is not None and any(
+            isinstance(target, ast.Name) and target.id == name for target in targets
+        ):
+            values.append(node.value)
+    return values
+
+
+def _calls(function: _Function) -> list[ast.Call]:
+    return [node for node in ast.walk(function) if isinstance(node, ast.Call)]
+
+
+def _nested_functions(function: _Function) -> list[_Function]:
+    return [
+        node for node in ast.walk(function) if isinstance(node, _Function) and node is not function
+    ]
+
+
+def _argument(call: ast.Call, position: int | None, name: str) -> ast.expr | None:
+    """What ``call`` passes as the parameter ``name``, unless a ``*`` argument hides it."""
+
+    for item in call.keywords:
+        if item.arg == name:
+            return item.value
+    if position is None or position >= len(call.args):
+        return None
+    if any(isinstance(item, ast.Starred) for item in call.args[: position + 1]):
+        return None
+    return call.args[position]
 
 
 def _module_level(tree: ast.Module) -> list[ast.AST]:
@@ -619,6 +1163,19 @@ def _from_imports(package: tuple[str, ...], nodes: Iterable[ast.AST]) -> dict[st
     return imported
 
 
+def _module_imports(nodes: Iterable[ast.AST]) -> dict[str, str]:
+    """Each name an `import` binds, with the module it stands for: `import a.b` binds `a`."""
+
+    return {
+        alias.asname or alias.name.partition(".")[0]: alias.name
+        if alias.asname
+        else alias.name.partition(".")[0]
+        for node in nodes
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+
+
 def _builds_task(node: ast.AST) -> TypeGuard[ast.Call]:
     return isinstance(node, ast.Call) and _TASK_REQUEST in _used_name(node.func)
 
@@ -629,16 +1186,56 @@ def _task_type(sources: _Sources, source: _Source, call: ast.Call) -> str | None
     as written; ``None`` when it passes none by keyword."""
 
     value = next((item.value for item in call.keywords if item.arg == "type"), None)
-    if value is None:
-        return None
-    if isinstance(value, ast.Name):
-        found = sources.lookup(source.name, value.id)
-        if found is not None and isinstance(found[1], ast.expr):
-            value = found[1]
+    return None if value is None else _type_text(sources, source, value)
+
+
+def _is_literal(text: str | None) -> bool:
+    return text is not None and text.startswith("=")
+
+
+def _type_text(sources: _Sources, source: _Source, value: ast.expr) -> str | None:
+    """A task type as text to compare: ``=`` and its value where the check can read it,
+    otherwise the expression as written and where the names in it come from, since two
+    modules can write different things the same way."""
+
+    seen: set[ast.AST] = set()
+    while value not in seen:
+        seen.add(value)
+        found = None
+        if isinstance(value, ast.Name):
+            found = sources.resolve(source, value)
+        elif isinstance(value, ast.Attribute):
+            # `from project import types` or `import project.types`, then `types.RENEWAL`.
+            module = _module_path(source, value.value)
+            if module is not None:
+                found = sources.lookup(module, value.attr)
+        if found is None or not isinstance(found[1], ast.expr):
+            break
+        source, value = found[0], found[1]
     if isinstance(value, ast.Constant):
         return f"={value.value!r}"
+    origins: set[str] = set()
+    for node in ast.walk(value):
+        if not isinstance(node, ast.Name):
+            continue
+        if (module := _imported_module(source, node)) is not None:
+            origins.add(module)
+            continue
+        imported = _imported_as(source, node)
+        if imported is None and (bound := source.bindings(node)[1]):
+            # A name of the function's own, such as a parameter, says nothing of the module.
+            if any(isinstance(item, ast.Import | ast.ImportFrom) for item in bound):
+                origins.add(source.name)
+            continue
+        defined = sources.lookup(*(imported or (source.name, node.id)))
+        if defined is not None:
+            origins.add(f"{defined[0].name}:{getattr(defined[1], 'lineno', 0)}")
+        elif imported is not None:
+            origins.add(".".join(imported))
+        elif not hasattr(builtins, node.id):
+            origins.add(source.name)
     try:
-        return ast.unparse(value)
+        return " ".join([ast.unparse(value), *sorted(origins)])
     except RecursionError as exc:
         path = _module_source(sources._root, source.name)
         relative = (
@@ -647,6 +1244,46 @@ def _task_type(sources: _Sources, source: _Source, call: ast.Call) -> str | None
             else source.name
         )
         raise SourceRecursionError(relative) from exc
+
+
+def _imported_as(source: _Source, name: ast.Name) -> tuple[str, str] | None:
+    """The module and the name there of the `from` import that binds ``name`` where it is
+    used."""
+
+    _scope, bound = source.bindings(name)
+    if not bound:
+        return None if name.id in source.unsettled else source.imported.get(name.id)
+    if len(bound) == 1 and isinstance(bound[0], ast.ImportFrom):
+        return _from_imports(source.package, [bound[0]]).get(name.id)
+    return None
+
+
+def _imported_module(source: _Source, name: ast.Name) -> str | None:
+    """The module ``name`` stands for where an `import` binds it."""
+
+    _scope, bound = source.bindings(name)
+    if not bound:
+        return None if name.id in source.unsettled else source.modules.get(name.id)
+    if len(bound) == 1 and isinstance(bound[0], ast.Import):
+        return _module_imports([bound[0]]).get(name.id)
+    return None
+
+
+def _module_path(source: _Source, value: ast.expr) -> str | None:
+    """The dotted path ``value`` would have as an imported module, such as ``project.types``.
+    ``None`` when this module changes something in it: its names aren't what they were."""
+
+    attributes: list[str] = []
+    while isinstance(value, ast.Attribute):
+        attributes.append(value.attr)
+        value = value.value
+    if not isinstance(value, ast.Name) or value.id in source.changed:
+        return None
+    module = _imported_module(source, value)
+    if module is None:
+        imported = _imported_as(source, value)
+        module = None if imported is None else ".".join(imported)
+    return None if module is None else ".".join([module, *reversed(attributes)])
 
 
 def _pause_task_types(sources: _Sources, factory_target: str | None) -> set[str] | None:

@@ -454,6 +454,569 @@ def test_a_worker_that_creates_its_own_tasks_fits_until_idle_only_with_a_pause_h
     assert until_idle_fit(imported, "app:build_app", target) == "fits"
 
 
+_FOLLOW_UP = "await app.create_task(TaskCreate(type='timer', payload={}))"
+_HANDLER = f"async def handle(task, context):\n        {_FOLLOW_UP}\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "helpers", "fit"),
+    [
+        pytest.param(
+            f"    {_HANDLER}    return await loop(app, None, handle)\n", "", "fits", id="name"
+        ),
+        pytest.param(
+            f"    {_HANDLER}    return await loop(app, None, handler=handle)\n",
+            "",
+            "fits",
+            id="keyword",
+        ),
+        pytest.param(
+            "    return await loop(app, None, lambda task, context: app.create_task("
+            "TaskCreate(type='timer', payload={})))\n",
+            "",
+            "fits",
+            id="lambda",
+        ),
+        pytest.param(
+            "    handler = build_handler(app)\n    return await loop(app, None, handler)\n",
+            f"def build_handler(app):\n    {_HANDLER}    return handle\n",
+            "fits",
+            id="built-by-a-function",
+        ),
+        pytest.param(
+            f"    {_HANDLER}    return await run(app, handle)\n",
+            "async def run(app, handler):\n    return await loop(app, None, handler)\n",
+            "fits",
+            id="through-a-parameter",
+        ),
+        pytest.param(
+            f"    {_HANDLER}    {_FOLLOW_UP}\n    return await loop(app, None, handle)\n",
+            "",
+            "creates-own-tasks",
+            id="also-outside-the-handler",
+        ),
+        pytest.param(
+            f"    {_HANDLER}    await handle(None, None)\n    return await loop(app, None, handle)\n",
+            "",
+            "creates-own-tasks",
+            id="called-by-the-entrypoint",
+        ),
+        pytest.param(
+            f"    {_HANDLER.replace('handle', 'sweep')}    every(60, sweep)\n"
+            "    return await loop(app, None, None)\n",
+            "",
+            "creates-own-tasks",
+            id="another-function-inside",
+        ),
+        pytest.param(
+            "    run = run_task_worker_until_idle if worker_until_idle_requested()"
+            f" else run_task_worker\n    {_HANDLER}    return await run(app, None, handle)\n",
+            "",
+            "fits",
+            id="the-loop-in-a-variable",
+        ),
+        pytest.param(
+            f"    run = every\n    {_HANDLER}    await run(app, None, handle)\n"
+            "    return await loop(app, None, None)\n",
+            "",
+            "creates-own-tasks",
+            id="a-variable-that-is-no-loop",
+        ),
+        pytest.param(
+            f"    {_HANDLER}    if stop:\n        return await loop(app, None, handle)\n"
+            "    return await run_task_worker(app, None, handle)\n",
+            "",
+            "fits",
+            id="in-two-loops",
+        ),
+        pytest.param(
+            "    handler = build_handler(app)\n    await handler(None, None)\n"
+            "    return await loop(app, None, handler)\n",
+            f"def build_handler(app):\n    {_HANDLER}    return handle\n",
+            "creates-own-tasks",
+            id="a-built-one-called-at-the-start",
+        ),
+        pytest.param(
+            "    await build_handler(app)(None, None)\n"
+            "    return await loop(app, None, build_handler(app))\n",
+            f"def build_handler(app):\n    {_HANDLER}    return handle\n",
+            "creates-own-tasks",
+            id="built-again-and-called",
+        ),
+        pytest.param(
+            f"    {_HANDLER}    first = handle\n    await first(None, None)\n"
+            "    return await loop(app, None, handle)\n",
+            "",
+            "creates-own-tasks",
+            id="called-by-another-name",
+        ),
+        pytest.param(
+            f"    {_HANDLER}    return await run(app, handle)\n",
+            "async def run(app, handler):\n    await handler(None, None)\n"
+            "    return await loop(app, None, handler)\n",
+            "creates-own-tasks",
+            id="called-where-it-is-a-parameter",
+        ),
+        pytest.param(
+            f"    {_HANDLER}        await handle(task, context)\n"
+            "    return await loop(app, None, handle)\n",
+            "",
+            "fits",
+            id="calling-itself",
+        ),
+    ],
+)
+def test_a_follow_up_the_task_handler_creates_is_not_stranded(
+    tmp_path: Path, body: str, helpers: str, fit: str
+) -> None:
+    source = (
+        "from cayu.tasks import (\n    TaskCreate, run_task_worker, run_task_worker_until_idle,"
+        " worker_until_idle_requested\n)\n\n\n"
+        f"{helpers}\n\nasync def run_keeper(app, stop):\n    assert worker_until_idle_requested()\n"
+        f"{body}"
+    ).replace("loop(", "run_task_worker_until_idle(")
+    project = _project(tmp_path, source=source)
+    assert until_idle_fit(project, None, f"{_MODULE}:run_keeper") == fit
+
+
+@pytest.mark.parametrize(
+    ("query", "follow_up", "helpers", "fit"),
+    [
+        ("None", "'timer'", "", "fits"),
+        ("TaskQuery()", "'timer'", "", "fits"),
+        ("TaskQuery(type='timer')", "'timer'", "", "fits"),
+        ("TaskQuery(types=('job', 'timer'))", "'timer'", "", "fits"),
+        ("TaskQuery(types=['job'])", "'timer'", "", "creates-own-tasks"),
+        ("TaskQuery(type=JOB)", "JOB", "JOB = 'job'\n", "fits"),
+        ("TaskQuery(type=JOB)", "'timer'", "JOB = 'job'\n", "creates-own-tasks"),
+        ("TaskQuery(types=CLAIMED)", "'job'", "CLAIMED = ('job', 'timer')\n", "fits"),
+        ("QUERY", "'timer'", "QUERY = TaskQuery(type='job')\n", "creates-own-tasks"),
+        ("claims()", "'job'", "def claims():\n    return TaskQuery(type='job')\n", "fits"),
+        ("TaskQuery(type=kinds.JOB)", "'job'", "from pack import kinds\n", "fits"),
+        ("TaskQuery(type='job')", "task.type", "", "fits"),
+        ("TaskQuery(type='job'), **stop.options", "'job'", "", "fits"),
+        ("TaskQuery(type='job'), **stop.options", "'timer'", "", "creates-own-tasks"),
+        ("None, **stop.options", "'timer'", "", "fits"),
+        # What the check can't read, it says so.
+        ("TaskQuery(type=stop.kind)", "'timer'", "", "unread-follow-ups"),
+        # Written the same way, but each `stop` or `kind` can be another value.
+        ("TaskQuery(type=stop.kind)", "stop.kind", "", "unread-follow-ups"),
+        (
+            "claims('job')",
+            "kind",
+            "def claims(kind):\n    return TaskQuery(type=kind)\n",
+            "unread-follow-ups",
+        ),
+        ("TaskQuery(type='job')", "stop.kind", "", "unread-follow-ups"),
+        ("TaskQuery(type='timer', session_id='s')", "'timer'", "", "unread-follow-ups"),
+        ("stop", "'timer'", "", "unread-follow-ups"),
+        ("claims()", "'timer'", "def claims():\n    return claims()\n", "unread-follow-ups"),
+    ],
+)
+def test_a_follow_up_is_stranded_unless_the_worker_claims_its_type(
+    tmp_path: Path, query: str, follow_up: str, helpers: str, fit: str
+) -> None:
+    source = (
+        "from cayu.tasks import (\n    TaskCreate, TaskQuery, run_task_worker_until_idle,"
+        " worker_until_idle_requested\n)\n"
+        f"{helpers}\n\nasync def run_keeper(app, stop):\n    assert worker_until_idle_requested()\n"
+        "    async def handle(app, task, worker_id):\n"
+        f""
+        f"        await app.create_task(TaskCreate(type={follow_up}, payload={{}}))\n"
+        f"    return await run_task_worker_until_idle(app, None, handle, query={query})\n"
+    )
+    project = _project(tmp_path, source=source)
+    (project / "pack").mkdir()
+    (project / "pack" / "__init__.py").write_text("", encoding="utf-8")
+    (project / "pack" / "kinds.py").write_text("JOB = 'job'\n", encoding="utf-8")
+    assert until_idle_fit(project, None, f"{_MODULE}:run_keeper") == fit
+
+
+def test_a_follow_up_the_handler_leaves_to_a_project_function_is_read_too(tmp_path: Path) -> None:
+    source = (
+        "from cayu.tasks import (\n    TaskCreate, TaskQuery, run_task_worker_until_idle,"
+        " worker_until_idle_requested\n)\n\n\n"
+        f"async def queue(app):\n    {_FOLLOW_UP}\n\n\n"
+        "async def run_keeper(app, stop):\n    assert worker_until_idle_requested()\n"
+        "    async def handle(app, task, worker_id):\n        await queue(app)\n"
+        "    return await run_task_worker_until_idle(\n"
+        "        app, None, handle, query=TaskQuery(type='job')\n    )\n"
+    )
+    project = _project(tmp_path, source=source)
+    assert until_idle_fit(project, None, f"{_MODULE}:run_keeper") == "creates-own-tasks"
+    claimed = _project(tmp_path / "claimed", source=source.replace("type='job'", "type='timer'"))
+    assert until_idle_fit(claimed, None, f"{_MODULE}:run_keeper") == "fits"
+
+
+def test_a_follow_up_is_found_through_an_import_of_the_entrypoint(tmp_path: Path) -> None:
+    source = (
+        "from cayu.tasks import (\n    TaskQuery, run_task_worker_until_idle,"
+        " worker_until_idle_requested\n)\n\n\n"
+        "async def run_keeper(app, stop):\n    from jobs import queue\n"
+        "    assert worker_until_idle_requested()\n"
+        "    async def handle(app, task, worker_id):\n        await queue(app)\n"
+        "    return await run_task_worker_until_idle(\n"
+        "        app, None, handle, query=TaskQuery(type='job'), **stop.options\n    )\n"
+    )
+    project = _project(tmp_path, source=source)
+    (project / "jobs.py").write_text(
+        f"from cayu.tasks import TaskCreate\n\n\nasync def queue(app):\n    {_FOLLOW_UP}\n",
+        encoding="utf-8",
+    )
+    assert until_idle_fit(project, None, f"{_MODULE}:run_keeper") == "creates-own-tasks"
+
+
+@pytest.mark.parametrize(
+    ("before", "handled", "fit"),
+    [
+        ("", "    await add(app, TaskCreate(type=task.type))", "fits"),
+        ("", "    for task in stop.failed: await add(app, TaskCreate(type=task.type))", None),
+        ("", "    await add(app, *[TaskCreate(type=task.type) for task in stop.failed])", None),
+        ("", "    with stop.other as task: await add(app, TaskCreate(type=task.type))", None),
+        ("", "    each = lambda task: TaskCreate(type=task.type)", None),
+        # A module's constant, hidden by a name of the function's own.
+        ("JOB = 'job'\n", "    await add(app, TaskCreate(type=JOB))", "fits"),
+        ("JOB = 'job'\n", "    for JOB in stop.kinds: await add(app, TaskCreate(type=JOB))", None),
+        ("JOB = 'job'\n", "    each = lambda JOB: TaskCreate(type=JOB)", None),
+    ],
+)
+def test_a_name_bound_again_is_not_read_as_the_first(
+    tmp_path: Path, before: str, handled: str, fit: str | None
+) -> None:
+    source = (
+        "from cayu.tasks import (\n    TaskCreate, TaskQuery, run_task_worker_until_idle,"
+        " worker_until_idle_requested\n)\n"
+        f"{before}\n\nasync def run_keeper(app, stop):\n"
+        "    assert worker_until_idle_requested()\n"
+        f"    async def handle(app, task, worker_id):\n    {handled}\n"
+        "    return await run_task_worker_until_idle(\n"
+        "        app, None, handle, query=TaskQuery(type='job')\n    )\n"
+    )
+    project = _project(tmp_path, source=source)
+    expected = fit or "unread-follow-ups"
+    assert until_idle_fit(project, None, f"{_MODULE}:run_keeper") == expected
+
+
+_IMPORTS = (
+    "from cayu.tasks import (\n    TaskCreate, TaskQuery, run_task_worker_until_idle,"
+    " worker_until_idle_requested\n)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("query", "inside"),
+    [
+        ("QUERY", "from config import QUERY"),
+        ("asked", "from config import QUERY as asked"),
+        ("TaskQuery(types=CLAIMED)", "from config import CLAIMED"),
+        ("TaskQuery(type=TIMER)", "from config import TIMER"),
+        ("TaskQuery(type=config.TIMER)", "from project import config"),
+        ("asked", "asked = TaskQuery(type='timer')"),
+        ("asked()", "def asked(): return TaskQuery(type='timer')"),
+    ],
+)
+def test_a_query_bound_inside_the_entrypoint_is_read(
+    tmp_path: Path, query: str, inside: str
+) -> None:
+    config = (
+        "from cayu.tasks import TaskQuery\nTIMER = 'timer'\nCLAIMED = ('job', 'timer')\n"
+        "QUERY = TaskQuery(types=('job', 'timer'))\n"
+    )
+
+    def fit(statement: str) -> str:
+        source = (
+            f"{_IMPORTS}\n\nasync def run_keeper(app, stop):\n"
+            f"    assert worker_until_idle_requested()\n    {statement}\n"
+            "    async def handle(app, task, worker_id): await app.add(TaskCreate(type='timer'))\n"
+            f"    return await run_task_worker_until_idle(app, None, handle, query={query})\n"
+        )
+        project = _project(tmp_path, source=source)
+        (project / "project").mkdir(exist_ok=True)
+        (project / "project" / "__init__.py").write_text("", encoding="utf-8")
+        for path in (project / "config.py", project / "project" / "config.py"):
+            path.write_text(config, encoding="utf-8")
+        return until_idle_fit(project, None, f"{_MODULE}:run_keeper")
+
+    assert fit(inside) == "fits"
+    # Bound twice, it may be either.
+    name = query.partition("types=")[2] or query.partition("type=")[2] or query
+    name = name.strip("()").partition(".")[0]
+    assert fit(f"{inside}\n    {name} = stop.other") == "unread-follow-ups"
+
+
+def test_another_functions_names_do_not_hide_a_modules_constant(tmp_path: Path) -> None:
+    """Startup work of one type isn't covered by a pause hook that creates another, though
+    each is written `TASK_TYPE` where it is created."""
+
+    source = (
+        f"{_IMPORTS}from timers import Hook\n\nTASK_TYPE = 'sweep'\n\n\n"
+        "def unrelated():\n    from timers import TASK_TYPE\n    return TASK_TYPE\n\n\n"
+        "def build_app():\n    return CayuApp(runtime_hooks=[Hook()])\n\n\n"
+        "async def run_keeper(app, stop):\n    assert worker_until_idle_requested()\n"
+        "    await app.add(TaskCreate(type=TASK_TYPE))\n"
+        "    return await run_task_worker_until_idle(app, None, app.handle)\n"
+    )
+    project = _project(tmp_path, source=source)
+    (project / "kinds.py").write_text("TASK_TYPE = 'timer'\n", encoding="utf-8")
+    hook = (
+        "from cayu.tasks import TaskCreate\n\n\nclass Hook:\n"
+        "    async def after_session_interrupted(self, context):\n"
+        "        from kinds import TASK_TYPE\n"
+        "        await context.create_task(TaskCreate(type=TASK_TYPE))\n"
+    )
+    (project / "timers.py").write_text(hook + "\n\nTASK_TYPE = 'timer'\n", encoding="utf-8")
+    factory, target = f"{_MODULE}:build_app", f"{_MODULE}:run_keeper"
+    assert until_idle_fit(project, factory, target) == "creates-own-tasks"
+    # A hook that creates that type covers it.
+    (project / "kinds.py").write_text("TASK_TYPE = 'sweep'\n", encoding="utf-8")
+    assert until_idle_fit(project, factory, target) == "fits"
+
+
+@pytest.mark.parametrize(
+    ("handled", "fit"),
+    [
+        # A name of a comprehension stays in it.
+        ("    rows = [task for task in stop]; await app.add(TaskCreate(type=task.type))", "fits"),
+        # A default is read outside the function that takes it.
+        ("    def ask(JOB=TaskCreate(type=JOB)): return JOB", "fits"),
+        ("    rows = [(JOB := row) for row in stop]; TaskCreate(type=JOB)", None),
+        ("    global JOB; JOB = stop.kind; TaskCreate(type=JOB)", None),
+        (
+            "    def swap():\n            nonlocal task\n            task = stop.other\n"
+            "        swap(); TaskCreate(type=task.type)",
+            None,
+        ),
+    ],
+)
+def test_a_name_is_read_from_the_scope_it_is_used_in(
+    tmp_path: Path, handled: str, fit: str | None
+) -> None:
+    source = (
+        f"{_IMPORTS}JOB = 'job'\n\n\nasync def run_keeper(app, stop):\n"
+        "    assert worker_until_idle_requested()\n"
+        f"    async def handle(app, task, worker_id):\n    {handled}\n"
+        "    return await run_task_worker_until_idle(\n"
+        "        app, None, handle, query=TaskQuery(type='job')\n    )\n"
+    )
+    project = _project(tmp_path, source=source)
+    expected = fit or "unread-follow-ups"
+    assert until_idle_fit(project, None, f"{_MODULE}:run_keeper") == expected
+
+
+@pytest.mark.parametrize(
+    ("before", "query"),
+    [
+        ("kinds = []; kinds.append('job')", "TaskQuery(types=kinds)"),
+        ("kinds = ['timer']; kinds.remove('timer')", "TaskQuery(types=kinds)"),
+        ("kinds = ()", "TaskQuery(types=kinds)"),
+        ("asked = TaskQuery(type='timer'); asked.type = 'job'", "asked"),
+    ],
+)
+def test_a_query_that_can_change_after_it_is_set_is_not_read(
+    tmp_path: Path, before: str, query: str
+) -> None:
+    source = (
+        f"{_IMPORTS}\n\nasync def run_keeper(app, stop):\n"
+        f"    assert worker_until_idle_requested()\n    {before}\n"
+        "    async def handle(app, task, worker_id): await app.add(TaskCreate(type='timer'))\n"
+        f"    return await run_task_worker_until_idle(app, None, handle, query={query})\n"
+    )
+    project = _project(tmp_path, source=source)
+    assert until_idle_fit(project, None, f"{_MODULE}:run_keeper") == "unread-follow-ups"
+
+
+@pytest.mark.parametrize(
+    ("hook_imports", "value", "fit"),
+    [
+        # The same words from another module are another type, read or not.
+        ("from timers import config", "'timer'", "creates-own-tasks"),
+        ("from timers import config", "read_kind()", "creates-own-tasks"),
+        ("from jobs import config", "'sweep'", "fits"),
+        ("from jobs import config", "read_kind()", "fits"),
+    ],
+)
+def test_a_pause_hook_covers_a_type_only_from_the_same_place(
+    tmp_path: Path, hook_imports: str, value: str, fit: str
+) -> None:
+    source = (
+        f"{_IMPORTS}from hooks import Hook\nfrom jobs import config\n\n\n"
+        "def build_app():\n    return CayuApp(runtime_hooks=[Hook()])\n\n\n"
+        "async def run_keeper(app, stop):\n    assert worker_until_idle_requested()\n"
+        "    kind = config.TASK_TYPE\n    await app.add(TaskCreate(type=kind))\n"
+        "    return await run_task_worker_until_idle(app, None, app.handle)\n"
+    )
+    project = _project(tmp_path, source=source)
+    (project / "hooks.py").write_text(
+        f"from cayu.tasks import TaskCreate\n{hook_imports}\n\n\nclass Hook:\n"
+        "    async def after_session_interrupted(self, context):\n"
+        "        kind = config.TASK_TYPE\n"
+        "        await context.create_task(TaskCreate(type=kind))\n",
+        encoding="utf-8",
+    )
+    for package, kind in (("jobs", "'sweep'" if "'" in value else value), ("timers", value)):
+        (project / package).mkdir()
+        (project / package / "__init__.py").write_text("", encoding="utf-8")
+        (project / package / "config.py").write_text(f"TASK_TYPE = {kind}\n", encoding="utf-8")
+    factory = f"{_MODULE}:build_app"
+    assert until_idle_fit(project, factory, f"{_MODULE}:run_keeper") == fit
+
+
+@pytest.mark.parametrize("value", ["'sweep'", "read_kind()"])
+@pytest.mark.parametrize(
+    ("worker", "hook", "fit"),
+    [
+        ("import kinds|kinds.SWEEP", "import kinds|kinds.SWEEP", "fits"),
+        ("import kinds|kinds.SWEEP", "import others as kinds|kinds.SWEEP", "creates-own-tasks"),
+        ("import jobs.kinds|jobs.kinds.SWEEP", "import jobs.kinds|jobs.kinds.SWEEP", "fits"),
+        (
+            "import jobs.kinds as kinds|kinds.SWEEP",
+            "from jobs import kinds|kinds.SWEEP",
+            "fits",
+        ),
+    ],
+)
+def test_a_module_imported_whole_is_the_same_module_everywhere(
+    tmp_path: Path, worker: str, hook: str, fit: str, value: str
+) -> None:
+    imports, name = worker.split("|")
+    source = (
+        f"{_IMPORTS}from hooks import Hook\n{imports}\n\n\n"
+        "def build_app():\n    return CayuApp(runtime_hooks=[Hook()])\n\n\n"
+        "async def run_keeper(app, stop):\n    assert worker_until_idle_requested()\n"
+        f"    await app.add(TaskCreate(type={name}))\n"
+        "    return await run_task_worker_until_idle(app, None, app.handle)\n"
+    )
+    project = _project(tmp_path, source=source)
+    imports, name = hook.split("|")
+    # Imported inside the hook, which binds it there.
+    (project / "hooks.py").write_text(
+        "from cayu.tasks import TaskCreate\n\n\nclass Hook:\n"
+        "    async def after_session_interrupted(self, context):\n"
+        f"        {imports}\n"
+        f"        await context.create_task(TaskCreate(type={name}))\n",
+        encoding="utf-8",
+    )
+    (project / "jobs").mkdir()
+    for path, kind in (
+        ("kinds.py", value),
+        ("others.py", "'timer'" if "'" in value else value),
+        ("jobs/__init__.py", None),
+        ("jobs/kinds.py", value),
+    ):
+        text = "" if kind is None else f"SWEEP = {kind}\n"
+        (project / path).write_text(text, encoding="utf-8")
+    assert until_idle_fit(project, f"{_MODULE}:build_app", f"{_MODULE}:run_keeper") == fit
+
+
+@pytest.mark.parametrize(
+    ("imports", "module"),
+    [
+        ("from project import settings", "settings"),
+        ("import project.settings", "project.settings"),
+        ("import project.settings as settings", "settings"),
+    ],
+)
+def test_a_setting_the_worker_overrides_is_not_read_as_first_written(
+    tmp_path: Path, imports: str, module: str
+) -> None:
+    def fit(name: str, override: str) -> str | None:
+        source = (
+            f"{_IMPORTS}{imports}\n\n\nasync def run_keeper(app, stop):\n"
+            f"    assert worker_until_idle_requested()\n    {override}\n"
+            f"    kind = {module}.KIND\n"
+            "    async def handle(app, task, worker_id): await app.add(TaskCreate(type='timer'))\n"
+            "    return await run_task_worker_until_idle(\n"
+            "        app, None, handle, query=TaskQuery(type=kind)\n    )\n"
+        )
+        project = _project(tmp_path / name, source=source)
+        (project / "project").mkdir()
+        (project / "project" / "__init__.py").write_text("", encoding="utf-8")
+        (project / "project" / "settings.py").write_text("KIND = 'timer'\n", encoding="utf-8")
+        return until_idle_fit(project, None, f"{_MODULE}:run_keeper")
+
+    assert fit("kept", "pass") == "fits"
+    assert fit("changed", f"{module}.KIND = 'job'") != "fits"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "if LOCAL:\n    import near as config\nelse:\n    import far as config\n|config.KIND",
+        "if LOCAL:\n    from near import KIND\nelse:\n    from far import KIND\n|KIND",
+        "try:\n    from near import KIND\nexcept ImportError:\n    KIND = 'job'\n|KIND",
+        "if LOCAL:\n    import near as config\nelse:\n    from project import config\n|config.KIND",
+        "from settings import KIND\n|KIND",
+    ],
+)
+def test_a_name_imported_from_one_of_two_places_is_not_read(tmp_path: Path, name: str) -> None:
+    def fit(folder: str, imports: str, kind: str) -> str | None:
+        source = (
+            f"{_IMPORTS}{imports}\n\nasync def run_keeper(app, stop):\n"
+            "    assert worker_until_idle_requested()\n"
+            "    async def handle(app, task, worker_id): await app.add(TaskCreate(type='timer'))\n"
+            "    return await run_task_worker_until_idle(\n"
+            f"        app, None, handle, query=TaskQuery(type={kind})\n    )\n"
+        )
+        project = _project(tmp_path / folder, source=source)
+        for module, text in (
+            ("near", "KIND = 'timer'\n"),
+            ("far", "KIND = 'job'\n"),
+            (
+                "settings",
+                "try:\n    from near import KIND\nexcept ImportError:\n    KIND = 'job'\n",
+            ),
+        ):
+            (project / f"{module}.py").write_text(text, encoding="utf-8")
+        return until_idle_fit(project, None, f"{_MODULE}:run_keeper")
+
+    imports, kind = name.split("|")
+    assert fit("either", imports, kind) == "unread-follow-ups"
+    # The same import in both places is one place.
+    same = "try:\n    import near\nexcept ImportError:\n    import near\n"
+    assert fit("same", same, "near.KIND") == "fits"
+
+
+def test_a_query_parameter_is_not_the_modules_query(tmp_path: Path) -> None:
+    source = (
+        "from cayu.tasks import (\n    TaskCreate, TaskQuery, run_task_worker_until_idle,"
+        " worker_until_idle_requested\n)\n\nQUERY = TaskQuery(type='timer')\n\n\n"
+        "async def run_keeper(app, stop, QUERY=None):\n"
+        f"    assert worker_until_idle_requested()\n    {_HANDLER}"
+        "    return await run_task_worker_until_idle(app, None, handle, query=QUERY)\n"
+    )
+    project = _project(tmp_path, source=source)
+    assert until_idle_fit(project, None, f"{_MODULE}:run_keeper") == "unread-follow-ups"
+
+
+def test_a_helpers_own_task_argument_is_not_the_handled_task(tmp_path: Path) -> None:
+    source = (
+        "from cayu.tasks import (\n    TaskCreate, TaskQuery, run_task_worker_until_idle,"
+        " worker_until_idle_requested\n)\n\n\n"
+        "async def queue(app, task):\n"
+        "    await app.create_task(TaskCreate(type=task.type, payload={}))\n\n\n"
+        "async def run_keeper(app, stop):\n    assert worker_until_idle_requested()\n"
+        "    async def handle(app, task, worker_id):\n        await queue(app, stop.next)\n"
+        "    return await run_task_worker_until_idle(\n"
+        "        app, None, handle, query=TaskQuery(type='job')\n    )\n"
+    )
+    project = _project(tmp_path, source=source)
+    assert until_idle_fit(project, None, f"{_MODULE}:run_keeper") == "unread-follow-ups"
+
+
+def test_the_warning_says_when_the_check_cannot_tell(tmp_path: Path) -> None:
+    source = (
+        "from cayu.tasks import (\n    TaskCreate, run_task_worker_until_idle,"
+        " worker_until_idle_requested\n)\n\n\n"
+        "async def run_keeper(app, stop):\n    assert worker_until_idle_requested()\n"
+        f"    {_HANDLER}"
+        "    return await run_task_worker_until_idle(app, None, handle, query=stop.query)\n"
+    )
+    project = _project(tmp_path, source=source)
+    [finding] = worker_wake_findings(project, "cayu worker keeper --until-idle")
+    assert finding.code == "WORKER_UNTIL_IDLE_STRANDS_WORK"
+    assert "can't tell whether this worker claims them" in finding.message
+
+
 def test_a_hand_set_flag_on_a_worker_whose_tasks_no_pause_creates_is_a_warning(
     tmp_path: Path,
 ) -> None:

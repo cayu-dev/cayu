@@ -175,6 +175,25 @@ def test_until_idle_waits_for_running_handlers_and_the_work_they_create(concurre
     asyncio.run(run())
 
 
+def test_until_idle_reports_a_later_follow_up_only_of_a_type_it_claims():
+    async def run(follow_up: str):
+        store = InMemoryTaskStore()
+        app = CayuApp(task_store=store, enable_logging=False)
+        due = datetime.now(UTC) + timedelta(hours=1)
+        await app.create_task(TaskCreate(task_id="parent", type="chain"))
+
+        async def handler(_app, task, worker_id):
+            await app.create_task(TaskCreate(task_id="child", type=follow_up, available_at=due))
+            await complete_managed_task(store, task, worker_id, {"ok": True})
+
+        result = await _until_idle(app, store, handler, "chain")
+        assert result.handled == 1 and result.idle
+        return result.next_available_at == due
+
+    assert asyncio.run(run("chain")) is True
+    assert asyncio.run(run("other")) is False
+
+
 def test_until_idle_stops_at_max_tasks_without_claiming_idle():
     async def run():
         store = InMemoryTaskStore()

@@ -1358,6 +1358,13 @@ def initialize_project(
                 "from after_session_interrupted, as PauseTimers in `cayu guide long-running` "
                 "does, and run init again to write --until-idle."
             )
+        elif fit == "unread-follow-ups":
+            notes.append(
+                f"Cayu Cloud keeps `{worker_names[0]}` running all the time: its task "
+                "handler creates tasks, and init can't read their type or the worker's "
+                "query to tell whether this worker claims them. If it does, add "
+                "--until-idle to the [worker] command yourself."
+            )
         elif fit == "unknown":
             notes.append(
                 f"Cayu Cloud keeps `{worker_names[0]}` running all the time: init can't "
