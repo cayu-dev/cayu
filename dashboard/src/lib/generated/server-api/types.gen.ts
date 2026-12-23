@@ -8030,7 +8030,7 @@ export type EvalAdditionCommitRequest = {
     /**
      * Assertions
      */
-    assertions?: Array<RootStatusAssertionSpec | ChildStatusAssertionSpec | FinalOutputEqualsAssertionSpec | FinalOutputContainsAssertionSpec | ToolCalledAssertionSpec | ToolArgumentsContainAssertionSpec | ToolResultContainsAssertionSpec | ToolsCalledInOrderAssertionSpec | ProcessEventAssertionSpec | ProcessEventsInOrderAssertionSpec | WorkspaceFileAssertionSpec | ArtifactAssertionSpec | MemoryAttributionAssertionSpec | MaxToolCallsAssertionSpec | MaxModelStepsAssertionSpec | UsageRecordedAssertionSpec | MaxTotalTokensAssertionSpec | MaxEstimatedCostAssertionSpec | ModelJudgeAssertionSpec | StructuredModelJudgeAssertionSpec | ApplicationEvaluatorAssertionSpec | StructuredOutputFieldAssertionSpec> | null;
+    assertions?: Array<RootStatusAssertionSpec | ChildStatusAssertionSpec | FinalOutputEqualsAssertionSpec | FinalOutputContainsAssertionSpec | ToolCalledAssertionSpec | ToolArgumentNumericAssertionSpec | ToolArgumentsContainAssertionSpec | ToolResultContainsAssertionSpec | ToolsCalledInOrderAssertionSpec | ProcessEventAssertionSpec | ProcessEventsInOrderAssertionSpec | WorkspaceFileAssertionSpec | ArtifactAssertionSpec | MemoryAttributionAssertionSpec | MaxToolCallsAssertionSpec | MaxModelStepsAssertionSpec | UsageRecordedAssertionSpec | MaxTotalTokensAssertionSpec | MaxEstimatedCostAssertionSpec | ModelJudgeAssertionSpec | StructuredModelJudgeAssertionSpec | ApplicationEvaluatorAssertionSpec | StructuredOutputFieldAssertionSpec> | null;
     /**
      * Case Id
      */
@@ -8146,7 +8146,7 @@ export type EvalAdditionRequest = {
     /**
      * Assertions
      */
-    assertions?: Array<RootStatusAssertionSpec | ChildStatusAssertionSpec | FinalOutputEqualsAssertionSpec | FinalOutputContainsAssertionSpec | ToolCalledAssertionSpec | ToolArgumentsContainAssertionSpec | ToolResultContainsAssertionSpec | ToolsCalledInOrderAssertionSpec | ProcessEventAssertionSpec | ProcessEventsInOrderAssertionSpec | WorkspaceFileAssertionSpec | ArtifactAssertionSpec | MemoryAttributionAssertionSpec | MaxToolCallsAssertionSpec | MaxModelStepsAssertionSpec | UsageRecordedAssertionSpec | MaxTotalTokensAssertionSpec | MaxEstimatedCostAssertionSpec | ModelJudgeAssertionSpec | StructuredModelJudgeAssertionSpec | ApplicationEvaluatorAssertionSpec | StructuredOutputFieldAssertionSpec> | null;
+    assertions?: Array<RootStatusAssertionSpec | ChildStatusAssertionSpec | FinalOutputEqualsAssertionSpec | FinalOutputContainsAssertionSpec | ToolCalledAssertionSpec | ToolArgumentNumericAssertionSpec | ToolArgumentsContainAssertionSpec | ToolResultContainsAssertionSpec | ToolsCalledInOrderAssertionSpec | ProcessEventAssertionSpec | ProcessEventsInOrderAssertionSpec | WorkspaceFileAssertionSpec | ArtifactAssertionSpec | MemoryAttributionAssertionSpec | MaxToolCallsAssertionSpec | MaxModelStepsAssertionSpec | UsageRecordedAssertionSpec | MaxTotalTokensAssertionSpec | MaxEstimatedCostAssertionSpec | ModelJudgeAssertionSpec | StructuredModelJudgeAssertionSpec | ApplicationEvaluatorAssertionSpec | StructuredOutputFieldAssertionSpec> | null;
     /**
      * Case Id
      */
@@ -8960,7 +8960,7 @@ export type EvalCaseSpec = {
     /**
      * Assertions
      */
-    assertions: Array<RootStatusAssertionSpec | ChildStatusAssertionSpec | FinalOutputEqualsAssertionSpec | FinalOutputContainsAssertionSpec | ToolCalledAssertionSpec | ToolArgumentsContainAssertionSpec | ToolResultContainsAssertionSpec | ToolsCalledInOrderAssertionSpec | ProcessEventAssertionSpec | ProcessEventsInOrderAssertionSpec | WorkspaceFileAssertionSpec | ArtifactAssertionSpec | MemoryAttributionAssertionSpec | MaxToolCallsAssertionSpec | MaxModelStepsAssertionSpec | UsageRecordedAssertionSpec | MaxTotalTokensAssertionSpec | MaxEstimatedCostAssertionSpec | ModelJudgeAssertionSpec | StructuredModelJudgeAssertionSpec | ApplicationEvaluatorAssertionSpec | StructuredOutputFieldAssertionSpec>;
+    assertions: Array<RootStatusAssertionSpec | ChildStatusAssertionSpec | FinalOutputEqualsAssertionSpec | FinalOutputContainsAssertionSpec | ToolCalledAssertionSpec | ToolArgumentNumericAssertionSpec | ToolArgumentsContainAssertionSpec | ToolResultContainsAssertionSpec | ToolsCalledInOrderAssertionSpec | ProcessEventAssertionSpec | ProcessEventsInOrderAssertionSpec | WorkspaceFileAssertionSpec | ArtifactAssertionSpec | MemoryAttributionAssertionSpec | MaxToolCallsAssertionSpec | MaxModelStepsAssertionSpec | UsageRecordedAssertionSpec | MaxTotalTokensAssertionSpec | MaxEstimatedCostAssertionSpec | ModelJudgeAssertionSpec | StructuredModelJudgeAssertionSpec | ApplicationEvaluatorAssertionSpec | StructuredOutputFieldAssertionSpec>;
     /**
      * Description
      */
@@ -20253,6 +20253,8 @@ export type PublishedAssertionResult = {
     } & PublishedChildStatusDetail) | ({
         kind: 'final_output_equals';
     } & PublishedFinalOutputEqualsDetail) | ({
+        kind: 'tool_argument_numeric';
+    } & PublishedToolArgumentNumericDetail) | ({
         kind: 'final_output_contains';
     } & PublishedFinalOutputContainsDetail) | ({
         kind: 'tool_called';
@@ -21008,6 +21010,22 @@ export type PublishedStructuredOutputFieldDetail = {
  */
 export type PublishedStructuredOutputFieldObservationV1 = {
     value?: JsonValue;
+};
+
+/**
+ * PublishedToolArgumentNumericDetail
+ *
+ * The assertion revision binds the comparison without republishing the answer.
+ */
+export type PublishedToolArgumentNumericDetail = {
+    /**
+     * Kind
+     */
+    kind?: 'tool_argument_numeric';
+    /**
+     * Matched
+     */
+    matched?: boolean | null;
 };
 
 /**
@@ -26534,6 +26552,50 @@ export type ToolApprovalRecoveryBody = {
  * ToolApprovalRecoveryOutcome
  */
 export type ToolApprovalRecoveryOutcome = 'completed' | 'failed';
+
+/**
+ * ToolArgumentNumericAssertionSpec
+ *
+ * Compare one finalized argument as a decimal, optionally with a unit suffix.
+ */
+export type ToolArgumentNumericAssertionSpec = {
+    /**
+     * Argument
+     */
+    argument: string;
+    /**
+     * Description
+     */
+    description?: string | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind?: 'tool_argument_numeric';
+    /**
+     * Occurrence
+     */
+    occurrence?: number;
+    /**
+     * Tolerance
+     */
+    tolerance?: string;
+    /**
+     * Tool Name
+     */
+    tool_name: string;
+    /**
+     * Unit
+     */
+    unit?: string | null;
+    /**
+     * Value
+     */
+    value: string;
+};
 
 /**
  * ToolArgumentsContainAssertionSpec

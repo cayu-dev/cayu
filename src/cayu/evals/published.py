@@ -93,6 +93,7 @@ from cayu.evals.corpus import (
     RootStatusAssertionSpec,
     StructuredModelJudgeAssertionSpec,
     StructuredOutputFieldAssertionSpec,
+    ToolArgumentNumericAssertionSpec,
     ToolArgumentsContainAssertionSpec,
     ToolCalledAssertionSpec,
     ToolResultContainsAssertionSpec,
@@ -316,6 +317,13 @@ class PublishedFinalOutputEqualsDetail(_PublishedAssertionDetail):
     comparison: Literal["text", "json"] = Field(
         default="text", exclude_if=lambda value: value == "text"
     )
+    matched: StrictBool | None = None
+
+
+class PublishedToolArgumentNumericDetail(_PublishedAssertionDetail):
+    """The assertion revision binds the comparison without republishing the answer."""
+
+    kind: Literal["tool_argument_numeric"] = "tool_argument_numeric"
     matched: StrictBool | None = None
 
 
@@ -1317,6 +1325,7 @@ PublishedAssertionDetail: TypeAlias = Annotated[
     PublishedRootStatusDetail
     | PublishedChildStatusDetail
     | PublishedFinalOutputEqualsDetail
+    | PublishedToolArgumentNumericDetail
     | PublishedFinalOutputContainsDetail
     | PublishedToolCalledDetail
     | PublishedToolArgumentsContainDetail
@@ -1926,7 +1935,14 @@ def _published_status_from_outcomes(outcomes) -> PublishedStatus:
 
 
 def _detail_has_observation(detail: PublishedAssertionDetail) -> bool:
-    if isinstance(detail, (PublishedFinalOutputEqualsDetail, PublishedFinalOutputContainsDetail)):
+    if isinstance(
+        detail,
+        (
+            PublishedFinalOutputEqualsDetail,
+            PublishedFinalOutputContainsDetail,
+            PublishedToolArgumentNumericDetail,
+        ),
+    ):
         return detail.matched is not None
     if isinstance(detail, PublishedRootStatusDetail):
         return detail.actual is not None
@@ -1978,6 +1994,7 @@ def _detail_expected_pass(detail: PublishedAssertionDetail) -> bool | None:
         detail,
         (
             PublishedFinalOutputEqualsDetail,
+            PublishedToolArgumentNumericDetail,
             PublishedFinalOutputContainsDetail,
             PublishedStructuredOutputFieldDetail,
         ),
@@ -2067,7 +2084,8 @@ def _detail_expected_pass(detail: PublishedAssertionDetail) -> bool | None:
     return None
 
 
-def _detail_evidence_area(detail: PublishedAssertionDetail) -> str:
+def _detail_evidence_area(assertion: PublishedAssertionResult) -> str:
+    detail = assertion.detail
     if isinstance(detail, PublishedRootStatusDetail):
         return "root-status"
     if isinstance(detail, PublishedChildStatusDetail):
@@ -2083,6 +2101,9 @@ def _detail_evidence_area(detail: PublishedAssertionDetail) -> str:
         ),
     ):
         return "tool"
+    if isinstance(detail, PublishedToolArgumentNumericDetail):
+        # Redaction and truncation depend on the selected call and argument.
+        return f"numeric-argument:{assertion.assertion_revision}"
     if isinstance(detail, PublishedToolArgumentsContainDetail):
         return "tool-arguments"
     if isinstance(detail, PublishedToolResultContainsDetail):
@@ -2169,7 +2190,9 @@ def _assertion_contract(
         static_detail = (detail.kind, detail.expected, detail.min_count, detail.max_count)
     elif isinstance(detail, PublishedFinalOutputEqualsDetail):
         static_detail = (detail.kind, detail.comparison)
-    elif isinstance(detail, PublishedFinalOutputContainsDetail):
+    elif isinstance(
+        detail, (PublishedFinalOutputContainsDetail, PublishedToolArgumentNumericDetail)
+    ):
         static_detail = (detail.kind,)
     elif isinstance(detail, PublishedToolCalledDetail):
         static_detail = (detail.kind, detail.tool_name, detail.min_count, detail.max_count)
@@ -2284,7 +2307,7 @@ def _assertion_spec_contract(spec: AssertionSpec) -> tuple[object, ...]:
         return (*base, spec.expected, spec.min_count, spec.max_count)
     if type(spec) is FinalOutputEqualsAssertionSpec:
         return (*base, spec.comparison)
-    if type(spec) is FinalOutputContainsAssertionSpec:
+    if type(spec) in {FinalOutputContainsAssertionSpec, ToolArgumentNumericAssertionSpec}:
         return base
     if type(spec) is ToolCalledAssertionSpec:
         return (*base, spec.tool_name, spec.min_count, spec.max_count)
@@ -2530,7 +2553,7 @@ def _validate_trial_observations(
                 PublishedApplicationEvaluatorDetail,
             ),
         ):
-            area = _detail_evidence_area(detail)
+            area = _detail_evidence_area(assertion)
             availability_by_area.setdefault(area, set()).add(_detail_has_observation(detail))
         if isinstance(detail, PublishedRootStatusDetail) and detail.actual is not None:
             root_statuses.add(detail.actual)
@@ -2768,6 +2791,8 @@ def _published_detail(
         return PublishedFinalOutputEqualsDetail(
             matched=_safe_metadata_bool(result, "matched"), comparison=spec.comparison
         )
+    if type(spec) is ToolArgumentNumericAssertionSpec:
+        return PublishedToolArgumentNumericDetail(matched=_safe_metadata_bool(result, "matched"))
     if type(spec) is FinalOutputContainsAssertionSpec:
         return PublishedFinalOutputContainsDetail(matched=_safe_metadata_bool(result, "matched"))
     if type(spec) is ToolCalledAssertionSpec:

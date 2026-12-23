@@ -52,7 +52,11 @@ from cayu.evals._structured_output_fields import (
 )
 from cayu.evals.external import OpaqueExternalCaseRefV1
 from cayu.evals.json_output import parse_json_output
-from cayu.evals.json_subset import copy_eval_tool_json_object
+from cayu.evals.json_subset import (
+    DECIMAL_TEXT,
+    EVAL_TOOL_JSON_MAX_BYTES,
+    copy_eval_tool_json_object,
+)
 from cayu.evals.models import (
     ARTIFACT_PUBLIC_TEXT_MAX_BYTES,
     EvalCaseContractV1,
@@ -630,10 +634,9 @@ class ToolCalledAssertionSpec(_AssertionSpecBase):
         return self
 
 
-class _ToolJsonSubsetAssertionSpec(_AssertionSpecBase):
+class _ToolInvocationAssertionSpec(_AssertionSpecBase):
     tool_name: StrictStr
     occurrence: StrictInt = Field(default=1, ge=1, le=EVAL_TOOL_CALL_EVIDENCE_MAX_CALLS)
-    expected_subset: dict[str, Any]
 
     @field_validator("tool_name")
     @classmethod
@@ -645,6 +648,43 @@ class _ToolJsonSubsetAssertionSpec(_AssertionSpecBase):
             nonblank=True,
             clean=True,
         )
+
+
+class ToolArgumentNumericAssertionSpec(_ToolInvocationAssertionSpec):
+    """Compare one finalized argument as a decimal, optionally with a unit suffix."""
+
+    kind: Literal["tool_argument_numeric"] = "tool_argument_numeric"
+    argument: StrictStr
+    value: StrictStr = Field(max_length=EVAL_TOOL_JSON_MAX_BYTES)
+    tolerance: StrictStr = Field(default="0", max_length=EVAL_TOOL_JSON_MAX_BYTES)
+    unit: StrictStr | None = Field(default=None, max_length=EVAL_TOOL_JSON_MAX_BYTES)
+
+    @field_validator("argument")
+    @classmethod
+    def validate_argument(cls, value: str, info) -> str:
+        return _bounded_durable_text(
+            value, info.field_name, max_chars=EVAL_TOOL_JSON_MAX_BYTES, nonblank=True, clean=True
+        )
+
+    @field_validator("value", "tolerance")
+    @classmethod
+    def validate_decimal(cls, value: str, info) -> str:
+        if not DECIMAL_TEXT.fullmatch(value):
+            raise ValueError("Expected a plain decimal string.")
+        if info.field_name == "tolerance" and Decimal(value) < 0:
+            raise ValueError("Absolute tolerance must be non-negative.")
+        return value
+
+    @field_validator("unit")
+    @classmethod
+    def validate_unit(cls, value: str | None) -> str | None:
+        if value is not None and value != "%" and not value.isalpha():
+            raise ValueError("A unit must be a percent sign or letters.")
+        return value
+
+
+class _ToolJsonSubsetAssertionSpec(_ToolInvocationAssertionSpec):
+    expected_subset: dict[str, Any]
 
     @field_validator("expected_subset", mode="before")
     @classmethod
@@ -1461,6 +1501,7 @@ AssertionSpec: TypeAlias = Annotated[
     | FinalOutputEqualsAssertionSpec
     | FinalOutputContainsAssertionSpec
     | ToolCalledAssertionSpec
+    | ToolArgumentNumericAssertionSpec
     | ToolArgumentsContainAssertionSpec
     | ToolResultContainsAssertionSpec
     | ToolsCalledInOrderAssertionSpec
@@ -1481,12 +1522,18 @@ AssertionSpec: TypeAlias = Annotated[
     Field(discriminator="kind"),
 ]
 
+_TOOL_ARGUMENT_ASSERTION_TYPES = (
+    ToolArgumentNumericAssertionSpec,
+    ToolArgumentsContainAssertionSpec,
+)
+
 _ASSERTION_SPEC_TYPES = (
     RootStatusAssertionSpec,
     ChildStatusAssertionSpec,
     FinalOutputEqualsAssertionSpec,
     FinalOutputContainsAssertionSpec,
     ToolCalledAssertionSpec,
+    ToolArgumentNumericAssertionSpec,
     ToolArgumentsContainAssertionSpec,
     ToolResultContainsAssertionSpec,
     ToolsCalledInOrderAssertionSpec,
@@ -2199,7 +2246,7 @@ class EvalCorpusDocument(_SchemaV6PortableModel):
             if isinstance(assertion, MaxEstimatedCostAssertionSpec)
         }
         requires_tool_arguments = any(
-            type(assertion) is ToolArgumentsContainAssertionSpec
+            type(assertion) in _TOOL_ARGUMENT_ASSERTION_TYPES
             for case in self.cases
             for assertion in case.assertions
         )

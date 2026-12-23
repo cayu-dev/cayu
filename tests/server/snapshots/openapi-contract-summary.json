@@ -25948,6 +25948,7 @@
               "root_status": "#/components/schemas/PublishedRootStatusDetail",
               "structured_model_judge": "#/components/schemas/PublishedStructuredModelJudgeDetail",
               "structured_output_field": "#/components/schemas/PublishedStructuredOutputFieldDetail",
+              "tool_argument_numeric": "#/components/schemas/PublishedToolArgumentNumericDetail",
               "tool_arguments_contain": "#/components/schemas/PublishedToolArgumentsContainDetail",
               "tool_called": "#/components/schemas/PublishedToolCalledDetail",
               "tool_result_contains": "#/components/schemas/PublishedToolResultContainsDetail",
@@ -25966,6 +25967,9 @@
             },
             {
               "$ref": "#/components/schemas/PublishedFinalOutputEqualsDetail"
+            },
+            {
+              "$ref": "#/components/schemas/PublishedToolArgumentNumericDetail"
             },
             {
               "$ref": "#/components/schemas/PublishedFinalOutputContainsDetail"
@@ -27645,6 +27649,31 @@
         }
       },
       "title": "PublishedStructuredOutputFieldObservationV1",
+      "type": "object"
+    },
+    "PublishedToolArgumentNumericDetail": {
+      "additionalProperties": false,
+      "description": "The assertion revision binds the comparison without republishing the answer.",
+      "properties": {
+        "kind": {
+          "const": "tool_argument_numeric",
+          "default": "tool_argument_numeric",
+          "title": "Kind",
+          "type": "string"
+        },
+        "matched": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Matched"
+        }
+      },
+      "title": "PublishedToolArgumentNumericDetail",
       "type": "object"
     },
     "PublishedToolArgumentsContainDetail": {

@@ -11,6 +11,7 @@ from cayu.budgets.usage import session_usage_summary
 from cayu.evals.corpus import (
     EVAL_TOOL_CALL_EVIDENCE_MAX_CALLS,
     EvaluationEvidencePolicySpec,
+    ToolArgumentNumericAssertionSpec,
     ToolArgumentsContainAssertionSpec,
     ToolResultContainsAssertionSpec,
     _content_revision,
@@ -608,3 +609,127 @@ def test_assertion_evidence_binds_tool_value_states_to_policy_revision(
             forged["total_tokens"] = int(evidence.total_tokens)
         with pytest.raises(ValidationError, match=f"{evidence_area} evidence"):
             AssertionEvidenceView.model_validate(forged)
+
+
+@pytest.mark.parametrize(
+    ("answer", "outcome"),
+    [
+        ("74.8", EvalOutcome.PASSED),
+        (" 74.80 % ", EvalOutcome.PASSED),
+        (74.8, EvalOutcome.PASSED),
+        ("174.8%", EvalOutcome.FAILED),
+        ("74.8% today", EvalOutcome.FAILED),
+        ("0.748", EvalOutcome.FAILED),
+        ("74.8kg", EvalOutcome.FAILED),
+        ("74.8%%", EvalOutcome.FAILED),
+        ("NaN", EvalOutcome.FAILED),
+        ("Infinity", EvalOutcome.FAILED),
+        ("1,234", EvalOutcome.FAILED),
+        ("$1,234.50", EvalOutcome.FAILED),
+        (True, EvalOutcome.FAILED),
+        (None, EvalOutcome.FAILED),
+        (REDACTED_SECRET, EvalOutcome.UNAVAILABLE),
+        (f"{REDACTED_SECRET}%", EvalOutcome.UNAVAILABLE),
+    ],
+)
+def test_numeric_argument_selects_a_whole_value_on_one_call(answer, outcome):
+    evidence = project_assertion_evidence_view(
+        CayuApp(enable_logging=False),
+        _trajectory(
+            (
+                ("submit", {"answer": answer}, ToolResult(content="ok")),
+                ("submit", {"answer": "74.8%"}, ToolResult(content="ok")),
+            )
+        ),
+        evidence_policy=EvaluationEvidencePolicySpec.standard(),
+    )
+    spec = ToolArgumentNumericAssertionSpec(
+        id="rate", tool_name="submit", argument="answer", value="74.8", unit="%"
+    )
+    assert evaluate_assertion_spec(spec, evidence).outcome is outcome
+    assert (
+        evaluate_assertion_spec(spec.model_copy(update={"occurrence": 2}), evidence).outcome
+        is EvalOutcome.PASSED
+    )
+    literal = ToolArgumentsContainAssertionSpec(
+        id="literal", tool_name="submit", expected_subset={"answer": "74.8%"}
+    )
+    assert evaluate_assertion_spec(literal, evidence).outcome is (
+        EvalOutcome.UNAVAILABLE if answer == REDACTED_SECRET else EvalOutcome.FAILED
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"value": "NaN"},
+        {"value": "1e2"},
+        {"value": True},
+        {"tolerance": "-1"},
+        {"tolerance": "inf"},
+        {"unit": "2"},
+        {"unit": ""},
+        {"argument": " "},
+    ],
+)
+def test_numeric_argument_rejects_invalid_declarations(change):
+    with pytest.raises(ValidationError):
+        ToolArgumentNumericAssertionSpec.model_validate(
+            dict(id="rate", tool_name="submit", argument="answer", value="74.8") | change
+        )
+
+
+def test_numeric_argument_inclusive_tolerance_and_evidence_policy():
+    spec = ToolArgumentNumericAssertionSpec(
+        id="rate", tool_name="submit", argument="answer", value="-1.5", tolerance="0.1"
+    )
+    app = CayuApp(enable_logging=False)
+    with pytest.raises(ValueError, match="argument evidence"):
+        compile_assertion_spec(
+            spec,
+            app=app,
+            evidence_policy=EvaluationEvidencePolicySpec.create(include_tool_arguments=False),
+            trusted_pricing=None,
+        )
+    for answer, passed in [
+        ("-1.6", True),
+        ("-1.4", True),
+        ("-1.600000000000000000000000000001", False),
+        ("-1.5%", False),
+    ]:
+        evidence = project_assertion_evidence_view(
+            app,
+            _trajectory((("submit", {"answer": answer}, ToolResult(content="ok")),)),
+            evidence_policy=EvaluationEvidencePolicySpec.standard(),
+        )
+        assert evaluate_assertion_spec(spec, evidence).outcome is (
+            EvalOutcome.PASSED if passed else EvalOutcome.FAILED
+        )
+
+
+def test_numeric_observations_publish_independently_when_one_argument_is_redacted():
+    from cayu.evals.published import _published_assertion, _validate_trial_observations
+
+    evidence = project_assertion_evidence_view(
+        CayuApp(enable_logging=False, secret_redactor=SecretRedactor("74.8000")),
+        _trajectory((("submit", {"answer": "74.8000%", "count": 5}, ToolResult(content="ok")),)),
+        evidence_policy=EvaluationEvidencePolicySpec.standard(),
+    )
+    checks = (
+        ToolArgumentNumericAssertionSpec(
+            id="rate", tool_name="submit", argument="answer", value="74.8", unit="%"
+        ),
+        ToolArgumentNumericAssertionSpec(
+            id="count", tool_name="submit", argument="count", value="5"
+        ),
+        ToolArgumentsContainAssertionSpec(
+            id="literal", tool_name="submit", expected_subset={"count": 5}
+        ),
+    )
+    results = tuple(
+        _published_assertion(spec, evaluate_assertion_spec(spec, evidence)) for spec in checks
+    )
+    assert [result.outcome for result in results] == ["unavailable", "passed", "passed"]
+    _validate_trial_observations(
+        results, None, evidence_complete=False, unscored_approval_stop=False
+    )

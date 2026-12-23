@@ -17,6 +17,7 @@ from cayu.evals.corpus import (
     _MODEL_JUDGE_RESULT_METADATA_KEY,
     _STRUCTURED_MODEL_JUDGE_RESULT_METADATA_KEY,
     _STRUCTURED_OUTPUT_FIELD_RESULT_METADATA_KEY,
+    _TOOL_ARGUMENT_ASSERTION_TYPES,
     EVAL_CORPUS_MAX_TOTAL_MESSAGE_CHARS,
     ApplicationEvaluatorAssertionSpec,
     ArtifactAssertionSpec,
@@ -37,7 +38,6 @@ from cayu.evals.corpus import (
     RootStatusAssertionSpec,
     StructuredModelJudgeAssertionSpec,
     StructuredOutputFieldAssertionSpec,
-    ToolArgumentsContainAssertionSpec,
     ToolResultContainsAssertionSpec,
     WorkspaceFileAssertionSpec,
     _bounded_durable_text,
@@ -1223,7 +1223,7 @@ def compile_assertion_spec(
     validated_spec = _validated_assertion_spec(spec)
     validated_policy = _validated_policy(evidence_policy)
     if (
-        type(validated_spec) is ToolArgumentsContainAssertionSpec
+        type(validated_spec) in _TOOL_ARGUMENT_ASSERTION_TYPES
         and not validated_policy.include_tool_arguments
     ):
         raise ValueError("Tool-argument assertions require published argument evidence.")
@@ -1293,8 +1293,9 @@ def _compile_corpus_assertion_specs(
 
     validated_specs = tuple(_validated_assertion_spec(spec) for spec in specs)
     validated_policy = _validated_policy(evidence_policy)
-    if any(type(spec) is ToolArgumentsContainAssertionSpec for spec in validated_specs) and not (
-        validated_policy.include_tool_arguments
+    if (
+        any(type(spec) in _TOOL_ARGUMENT_ASSERTION_TYPES for spec in validated_specs)
+        and not validated_policy.include_tool_arguments
     ):
         raise ValueError("Tool-argument assertions require published argument evidence.")
     if any(type(spec) is ToolResultContainsAssertionSpec for spec in validated_specs) and not (

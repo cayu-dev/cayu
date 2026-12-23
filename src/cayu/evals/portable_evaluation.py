@@ -32,6 +32,7 @@ from cayu.evals.corpus import (
     RootStatusAssertionSpec,
     StructuredModelJudgeAssertionSpec,
     StructuredOutputFieldAssertionSpec,
+    ToolArgumentNumericAssertionSpec,
     ToolArgumentsContainAssertionSpec,
     ToolCalledAssertionSpec,
     ToolResultContainsAssertionSpec,
@@ -48,11 +49,10 @@ from cayu.evals.evidence import (
     AssertionEvidenceView,
     EvidenceState,
     ToolCallEvidenceState,
-    ToolCallEvidenceV1,
     WorkspaceStructuralEvidenceV1,
     _canonical_decimal,
 )
-from cayu.evals.json_subset import JsonSubsetOutcome, compare_json_subset
+from cayu.evals.json_subset import JsonSubsetOutcome, compare_json_subset, compare_numeric_argument
 from cayu.evals.memory_attribution import (
     EvalMemoryAttributionEvidenceV1,
     EvalMemoryEvidenceCompleteness,
@@ -294,16 +294,16 @@ def _evaluate_tool_called(
     )
 
 
-def _evaluate_tool_json_subset(
-    *,
-    name: str,
-    tool_name: str,
-    occurrence: int,
-    expected_subset: dict,
-    tool_calls: Sequence[ToolCallEvidenceV1],
-    state: ToolCallEvidenceState,
-    area: str,
+def _evaluate_tool_value(
+    spec: ToolArgumentsContainAssertionSpec
+    | ToolResultContainsAssertionSpec
+    | ToolArgumentNumericAssertionSpec,
+    evidence: AssertionEvidenceView,
 ) -> EvalAssertionResult:
+    name, tool_name, occurrence = spec.id, spec.tool_name, spec.occurrence
+    area = "result" if isinstance(spec, ToolResultContainsAssertionSpec) else "arguments"
+    state = evidence.tool_call_evidence_state
+    tool_calls = evidence.tool_calls
     call = next(
         (
             item
@@ -355,7 +355,15 @@ def _evaluate_tool_json_subset(
                 **base_metadata,
             },
         )
-    comparison = compare_json_subset(expected_subset, value_evidence.value)
+    if isinstance(spec, ToolArgumentNumericAssertionSpec):
+        comparison = compare_numeric_argument(
+            value_evidence.value.get(spec.argument),
+            value=spec.value,
+            tolerance=spec.tolerance,
+            unit=spec.unit,
+        )
+    else:
+        comparison = compare_json_subset(spec.expected_subset, value_evidence.value)
     if comparison is JsonSubsetOutcome.REDACTED:
         return EvalAssertionResult(
             name=name,
@@ -371,9 +379,10 @@ def _evaluate_tool_json_subset(
         name,
         EvalOutcome.PASSED if matched else EvalOutcome.FAILED,
         (
-            f"Tool {tool_name} occurrence {occurrence} {area} contained the expected JSON."
-            if matched
-            else f"Tool {tool_name} occurrence {occurrence} {area} did not contain the expected JSON."
+            f"Numeric tool argument {'matched' if matched else 'did not match'}."
+            if isinstance(spec, ToolArgumentNumericAssertionSpec)
+            else f"Tool {tool_name} occurrence {occurrence} {area} "
+            f"{'contained' if matched else 'did not contain'} the expected JSON."
         ),
         metadata={
             **base_metadata,
@@ -812,27 +821,15 @@ def _evaluate_validated_assertion_outcome(
             minimum=validated_spec.min_count,
             maximum=validated_spec.max_count,
         )
-    if type(validated_spec) in {
-        ToolArgumentsContainAssertionSpec,
-        ToolResultContainsAssertionSpec,
-    }:
-        tool_json_spec = cast(
-            "ToolArgumentsContainAssertionSpec | ToolResultContainsAssertionSpec",
-            validated_spec,
-        )
-        return _evaluate_tool_json_subset(
-            name=tool_json_spec.id,
-            tool_name=tool_json_spec.tool_name,
-            occurrence=tool_json_spec.occurrence,
-            expected_subset=tool_json_spec.expected_subset,
-            tool_calls=evidence.tool_calls,
-            state=evidence.tool_call_evidence_state,
-            area=(
-                "arguments"
-                if type(tool_json_spec) is ToolArgumentsContainAssertionSpec
-                else "result"
-            ),
-        )
+    if isinstance(
+        validated_spec,
+        (
+            ToolArgumentNumericAssertionSpec,
+            ToolArgumentsContainAssertionSpec,
+            ToolResultContainsAssertionSpec,
+        ),
+    ):
+        return _evaluate_tool_value(validated_spec, evidence)
     if type(validated_spec) is ToolsCalledInOrderAssertionSpec:
         return _evaluate_tools_in_order(
             name=validated_spec.id,

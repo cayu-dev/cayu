@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 from enum import StrEnum
+from fractions import Fraction
 from typing import Any, cast
 
 from cayu._validation import (
@@ -17,6 +19,9 @@ from cayu.vaults import REDACTED_SECRET
 EVAL_TOOL_JSON_MAX_BYTES = 16 * 1024
 EVAL_TOOL_JSON_MAX_DEPTH = 24
 EVAL_TOOL_JSON_MAX_NODES = 1024
+
+
+DECIMAL_TEXT = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?")
 
 
 class JsonSubsetOutcome(StrEnum):
@@ -46,6 +51,33 @@ def copy_eval_tool_json_object(value: object, field_name: str) -> dict[str, Any]
     ):
         raise DurableValueError("json_value_too_large", field_name)
     return copied
+
+
+def compare_numeric_argument(
+    actual: object, *, value: str, tolerance: str, unit: str | None
+) -> JsonSubsetOutcome:
+    """Compare bounded decimal values exactly, independent of the decimal context."""
+    if isinstance(actual, str):
+        if REDACTED_SECRET in actual:
+            return JsonSubsetOutcome.REDACTED
+        text = actual.strip()
+        if unit is not None:
+            text = text.removesuffix(unit).rstrip()
+        if not DECIMAL_TEXT.fullmatch(text):
+            return JsonSubsetOutcome.MISMATCHED
+    elif _json_number(actual):
+        text = str(actual)
+    else:
+        return JsonSubsetOutcome.MISMATCHED
+    observed = Decimal(text)
+    if not observed.is_finite():
+        return JsonSubsetOutcome.MISMATCHED
+    difference = abs(Fraction(observed) - Fraction(Decimal(value)))
+    return (
+        JsonSubsetOutcome.MATCHED
+        if difference <= Decimal(tolerance)
+        else JsonSubsetOutcome.MISMATCHED
+    )
 
 
 def compare_json_subset(expected: object, actual: object) -> JsonSubsetOutcome:

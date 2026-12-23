@@ -2029,6 +2029,31 @@ so cases without one keep their revisions, and it is part of the case revision
 when present. The fixture names a source but carries no path or credential; the
 trusted target's application resolves the name.
 
+### Numeric tool arguments
+
+Use a separate portable check when a tool argument represents a quantity.
+
+```python
+from cayu.evals import ToolArgumentNumericAssertionSpec
+
+check = ToolArgumentNumericAssertionSpec(
+    id="rate", tool_name="submit", occurrence=1, argument="answer",
+    value="74.8", unit="%", tolerance="0.1",
+)
+```
+
+The first finalized argument named `answer` on the selected call can be a JSON
+number or a whole decimal string. A declared unit (letters or `%`) may be omitted
+or appended once, case sensitively, with optional whitespace. No conversion is
+performed. Here `74.80%`, `74.8` and `74.9 %` pass. Without `tolerance`, the
+decimal value must match exactly. Tolerance is an inclusive absolute difference
+in the same units. Without `unit`, suffixes fail.
+
+Use digits with an optional leading sign and an optional fractional part after
+a decimal point. Text with grouping separators, currency prefixes, exponents
+or surrounding prose fails. An ordinary JSON subset still compares strings
+exactly. Missing or redacted evidence follows the same rules as a subset check.
+
 ### Safe tool argument and result assertions
 
 `ToolArgumentsContainAssertionSpec` selects one call by exact registered tool

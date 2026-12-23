@@ -45,6 +45,7 @@ from cayu.evals.corpus import (
     ModelJudgeAssertionSpec,
     RootStatusAssertionSpec,
     RunInputSpec,
+    ToolArgumentNumericAssertionSpec,
     ToolArgumentsContainAssertionSpec,
     ToolCalledAssertionSpec,
     ToolResultContainsAssertionSpec,
@@ -452,7 +453,7 @@ def _tool_json_target(
     )
 
 
-def _tool_json_corpus(*, target_key: str = "refund-agent") -> EvalCorpusDocument:
+def _tool_json_corpus(*, target_key: str = "refund-agent", assertions=None) -> EvalCorpusDocument:
     suite = EvalSuiteSpec.create(
         id="tool-contract",
         name="Tool contract",
@@ -464,7 +465,9 @@ def _tool_json_corpus(*, target_key: str = "refund-agent") -> EvalCorpusDocument
         name="Search",
         source=_source(),
         input=RunInputSpec(messages=(CorpusUserMessageSpec(text="Search Cayu."),)),
-        assertions=(
+        assertions=assertions
+        if assertions is not None
+        else (
             ToolArgumentsContainAssertionSpec(
                 id="search-arguments",
                 tool_name="search",
@@ -2218,6 +2221,21 @@ def test_compiled_suite_resumes_only_missing_terminal_trials_after_publication_f
     assert len(resumed_provider.requests) == 2
     assert [trial.trial_number for trial in resumed.run.cases[0].trials] == [1, 2, 3]
     assert resumed.run.cases[0].reliability.passed_trials == 3
+
+
+def test_numeric_argument_survives_corpus_round_trip_and_publication():
+    numeric = ToolArgumentNumericAssertionSpec(
+        id="limit", tool_name="search", argument="limit", value="5.00"
+    )
+    corpus = _tool_json_corpus(assertions=(numeric,))
+    target = _tool_json_target(query="cayu", limit=5, count=2, application_release_id="release")
+    restored = EvalCorpusDocument.model_validate_json(corpus.model_dump_json())
+    result = asyncio.run(run_corpus_suite(target, restored, "tool-contract"))
+    assertion = result.run.cases[0].trials[0].assertions[0]
+    assert assertion.outcome == "passed"
+    assert assertion.detail.kind == "tool_argument_numeric"
+    assert assertion.detail.matched is True
+    assert present_eval_result(result).cases[0].trials[0].assertions[0].outcome == "passed"
 
 
 def test_tool_json_comparison_distinguishes_observed_values_from_evidence_state():

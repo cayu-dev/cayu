@@ -319,6 +319,7 @@ from cayu.evals.corpus import (
 )
 from cayu.evals.corpus import StructuredRubricCriterionV1 as StructuredRubricCriterionV1
 from cayu.evals.corpus import StructuredRubricV1 as StructuredRubricV1
+from cayu.evals.corpus import ToolArgumentNumericAssertionSpec as ToolArgumentNumericAssertionSpec
 from cayu.evals.corpus import ToolArgumentsContainAssertionSpec as ToolArgumentsContainAssertionSpec
 from cayu.evals.corpus import ToolCalledAssertionSpec as ToolCalledAssertionSpec
 from cayu.evals.corpus import ToolResultContainsAssertionSpec as ToolResultContainsAssertionSpec
@@ -1102,6 +1103,9 @@ from cayu.evals.published import (
 )
 from cayu.evals.published import (
     PublishedStructuredOutputFieldObservationV1 as PublishedStructuredOutputFieldObservationV1,
+)
+from cayu.evals.published import (
+    PublishedToolArgumentNumericDetail as PublishedToolArgumentNumericDetail,
 )
 from cayu.evals.published import (
     PublishedToolArgumentsContainDetail as PublishedToolArgumentsContainDetail,

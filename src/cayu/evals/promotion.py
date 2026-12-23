@@ -20,6 +20,7 @@ from cayu._validation import canonical_durable_json_bytes, json_utf8_size_within
 from cayu.applications import CayuApp
 from cayu.budgets.pricing import PriceBook
 from cayu.evals.corpus import (
+    _TOOL_ARGUMENT_ASSERTION_TYPES,
     EVAL_CORPUS_MAX_ASSERTIONS_PER_CASE,
     EVAL_CORPUS_MAX_MESSAGES_PER_CASE,
     EVAL_CORPUS_MAX_NAME_CHARS,
@@ -34,7 +35,6 @@ from cayu.evals.corpus import (
     PricingProfileIdentityV1,
     RootStatusAssertionSpec,
     RunInputSpec,
-    ToolArgumentsContainAssertionSpec,
     ToolResultContainsAssertionSpec,
     TrialRequestSpec,
     _bounded_durable_text,
@@ -207,7 +207,7 @@ def _validate_assertion_evidence_policy(
     policy: EvaluationEvidencePolicySpec,
 ) -> None:
     if (
-        any(type(assertion) is ToolArgumentsContainAssertionSpec for assertion in case.assertions)
+        any(type(assertion) in _TOOL_ARGUMENT_ASSERTION_TYPES for assertion in case.assertions)
         and not policy.include_tool_arguments
     ):
         raise ValueError("Tool-argument assertions require published argument evidence.")
