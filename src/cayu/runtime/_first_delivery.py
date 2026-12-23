@@ -445,6 +445,7 @@ async def _deliver_first_text_run_admitted(
     owner: _FirstDeliveryOwner,
     *,
     pin: _FirstDeliveryPin,
+    task_labels: dict[str, str] | None = None,
 ) -> _FirstDeliveryProbeResult | None:
     if type(pin) is not _FirstDeliveryPin:
         raise TypeError("pin must be a _FirstDeliveryPin.")
@@ -489,6 +490,9 @@ async def _deliver_first_text_run_admitted(
 
     message = Message.text("user", pin.text)
     request = RunRequest(agent_name=pin.agent_name, session_id=pin.session_id, messages=[message])
+    if caller_binding is None and task_labels:
+        # Inherit the validated invocation labels without attaching this root to a task.
+        request = request.model_copy(update={"labels": task_labels})
     handoff = _FirstDeliveryHandoff(
         app=app,
         owner=owner,
@@ -509,6 +513,7 @@ async def _deliver_first_text_run(
     owner: _FirstDeliveryOwner,
     *,
     pin: _FirstDeliveryPin,
+    task_labels: dict[str, str] | None = None,
 ) -> _FirstDeliveryProbeResult | None:
     """Elect once and drain the fresh root run under one admitted app operation.
 
@@ -519,4 +524,4 @@ async def _deliver_first_text_run(
     run fence for the same ``session_id`` are conservatively refused even across
     stores.
     """
-    return await _deliver_first_text_run_admitted(app, owner, pin=pin)
+    return await _deliver_first_text_run_admitted(app, owner, pin=pin, task_labels=task_labels)

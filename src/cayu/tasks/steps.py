@@ -317,14 +317,14 @@ class TaskSteps:
         record = await self._store.save_step(
             self._task_id, _claim_step(step), {"token": token, "data": data}
         )
-        return _claim(record, step, token)
+        return _claim(record, self._task_id, step, token)
 
     async def claim(self, step: str) -> TaskStepClaim | None:
         """Return the saved claim on ``step``, or ``None`` when it has none."""
 
         step = _user_step(step)
         record = await self._store.load_step(self._task_id, _claim_step(step))
-        return None if record is None else _claim(record, step)
+        return None if record is None else _claim(record, self._task_id, step)
 
     async def release(self, step: str) -> bool:
         """Delete the claim on ``step``; do this only when its effect never happened."""
@@ -428,15 +428,23 @@ def _claim_step(step: str) -> str:
     return TASK_STEP_CLAIM_PREFIX + step
 
 
-def _claim(record: TaskStepRecord, step: str, token: str | None = None) -> TaskStepClaim:
+def _claim(
+    record: TaskStepRecord, task_id: str, step: str, token: str | None = None
+) -> TaskStepClaim:
+    if record.task_id != task_id or record.step != _claim_step(step):
+        raise ValueError("The store returned a claim for a different task or step.")
     stored = record.result
-    if type(stored) is not dict or type(stored.get("token")) is not str:
+    if (
+        type(stored) is not dict
+        or stored.keys() != {"token", "data"}
+        or type(stored["token"]) is not str
+    ):
         raise ValueError(f"The claim on step {step!r} is not a claim record.")
     return TaskStepClaim(
         task_id=record.task_id,
         step=step,
         token=stored["token"],
-        data=stored.get("data"),
+        data=stored["data"],
         claimed_at=record.saved_at,
         acquired=stored["token"] == token,
     )
