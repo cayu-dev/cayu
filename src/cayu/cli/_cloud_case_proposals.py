@@ -1,4 +1,4 @@
-"""`cayu cloud cases list|show|confirm|discard`: review the cases proposed for an Agent.
+"""`cayu cloud cases list|show|edit|confirm|discard`: review the cases proposed for an Agent.
 
 Cases proposed for an Agent (by Compass's case writers, or from the Agent's own eval suite) wait
 at the Organization's case service until a developer or admin confirms each one, which makes it a
@@ -14,6 +14,8 @@ routes under `/v1/applications/{id}/case-review`, for a person signed in with `c
 - `show` reads one proposal's snapshot (`GET .../proposals/{case}/{content_revision}`): its
   input and assertions, as the portal's review shows them. The snapshot is named by the case's
   content revision, which `show` finds in the list unless `--revision` gives it.
+- `edit` changes the expected answer on the exact snapshot shown. It returns a pending
+  revision. To confirm it, name that revision with `--revision`.
 - `confirm` and `discard` record a decision (`POST .../decisions`) on the revisions the list
   shows, under an idempotency key made from the person, the Agent and the decision. Each
   decision is kept on this computer, with its receipt once answered, until every decision of
@@ -88,7 +90,7 @@ def add_review_parsers(
     *,
     render: Callable[..., str],
 ) -> None:
-    """Add `list`, `show`, `confirm` and `discard` to `cayu cloud cases`."""
+    """Add `list`, `show`, `edit`, `confirm` and `discard` to `cayu cloud cases`."""
 
     listed = actions.add_parser(
         "list",
@@ -136,6 +138,21 @@ def add_review_parsers(
     )
     add_output_argument(show, render)
 
+    edit = actions.add_parser(
+        "edit",
+        help="Correct the expected first submit_answer value and leave it pending.",
+        description="Use both revisions from cases show. Review the new revision before confirming it.",
+    )
+    edit.add_argument("--application", required=True, help=APPLICATION_HELP)
+    edit.add_argument("case_id", metavar="CASE_ID")
+    edit.add_argument("--revision", required=True, help="Content revision you reviewed.")
+    edit.add_argument("--history-revision", required=True, help="History revision you reviewed.")
+    edit.add_argument(
+        "--expected-answer", required=True, help="Exact answer text, including formatting."
+    )
+    edit.add_argument("--note", help="Why the answer changed.")
+    add_output_argument(edit, render)
+
     confirm = actions.add_parser(
         "confirm",
         help="Confirm proposed cases so the case service stores them.",
@@ -147,6 +164,9 @@ def add_review_parsers(
     )
     confirm.add_argument("--application", required=True, help=APPLICATION_HELP)
     confirm.add_argument("case_ids", metavar="CASE_ID", nargs="+")
+    confirm.add_argument(
+        "--revision", help="Exact content revision for one case. Required for an edited proposal."
+    )
     confirm.add_argument("--note", help="A note kept with the decision.")
     add_output_argument(confirm, render)
 
@@ -160,6 +180,7 @@ def add_review_parsers(
     )
     discard.add_argument("--application", required=True, help=APPLICATION_HELP)
     discard.add_argument("case_ids", metavar="CASE_ID", nargs="+")
+    discard.add_argument("--revision", help="Exact content revision for one case.")
     discard.add_argument("--reason", required=True, help="Why the cases are discarded.")
     add_output_argument(discard, render)
 
@@ -172,7 +193,7 @@ def review_command(
     state: CaseReviewState,
     recovery_arguments: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Run `list`, `show`, `confirm` or `discard` and return its JSON answer."""
+    """Run `list`, `show`, `edit`, `confirm` or `discard` and return its JSON answer."""
 
     action = arguments.cases_command
     root = f"/v1/applications/{quote(application_id, safe='')}/case-review"
@@ -183,6 +204,8 @@ def review_command(
             return _show(arguments, client, application_id, root)
     except CloudApiError as exc:
         raise _explained(exc) from None
+    if action == "edit":
+        return _edit(arguments, client, application_id, root, state, recovery_arguments)
     return _decide(arguments, client, application_id, root, state, recovery_arguments)
 
 
@@ -386,6 +409,50 @@ def _cards(
     return found
 
 
+def _edit(
+    arguments: argparse.Namespace,
+    client: CloudApiClient,
+    application_id: str,
+    root: str,
+    state: CaseReviewState,
+    recovery_arguments: Sequence[str],
+) -> dict[str, Any]:
+    kept = state.decisions()
+    if arguments.case_id in kept:
+        finish = _Finish(application_id, recovery_arguments, kept)
+        raise _command_error("case_decision_pending", finish.refusal(arguments.case_id))
+    if not arguments.expected_answer.strip():
+        raise ValueError("Give the corrected value in --expected-answer.")
+    body = {
+        "case_id": arguments.case_id,
+        "content_revision": arguments.revision,
+        "history_revision": arguments.history_revision,
+        "expected_answer": arguments.expected_answer,
+        "note": arguments.note,
+    }
+    # Both revisions are explicit, so even after the source disappears, an identical
+    # command can replay the receipt without saving the answer on this computer.
+    named = json.dumps([state.person, application_id, body], separators=(",", ":"), sort_keys=True)
+    key = "cayu-cli-edit-" + hashlib.sha256(named.encode()).hexdigest()
+    try:
+        receipt = client.request("POST", f"{root}/edits", payload=body, idempotency_key=key)
+    except CloudApiError as exc:
+        if _answer_lost(exc):
+            raise _reworded(
+                exc,
+                "The edit may have been recorded. Run the same command again to retrieve its receipt.",
+                category="case_review_outcome_unknown",
+            ) from None
+        if _route_missing(exc):
+            raise _reworded(
+                exc,
+                "This Cayu Cloud doesn't offer proposal edits yet. Nothing changed.",
+                category="case_edit_unsupported",
+            ) from None
+        raise _explained(exc) from None
+    return {"operation": "cases.edit", "result": receipt}
+
+
 def _decide(
     arguments: argparse.Namespace,
     client: CloudApiClient,
@@ -407,12 +474,17 @@ def _decide(
             "Give a reason to discard the cases." if decision == "discard" else "--note is blank."
         )
     case_ids = list(dict.fromkeys(arguments.case_ids))
+    revision = arguments.revision
+    if revision is not None and (len(case_ids) != 1 or not revision.strip()):
+        raise ValueError("Use --revision with one case and its exact content revision.")
     kept = state.decisions()
     finish = _Finish(application_id, recovery_arguments, kept)
     for case_id in case_ids:
         record = kept.get(case_id)
         if record is not None and (
-            record["body"].get("decision") != decision or record["body"].get("note") != note
+            record["body"].get("decision") != decision
+            or record["body"].get("note") != note
+            or (revision is not None and record["body"].get("content_revision") != revision)
         ):
             raise _command_error("case_decision_pending", finish.refusal(case_id))
     earlier = finish.others(case_ids)
@@ -424,7 +496,23 @@ def _decide(
         )
     fresh = [case_id for case_id in case_ids if case_id not in kept]
     try:
-        cards = _cards(client, application_id, root, fresh) if fresh else {}
+        if fresh and revision is not None:
+            requested = fresh[0]
+            snapshot = client.request(
+                "GET", f"{root}/proposals/{quote(requested, safe='')}/{quote(revision, safe='')}"
+            )
+            if snapshot.get("case_id") != requested or snapshot.get("content_revision") != revision:
+                raise CloudApiError("api_response_invalid", "Cloud returned a different proposal.")
+            cards = {requested: snapshot}
+        else:
+            cards = _cards(client, application_id, root, fresh) if fresh else {}
+        if decision == "confirm" and revision is None:
+            for case_id, card in cards.items():
+                if card.get("edited_from_revision"):
+                    raise _command_error(
+                        "case_revision_required",
+                        f"Review edited case {_cell(case_id)} with cases show and confirm it separately with --revision {_cell(card.get('content_revision'), limit=_ID_LIMIT)}.",
+                    )
     except CloudApiError as exc:
         raise _explained(exc) from None
     person = state.person
@@ -652,7 +740,7 @@ def _source(card: Mapping[str, Any], sessions: Mapping[str, Any]) -> str:
 
 
 def render_review(output: Mapping[str, Any]) -> str:
-    """What `list`, `show`, `confirm` and `discard` print without `--json`."""
+    """What `list`, `show`, `edit`, `confirm` and `discard` print without `--json`."""
 
     operation = output["operation"]
     result = output["result"]
@@ -708,6 +796,14 @@ def render_review(output: Mapping[str, Any]) -> str:
         return "\n".join(lines)
     if operation == "cases.show":
         return "\n".join(_snapshot_lines(result, sessions))
+    if operation == "cases.edit":
+        return (
+            f"Edited {_cell(result.get('case_id'))}. The edit left this revision pending review.\n"
+            f"Revision: {_cell(result.get('content_revision'), limit=_ID_LIMIT)}\n"
+            f"History: {_cell(result.get('history_revision'), limit=_ID_LIMIT)}\n"
+            "If it is still pending, review it with cases show, then use "
+            "cases confirm --revision or cases discard --revision."
+        )
     verb = "Confirmed" if operation == "cases.confirm" else "Discarded"
     decided_lines = [
         f"{verb} {_cell(item.get('case_id'))}"
@@ -752,8 +848,10 @@ def _snapshot_lines(snapshot: Mapping[str, Any], sessions: Mapping[str, Any]) ->
         ("From", _source(snapshot, sessions)),
         ("Revision", _cell(snapshot.get("content_revision"), limit=_ID_LIMIT)),
     ]
-    lines += [f"  {(label + ':').ljust(_LABEL_WIDTH)} {value}" for label, value in fields]
     content = _mapping(snapshot.get("content"))
+    if content.get("kind") == "portable_case":
+        fields.append(("History", _cell(snapshot.get("history_revision"), limit=_ID_LIMIT)))
+    lines += [f"  {(label + ':').ljust(_LABEL_WIDTH)} {value}" for label, value in fields]
     if content.get("kind") == "suite_case":
         lines += ["", "Input:"]
         lines += [

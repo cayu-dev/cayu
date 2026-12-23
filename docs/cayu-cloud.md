@@ -4466,7 +4466,20 @@ it: the input and the assertions the case expects, or a portable case's input an
 JSON, as the portal's review shows them. `show` finds the case's content revision in the list,
 unless `--revision` gives it.
 
-`confirm` and `discard` decide each case on the revisions the list shows now; a case that no
+For a portable case that checks the first `submit_answer` call, copy both revisions from
+`show`. Supply the exact expected answer as text so formatting such as trailing zeros survives.
+
+```console
+cayu cloud cases edit --application example-agent CASE_ID --revision REVISION --history-revision HISTORY --expected-answer "1.20"
+cayu cloud cases show --application example-agent CASE_ID --revision NEW_REVISION
+cayu cloud cases confirm --application example-agent CASE_ID --revision NEW_REVISION
+```
+
+The edit leaves the case pending. If the reply is lost, repeat the same edit with the
+original revisions. Confirm an edited proposal separately with its new `--revision`.
+You can also discard it with a reason. Both decisions accept `--revision` for one case.
+
+By default, `confirm` and `discard` decide each unedited case on the revisions the list shows now; a case that no
 longer waits is refused before anything is decided (`case_not_proposed`). `discard` needs
 `--reason`; `confirm` takes an optional `--note`. Each decision is sent under an idempotency key
 made from the person, the Agent and the decision, and kept beside the CLI's config, with the case

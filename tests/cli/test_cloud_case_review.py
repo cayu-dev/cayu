@@ -1274,3 +1274,106 @@ def test_list_renders_mission_coverage_and_preserves_json(
     code, payload = _json(["list", "--application", "example-agent"], capsys)
     assert code == 0
     assert payload["result"]["summary"]["mission_coverage"] == mission_coverage
+
+
+def test_edit_retries_the_same_snapshot_without_deciding(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    receipt = {
+        "case_id": _CASE_A,
+        "reviewed_revision": _revision("1"),
+        "content_revision": _revision("2"),
+        "history_revision": _revision("7"),
+    }
+    calls = 0
+
+    def edit(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadTimeout("lost")
+        return httpx.Response(200, json=receipt)
+
+    fake = cloud({("POST", f"{_ROOT}/edits"): edit})
+    command = [
+        "edit",
+        "--application",
+        "example-agent",
+        _CASE_A,
+        "--revision",
+        _revision("1"),
+        "--history-revision",
+        _revision("6"),
+        "--expected-answer",
+        "1.20",
+        "--note",
+        "Keep decimals",
+    ]
+    code, output = _json(command, capsys)
+    assert code == 2 and output["error"]["category"] == "case_review_outcome_unknown"
+    code, output = _json(command, capsys)
+    assert code == 0 and output["operation"] == "cases.edit" and output["result"] == receipt
+    first, second = fake.decisions()
+    assert first.headers["idempotency-key"] == second.headers["idempotency-key"]
+    assert first.content == second.content
+    assert json.loads(first.content) == {
+        "case_id": _CASE_A,
+        "content_revision": _revision("1"),
+        "history_revision": _revision("6"),
+        "expected_answer": "1.20",
+        "note": "Keep decimals",
+    }
+    code, out, _ = _text(command, capsys)
+    assert code == 0 and "pending" in out and _revision("2") in out
+
+
+def test_edited_case_requires_explicit_confirmation_before_any_batch_write(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    edited = dict(_card(_CASE_B, "2"), edited_from_revision=_revision("1"))
+    arena = _Arena(_card(_CASE_A, "1"), edited)
+    fake = cloud(
+        {
+            **arena.routes(),
+            ("GET", f"{_ROOT}/proposals/{_CASE_B}/{_revision('2')}"): httpx.Response(
+                200, json=edited
+            ),
+        }
+    )
+    command = ["confirm", "--application", "example-agent", _CASE_B]
+    code, output = _json([*command, _CASE_A], capsys)
+    assert code == 2 and output["error"]["category"] == "case_revision_required"
+    assert not fake.decisions()
+    code, _ = _json([*command, "--revision", _revision("2")], capsys)
+    assert code == 0
+    assert json.loads(fake.decisions()[0].content)["content_revision"] == _revision("2")
+
+
+def test_discard_after_edit_still_works(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    arena = _Arena(dict(_card(_CASE_A, "2"), edited_from_revision=_revision("1")))
+    fake = cloud(arena.routes())
+    code, _ = _json(
+        ["discard", "--application", "example-agent", _CASE_A, "--reason", "Duplicate."], capsys
+    )
+    assert code == 0
+    assert json.loads(fake.decisions()[0].content)["content_revision"] == _revision("2")
+
+
+def test_only_edit_is_missing_on_an_older_cloud(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    cloud({})
+    code, result = _json(
+        [
+            "edit",
+            "--application",
+            "example-agent",
+            _CASE_A,
+            "--revision",
+            _revision("1"),
+            "--history-revision",
+            _revision("6"),
+            "--expected-answer",
+            "1.20",
+        ],
+        capsys,
+    )
+    assert code == 2 and result["error"]["category"] == "case_edit_unsupported"

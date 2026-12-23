@@ -2,7 +2,7 @@
 
 `status`, `enable` and `disable` (here) turn case review on or off; `write` and `writes`
 (`_cloud_case_writes`) have Compass write cases from the Agent's sessions; `list`, `show`,
-`confirm` and `discard` (`_cloud_case_proposals`) review the cases proposed. `retry-writers`
+`edit`, `confirm` and `discard` (`_cloud_case_proposals`) review the cases proposed. `retry-writers`
 (`_cloud_case_retry`) marks the case writers that don't run again by themselves to run again.
 
 Where the Organization runs its own Arena case service (the `case_review` built-in feature),
@@ -64,10 +64,10 @@ from cayu.cli._cloud_settings import _cell
 WRITES = ("enable", "disable")
 #: The `cases` commands that change the Agent's: turning case review on or off, starting
 #: Compass's case writers or marking them to run again, and deciding a proposed case.
-CHANGES = (*WRITES, "write", "retry-writers", "confirm", "discard")
+CHANGES = (*WRITES, "write", "retry-writers", "edit", "confirm", "discard")
 #: The `cases` commands that keep requests on this computer, as the person signed in
 #: (`_cloud_case_state`).
-KEEPING = ("write", "writes", "list", "show", "confirm", "discard")
+KEEPING = ("write", "writes", "list", "show", "edit", "confirm", "discard")
 
 #: How long `enable` and `disable` wait for Cloud's answer, from what one change may take there:
 #: the router's wait for a sleeping case service (40 s, Cloud's `WAKE_SECONDS`) and six operator
