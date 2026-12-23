@@ -26,6 +26,7 @@ from cayu.external_agents.base import (
     ExternalAgentError,
     ExternalAgentEvent,
     ExternalAgentLaunch,
+    cli_ended_error,
     failure_codes,
     used_up_quota,
 )
@@ -51,12 +52,10 @@ def _turn_codes(turn: dict[str, Any]) -> dict[str, Any]:
 
 
 def _quota_codes(
-    codes: dict[str, Any], windows: dict[tuple[str | None, str], dict[str, Any]] | None
+    windows: dict[tuple[str | None, str], dict[str, Any]] | None,
 ) -> dict[str, Any]:
-    """The used-up window, when Codex says the usage limit is what ended the turn."""
+    """The used-up window of Codex's latest reports, if any."""
 
-    if codes["error_info"] != "usageLimitExceeded":
-        return {}
     return used_up_quota(
         (name, window.get("resetsAt"))
         for (_limit_id, name), window in (windows or {}).items()
@@ -171,7 +170,7 @@ class CodexAgentAdapter:
         async with self.launch(context) as launch:
             client = None
             process = None
-            exited = False
+            exited = turn_ended = False
             raw_frames: deque[dict[str, Any]] = deque()
             raw_sequence = 0
 
@@ -316,9 +315,11 @@ class CodexAgentAdapter:
                                 f"item:{sequence}",
                             )
                     elif method == "turn/completed":
+                        turn_ended = True
                         if payload["turn"]["status"] != "completed":
                             codes = _turn_codes(payload["turn"])
-                            codes |= _quota_codes(codes, client.quota_windows)
+                            if codes["error_info"] == "usageLimitExceeded":
+                                codes |= _quota_codes(client.quota_windows)
                             raise ExternalAgentError(
                                 "Codex turn did not complete.",
                                 codes=failure_codes(context, codes),
@@ -339,11 +340,18 @@ class CodexAgentAdapter:
                         process = client._proc
                         exited = await natural_exit(process, synchronous=True)
                         break
-            except Exception:
+            except Exception as failure:
                 # What Codex said before the failure explains it.
                 for raw in raw_observations():
                     yield raw
-                raise
+                quota = {}
+                if client is not None and client.guest_ended and not turn_ended:
+                    # Codex died without ending its turn, so it never said why.
+                    quota = failure_codes(context, _quota_codes(client.quota_windows))
+                error = cli_ended_error(failure, launch, quota)
+                if error is failure:
+                    raise
+                raise error from None
             finally:
 
                 async def close() -> None:
@@ -374,4 +382,7 @@ class CodexAgentAdapter:
                 yield raw
             observation = exit_observation(process, exited)
             yield observation
-            require_successful_exit(observation, enabled=self.fail_on_nonzero_exit)
+            try:
+                require_successful_exit(observation, enabled=self.fail_on_nonzero_exit)
+            except ExternalAgentError as failure:
+                raise cli_ended_error(failure, launch, {}) from None

@@ -655,7 +655,9 @@ session's `session.failed` event and the task's error carry the same `codes`:
 | Claude Code | `subtype` (such as `error_max_turns`), `terminal_reason`, `api_error_status` |
 | Codex | `status` (such as `failed` or `interrupted`), `error_info` (such as `usageLimitExceeded`), `http_status_code` |
 
-`codes` is empty when the CLI gave none, for example because it crashed. The error text
+`codes` is empty when the CLI gave none, for example because it crashed. When the
+sandbox's host stopped the CLI, `codes["interrupted"]` names why (see
+[Run the CLI in a Cayu runner](#run-the-cli-in-a-cayu-runner)). The error text
 in the CLI's final event is content, so only `raw_events=True` keeps it. Text Claude Code
 writes as an answer is recorded as text either way, and that can be an error message.
 
@@ -664,7 +666,8 @@ When a run ends because the login's quota window is used up, the codes also hold
 CLI wrote: Claude Code's `rate_limit_event` with `status` `rejected` and no overage
 allowed, or, when Codex's `error_info` is `usageLimitExceeded`, its
 `account/rateLimits/updated` windows at 100% (with several used up, the one that resets
-last). They need no `raw_events`. `ExternalAgentError.retry_at` gives the same time as a
+last). A CLI that dies without a final event, after it reported such a window, gives the
+same codes. They need no `raw_events`. `ExternalAgentError.retry_at` gives the same time as a
 `datetime`, and is `None` for any other failure. A run's task is an ordinary task, so
 to try again then, create the next one for that time:
 
@@ -771,6 +774,17 @@ has no port forwarding (see
 reaches the model over the sandbox's own egress. Another sandbox plugs in
 by implementing the capability on its runner; the launcher and the adapters stay
 the same.
+
+Cayu Cloud can hand a sandbox to another broker, for example while it is updated. That
+stops the commands running in it and keeps the sandbox and its files. A run whose CLI was
+stopped this way raises `ExternalAgentError` with `codes["interrupted"]` set to
+`broker_handover`, which the failed task's `error["codes"]` holds too. Nothing went wrong
+with the CLI or its work, so a task handler can start the run again, in the same sandbox;
+the CLI starts from the prompt, with whatever files the first run left. A CLI that crashed
+has no such code. A runner of your own reports it through
+`RunnerInteractiveProcess.interrupted`, and a launcher of your own through
+`ExternalAgentLaunch.interrupted`.
+
 If a failed start cannot confirm process cleanup, the capability must call
 `retain_failed_start(error, process)` before re-raising the original error.
 Callers recover the handle with `failed_start_process(error)` and retry `close()`

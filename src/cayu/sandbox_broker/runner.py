@@ -1032,6 +1032,7 @@ class _BrokeredInteractiveProcess(RunnerInteractiveProcess):
         self._stdin_closed = False
         self._stdout_eof = False
         self._closed = False
+        self._interrupted: str | None = None
         self._write_lock = asyncio.Lock()
         self._read_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
@@ -1111,9 +1112,15 @@ class _BrokeredInteractiveProcess(RunnerInteractiveProcess):
             )
             if command.finished:
                 break
-        if command.status == "failed" and not _stopped_by_handover(command):
+        if _stopped_by_handover(command):
+            self._interrupted = command.interrupted
+        elif command.status == "failed":
             raise runner._lease_lost(None, command=command)
         return command.exit_code if command.exit_code is not None else -1
+
+    @property
+    def interrupted(self) -> str | None:
+        return self._interrupted
 
     async def close(self) -> None:
         async with self._close_lock:

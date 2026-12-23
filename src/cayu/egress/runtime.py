@@ -4869,6 +4869,10 @@ class _EgressInteractiveProcess(RunnerInteractiveProcess):
     async def wait(self) -> int:
         return await self._process.wait()
 
+    @property
+    def interrupted(self) -> str | None:
+        return self._process.interrupted
+
     async def close(self) -> None:
         try:
             await self._process.close()

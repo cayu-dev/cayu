@@ -114,6 +114,9 @@ class ExternalAgentLaunch:
     # Install before the SDK starts the CLI so launchers can register credentials
     # created by individual processes before forwarding their output.
     bind_secret_protector: Callable[[Callable[[str], None]], None] | None = None
+    # Why the sandbox's host stopped a guest process, if it did
+    # (``RunnerInteractiveProcess.interrupted``). None: the launcher can't tell.
+    interrupted: Callable[[], str | None] | None = None
 
     def protect_secrets(self, protector: Callable[[str], None] | None) -> None:
         if protector is not None:
@@ -158,6 +161,32 @@ def failure_codes(context: ExternalAgentContext, reported: Mapping[str, Any]) ->
         if (type(value) is int or (type(value) is str and value.isidentifier()))
         and not (context.contains_secret is not None and context.contains_secret(value))
     }
+
+
+def cli_ended_error(
+    error: Exception, launch: ExternalAgentLaunch, quota: Mapping[str, Any]
+) -> Exception:
+    """``error`` with what is known of why the CLI ended, or ``error`` itself.
+
+    A CLI that dies says nothing of its own. ``quota`` holds the codes of a quota window it
+    had reported used up, and the launch knows whether the sandbox's host stopped it.
+    """
+
+    reason = None if launch.interrupted is None else launch.interrupted()
+    if reason is None and not quota:
+        return error
+    if isinstance(error, ExternalAgentError):
+        if type(error) is not ExternalAgentError:
+            return error
+        codes = {**error.codes, **quota}
+        message = str(error)
+    else:
+        codes = dict(quota)
+        message = f"External harness failed ({type(error).__name__})."
+    if reason is not None:
+        codes["interrupted"] = reason
+        message = f"The sandbox's host stopped the CLI ({reason}); the run can be started again."
+    return ExternalAgentError(message, codes=codes)
 
 
 def _reset_time(value: Any) -> datetime | None:

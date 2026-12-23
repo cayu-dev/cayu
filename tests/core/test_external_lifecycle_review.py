@@ -67,6 +67,7 @@ def _sdk(monkeypatch, receive, disconnect):
             UserMessage=type("User", (), {}),
             StreamEvent=type("Stream", (), {}),
             ResultMessage=_Result,
+            ProcessError=type("ProcessError", (Exception,), {}),
             PermissionResultAllow=lambda **kw: SimpleNamespace(allowed=True, **kw),
             PermissionResultDeny=lambda **kw: SimpleNamespace(allowed=False, **kw),
         ),

@@ -2649,7 +2649,9 @@ def test_an_interactive_process_stopped_by_a_handover_ends_without_losing_the_ru
             ExecCommand.process("sleep", "30"), timeout_s=60
         )
         await broker.hand_over(runner.sandbox_id)
+        assert process.interrupted is None
         assert await process.wait() == -1
+        assert process.interrupted == "broker_handover"
         await process.close()
         assert runner.loss_reason is None
         await runner.close()

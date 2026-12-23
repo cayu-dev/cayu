@@ -26,6 +26,7 @@ from cayu.external_agents.base import (
     ExternalAgentError,
     ExternalAgentEvent,
     ExternalAgentLaunch,
+    cli_ended_error,
     failure_codes,
     used_up_quota,
 )
@@ -244,6 +245,9 @@ class ClaudeAgentAdapter:
         streams: dict[str | None, tuple[str, str, dict[str, Any]]] = {}
         final_usage: set[str | None] = set()
         async with self.launch(context) as launch:
+            # The latest quota state the CLI reported, for the reset time if it ends the run.
+            rate_limit: Any = None
+            answered = ended = False
             try:
                 launch.protect_secrets(context.protect_secret)
                 options = sdk.ClaudeAgentOptions(
@@ -272,8 +276,6 @@ class ClaudeAgentAdapter:
                 )
                 client_type = _raw_events_client(sdk) if self.raw_events else sdk.ClaudeSDKClient
                 model_reported = self.model is not None
-                # The latest quota state the CLI reported, for the reset time if it ends the run.
-                rate_limit: Any = None
                 sequence = 0
                 raw_sequence = 0
                 async with aclosing(_owned_messages(client_type, options, prompt())) as stream:
@@ -365,6 +367,7 @@ class ClaudeAgentAdapter:
                                             f"result:{sequence}:{index}",
                                         )
                         elif isinstance(message, sdk.ResultMessage):
+                            answered = True
                             # SDK total keys may alias API message model IDs.
                             # Reconcile aggregate counters first so a model alias
                             # cannot charge the same completed calls twice.
@@ -467,5 +470,17 @@ class ClaudeAgentAdapter:
                                 },
                                 "final:result",
                             )
+                ended = True
+                if not answered:
+                    raise ExternalAgentError("Claude exited without a result.")
+            except Exception as failure:
+                quota = {}
+                if not answered and (ended or isinstance(failure, sdk.ProcessError)):
+                    # Claude Code died before its result, so it never said why.
+                    quota = failure_codes(context, _quota_codes(rate_limit))
+                error = cli_ended_error(failure, launch, quota)
+                if error is failure:
+                    raise
+                raise error from None
             finally:
                 await close_external_guest(launch.close)

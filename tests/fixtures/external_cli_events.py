@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 
 FAILURE = os.environ.get("CLI_FAILURE", "")
 HELD = os.environ.get("HELD_TOKEN", "")
@@ -24,12 +25,21 @@ def claude(message):
     ids = {"session_id": "test", "uuid": "event"}
     send({"type": "system", "subtype": "init", "model": "chosen-model", "tools": ["Read"], **ids})
     info = {"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.25, "resetsAt": 9}
-    if FAILURE in {"quota", "overage"}:
+    if FAILURE in {"quota", "quota_exit", "quota_garbled", "overage"}:
         # The login's window is used up: this event ends the run, and says when it resets.
         info = {"status": "rejected", "rateLimitType": "seven_day", "resetsAt": QUOTA_RESET}
         if FAILURE == "overage":
             info["overageStatus"] = "allowed"
     send({"type": "rate_limit_event", "rate_limit_info": info, **ids})
+    if FAILURE == "hang":
+        time.sleep(60)
+    if FAILURE == "quota_garbled":
+        # Not what the adapter can read, from a CLI that is still running.
+        event = {"type": "message_start", "message": {"id": "one"}}
+        send({"type": "stream_event", "event": event, "parent_tool_use_id": None, **ids})
+        time.sleep(60)
+    if FAILURE in {"quota_exit", "exit"}:
+        sys.exit(3)
     if os.environ.get("CLI_UNSTORABLE"):
         send({"type": "newer_than_the_sdk", "note": "a\0b", **ids})
         for _ in range(3):
@@ -123,6 +133,8 @@ def codex(message):
         params = {**where, "tokenUsage": usage}
         if FAILURE != "failed":
             send({"method": "thread/tokenUsage/updated", "params": params})
+        if FAILURE == "hang":
+            time.sleep(60)
         if FAILURE == "crash":
             sys.exit(3)
         status, error = "completed", None
@@ -137,6 +149,10 @@ def codex(message):
                 {"limitId": "codex_other", "primary": other},
             ):
                 send({"method": "account/rateLimits/updated", "params": {"rateLimits": limits}})
+            if FAILURE == "quota_cut":
+                print('{"method": "turn/comp', end="", flush=True)
+            if FAILURE in {"quota_exit", "quota_cut"}:
+                sys.exit(3)
             if FAILURE == "quota":
                 status, info = "failed", "usageLimitExceeded"
             else:

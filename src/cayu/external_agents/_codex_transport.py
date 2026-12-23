@@ -32,6 +32,8 @@ class BoundedCodexTransport:
     _stderr_thread: threading.Thread | None
     _transport_bytes: int = 0
     _transport_messages: int = 0
+    # Set when Codex's output ended, which it does only once Codex has exited.
+    guest_ended: bool = False
     # Frames kept for `raw_events`, filled by the reader thread. None keeps nothing.
     raw_frames: deque[dict[str, Any]] | None = None
     # The latest report of each metered limit's windows, by limit id and window name,
@@ -50,6 +52,9 @@ class BoundedCodexTransport:
             raise ExternalAgentError("Codex transport is closed.")
         # Read bytes before TextIOWrapper decoding or an unbounded readline.
         line = self._proc.stdout.buffer.readline(_MAX_FRAME_BYTES + 1)
+        if len(line) <= _MAX_FRAME_BYTES and not line.endswith(b"\n"):
+            # Nothing more is coming: Codex can also end part-way through a frame.
+            self.guest_ended = True
         if not line:
             raise ExternalAgentError("Codex transport closed before completion.")
         self._transport_bytes += len(line)

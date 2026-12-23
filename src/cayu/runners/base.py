@@ -238,6 +238,17 @@ class RunnerInteractiveProcess(ABC):
     async def wait(self) -> int:
         """Wait for the process to exit and return its exit code."""
 
+    @property
+    def interrupted(self) -> str | None:
+        """Once ``wait`` returned: why the runner's host stopped the process, if it did.
+
+        ``"broker_handover"`` says another broker took the sandbox over, which stops its
+        processes and keeps the sandbox: the work can be started again there. ``None``
+        for a process that ended by itself, or when the runner can't tell.
+        """
+
+        return None
+
     @abstractmethod
     async def close(self) -> None:
         """Stop the process and confirm its whole process tree has exited."""

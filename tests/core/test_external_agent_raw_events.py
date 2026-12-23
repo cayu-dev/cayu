@@ -260,9 +260,36 @@ def test_a_used_up_quota_says_when_to_try_again(tmp_path, vendor, codes):
 
 
 @pytest.mark.parametrize(
+    "vendor,failure,window",
+    [
+        ("claude", "quota_exit", "seven_day"),
+        ("codex", "quota_exit", "primary"),
+        # It ended part-way through a frame.
+        ("codex", "quota_cut", "primary"),
+    ],
+)
+def test_a_cli_that_died_after_its_quota_was_used_up_says_when_to_try_again(
+    tmp_path, vendor, failure, window
+):
+    error, _session, task, _events = _run(tmp_path, vendor, failure=failure, model="named")
+    codes = {"quota_window": window, "quota_resets_at": 1_900_000_000}
+    assert error is not None and error.codes == codes
+    assert error.retry_at == datetime.fromtimestamp(1_900_000_000, UTC)
+    assert task.error["codes"] == codes
+
+
+@pytest.mark.parametrize(
     "vendor,failure",
     # A login that goes on past its window at extra cost, and a full window that isn't why.
-    [("claude", "error_max_turns"), ("claude", "overage"), ("codex", "failed")],
+    # Then a CLI that died with quota left, and one still running that the adapter can't read.
+    [
+        ("claude", "error_max_turns"),
+        ("claude", "overage"),
+        ("codex", "failed"),
+        ("claude", "exit"),
+        ("codex", "crash"),
+        ("claude", "quota_garbled"),
+    ],
 )
 def test_a_failure_the_quota_did_not_cause_has_no_retry_time(tmp_path, vendor, failure):
     error, *_ = _run(tmp_path, vendor, failure=failure, model="named")
