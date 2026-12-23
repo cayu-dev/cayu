@@ -673,6 +673,7 @@ class ApprovalResolutionHistory(NamedTuple):
     has_approved_call: bool
     has_executed_or_recovered_result: bool
     has_nonexecuting_approval_resolution: bool
+    first_resume_index: int | None
 
     @property
     def has_resolution_activity(self) -> bool:
@@ -1076,8 +1077,9 @@ def approval_resolution_history(
     has_approved_call = False
     has_executed_or_recovered_result = False
     has_nonexecuting_approval_resolution = False
+    first_resume_index: int | None = None
 
-    for event in events:
+    for index, event in enumerate(events):
         if event.type not in _APPROVAL_HISTORY_EVENT_TYPES:
             continue
         approval_matches = event.payload.get("approval_id") == approval.approval_id
@@ -1097,6 +1099,8 @@ def approval_resolution_history(
                 raise resume_ledger.ToolCallEvidenceConflict(
                     "Tool approval history contains a contradictory resolution attempt."
                 )
+            if first_resume_index is None:
+                first_resume_index = index
             has_resolution_attempt = True
             continue
         try:
@@ -1129,6 +1133,7 @@ def approval_resolution_history(
         has_approved_call=has_approved_call,
         has_executed_or_recovered_result=has_executed_or_recovered_result,
         has_nonexecuting_approval_resolution=has_nonexecuting_approval_resolution,
+        first_resume_index=first_resume_index,
     )
 
 

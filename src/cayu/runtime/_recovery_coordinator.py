@@ -5036,6 +5036,10 @@ class RecoveryCoordinator:
             finally:
                 del transcript_snapshot
             approval_events = await self._session_store.load_events(session.id)
+            history = approval_support.approval_resolution_history(
+                events=approval_events,
+                approval=pending_approval,
+            )
             resolved_budget_limits = request_budget_limits_for_session(
                 limits=effective_budget_limits,
                 agent_name=registered_agent.spec.name,
@@ -5059,20 +5063,16 @@ class RecoveryCoordinator:
                     now=claimed_resolution_intent.pause_resolved_at or self._clock(),
                 )
             elif claimed_resolution_intent is not None:
-                # Adoption can introduce the first run-scoped authority. Open it
-                # at the durable resolution claim so the approved tool and the
-                # continuation account under the same origin on every retry.
+                # Adoption can introduce the first run-scoped authority. The
+                # first resume precedes dispatch, so usage after it must count
+                # against the adopted limits even on a retry of the close.
                 continued_run_limit_accounting = start_run_limit_accounting_context(
                     session_id=session.id,
                     limits=effective_limits,
                     budget_limits=resolved_budget_limits,
-                    events=approval_events,
+                    events=approval_events[: history.first_resume_index],
                     now=claimed_resolution_intent.pause_resolved_at or self._clock(),
                 )
-            history = approval_support.approval_resolution_history(
-                events=approval_events,
-                approval=pending_approval,
-            )
             # Expiry gates the FIRST grant only: a retry of an approval that
             # already has granted or executed activity was authorized
             # in-window before a crash, so coercing it to a denial would
