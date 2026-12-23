@@ -7,10 +7,11 @@ from collections.abc import AsyncIterator
 from contextvars import copy_context
 from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, get_type_hints
+from typing import Any, cast, get_type_hints
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from cayu._validation import canonical_durable_json_bytes
 from cayu.agents import AgentSpec
@@ -22,6 +23,9 @@ from cayu.events import (
     EventType,
     event_envelope_authority_is_runtime_generated,
     event_with_runtime_envelope_authority,
+)
+from cayu.execution_profiles import (
+    execution_profile_with_durable_system_projection_digest,
 )
 from cayu.messages import Message
 from cayu.providers.base import ModelProvider, ModelRequest, ModelStreamEvent
@@ -36,6 +40,8 @@ from cayu.runtime._invocation_lifecycle import (
     CreateInvocationCommand,
     InvocationCheckpointPatch,
     InvocationContext,
+    InvocationCreationExpectation,
+    InvocationCreationProof,
     InvocationLifecycleCommandConflict,
     InvocationMutationResult,
     InvocationReleaseResult,
@@ -49,8 +55,11 @@ from cayu.runtime._invocation_lifecycle import (
     _projected_invocation_release_receipt,
     _release_invocation_command_with_cleanup_authority,
     invocation_checkpoint_state_sha256,
+    invocation_creation_expectation,
     prepare_rebind_invocation_command,
+    reconcile_invocation_creation_from_state,
     released_invocation_evidence,
+    replay_invocation_lifecycle_command_from_state,
     require_invocation_rebind_lineage,
     retire_released_invocation_context,
 )
@@ -94,8 +103,14 @@ from cayu.sessions.checkpoints import (
     SETTLED_INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY,
     CheckpointCompatibilityError,
 )
+from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.memory import InMemorySessionStore
-from cayu.sessions.records import SessionIdentity, SessionStatus
+from cayu.sessions.records import (
+    RUNTIME_BUILD_PROVENANCE_METADATA_KEY,
+    Session,
+    SessionIdentity,
+    SessionStatus,
+)
 from cayu.sessions.recovery import (
     _INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY,
     IncompleteSessionRecoveryRequest,
@@ -103,6 +118,7 @@ from cayu.sessions.recovery import (
 from cayu.sessions.requests import (
     ResumeRequest,
     RunRequest,
+    run_request_with_runtime_generated_authority,
     run_request_with_runtime_session_instance_authority,
 )
 from cayu.sessions.store import SessionStore
@@ -1913,9 +1929,12 @@ def test_lifecycle_receipt_replay_rejects_digest_valid_forged_result() -> None:
             interaction_id=f"interaction-{uuid4().hex}",
             profile=_profile(),
         )
+        expected = invocation_creation_expectation(command)
         try:
             await store.apply_invocation_lifecycle_command(command)
+            live_session = await store.load(command.session_id)
             checkpoint = await store.load_checkpoint(command.session_id)
+            assert live_session is not None
             assert checkpoint is not None
             raw_ledger = checkpoint[INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY]
             raw_receipt = copy.deepcopy(raw_ledger["receipts"][0])
@@ -1942,6 +1961,47 @@ def test_lifecycle_receipt_replay_rejects_digest_valid_forged_result() -> None:
             with pytest.raises(ValueError, match="conflicts with its tool ceiling"):
                 _InvocationLifecycleCommandReceipt.model_validate(forged_ceiling)
 
+            forged_labels = copy.deepcopy(raw_receipt)
+            forged_labels["result_session"]["labels"] = {"forged": "label"}
+            forged_labels["record_sha256"] = ""
+            forged_labels_receipt = _InvocationLifecycleCommandReceipt.model_validate(forged_labels)
+            forged_labels_ledger = _InvocationLifecycleReceiptLedger(
+                receipts=(forged_labels_receipt,),
+                release_capacity_command_identity=forged_labels_receipt.command_identity,
+            )
+            forged_labels_checkpoint = copy.deepcopy(checkpoint)
+            forged_labels_checkpoint[INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY] = (
+                forged_labels_ledger.model_dump(mode="json")
+            )
+            with pytest.raises(RuntimeError, match="forged its result snapshot"):
+                reconcile_invocation_creation_from_state(
+                    live_session, forged_labels_checkpoint, expected
+                )
+
+            shifted_expected = execution_profile_with_durable_system_projection_digest(
+                command.active_profile.profile, "b" * 64
+            )
+            forged_non_authority = copy.deepcopy(raw_receipt)
+            forged_non_authority["result_session"]["metadata"][EXECUTION_PROFILE_METADATA_KEY][
+                "expected"
+            ] = shifted_expected.model_dump(mode="json")
+            forged_non_authority["record_sha256"] = ""
+            forged_non_authority_receipt = _InvocationLifecycleCommandReceipt.model_validate(
+                forged_non_authority
+            )
+            forged_non_authority_ledger = _InvocationLifecycleReceiptLedger(
+                receipts=(forged_non_authority_receipt,),
+                release_capacity_command_identity=forged_non_authority_receipt.command_identity,
+            )
+            forged_non_authority_ckpt = copy.deepcopy(checkpoint)
+            forged_non_authority_ckpt[INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY] = (
+                forged_non_authority_ledger.model_dump(mode="json")
+            )
+            with pytest.raises(RuntimeError, match="forged its result snapshot"):
+                reconcile_invocation_creation_from_state(
+                    live_session, forged_non_authority_ckpt, expected
+                )
+
             raw_receipt["result_session"]["invocation"]["root_invocation_id"] = str(uuid4())
             raw_receipt["record_sha256"] = ""
             forged_receipt = _InvocationLifecycleCommandReceipt.model_validate(raw_receipt)
@@ -1965,6 +2025,9 @@ def test_lifecycle_receipt_replay_rejects_digest_valid_forged_result() -> None:
                 )
             with pytest.raises(RuntimeError, match="forged session authority"):
                 await store.apply_invocation_lifecycle_command(command)
+            forged_checkpoint = await store.load_checkpoint(command.session_id)
+            with pytest.raises(RuntimeError, match="forged session authority"):
+                reconcile_invocation_creation_from_state(live_session, forged_checkpoint, expected)
         finally:
             await _close_store(store)
 
@@ -3593,5 +3656,704 @@ def test_settled_predecessor_retains_identity_across_repeated_recovery_epochs(
                 )
         assert checkpoint == original
         await store.release_run_fence(session.id)
+
+    asyncio.run(scenario())
+
+
+class _CreationProofProvider(ModelProvider):
+    name = "creation-proof-provider"
+
+    def __init__(self, *, on_first_stream=None) -> None:
+        self.calls = 0
+        self._on_first_stream = on_first_stream
+
+    @property
+    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+        return ExecutionProfileBehaviorIdentity(
+            name="creation-proof-provider",
+            behavior_version="1",
+            implementation_version="1",
+        )
+
+    async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+        self.calls += 1
+        if self.calls == 1 and self._on_first_stream is not None:
+            await self._on_first_stream()
+        yield ModelStreamEvent.text_delta("ok")
+        yield ModelStreamEvent.completed({"finish_reason": "stop"})
+
+
+async def _snapshot_session_state(store: SessionStore, session_id: str) -> tuple[Any, ...]:
+    runtime_store = runtime_checkpoint_session_store(store)
+    session, checkpoint = await load_runtime_session_checkpoint_snapshot(runtime_store, session_id)
+    events = await store.query_events(EventQuery(session_id=session_id))
+    transcript = await store.load_transcript(session_id)
+    return (
+        session.model_dump(mode="json"),
+        copy.deepcopy(checkpoint),
+        [record.event.model_dump(mode="json") for record in events],
+        [msg.model_dump(mode="json") for msg in transcript],
+    )
+
+
+async def _assert_creation_expectation_reconciliation(
+    store: SessionStore,
+    *,
+    monkeypatch,
+    reopen_store=None,
+) -> None:
+    secret_prompt = f"first-secret-input-{uuid4().hex}"
+    secret_note = f"private-user-note-{uuid4().hex}"
+    session_id = f"create-reconcile-{uuid4().hex}"
+    captured_commands: list[CreateInvocationCommand] = []
+    epoch1_evidence: list[InvocationCreationProof | None] = []
+    expected_holder: list[InvocationCreationExpectation] = []
+
+    async def inspect_during_epoch1() -> None:
+        snap_session, snap_ckpt = await load_runtime_session_checkpoint_snapshot(
+            app._runtime_session_store, session_id
+        )
+        assert snap_session.status is SessionStatus.RUNNING
+        assert snap_session.run_epoch == 1
+        epoch1_evidence.append(
+            reconcile_invocation_creation_from_state(snap_session, snap_ckpt, expected_holder[0])
+        )
+
+    provider = _CreationProofProvider(on_first_stream=inspect_during_epoch1)
+    app = CayuApp(session_store=store, enable_logging=False)
+    app.register_provider(provider, default=True)
+    app.register_agent(AgentSpec(name="assistant", model="creation-model"))
+    original_apply = app._runtime_session_store.apply_invocation_lifecycle_command
+
+    async def capture_create(command: Any) -> Any:
+        if type(command) is CreateInvocationCommand:
+            captured_commands.append(command)
+            raw_json = invocation_creation_expectation(command).model_dump_json()
+            assert secret_prompt not in raw_json
+            assert secret_note not in raw_json
+            expected_holder.append(InvocationCreationExpectation.model_validate_json(raw_json))
+        return await original_apply(command)
+
+    monkeypatch.setattr(
+        app._runtime_session_store, "apply_invocation_lifecycle_command", capture_create
+    )
+    async for _ in app.run(
+        RunRequest(
+            agent_name="assistant",
+            session_id=session_id,
+            messages=[Message.text("user", secret_prompt)],
+            labels={"ticket": "t-1"},
+            metadata={"user_note": secret_note},
+        )
+    ):
+        pass
+    assert len(captured_commands) == 1
+    captured = captured_commands[0]
+    expected = expected_holder[0]
+    assert len(epoch1_evidence) == 1 and type(epoch1_evidence[0]) is InvocationCreationProof
+    assert epoch1_evidence[0].admitted_run_epoch == 1
+    assert epoch1_evidence[0].expectation == expected
+    assert not hasattr(epoch1_evidence[0], "session")
+    assert not hasattr(epoch1_evidence[0], "active_profile")
+
+    # Post-release (epoch 2, COMPLETED) + optional SQLite reopen keeps exact proof.
+    if reopen_store is not None:
+        await app.aclose()
+        store = await reopen_store(store)
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_provider(provider, default=True)
+        app.register_agent(AgentSpec(name="assistant", model="creation-model"))
+    calls_before = provider.calls
+    before = await _snapshot_session_state(store, session_id)
+    assert any(secret_prompt in str(msg) for msg in before[3])
+    live_session, live_ckpt = await load_runtime_session_checkpoint_snapshot(
+        runtime_checkpoint_session_store(store), session_id
+    )
+    assert live_session.status is SessionStatus.COMPLETED and live_session.run_epoch == 2
+    released_evidence = reconcile_invocation_creation_from_state(live_session, live_ckpt, expected)
+    assert released_evidence == epoch1_evidence[0]
+    assert await _snapshot_session_state(store, session_id) == before
+    assert provider.calls == calls_before
+
+    # Missing state, malformed expectations/ledger, changed request/private authority, wrong IDs.
+    assert reconcile_invocation_creation_from_state(None, None, expected) is None
+    assert reconcile_invocation_creation_from_state(live_session, None, expected) is None
+    with pytest.raises(ValueError, match="without its session"):
+        reconcile_invocation_creation_from_state(None, live_ckpt, expected)
+    with pytest.raises(TypeError, match="CreateInvocationCommand"):
+        invocation_creation_expectation(cast("Any", object()))
+    with pytest.raises(TypeError, match="InvocationCreationExpectation"):
+        reconcile_invocation_creation_from_state(live_session, live_ckpt, cast("Any", object()))
+    with pytest.raises(ValidationError):
+        InvocationCreationExpectation.model_validate(
+            {**expected.model_dump(mode="json"), "command_sha256": "not-a-sha256"}
+        )
+    malformed_ckpt = copy.deepcopy(live_ckpt)
+    assert malformed_ckpt is not None
+    malformed_ckpt[INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY]["record_sha256"] = "0" * 64
+    with pytest.raises(RuntimeError, match="malformed"):
+        reconcile_invocation_creation_from_state(live_session, malformed_ckpt, expected)
+
+    changed_msg = Message.text("user", "different-message")
+    changed_msg_cmd = captured.model_copy(
+        update={
+            "request": captured.request.model_copy(update={"messages": [changed_msg]}),
+            "interaction_source_messages": (changed_msg,),
+        }
+    )
+    with pytest.raises(InvocationLifecycleCommandConflict):
+        reconcile_invocation_creation_from_state(
+            live_session, live_ckpt, invocation_creation_expectation(changed_msg_cmd)
+        )
+    private_auth_req = run_request_with_runtime_generated_authority(captured.request, "session_id")
+    assert private_auth_req.model_dump(mode="json") == captured.request.model_dump(mode="json")
+    private_auth_exp = invocation_creation_expectation(
+        captured.model_copy(update={"request": private_auth_req})
+    )
+    assert private_auth_exp.command_sha256 != expected.command_sha256
+    assert private_auth_exp.result_projection_sha256 == expected.result_projection_sha256
+    with pytest.raises(InvocationLifecycleCommandConflict):
+        reconcile_invocation_creation_from_state(live_session, live_ckpt, private_auth_exp)
+    with pytest.raises(InvocationLifecycleCommandConflict):
+        reconcile_invocation_creation_from_state(
+            live_session,
+            live_ckpt,
+            expected.model_copy(update={"interaction_id": f"wrong-{uuid4().hex}"}),
+        )
+    with pytest.raises(InvocationLifecycleCommandConflict):
+        reconcile_invocation_creation_from_state(
+            live_session,
+            live_ckpt,
+            expected.model_copy(update={"profile_fingerprint": "f" * 64}),
+        )
+
+    # Scoped eviction: rolling ledger cap past epoch 1 leaves CREATE unknown without mutation.
+    monkeypatch.setattr(
+        invocation_contracts_module, "INVOCATION_LIFECYCLE_RECEIPT_LEDGER_MAX_ITEMS", 2
+    )
+    async for _ in app.resume(
+        ResumeRequest(
+            session_id=session_id,
+            expected_session_instance_id=live_session.instance_id,
+            expected_run_epoch=live_session.run_epoch,
+            messages=[Message.text("user", "turn-2")],
+        )
+    ):
+        pass
+    evicted_before = await _snapshot_session_state(store, session_id)
+    evicted_sess, evicted_ckpt = await load_runtime_session_checkpoint_snapshot(
+        runtime_checkpoint_session_store(store), session_id
+    )
+    assert reconcile_invocation_creation_from_state(evicted_sess, evicted_ckpt, expected) is None
+    assert await _snapshot_session_state(store, session_id) == evicted_before
+
+    # Replacement incarnation raises SessionRunFenced with zero mutations.
+    await store.delete_session(session_id)
+    async for _ in app.run(
+        RunRequest(
+            agent_name="assistant",
+            session_id=session_id,
+            messages=[Message.text("user", "replacement-turn")],
+        )
+    ):
+        pass
+    replaced_before = await _snapshot_session_state(store, session_id)
+    replaced_sess, replaced_ckpt = await load_runtime_session_checkpoint_snapshot(
+        runtime_checkpoint_session_store(store), session_id
+    )
+    with pytest.raises(SessionRunFenced, match="another session incarnation"):
+        reconcile_invocation_creation_from_state(replaced_sess, replaced_ckpt, expected)
+    assert await _snapshot_session_state(store, session_id) == replaced_before
+
+    # Lost acknowledgement after commit + reopen still reconciles positively from expectation.
+    lost_sid = f"create-lost-ack-{uuid4().hex}"
+    lost_expected: list[InvocationCreationExpectation] = []
+    lost_orig = app._runtime_session_store.apply_invocation_lifecycle_command
+
+    async def commit_then_drop_ack(command: Any) -> Any:
+        if type(command) is CreateInvocationCommand:
+            lost_expected.append(
+                InvocationCreationExpectation.model_validate_json(
+                    invocation_creation_expectation(command).model_dump_json()
+                )
+            )
+            await lost_orig(command)
+            raise RuntimeError("simulated-lost-ack")
+        return await lost_orig(command)
+
+    monkeypatch.setattr(
+        app._runtime_session_store, "apply_invocation_lifecycle_command", commit_then_drop_ack
+    )
+    with pytest.raises(RuntimeError, match="simulated-lost-ack"):
+        async for _ in app.run(
+            RunRequest(
+                agent_name="assistant",
+                session_id=lost_sid,
+                messages=[Message.text("user", "lost-ack-input")],
+            )
+        ):
+            pass
+    await app.aclose()
+    if reopen_store is not None:
+        store = await reopen_store(store)
+    lost_before = await _snapshot_session_state(store, lost_sid)
+    lost_sess, lost_ckpt = await load_runtime_session_checkpoint_snapshot(
+        runtime_checkpoint_session_store(store), lost_sid
+    )
+    lost_proof = reconcile_invocation_creation_from_state(lost_sess, lost_ckpt, lost_expected[0])
+    assert type(lost_proof) is InvocationCreationProof
+    assert lost_proof.expectation == lost_expected[0]
+    assert lost_proof.expectation.session_id == lost_sid
+    assert await _snapshot_session_state(store, lost_sid) == lost_before
+
+
+@pytest.mark.parametrize("store_kind", ["memory", "sqlite"])
+def test_creation_expectation_reconciles_captured_first_message(
+    store_kind: str, tmp_path, monkeypatch
+) -> None:
+    async def scenario() -> None:
+        db_path = tmp_path / "creation-expectation.sqlite"
+        active_store: SessionStore = (
+            InMemorySessionStore() if store_kind == "memory" else SQLiteSessionStore(db_path)
+        )
+
+        async def reopen(current: SessionStore) -> SessionStore:
+            nonlocal active_store
+            await _close_store(current)
+            active_store = SQLiteSessionStore(db_path)
+            return active_store
+
+        try:
+            await _assert_creation_expectation_reconciliation(
+                active_store,
+                monkeypatch=monkeypatch,
+                reopen_store=reopen if store_kind == "sqlite" else None,
+            )
+        finally:
+            await _close_store(active_store)
+
+    asyncio.run(scenario())
+
+
+def test_creation_expectation_reconciles_captured_first_message_in_postgres(
+    postgres_dsn: str, monkeypatch
+) -> None:
+    async def scenario() -> None:
+        from cayu.storage.migrations import SchemaMode
+        from cayu.storage.postgres import PostgresSessionStore
+
+        store = PostgresSessionStore(
+            postgres_dsn, min_size=1, max_size=2, schema_mode=SchemaMode.CREATE
+        )
+        try:
+            await _assert_creation_expectation_reconciliation(store, monkeypatch=monkeypatch)
+        finally:
+            await _close_store(store)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("store_kind", ["memory", "sqlite"])
+def test_creation_expectation_survives_runtime_adoption_and_rejects_drift(
+    monkeypatch, tmp_path, store_kind: str
+) -> None:
+    from tests.core import test_execution_profiles as ep
+
+    async def scenario() -> None:
+        store: SessionStore = (
+            InMemorySessionStore()
+            if store_kind == "memory"
+            else SQLiteSessionStore(tmp_path / "runtime-adoption-history.sqlite")
+        )
+        sid = f"adoption-history-{uuid4().hex}"
+        captured: list[tuple[CreateInvocationCommand, InvocationCreationExpectation]] = []
+        snapshots: list[tuple[Session, dict[str, Any] | None]] = []
+
+        async def run_turn(
+            label: str, version: str, marker: str | None, revision: str | None
+        ) -> None:
+            if marker is None:
+                monkeypatch.setattr(
+                    ep.execution_profile_continuation, "_runtime_version", lambda: version
+                )
+                build = RuntimeBuildProvenance.unavailable("test_unavailable")
+            else:
+                build = ep._use_runtime_build(monkeypatch, version, marker).model_copy(
+                    update={"source_revision": revision}
+                )
+            for owner in (
+                ep.session_engine_module,
+                ep.session_preparation_module,
+                ep._session_execution_profile,
+            ):
+                monkeypatch.setattr(owner, "current_runtime_build_provenance", lambda: build)
+            policy = ep.RecordingExecutionProfilePolicy(
+                ep.ExecutionProfilePolicyResult(
+                    action=ep.ExecutionProfilePolicyAction.ADOPT,
+                    reason="Reviewed runtime adoption.",
+                    authority_decision=ep.ExecutionProfileAuthorityDecision.AUTHORIZED,
+                )
+            )
+            app = CayuApp(
+                session_store=store, execution_profile_policy=policy, enable_logging=False
+            )
+            provider = ep._completed_provider()
+            app.register_provider(provider, default=True)
+            app.register_agent(AgentSpec(name="assistant", model="fake-model"))
+            adapter = app._runtime_session_store
+            original_apply = adapter.apply_invocation_lifecycle_command
+
+            async def capture_apply(command: Any) -> Any:
+                if type(command) is CreateInvocationCommand:
+                    captured.append(
+                        (
+                            command,
+                            InvocationCreationExpectation.model_validate_json(
+                                invocation_creation_expectation(command).model_dump_json()
+                            ),
+                        )
+                    )
+                return await original_apply(command)
+
+            monkeypatch.setattr(adapter, "apply_invocation_lifecycle_command", capture_apply)
+            try:
+                msg = [Message.text("user", label)]
+                if not snapshots:
+                    await ep._collect(
+                        app.run(RunRequest(agent_name="assistant", session_id=sid, messages=msg))
+                    )
+                else:
+                    events = await ep._collect(
+                        app.resume(
+                            ResumeRequest(
+                                session_id=sid,
+                                messages=msg,
+                                profile_adoption=ep.ExecutionProfileAdoptionIntent(
+                                    idempotency_key=label,
+                                    reason="Reviewed move.",
+                                    requested_by=ep.ResolutionActor(
+                                        subject="maintainer",
+                                        source=ep.ResolutionActorSource.REQUEST,
+                                    ),
+                                ),
+                            )
+                        )
+                    )
+                    assert events[0].payload["decision"] == ep.ExecutionProfileDecisionKind.ADOPTED
+                assert len(provider.requests) == 1
+                snap = await adapter.load_session_checkpoint_snapshot(sid)
+                assert snap[0].runtime_version == version
+                assert snap[0].runtime_build_provenance == build
+                snapshots.append(snap)
+            finally:
+                await app.aclose()
+
+        try:
+            # One history covers A -> B, B -> A (changed diagnostic revision), and A -> unavailable.
+            await run_turn("first", "0.4.0", "a", "revision-a")
+            await run_turn("upgrade-b", "0.4.1", "b", "revision-b")
+            await run_turn("return-a", "0.4.0", "a", "relabelled-a")
+            await run_turn("adopt-unavail", "0.4.2", None, None)
+        finally:
+            await _close_store(store)
+
+        (sess_a, ckpt_a), (sess_b, ckpt_b), (sess_back, ckpt_back), (sess_u, ckpt_u) = snapshots
+        cmd, expected = captured[0]
+        proof = reconcile_invocation_creation_from_state(sess_a, ckpt_a, expected)
+        assert type(proof) is InvocationCreationProof
+        assert reconcile_invocation_creation_from_state(sess_b, ckpt_b, expected) == proof
+        assert reconcile_invocation_creation_from_state(sess_back, ckpt_back, expected) == proof
+        assert reconcile_invocation_creation_from_state(sess_u, ckpt_u, expected) == proof
+        # Ordinary full-command replay remains unchanged (accepts A, rejects adopted B).
+        assert replay_invocation_lifecycle_command_from_state(sess_a, ckpt_a, cmd) is not None
+        with pytest.raises(RuntimeError, match="forged session authority"):
+            replay_invocation_lifecycle_command_from_state(sess_b, ckpt_b, cmd)
+
+        # Unrecorded coherent mixed pair (B runtime/profile on epoch-2 A checkpoint) & future ADMIT.
+        mixed = sess_a.model_copy(deep=True)
+        mixed.runtime_version = sess_b.runtime_version
+        mixed.metadata[RUNTIME_BUILD_PROVENANCE_METADATA_KEY] = sess_b.metadata[
+            RUNTIME_BUILD_PROVENANCE_METADATA_KEY
+        ]
+        mixed.metadata[EXECUTION_PROFILE_METADATA_KEY]["expected"] = sess_b.metadata[
+            EXECUTION_PROFILE_METADATA_KEY
+        ]["expected"]
+        mixed = Session.model_validate(mixed.model_dump(mode="python"))
+        for bad_ckpt in (ckpt_a, ckpt_b):
+            with pytest.raises(RuntimeError, match="forged session authority"):
+                reconcile_invocation_creation_from_state(mixed, bad_ckpt, expected)
+
+        # Malformed latest ADMIT witness (wrong canonical identity or empty digest) raises without fallback.
+        assert ckpt_b is not None
+        for key, value in (
+            ("command_identity", f"admit:{sid}:{expected.session_instance_id}:99"),
+            ("command_sha256", ""),
+        ):
+            tampered_admit_ckpt = copy.deepcopy(ckpt_b)
+            tampered_ledger = tampered_admit_ckpt[INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY]
+            admit_row = next(r for r in tampered_ledger["receipts"] if r["kind"] == "admit")
+            admit_row[key] = value
+            admit_row["record_sha256"] = ""
+            tampered_ledger["record_sha256"] = ""
+            tampered_admit_ckpt[INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY] = (
+                _InvocationLifecycleReceiptLedger.model_validate(tampered_ledger).model_dump(
+                    mode="json"
+                )
+            )
+            with pytest.raises(RuntimeError, match="conflicts with its session"):
+                reconcile_invocation_creation_from_state(sess_b, tampered_admit_ckpt, expected)
+
+        # Bare edits on the real unavailable-provenance session still fail closed.
+        for field, value in (("runtime_name", "other"), ("runtime_version", "9.9.9")):
+            with pytest.raises(RuntimeError, match="forged session authority"):
+                reconcile_invocation_creation_from_state(
+                    sess_u.model_copy(update={field: value}), ckpt_u, expected
+                )
+
+        # Legitimate non-runtime live edits still verify; single-field live drift fails closed.
+        assert ckpt_b is not None
+        live_expected = ExecutionProfileIdentity.model_validate(
+            sess_b.metadata[EXECUTION_PROFILE_METADATA_KEY]["expected"]
+        )
+        shifted = execution_profile_with_durable_system_projection_digest(live_expected, "c" * 64)
+        edited = sess_b.model_copy(deep=True)
+        edited.metadata[EXECUTION_PROFILE_METADATA_KEY]["expected"] = shifted.model_dump(
+            mode="json"
+        )
+        edited.labels = {"current": "edit"}
+        edited.metadata["note"] = "later"
+        assert reconcile_invocation_creation_from_state(edited, ckpt_b, expected) == proof
+
+        for field, value in (
+            ("id", "other"),
+            ("instance_id", str(uuid4())),
+            ("run_epoch", 0),
+            ("agent_name", "other"),
+            ("parent_session_id", "other"),
+            ("causal_budget_id", "other"),
+            ("environment_name", "other"),
+            ("created_at", datetime(2020, 1, 1, tzinfo=UTC)),
+            ("runtime_name", "other-runtime"),
+            ("runtime_version", "9.9.9"),
+        ):
+            with pytest.raises((SessionRunFenced, RuntimeError)):
+                reconcile_invocation_creation_from_state(
+                    sess_b.model_copy(update={field: value}), ckpt_b, expected
+                )
+        drifted_prov = sess_b.model_copy(deep=True)
+        drifted_prov.metadata[RUNTIME_BUILD_PROVENANCE_METADATA_KEY] = (
+            RuntimeBuildProvenance.from_artifact_digest(
+                origin=RuntimeBuildProvenanceOrigin.EXPLICIT_MANIFEST,
+                artifact_kind=RuntimeBuildArtifactKind.OTHER,
+                artifact_digest="9" * 64,
+            ).model_dump(mode="json")
+        )
+        assert drifted_prov.runtime_build_provenance != sess_b.runtime_build_provenance
+        with pytest.raises(RuntimeError, match="forged session authority"):
+            reconcile_invocation_creation_from_state(drifted_prov, ckpt_b, expected)
+        drifted_baseline = sess_b.model_copy(deep=True)
+        drifted_baseline.metadata[EXECUTION_PROFILE_METADATA_KEY]["baseline"] = shifted.model_dump(
+            mode="json"
+        )
+        with pytest.raises(RuntimeError, match="forged session authority"):
+            reconcile_invocation_creation_from_state(drifted_baseline, ckpt_b, expected)
+        drifted_expected_runtime = sess_b.model_copy(deep=True)
+        drifted_expected_runtime.metadata[EXECUTION_PROFILE_METADATA_KEY]["expected"] = (
+            sess_b.metadata[EXECUTION_PROFILE_METADATA_KEY]["baseline"]
+        )
+        with pytest.raises(RuntimeError, match="forged session authority"):
+            reconcile_invocation_creation_from_state(drifted_expected_runtime, ckpt_b, expected)
+        drifted_invocation = sess_b.model_copy(
+            update={
+                "invocation": sess_b.invocation.model_copy(
+                    update={"root_invocation_id": str(uuid4())}
+                )
+            }
+        )
+        with pytest.raises(RuntimeError, match="forged session authority"):
+            reconcile_invocation_creation_from_state(drifted_invocation, ckpt_b, expected)
+
+        # Release-only ledger without CREATE receipt stays unknown (None).
+        release_only_ckpt = copy.deepcopy(ckpt_b)
+        raw_ledger = release_only_ckpt[INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY]
+        raw_ledger["receipts"] = [r for r in raw_ledger["receipts"] if r["kind"] == "release"]
+        raw_ledger["record_sha256"] = ""
+        release_only_ckpt[INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY] = (
+            _InvocationLifecycleReceiptLedger.model_validate(raw_ledger).model_dump(mode="json")
+        )
+        assert reconcile_invocation_creation_from_state(sess_b, release_only_ckpt, expected) is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("store_kind", ["memory", "sqlite"])
+def test_creation_expectation_reconciles_detached_child_and_rejects_forgery(
+    store_kind: str, tmp_path, monkeypatch
+) -> None:
+    from cayu.runtime.session_closure import SessionClosureChildPolicy
+    from cayu.session_metadata import RUN_LINEAGE_METADATA_KEY
+
+    async def scenario() -> None:
+        store: SessionStore = (
+            InMemorySessionStore()
+            if store_kind == "memory"
+            else SQLiteSessionStore(tmp_path / "detached-child-reconcile.sqlite")
+        )
+        parent_id = f"parent-{uuid4().hex}"
+        child_create_only = f"child-create-{uuid4().hex}"
+        child_resumed = f"child-resumed-{uuid4().hex}"
+        root_id = f"root-{uuid4().hex}"
+        captured: dict[str, tuple[CreateInvocationCommand, InvocationCreationExpectation]] = {}
+
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_provider(_CreationProofProvider(), default=True)
+        app.register_agent(AgentSpec(name="assistant", model="fake-model"))
+        adapter = app._runtime_session_store
+        original_apply = adapter.apply_invocation_lifecycle_command
+
+        async def capture_apply(command: Any) -> Any:
+            if type(command) is CreateInvocationCommand:
+                captured[command.session_id] = (
+                    command,
+                    InvocationCreationExpectation.model_validate_json(
+                        invocation_creation_expectation(command).model_dump_json()
+                    ),
+                )
+            return await original_apply(command)
+
+        monkeypatch.setattr(adapter, "apply_invocation_lifecycle_command", capture_apply)
+        try:
+            async for _ in app.run(
+                RunRequest(
+                    agent_name="assistant",
+                    session_id=parent_id,
+                    messages=[Message.text("user", "parent")],
+                )
+            ):
+                pass
+            async for _ in app.run(
+                RunRequest(
+                    agent_name="assistant",
+                    session_id=root_id,
+                    messages=[Message.text("user", "root")],
+                )
+            ):
+                pass
+            for cid in (child_create_only, child_resumed):
+                async for _ in app.run(
+                    RunRequest(
+                        agent_name="assistant",
+                        session_id=cid,
+                        parent_session_id=parent_id,
+                        messages=[Message.text("user", f"start-{cid}")],
+                    )
+                ):
+                    pass
+            # Resume child_resumed before DETACH so its latest ADMIT witness also carries parent_id.
+            async for _ in app.resume(
+                ResumeRequest(
+                    session_id=child_resumed,
+                    messages=[Message.text("user", "pre-detach-resume")],
+                )
+            ):
+                pass
+
+            attached_sess, attached_ckpt = await load_runtime_session_checkpoint_snapshot(
+                adapter, child_create_only
+            )
+            assert attached_sess.parent_session_id == parent_id
+
+            await app.delete_session(parent_id, child_policy=SessionClosureChildPolicy.DETACH)
+
+            # 1. Detached child with CREATE witness reconciles; ordinary replay stays strict.
+            cmd_create, exp_create = captured[child_create_only]
+            det_create_sess, det_create_ckpt = await load_runtime_session_checkpoint_snapshot(
+                adapter, child_create_only
+            )
+            assert det_create_sess.parent_session_id is None
+            proof_create = reconcile_invocation_creation_from_state(
+                det_create_sess, det_create_ckpt, exp_create
+            )
+            assert type(proof_create) is InvocationCreationProof
+            assert proof_create.expectation == exp_create
+            with pytest.raises(RuntimeError, match="forged session authority"):
+                replay_invocation_lifecycle_command_from_state(
+                    det_create_sess, det_create_ckpt, cmd_create
+                )
+
+            # 2. Detached child with pre-detachment ADMIT witness reconciles.
+            cmd_resumed, exp_resumed = captured[child_resumed]
+            det_res_sess, det_res_ckpt = await load_runtime_session_checkpoint_snapshot(
+                adapter, child_resumed
+            )
+            assert det_res_sess.parent_session_id is None
+            proof_pre_admit = reconcile_invocation_creation_from_state(
+                det_res_sess, det_res_ckpt, exp_resumed
+            )
+            assert type(proof_pre_admit) is InvocationCreationProof
+            assert proof_pre_admit.expectation == exp_resumed
+            with pytest.raises(RuntimeError, match="forged session authority"):
+                replay_invocation_lifecycle_command_from_state(
+                    det_res_sess, det_res_ckpt, cmd_resumed
+                )
+
+            # 3. Negative forgery cases on detached child, attached child, and root session.
+            # Missing or malformed or mismatched run_lineage on detached child fails closed.
+            no_lineage = det_create_sess.model_copy(deep=True)
+            no_lineage.metadata.pop(RUN_LINEAGE_METADATA_KEY, None)
+            with pytest.raises(RuntimeError, match="forged session authority"):
+                reconcile_invocation_creation_from_state(no_lineage, det_create_ckpt, exp_create)
+
+            bad_lineage = det_create_sess.model_copy(deep=True)
+            bad_lineage.metadata[RUN_LINEAGE_METADATA_KEY] = {"is_root": "invalid"}
+            with pytest.raises(RuntimeError, match="forged session authority"):
+                reconcile_invocation_creation_from_state(bad_lineage, det_create_ckpt, exp_create)
+
+            wrong_parent_lineage = det_create_sess.model_copy(deep=True)
+            wrong_parent_lineage.metadata[RUN_LINEAGE_METADATA_KEY] = {
+                **det_create_sess.metadata[RUN_LINEAGE_METADATA_KEY],
+                "parent_session_id": "other-parent",
+            }
+            with pytest.raises(RuntimeError, match="forged session authority"):
+                reconcile_invocation_creation_from_state(
+                    wrong_parent_lineage, det_create_ckpt, exp_create
+                )
+
+            wrong_run_lineage = det_create_sess.model_copy(deep=True)
+            wrong_run_lineage.metadata[RUN_LINEAGE_METADATA_KEY] = {
+                **det_create_sess.metadata[RUN_LINEAGE_METADATA_KEY],
+                "parent_run_id": "run_" + ("f" * 64),
+            }
+            with pytest.raises(RuntimeError, match="forged session authority"):
+                reconcile_invocation_creation_from_state(
+                    wrong_run_lineage, det_create_ckpt, exp_create
+                )
+
+            # Live attached child cannot match a mismatched parent_session_id.
+            with pytest.raises(RuntimeError, match="forged session authority"):
+                reconcile_invocation_creation_from_state(
+                    attached_sess.model_copy(update={"parent_session_id": "other-parent"}),
+                    attached_ckpt,
+                    exp_create,
+                )
+
+            # Root session (is_root=True) rejects any forged receipt claiming a parent_session_id.
+            root_sess, _root_ckpt = await load_runtime_session_checkpoint_snapshot(adapter, root_id)
+            assert root_sess.parent_session_id is None
+            forged_parent_result = root_sess.model_copy(update={"parent_session_id": parent_id})
+            with pytest.raises(RuntimeError, match="forged session authority"):
+                invocation_contracts_module._require_receipt_result_matches_immutable_session_fields(
+                    forged_parent_result, root_sess, allow_detached_parent=True
+                )
+            # Attached child rejects a forged receipt claiming parent_session_id=None.
+            with pytest.raises(RuntimeError, match="forged session authority"):
+                invocation_contracts_module._require_receipt_result_matches_immutable_session_fields(
+                    attached_sess.model_copy(update={"parent_session_id": None}),
+                    attached_sess,
+                    allow_detached_parent=True,
+                )
+        finally:
+            await app.aclose()
+            await _close_store(store)
 
     asyncio.run(scenario())

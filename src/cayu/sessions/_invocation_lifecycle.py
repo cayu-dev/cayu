@@ -39,6 +39,7 @@ from cayu.build_provenance import (
     RuntimeBuildProvenance,
     copy_runtime_build_provenance,
     legacy_runtime_build_provenance,
+    runtime_build_provenance_identity,
 )
 from cayu.events import (
     Event,
@@ -87,6 +88,7 @@ from cayu.sessions._invocation_terminal_decision import (
     invocation_terminal_decision_matches_recovery_profile,
     settled_invocation_terminal_decision_from_checkpoint,
 )
+from cayu.sessions._run_identity import validated_run_lineage_metadata
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.checkpoints import (
     ACTIVE_INVOCATION_EXECUTION_PROFILE_CHECKPOINT_KEY,
@@ -1255,27 +1257,72 @@ class _InvocationLifecycleReceiptLedger(BaseModel):
         return self
 
 
-def _require_receipt_result_matches_live_session(
-    receipt: _InvocationLifecycleCommandReceipt,
+def _receipt_parent_matches_session(
+    result: Session,
     session: Session,
-) -> None:
-    """Bind immutable receipt fields to the independently loaded durable session."""
+    *,
+    allow_detached_parent: bool,
+) -> bool:
+    if result.parent_session_id == session.parent_session_id:
+        return True
+    if (
+        not allow_detached_parent
+        or result.parent_session_id is None
+        or session.parent_session_id is not None
+    ):
+        return False
+    try:
+        result_lineage = validated_run_lineage_metadata(result.metadata)
+        session_lineage = validated_run_lineage_metadata(session.metadata)
+    except ValueError:
+        return False
+    return (
+        result_lineage is not None
+        and result_lineage == session_lineage
+        and result_lineage["is_root"] is False
+        and result_lineage["parent_session_id"] == result.parent_session_id
+    )
 
-    result = receipt.result_session
+
+def _require_receipt_result_matches_immutable_session_fields(
+    result: Session,
+    session: Session,
+    *,
+    allow_detached_parent: bool = False,
+) -> None:
     if (
         result.id != session.id
         or result.instance_id != session.instance_id
         or result.agent_name != session.agent_name
-        or result.parent_session_id != session.parent_session_id
+        or not _receipt_parent_matches_session(
+            result, session, allow_detached_parent=allow_detached_parent
+        )
         or result.causal_budget_id != session.causal_budget_id
-        or result.runtime_name != session.runtime_name
-        or result.runtime_version != session.runtime_version
-        or result.runtime_build_provenance != session.runtime_build_provenance
         or result.environment_name != session.environment_name
         or result.created_at != session.created_at
         or result.invocation != session.invocation
         or execution_profile_baseline_from_session_metadata(result.metadata)
         != execution_profile_baseline_from_session_metadata(session.metadata)
+    ):
+        raise RuntimeError("Durable invocation lifecycle receipt forged session authority.")
+
+
+def _require_receipt_result_matches_live_session(
+    receipt: _InvocationLifecycleCommandReceipt,
+    session: Session,
+    *,
+    allow_detached_parent: bool = False,
+) -> None:
+    """Bind immutable receipt fields to the independently loaded durable session."""
+
+    result = receipt.result_session
+    _require_receipt_result_matches_immutable_session_fields(
+        result, session, allow_detached_parent=allow_detached_parent
+    )
+    if (
+        result.runtime_name != session.runtime_name
+        or result.runtime_version != session.runtime_version
+        or result.runtime_build_provenance != session.runtime_build_provenance
     ):
         raise RuntimeError("Durable invocation lifecycle receipt forged session authority.")
 
@@ -2256,6 +2303,231 @@ def superseding_invocation_admission_digest_from_state(
     )
     assert result is not None
     return receipt.command_sha256
+
+
+_LOWERCASE_SHA256_PATTERN = r"^[0-9a-f]{64}$"
+
+
+def _create_result_projection_sha256(source: CreateInvocationCommand | Session) -> str:
+    if isinstance(source, CreateInvocationCommand):
+        identity: SessionIdentity | Session = source.identity
+        owner: RunRequest | Session = source.request
+        status = SessionStatus.RUNNING
+        causal_budget_id = (
+            source.request.causal_budget_id or source.request.task_id or source.session_id
+        )
+        ceiling = source.request.tool_capability_ceiling
+    else:
+        identity = source
+        owner = source
+        status = source.status
+        causal_budget_id = source.causal_budget_id
+        ceiling = tool_capability_ceiling_from_session_metadata(source.metadata)
+    assert ceiling is not None
+    projection = {
+        "status": status.value,
+        "agent_name": owner.agent_name,
+        "provider_name": identity.provider_name,
+        "model": identity.model,
+        "parent_session_id": owner.parent_session_id,
+        "causal_budget_id": causal_budget_id,
+        "runtime_name": identity.runtime_name,
+        "runtime_version": identity.runtime_version,
+        "runtime_build_provenance": identity.runtime_build_provenance.model_dump(mode="json"),
+        "environment_name": owner.environment_name,
+        "labels": dict(owner.labels),
+        "user_metadata": session_user_metadata(owner.metadata),
+        "tool_capability_ceiling": ceiling.model_dump(mode="json"),
+    }
+    return sha256(
+        canonical_durable_json_bytes(projection, "invocation create result projection")
+    ).hexdigest()
+
+
+class InvocationCreationExpectation(BaseModel):
+    """Detached, round-trippable pre-dispatch expectation for CREATE readback."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    record_type: Literal["cayu.invocation-creation-expectation"] = (
+        "cayu.invocation-creation-expectation"
+    )
+    schema_version: Literal[1] = INVOCATION_LIFECYCLE_COMMAND_VERSION
+    session_id: str
+    session_instance_id: str
+    interaction_id: str
+    command_sha256: str = Field(pattern=_LOWERCASE_SHA256_PATTERN)
+    profile_fingerprint: str = Field(pattern=_LOWERCASE_SHA256_PATTERN)
+    result_projection_sha256: str = Field(pattern=_LOWERCASE_SHA256_PATTERN)
+
+    @field_validator("session_id", "interaction_id")
+    @classmethod
+    def validate_identity_text(cls, value: str, info) -> str:
+        return require_durable_clean_nonblank(value, info.field_name)
+
+    @field_validator("session_instance_id")
+    @classmethod
+    def validate_instance_id(cls, value: str) -> str:
+        return SessionInvocationBinding.validate_session_instance_id(value)
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationCreationProof:
+    """Historical proof that one expected CREATE was durably admitted.
+
+    Grants no execution authority, carries no actionable snapshot, and makes
+    no claim of completion.
+    """
+
+    command_identity: str
+    record_sha256: str
+    expectation: InvocationCreationExpectation
+    admitted_run_epoch: Literal[1] = 1
+
+
+def invocation_creation_expectation(
+    command: CreateInvocationCommand,
+) -> InvocationCreationExpectation:
+    """Derive detached pre-dispatch readback authority from one CREATE command."""
+
+    if type(command) is not CreateInvocationCommand:
+        raise TypeError("Creation expectation requires a typed CreateInvocationCommand.")
+    copied = copy_invocation_lifecycle_command(command)
+    assert type(copied) is CreateInvocationCommand
+    return InvocationCreationExpectation(
+        session_id=copied.session_id,
+        session_instance_id=copied.expected_session_instance_id,
+        interaction_id=copied.active_profile.interaction_id,
+        command_sha256=_invocation_lifecycle_command_sha256(copied),
+        profile_fingerprint=copied.active_profile.profile.fingerprint,
+        result_projection_sha256=_create_result_projection_sha256(copied),
+    )
+
+
+def reconcile_invocation_creation_from_state(
+    session: Session | None,
+    checkpoint: dict[str, Any] | None,
+    expected: InvocationCreationExpectation,
+) -> InvocationCreationProof | None:
+    """Read exact positive CREATE admission evidence without the full command.
+
+    Returns ``None`` when the session, checkpoint, or retained CREATE receipt is
+    absent; missing proof is unknown and never authorizes retry.
+    """
+
+    if type(expected) is not InvocationCreationExpectation:
+        raise TypeError("Creation reconciliation requires a typed InvocationCreationExpectation.")
+    expected = InvocationCreationExpectation.model_validate(expected.model_dump(mode="python"))
+    if session is None:
+        if checkpoint is not None:
+            raise ValueError(
+                "Creation reconciliation cannot inspect a checkpoint without its session."
+            )
+        return None
+    if type(session) is not Session:
+        raise TypeError("session must be a Session or None.")
+    if session.id != expected.session_id or session.instance_id != expected.session_instance_id:
+        raise SessionRunFenced("Creation readback belongs to another session incarnation.")
+    identity = (
+        f"{InvocationLifecycleCommandKind.CREATE.value}:"
+        f"{expected.session_id}:{expected.session_instance_id}:1"
+    )
+    ledger = _shared_receipt_ledger_from_checkpoint(checkpoint)
+    receipt = next((item for item in ledger.receipts if item.command_identity == identity), None)
+    if receipt is None:
+        return None
+    if receipt.command_sha256 != expected.command_sha256:
+        raise InvocationLifecycleCommandConflict(
+            "Invocation lifecycle command identity was reused with new authority."
+        )
+    if (
+        receipt.kind is not InvocationLifecycleCommandKind.CREATE
+        or receipt.session_id != expected.session_id
+        or receipt.session_instance_id != expected.session_instance_id
+        or receipt.active_profile.session_id != expected.session_id
+        or receipt.active_profile.run_epoch != 1
+        or receipt.result_session.id != expected.session_id
+        or receipt.result_session.instance_id != expected.session_instance_id
+        or receipt.result_session.run_epoch != 1
+        or receipt.result_session.status is not SessionStatus.RUNNING
+    ):
+        raise RuntimeError("Durable invocation lifecycle receipt conflicts with its session.")
+    if session.run_epoch < 1:
+        raise RuntimeError("Durable invocation lifecycle receipt is ahead of its session.")
+    if (
+        receipt.active_profile.interaction_id != expected.interaction_id
+        or receipt.active_profile.profile.fingerprint != expected.profile_fingerprint
+    ):
+        raise InvocationLifecycleCommandConflict(
+            "Creation receipt conflicts with retained authority."
+        )
+    result = receipt.result_session
+    _require_receipt_result_matches_immutable_session_fields(
+        result, session, allow_detached_parent=True
+    )
+    original_baseline = execution_profile_baseline_from_session_metadata(result.metadata)
+    original_runtime = execution_profile_runtime_component(
+        result.runtime_name,
+        result.runtime_version,
+        result.runtime_build_provenance,
+    )
+    if original_baseline.component(ExecutionProfileComponentClass.RUNTIME) != original_runtime:
+        raise RuntimeError("Durable invocation lifecycle receipt forged session authority.")
+    witness_receipt = max(
+        (
+            item
+            for item in ledger.receipts
+            if item.kind is InvocationLifecycleCommandKind.ADMIT
+            and item.session_id == expected.session_id
+            and item.session_instance_id == expected.session_instance_id
+            and item.result_session.id == expected.session_id
+            and item.result_session.instance_id == expected.session_instance_id
+            and item.active_profile.run_epoch == item.result_session.run_epoch <= session.run_epoch
+        ),
+        key=lambda item: item.result_session.run_epoch,
+        default=receipt,
+    )
+    witness = witness_receipt.result_session
+    if witness_receipt is not receipt:
+        expected_witness_identity = (
+            f"{InvocationLifecycleCommandKind.ADMIT.value}:"
+            f"{expected.session_id}:{expected.session_instance_id}:{witness.run_epoch}"
+        )
+        if (
+            witness_receipt.command_identity != expected_witness_identity
+            or not witness_receipt.command_sha256
+        ):
+            raise RuntimeError("Durable invocation lifecycle receipt conflicts with its session.")
+    _require_receipt_result_matches_live_session(
+        witness_receipt, session, allow_detached_parent=True
+    )
+    try:
+        live_expected = execution_profile_from_session_metadata(session.metadata)
+        live_runtime = execution_profile_runtime_component(
+            session.runtime_name,
+            session.runtime_version,
+            session.runtime_build_provenance,
+        )
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            "Durable invocation lifecycle receipt forged session authority."
+        ) from exc
+    if live_expected.component(ExecutionProfileComponentClass.RUNTIME) != live_runtime or (
+        live_expected.schema_version >= 6
+        and live_expected.runtime_build_provenance
+        != runtime_build_provenance_identity(session.runtime_build_provenance)
+    ):
+        raise RuntimeError("Durable invocation lifecycle receipt forged session authority.")
+    if (
+        execution_profile_from_session_metadata(result.metadata) != receipt.active_profile.profile
+        or _create_result_projection_sha256(result) != expected.result_projection_sha256
+    ):
+        raise RuntimeError("Durable invocation create receipt forged its result snapshot.")
+    return InvocationCreationProof(
+        command_identity=receipt.command_identity,
+        record_sha256=receipt.record_sha256,
+        expectation=expected,
+    )
 
 
 def _apply_checkpoint_patch(
