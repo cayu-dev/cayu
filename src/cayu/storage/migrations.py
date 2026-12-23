@@ -51,7 +51,7 @@ from cayu.storage._session_list_index_schema import (
 from cayu.storage._session_summary_schema import SESSION_SUMMARY_REVISION
 from cayu.storage._single_worker_schema import SINGLE_WORKER_REVISION
 from cayu.storage._task_index_schema import TASK_INDEX_REVISION
-from cayu.storage._task_progress_schema import TASK_PROGRESS_REVISION
+from cayu.storage._task_progress_schema import TASK_PROGRESS_NOTE_REVISION, TASK_PROGRESS_REVISION
 from cayu.storage._task_series_schema import TASK_SERIES_REVISION
 from cayu.storage._task_worker_stop_schema import TASK_WORKER_STOP_REVISION
 from cayu.storage._tool_call_preauthorization_schema import TOOL_CALL_PREAUTHORIZATION_REVISION
@@ -863,6 +863,15 @@ REVISIONS: tuple[Revision, ...] = (
     # 161's. Task stores require it.
     Revision(
         revision=TASK_WORKER_STOP_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_task_progress.note says what a running task is on. Nullable, and NULL until a
+    # handler says. Older binaries name their columns, never read it and keep working; a
+    # count they report leaves the note as it was. The floor stays at revision 161's.
+    # Task progress stores require it.
+    Revision(
+        revision=TASK_PROGRESS_NOTE_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

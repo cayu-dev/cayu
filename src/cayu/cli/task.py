@@ -1286,13 +1286,15 @@ def _table_row(task: dict[str, Any]) -> dict[str, Any]:
 
 
 def task_progress_text(progress: dict[str, Any]) -> str:
-    """``12 of 40 done (approved 10, failed 2)``, from a ``TaskProgress`` as JSON."""
+    """``12 of 40 done (approved 10, failed 2): grading trial 3``, from a ``TaskProgress`` as JSON."""
 
     total = progress.get("total")
     text = f"{progress.get('done')} {'' if total is None else f'of {total} '}done"
     counts = progress.get("counts") or {}
     if counts:
         text += " (" + ", ".join(f"{name} {count}" for name, count in counts.items()) + ")"
+    if progress.get("note"):
+        text += f": {progress['note']}"
     return text
 
 

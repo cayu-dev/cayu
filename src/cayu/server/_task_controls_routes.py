@@ -244,7 +244,7 @@ def register_task_controls_routes(
         dependencies=protected,
         description=(
             "How far the task got, as its handler reported it to the app's task progress "
-            "store: `done` of `total` units and `counts` by outcome. 404 when it reported "
+            "store: `done` of `total` units, `counts` by outcome and what it is on, `note`. 404 when it reported "
             "nothing or the app keeps no progress store."
         ),
     )
@@ -257,7 +257,7 @@ def register_task_controls_routes(
         progress = await store.load_progress(task_id)
         if progress is None:
             raise HTTPException(404, "The task reported no progress.")
-        return progress
+        return progress.model_copy(update={"note": cayu_app.redact_json(progress.note)})
 
     @router.get(
         "/tasks/counts/check",

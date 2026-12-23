@@ -719,8 +719,11 @@ async def handle_task(app, task, worker_id):
 until set), `counts` by outcome and `updated_at`, or `None` when nothing was
 reported. `add_progress` adds to the stored values in one transaction, so several
 handlers can report on one task; `set_progress` replaces the fields it is given.
+A `note` beside the counts says what the task is on, in one line:
+`set_progress(task.id, note="grading trial 3")` replaces it, and `note=""` clears it.
 `delete_progress` removes it. `SQLiteTaskProgressStore` and
-`PostgresTaskProgressStore` keep progress in their own table (storage revision 160),
+`PostgresTaskProgressStore` keep progress in their own table (storage revision 160,
+and 173 for the note),
 `InMemoryTaskProgressStore` is for tests, and `TaskProgressStore` is the contract
 for another backend. Nothing in the worker requires a progress store, and the
 store doesn't check who runs the task.
@@ -731,7 +734,7 @@ Give the store to the app to read progress everywhere else:
 and on the same connection pool. Code running inside a
 task's handler, a tool its agent calls included, can then report without the
 task: `await report_task_progress(app, done=1, counts={"approved": 1})` (from
-`cayu.tasks.progress`; `total=` sets the total first) reports for the task whose
+`cayu.tasks.progress`; `total=` and `note=` are set first) reports for the task whose
 handler is running, and raises outside one. `GET /api/tasks/{task_id}/progress`
 returns the progress (404 when the task reported none or the app keeps no store),
 `cayu task show` prints it (`progress` in `--json`, read from the database's

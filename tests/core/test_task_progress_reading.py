@@ -20,6 +20,7 @@ from cayu.tasks.creation import TaskCreate
 from cayu.tasks.memory import InMemoryTaskStore
 from cayu.tasks.progress import InMemoryTaskProgressStore, report_task_progress
 from cayu.tasks.queries import TaskQuery
+from cayu.vaults import SecretRedactor
 
 
 def _in_task(task_id: str):
@@ -52,11 +53,11 @@ def test_a_handler_reports_progress_for_its_own_task() -> None:
 
             async def handler() -> None:
                 await report_task_progress(app, total=3, done=1, counts={"approved": 1})
-                await report_task_progress(app, done=1, counts={"failed": 1})
+                await report_task_progress(app, done=1, counts={"failed": 1}, note="case 2")
 
             await _in_handler("review-1", handler)
             stored = await progress.load_progress("review-1")
-            assert stored is not None
+            assert stored is not None and stored.note == "case 2"
             assert (stored.done, stored.total, stored.counts) == (
                 2,
                 3,
@@ -91,13 +92,20 @@ def test_the_task_api_serves_progress() -> None:
         assert app.task_store is not None and app.task_progress_store is not None
         await app.task_store.create_task(TaskCreate(task_id="review-1", type="review"))
         await app.task_store.create_task(TaskCreate(task_id="quiet", type="review"))
-        await app.task_progress_store.set_progress("review-1", total=40, done=12)
+        await app.task_progress_store.set_progress(
+            "review-1", total=40, done=12, note="grading for september"
+        )
 
-    app = _app(task_store=InMemoryTaskStore(), task_progress_store=InMemoryTaskProgressStore())
+    app = _app(
+        task_store=InMemoryTaskStore(),
+        task_progress_store=InMemoryTaskProgressStore(),
+        secret_redactor=SecretRedactor("september"),
+    )
     asyncio.run(seed(app))
     with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
         body = client.get("/api/tasks/review-1/progress").json()
         assert (body["done"], body["total"], body["counts"]) == (12, 40, {})
+        assert body["note"].startswith("grading for ") and "september" not in body["note"]
         assert client.get("/api/tasks/quiet/progress").status_code == 404
         assert client.get("/api/tasks/missing/progress").status_code == 404
         reader = ApiTaskReader(CayuApi("http://testserver/", http=client), source={})
@@ -118,7 +126,7 @@ def test_task_show_prints_progress_from_a_store(
         tasks, progress = SQLiteTaskStore(path), SQLiteTaskProgressStore(path)
         try:
             await tasks.create_task(TaskCreate(task_id="review-1", type="review"))
-            await progress.set_progress("review-1", total=40)
+            await progress.set_progress("review-1", total=40, note="grading trial 3")
             await progress.add_progress("review-1", done=12, counts={"approved": 10, "failed": 2})
         finally:
             await progress.close()
@@ -129,7 +137,10 @@ def test_task_show_prints_progress_from_a_store(
     shown = json.loads(capsys.readouterr().out)["progress"]
     assert (shown["done"], shown["total"]) == (12, 40)
     assert main(["task", "show", "review-1", "--sqlite", str(path)]) == 0
-    assert "Progress: 12 of 40 done (approved 10, failed 2)" in capsys.readouterr().out
+    assert (
+        "Progress: 12 of 40 done (approved 10, failed 2): grading trial 3"
+        in capsys.readouterr().out
+    )
 
 
 def test_activity_names_a_runs_task_and_carries_running_tasks_progress() -> None:
@@ -163,7 +174,7 @@ def test_activity_names_a_runs_task_and_carries_running_tasks_progress() -> None
             assert claimed is not None and claimed.id == "review-1"
             await _in_handler("review-1", lambda: start("in-task"))
             await start("alone")
-            await progress.set_progress("review-1", total=40, done=12)
+            await progress.set_progress("review-1", total=40, done=12, note="case 12")
             await progress.set_progress("queued", total=1)
             first = await read_cloud_activity(app)
             runs = {run.session_id: run for run in first.runs}
@@ -171,6 +182,7 @@ def test_activity_names_a_runs_task_and_carries_running_tasks_progress() -> None
             assert runs[app.project_session_id_for_exposure("alone")].task_id is None
             # Only running tasks: the queued one isn't listed.
             assert [(item.task_id, item.done) for item in first.task_progress] == [("review-1", 12)]
+            assert first.task_progress[0].note == "case 12"
             # A progress report alone shows on the next page, with no run changed.
             await progress.add_progress("review-1", done=1)
             later = await read_cloud_activity(app, cursor=first.next_cursor)

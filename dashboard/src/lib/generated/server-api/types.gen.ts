@@ -26005,6 +26005,10 @@ export type TaskProgress = {
      */
     done: number;
     /**
+     * Note
+     */
+    note?: string | null;
+    /**
      * Task Id
      */
     task_id: string;

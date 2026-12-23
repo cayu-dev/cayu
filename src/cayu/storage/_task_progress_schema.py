@@ -1,4 +1,4 @@
-"""Revision-160 schema for task progress counters."""
+"""Schema for task progress counters: revision 160, and revision 173 for the note."""
 
 from __future__ import annotations
 
@@ -28,10 +28,25 @@ POSTGRES_TASK_PROGRESS_DDL: tuple[str, ...] = (
     )""",
 )
 
+#: The storage revision that adds ``cayu_task_progress.note``: what the task is on, as its
+#: handler last said it. NULL when it said nothing.
+TASK_PROGRESS_NOTE_REVISION = 173
+
+SQLITE_TASK_PROGRESS_NOTE_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    (TASK_PROGRESS_TABLE, "note", "TEXT"),
+)
+
+POSTGRES_TASK_PROGRESS_NOTE_DDL: tuple[str, ...] = (
+    f"ALTER TABLE {TASK_PROGRESS_TABLE} ADD COLUMN IF NOT EXISTS note TEXT",
+)
+
 
 __all__ = [
     "POSTGRES_TASK_PROGRESS_DDL",
+    "POSTGRES_TASK_PROGRESS_NOTE_DDL",
     "SQLITE_TASK_PROGRESS_DDL",
+    "SQLITE_TASK_PROGRESS_NOTE_ADDED_COLUMNS",
+    "TASK_PROGRESS_NOTE_REVISION",
     "TASK_PROGRESS_REVISION",
     "TASK_PROGRESS_TABLE",
 ]

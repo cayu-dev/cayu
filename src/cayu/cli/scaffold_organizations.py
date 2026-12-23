@@ -921,6 +921,7 @@ from cayu.server.config import OpenAccess
 from cayu.sessions import InMemorySessionStore
 from cayu.tasks import InMemoryTaskStore
 from cayu.tasks.creation import TaskCreate
+from cayu.tasks.progress import InMemoryTaskProgressStore, report_task_progress
 from cayu.tasks.worker import run_task_worker
 from cayu.memberships import (
     InMemoryMembershipDirectory,
@@ -1196,6 +1197,38 @@ def test_task_runs_group_the_persons_tasks_by_run() -> None:
     assert by_id["march"]["tasks"] == 2 and by_id["march"]["status"] == "partly_failed"
     assert by_id["march"]["title"] == "March" and by_id["march"]["ended_at"] is not None
     assert by_id[alone]["status"] == "completed" and by_id[alone]["tasks"] == 1
+
+
+def test_a_running_run_says_how_far_it_got() -> None:
+    reads: list[str] = []
+
+    class Progress(InMemoryTaskProgressStore):
+        async def load_progress(self, task_id: str):
+            reads.append(task_id)
+            return await super().load_progress(task_id)
+
+    store = InMemoryTaskStore()
+    app = _app(task_store=store, task_progress_store=Progress())
+    with _client(app) as client:
+        task_id = _queue(app, client, "alice", ALICE, type="report", title="March")
+        seen: list[TaskRun] = []
+
+        async def work() -> list[TaskRun]:
+            async def handler(app, task, worker_id) -> None:
+                await report_task_progress(app, total=40, done=12, note="grading trial 3")
+                seen.extend(await list_task_runs(app, "alice"))
+                await store.complete_task(
+                    task.id, {}, worker_id=worker_id, claim_generation=task.claim_generation
+                )
+
+            await run_task_worker(app, store, handler, worker_id="worker", max_tasks=1)
+            return await list_task_runs(app, "alice")
+
+        [ended] = client.portal.call(work)
+    assert seen[0].status == "running" and seen[0].progress is not None
+    assert seen[0].progress.model_dump() == {"done": 12, "total": 40, "note": "grading trial 3"}
+    # A run that ended has none, and its progress isn't read.
+    assert ended.status == "completed" and ended.progress is None and reads == [task_id]
 
 
 def test_a_run_with_open_work_beyond_the_window_is_never_reported_ended() -> None:

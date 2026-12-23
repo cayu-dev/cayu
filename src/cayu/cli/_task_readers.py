@@ -159,9 +159,13 @@ class SQLiteProgressReader:
         def read() -> tuple[Any, ...] | None:
             connection = sqlite3.connect(f"{self._path.resolve().as_uri()}?mode=ro", uri=True)
             try:
+                columns = "task_id, done, total, counts_json, updated_at_ms"
+                named = connection.execute(f"PRAGMA table_info({TASK_PROGRESS_TABLE})")
+                # A file from before progress had a note is read as it is.
+                if any(column[1] == "note" for column in named):
+                    columns += ", note"
                 return connection.execute(
-                    "SELECT task_id, done, total, counts_json, updated_at_ms "
-                    f"FROM {TASK_PROGRESS_TABLE} WHERE task_id = ?",
+                    f"SELECT {columns} FROM {TASK_PROGRESS_TABLE} WHERE task_id = ?",
                     (task_id,),
                 ).fetchone()
             except sqlite3.OperationalError:
@@ -593,13 +597,13 @@ def open_store_task_reader(target: SessionStoreTarget) -> StoreTaskReader:
     store = PostgresTaskStore(
         target.postgres_dsn, schema_mode=schema.SchemaMode.VALIDATE, read_only=True
     )
-    from cayu.storage.task_progress_postgres import PostgresTaskProgressStore
+    from cayu.storage.task_progress_postgres import PostgresTaskProgressReader
 
     return StoreTaskReader(
         store,
         source={"kind": "postgres"},
         sessions=_session_store(target),
-        progress=PostgresTaskProgressStore(
+        progress=PostgresTaskProgressReader(
             target.postgres_dsn, schema_mode=schema.SchemaMode.VALIDATE
         ),
     )

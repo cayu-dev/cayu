@@ -51230,6 +51230,17 @@
             "title": "Done",
             "type": "integer"
           },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
           "task_id": {
             "title": "Task Id",
             "type": "string"
@@ -71524,7 +71535,7 @@
     },
     "/api/tasks/{task_id}/progress": {
       "get": {
-        "description": "How far the task got, as its handler reported it to the app's task progress store: `done` of `total` units and `counts` by outcome. 404 when it reported nothing or the app keeps no progress store.",
+        "description": "How far the task got, as its handler reported it to the app's task progress store: `done` of `total` units, `counts` by outcome and what it is on, `note`. 404 when it reported nothing or the app keeps no progress store.",
         "operationId": "task_progress_api_tasks__task_id__progress_get",
         "parameters": [
           {

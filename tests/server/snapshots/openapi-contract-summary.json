@@ -35299,6 +35299,17 @@
           "title": "Done",
           "type": "integer"
         },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Note"
+        },
         "task_id": {
           "title": "Task Id",
           "type": "string"

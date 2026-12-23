@@ -13,12 +13,14 @@ from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage._sqlite_connection import _run_off_thread_with_connection_ownership
-from cayu.storage._task_progress_schema import TASK_PROGRESS_REVISION, TASK_PROGRESS_TABLE
+from cayu.storage._task_progress_schema import TASK_PROGRESS_NOTE_REVISION, TASK_PROGRESS_TABLE
 from cayu.storage.targets import require_sqlite_store_allowed
 from cayu.tasks.progress import (
     TaskProgress,
     TaskProgressStore,
     encode_task_progress_counts,
+    may_have_progress,
+    merged_task_note,
     merged_task_progress,
     task_progress_key,
     task_progress_record,
@@ -27,7 +29,9 @@ from cayu.tasks.progress import (
 
 _T = TypeVar("_T")
 
-_SELECT = f"SELECT task_id, done, total, counts_json, updated_at_ms FROM {TASK_PROGRESS_TABLE}"
+_SELECT = (
+    f"SELECT task_id, done, total, counts_json, updated_at_ms, note FROM {TASK_PROGRESS_TABLE}"
+)
 
 
 class SQLiteTaskProgressStore(TaskProgressStore):
@@ -59,7 +63,7 @@ class SQLiteTaskProgressStore(TaskProgressStore):
         self._connection = sqlite_connection.connect(db_path)
         try:
             sqlite_support.reconcile_schema(
-                self._connection, schema_mode, app_min_supported=TASK_PROGRESS_REVISION
+                self._connection, schema_mode, app_min_supported=TASK_PROGRESS_NOTE_REVISION
             )
         except BaseException:
             self._connection.close()
@@ -81,7 +85,8 @@ class SQLiteTaskProgressStore(TaskProgressStore):
         )
 
     async def load_progress(self, task_id: str) -> TaskProgress | None:
-        task_id = task_progress_key(task_id, "task_id")
+        if not may_have_progress(task_id):
+            return None
 
         def load(connection: sqlite3.Connection) -> TaskProgress | None:
             with sqlite_connection._transaction(connection, begin_immediate=False):
@@ -90,25 +95,29 @@ class SQLiteTaskProgressStore(TaskProgressStore):
 
         return await self._run(load)
 
-    async def _write_progress(self, task_id: str, **change) -> TaskProgress:
+    async def _write_progress(
+        self, task_id: str, *, set_note: str | None = None, **change
+    ) -> TaskProgress:
         def write(connection: sqlite3.Connection) -> TaskProgress:
             with sqlite_connection._transaction(connection):
                 row = connection.execute(f"{_SELECT} WHERE task_id = ?", (task_id,)).fetchone()
                 current = None if row is None else (row[1], row[2], json.loads(row[3]))
                 done, total, counts = merged_task_progress(current, **change)
+                note = merged_task_note(None if row is None else row[5], set_note)
                 stored = (
                     task_id,
                     done,
                     total,
                     encode_task_progress_counts(counts),
                     task_progress_updated_at_ms(),
+                    note,
                 )
                 connection.execute(
                     f"INSERT INTO {TASK_PROGRESS_TABLE} "
-                    "(task_id, done, total, counts_json, updated_at_ms) VALUES (?, ?, ?, ?, ?) "
+                    "(task_id, done, total, counts_json, updated_at_ms, note) VALUES (?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT (task_id) DO UPDATE SET done = excluded.done, "
                     "total = excluded.total, counts_json = excluded.counts_json, "
-                    "updated_at_ms = excluded.updated_at_ms",
+                    "updated_at_ms = excluded.updated_at_ms, note = excluded.note",
                     stored,
                 )
             return task_progress_record(*stored)

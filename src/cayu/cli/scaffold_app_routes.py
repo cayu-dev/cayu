@@ -806,6 +806,12 @@ def default_run_title(tasks: Sequence[Task]) -> str:
     return first.title or first.type
 
 
+class RunProgress(BaseModel):
+    done: int
+    total: int | None
+    note: str | None
+
+
 class TaskRun(BaseModel):
     id: str
     title: str
@@ -819,6 +825,23 @@ class TaskRun(BaseModel):
     # Not every task of the run could be read: `tasks`, `attempts` and `started_at` may
     # leave out older ones, and a status that would say it ended is `partial` instead.
     partial: bool = False
+    # How far a running run's newest running task got, when its handler reports it.
+    progress: RunProgress | None = None
+
+
+async def run_progress(app: CayuApp, tasks: Sequence[Task]) -> RunProgress | None:
+    store = app.task_progress_store
+    active = [task for task in tasks if task.status in _ACTIVE]
+    if store is None or not active:
+        return None
+    progress = await store.load_progress(active[-1].id)
+    if progress is None:
+        return None
+    return RunProgress(
+        done=progress.done,
+        total=progress.total,
+        note=app.redact_json(progress.note),
+    )
 
 
 def run_status(tasks: Sequence[Task], now: datetime) -> RunStatus:
@@ -936,7 +959,12 @@ async def list_task_runs(
         for key, items in groups.items()
     ]
     rows.sort(key=lambda row: row.started_at, reverse=True)
-    return rows[:limit]
+    rows = rows[:limit]
+    for row in rows:
+        # One keyed read for each run that is running, and none for the others.
+        if row.status == "running":
+            row.progress = await run_progress(app, groups[row.id])
+    return rows
 
 
 def router(

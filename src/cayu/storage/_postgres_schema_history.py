@@ -87,7 +87,12 @@ from cayu.storage._task_group_schema import (
     POSTGRES_TASK_GROUP_QUIESCENCE_DDL,
 )
 from cayu.storage._task_index_schema import POSTGRES_TASK_INDEX_DDL, TASK_INDEX_REVISION
-from cayu.storage._task_progress_schema import POSTGRES_TASK_PROGRESS_DDL, TASK_PROGRESS_REVISION
+from cayu.storage._task_progress_schema import (
+    POSTGRES_TASK_PROGRESS_DDL,
+    POSTGRES_TASK_PROGRESS_NOTE_DDL,
+    TASK_PROGRESS_NOTE_REVISION,
+    TASK_PROGRESS_REVISION,
+)
 from cayu.storage._task_scheduling_schema import POSTGRES_SCHEDULING_DDL
 from cayu.storage._task_series_schema import POSTGRES_TASK_SERIES_DDL, TASK_SERIES_REVISION
 from cayu.storage._task_step_schema import POSTGRES_TASK_STEP_DDL
@@ -1123,6 +1128,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     SINGLE_WORKER_REVISION: POSTGRES_SINGLE_WORKER_DDL,
     # Which held tasks' workers were asked to stop, one row per task.
     TASK_WORKER_STOP_REVISION: POSTGRES_TASK_WORKER_STOP_DDL,
+    # What a running task is on.
+    TASK_PROGRESS_NOTE_REVISION: POSTGRES_TASK_PROGRESS_NOTE_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

@@ -3,7 +3,8 @@
 A handler reviewing 40 cases reports how far it got: ``await store.add_progress(task.id,
 done=1, counts={"approved": 1})`` after each case, with ``set_progress(task.id,
 total=40)`` once it knows the total. Anyone can read ``load_progress(task.id)``:
-"12 of 40 done: 10 approved, 2 failed", and when it last changed.
+"12 of 40 done: 10 approved, 2 failed", and when it last changed. ``note`` says in a few
+words what the task is on: ``set_progress(task.id, note="grading trial 3")``.
 
 The parts stand alone. :class:`TaskProgressStore` is the storage contract,
 :class:`InMemoryTaskProgressStore` is a process-local store for tests, and
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
 
 #: The most outcome names one task's ``counts`` holds.
 TASK_PROGRESS_MAX_COUNTS = 32
-#: Longest task id or outcome name, in UTF-8 bytes.
+#: Longest task id, outcome name or note, in UTF-8 bytes: each is a short label.
 TASK_PROGRESS_KEY_MAX_BYTES = 512
 
 
@@ -49,6 +50,8 @@ class TaskProgress(BaseModel):
     #: ``None`` until the handler says how many units there are.
     total: int | None = Field(default=None, ge=0)
     counts: dict[str, int] = Field(default_factory=dict)
+    #: What the task is on, in one line, as its handler last said it.
+    note: str | None = None
     updated_at: datetime
 
 
@@ -61,6 +64,27 @@ def task_progress_key(value: object, field_name: str) -> str:
     if len(value.encode("utf-8")) > TASK_PROGRESS_KEY_MAX_BYTES:
         raise ValueError(f"{field_name} must not exceed {TASK_PROGRESS_KEY_MAX_BYTES} UTF-8 bytes.")
     return value
+
+
+def may_have_progress(task_id: str) -> bool:
+    """Whether a task with this id can have reported progress.
+
+    A task's own id may be longer than a progress row takes: reading its progress finds
+    none, and only writing it is refused.
+    """
+
+    return len(task_id.encode("utf-8", "surrogatepass")) <= TASK_PROGRESS_KEY_MAX_BYTES
+
+
+def task_progress_note(value: object) -> str:
+    """Validate a note: one line of text, or an empty string, which clears it."""
+
+    if value == "":
+        return ""
+    note = task_progress_key(value, "note")
+    if not note.isprintable():
+        raise ValueError("note must be one line of printable text.")
+    return note
 
 
 def _count(value: object, field_name: str, *, signed: bool = False) -> int:
@@ -112,6 +136,12 @@ def merged_task_progress(
     return done, total, counts
 
 
+def merged_task_note(current: str | None, set_note: str | None) -> str | None:
+    """The stored note after one write: ``None`` keeps it and an empty string clears it."""
+
+    return current if set_note is None else set_note or None
+
+
 def encode_task_progress_counts(counts: Mapping[str, int]) -> str:
     return json.dumps(dict(sorted(counts.items())), separators=(",", ":"), ensure_ascii=False)
 
@@ -123,7 +153,12 @@ def task_progress_updated_at_ms() -> int:
 
 
 def task_progress_record(
-    task_id: str, done: int, total: int | None, counts_json: str, updated_at_ms: int
+    task_id: str,
+    done: int,
+    total: int | None,
+    counts_json: str,
+    updated_at_ms: int,
+    note: str | None = None,
 ) -> TaskProgress:
     """Rebuild a record from its stored columns."""
 
@@ -132,6 +167,7 @@ def task_progress_record(
         done=done,
         total=total,
         counts=json.loads(counts_json),
+        note=note,
         updated_at=datetime.fromtimestamp(updated_at_ms / 1000, tz=UTC),
     )
 
@@ -153,8 +189,10 @@ class TaskProgressStore(ABC):
         set_counts: dict[str, int] | None,
         add_done: int,
         add_counts: dict[str, int],
+        set_note: str | None = None,
     ) -> TaskProgress:
-        """Apply ``merged_task_progress`` to the stored row in one transaction."""
+        """Apply ``merged_task_progress`` and ``merged_task_note`` to the stored row in one
+        transaction. ``set_note`` is passed only by a write that has one."""
 
     @abstractmethod
     async def delete_progress(self, task_id: str) -> bool:
@@ -167,8 +205,12 @@ class TaskProgressStore(ABC):
         done: int | None = None,
         total: int | None = None,
         counts: Mapping[str, int] | None = None,
+        note: str | None = None,
     ) -> TaskProgress:
-        """Replace the fields given (``counts`` as a whole) and return the progress."""
+        """Replace the fields given (``counts`` as a whole) and return the progress.
+
+        ``note`` says what the task is on; ``""`` clears it.
+        """
 
         return await self._write_progress(
             task_progress_key(task_id, "task_id"),
@@ -177,6 +219,7 @@ class TaskProgressStore(ABC):
             set_counts=None if counts is None else task_progress_counts(counts),
             add_done=0,
             add_counts={},
+            **({} if note is None else {"set_note": task_progress_note(note)}),
         )
 
     async def add_progress(
@@ -201,22 +244,27 @@ class InMemoryTaskProgressStore(TaskProgressStore):
     """Process-local store for tests, with the same rules as the durable stores."""
 
     def __init__(self) -> None:
-        self._rows: dict[str, tuple[int, int | None, str, int]] = {}
+        self._rows: dict[str, tuple[int, int | None, str, int, str | None]] = {}
 
     async def load_progress(self, task_id: str) -> TaskProgress | None:
-        task_id = task_progress_key(task_id, "task_id")
+        if not may_have_progress(task_id):
+            return None
         row = self._rows.get(task_id)
         return None if row is None else task_progress_record(task_id, *row)
 
-    async def _write_progress(self, task_id: str, **change) -> TaskProgress:
+    async def _write_progress(
+        self, task_id: str, *, set_note: str | None = None, **change
+    ) -> TaskProgress:
         row = self._rows.get(task_id)
         current = None if row is None else (row[0], row[1], json.loads(row[2]))
         done, total, counts = merged_task_progress(current, **change)
+        note = merged_task_note(None if row is None else row[4], set_note)
         self._rows[task_id] = (
             done,
             total,
             encode_task_progress_counts(counts),
             task_progress_updated_at_ms(),
+            note,
         )
         return task_progress_record(task_id, *self._rows[task_id])
 
@@ -230,12 +278,14 @@ async def report_task_progress(
     done: int = 0,
     total: int | None = None,
     counts: Mapping[str, int] | None = None,
+    note: str | None = None,
 ) -> TaskProgress:
     """Report progress from inside a task handler, to ``app.task_progress_store``.
 
     The task is the one whose handler is running (a worker binds it), so code deep in
     the handler, such as a tool its agent calls, can report without passing the task
-    around. ``done`` and ``counts`` are added; ``total``, when given, is set first.
+    around. ``done`` and ``counts`` are added; ``total`` and ``note`` (what the task is on
+    now), when given, are set first.
     """
 
     from cayu.runtime._task_lease_authority import current_task_id
@@ -246,8 +296,8 @@ async def report_task_progress(
     store = app.task_progress_store
     if store is None:
         raise RuntimeError("The app has no task_progress_store.")
-    if total is not None:
-        await store.set_progress(task_id, total=total)
+    if total is not None or note is not None:
+        await store.set_progress(task_id, total=total, note=note)
     return await store.add_progress(task_id, done=done, counts=counts)
 
 

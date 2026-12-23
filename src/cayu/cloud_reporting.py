@@ -283,12 +283,13 @@ class CloudRun(_ContractModel):
 
 class CloudTaskProgress(_ContractModel):
     """How far a running task got, as its handler reported it (``cayu.tasks.progress``):
-    ``done`` of ``total`` units and ``counts`` by outcome."""
+    ``done`` of ``total`` units, ``counts`` by outcome and what it is on (``note``)."""
 
     task_id: str
     done: int
     total: int | None
     counts: dict[str, int]
+    note: str | None = None
     updated_at: datetime
 
 
@@ -767,6 +768,7 @@ async def read_cloud_task_progress(app: CayuApp) -> tuple[CloudTaskProgress, ...
                     done=progress.done,
                     total=progress.total,
                     counts=progress.counts,
+                    note=_text(app, progress.note),
                     updated_at=progress.updated_at,
                 )
             )

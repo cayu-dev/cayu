@@ -84,7 +84,12 @@ from cayu.storage._task_index_schema import (
     SQLITE_TASK_INDEX_DDL,
     TASK_INDEX_REVISION,
 )
-from cayu.storage._task_progress_schema import SQLITE_TASK_PROGRESS_DDL, TASK_PROGRESS_REVISION
+from cayu.storage._task_progress_schema import (
+    SQLITE_TASK_PROGRESS_DDL,
+    SQLITE_TASK_PROGRESS_NOTE_ADDED_COLUMNS,
+    TASK_PROGRESS_NOTE_REVISION,
+    TASK_PROGRESS_REVISION,
+)
 from cayu.storage._task_scheduling_schema import SQLITE_SCHEDULING_DDL
 from cayu.storage._task_series_schema import SQLITE_TASK_SERIES_DDL, TASK_SERIES_REVISION
 from cayu.storage._task_step_schema import SQLITE_TASK_STEP_DDL
@@ -905,6 +910,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     SINGLE_WORKER_REVISION: SQLITE_SINGLE_WORKER_DDL,
     # Which held tasks' workers were asked to stop, one row per task.
     TASK_WORKER_STOP_REVISION: SQLITE_TASK_WORKER_STOP_DDL,
+    # What a running task is on; its column is added by _MIGRATION_ADD_COLUMNS.
+    TASK_PROGRESS_NOTE_REVISION: "",
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL
@@ -4592,6 +4599,7 @@ CREATE INDEX IF NOT EXISTS idx_cayu_side_effect_outstanding
 _MIGRATION_ADD_COLUMNS: dict[int, tuple[tuple[str, str, str], ...]] = {
     EVENT_CHAIN_REVISION: SQLITE_EVENT_CHAIN_ADDED_COLUMNS,
     KNOWLEDGE_CONFIRMER_REVISION: SQLITE_KNOWLEDGE_CONFIRMER_ADDED_COLUMNS,
+    TASK_PROGRESS_NOTE_REVISION: SQLITE_TASK_PROGRESS_NOTE_ADDED_COLUMNS,
     NOTICE_TEXT_AUDIENCE_REVISION: SQLITE_NOTICE_TEXT_AUDIENCE_ADDED_COLUMNS,
     USAGE_PROJECTION_REVISION: SQLITE_USAGE_EVENT_ADDED_COLUMNS,
     142: (

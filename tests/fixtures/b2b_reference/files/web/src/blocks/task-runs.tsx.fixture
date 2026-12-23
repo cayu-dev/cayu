@@ -22,6 +22,8 @@ export const taskRun = z.object({
   ended_at: z.string().nullable(),
   attempts: z.number(),
   tasks: z.number(),
+  /** How far a running run got, when the Agent reports it (`report_task_progress`). */
+  progress: z.object({ done: z.number(), total: z.number().nullable(), note: z.string().nullable() }).nullish(),
 });
 export type TaskRun = z.infer<typeof taskRun>;
 
@@ -56,6 +58,12 @@ export const taskRunStatus = defineStatuses<string>({
   // Not every task of the run could be read, so it isn't shown as ended.
   partial: { label: "Not all read", tone: "neutral" },
 });
+
+/** "12 of 40 · grading trial 3" */
+export function runProgressText({ done, total, note }: NonNullable<TaskRun["progress"]>): string {
+  const count = total === null ? (done ? `${done} done` : null) : `${done} of ${total}`;
+  return [count, note].filter(Boolean).join(" · ");
+}
 
 export function TaskRuns<T extends TaskRun>({
   label,
@@ -124,7 +132,7 @@ export function TaskRuns<T extends TaskRun>({
             cell: (row) =>
               row.ended_at ? <span className="tabular-nums">{formatDuration((Date.parse(row.ended_at) - Date.parse(row.started_at)) / 1000)}</span> : "—",
           },
-          { key: "status", label: "Status", sortValue: (row) => row.status, cell: (row) => <taskRunStatus.Badge status={row.status} /> },
+          { key: "status", label: "Status", sortValue: (row) => row.status, cell: (row) => <RunStatus row={row} /> },
           ...extraColumns,
           ...(summary
             ? [
@@ -142,5 +150,14 @@ export function TaskRuns<T extends TaskRun>({
         ]}
       />
     </div>
+  );
+}
+
+function RunStatus({ row }: { row: TaskRun }) {
+  return (
+    <span className="flex flex-col items-start gap-0.5">
+      <taskRunStatus.Badge status={row.status} />
+      {row.progress && <span className="max-w-64 text-footnote text-text-secondary tabular-nums">{runProgressText(row.progress)}</span>}
+    </span>
   );
 }
