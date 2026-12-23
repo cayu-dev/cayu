@@ -316,11 +316,20 @@ def test_spawn_and_reads_are_idempotent(served: InProcessExecutor, tmp_path: Pat
     assert conflict.value.kind == "conflict"
 
     assert client.call("wait", command_id="same", wait_s=5)["returncode"] == 0
-    request = {"command_id": "same", "stream": "stdout", "offset": 0, "max_bytes": 100}
-    first_read = client.call("read", wait_s=5, **request)
-    # A lost answer is recovered by reading the same offset again.
-    assert client.call("read", wait_s=5, **request) == first_read
-    assert base64.b64decode(first_read["data_base64"]) == b"once\n"
+    request = {"command_id": "same", "stream": "stdout", "max_bytes": 100}
+    first_read = client.call("read", offset=0, wait_s=5, **request)
+    replay = client.call("read", offset=0, wait_s=5, **request)
+    assert replay["boot_id"] == first_read["boot_id"] == first["boot_id"]
+    assert replay["data_base64"] == first_read["data_base64"]
+    data = base64.b64decode(first_read["data_base64"])
+    assert data == b"once\n"
+
+    # The drain thread can publish EOF between reads, even after the process exits.
+    if first_read["eof"]:
+        assert replay["eof"] is True
+    end = client.call("read", offset=len(data), wait_s=5, **request)
+    assert end["data_base64"] == ""
+    assert end["eof"] is True
 
 
 def test_a_new_supervisor_session_stops_the_earlier_sessions_commands(
