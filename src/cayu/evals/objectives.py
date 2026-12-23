@@ -183,7 +183,7 @@ class CorrectnessFloorV1(_PortableModel):
 
 
 class MandatoryControlV1(_PortableModel):
-    """A tool, or one approval gate on it, that is never removed or granted autonomy.
+    """A tool or approval gate that the current policy requires a person to approve.
 
     Without ``approval_gate`` the entry covers every gate on the tool. The field
     names match the tool-authorization grant control, so a grant service can take

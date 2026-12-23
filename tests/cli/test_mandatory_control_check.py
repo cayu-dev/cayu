@@ -171,6 +171,22 @@ def test_controls_are_compared_with_the_tool_policies(
         assert str(item["code"]) in capsys.readouterr().out
 
 
+def test_undeclared_control_guidance_keeps_whole_agent_editing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    [warning] = _findings(tmp_path, capsys, monkeypatch, _ASKS, _WHOLE)
+    assert warning["code"] == "MANDATORY_CONTROL_UNDECLARED"
+    assert 'tool_name = "send_update"' in warning["hint"]
+    assert 'scope = "whole_agent"' in warning["hint"]
+    assert "restricted" not in warning["hint"]
+
+    assert main(["guide", "diagnostics#mandatory-control-undeclared"]) == 0
+    guide = capsys.readouterr().out
+    example = guide.split("```toml\n", 1)[1].split("```", 1)[0]
+    assert example == _CONTROL
+    assert _findings(tmp_path, capsys, monkeypatch, _ASKS, _WHOLE + example) == []
+
+
 def test_a_control_on_an_unregistered_tool_is_a_warning(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

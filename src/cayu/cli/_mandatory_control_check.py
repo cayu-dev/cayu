@@ -166,8 +166,8 @@ def _undeclared_findings(
                     "whole-Agent editing could change that and no mandatory control names it."
                 ),
                 hint=(
-                    f'Add [[mandatory_controls]] with tool_name = "{tool.name}", and set '
-                    'scope = "restricted" with the body_paths a change may edit.'
+                    f'Add [[mandatory_controls]] with tool_name = "{tool.name}". '
+                    'You can keep scope = "whole_agent".'
                 ),
                 parameters={
                     "agent": agent.name,

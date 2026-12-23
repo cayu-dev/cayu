@@ -522,7 +522,7 @@ sampled_review_rate_bps = 500        # 5% of autonomously granted decisions
 suite_id = "refund-regressions"
 metrics = ["status", "score", "reliability"]
 
-[[mandatory_controls]]               # never removed or granted autonomy
+[[mandatory_controls]]               # a person must approve this gate
 tool_name = "issue_refund"
 approval_gate = "refund-over-limit"
 
@@ -601,10 +601,13 @@ permissions. Use a fresh mission for a changed declaration.
 Run `cayu objectives validate --json` to inspect `editing_scope` before
 launch. After validation, `declaration.allows_body_path(path)` checks a
 project-relative filename against the declaration. Neither grants access.
-The host must check the actual checkout and proposed changes, seal evaluator
-inputs and operator exclusions, and independently enforce every mandatory
-control for the selected Agent and release before authorizing whole-Agent
-editing. File scope grants no access to credentials, spend or production.
+The host must check the actual checkout and proposed changes and seal evaluator
+inputs and operator exclusions. If a tool always asks a person for approval,
+list it under `[[mandatory_controls]]`. You can keep `scope = "whole_agent"`.
+A mission that proposes changing when a tool asks for approval must declare
+the change. The host verifies it against the current policy, and a person
+decides on it separately. File scope grants no access to credentials, spend
+or production.
 
 `project_objectives_fingerprint(objectives)` returns the `sha256:` content
 revision of the validated document in canonical JSON, the same content

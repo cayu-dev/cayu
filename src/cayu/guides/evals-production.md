@@ -301,10 +301,10 @@ sampled_review_rate_bps = 500
 suite_id = "agent-output"
 # metrics = ["status", "score", "reliability"]  # the default: all three
 
-# Tools, or one approval gate on a tool, that are never removed or granted
-# autonomy. Without approval_gate an entry covers every gate on the tool.
-# This declares the requirement; the tool policy enforces it, and `cayu check`
-# warns when a tool listed without approval_gate can run without a person.
+# Tools or approval gates that require a person under the current policy.
+# An entry without approval_gate covers every gate on the tool. The tool
+# policy enforces the requirement. `cayu check` warns when a tool listed
+# without approval_gate can run without a person.
 # [[mandatory_controls]]
 # tool_name = "issue_refund"
 # approval_gate = "refund-over-limit"

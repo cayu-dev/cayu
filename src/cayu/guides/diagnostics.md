@@ -679,17 +679,13 @@ project, or require approval for every call of the tool.
 ## mandatory-control-undeclared
 
 `MANDATORY_CONTROL_UNDECLARED` means the objectives state `scope = "whole_agent"` and
-an agent has a tool that always asks a person, but no mandatory control names it. A
-whole-Agent change may edit the tool policy too, so nothing in the declaration says
-that the approval has to stay. Declare the control and narrow the scope:
+a tool always asks a person for approval, but no mandatory control names it.
+You can keep `scope = "whole_agent"`. Add the tool to your objectives file
+using its registered name. For example, for a tool named `send_update`, add
 
 ```toml
 [[mandatory_controls]]
 tool_name = "send_update"
-
-[mutable_surfaces]
-scope = "restricted"
-body_paths = ["prompts"]
 ```
 
 A tool whose approval can be remembered isn't reported, because a mandatory control
