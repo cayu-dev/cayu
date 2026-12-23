@@ -110,6 +110,125 @@ def test_attention_native_pause_resolution_and_identity(session_store_case, kind
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("kind", ["user_input", "tool_approval"])
+def test_attention_of_a_closed_session_is_cancelled(session_store_case, kind, tmp_path):
+    async def run():
+        store = await _open_store(session_store_case)
+        app, _, _ = build(tmp_path, phase="pause", kind=kind, store=store)
+        try:
+            session_id = "closed-attention-" + kind
+            async for _ in app.run(
+                RunRequest(
+                    agent_name="attention-demo",
+                    session_id=session_id,
+                    messages=[Message.text("user", "go")],
+                )
+            ):
+                pass
+            page = await store.query_pending_actions(PendingActionQuery(session_id=session_id))
+            ref = HumanAttentionRequest.from_pending_action(page.actions[0]).reference
+            assert (await app.get_human_attention_state(ref)).state == "active"
+            await app.close_session(session_id, reason="Nobody needs it now.")
+            closed = await app.get_human_attention_state(ref)
+            assert (closed.state, closed.reason) == ("cancelled", "durable_closure")
+        finally:
+            await _close_store(store)
+
+    asyncio.run(run())
+
+
+def test_attention_of_a_session_closed_after_a_grant_keeps_the_grant(monkeypatch):
+    from tests.runtime.operator_interrupt_support import session_paused_for_approval
+    from tests.runtime.runtime_session_support import collect_tool_approval_events
+
+    from cayu.events import EventType
+    from cayu.sessions.memory import InMemorySessionStore
+
+    async def run():
+        store = InMemorySessionStore()
+        session_id = "closed-after-grant"
+
+        async def waiting():
+            page = await store.query_pending_actions(PendingActionQuery(session_id=session_id))
+            return HumanAttentionRequest.from_pending_action(page.actions[0]).reference
+
+        worker, api, resolution = await session_paused_for_approval(store, session_id=session_id)
+        approval = await waiting()
+        append = store.append_events
+
+        async def lose_the_result(target, events):
+            if any(event.type is EventType.TOOL_CALL_COMPLETED for event in events):
+                raise RuntimeError("terminal tool event unavailable")
+            await append(target, events)
+
+        monkeypatch.setattr(store, "append_events", lose_the_result)
+        await collect_tool_approval_events(worker, resolution)
+        monkeypatch.undo()
+        # The approved call may have run: its outcome waits on a person now.
+        recovery = await waiting()
+        assert recovery.kind == "manual_recovery"
+        await api.close_session(session_id, reason="Nobody needs it now.")
+        assert (await api.get_human_attention_state(approval)).state == "resolved"
+        # This tool declares no effect, so no effect record names the call.
+        assert (await api.get_human_attention_state(recovery)).state == "cancelled"
+
+    asyncio.run(run())
+
+
+def test_attention_of_an_answered_question_that_paused_again_keeps_the_answer():
+    from tests.core.test_user_input import (
+        _CountingTool,
+        _drain,
+        _FailOnceAppendStore,
+        _ScriptedProvider,
+    )
+
+    from cayu import AgentSpec, CayuApp
+    from cayu.tools.user_input import UserInputTool
+
+    async def run():
+        store = _FailOnceAppendStore()
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_provider(
+            _ScriptedProvider([("call_1", "count", {}), ("call_2", "ask_user", {"question": "q"})]),
+            default=True,
+        )
+        app.register_agent(
+            AgentSpec(name="assistant", model="fake-model"),
+            tools=[UserInputTool(), _CountingTool()],
+        )
+        session_id = "answered-then-paused-again"
+
+        async def waiting():
+            page = await store.query_pending_actions(PendingActionQuery(session_id=session_id))
+            return HumanAttentionRequest.from_pending_action(page.actions[0]).reference
+
+        await _drain(
+            app.run(
+                RunRequest(
+                    agent_name="assistant",
+                    session_id=session_id,
+                    messages=[Message.text("user", "go")],
+                )
+            )
+        )
+        first = await waiting()
+        store.armed = True
+        await _drain(
+            app.resolve_user_input(
+                UserInputResponse(session_id=session_id, input_id=first.action_id, answer="a")
+            )
+        )
+        again = await waiting()
+        assert again.attention_id == first.attention_id
+        assert again.source_sequence > first.source_sequence
+        await app.close_session(session_id, reason="Nobody needs it now.")
+        for reference in (first, again):
+            assert (await app.get_human_attention_state(reference)).state == "resolved"
+
+    asyncio.run(run())
+
+
 def test_attention_supersession_is_not_an_answer(tmp_path):
     async def run():
         app, store, _inbox = build(tmp_path, phase="pause")

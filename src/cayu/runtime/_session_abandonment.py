@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from cayu.runtime._incomplete_session_recovery import IncompleteSessionRecovery
     from cayu.runtime._pending_tool_round_recovery import RegisteredEnvironmentResolver
     from cayu.runtime._session_recovery import SessionRecovery
+    from cayu.runtime.human_attention import HumanAttentionReference
     from cayu.sessions.store import SessionStore
     from cayu.tasks.store import TaskStore
 
@@ -393,6 +394,24 @@ def abandoned_session_failure_payload(record: dict[str, Any]) -> dict[str, Any]:
         **_model_call_payload(record),
         "recovered": True,
     }
+
+
+def abandonment_settles(payload: dict[str, Any], reference: HumanAttentionReference) -> bool:
+    """Whether an abandoned session's failure ``payload`` ended what ``reference`` asked a
+    person for: the approval or question it was closed on, or a call it left unknown."""
+
+    if payload.get("error_type") != "SessionAbandoned":
+        return False
+    if reference.kind == "manual_recovery":
+        unknown = payload.get("tool_effect_outcome_unknown")
+        return isinstance(unknown, list) and any(
+            isinstance(call, dict)
+            and call.get("tool_round_id") == reference.round_id
+            and call.get("tool_call_id") == reference.tool_call_id
+            for call in unknown
+        )
+    field = "approval_id" if reference.kind == "tool_approval" else "input_id"
+    return payload.get("closed") is True and payload.get(field) == reference.action_id
 
 
 def _model_call_payload(record: dict[str, Any]) -> dict[str, Any]:

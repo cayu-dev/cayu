@@ -104,6 +104,9 @@ def test_dismissing_a_recovery_item_abandons_its_session(
             event.type is EventType.SESSION_FAILED
             for event in _portal(client).call(app.session_store.load_events, sid)
         )
+        # Until the end is published, nothing says how it settled, and no decision is made up.
+        unsettled = client.get(f"/api/inbox/{item['id']}", headers=_as("signer")).json()
+        assert (unsettled["status"], unsettled["settlement"]) == ("unavailable", None)
     else:
         [item] = _items(client, "signer")
     assert (item["kind"], item["decisions"]) == ("recovery", ["dismiss"])

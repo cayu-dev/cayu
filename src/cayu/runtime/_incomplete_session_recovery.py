@@ -290,11 +290,13 @@ from cayu.sessions.invocation import (
     SessionInvocationBinding,
     inherited_session_invocation,
 )
+from cayu.sessions.pending_action_contracts import PendingActionQuery
 from cayu.sessions.pending_actions import round_evidence_record, unresolved_round_call_ids
 from cayu.sessions.queries import MAX_SESSION_LIST_CURSOR_BYTES, SessionOrder, SessionQuery
 from cayu.sessions.records import (
     CheckpointTransform,
     EventRecord,
+    PendingActionKind,
     Session,
     SessionStatus,
     SessionStatusConflict,
@@ -6100,6 +6102,25 @@ class IncompleteSessionRecovery:
             raise SessionStatusConflict("Session no longer waits on that approval or question.")
         if check_only:
             return session
+        if held is not None:
+            # A call without an effect record can wait for manual recovery too, and ends here.
+            named = {call["tool_call_id"] for call in unknown_tool_calls}
+            waiting = await self._session_store.query_pending_actions(
+                PendingActionQuery(session_id=session.id)
+            )
+            unknown_tool_calls.extend(
+                {
+                    "tool_round_id": held.tool_round_id,
+                    "tool_call_id": action.tool_call_id,
+                    "tool_name": action.tool_name,
+                }
+                for action in waiting.actions
+                if action.kind is PendingActionKind.MANUAL_RECOVERY
+                and action.round_id == held.tool_round_id
+                and action.tool_call_id is not None
+                and action.tool_name is not None
+                and action.tool_call_id not in named
+            )
 
         def close(current_session: Session, current: dict[str, Any] | None) -> dict[str, Any]:
             if current_session.run_epoch != session.run_epoch:

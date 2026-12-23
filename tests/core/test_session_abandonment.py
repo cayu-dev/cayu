@@ -18,10 +18,12 @@ from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, SessionS
 from cayu.approvals import ToolApprovalRequest, UserInputResponse
 from cayu.runtime._checkpoint_store import runtime_checkpoint_session_store
 from cayu.runtime._tool_effect_state import ToolEffectStateOwner
+from cayu.runtime.human_attention import HumanAttentionRequest
 from cayu.sessions import (
     ForkSessionRequest,
     IncompleteSessionRecoveryAction,
     IncompleteSessionRecoveryRequest,
+    PendingActionQuery,
     SessionExecutionConfig,
 )
 from cayu.sessions.records import SessionStatusConflict
@@ -55,10 +57,22 @@ def test_abandon_session_fails_unknown_tool_outcome_without_redispatch(
                 assert swept.status is SessionStatus.INTERRUPTED
                 assert IncompleteSessionRecoveryAction.PENDING_TOOL_EFFECT in swept.actions
 
+            waiting = [
+                item.reference
+                for action in (
+                    await observer.query_pending_actions(PendingActionQuery(session_id=sid))
+                ).actions
+                if (item := HumanAttentionRequest.from_pending_action(action)) is not None
+            ]
+            assert len(waiting) == (1 if recovered_first else 0)
+
             result = await app.abandon_session(
                 sid, reason="work_cancelled", metadata={"ticket": "T-1"}
             )
 
+            for reference in waiting:
+                ended = await app.get_human_attention_state(reference)
+                assert (ended.state, ended.reason) == ("cancelled", "durable_closure")
             assert result.status is SessionStatus.FAILED, result
             assert IncompleteSessionRecoveryAction.ABANDONED_TOOL_EFFECT in result.actions
             session = await observer.load(sid)

@@ -224,12 +224,6 @@ async def _terminal_state(
                 return "resolved", "durable_closure"
             if decision == "deny":
                 return "cancelled", "durable_closure"
-        from cayu.runtime._session_abandonment import stranded_approval_denial
-
-        # A denial that the changed execution profile wouldn't let continue ended
-        # the session instead of closing the round.
-        if stranded_approval_denial(await store.load_checkpoint(ref.session_id), ref.action_id):
-            return "cancelled", "durable_closure"
     else:
         rows = await store.query_events(
             EventQuery(
@@ -256,7 +250,89 @@ async def _terminal_state(
                     return settled, "durable_closure"
         if len(rows) == 100:
             return "unavailable", "incomplete_query"
-    return "unavailable", "no_terminal_evidence"
+    return await _ended_with_session(store, ref) or ("unavailable", "no_terminal_evidence")
+
+
+async def _ended_with_session(
+    store: SessionStore, ref: HumanAttentionReference
+) -> tuple[AttentionState, AttentionReason] | None:
+    """How ``ref`` settled when its session ended before the round could close: the session was
+    closed or abandoned, or a denial ended it because its changed profile couldn't continue."""
+
+    from cayu.runtime._session_abandonment import (
+        abandoned_after_failure,
+        abandoned_session_failure_payload,
+        abandoned_session_from_checkpoint,
+        abandonment_settles,
+        stranded_approval_denial,
+    )
+
+    failed = await store.query_events(
+        EventQuery(
+            session_id=ref.session_id,
+            event_type=EventType.SESSION_FAILED,
+            after_sequence=ref.source_sequence,
+            limit=100,
+        )
+    )
+    for row in failed:
+        if abandonment_settles(row.event.payload, ref):
+            # A person may have decided before the work was cut short: their decision stands.
+            return await _decided_before(store, ref, row.sequence) or (
+                "cancelled",
+                "durable_closure",
+            )
+    checkpoint = await store.load_checkpoint(ref.session_id)
+    if ref.kind == "tool_approval":
+        if stranded_approval_denial(checkpoint, ref.action_id):
+            return "cancelled", "durable_closure"
+    elif ref.kind == "manual_recovery":
+        # A session that had already failed publishes no second failure: its record names the call.
+        record = abandoned_session_from_checkpoint(checkpoint)
+        if (
+            record is not None
+            and abandoned_after_failure(record)
+            and abandonment_settles(abandoned_session_failure_payload(record), ref)
+        ):
+            return "cancelled", "durable_closure"
+    return ("unavailable", "incomplete_query") if len(failed) == 100 else None
+
+
+async def _decided_before(
+    store: SessionStore, ref: HumanAttentionReference, close_sequence: int
+) -> tuple[AttentionState, AttentionReason] | None:
+    """The decision recorded for this action before the close, if any.
+
+    It is looked for from the session's start: a request that paused again after its decision
+    is the same request, and its reference then names the later pause.
+    """
+
+    if ref.kind == "manual_recovery":
+        return None
+    field = "approval_id" if ref.kind == "tool_approval" else "input_id"
+    after: int | None = None
+    while True:
+        rows = await store.query_events(
+            EventQuery(
+                session_id=ref.session_id,
+                event_type=EventType.SESSION_RESUMED,
+                after_sequence=after,
+                before_sequence=close_sequence,
+                limit=100,
+            )
+        )
+        for row in rows:
+            payload = row.event.payload
+            if payload.get(field) != ref.action_id:
+                continue
+            if payload.get("expired") is True:
+                return "expired", "durable_closure"
+            if ref.kind == "tool_approval" and payload.get("decision") != "approve":
+                return "cancelled", "durable_closure"
+            return "resolved", "durable_closure"
+        if len(rows) < 100:
+            return None
+        after = rows[-1].sequence
 
 
 def manual_recovery_settlement(event: Event) -> Literal["resolved", "cancelled"] | None:

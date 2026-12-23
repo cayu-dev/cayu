@@ -73,6 +73,7 @@ from cayu.runtime._session_abandonment import (
     abandoned_after_failure,
     abandoned_session_failure_payload,
     abandoned_session_from_checkpoint,
+    abandonment_settles,
     stranded_approval_denial,
 )
 from cayu.runtime._tool_effect_state import ToolEffectRecord, ToolEffectStateOwner
@@ -448,34 +449,6 @@ def _receipt_evidence(value: object) -> InboxSettlementEvidence | None:
         )
     except ValidationError:
         return None
-
-
-def _abandons_call(payload: dict[str, Any], reference: HumanAttentionReference) -> bool:
-    """Whether a ``session.failed`` payload abandoned the session with this call unknown."""
-
-    unknown = payload.get("tool_effect_outcome_unknown")
-    return (
-        payload.get("error_type") == "SessionAbandoned"
-        and isinstance(unknown, list)
-        and any(
-            isinstance(call, dict)
-            and call.get("tool_round_id") == reference.round_id
-            and call.get("tool_call_id") == reference.tool_call_id
-            for call in unknown
-        )
-    )
-
-
-def _closes_action(payload: dict[str, Any], item: _SessionItem) -> bool:
-    """Whether a ``session.failed`` payload closed the session while it waited on this item."""
-
-    field = _ACTION_LINKAGE.get(item.kind)
-    return (
-        field is not None
-        and payload.get("error_type") == "SessionAbandoned"
-        and payload.get("closed") is True
-        and payload.get(field) == item.reference.action_id
-    )
 
 
 def _knowledge_decider(annotations: dict[str, Any], identity: str) -> InboxDecider:
@@ -1301,11 +1274,7 @@ def inbox_operations(
                 payload = record.event.payload
                 decision: InboxSettledDecision | None = None
                 if record.event.type is EventType.SESSION_FAILED:
-                    if (
-                        _closes_action(payload, item)
-                        if item.kind in _CLOSABLE_KINDS
-                        else _abandons_call(payload, reference)
-                    ):
+                    if abandonment_settles(payload, reference):
                         decision = "dismiss"
                 elif item.kind == "approval" and payload.get("approval_id") == reference.action_id:
                     if payload.get("expired") is True:
@@ -1371,7 +1340,7 @@ def inbox_operations(
         if (
             record is None
             or not abandoned_after_failure(record)
-            or not _abandons_call(abandoned_session_failure_payload(record), item.reference)
+            or not abandonment_settles(abandoned_session_failure_payload(record), item.reference)
         ):
             return None
         metadata = record["metadata"]
@@ -1417,7 +1386,12 @@ def inbox_operations(
             "expired": "expire",
         }
         if observation.state in observed:
-            return state("settled", InboxSettlement(decision=observed[observation.state]))
+            # It may have settled after the first read, which says who decided and how.
+            settlement = await claimed_settlement(item)
+            return state(
+                "settled",
+                settlement or InboxSettlement(decision=observed[observation.state]),
+            )
         if observation.state == "superseded":
             return state("superseded")
         return state("unavailable")
@@ -2105,7 +2079,7 @@ def inbox_operations(
             and accepted["reason"] == _DISMISSAL_REASON
             and accepted["metadata"]
             == cayu_app.redact_json({"reason": body.reason, "resolved_by": resolved_by})
-            and _abandons_call(abandoned_session_failure_payload(accepted), item.reference)
+            and abandonment_settles(abandoned_session_failure_payload(accepted), item.reference)
         )
         if item.pending is not None or retry:
             try:
@@ -2178,7 +2152,7 @@ def inbox_operations(
             and accepted["reason"] == SESSION_CLOSED_REASON
             and accepted["metadata"]
             == cayu_app.redact_json({"reason": body.reason, "resolved_by": resolved_by})
-            and _closes_action(abandoned_session_failure_payload(accepted), item)
+            and abandonment_settles(abandoned_session_failure_payload(accepted), item.reference)
         )
         if item.pending is not None or retry:
             try:

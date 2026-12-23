@@ -2048,6 +2048,7 @@ A `reference` is the JSON form of `HumanAttentionReference`. An `observation` is
 `{"reference", "state", "reason", "summary"?, "requester_ref"?, "agent_name"?}` where
 `state` and `reason` come from `get_human_attention_state` and `summary` is Runtime's fixed
 summary. Observations carry no question text, choices, tool arguments or exception text.
+A request whose session was closed or abandoned while it waited is `cancelled`.
 
 A `notice` is one open application notice (`CayuApp(notice_store=...)`, see
 [notices](inbox.md#notices)): `{"item_id", "key", "occurrence", "severity", "raised_at"}`,
