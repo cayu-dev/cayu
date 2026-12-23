@@ -160,7 +160,7 @@ def _run_generate(args: argparse.Namespace) -> int:
         from cayu.cli.generate_preset import run_generate_preset
 
         return run_generate_preset(args)
-    if args.generate_command not in {"slice", "tool", "service-context"}:
+    if args.generate_command not in {"slice", "tool", "portable", "service-context"}:
         return 2
     try:
         project = resolve_project(command="cayu generate")
@@ -172,6 +172,8 @@ def _run_generate(args: argparse.Namespace) -> int:
                 effect=args.effect,
                 environment=args.environment,
             )
+        elif args.generate_command == "portable":
+            plan = plan_portable(agent_name=args.agent, tool_name=args.answer_tool)
         elif args.generate_command == "tool":
             plan = plan_tool(
                 tool_name=args.name,
@@ -654,8 +656,9 @@ def plan_tool(*, tool_name: str, agent_name: str, effect: str) -> GeneratorPlan:
                 }
             )
 
-    _plan_tool_files(
+    _plan_package_files(
         root,
+        "tools",
         _first_tool_files(agent_name=agent_name, tool_name=tool_name, effect=effect),
         edits=edits,
         conflicts=conflicts,
@@ -2150,15 +2153,61 @@ def build_eval() -> EvalPlan:
     }
 
 
-def _plan_tool_files(
+@_guarded_generator_plan
+def plan_portable(*, agent_name: str, tool_name: str) -> GeneratorPlan:
+    """Add only the evaluation binding and its test. Never import the project to plan."""
+    from cayu.cli._portable_template import portable_files
+    from cayu.runtime import ToolCompletionPolicy
+
+    root = resolve_project(command="cayu generate").root
+    if not agent_name.strip() or agent_name != agent_name.strip():
+        raise ValueError("Supply a registered agent name.")
+    ToolCompletionPolicy(tool_names=(tool_name,))
+    relative, registration = _registration_target(root)
+    if relative != "agents/registration.py" or not registration.is_file():
+        raise ValueError(
+            "Use a convention project or see cayu guide evals-production#portable-trials."
+        )
+    if _declared_scaffold_preset(root) == "coding":
+        raise ValueError(
+            "The coding preset needs a custom binding. See cayu guide evals-production#portable-trials."
+        )
+    preconditions = {path: _file_precondition(root, path) for path in ("pyproject.toml", relative)}
+    source = registration.read_text(encoding="utf-8")
+    inspection = _inspect_registered_agents(root, source, source_path=relative)
+    if len(inspection.origins_by_name.get(agent_name, ())) != 1:
+        raise ValueError("Choose one registered agent or supply a custom portable binding.")
+    for precondition in inspection.source_preconditions:
+        _record_precondition(preconditions, precondition)
+    edits: list[GeneratorEdit] = []
+    conflicts: list[dict[str, str]] = []
+    retrieval = "knowledge/retrieval.py"
+    knowledge = _generated_path(root, retrieval).is_file()
+    if knowledge:
+        preconditions[retrieval] = _file_precondition(root, retrieval)
+    files = portable_files(agent_name, tool_name, knowledge=knowledge)
+    _plan_package_files(root, "evals", files, edits, conflicts, preconditions)
+    return GeneratorPlan(
+        status="conflict" if conflicts else "ready" if edits else "already_present",
+        slice_name=agent_name,
+        tool_name=tool_name,
+        effect="none",
+        edits=tuple(edits),
+        preconditions=tuple(preconditions.values()),
+        conflicts=tuple(conflicts),
+        verification_commands=("uv run --no-sync pytest tests/test_portable_adapter.py",),
+    )
+
+
+def _plan_package_files(
     root: Path,
+    package: str,
     files: dict[str, str],
-    *,
     edits: list[GeneratorEdit],
     conflicts: list[dict[str, str]],
     preconditions: dict[str, GeneratorPrecondition],
 ) -> None:
-    package_init = "tools/__init__.py"
+    package_init = f"{package}/__init__.py"
     package_path = _generated_path(root, package_init)
     if not package_path.exists():
         edits.append(_edit(package_init, "create", ""))

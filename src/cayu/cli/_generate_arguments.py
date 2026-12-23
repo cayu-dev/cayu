@@ -74,6 +74,18 @@ def add_generate_parser(subparsers: Any) -> None:
     )
     tool_parser.add_argument("--dry-run", action="store_true", help="Plan without writes.")
     add_output_options(tool_parser)
+    portable = generators.add_parser(
+        "portable",
+        help="Generate a single-turn evaluation adapter and its scripted test.",
+        description=(
+            "Record the final tool call in an isolated evaluation. "
+            "Run the generated test before deploying the project."
+        ),
+    )
+    portable.add_argument("--agent", required=True, help="Registered agent name.")
+    portable.add_argument("--answer-tool", required=True, help="Final answer tool to record.")
+    portable.add_argument("--dry-run", action="store_true", help="Plan without writes.")
+    add_output_options(portable)
     service_context_parser = generators.add_parser(
         "service-context",
         help="Migrate a generated maintained service to Cayu project context assembly.",

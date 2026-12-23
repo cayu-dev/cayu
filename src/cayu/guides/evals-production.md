@@ -203,6 +203,62 @@ Prefer the narrowest truthful assertion:
 - Usage and cost checks depend on complete runtime evidence and an applicable
   price book. Unpriced cost remains unavailable rather than zero.
 
+## Portable trials
+
+A portable trial asks one self-contained question and records what the agent
+submitted. In a convention project, choose the registered agent and the tool
+that finishes its answer. For example, to use the tool `deliver_result`
+on the agent `assistant`, run
+
+```bash
+cayu generate portable --agent assistant --answer-tool deliver_result
+uv run --no-sync pytest tests/test_portable_adapter.py
+```
+
+Use `--dry-run` to inspect the changes. The generator writes `evals/portable.py`
+and the test. Existing custom files are preserved. For a tool that requires
+structured arguments, give the test a valid example in place of its string
+values. Run the test, then redeploy the project. Select a case that checks the
+same tool and argument names.
+
+The generated binding uses the configured provider and follows the agent's
+model slot on live trials. The coding preset needs a custom binding.
+Each invocation gets a fresh application with in-memory session, task and
+optional knowledge stores. The trial replaces just the selected answer tool
+with a recorder that uses its input schema. The original writer never runs.
+Ordinary runs keep their existing tools and approval rules. Other trial tools
+keep their policies, with approval required for external effects. Only register
+tools suitable for isolated evaluation. A refreshable MCP toolset can change
+after registration, so the adapter requires a fixed tool list instead.
+Trial sessions stay out of the live approval inbox. A trial that pauses for
+approval or fails cannot supply a completed result. A final-tool reminder
+within the same interaction still counts as one turn.
+
+A probe without a model checks the binding, registration and revision. It
+cannot show that a live provider is reachable, that the model will call the
+tool correctly, or that the answer will pass a case. The scripted test exercises
+one example through evidence projection without contacting a model.
+
+For custom registration, pass your own `register(app, provider)` function to
+`cayu.evals.portable.PortableAdapter`. Install the agent and its tools on the
+fresh app and honor the scripted provider override. Keep the binding file and
+any read-only fixtures fixed across candidates. Supply their content digests
+in `fixture_revisions`. The adapter revision hashes the binding bytes, contract
+version, agent and answer tool, answer schema, recordable tool names, evidence
+policy, knowledge scope and declared fixture revisions. Changing a prompt
+alone preserves the pin.
+
+If you need a different application factory, keep this module interface:
+
+- `REQUIRED_TOOL` names the final tool. `recordable_tools()` returns the set of
+  names the trial can record. `adapter_revision()` returns a `sha256:` digest.
+- `await run_portable_question(invocation, question)` returns an open app and
+  its trajectory. Use the invocation as the root session ID, pass the exact
+  question as the single user message, and finish without resuming. Close the
+  app on error.
+- `project_portable_evidence(app, trajectory)` returns the standard
+  `AssertionEvidenceView`. The caller closes the app after projection.
+
 ## Evaluate memory without overstating causality
 
 Memory evaluation has three different questions:

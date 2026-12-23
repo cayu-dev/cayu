@@ -942,6 +942,9 @@ required.
 Run `uv run --no-sync cayu guide evals-first` for the shortest suite, baseline,
 and comparison workflow. Add `cayu guide evals-ai-quality` only after explicitly
 choosing judge provider, model, privacy, and same-model policy.
+If your agent finishes by calling a tool, see
+`uv run --no-sync cayu guide evals-production#portable-trials` to generate
+a separate evaluation adapter and test its recording of that answer.
 Never mount it with unauthenticated open access on a public listener;
 client-IP checks are not authentication. Public or deployed Developer
 dashboard access requires an authenticated access policy.
