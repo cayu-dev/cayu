@@ -14837,9 +14837,13 @@ truncation reasons, and projected response size; exact continuation repeats the 
 with that offset. Applications can configure excluded directory names on the registered
 tool so VCS objects, caches, virtual environments, generated trees, and dependency stores
 never enter normal discovery. The scan ceiling is explicit: reaching it returns typed
-truncation without inventing a continuation beyond observed source authority. `search_text` searches
+truncation without inventing a continuation beyond observed source authority. Without a list
+of its own the tool leaves out `.git`, `.hg` and `.svn`; `exclude_directories=()` lists them too.
+`search_text` searches
 contents and defaults to filename-only results so an agent can narrow its scope
-before asking for previews. `read_file` then expands one selected file with an
+before asking for previews. It searches the workspace's own folder when that is a folder
+of the runner's, so its paths are the ones `list_files` and `read_file` take. `read_file`
+then expands one selected file with an
 explicit byte limit and returns a revision when the snapshot is complete.
 `git_changes` reviews the resulting repository delta without granting a general
 shell. `exec_command` remains the general command capability and does not

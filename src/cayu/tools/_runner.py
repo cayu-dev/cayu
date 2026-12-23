@@ -126,6 +126,19 @@ class _PrivateRunnerExecResult:
         return "_PrivateRunnerExecResult(<private>)"
 
 
+def workspace_cwd_in_runner(workspace: Any, runner: Any) -> str | None:
+    """The folder ``workspace`` is in ``runner``, or ``None`` when nothing shows it is one."""
+
+    if isinstance(workspace, RunnerBoundWorkspace):
+        return workspace.runner_cwd if workspace.is_bound_to_runner(runner) else None
+    if isinstance(workspace, LocalWorkspace) and _runs_from_local_host_root(runner):
+        runner_root = Path(runner.resolve_cwd(None)).resolve()
+        workspace_root = workspace.root.resolve()
+        if workspace_root.is_relative_to(runner_root):
+            return str(workspace_root)
+    return None
+
+
 class InvocationRunnerHandle:
     """Expose command dispatch without leaking the raw lifecycle-owning runner."""
 
@@ -933,19 +946,7 @@ class InvocationRunnerHandle:
         invocation_cwd = invocation_workspace_authenticated_cwd(workspace, self.__runner)
         if invocation_cwd is not None:
             return invocation_cwd
-        if isinstance(workspace, RunnerBoundWorkspace):
-            if not workspace.is_bound_to_runner(self.__runner):
-                return None
-            return workspace.runner_cwd
-        if isinstance(workspace, LocalWorkspace) and _runs_from_local_host_root(self.__runner):
-            runner_root = Path(self.__runner.resolve_cwd(None)).resolve()
-            workspace_root = workspace.root.resolve()
-            try:
-                workspace_root.relative_to(runner_root)
-            except ValueError:
-                return None
-            return str(workspace_root)
-        return None
+        return workspace_cwd_in_runner(workspace, self.__runner)
 
 
 class _BrowserProfileInvocationRunnerHandle(InvocationRunnerHandle):

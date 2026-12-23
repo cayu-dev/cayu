@@ -23,6 +23,7 @@ from cayu.tools._errors import (
     tool_argument_validation,
 )
 from cayu.tools._execution_requirements import with_intrinsic_execution_requirements
+from cayu.tools._runner import InvocationRunnerHandle, workspace_cwd_in_runner
 from cayu.tools._terminal_bounds import (
     DEFAULT_TEXT_TOOL_TERMINAL_PAYLOAD_BYTES,
     TERMINAL_PAYLOAD_FIT_MARGIN_BYTES,
@@ -400,6 +401,7 @@ class SearchTextTool(Tool):
         scope_globs = _search_scope_globs(path, glob)
         visible_paths: set[str] | None = None
         started_at = time.monotonic()
+        cwd = _workspace_folder(ctx, runner)
         argv = [
             "rg",
             "--no-config",
@@ -471,6 +473,7 @@ class SearchTextTool(Tool):
                     )
                 ),
                 timeout_s=self.timeout_s,
+                cwd=cwd,
                 output_limit_bytes=2 * self.capture_limit_bytes + _LISTING_STATUS_BYTES,
                 max_result_bytes=self.max_result_bytes,
                 started_at=started_at,
@@ -516,6 +519,7 @@ class SearchTextTool(Tool):
                     runner,
                     ExecCommand.process(*argv),
                     timeout_s=remaining_s,
+                    cwd=cwd,
                     output_limit_bytes=self.capture_limit_bytes,
                     max_result_bytes=self.max_result_bytes,
                     started_at=started_at,
@@ -528,6 +532,7 @@ class SearchTextTool(Tool):
                 runner,
                 ExecCommand.process(*argv),
                 timeout_s=self.timeout_s,
+                cwd=cwd,
                 output_limit_bytes=self.capture_limit_bytes,
                 max_result_bytes=self.max_result_bytes,
                 started_at=started_at,
@@ -724,12 +729,27 @@ def _require_exec_result(value: object) -> ExecResult:
     return value
 
 
+def _workspace_folder(ctx: ToolContext, runner: Any) -> str | None:
+    """The folder the workspace's paths start from, when it isn't the runner's own.
+
+    ``None`` searches where the runner starts: there is no workspace, it is the runner's
+    whole folder, or nothing shows that it is a folder of this runner.
+    """
+
+    if type(runner) is InvocationRunnerHandle:
+        folder = runner.authenticated_workspace_cwd(ctx.workspace)
+    else:
+        folder = workspace_cwd_in_runner(ctx.workspace, runner)
+    return None if folder is None or folder == runner.resolve_cwd(None) else folder
+
+
 async def _run_search_command(
     ctx: ToolContext,
     runner: Any,
     command: ExecCommand,
     *,
     timeout_s: int,
+    cwd: str | None,
     output_limit_bytes: int,
     max_result_bytes: int,
     started_at: float,
@@ -737,6 +757,7 @@ async def _run_search_command(
     try:
         raw = await runner.exec(
             command,
+            **({} if cwd is None else {"cwd": cwd}),
             timeout_s=timeout_s,
             output_limit_bytes=output_limit_bytes,
         )

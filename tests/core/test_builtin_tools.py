@@ -4900,6 +4900,18 @@ def test_list_files_pages_large_source_tree_and_excludes_generated_stores(tmp_pa
     )
 
 
+def test_list_files_leaves_out_version_control_folders_unless_told_otherwise(tmp_path):
+    for relative in (".git/HEAD", "sub/.hg/store", ".svn/entries", ".gitignore", "build/main.py"):
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text("x")
+    context = ToolContext(session_id="s", workspace=LocalWorkspace(tmp_path))
+
+    default = asyncio.run(ListFilesTool().run(context, {}))
+    assert set(default.structured["files"]) == {".gitignore", "build/main.py"}
+    everything = asyncio.run(ListFilesTool(exclude_directories=()).run(context, {}))
+    assert len(everything.structured["files"]) == 5
+
+
 def test_list_files_stops_at_scan_ceiling_without_invalid_continuation(tmp_path):
     for name in ("a.txt", "b.txt", "c.txt"):
         (tmp_path / name).write_text(name)

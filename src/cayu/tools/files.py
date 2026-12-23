@@ -103,6 +103,9 @@ DEFAULT_LIST_RESULT_LIMIT_BYTES = 50_000
 MAX_LIST_RESULT_LIMIT_BYTES = 200_000
 MAX_LIST_OFFSET = 1_000_000
 DEFAULT_LIST_SCAN_LIMIT = 100_000
+# Git's, Mercurial's and Subversion's own files. Build output and dependencies are listed
+# unless an application excludes them: a project may keep its sources under such a name.
+DEFAULT_LIST_EXCLUDE_DIRECTORIES = (".git", ".hg", ".svn")
 MAX_LIST_SCAN_LIMIT = 1_000_000
 MAX_READ_FILES = 20
 # Room in a read_file result for its metadata header and structured fields.
@@ -3285,7 +3288,9 @@ class ListFilesTool(Tool):
         display=ToolDisplay(verb="Listed files"),
         name="list_files",
         effect=ToolEffect.NONE,
-        description="List files in the active workspace.",
+        description=(
+            "List files in the active workspace. Excluded folders, such as .git, are not listed."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -3321,7 +3326,7 @@ class ListFilesTool(Tool):
     def __init__(
         self,
         *,
-        exclude_directories: Iterable[str] = (),
+        exclude_directories: Iterable[str] = DEFAULT_LIST_EXCLUDE_DIRECTORIES,
         max_scan_entries: int = DEFAULT_LIST_SCAN_LIMIT,
         max_terminal_payload_bytes: int | None = None,
     ) -> None:
