@@ -638,6 +638,9 @@ class SandboxRecord(BaseModel):
     #: Whether the broker runs interactive commands in this sandbox. A broker that
     #: doesn't say so refuses them, so its absence means it doesn't.
     interactive_commands: bool = False
+    #: How many commands the sandbox runs at once, interactive ones included; ``None`` from a
+    #: broker that doesn't say.
+    max_running_commands: int | None = None
     guarantees: SandboxGuarantees | None = None
     image_identity: SandboxImageIdentity | None = None
     #: The repositories the sandbox fetches with brokered git credentials; ``None`` without
@@ -651,6 +654,11 @@ class SandboxRecord(BaseModel):
     @classmethod
     def _owner_epoch_or_none(cls, value: Any) -> Any:
         return value if type(value) is int and value >= 0 else None
+
+    @field_validator("max_running_commands", mode="before")
+    @classmethod
+    def _max_running_commands_or_none(cls, value: Any) -> Any:
+        return value if type(value) is int and value > 0 else None
 
     @field_validator("provenance", mode="before")
     @classmethod

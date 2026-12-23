@@ -13,6 +13,7 @@ import secrets
 import tarfile
 import tempfile
 import zlib
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -328,6 +329,15 @@ class BrokeredSandboxRunner(Runner):
         self._destroyed = False
         # Abandoned commands whose stop the broker hasn't confirmed yet.
         self._cancellations_settling = 0
+        # Starts not answered yet, in the order they were asked. After a busy answer they line
+        # up: only the first asks the broker again.
+        self._starts: list[asyncio.Event] = []
+        self._starts_lined_up = 0
+        # Callers waiting for each of this runner's commands (not interactive ones), and when
+        # the last of them ended: each command gives its place in the sandbox back.
+        self._running: Counter[str] = Counter()
+        self._command_ended_at = 0.0
+        self._command_ended = asyncio.Event()
 
     @property
     def sandbox_id(self) -> str:
@@ -442,7 +452,7 @@ class BrokeredSandboxRunner(Runner):
         self._require_lease()
         if command_id is None:
             command_id = f"cayu-{secrets.token_hex(16)}"
-        dispatch = _Dispatch(named=named)
+        dispatch = _Dispatch(named=named, default_timeout=timeout is None)
         try:
             finished = await self._run(
                 command_id,
@@ -739,24 +749,103 @@ class BrokeredSandboxRunner(Runner):
     ) -> SandboxCommand:
         loop = asyncio.get_running_loop()
         command = await self._start(command_id, argv, dispatch, **options)
-        # Polls survive a broker outage for as long as the command itself may run.
-        deadline = loop.time() + options["timeout_seconds"] + _POLL_RECOVERY_GRACE_SECONDS
-        while not command.finished:
-            try:
-                command = await self._client.get_command(
-                    self.sandbox.id, command_id, wait_seconds=self.poll_wait_seconds
-                )
-            except SandboxBrokerUnavailableError:
-                if loop.time() >= deadline:
-                    raise
-                await asyncio.sleep(1.0)
-        return command
+        self._running[command_id] += 1
+        try:
+            # Polls survive a broker outage for as long as the command itself may run.
+            deadline = loop.time() + options["timeout_seconds"] + _POLL_RECOVERY_GRACE_SECONDS
+            while not command.finished:
+                try:
+                    command = await self._client.get_command(
+                        self.sandbox.id, command_id, wait_seconds=self.poll_wait_seconds
+                    )
+                except SandboxBrokerUnavailableError:
+                    if loop.time() >= deadline:
+                        raise
+                    await asyncio.sleep(1.0)
+            return command
+        finally:
+            self._running[command_id] -= 1
+            if not self._running[command_id]:
+                del self._running[command_id]
+            self._command_ended_at = loop.time()
+            self._command_ended.set()
 
     async def _start(
         self, command_id: str, argv: list[str], dispatch: _Dispatch, **options: Any
     ) -> SandboxCommand:
+        """Start a command, waiting for a place when the sandbox runs as many as it may.
+
+        It waits as long as a command of this runner's runs, since that one ends and gives
+        its place back. While only others hold the places (interactive processes, another
+        process's commands), it gives up ``_BUSY_RETRY_SECONDS`` after it asked, or after the
+        last of this runner's commands ended.
+        """
+
+        asked_at = asyncio.get_running_loop().time()
+        turn = asyncio.Event()
+        self._starts.append(turn)
+        try:
+            # A command that runs already has its place: its next caller only joins it.
+            if not self._starts_lined_up or command_id in self._running:
+                try:
+                    return await self._start_now(command_id, argv, dispatch, options)
+                except SandboxBusyError:
+                    pass  # It started nothing; line up.
+            self._starts_lined_up += 1
+            try:
+                # Also behind an earlier start whose first answer is still on its way.
+                if self._starts[0] is not turn:
+                    await turn.wait()
+                return await self._start_first_in_line(
+                    command_id, argv, dispatch, options, asked_at=asked_at
+                )
+            finally:
+                self._starts_lined_up -= 1
+        finally:
+            self._starts.remove(turn)
+            if self._starts:
+                self._starts[0].set()
+
+    async def _start_first_in_line(
+        self,
+        command_id: str,
+        argv: list[str],
+        dispatch: _Dispatch,
+        options: dict[str, Any],
+        *,
+        asked_at: float,
+    ) -> SandboxCommand:
+        delay, longest_delay = _BUSY_RETRY_PAUSES
+        while True:
+            # Cleared before asking, so a command that ends meanwhile isn't missed.
+            self._command_ended.clear()
+            if dispatch.default_timeout and not dispatch.outcome_unknown:
+                # Less of the sandbox's lifetime is left than before the wait.
+                remaining = min(options["timeout_seconds"], self._timeout_seconds(None))
+                options = {**options, "timeout_seconds": remaining}
+            try:
+                return await self._start_now(command_id, argv, dispatch, options)
+            except SandboxBusyError:
+                waited_from = max(asked_at, self._command_ended_at)
+                now = asyncio.get_running_loop().time()
+                if not self._running and now >= waited_from + _BUSY_RETRY_SECONDS:
+                    if dispatch.outcome_unknown:
+                        await self._settle_cancelled(command_id, dispatch)
+                    raise
+            # Its own commands hold every place: nothing changes until one of them ends.
+            limit = self.sandbox.max_running_commands
+            full = limit is not None and len(self._running) >= limit
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(None if full else delay):
+                    await self._command_ended.wait()
+            delay = min(delay * 2, longest_delay)
+
+    async def _start_now(
+        self, command_id: str, argv: list[str], dispatch: _Dispatch, options: dict[str, Any]
+    ) -> SandboxCommand:
+        """Start a command; ``SandboxBusyError`` when the sandbox has no place for it."""
+
         loop = asyncio.get_running_loop()
-        busy_deadline = loop.time() + _BUSY_RETRY_SECONDS
         recovery_deadline = loop.time() + _START_RECOVERY_SECONDS
         handover_deadline = loop.time() + _HANDOVER_WAIT_SECONDS
         delay, longest_delay = _BUSY_RETRY_PAUSES
@@ -793,11 +882,7 @@ class BrokeredSandboxRunner(Runner):
                 await asyncio.sleep(error.retry_after_s)
                 continue
             except SandboxBusyError:
-                # This attempt did not start the command; wait for a slot.
-                if loop.time() >= busy_deadline:
-                    if dispatch.outcome_unknown:
-                        await self._settle_cancelled(command_id, dispatch)
-                    raise
+                raise  # This attempt did not start the command.
             except SandboxBrokerRefusedError as error:
                 # The broker checks a timeout against the remaining lifetime by
                 # its own clock, and only for a command id it has not stored,
@@ -975,7 +1060,7 @@ class _BrokeredInteractiveProcessCapability(RunnerInteractiveProcessCapability):
         relative_cwd = posixpath.relpath(working_dir, BROKERED_SANDBOX_ROOT)
         runner._require_lease()
         command_id = f"cayu-{secrets.token_hex(16)}"
-        dispatch = _Dispatch()
+        dispatch = _Dispatch(default_timeout=timeout_s is None)
         process = _BrokeredInteractiveProcess(runner, command_id, timeout_seconds, dispatch)
         try:
             await runner._start(
@@ -1721,6 +1806,8 @@ class _Dispatch:
     cleanup_required: bool = False
     # Whether the caller chose the command's id.
     named: bool = False
+    # Whether the timeout is what is left of the sandbox's lifetime, not the caller's.
+    default_timeout: bool = False
 
     def release(self) -> None:
         """Let a start still on its way finish with nobody waiting for its answer."""

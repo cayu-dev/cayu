@@ -784,8 +784,12 @@ Each command starts under a fresh command id and is polled until it finishes:
 - If the caller cancels a command, the runner cancels it in the sandbox and
   waits for the broker to confirm it stopped. Only when that confirmation
   never comes does the runner close its exec path for good.
-- A busy answer (4 commands already running) is retried, since the command
-  never started.
+- A sandbox runs a limited number of commands at once (`max_running_commands`
+  on its record). When the broker answers that it is busy, the runner's starts
+  line up in order and only the first one asks again. It waits as long as a
+  command of this runner is running, because that one gives its place back.
+  When only interactive processes or another process's commands hold the
+  places, a start fails with `SandboxBusyError` after two minutes.
 - Output is captured up to 2 MiB per stream. The broker measures that limit
   on the JSON it returns, where a control character takes six bytes, so the
   runner asks for up to six times the caller's limit and cuts the result back

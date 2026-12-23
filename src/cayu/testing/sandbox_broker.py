@@ -25,6 +25,8 @@ A create while one of them is full answers 429 ``sandbox_quota_exceeded``; one w
 away: running commands end ``failed`` with ``interrupted: "broker_handover"``, operations
 answer 503 ``sandbox_handover`` a given number of times, then the new owner serves it with
 the next ``owner_epoch``. ``lose_worker`` destroys a sandbox with ``worker_lost`` instead.
+A sandbox runs ``MAX_RUNNING_COMMANDS`` commands at once, as its record says, and answers
+409 ``sandbox_busy`` to one more.
 Files move only as staged copies: ``staged_copies`` is what new sandboxes offer, at most
 ``MAX_OPEN_COPIES`` are unfinished at once in a sandbox, and any other file route is a 404.
 """
@@ -68,6 +70,7 @@ GUARANTEES_V1 = (
 )
 EGRESS_DENY_BY_DEFAULT = "egress_deny_by_default"
 MAX_OPEN_COPIES = 4
+MAX_RUNNING_COMMANDS = 4
 STAGED_COPIES = {"max_bytes": 5 * 1024 * 1024 * 1024, "sandbox_max_bytes": 20 * 1024 * 1024 * 1024}
 STORAGE_URL = "https://storage.example.test"
 
@@ -140,6 +143,7 @@ class FakeSandbox:
     copies: dict[str, dict[str, Any]] = field(default_factory=dict)
     staged_copies: dict[str, int] | None = None
     interactive_commands: bool = True
+    max_running_commands: int = MAX_RUNNING_COMMANDS
     image_identity: dict[str, Any] | None = None
     # Set while the sandbox waits in the queue for a place under the Agent's limit.
     queued_until: datetime | None = None
@@ -174,6 +178,7 @@ class FakeSandbox:
             "queued_until": None if self.queued_until is None else self.queued_until.isoformat(),
             "staged_copies": self.staged_copies,
             "interactive_commands": self.interactive_commands,
+            "max_running_commands": self.max_running_commands,
             "guarantees": {"version": self.guarantees_version, "items": list(self.guarantees)},
             "git": self.body.get("git"),
             "provenance": None
@@ -771,6 +776,9 @@ class FakeSandboxBroker:
             return _error(422, "sandbox_invalid")
         if self.busy_responses:
             self.busy_responses -= 1
+            return _error(409, "sandbox_busy")
+        running = sum(item.status == "running" for item in sandbox.commands.values())
+        if running >= sandbox.max_running_commands:
             return _error(409, "sandbox_busy")
         self.started.append(body["argv"])
         argv = [self._host_path(sandbox, item) for item in body["argv"]]
