@@ -47,6 +47,7 @@ from cayu.sessions._browser_control_checkpoint import (
 )
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.checkpoints import BROWSER_CONTROLS_CHECKPOINT_KEY
+from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import SessionStatus
 from cayu.sessions.requests import ResumeRequest, RunRequest
 from cayu.storage.sqlite import SQLiteSessionStore
@@ -72,9 +73,25 @@ class _ReviewAfterBrowserPolicy(ApprovalPolicy):
 def test_completed_browser_session_ordinary_resume(
     tmp_path, monkeypatch, restart, approval, mutation
 ):
+    _exercise_browser_resume(tmp_path, monkeypatch, restart, approval, mutation)
+
+
+@pytest.mark.parametrize("change_during_ack", [False, True])
+def test_settled_delivery_after_browser_close(tmp_path, monkeypatch, change_during_ack):
+    _exercise_browser_resume(
+        tmp_path,
+        monkeypatch,
+        restart=False,
+        approval=False,
+        mutation="browser" if change_during_ack else None,
+        settled=True,
+    )
+
+
+def _exercise_browser_resume(tmp_path, monkeypatch, restart, approval, mutation, *, settled=False):
     async def scenario():
         path = tmp_path / "sessions.sqlite"
-        store = SQLiteSessionStore(path)
+        store = InMemorySessionStore() if settled else SQLiteSessionStore(path)
         fake = _FakeBrowserBackend()
         remote = _FakeRemoteProvider()
 
@@ -237,6 +254,23 @@ def test_completed_browser_session_ordinary_resume(
             prepared = []
             before_apply = []
 
+            async def change_browser():
+                original = controls.records[0]
+                desired = controls.replace_record(
+                    expected=original,
+                    desired=original.model_copy(update={"revision": original.revision + 1}),
+                )
+                with browser_control_checkpoint_mutation_scope(
+                    BrowserControlCheckpointMutation("review-session", controls, desired)
+                ):
+                    await private_store.checkpoint(
+                        "review-session",
+                        {
+                            **source,
+                            BROWSER_CONTROLS_CHECKPOINT_KEY: desired.model_dump(mode="json"),
+                        },
+                    )
+
             async def change_after_preparation(runtime_store, command):
                 if isinstance(command, AdmitInvocationCommand):
                     prepared.append(command)
@@ -248,24 +282,8 @@ def test_completed_browser_session_ordinary_resume(
                                 "concurrent_application_change": True,
                             },
                         )
-                    elif mutation == "browser":
-                        original = controls.records[0]
-                        desired = controls.replace_record(
-                            expected=original,
-                            desired=original.model_copy(update={"revision": original.revision + 1}),
-                        )
-                        with browser_control_checkpoint_mutation_scope(
-                            BrowserControlCheckpointMutation("review-session", controls, desired)
-                        ):
-                            await private_store.checkpoint(
-                                "review-session",
-                                {
-                                    **source,
-                                    BROWSER_CONTROLS_CHECKPOINT_KEY: desired.model_dump(
-                                        mode="json"
-                                    ),
-                                },
-                            )
+                    elif mutation == "browser" and not settled:
+                        await change_browser()
                     before_apply.append(await store.load("review-session"))
                 return await apply(runtime_store, command)
 
@@ -284,7 +302,64 @@ def test_completed_browser_session_ordinary_resume(
                     )
                 ]
 
-            if mutation is not None:
+            if settled:
+                from tests.core.test_settled_delivery import _SQLiteTestDeliveryOwner
+
+                from cayu.runtime._settled_delivery import (
+                    _deliver_settled_text_resume,
+                    _SettledDeliveryPin,
+                    _SettledDeliveryProbeStatus,
+                )
+
+                class Owner(_SQLiteTestDeliveryOwner):
+                    async def acknowledge_preparation(self, election, preparation):
+                        saved = await super().acknowledge_preparation(election, preparation)
+                        if mutation == "browser":
+                            await change_browser()
+                            self.after_change = await store.load("review-session")
+                        return saved
+
+                owner = Owner(
+                    tmp_path / "owner.db",
+                    store_identity="memory",
+                    access_scope="host",
+                    event_key="after-close",
+                )
+                pin = _SettledDeliveryPin(
+                    source_session.id,
+                    source_session.instance_id,
+                    source_session.run_epoch,
+                    source_session.agent_name,
+                    "continue",
+                )
+                if mutation:
+                    with pytest.raises(
+                        SessionRunFenced, match="during preparation acknowledgement"
+                    ):
+                        await _deliver_settled_text_resume(app, owner, pin=pin)
+                    assert not prepared
+                    assert await store.load_events(pin.session_id) == source_events
+                    assert await store.load(pin.session_id) == owner.after_change
+                    assert owner.after_change.status is SessionStatus.COMPLETED
+                    assert owner.after_change.run_epoch == source_session.run_epoch
+                    expected = _SettledDeliveryProbeStatus.UNKNOWN
+                else:
+                    assert await _deliver_settled_text_resume(app, owner, pin=pin) is None
+                    assert len(prepared) == 1
+                    current = await store.load(pin.session_id)
+                    assert current.status is SessionStatus.COMPLETED
+                    assert current.run_epoch == source_session.run_epoch + 2
+                    retained = await private_store.load_checkpoint(pin.session_id)
+                    assert (
+                        retained[BROWSER_CONTROLS_CHECKPOINT_KEY]
+                        == source[BROWSER_CONTROLS_CHECKPOINT_KEY]
+                    )
+                    expected = _SettledDeliveryProbeStatus.ADMITTED
+                assert owner.stored_preparation() is not None
+                repeat = await _deliver_settled_text_resume(app, owner, pin=pin)
+                assert repeat is not None and repeat.status is expected
+                assert provider.count == (4 if mutation else 5)
+            elif mutation is not None:
                 with pytest.raises(SessionRunFenced, match="source checkpoint changed"):
                     await resume()
                 assert provider.count == 4
@@ -307,12 +382,16 @@ def test_completed_browser_session_ordinary_resume(
                     checkpoint[BROWSER_CONTROLS_CHECKPOINT_KEY]
                     == source[BROWSER_CONTROLS_CHECKPOINT_KEY]
                 )
-            assert len(prepared) == 1
+            if not settled:
+                assert len(prepared) == 1
             # The typed command scope must not leak into subsequent callbacks.
             observed.clear()
             await store.transform_checkpoint("review-session", ordinary_transform)
             assert BROWSER_CONTROLS_CHECKPOINT_KEY not in observed[0]
         finally:
-            await store.close()
+            if settled:
+                await app.aclose()
+            else:
+                await store.close()
 
     asyncio.run(scenario())

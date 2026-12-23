@@ -5329,7 +5329,11 @@ class SessionEngine(BeforeStopPolicies):
                 admission_result = await execution_to_wait.admit_resume(
                     admission_command, prepared_invocation_context
                 )
-            elif continuation_handoff is None:
+            elif (
+                prepare_admission := getattr(continuation_handoff, "prepare_admission", None)
+            ) is not None or continuation_handoff is None:
+                if prepare_admission is not None:
+                    await prepare_admission(admission_command, prepared_invocation_context)
                 admission_baseline = current_cancellation_requests()
                 try:
                     admission_result = await self.session_store.apply_invocation_lifecycle_command(

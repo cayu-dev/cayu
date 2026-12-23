@@ -183,6 +183,12 @@ def current_binding() -> ResourceExecutionBinding | None:
     return None if active is None else active.binding
 
 
+def _current_execution_policy() -> ResourceAccessPolicy | None:
+    """Keep the caller's live policy available across a nested execution guard."""
+    active = _active.get()
+    return None if active is None else active.policy
+
+
 async def effective_bounds(binding, policy, kind="sessions"):
     from cayu.sessions._access_rules import SessionAccessScope, _SessionAccessBounds
 

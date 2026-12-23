@@ -380,6 +380,9 @@ class _RuntimeCheckpointSessionStore:
     async def load_session_checkpoint_snapshot(
         self,
         session_id: str,
+        *,
+        persist_migration: bool = True,
+        validate_locked_session: Callable[[Session], None] | None = None,
     ) -> tuple[Session, dict[str, Any] | None]:
         """Atomically read runtime authority, writing only an actual schema migration."""
 
@@ -402,6 +405,8 @@ class _RuntimeCheckpointSessionStore:
             nonlocal snapshot
             if session.id != session_id:
                 raise RuntimeError("Checkpoint snapshot received another session's authority.")
+            if validate_locked_session is not None:
+                validate_locked_session(session)
             decoded = decode_runtime_checkpoint(checkpoint, session_id=session_id)
             unchanged = decoded == checkpoint
             snapshot = (
@@ -412,7 +417,7 @@ class _RuntimeCheckpointSessionStore:
                     else copy_durable_json_object(decoded, "checkpoint")
                 ),
             )
-            if unchanged:
+            if not persist_migration or unchanged:
                 return None
             return decoded
 
@@ -1001,12 +1006,19 @@ def public_session_store(store: SessionStore) -> SessionStore:
 async def load_runtime_session_checkpoint_snapshot(
     store: SessionStore,
     session_id: str,
+    *,
+    persist_migration: bool = True,
+    validate_locked_session: Callable[[Session], None] | None = None,
 ) -> tuple[Session, dict[str, Any] | None]:
     """Load one atomic runtime-only session/checkpoint authority snapshot."""
 
     if not isinstance(store, _RuntimeCheckpointSessionStore):
         raise TypeError("Runtime checkpoint snapshots require the private store adapter.")
-    return await store.load_session_checkpoint_snapshot(session_id)
+    return await store.load_session_checkpoint_snapshot(
+        session_id,
+        persist_migration=persist_migration,
+        validate_locked_session=validate_locked_session,
+    )
 
 
 async def advance_task_retention_epoch(
