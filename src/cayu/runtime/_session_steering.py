@@ -154,6 +154,28 @@ def steering_operation_key(session_instance_id: str, interaction_id: str) -> str
     return "cayu.session-steering.v1:" + sha256(identity).hexdigest()
 
 
+async def has_promoted_safe_stop(session_store: SessionStore, session: Session) -> bool:
+    """Recognize this invocation's runtime-owned cooperative interruption.
+
+    Unlike hard interruption, safe steering never sends Task.cancel(). A
+    cancellation arriving during its settlement therefore still belongs to
+    the caller, even though the durable interrupted outcome must finish.
+    """
+    from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
+
+    checkpoint = await session_store.load_checkpoint(session.id)
+    profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
+    pending = (checkpoint or {}).get(_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY)
+    return (
+        profile is not None
+        and profile.session_id == session.id
+        and profile.run_epoch == session.run_epoch
+        and type(pending) is dict
+        and pending.get("interruption_request_id")
+        == steering_operation_key(session.instance_id, profile.interaction_id)
+    )
+
+
 async def accept_session_steering(
     request: StopAfterCurrentToolRoundRequest,
     *,

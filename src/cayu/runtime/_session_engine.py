@@ -367,7 +367,6 @@ from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecover
 from cayu.runtime._interruption_coordinator import (
     _INTERRUPTIBLE_SESSION_STATUSES,
     _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY,
-    _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
 )
 from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
@@ -1127,25 +1126,9 @@ class SessionEngine(BeforeStopPolicies):
         self._workflow_structured_output_handoff.record(session_id, output)
 
     async def _has_promoted_safe_stop(self, session: Session) -> bool:
-        """Recognize this invocation's runtime-owned cooperative interruption.
+        from cayu.runtime._session_steering import has_promoted_safe_stop
 
-        Unlike hard interruption, safe steering never sends Task.cancel(). A
-        cancellation arriving during its settlement therefore still belongs to
-        the caller, even though the durable interrupted outcome must finish.
-        """
-        from cayu.runtime._session_steering import steering_operation_key
-
-        checkpoint = await self.session_store.load_checkpoint(session.id)
-        profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
-        pending = (checkpoint or {}).get(_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY)
-        return (
-            profile is not None
-            and profile.session_id == session.id
-            and profile.run_epoch == session.run_epoch
-            and type(pending) is dict
-            and pending.get("interruption_request_id")
-            == steering_operation_key(session.instance_id, profile.interaction_id)
-        )
+        return await has_promoted_safe_stop(self.session_store, session)
 
     async def _issue_targeted_tool_grants(
         self,
