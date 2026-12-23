@@ -3911,11 +3911,13 @@ On installs with provider fallback enabled, `providers` previews the configured 
 An Agent defaults to Chat Completions. A pin selects one enabled provider for that model.
 A pin applies across APIs to every call by this Agent for that exact model. Changing
 the default model leaves the pin in place for sessions still using the original model.
-Use `auto` to remove it. An own provider's `fallback` switch defaults to `on`. Turning it
-off prevents automatic paid Cayu backup for that provider's enabled models, even after
-quota exhaustion. Another own provider may still serve them. A pin to Cayu allows
-Cayu billing even when automatic backup is off. Which providers there are, and whether each
-is on, is [`gateway providers`](#providers).
+Use `auto` to remove it. `fallback` takes an own provider, such as `openai` or `bedrock-role`,
+and `pin --provider` takes one too, or `cayu` or `auto`; Cayu Cloud refuses a provider it doesn't
+serve (`unsupported_request`), so a provider it adds needs no new CLI. An own provider's
+`fallback` switch defaults to `on`. Turning it off prevents automatic paid Cayu backup for
+that provider's enabled models, even after quota exhaustion. Another own provider may still
+serve them. A pin to Cayu allows Cayu billing even when automatic backup is off. Which
+providers there are, and whether each is on, is [`gateway providers`](#providers).
 
 `list`, `use` and `reset` read and choose the models an Agent names in its code; see
 [Model slots](#model-slots).

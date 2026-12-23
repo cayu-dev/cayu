@@ -107,8 +107,10 @@ _AGENTS = "/v1/gateway/agents"
 #: The periods an admin caps or budgets; a key's `lifetime` cap is set once (`limits set
 #: --lifetime-cap`) and never changed or removed by an edit.
 PERIODS = ("daily", "weekly", "monthly")
-#: The kinds of the Organization's own provider accounts that paid Cayu backup applies to.
-OWN_PROVIDER_KINDS = ("openai", "bedrock-role")
+# A provider as `fallback` and `pin` name it; Cloud judges which ones it serves.
+_PROVIDER = re.compile(r"[a-z0-9][a-z0-9-]*")
+# How the Gateway starts a reason of its own in a refusal's message.
+_REFUSED = "Refused: "
 _LIFETIME = "lifetime"
 # A key's lifetime cap, set as Cloud issues the key (and named in its answer, by some releases).
 _LIFETIME_LIMIT = "lifetime_limit_nano_usd"
@@ -434,7 +436,9 @@ def _add_models_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser
             "Run cayu cloud gateway models providers to check the resulting order."
         ),
     )
-    fallback.add_argument("provider", choices=OWN_PROVIDER_KINDS)
+    fallback.add_argument(
+        "provider", type=own_provider_id, help="An own provider, such as openai or bedrock-role."
+    )
     fallback.add_argument("setting", choices=["on", "off"])
     _add_json_argument(fallback)
     pin = actions.add_parser(
@@ -447,7 +451,12 @@ def _add_models_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser
     )
     pin.add_argument("--application", required=True)
     pin.add_argument("--model", required=True)
-    pin.add_argument("--provider", choices=(*OWN_PROVIDER_KINDS, "cayu", "auto"), required=True)
+    pin.add_argument(
+        "--provider",
+        type=provider_id,
+        required=True,
+        help="cayu, auto, or an own provider such as openai or bedrock-role.",
+    )
     _add_json_argument(pin)
     show = actions.add_parser(
         "show",
@@ -705,6 +714,22 @@ def _add_json_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--json", action="store_true", help="Print the JSON envelope instead of text."
     )
+
+
+def provider_id(value: str) -> str:
+    """A provider's id (``openai``, ``cayu``), which Cloud checks it serves."""
+
+    if _PROVIDER.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError("must be a provider id such as openai or bedrock-role")
+    return value
+
+
+def own_provider_id(value: str) -> str:
+    """An own provider's id, for `fallback`: Cayu and `auto` have no backup switch."""
+
+    if provider_id(value) in ("cayu", "auto"):
+        raise argparse.ArgumentTypeError(f"{value} has no backup switch; name an own provider.")
+    return value
 
 
 def expiry(value: str) -> str:
@@ -1448,6 +1473,7 @@ def _providers(arguments: argparse.Namespace, client: CloudApiClient, agent: str
 
 def render_providers(outcome: Mapping[str, Any]) -> str:
     labels = {
+        "anthropic": "Anthropic",
         "bedrock-role": "Bedrock",
         "cayu": "Cayu",
         "openai": "OpenAI",
@@ -1485,7 +1511,18 @@ def _provider_setting(
     else:
         operation = "set-fallback"
         payload.update(provider=provider, fallback_to_cayu=arguments.setting == "on")
-    saved = client.request("POST", f"/v1/gateway/policies/{operation}", payload=payload)
+    try:
+        saved = client.request("POST", f"/v1/gateway/policies/{operation}", payload=payload)
+    except CloudApiError as exc:
+        # A refusal with Cloud's own reason already says what to fix.
+        if not _unsupported(exc) or payload["provider"] is None or _REFUSED in str(exc):
+            raise
+        # Cloud's own code and message stay; this says which part it refused.
+        raise _with_message(
+            exc,
+            f"{exc} Cayu Cloud refused provider {provider}, and nothing was changed: it may not "
+            "serve that provider, or provider edits or fallback may be off on this install.",
+        ) from None
     confirmed = client.request("POST", read, payload={})
     # A revision alone cannot confirm a spending control. Cloud omits an
     # enabled fallback flag and the empty pin list from its wire format.

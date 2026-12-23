@@ -3977,3 +3977,128 @@ def test_provider_settings_preserve_the_other_controls_and_verify_the_write(
     else:
         assert code == 0, output
         assert output["result"] == new
+
+
+_PROVIDERS_READ = "/v1/gateway/policies/providers"
+_PIN = ["pin", "--application", "my-agent", "--model", "example/model", "--provider"]
+_PIN_ANTHROPIC = [*_PIN, "anthropic"]
+
+
+@pytest.mark.parametrize("command", [["fallback", "anthropic", "off"], _PIN_ANTHROPIC])
+def test_provider_settings_send_a_provider_this_cli_does_not_list(
+    cloud, capsys: pytest.CaptureFixture[str], command: list[str]
+) -> None:
+    pinning = command[0] == "pin"
+    old = {"revision": 3, "rules": [], "pins": []}
+    if pinning:
+        choice = {"agent_id": "my-agent", "model": "example/model", "provider": "anthropic"}
+        new = {**old, "revision": 4, "pins": [choice]}
+    else:
+        choice = {"provider": "anthropic", "fallback_to_cayu": False}
+        new = {**old, "revision": 4, "rules": [choice]}
+    reads = iter([old, new])
+    fake = cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", _PROVIDERS_READ): lambda _: httpx.Response(200, json=next(reads)),
+            ("POST", f"/v1/gateway/policies/set-{command[0]}"): httpx.Response(200, json=new),
+        }
+    )
+
+    code, output = _run(["models", *command, "--json"], capsys)
+
+    assert code == 0, output
+    sent = next(r for r in fake.requests if r.url.path.endswith(f"/set-{command[0]}"))
+    assert _body(sent) == {"expected_revision": 3, **choice}
+
+
+@pytest.mark.parametrize("command", [["fallback", "anthropic", "on"], _PIN_ANTHROPIC])
+def test_clouds_refusal_of_a_provider_keeps_its_code_and_names_the_provider(
+    cloud, capsys: pytest.CaptureFixture[str], command: list[str]
+) -> None:
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", _PROVIDERS_READ): httpx.Response(
+                200, json={"revision": 3, "rules": [], "pins": []}
+            ),
+            ("POST", f"/v1/gateway/policies/set-{command[0]}"): _refusal(
+                400, "unsupported_request", "The request is not supported by this route."
+            ),
+        }
+    )
+
+    code, output = _run(["models", *command, "--json"], capsys)
+
+    assert code == 2
+    assert output["error"]["code"] == "unsupported_request"
+    message = output["error"]["message"]
+    assert "not supported by this route" in message
+    assert "refused provider anthropic, and nothing was changed" in message
+
+
+@pytest.mark.parametrize("provider", ["", "OpenAI", "-openai", "open_ai", "openai "])
+def test_provider_settings_refuse_a_malformed_provider_before_asking_cloud(
+    cloud, capsys: pytest.CaptureFixture[str], provider: str
+) -> None:
+    fake = cloud({})
+
+    for command in (
+        ["fallback", provider, "on"],
+        ["pin", "--application", "my-agent", "--model", "m", "--provider", provider],
+    ):
+        code, output = _run(["models", *command, "--json"], capsys)
+        assert (code, output["error"]["category"]) == (2, "invalid_input")
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    ("provider", "status", "code", "message"),
+    [
+        (
+            "openai",
+            400,
+            "unsupported_request",
+            "The request is not supported by this route. Refused: Choose a model listed for "
+            "that provider in the Gateway catalog.",
+        ),
+        ("auto", 400, "unsupported_request", "The request is not supported by this route."),
+        ("openai", 409, "outcome_unknown", "Read the providers before trying again."),
+        ("openai", 403, "forbidden", "Forbidden."),
+    ],
+    ids=["reasoned", "auto", "conflict", "forbidden"],
+)
+def test_a_pin_refusal_cloud_explains_or_that_names_no_provider_keeps_its_message(
+    cloud, capsys: pytest.CaptureFixture[str], provider: str, status: int, code: str, message: str
+) -> None:
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", _PROVIDERS_READ): httpx.Response(
+                200, json={"revision": 3, "rules": [], "pins": []}
+            ),
+            ("POST", "/v1/gateway/policies/set-pin"): _refusal(status, code, message),
+        }
+    )
+
+    exit_code, output = _run(["models", *_PIN, provider, "--json"], capsys)
+
+    assert exit_code == 2
+    assert output["error"]["code"] == code
+    assert "refused provider" not in output["error"]["message"]
+    if code != "forbidden":
+        # The CLI words a bare `forbidden` itself; every other message is Cloud's own.
+        assert output["error"]["message"].endswith(message)
+
+
+@pytest.mark.parametrize("provider", ["cayu", "auto"])
+def test_fallback_refuses_a_provider_with_no_backup_switch_before_asking_cloud(
+    cloud, capsys: pytest.CaptureFixture[str], provider: str
+) -> None:
+    fake = cloud({})
+
+    code, output = _run(["models", "fallback", provider, "off", "--json"], capsys)
+
+    assert (code, output["error"]["category"]) == (2, "invalid_input")
+    assert f"{provider} has no backup switch" in output["error"]["message"]
+    assert fake.requests == []
