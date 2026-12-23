@@ -65,6 +65,7 @@ from cayu._application_workflow_entrances import WorkflowEntrances
 from cayu._event_schema import private_event_linkage_value
 from cayu._policy_prices import PolicyPrices
 from cayu._store_notices import resolve_notice_store
+from cayu._store_task_progress import resolve_task_progress_store
 from cayu._store_task_steps import resolve_task_step_store
 from cayu._task_wait import collect_failures, combine_drain_results, wait_until_idle
 from cayu._validation import (
@@ -1127,12 +1128,10 @@ class CayuApp(
             raise ValueError(
                 "A trusted budget binding receiver is required when common-root binding is enabled."
             )
-        if task_progress_store is not None and not isinstance(
-            task_progress_store, TaskProgressStore
-        ):
-            raise TypeError("task_progress_store must be a TaskProgressStore.")
-        # Without its own, an app on a task store from ``open_application_stores``
-        # keeps saved steps in the store built beside it (``cayu._store_task_steps``).
+        # Without its own, an app on a task store from ``open_application_stores`` keeps
+        # progress and saved steps in the stores built beside it (``cayu._store_task_progress``,
+        # ``cayu._store_task_steps``).
+        task_progress_store = resolve_task_progress_store(task_progress_store, task_store)
         task_step_store = resolve_task_step_store(task_step_store, task_store)
         if notice_store is not None and not isinstance(notice_store, NoticeStore):
             raise TypeError("notice_store must be a NoticeStore.")
@@ -6549,7 +6548,11 @@ class CayuApp(
 
     @property
     def task_progress_store(self) -> TaskProgressStore | None:
-        """Where the app's tasks report progress (``cayu.tasks.progress``), or ``None``."""
+        """Where the app's tasks report progress (``cayu.tasks.progress``), or ``None``.
+
+        An app on the stores of ``open_application_stores(..., task_progress=True)`` has
+        the one built beside its task store.
+        """
 
         return self._task_progress_store
 

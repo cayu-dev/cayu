@@ -726,7 +726,9 @@ for another backend. Nothing in the worker requires a progress store, and the
 store doesn't check who runs the task.
 
 Give the store to the app to read progress everywhere else:
-`CayuApp(task_store=..., task_progress_store=progress)`. Code running inside a
+`CayuApp(task_store=..., task_progress_store=progress)`. An app on
+`open_application_stores(..., task_progress=True)` has one already, in the same database
+and on the same connection pool. Code running inside a
 task's handler, a tool its agent calls included, can then report without the
 task: `await report_task_progress(app, done=1, counts={"approved": 1})` (from
 `cayu.tasks.progress`; `total=` sets the total first) reports for the task whose

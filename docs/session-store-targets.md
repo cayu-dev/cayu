@@ -107,6 +107,11 @@ task store, not the session store, because steps are keyed by task id. Pass
 `CayuApp(task_step_store=...)` to use another store, or
 `open_application_stores(..., task_steps=False)` to build none.
 
+`open_application_stores(..., task_progress=True)` adds a task progress store the same
+way (`ApplicationStores.task_progress_store`), so a handler of a `CayuApp` built on that
+task store can call `report_task_progress(app, done=1)`
+([task progress](triggering-runs.md#report-progress)).
+
 `ApplicationStores.knowledge_store_for(scope)` builds another knowledge store
 bound to `scope` in the same database, for an application that keeps several
 knowledge namespaces with their own access scopes: a `SQLiteKnowledgeStore` in
