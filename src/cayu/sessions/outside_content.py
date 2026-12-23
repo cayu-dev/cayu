@@ -239,9 +239,10 @@ async def takes_outside_content(
     """Whether the session is in this application's store and would read what it is given.
 
     False for a session that isn't there, whose agent this application doesn't register, whose
-    work is bound to a contract, that was closed for good, that the application's ``SessionMessageAccessPolicy`` keeps from
-    ``context``, or that was interrupted and waits for nothing: that one keeps content until
-    somebody resumes it."""
+    work is bound to a contract, that was closed for good, or that the application's
+    ``SessionMessageAccessPolicy`` keeps from ``context``. So it is for a collaboration
+    participant's session, which only an administrator's own resume continues, and for one that
+    was interrupted and waits for nothing: that one keeps content until somebody resumes it."""
 
     from cayu.runtime._task_execution_admission import require_ordinary_session_execution
     from cayu.tasks.contracts import TaskCompletionDecisionRequired
@@ -269,6 +270,11 @@ async def takes_outside_content(
             redactor=app._secret_redactor,
         )
     except TaskCompletionDecisionRequired:
+        return False
+    try:
+        # As ``deliver_outside_content`` resumes it, with no administrator's access of its own.
+        await app._require_participant_execution(session, None)
+    except PermissionError:
         return False
     if not await app._session_message_coordinator.may_enqueue(session_id, context):
         return False

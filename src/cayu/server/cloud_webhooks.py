@@ -29,12 +29,15 @@ attempt limit) and drops it after any other 4xx. The route answers:
 - ``413`` for a body over 5 MiB, the most Cloud keeps for an Agent;
 - ``422`` for a delivery that can't become a task (the task refuses its input), which
   Cloud drops for the same reason;
+- ``404`` too for a delivery its handler's ``check`` or ``confirm`` refuses (``refused``), and
+  ``503`` when one of them fails, such as for a service that can't be reached just now;
 - ``503`` while Cloud's keys can't be fetched, for a key the Agent hasn't fetched yet (Cloud
   signs with a new key as soon as it publishes it), and for a token Cloud signed that is
   expired or not yet valid by the Agent's clock: Cloud signs a fresh token for each send, so
   it sends the delivery again.
 
-No task is created for any answer but ``202``. Without the three variables the route isn't
+No task is created for any answer but ``202``, except that a delivery whose handler's ``confirm``
+step refuses or fails keeps the task it already has. Without the three variables the route isn't
 served (one warning says so), so a local ``cayu serve`` still starts.
 """
 
@@ -49,7 +52,8 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Literal, Self
 
@@ -73,6 +77,7 @@ from cayu.server.oidc import (
     _unverified_header,
 )
 from cayu.sessions.invocation import TaskExecutionSource
+from cayu.tasks._own_tasks import probe_as_receiver
 from cayu.tasks.creation import TaskCreate, task_create_with_execution_source
 from cayu.webhooks import webhook_task_id
 
@@ -94,6 +99,8 @@ __all__ = [
     "WEBHOOK_DELIVERY_JWKS_URL_VARIABLE",
     "CloudDeliveryVerifier",
     "CloudWebhookDelivery",
+    "DeliveryRefused",
+    "DeliveryStep",
 ]
 
 #: Where Cloud sends deliveries; the route dispatches on the token, never on the path.
@@ -351,13 +358,22 @@ class _TaskFunctionError(Exception):
     """The application's task function raised on a delivery."""
 
 
+class DeliveryRefused(Exception):
+    """Raised by a ``check`` or ``confirm`` step: this Agent won't take the delivery, however often
+    it is sent. Its text is logged, so it says nothing the sender wrote."""
+
+
 _TaskSpec = TaskCreate | Callable[[CloudWebhookDelivery], TaskCreate]
+#: What a handler does with a delivery before the receiver answers it.
+DeliveryStep = Callable[[CloudWebhookDelivery], Awaitable[None]]
 
 
 @dataclass(frozen=True)
 class _Subscription:
     task: _TaskSpec
     events: frozenset[str] = frozenset()
+    check: DeliveryStep | None = None
+    confirm: DeliveryStep | None = None
 
 
 class CloudWebhookReceiver:
@@ -375,6 +391,7 @@ class CloudWebhookReceiver:
         self._task_store = app.task_store
         self.endpoints: dict[str, _Subscription] = {}
         self.slots: dict[str, list[_Subscription]] = {}
+        self.defaults: dict[str, list[_Subscription]] = {}
         self.mounted = False
         self._warned: dict[str, float] = {}
         self.max_body_bytes = DEFAULT_MAX_BODY_BYTES
@@ -385,7 +402,16 @@ class CloudWebhookReceiver:
             raise ValueError(f"The webhook endpoint {name} already has a handler.")
         self.endpoints[name] = _Subscription(_task(task))
 
-    def add_connection_event(self, slot: str, *, events: Iterable[str], task: _TaskSpec) -> None:
+    def add_connection_event(
+        self,
+        slot: str,
+        *,
+        events: Iterable[str],
+        task: _TaskSpec,
+        check: DeliveryStep | None = None,
+        confirm: DeliveryStep | None = None,
+        default: bool = False,
+    ) -> None:
         slot = _name(slot, CONNECTION_SLOT_PATTERN, "A connection slot is 1-63")
         if isinstance(events, str):
             raise TypeError("`events` is a collection of event names, not one string.")
@@ -398,21 +424,31 @@ class CloudWebhookReceiver:
                     f"{event!r} isn't an event name: an event such as 'app_mention', or an "
                     "event and action such as 'pull_request.opened'."
                 )
-        existing = self.slots.get(slot, [])
+        kept = self.defaults if default else self.slots
+        existing = kept.get(slot, [])
         taken = _events(existing)
-        if len(taken | named) > MAX_SLOT_EVENTS:
-            raise ValueError(f"A connection slot takes at most {MAX_SLOT_EVENTS} events.")
         for event in sorted(named):
             if any(_overlaps(event, other) for other in taken):
                 raise ValueError(f"Slot {slot}'s event {event} already has a handler.")
             if any(_overlaps(event, other) for other in named - {event}):
                 raise ValueError(f"Slot {slot}'s events {sorted(named)} overlap.")
-        self.slots[slot] = [*existing, _Subscription(_task(task), named)]
+        added = _Subscription(_task(task), named, check=_step(check), confirm=_step(confirm))
+        other = (self.slots if default else self.defaults).get(slot, [])
+        # Counted as the slot will declare them, the default handlers' events included.
+        if len(_declared([*existing, added, *other])) > MAX_SLOT_EVENTS:
+            raise ValueError(f"A connection slot takes at most {MAX_SLOT_EVENTS} events.")
+        kept[slot] = [*existing, added]
 
     def events_by_slot(self) -> dict[str, tuple[str, ...]]:
         """Each subscribed slot's events, which its declaration carries for Cloud's routing."""
 
-        return {slot: tuple(sorted(_events(items))) for slot, items in self.slots.items()}
+        slots = {slot: self.slot_handlers(slot) for slot in {*self.slots, *self.defaults}}
+        return {slot: _declared(items) for slot, items in sorted(slots.items())}
+
+    def slot_handlers(self, slot: str) -> list[_Subscription]:
+        """The slot's handlers, then its default ones: the first that takes an event has it."""
+
+        return [*self.slots.get(slot, ()), *self.defaults.get(slot, ())]
 
     def describe(self) -> str:
         """The subscriptions, for ``cayu serve``'s startup line."""
@@ -421,8 +457,8 @@ class CloudWebhookReceiver:
             [
                 *(f"endpoint {name}" for name in sorted(self.endpoints)),
                 *(
-                    f"slot {slot} ({', '.join(sorted(_events(subscriptions)))})"
-                    for slot, subscriptions in sorted(self.slots.items())
+                    f"slot {slot} ({', '.join(events)})"
+                    for slot, events in self.events_by_slot().items()
                 ),
             ]
         )
@@ -437,7 +473,7 @@ class CloudWebhookReceiver:
             return [] if found is None else [found]
         if kind == "connector":
             slot = claims.get("slot")
-            return list(self.slots.get(slot, ())) if type(slot) is str else []
+            return self.slot_handlers(slot) if type(slot) is str else []
         # A kind a later Cloud adds is one this Agent doesn't serve.
         return []
 
@@ -470,6 +506,8 @@ class CloudWebhookReceiver:
         existing = await self._task_store.load_task(task_id)
         if existing is not None:
             return existing, False
+        if subscription.check is not None:
+            await _run_step(subscription.check, delivery)
         if isinstance(subscription.task, TaskCreate):
             request = subscription.task.model_copy(
                 update={"task_id": task_id, "input": delivery.task_input()}
@@ -505,7 +543,8 @@ class CloudWebhookReceiver:
         no route: one warning says so, and None is returned.
         """
 
-        undeclared = sorted(set(self.slots) - self.app._connection_slot_names())
+        handled = {*self.slots, *self.defaults}
+        undeclared = sorted(handled - self.app._connection_slot_names())
         if undeclared:
             raise ValueError(
                 f"on_connection_event names the connection slot {undeclared[0]}, which the "
@@ -526,6 +565,13 @@ class CloudWebhookReceiver:
         self.mounted = True
         return self._router(verifier)
 
+    @asynccontextmanager
+    async def _started(self, _: object) -> AsyncIterator[None]:
+        """As the service starts, ask for the proof its handlers may need that a worker runs."""
+
+        await probe_as_receiver(self.app)
+        yield
+
     def _warn_unavailable(self, reason: str) -> None:
         """Say why deliveries are being sent back, at most once a minute per reason: a clock
         off by more than 30 seconds would otherwise make Cloud retry, then drop, every one
@@ -538,7 +584,7 @@ class CloudWebhookReceiver:
             logger.warning("Asking Cayu Cloud to send a webhook delivery again: %s.", reason)
 
     def _router(self, verifier: CloudDeliveryVerifier) -> APIRouter:
-        router = APIRouter()
+        router = APIRouter(lifespan=self._started)
 
         @router.post(CLOUD_WEBHOOK_PATH + "/{path:path}", include_in_schema=False)
         async def receive_cloud_webhook(path: str, request: Request) -> JSONResponse:
@@ -572,26 +618,63 @@ class CloudWebhookReceiver:
                 delivery = CloudWebhookDelivery.from_claims(claims, headers, body)
             except (OidcTokenError, ValueError):
                 return _unauthenticated()
-            # A connection's event is named only in the body, so it is matched once the body
-            # is the one Cloud vouched for.
-            subscription = self._matching(subscriptions, delivery)
-            if subscription is None:
-                return _not_subscribed()
-            try:
-                task, created = await self.accept(subscription, delivery)
-            except (ValueError, TypeError, NotImplementedError, _TaskFunctionError) as exc:
-                cause = exc.__cause__ if isinstance(exc, _TaskFunctionError) else exc
-                # Sending it again can't change the answer, and Cloud would hold the Agent's
-                # later deliveries behind it.
-                logger.warning(
-                    "Cayu Cloud webhook delivery %s can't become a task: %s",
-                    delivery.delivery_id,
-                    type(cause).__name__,
-                )
-                return JSONResponse({"code": "task_refused"}, status_code=422)
-            return JSONResponse({"task_id": task.id, "duplicate": not created}, status_code=202)
+            return await self.answer(subscriptions, delivery)
 
         return router
+
+    async def answer(
+        self, subscriptions: list[_Subscription], delivery: CloudWebhookDelivery
+    ) -> JSONResponse:
+        """Take a delivery whose token was checked: its handler's steps, its task, the answer."""
+
+        # A connection's event is named only in the body, so it is matched once the body
+        # is the one Cloud vouched for.
+        subscription = self._matching(subscriptions, delivery)
+        if subscription is None:
+            return _not_subscribed()
+        try:
+            task, created = await self.accept(subscription, delivery)
+            if subscription.confirm is not None:
+                # On every send, since the answer to an earlier one may have been lost.
+                await _run_step(subscription.confirm, delivery)
+        except DeliveryRefused as exc:
+            logger.warning(
+                "Cayu Cloud webhook delivery %s is refused: %s", delivery.delivery_id, exc
+            )
+            return JSONResponse({"code": "refused"}, status_code=404)
+        except _StepFailed as exc:
+            self._warn_unavailable(f"a handler's step failed ({type(exc.__cause__).__name__})")
+            return JSONResponse({"code": "unavailable"}, status_code=503)
+        except (ValueError, TypeError, NotImplementedError, _TaskFunctionError) as exc:
+            cause = exc.__cause__ if isinstance(exc, _TaskFunctionError) else exc
+            # Sending it again can't change the answer, and Cloud would hold the Agent's
+            # later deliveries behind it.
+            logger.warning(
+                "Cayu Cloud webhook delivery %s can't become a task: %s",
+                delivery.delivery_id,
+                type(cause).__name__,
+            )
+            return JSONResponse({"code": "task_refused"}, status_code=422)
+        return JSONResponse({"task_id": task.id, "duplicate": not created}, status_code=202)
+
+
+class _StepFailed(Exception):
+    """A handler's step raised something other than a refusal, which may pass."""
+
+
+async def _run_step(step: DeliveryStep, delivery: CloudWebhookDelivery) -> None:
+    try:
+        await step(delivery)
+    except DeliveryRefused:
+        raise
+    except Exception as exc:
+        raise _StepFailed from exc
+
+
+def _step(step: DeliveryStep | None) -> DeliveryStep | None:
+    if step is not None and not callable(step):
+        raise TypeError("A delivery's `check` or `confirm` is an async function of the delivery.")
+    return step
 
 
 def _check_lifetime(claims: Mapping[str, Any]) -> None:
@@ -650,6 +733,19 @@ def _events(subscriptions: Iterable[_Subscription]) -> set[str]:
 
 def _overlaps(first: str, second: str) -> bool:
     return event_matches(first, second) or event_matches(second, first)
+
+
+def _declared(subscriptions: Iterable[_Subscription]) -> tuple[str, ...]:
+    """The events the handlers take together, without one that a broader name covers."""
+
+    names = _events(subscriptions)
+    return tuple(
+        sorted(
+            name
+            for name in names
+            if not any(other != name and event_matches(other, name) for other in names)
+        )
+    )
 
 
 def _connection_event(sender: str, headers: Mapping[str, str], body: bytes) -> str | None:

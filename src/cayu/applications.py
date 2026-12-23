@@ -881,7 +881,11 @@ if TYPE_CHECKING:
         SessionSteeringReceipt,
         StopAfterCurrentToolRoundRequest,
     )
-    from cayu.server.cloud_webhooks import CloudWebhookDelivery, CloudWebhookReceiver
+    from cayu.server.cloud_webhooks import (
+        CloudWebhookDelivery,
+        CloudWebhookReceiver,
+        DeliveryStep,
+    )
     from cayu.sessions._participant_discovery import (
         ParticipantSessionCursor,
         ParticipantSessionReference,
@@ -1348,6 +1352,8 @@ class CayuApp(
         self._notice_store = notice_store
         # Set when an agent registers a wake tool; task workers then reconcile wakes.
         self._uses_session_wakes = False
+        self._running_task_queries: list[TaskQuery | None] = []
+        self._own_tasks_proven: set[str] = set()
         # And when one may wake a call early (``may_wake_early``): its notices and sweep.
         self._early_wakes: Any = None
         self._external_wait_hosting: ExternalWaitHosting | None = None
@@ -6220,6 +6226,9 @@ class CayuApp(
         *,
         events: Iterable[str],
         task: TaskCreate | Callable[[CloudWebhookDelivery], TaskCreate],
+        check: DeliveryStep | None = None,
+        confirm: DeliveryStep | None = None,
+        default: bool = False,
     ) -> None:
         """Make each of ``events`` Cayu Cloud sends through connection slot ``slot`` one task.
 
@@ -6228,9 +6237,17 @@ class CayuApp(
         The slot must be declared (``require_connection`` or an agent's connector tools) by
         the time the service is built. ``task`` and the route are as
         :meth:`on_webhook_endpoint`'s; one slot may send different events to different tasks.
+
+        ``check`` and ``confirm`` are async functions of the delivery, run before the receiver
+        answers. ``check`` runs before there is a task, and ``confirm`` on every send of the
+        delivery once its task is kept. Either raises ``DeliveryRefused`` for an answer Cloud
+        drops the delivery on; after any other exception Cloud sends it again. With ``default``
+        the handler takes only those events no handler without it takes, whichever came first.
         """
 
-        self._cloud_webhooks().add_connection_event(slot, events=events, task=task)
+        self._cloud_webhooks().add_connection_event(
+            slot, events=events, task=task, check=check, confirm=confirm, default=default
+        )
 
     def _cloud_webhooks(self) -> CloudWebhookReceiver:
         from cayu.server.cloud_webhooks import CloudWebhookReceiver

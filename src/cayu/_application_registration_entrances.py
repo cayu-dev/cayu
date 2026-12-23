@@ -115,7 +115,8 @@ class RegistrationEntrances:
             knowledge_scope=knowledge_scope,
         )
         self._add_managed_settings(declared)
-        self._add_agent_slots(registered.name, setting_slot, kits)
+        registered_tools = [*(tools or ()), *(proposal_tools or ())]
+        self._add_agent_slots(registered.name, setting_slot, kits, registered_tools)
         return registered
 
     def enroll_fork_controller(

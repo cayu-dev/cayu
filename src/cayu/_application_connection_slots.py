@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
     from cayu.applications import CayuApp
     from cayu.connections import ModelSlot
+    from cayu.tasks.worker import TaskHandler
     from cayu.tools.base import Tool
 
 
@@ -34,6 +35,8 @@ class ConnectionSlotEntrances:
     # The application's own declarations (require_connection), and those its agents' tools make.
     _connection_slot_declarations: Mapping[str, ConnectionSlot] = MappingProxyType({})
     _toolkit_connection_slots: Mapping[str, ConnectionSlot] = MappingProxyType({})
+    # Handlers of the task types the library runs itself (cayu.tasks._own_tasks).
+    _own_task_handlers: Mapping[str, TaskHandler] = MappingProxyType({})
 
     def require_connection(
         self: CayuApp,
@@ -160,13 +163,18 @@ class ConnectionSlotEntrances:
         agent_name: str,
         model_slot: ModelSlot | None,
         toolkit: Mapping[str, ConnectionSlot],
+        tools: Iterable[Tool] | None = None,
     ) -> None:
         """Keep a registered agent's slots: the model slot its model_setting() declares, if any,
-        and the connection slots its tools declare."""
+        and the connection slots its tools declare. Then let each of its ``tools`` that wants to
+        set the application up for itself do so."""
 
         self._toolkit_connection_slots = toolkit
         if model_slot is not None:
             self._add_setting_model_slot(agent_name, model_slot)
+        for tool in tools or ():
+            if tool.on_registered is not None:
+                tool.on_registered(self)
 
 
 def _with_events(slot: ConnectionSlot, events: tuple[str, ...]) -> ConnectionSlot:

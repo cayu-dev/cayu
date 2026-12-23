@@ -9,6 +9,9 @@ from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
+from tests.core.test_participant_continuation_boundaries import activate
+from tests.core.test_participant_identity import CONTEXT, create, registration
+from tests.core.test_participant_identity import app as participant_app
 from tests.core.test_session_message_lifecycle_stores import (
     _close_store,
     _open_store,
@@ -22,6 +25,7 @@ from cayu import AgentSpec, CayuApp, Message, RunRequest
 from cayu.approvals import ResolutionActor, ResolutionActorSource
 from cayu.approvals.tools import ToolApprovalDecision, ToolApprovalRequest
 from cayu.approvals.user_input import UserInputResponse
+from cayu.collaboration.memory import InMemoryCollaborationStore
 from cayu.deadlines import (
     ExecutionDeadline,
     ExecutionDeadlineExceeded,
@@ -734,6 +738,27 @@ def test_an_access_policy_decides_for_whom_it_is_added() -> None:
         owner = SessionMessageAccessContext(subject="owner")
         assert await takes_outside_content(app, SID, context=owner)
         assert (await deliver_outside_content(app, _content(), context=owner)).status is DELIVERED
+
+    asyncio.run(scenario())
+
+
+def test_a_participants_session_is_not_said_to_take_it() -> None:
+    async def scenario() -> None:
+        store, model = InMemorySessionStore(), Model("First.")
+        app = participant_app(InMemoryCollaborationStore(), registration(), session_store=store)
+        app.register_provider(model, default=True)
+        app.register_agent(AgentSpec(name="reviewer", model="m"))
+        _, created = await create(app, await app.initialize_collaboration())
+        participant = created.participants[0].reference
+        session, execution = await activate(app, participant)
+        async for _event in app.execute_participant_session(
+            execution, participant=participant, context=CONTEXT
+        ):
+            pass
+        stored = await store.load(session.id)
+        assert stored is not None and stored.status is SessionStatus.COMPLETED
+        # Only an administrator's own resume continues it, which a delivery isn't.
+        assert not await takes_outside_content(app, session.id)
 
     asyncio.run(scenario())
 

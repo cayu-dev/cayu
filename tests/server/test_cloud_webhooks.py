@@ -22,9 +22,15 @@ from fastapi.testclient import TestClient
 from jwt.algorithms import ECAlgorithm
 
 from cayu import CayuApp
-from cayu.server.cloud_webhooks import CloudDeliveryVerifier, CloudWebhookDelivery
+from cayu.releases import ReleaseIdentity
+from cayu.server.cloud_webhooks import (
+    CloudDeliveryVerifier,
+    CloudWebhookDelivery,
+    DeliveryRefused,
+)
 from cayu.server.oidc import OidcSigningKeys
 from cayu.sessions.memory import InMemorySessionStore
+from cayu.tasks._own_tasks import handle_task_type
 from cayu.tasks.creation import TaskCreate
 from cayu.tasks.memory import InMemoryTaskStore
 from cayu.tasks.queries import TaskQuery
@@ -488,6 +494,154 @@ def test_a_handler_for_mail_takes_every_email_event() -> None:
         delivery = CloudWebhookDelivery.from_claims(claims, {}, _mail(event))
         assert delivery.event == event
         assert receiver._matching(receiver.slots["email"], delivery) is not None
+
+
+EMAIL = {"kind": "connector", "connection": "mail_1", "slot": "email"}
+
+
+async def _deliver_mail(client: httpx.AsyncClient, event: str, jti: str) -> httpx.Response:
+    body = _mail(event)
+    headers = _headers(body, delivery=jti, source=EMAIL, sender="email")
+    return await client.post("/.cayu/webhooks/connections/email", content=body, headers=headers)
+
+
+def test_a_handlers_steps_run_before_and_after_its_task_is_kept() -> None:
+    async def scenario() -> None:
+        app = _app()
+        store = app.task_store
+        assert store is not None
+        app.require_connection("email", connectors=("agent-email",))
+        seen: list[tuple[str, int]] = []
+        failures: dict[str, Exception] = {}
+
+        def step(name: str) -> Any:
+            async def run(delivery: CloudWebhookDelivery) -> None:
+                assert delivery.event == "mail.new"
+                seen.append((name, len(await store.list_tasks(TaskQuery()))))
+                if name in failures:
+                    raise failures[name]
+
+            return run
+
+        app.on_connection_event(
+            "email",
+            events=["mail.new"],
+            task=TaskCreate(type="read-mail"),
+            check=step("check"),
+            confirm=step("confirm"),
+        )
+        async with _client(app) as client:
+
+            async def answer(jti: str) -> tuple[int, str | None]:
+                response = await _deliver_mail(client, "mail.new", jti)
+                return response.status_code, response.json().get("code")
+
+            # Refused, or failing for now, before there is a task: none is created.
+            failures["check"] = DeliveryRefused("no such session")
+            assert await answer("whd_1") == (404, "refused")
+            failures["check"] = ConnectionError("down")
+            assert await answer("whd_1") == (503, "unavailable")
+            assert seen == [("check", 0), ("check", 0)]
+            # A failure once the task is kept: the next send finds the task and only confirms.
+            del failures["check"]
+            failures["confirm"] = ConnectionError("down")
+            seen.clear()
+            assert await answer("whd_1") == (503, "unavailable")
+            failures.clear()
+            assert await answer("whd_1") == (202, None)
+            assert await answer("whd_1") == (202, None)
+            assert seen == [("check", 0), *[("confirm", 1)] * 3]
+            failures["confirm"] = DeliveryRefused("not for this Agent")
+            assert await answer("whd_1") == (404, "refused")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("default_first", [True, False])
+def test_a_default_handler_takes_what_the_applications_own_leave(default_first: bool) -> None:
+    async def scenario() -> None:
+        app = _app()
+        app.require_connection("email", connectors=("agent-email",))
+
+        def default() -> None:
+            events = ["mail.reply", "mail.bounced"]
+            app.on_connection_event("email", events=events, task=TaskCreate(type="d"), default=True)
+
+        if default_first:
+            default()
+        app.on_connection_event("email", events=["mail.reply"], task=TaskCreate(type="own"))
+        if not default_first:
+            default()
+        [slot] = app.connection_slots()
+        assert slot.events == ("mail.bounced", "mail.reply")
+        async with _client(app) as client:
+            for place, event in enumerate(slot.events):
+                assert (await _deliver_mail(client, event, f"whd_{place}")).status_code == 202
+        assert app.task_store is not None
+        tasks = await app.task_store.list_tasks(TaskQuery())
+        assert {task.input["event"]: task.type for task in tasks} == {
+            "mail.bounced": "d",
+            "mail.reply": "own",
+        }
+
+    asyncio.run(scenario())
+
+
+def test_a_broad_default_keeps_the_events_a_narrower_handler_leaves() -> None:
+    app = _app()
+    app.require_connection("email", connectors=("agent-email",))
+    app.on_connection_event("email", events=["mail"], task=TaskCreate(type="d"), default=True)
+    app.on_connection_event("email", events=["mail.reply"], task=TaskCreate(type="own"))
+    [slot] = app.connection_slots()
+    assert slot.events == ("mail",)
+    receiver = app._cloud_webhook_receiver
+    assert receiver is not None
+    claims = {**EMAIL, "jti": "j", "org": "o", "sender": "email", "received_at": "now"}
+    for event, kind in (("mail.reply", "own"), ("mail.new", "d")):
+        delivery = CloudWebhookDelivery.from_claims(claims, {}, _mail(event))
+        found = receiver._matching(receiver.slot_handlers("email"), delivery)
+        assert found is not None and isinstance(found.task, TaskCreate)
+        assert found.task.type == kind
+
+
+@pytest.mark.parametrize("default_first", [True, False])
+def test_a_slots_default_events_count_toward_its_limit(default_first: bool) -> None:
+    app = _app()
+    app.require_connection("code")
+
+    def add(count: int, *, default: bool) -> None:
+        events = [f"{'default' if default else 'own'}.e{number}" for number in range(count)]
+        app.on_connection_event("code", events=events, task=TaskCreate(type="t"), default=default)
+
+    add(20, default=default_first)
+    with pytest.raises(ValueError, match="at most 32 events"):
+        add(13, default=not default_first)
+    add(12, default=not default_first)
+    assert len(app.connection_slots()[0].events) == 32
+
+
+def test_the_service_asks_for_a_proof_of_a_worker_as_it_starts() -> None:
+    app = CayuApp(
+        session_store=InMemorySessionStore(),
+        task_store=InMemoryTaskStore(),
+        release_identity=ReleaseIdentity(id="r1"),
+        enable_logging=False,
+    )
+
+    async def handle(app: CayuApp, task: Any, worker_id: str) -> None:
+        raise AssertionError("A probe isn't an event.")
+
+    handle_task_type(app, "example.v1", handle)
+    app.on_webhook_endpoint("github-issues", task=TaskCreate(type="triage"))
+    receiver = app._cloud_webhook_receiver
+    assert receiver is not None
+    server = FastAPI()
+    server.include_router(receiver._router(_verifier()))
+    for _ in range(2):
+        with TestClient(server):
+            pass
+    [probe] = asyncio.run(_tasks(app))
+    assert (probe.type, probe.input) == ("example.v1", {"own_task_probe": True})
 
 
 def test_an_unsubscribed_delivery_is_refused_without_reading_its_body() -> None:

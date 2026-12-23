@@ -53,6 +53,7 @@ from cayu.tools.inference import (
 )
 
 if TYPE_CHECKING:
+    from cayu.applications import CayuApp
     from cayu.connections.slots import ConnectionSlot
     from cayu.runners.base import ExecCommand, ExecResult
     from cayu.runtime.tool_effects import ToolEffectReconciliationRegistration
@@ -1518,6 +1519,10 @@ class Tool(ABC):
     #: taint source protecting the agent's external-effect tools
     #: (``UNTRUSTED_SOURCE_UNTAINTED``). A declaration about the tool, not a policy decision.
     untrusted_content_source: bool = False
+    #: Called with the application once an agent is registered with the tool, so a connector
+    #: toolkit can add what its tool relies on, such as a default handler of its slot's events.
+    #: It may be called for several agents. None, the default, does nothing.
+    on_registered: Callable[[CayuApp], None] | None = None
 
     def __init__(self, spec: ToolSpec | None = None) -> None:
         if spec is not None:

@@ -6571,6 +6571,9 @@ a delivery that can't become a task; and `503`, so Cloud sends it again with a n
 Cloud's keys can't be fetched, for a key the Agent hasn't fetched yet, or for a token Cloud
 signed that is expired or not yet valid by the Agent's clock. No answer but `202` creates a
 task.
+A handler's own steps (`check` and `confirm`, below) add two answers: `404` when one refuses the
+delivery and `503` when one fails. A `confirm` runs once the task is kept, so after its `404` or
+`503` the task is there and runs.
 
 A template's task gets `input` with `delivery_id`, `organization`, `kind` (`endpoint` or
 `connector`), `endpoint` and `endpoint_name` or `connection`, `slot` and `event`, `sender`
@@ -6611,6 +6614,14 @@ def review_task(delivery: CloudWebhookDelivery) -> TaskCreate:
 
 app.on_connection_event("code", events=["pull_request.opened"], task=review_task)
 ```
+
+A task function can't wait for anything. A handler that has to look something up or tell another
+service before the delivery is answered gives `on_connection_event` async functions of the
+delivery: `check` runs before there is a task, so a refusal creates nothing, and `confirm` runs on
+every send once the task is kept. Raising `cayu.server.cloud_webhooks.DeliveryRefused` answers
+`404`, and Cloud drops the delivery. Any other exception answers `503`, and Cloud sends the
+delivery again, which finds the same task. With `default=True` a handler takes only those of its
+events that no other handler of the slot takes, whichever was added first.
 
 The Release declares each slot's events from its handlers (`events` in the slot's declaration,
 at most 32), so nothing else lists them. Cloud sends an event only to an Agent whose selected

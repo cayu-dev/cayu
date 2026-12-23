@@ -134,6 +134,7 @@ from cayu.tasks._execution_settlement import (
     has_task_execution_settlement_pending,
 )
 from cayu.tasks._group_maintenance import TaskGroupMaintenance
+from cayu.tasks._own_tasks import is_own_task, note_running_worker, probe_as_worker, run_own_task
 from cayu.tasks._process_stop import process_stop_event, process_stopping
 from cayu.tasks._schedule_wakeup import next_schedule_wake_at, observe_schedule_wakeup
 from cayu.tasks._task_run_settlement import (
@@ -876,6 +877,7 @@ async def run_task_worker(
             "cancellation reconciliation before it can claim work."
         )
     handler = await _with_session_wakes(app, task_store, handler)
+    await probe_as_worker(app, task_store, query)
     materialized_work_contract_queue_supported = (
         task_store.supports_verified_work_contracts
         or type(task_store).hold_claimed_work_contract_task
@@ -1681,6 +1683,7 @@ async def run_task_worker(
         session_lag=session_lag,
     )
     lag_monitor.start()
+    worker_ended = note_running_worker(app, task_store, query)
     try:
         if concurrency == 1:
             return await run_slot(owns_maintenance=True)
@@ -1728,6 +1731,7 @@ async def run_task_worker(
             raise ExceptionGroup("Task-worker slot failures", failures)
         return sum(slot.result() for slot in slots)
     finally:
+        worker_ended()
         lag_monitor.stop()
         if session_lag is not None:
             await session_lag.aclose()
@@ -1805,9 +1809,9 @@ async def _sweep_external_waits(
 async def _with_session_wakes(
     app: CayuApp, task_store: TaskStore, handler: TaskHandler
 ) -> TaskHandler:
-    """Run ``sleep_until`` wake tasks and hosted external-wait tasks here.
+    """Run ``sleep_until`` wake tasks, hosted external-wait tasks and the library's own types here.
 
-    No application handler has to know about either.
+    No application handler has to know about any of them.
     """
 
     from cayu.tasks.session_wakes import SESSION_WAKE_TASK_TYPE, _handle_session_wake_task
@@ -1820,6 +1824,8 @@ async def _with_session_wakes(
     async def handle(app: CayuApp, task: Task, worker_id: str):
         if task.type == SESSION_WAKE_TASK_TYPE:
             return await _handle_session_wake_task(app, task, worker_id)
+        if is_own_task(app, task):
+            return await run_own_task(app, task, worker_id)
         return await handler(app, task, worker_id)
 
     return handle
