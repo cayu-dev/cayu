@@ -84,10 +84,16 @@ class ConnectionResponse:
 #: the install no longer offers (``scope_not_offered``), a write that needs a host's decision
 #: first (``issue_review_required``) and a request that didn't arrive whole in time
 #: (``request_timed_out``).
+#: It refuses every call of a quarantined Agent (``agent_quarantined``) or a suspended
+#: Organization (``organization_suspended``) the same way. Agent email's own refusals
+#: (``mail_...``, ``recipient_suppressed``, ``send_key_reused``, ``senders_in_code``) each say
+#: that the refused call sent nothing, ``mail_unavailable`` and ``mail_rejected`` included; an
+#: earlier call with the same key may have.
 _REFUSED_BEFORE_SENDING = frozenset(
     {
         "agent_credential_invalid",
         "agent_not_found",
+        "agent_quarantined",
         "auth_failed",
         "body_invalid",
         "body_not_allowed",
@@ -107,15 +113,28 @@ _REFUSED_BEFORE_SENDING = frozenset(
         "host_not_allowed",
         "invalid_request",
         "issue_review_required",
+        "mail_daily_cap_reached",
+        "mail_invalid",
+        "mail_message_not_found",
+        "mail_not_declared",
+        "mail_off",
+        "mail_over_limit",
+        "mail_rejected",
+        "mail_sending_paused",
+        "mail_unavailable",
         "message_not_own",
         "method_not_allowed",
+        "organization_suspended",
         "path_invalid",
         "path_not_allowed",
         "query_not_allowed",
+        "recipient_suppressed",
         "request_too_large",
         "request_timed_out",
         "scope_not_allowed",
         "scope_not_offered",
+        "send_key_reused",
+        "senders_in_code",
         "slot_invalid",
         "token_url_unreachable",
         "too_many_calls",
@@ -130,15 +149,23 @@ _REFUSED_BEFORE_SENDING = frozenset(
 #: never for a connector package tool's run before it starts. A run makes several calls, so a
 #: write run refused with one of these may have carried out an earlier call, and so stays
 #: ambiguous (``cayu.connections._tools``) unless Cloud says whether one went out (``sent``).
+#: An Agent quarantined, or an Organization suspended, while a run is under way has the run's
+#: next call refused, so these two leave a run as ambiguous.
 _REFUSED_ONLY_FOR_A_CALL = frozenset(
     {
+        "agent_quarantined",
         "fact_not_declared",
         "fact_unavailable",
         "issue_review_required",
         "message_not_own",
+        "organization_suspended",
         "scope_not_offered",
     }
 )
+
+
+#: What a refusal's ``detail`` holds that ``ConnectionCallError`` has an attribute for.
+_REFUSAL_FIELDS = frozenset({"code", "message", "sent"})
 
 
 class ConnectionCallError(Exception):
@@ -156,6 +183,9 @@ class ConnectionCallError(Exception):
     the run's calls had gone to the connector (``True``) or none had (``False``); None where it
     didn't say (a call through the slot, or a host from before it said). When it said, that
     decides ``ambiguous`` whatever the code.
+
+    ``detail`` is what else the host's refusal held beside its code and message (a limit, the
+    field at fault), by name; empty when it held nothing.
     """
 
     def __init__(
@@ -166,12 +196,14 @@ class ConnectionCallError(Exception):
         status: int | None = None,
         retry_after: float | None = None,
         sent: bool | None = None,
+        detail: Mapping[str, Any] | None = None,
     ):
         super().__init__(message)
         self.code = code
         self.status = status
         self.retry_after = retry_after
         self.sent = sent
+        self.detail: dict[str, Any] = dict(detail or {})
 
     @property
     def ambiguous(self) -> bool:
@@ -306,16 +338,19 @@ def broker_answer(response: httpx.Response) -> dict[str, Any]:
 
     if not 200 <= response.status_code < 300:
         code = message = sent = None
+        more: dict[str, Any] = {}
         with contextlib.suppress(ValueError, AttributeError, TypeError):
             detail = response.json().get("detail")
             code, message = detail.get("code"), detail.get("message")
             sent = detail.get("sent")
+            more = {name: detail[name] for name in detail if name not in _REFUSAL_FIELDS}
         raise ConnectionCallError(
             message if isinstance(message, str) else f"The broker answered {response.status_code}.",
             code=code if isinstance(code, str) else None,
             status=response.status_code,
             retry_after=retry_after_seconds(response.headers.get("retry-after")),
             sent=sent if isinstance(sent, bool) else None,
+            detail=more,
         )
     try:
         answer = response.json()

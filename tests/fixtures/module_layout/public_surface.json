@@ -835,6 +835,20 @@
         "URL_ENVIRONMENT"
       ]
     },
+    "cayu.connectors.email": {
+      "defined_in": {
+        "cayu.connectors.email.client": [
+          "EmailAttachment",
+          "EmailClient",
+          "EmailContent",
+          "EmailError"
+        ]
+      },
+      "identities": {},
+      "present": [
+        "DEFAULT_SLOT"
+      ]
+    },
     "cayu.connectors.github": {
       "defined_in": {
         "cayu.connectors.github._errors": [

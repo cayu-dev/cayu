@@ -1061,7 +1061,10 @@ def test_each_asker_refusal_of_a_run_is_a_tool_error_with_clouds_reason(
     assert "ambiguous" not in result.structured
 
 
-@pytest.mark.parametrize("code", ["message_not_own", "scope_not_offered"])
+@pytest.mark.parametrize(
+    "code",
+    ["message_not_own", "scope_not_offered", "agent_quarantined", "organization_suspended"],
+)
 def test_a_write_run_refused_for_one_of_its_calls_may_have_taken_effect(
     cloud, in_cloud, code: str
 ) -> None:

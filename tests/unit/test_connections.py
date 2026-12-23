@@ -314,6 +314,21 @@ def test_a_local_slot_never_takes_the_applications_host_header() -> None:
         ("scope_not_offered", False),
         ("issue_review_required", False),
         ("request_timed_out", False),
+        ("agent_quarantined", False),
+        ("organization_suspended", False),
+        # Agent email's refusals: the refused call sent nothing.
+        ("mail_daily_cap_reached", False),
+        ("mail_invalid", False),
+        ("mail_message_not_found", False),
+        ("mail_not_declared", False),
+        ("mail_off", False),
+        ("mail_over_limit", False),
+        ("mail_rejected", False),
+        ("mail_sending_paused", False),
+        ("mail_unavailable", False),
+        ("recipient_suppressed", False),
+        ("send_key_reused", False),
+        ("senders_in_code", False),
         # May follow the connector's carrying it out.
         (None, True),
         # A filing's record that couldn't be confirmed, after the call may have gone out.
