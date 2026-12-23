@@ -1,7 +1,8 @@
 """Waiting for a person asked about a revision (``KnowledgeChecks(ask_wait=...)``).
 
 A review names a revision and its question's window end, sealed with a key derived from
-the application's alias keyring (or the registry's own), so the wait tool trusts the end
+the application's alias keyring, or its ``CAYU_HUMAN_REVIEW_KEY`` without one (else the
+registry's own, for one process), so the wait tool trusts the end
 without reading the flag: a model can't make one up or move it.
 """
 
@@ -36,7 +37,7 @@ _SEAL_CHARS = 32
 # Digits of a durable 64-bit integer (a revision; the window's end in microseconds).
 _INT_DIGITS = 19
 _BASE64 = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
-# The purpose the seal's key is derived for from the application's alias keyring.
+# The purpose the seal's key is derived for from the application's key.
 _KEY_PURPOSE = "knowledge review wait"
 #: Longest review: the entry id in unpadded base64, the revision and the window's end,
 #: the seal, 3 dots.
@@ -55,19 +56,26 @@ def later(at: datetime, by: timedelta) -> datetime:
         return _LATEST
 
 
-def bind_application(checks: Any, keyring: Any, clock: Callable[[], datetime] | None) -> None:
+def bind_application(
+    checks: Any,
+    keyring: Any,
+    clock: Callable[[], datetime] | None,
+    *,
+    review_key: bytes | None = None,
+) -> None:
     """Give ``checks`` (with ``ask_wait``) the app's seal key, from the keyring's active
-    key, and its clock (``None``: the wall clock), the one wakes are due by. Another
-    application's different keyring or clock is refused."""
+    key or else ``review_key`` (``CAYU_HUMAN_REVIEW_KEY``), and its clock (``None``: the
+    wall clock), the one wakes are due by. Another application's different key or clock
+    is refused."""
 
     if checks.ask_wait is None:
         return
-    if keyring is not None:
-        from cayu.approvals.review import derive_human_review_binding_key
+    from cayu.approvals.review import _application_binding_key
 
-        key = derive_human_review_binding_key(keyring, purpose=_KEY_PURPOSE)
+    key = _application_binding_key(keyring, review_key, purpose=_KEY_PURPOSE)
+    if key is not None:
         if checks._review_keyring and not hmac.compare_digest(checks._review_key, key):
-            raise ValueError("These KnowledgeChecks already seal with another app's keyring.")
+            raise ValueError("These KnowledgeChecks already seal with another app's key.")
         checks._review_key, checks._review_keyring = key, True
     if checks._clock is None:
         checks._clock = clock

@@ -426,7 +426,7 @@ def test_one_keyring_seals_alike_and_the_tool_must_use_the_apps_checks() -> None
             other._bind_application(_keyring(2), clock)
         with pytest.raises(ValueError):
             KnowledgeReviewWaitTool(other).plan_wake({"reviews": [review]}, now=clock.now)
-    with pytest.raises(ValueError, match="another app's keyring"):
+    with pytest.raises(ValueError, match="another app's key"):
         one._bind_application(_keyring(2), clock)
     with pytest.raises(ValueError, match="application's clock"):
         one._bind_application(None, None)

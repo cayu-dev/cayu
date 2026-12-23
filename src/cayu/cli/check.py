@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -522,6 +523,7 @@ def _key_findings(
     """Keys this run lacks: a lent memory evidence key, a review without a keyring or
     without a purpose apps can request it with."""
 
+    from cayu.approvals.review import HUMAN_REVIEW_KEY_ENV
     from cayu.cli._check_keys import (
         lent_memory_key_diagnostic,
         review_without_keyring_diagnostic,
@@ -536,7 +538,11 @@ def _key_findings(
     if app._public_authority_alias_codec is None and not app.human_review_configured:
         module, unreadable = tool_argument_review_check(root)
         if module is not None:
-            findings.append(review_without_keyring_diagnostic(module))
+            findings.append(
+                review_without_keyring_diagnostic(
+                    module, review_key_set=HUMAN_REVIEW_KEY_ENV in os.environ
+                )
+            )
         findings.extend(source_recursion_diagnostic(path) for path in unreadable)
     if app.human_review_configured and app.human_review_purpose is None:
         findings.append(review_without_purpose_diagnostic())

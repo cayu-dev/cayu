@@ -111,6 +111,20 @@ def test_check_says_a_review_has_no_keyring_in_this_run(
     assert finding["path"] == "workflows/review.py"
     assert "no_review_policy" in finding["message"]
     assert "cayu keys generate --env-file .env" in finding["hint"]
+    assert "cayu keys generate --review-key --env-file .env" in finding["hint"]
+    assert "CAYU_HUMAN_REVIEW_KEY, which Cayu Cloud sets" in finding["message"]
+
+    # With the review key already set, it says to build the policy with it instead.
+    monkeypatch.setenv("CAYU_HUMAN_REVIEW_KEY", "r" * 42 + "o")
+    (finding,) = [
+        item
+        for item in _check(capsys)["diagnostics"]
+        if item["code"] == "HUMAN_REVIEW_KEYRING_MISSING"
+    ]
+    assert finding["parameters"]["review_key_set"] is True
+    assert "build ToolArgumentReview when either key is set" in finding["hint"]
+    assert "--review-key" not in finding["hint"]
+    monkeypatch.delenv("CAYU_HUMAN_REVIEW_KEY")
 
     # With a keyring the app has one to derive the review key from: no finding.
     assert main(["keys", "generate", "--env-file", str(project / ".env")]) == 0

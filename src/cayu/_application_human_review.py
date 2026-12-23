@@ -38,10 +38,13 @@ class HumanReviewEntrances:
         self,
         policy: HumanReviewPolicy | None,
         alias_codec: PublicAuthorityAliasCodec | None,
+        review_key: bytes | None,
     ) -> None:
         if policy is not None:
             # A policy without its own key (ToolArgumentReview) derives one here.
-            policy._bind_application_keyring(None if alias_codec is None else alias_codec.keyring)
+            policy._bind_application_keyring(
+                None if alias_codec is None else alias_codec.keyring, review_key=review_key
+            )
         self._human_review_purpose = _human_review_dashboard_purpose(policy)
         self._human_review_configured = policy is not None
 

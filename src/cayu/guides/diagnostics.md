@@ -95,17 +95,24 @@ metadata, so only standard error says a key was lent.
 
 `HUMAN_REVIEW_KEYRING_MISSING` is informational: project source imports
 `ToolArgumentReview`, but this run has no public authority alias keyring and the
-loaded app has no human review policy (an app usually skips the policy when the
-keyring is missing, because `CayuApp` refuses a `ToolArgumentReview` without
-one). In such a run an approver sees each approval's title, tool name and any
-question, but none of its arguments: the inbox reports
+loaded app has no human review policy. `ToolArgumentReview` derives its binding
+key from the app's keyring or, without one, from `CAYU_HUMAN_REVIEW_KEY`, and
+`CayuApp` refuses it with neither, so an app often builds the policy only when
+it has a key. In such a run an approver sees each approval's title, tool name
+and any question, but none of its arguments: the inbox reports
 `arguments_unavailable_reason: no_review_policy`, and the approval is decided
-without a `review_reference`. With the keyring, the approver reads the listed
+without a `review_reference`. With a key, the approver reads the listed
 arguments in the protected review and decides with its reference, as a
-deployed Agent does (Cayu Cloud sets the keyring). To see the review locally,
-run `cayu keys generate --env-file .env` once and start the app with
-`uv run --env-file .env ...`. A database opened with a keyring keeps requiring
-it, so keep using the same keys.
+deployed Agent does: Cayu Cloud sets `CAYU_HUMAN_REVIEW_KEY` for it.
+
+To see the review locally, run `cayu keys generate --review-key --env-file .env`
+once and start the app with `uv run --env-file .env ...`. The value is the
+unpadded base64url encoding of at least 32 random bytes; a malformed or short
+one stops the app from building. It binds no database: a new key only makes
+open reviews stale, so the approver inspects again. If the app builds the policy
+only when it has a keyring, build it when either is set. A keyring from
+`cayu keys generate --env-file .env` also works and takes precedence, but a
+database opened with one keeps requiring it.
 
 ## human-review-purpose-missing
 

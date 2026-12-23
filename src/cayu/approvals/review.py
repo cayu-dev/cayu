@@ -7,10 +7,14 @@ Neither authentication nor a known-secret scan proves that private text is safe.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 import html
 import json
+import os
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -25,6 +29,14 @@ if TYPE_CHECKING:
     from cayu.runtime.public_authority import PublicAuthorityAliasKeyring
 
 _BINDING_KEY_CONTEXT = b"cayu:human-review-binding-key:v1\x00"
+_REVIEW_KEY_CONTEXT = b"cayu:human-review-key:v1\x00"
+
+#: The environment variable an app without an alias keyring takes its review key from:
+#: the unpadded base64url encoding of at least 32 private random bytes.
+HUMAN_REVIEW_KEY_ENV = "CAYU_HUMAN_REVIEW_KEY"
+_REVIEW_KEY_MIN_BYTES = 32
+_REVIEW_KEY_MAX_BYTES = 512
+_REVIEW_KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 
 # Per-field limits apply to the HTML-escaped display text; the aggregate applies
 # to the UTF-8 JSON of the selected fields before escaping.
@@ -193,7 +205,8 @@ class HumanReviewPolicy(ABC):
     change. ``binding_key`` must contain at least 32 private random bytes, be stable
     across workers/restarts, and never enter session storage. Losing it invalidates
     outstanding views; ``derive_human_review_binding_key`` derives one from the
-    app's public authority alias keyring. Projection must select only explicitly permitted fields.
+    app's public authority alias keyring, and an app without one derives it from
+    ``CAYU_HUMAN_REVIEW_KEY``. Projection must select only explicitly permitted fields.
     For dynamic/unknown secret scopes it must independently attest the selected
     output (e.g. validate against an application-owned vocabulary); redaction of
     currently known secrets is insufficient. Never attest arbitrary argument dumps.
@@ -241,8 +254,14 @@ class HumanReviewPolicy(ABC):
         """
         return None
 
-    def _bind_application_keyring(self, keyring: PublicAuthorityAliasKeyring | None) -> None:
-        """``CayuApp`` calls this once with its alias keyring, so a policy can derive its key."""
+    def _bind_application_keyring(
+        self,
+        keyring: PublicAuthorityAliasKeyring | None,
+        *,
+        review_key: bytes | None = None,
+    ) -> None:
+        """``CayuApp`` calls this once with its alias keyring and the ``CAYU_HUMAN_REVIEW_KEY``
+        it read, so a policy can derive its key (``_application_binding_key``)."""
         return None
 
     def audit(self, *, action: Literal["inspect", "decide"], status: str) -> None:
@@ -478,3 +497,58 @@ def derive_human_review_binding_key(keyring: PublicAuthorityAliasKeyring, *, pur
     if key is None:  # pragma: no cover - the keyring validates its active key
         raise ValueError("The active alias key is missing.")
     return hmac.digest(key, _BINDING_KEY_CONTEXT + purpose.encode("utf-8"), "sha256")
+
+
+def _application_binding_key(
+    keyring: PublicAuthorityAliasKeyring | None, review_key: bytes | None, *, purpose: str
+) -> bytes | None:
+    """The binding key an app gives a policy for ``purpose``, or None when it has neither key.
+
+    The alias keyring wins, so an app that has one keeps the key it derived before
+    ``CAYU_HUMAN_REVIEW_KEY`` existed; otherwise it is HMAC-SHA256 of a fixed Cayu label
+    and ``purpose`` under the review key.
+    """
+
+    if type(purpose) is not str or not 1 <= len(purpose) <= 128:
+        raise ValueError("purpose must be 1 to 128 characters.")
+    if keyring is not None:
+        return derive_human_review_binding_key(keyring, purpose=purpose)
+    if review_key is None:
+        return None
+    return hmac.digest(review_key, _REVIEW_KEY_CONTEXT + purpose.encode("utf-8"), "sha256")
+
+
+def _human_review_key_from_environment(environ: Mapping[str, str] | None = None) -> bytes | None:
+    """``CAYU_HUMAN_REVIEW_KEY`` decoded, or None when it is unset.
+
+    A value that isn't canonical unpadded base64url of 32 to 512 bytes is refused,
+    never ignored. The error doesn't repeat the value.
+    """
+
+    if environ is None:
+        environ = os.environ
+    encoded = environ.get(HUMAN_REVIEW_KEY_ENV)
+    if encoded is None:
+        return None
+    decoded: bytes | None = None
+    if _REVIEW_KEY_PATTERN.fullmatch(encoded) is not None and len(encoded) <= -(
+        -_REVIEW_KEY_MAX_BYTES * 4 // 3
+    ):
+        try:
+            decoded = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        except (binascii.Error, ValueError):
+            decoded = None
+    from cayu.runtime.public_authority import _base64url_encode
+
+    if (
+        decoded is None
+        or not _REVIEW_KEY_MIN_BYTES <= len(decoded) <= _REVIEW_KEY_MAX_BYTES
+        or _base64url_encode(decoded) != encoded
+    ):
+        raise ValueError(
+            f"{HUMAN_REVIEW_KEY_ENV} must be the unpadded base64url encoding of "
+            f"{_REVIEW_KEY_MIN_BYTES} to {_REVIEW_KEY_MAX_BYTES} private random bytes, "
+            "such as `cayu keys generate --review-key --keys-only` prints. Unset it to use "
+            "no review key."
+        )
+    return decoded

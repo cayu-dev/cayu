@@ -27,7 +27,7 @@ from cayu.approvals.review import (
     HumanReviewLongField,
     HumanReviewPolicy,
     HumanReviewSource,
-    derive_human_review_binding_key,
+    _application_binding_key,
 )
 from cayu.vaults import SecretRedactor
 
@@ -44,10 +44,12 @@ _UNLISTED_TOOL_TEXT = "Arguments are not shown for this tool."
 # A long field's key: the call's position in the round, then the argument's in ``fields``.
 _LONG_FIELD_KEY = re.compile(r"([1-9][0-9]{0,3})\.([1-9][0-9]{0,3})\Z")
 _NO_KEY_TEXT = (
-    "ToolArgumentReview has no binding_key: pass one, or give the CayuApp (or its "
-    "session store) a public authority alias keyring to derive one from. For a local "
-    "run, `cayu keys generate --env-file .env` writes a keyring and `uv run --env-file "
-    ".env ...` loads it; Cayu Cloud sets one for a deployed Agent."
+    "ToolArgumentReview has no binding_key: pass one, give the CayuApp (or its session "
+    "store) a public authority alias keyring, or set CAYU_HUMAN_REVIEW_KEY to the unpadded "
+    "base64url encoding of 32 or more private random bytes, the same for every process of "
+    "the app. Cayu Cloud sets CAYU_HUMAN_REVIEW_KEY for a deployed Agent. For a local "
+    "run, `cayu keys generate --review-key --env-file .env` writes one and `uv run "
+    "--env-file .env ...` loads it."
 )
 
 
@@ -64,8 +66,11 @@ class ToolArgumentReview(HumanReviewPolicy):
 
     Without ``binding_key`` the app derives one from its public authority alias
     keyring (``derive_human_review_binding_key``), so it is the same for every
-    worker and restart that shares the keyring. An app without a keyring needs
-    ``binding_key``: 32+ private random bytes, shared by all workers.
+    worker and restart that shares the keyring. An app without a keyring derives
+    it from ``CAYU_HUMAN_REVIEW_KEY`` (the unpadded base64url encoding of 32+
+    private random bytes), which Cayu Cloud sets for a deployed Agent and which
+    binds no store; without either, pass ``binding_key``: 32+ private random
+    bytes, shared by all workers. Changing the key only makes open reviews stale.
 
     Calls to tools ``fields`` doesn't name stay approvable as they are without a
     policy: the view names the tool and says its arguments are not shown. A
@@ -161,15 +166,20 @@ class ToolArgumentReview(HumanReviewPolicy):
             raise ValueError(_NO_KEY_TEXT)
         return self._binding_key
 
-    def _bind_application_keyring(self, keyring: PublicAuthorityAliasKeyring | None) -> None:
+    def _bind_application_keyring(
+        self,
+        keyring: PublicAuthorityAliasKeyring | None,
+        *,
+        review_key: bytes | None = None,
+    ) -> None:
         if self._explicit_key:
             return
-        if keyring is None:
+        derived = _application_binding_key(keyring, review_key, purpose=self._purpose)
+        if derived is None:
             raise ValueError(_NO_KEY_TEXT)
-        derived = derive_human_review_binding_key(keyring, purpose=self._purpose)
         if self._binding_key is not None and not hmac.compare_digest(self._binding_key, derived):
             raise ValueError(
-                "This ToolArgumentReview already uses another app's alias keyring; "
+                "This ToolArgumentReview already uses another app's review key; "
                 "give each app its own policy or pass binding_key."
             )
         self._binding_key = derived

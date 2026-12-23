@@ -1,8 +1,10 @@
-"""`cayu keys`: make a public authority alias keyring, and compare one with a store.
+"""`cayu keys`: make a public authority alias keyring or a human review key, and compare
+a keyring with a store.
 
 Nothing generates these keys implicitly. ``cayu new`` leaves them unset, because a
 store that has used a keyring keeps requiring it, so ``cayu keys generate`` is the
-explicit step a project takes when it needs one. ``cayu keys status`` says whether
+explicit step a project takes when it needs one. ``cayu keys generate --review-key``
+makes a ``CAYU_HUMAN_REVIEW_KEY`` instead, which binds no store. ``cayu keys status`` says whether
 the project's local database requires a keyring and whether the environment's matches.
 """
 
@@ -21,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import SecretStr
 
+from cayu.approvals.review import HUMAN_REVIEW_KEY_ENV
 from cayu.runtime.public_authority import (
     PUBLIC_AUTHORITY_ALIAS_ACTIVE_KEY_ID_ENV,
     PUBLIC_AUTHORITY_ALIAS_KEYS_ENV,
@@ -31,7 +34,6 @@ if TYPE_CHECKING:
 
 _KEY_BYTES = 32
 _DEFAULT_KEY_ID = "primary"
-_VARIABLES = (PUBLIC_AUTHORITY_ALIAS_ACTIVE_KEY_ID_ENV, PUBLIC_AUTHORITY_ALIAS_KEYS_ENV)
 _DEFINITION = re.compile(
     r"\s*(?P<export>export\s+)?(?P<quote>'?)(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
     r"(?P=quote)\s*=\s*(?P<value>.*)"
@@ -51,18 +53,25 @@ def add_keys_parser(subparsers: Any) -> None:
     _add_status_parser(commands)
     generate = commands.add_parser(
         "generate",
-        help="Generate a public authority alias keyring.",
+        help="Generate a public authority alias keyring, or a human review key.",
         description=(
             f"Generate a public authority alias keyring: {PUBLIC_AUTHORITY_ALIAS_ACTIVE_KEY_ID_ENV} "
             f"names the active key and {PUBLIC_AUTHORITY_ALIAS_KEYS_ENV} is a JSON object "
             "mapping each key ID to the unpadded base64url encoding of 32 random bytes. "
             "Prints both as .env lines unless --env-file or --keys-only is given. Give "
-            "every process that opens the same database the same keys."
+            "every process that opens the same database the same keys. With --review-key, "
+            f"generate {HUMAN_REVIEW_KEY_ENV} instead: the key a human review policy "
+            "derives its binding key from when the app has no keyring. It binds no "
+            "database; changing it only makes open reviews stale."
         ),
     )
     generate.add_argument(
+        "--review-key",
+        action="store_true",
+        help=f"Generate {HUMAN_REVIEW_KEY_ENV} (32 random bytes) instead of a keyring.",
+    )
+    generate.add_argument(
         "--key-id",
-        default=_DEFAULT_KEY_ID,
         type=_key_id,
         help=(
             f"ID of the new key (default: {_DEFAULT_KEY_ID}): lowercase letters, digits, "
@@ -84,8 +93,9 @@ def add_keys_parser(subparsers: Any) -> None:
         "--keys-only",
         action="store_true",
         help=(
-            f"Print only the {PUBLIC_AUTHORITY_ALIAS_KEYS_ENV} JSON value, for example to "
-            "store as a secret with `cayu cloud env set ... --secret --value-file -`."
+            f"Print only the {PUBLIC_AUTHORITY_ALIAS_KEYS_ENV} JSON value (with --review-key, "
+            f"the {HUMAN_REVIEW_KEY_ENV} value), for example to store as a secret with "
+            "`cayu cloud env set ... --secret --value-file -`."
         ),
     )
     generate.add_argument(
@@ -93,11 +103,11 @@ def add_keys_parser(subparsers: Any) -> None:
         action="store_true",
         help=(
             "With --env-file, replace the values the file already sets. A store that has "
-            "used the old keys refuses to open with new ones, so only replace keys that "
-            "no database depends on."
+            "used the old keyring refuses to open with a new one, so only replace keys "
+            "that no database depends on. A replaced review key makes open reviews stale."
         ),
     )
-    # .env lines or a sentence, except the bare JSON value with --keys-only.
+    # .env lines or a sentence, except the bare value with --keys-only (JSON for a keyring).
     generate.set_defaults(_output_kind=_generated_output_kind)
 
 
@@ -124,7 +134,7 @@ def _add_status_parser(commands: Any) -> None:
 
 
 def _generated_output_kind(args: argparse.Namespace) -> str:
-    return "json" if args.keys_only else "text"
+    return "json" if args.keys_only and not args.review_key else "text"
 
 
 def run_keys(args: argparse.Namespace) -> int:
@@ -133,7 +143,9 @@ def run_keys(args: argparse.Namespace) -> int:
     if args.replace and args.env_file is None:
         print("error: --replace needs --env-file.", file=sys.stderr)
         return 2
-    keyring = _generate_keyring(args.key_id)
+    if args.review_key:
+        return _run_generate_review_key(args)
+    keyring = _generate_keyring(args.key_id or _DEFAULT_KEY_ID)
     encoded_keys = _keys_json(keyring)
     if args.keys_only:
         print(encoded_keys)
@@ -150,8 +162,53 @@ def run_keys(args: argparse.Namespace) -> int:
         for line in lines.values():
             print(line)
         return 0
+    return _update_env_file(
+        args,
+        lines,
+        kept_because=(
+            "A store that has used those keys needs them to open, so they were left unchanged."
+        ),
+        names=(f"{PUBLIC_AUTHORITY_ALIAS_ACTIVE_KEY_ID_ENV} and {PUBLIC_AUTHORITY_ALIAS_KEYS_ENV}"),
+        detail=f" (active key {keyring.active_key_id!r})",
+    )
+
+
+def _run_generate_review_key(args: argparse.Namespace) -> int:
+    from cayu.runtime.public_authority import _base64url_encode
+
+    if args.key_id is not None:
+        print("error: --key-id names a keyring key; --review-key has none.", file=sys.stderr)
+        return 2
+    key = _base64url_encode(secrets.token_bytes(_KEY_BYTES))
+    if args.keys_only:
+        print(key)
+        return 0
+    line = f"{HUMAN_REVIEW_KEY_ENV}={key}"
+    if args.env_file is None:
+        print(line)
+        return 0
+    return _update_env_file(
+        args,
+        {HUMAN_REVIEW_KEY_ENV: line},
+        kept_because="Replacing it makes the app's open reviews stale, so it was left unchanged.",
+        names=HUMAN_REVIEW_KEY_ENV,
+    )
+
+
+def _update_env_file(
+    args: argparse.Namespace,
+    lines: dict[str, str],
+    *,
+    kept_because: str,
+    names: str,
+    detail: str = "",
+) -> int:
+    """Write ``lines`` to ``args.env_file`` and report what changed, or the error."""
+
     try:
-        replaced = _write_env_file(args.env_file, lines, replace=args.replace)
+        replaced = _write_env_file(
+            args.env_file, lines, replace=args.replace, kept_because=kept_because
+        )
     except _EnvFileRefused as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -161,9 +218,8 @@ def run_keys(args: argparse.Namespace) -> int:
     action = "Replaced" if replaced else "Added"
     preposition = "in" if replaced else "to"
     print(
-        f"{action} {PUBLIC_AUTHORITY_ALIAS_ACTIVE_KEY_ID_ENV} and "
-        f"{PUBLIC_AUTHORITY_ALIAS_KEYS_ENV} {preposition} {args.env_file} (active key "
-        f"{keyring.active_key_id!r}). Keep this file out of version control."
+        f"{action} {names} {preposition} {args.env_file}{detail}. Keep this file out of "
+        "version control."
     )
     return 0
 
@@ -331,8 +387,10 @@ def _keys_json(keyring: PublicAuthorityAliasKeyring) -> str:
     return json.dumps(keys, separators=(",", ":"))
 
 
-def _write_env_file(path: Path, lines: dict[str, str], *, replace: bool) -> bool:
-    """Add or replace the variables in ``path``; return whether any were replaced."""
+def _write_env_file(path: Path, lines: dict[str, str], *, replace: bool, kept_because: str) -> bool:
+    """Add or replace the variables in ``path``; return whether any were replaced.
+
+    ``kept_because`` says why existing values are refused without ``replace``."""
 
     # Write through a symlink to the file it points at rather than replacing the link.
     target = path.resolve()
@@ -355,10 +413,10 @@ def _write_env_file(path: Path, lines: dict[str, str], *, replace: bool) -> bool
         if match.group("export"):
             exported.add(name)
     if defined and not replace:
-        names = " and ".join(name for name in _VARIABLES if name in defined)
+        names = " and ".join(name for name in lines if name in defined)
         raise _EnvFileRefused(
-            f"{path} already sets {names}. A store that has used those keys needs them "
-            "to open, so they were left unchanged. Pass --replace to overwrite them."
+            f"{path} already sets {names}. {kept_because} Pass --replace to overwrite "
+            f"{'it' if len(defined) == 1 else 'them'}."
         )
 
     dropped: set[int] = set()
@@ -368,7 +426,7 @@ def _write_env_file(path: Path, lines: dict[str, str], *, replace: bool) -> bool
         rows[first] = ("export " if name in exported else "") + lines[name] + ending
         dropped.update(later)
     rows = [row for index, row in enumerate(rows) if index not in dropped]
-    missing = [lines[name] + "\n" for name in _VARIABLES if name not in defined]
+    missing = [line + "\n" for name, line in lines.items() if name not in defined]
     if missing and rows and not rows[-1].endswith("\n"):
         rows[-1] += "\n"
     _replace_file(target, "".join(rows + missing))

@@ -916,7 +916,7 @@ class KnowledgeChecks:
                 )
             if not ask_on_cannot_tell:
                 raise ValueError("ask_wait waits for a person ask_on_cannot_tell asks; set it.")
-            # Seals the reviews this registry hands out, until an app gives it its keyring's.
+            # Seals the reviews this registry hands out, until an app gives it its own key.
             self._review_key, self._review_keyring = secrets.token_bytes(32), False
         self.ask_wait = ask_wait
         if unchecked not in ("mark", "silent", "withhold"):
@@ -1008,9 +1008,15 @@ class KnowledgeChecks:
         for check in checks:
             self.register(check)
 
-    def _bind_application(self, keyring: Any, clock: Callable[[], datetime] | None) -> None:
+    def _bind_application(
+        self,
+        keyring: Any,
+        clock: Callable[[], datetime] | None,
+        *,
+        review_key: bytes | None = None,
+    ) -> None:
         # The app's seal key and clock for ask_wait (``_review_wait.bind_application``).
-        bind_application(self, keyring, clock)
+        bind_application(self, keyring, clock, review_key=review_key)
 
     def register(self, check: KnowledgeCheck) -> KnowledgeCheck:
         """Add ``check``. Ids are unique, and each reason code belongs to one check."""

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from cayu.approvals.review import HUMAN_REVIEW_KEY_ENV, _human_review_key_from_environment
 from cayu.cli import main
 from cayu.runtime.public_authority import (
     PUBLIC_AUTHORITY_ALIAS_ACTIVE_KEY_ID_ENV,
@@ -114,6 +115,54 @@ def test_env_file_refuses_to_overwrite_either_variable(tmp_path: Path, line: str
     assert "already sets" in error
     assert "--replace" in error
     assert env_file.read_text() == original
+
+
+def test_review_key_prints_writes_and_refuses_like_the_keyring(tmp_path: Path, capsys) -> None:
+    assert main(["keys", "generate", "--review-key"]) == 0
+    name, _, value = capsys.readouterr().out.strip().partition("=")
+    assert name == HUMAN_REVIEW_KEY_ENV
+    assert len(_human_review_key_from_environment({name: value}) or b"") == 32
+    assert main(["keys", "generate", "--review-key", "--keys-only"]) == 0
+    assert _human_review_key_from_environment({name: capsys.readouterr().out.strip()})
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("OTHER=1\n")
+    assert main(["keys", "generate", "--review-key", "--env-file", str(env_file)]) == 0
+    assert "{" not in capsys.readouterr().out
+    written = dotenv.dotenv_values(env_file)
+    assert written["OTHER"] == "1" and PUBLIC_AUTHORITY_ALIAS_KEYS_ENV not in written
+    assert _human_review_key_from_environment({name: written[name] or ""})
+    before = env_file.read_text()
+    assert main(["keys", "generate", "--review-key", "--env-file", str(env_file)]) == 1
+    assert "makes the app's open reviews stale" in capsys.readouterr().err
+    assert env_file.read_text() == before
+    assert main(["keys", "generate", "--review-key", "--env-file", str(env_file), "--replace"]) == 0
+    assert "Replaced" in capsys.readouterr().out
+    assert env_file.read_text() != before
+    # A keyring added afterwards leaves the review key in place.
+    assert main(["keys", "generate", "--env-file", str(env_file)]) == 0
+    values = dotenv.dotenv_values(env_file)
+    assert {name, PUBLIC_AUTHORITY_ALIAS_KEYS_ENV, "OTHER"} <= set(values)
+
+    for key_id in ("k1", "primary"):
+        assert main(["keys", "generate", "--review-key", "--key-id", key_id]) == 2
+        assert "--key-id" in capsys.readouterr().err
+
+
+def test_review_key_replace_keeps_export_and_one_keyring_variable_is_named_alone(
+    tmp_path: Path, capsys
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"export {HUMAN_REVIEW_KEY_ENV}=old\n")
+    assert main(["keys", "generate", "--review-key", "--env-file", str(env_file), "--replace"]) == 0
+    (line,) = env_file.read_text().splitlines()
+    assert line.startswith(f"export {HUMAN_REVIEW_KEY_ENV}=") and not line.endswith("=old")
+
+    env_file.write_text(f"{PUBLIC_AUTHORITY_ALIAS_KEYS_ENV}=x\n")
+    assert main(["keys", "generate", "--env-file", str(env_file)]) == 1
+    error = capsys.readouterr().err
+    assert f"already sets {PUBLIC_AUTHORITY_ALIAS_KEYS_ENV}." in error
+    assert "Pass --replace to overwrite it." in error
 
 
 def test_replace_overwrites_in_place_and_drops_duplicate_definitions(

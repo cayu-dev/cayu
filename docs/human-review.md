@@ -87,8 +87,10 @@ the app's public authority alias keyring, the key material a durable app already
 shares across its workers (`CAYU_PUBLIC_AUTHORITY_ALIAS_KEYS`). The derived key
 is HMAC-SHA256 of a fixed Cayu label and the purpose under the keyring's active
 key, so it is distinct per purpose and never equals an alias. Rotating the active
-key changes it, which invalidates outstanding views. Keep the
-policy deterministic and side-effect free and change `version` for every change
+key changes it, which invalidates outstanding views. An app without a keyring
+gives a policy such as `ToolArgumentReview` a key derived from
+`CAYU_HUMAN_REVIEW_KEY` instead (HMAC-SHA256 of a separate Cayu label and the
+purpose), read once when the app is built. Keep the policy deterministic and side-effect free and change `version` for every change
 to authorization, projection or sensitive-content rules. A new process with the
 same configuration reconstructs the same view from SQLite or PostgreSQL. Lost
 keys invalidate outstanding views; re-inspect rather than trying to recover a
@@ -155,7 +157,7 @@ from cayu import CayuApp
 from cayu.approvals import ToolArgumentReview
 
 app = CayuApp(
-    session_store=store,  # a durable store opened with the app's alias keyring
+    session_store=store,  # with an alias keyring, or CAYU_HUMAN_REVIEW_KEY set
     human_review_policy=ToolArgumentReview({"file_issue": ("title", "body")}),
 )
 ```
@@ -164,10 +166,15 @@ app = CayuApp(
   keyring, set on `CayuApp(public_authority_alias_keyring=...)` or on the session
   store. Every worker and restart with the same keyring derives the same key. An
   in-memory store has a random keyring of its own, which is enough for its one
-  process. A durable store without a keyring has nothing to derive from, so
-  `CayuApp` refuses the policy until you configure the keyring or pass
-  `binding_key=bytes.fromhex(os.environ["APP_REVIEW_KEY"])` (32+ random bytes).
-  One derived policy object can't serve apps with different keyrings.
+  process. A durable store without a keyring derives the key from
+  `CAYU_HUMAN_REVIEW_KEY`, the unpadded base64url encoding of 32 or more random
+  bytes (`cayu keys generate --review-key` makes one), which Cayu Cloud sets for
+  a deployed Agent. Unlike a keyring, it binds no database: a new key only makes
+  open reviews stale. A malformed or short value stops `CayuApp` from building.
+  With neither, `CayuApp` refuses the policy until you configure one or pass
+  `binding_key` (32+ random bytes). The precedence is `binding_key`, then the
+  keyring, then `CAYU_HUMAN_REVIEW_KEY`. One derived policy object can't serve
+  apps with different keys.
 - Calls to tools it doesn't name stay approvable, as they are without a policy.
   The view names the tool and says its arguments are not shown.
 - A local run usually has no keyring, so an app that builds the policy only when
@@ -178,8 +185,10 @@ app = CayuApp(
   policy, the inbox item reports `"quarantined"` instead and the arguments are
   read through the review. `cayu check` reports a project that imports
   `ToolArgumentReview` in such a run as `HUMAN_REVIEW_KEYRING_MISSING` (info).
-  To see the review locally, run `cayu keys generate --env-file .env` and start
-  the app with `uv run --env-file .env ...`.
+  To see the review locally, first make such an app build the policy when
+  either the keyring or `CAYU_HUMAN_REVIEW_KEY` is set. Then run
+  `cayu keys generate --review-key --env-file .env` and start the app with
+  `uv run --env-file .env ...`.
 - A question from `ask_user` shows its question and options in static secret
   scope. Dynamic or unknown scope requires a separate `attest_questions=True`
   assertion that the question and options are safe for the recipient.

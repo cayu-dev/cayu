@@ -1745,10 +1745,11 @@ The model chooses whether to wait: register `KnowledgeReviewWaitTool(app.knowled
 up to as many reviews as one knowledge tool result lists, and parks the session as
 `sleep_until` does until the latest end among their windows, at most `ask_wait` from the
 call; then the model reads the entries again and sees what became of them. Each review is
-sealed with a key derived from the app's public authority alias keyring (with none, the
-registry's own key, so another process or a restart refuses it), and the tool refuses a
-review it can't verify, so no call waits past a window it was given; rotating the
-keyring's active key refuses earlier reviews, and the model reads the entry again for a
+sealed with a key derived from the app's public authority alias keyring (with none, from
+`CAYU_HUMAN_REVIEW_KEY`; with neither, the registry's own key, so another process or a
+restart refuses it), and the tool refuses a review it can't verify, so no call waits past a
+window it was given; rotating the keyring's active key or changing the review key refuses
+earlier reviews, and the model reads the entry again for a
 new one. A model that doesn't wait goes on without the entry: what it is shown never
 depends on calling the tool. The session wakes before the window's end once no question
 its reviews name is open: a person acknowledged it (from the inbox or by confirming the

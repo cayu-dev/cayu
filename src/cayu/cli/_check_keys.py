@@ -4,8 +4,9 @@ A project made with automatic memory reads ``CAYU_MEMORY_EVIDENCE_KEY`` or its
 git-ignored ``data/memory-evidence.key``; a CI checkout has neither, and
 `cayu check` and `cayu inspect` only describe the app, so they lend the factory
 a throwaway key. A
-``ToolArgumentReview`` needs the public authority alias keyring, which a local
-run usually lacks, so the check says what the approver sees without it.
+``ToolArgumentReview`` needs the public authority alias keyring or
+``CAYU_HUMAN_REVIEW_KEY``, which a local run usually lacks, so the check says what
+the approver sees without them.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from cayu.approvals.review import HUMAN_REVIEW_KEY_ENV
 from cayu.runtime.checks import DiagnosticSeverity, ProjectDiagnostic
 from cayu.runtime.public_authority import (
     PUBLIC_AUTHORITY_ALIAS_ACTIVE_KEY_ID_ENV,
@@ -155,7 +157,22 @@ def uses_tool_argument_review(root: Path) -> str | None:
     return tool_argument_review_check(root)[0]
 
 
-def review_without_keyring_diagnostic(module: str) -> ProjectDiagnostic:
+def review_without_keyring_diagnostic(module: str, *, review_key_set: bool) -> ProjectDiagnostic:
+    if review_key_set:
+        hint = (
+            f"{HUMAN_REVIEW_KEY_ENV} is set and valid, so the app can build the policy without a "
+            "keyring: build ToolArgumentReview when either key is set, not only with a keyring."
+        )
+    else:
+        hint = (
+            "To see the review in a local run, run `cayu keys generate --review-key "
+            "--env-file .env` once and start the app with `uv run --env-file .env ...`, so "
+            f"{HUMAN_REVIEW_KEY_ENV} is set; it binds no database. If the app builds the "
+            "policy only when it has a keyring, build it when either is set. A keyring "
+            f"({PUBLIC_AUTHORITY_ALIAS_ACTIVE_KEY_ID_ENV} and {PUBLIC_AUTHORITY_ALIAS_KEYS_ENV}, "
+            "from `cayu keys generate --env-file .env`) also works, but a database opened with "
+            "one keeps requiring it."
+        )
     return ProjectDiagnostic(
         code="HUMAN_REVIEW_KEYRING_MISSING",
         severity=DiagnosticSeverity.INFO,
@@ -166,18 +183,12 @@ def review_without_keyring_diagnostic(module: str) -> ProjectDiagnostic:
             "keyring and the loaded app has no human review policy. Without one, an approver "
             "sees an approval's title, tool name and question but none of its arguments "
             "(the inbox reports `arguments_unavailable_reason: no_review_policy`) and decides "
-            "without a review reference. A deployed Agent gets the keyring from Cayu Cloud and "
-            "shows the review."
+            "without a review reference. Without a keyring the policy derives its key from "
+            f"{HUMAN_REVIEW_KEY_ENV}, which Cayu Cloud sets for a deployed Agent."
         ),
-        hint=(
-            "To see the review in a local run, run `cayu keys generate --env-file .env` once "
-            "and start the app with `uv run --env-file .env ...`, so "
-            f"{PUBLIC_AUTHORITY_ALIAS_ACTIVE_KEY_ID_ENV} and {PUBLIC_AUTHORITY_ALIAS_KEYS_ENV} "
-            "are set. A database opened with a keyring keeps requiring it, so use the same "
-            "keys from then on."
-        ),
+        hint=hint,
         tags=("configuration",),
-        parameters={"module": module},
+        parameters={"module": module, "review_key_set": review_key_set},
         documentation_anchor="cayu guide diagnostics#human-review-keyring-missing",
         verification_command="cayu check --json",
     )
