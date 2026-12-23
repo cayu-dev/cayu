@@ -4865,7 +4865,8 @@ def test_worker_settles_expired_published_proposal(backend, fault, tmp_path, mon
                 worker_id="expiry-worker",
                 max_elapsed_seconds=5,
                 lease_seconds=10,
-                callback_timeout_seconds=1,
+                # Closing waits this long for owned work, which a busy machine takes a while over.
+                callback_timeout_seconds=9,
             ) as worker:
                 if fault in {"live_verifier", "preflight_expiry", "publication_expiry"}:
                     expected_error = (

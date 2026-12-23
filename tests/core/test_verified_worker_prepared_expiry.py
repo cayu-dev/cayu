@@ -105,11 +105,11 @@ def _crash_prepared_expiry(
             app,
             handler,
             worker_id="prepared-expiry-child",
-            # The recovery must enter execution while its claim is live, however busy the
-            # machine is; the first exit has nothing left to do under its claim.
-            lease_seconds=15 if recovery_entry else 5,
-            callback_timeout_seconds=1,
-            max_elapsed_seconds=8,
+            # It must reach its exit while its claim is live and its time isn't up, however
+            # busy the machine is.
+            lease_seconds=15,
+            callback_timeout_seconds=10,
+            max_elapsed_seconds=20,
         ) as worker:
             await worker.run(max_tasks=1)
 
@@ -164,14 +164,18 @@ def test_worker_settles_expired_prepared_admission(
             def target(admission):
                 return (admission.kind == "continuation") is continuing
 
+            faulted = []
+
             async def lose_preparation_reply(store, request):
                 result = await prepare(store, request)
                 if target(result):
+                    faulted.append(result.admission_id)
                     raise ConnectionError("prepared admission committed")
                 return result
 
             async def stop_before_activation(engine, **kwargs):
                 if target(kwargs["admission"]):
+                    faulted.append(kwargs["admission"].admission_id)
                     raise ConnectionError("session mutation committed before activation")
                 return await activate(engine, **kwargs)
 
@@ -233,13 +237,15 @@ def test_worker_settles_expired_prepared_admission(
                     original_app,
                     handler,
                     worker_id="prepared-expiry-original",
-                    lease_seconds=5,
-                    callback_timeout_seconds=1,
-                    max_elapsed_seconds=8,
+                    # As in the child: the injected fault must come before any limit.
+                    lease_seconds=15,
+                    callback_timeout_seconds=10,
+                    max_elapsed_seconds=20,
                 ) as worker:
                     if not process_loss:
-                        with pytest.raises(Exception):
+                        with pytest.raises(Exception) as stopped_by:
                             await worker.run(max_tasks=1)
+                        assert faulted, repr(stopped_by.value)
             prepared = await tasks.load_latest_work_attempt_admission(task.id)
             assert prepared.state is WorkAttemptAdmissionState.PREPARING
             assert prepared.execution_entry is None
