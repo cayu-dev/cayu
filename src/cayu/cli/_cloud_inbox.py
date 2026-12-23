@@ -1,8 +1,10 @@
 """`cayu cloud inbox`: what Agents are waiting on a person for, across an Organization's Agents.
 
 Each command calls Cayu Cloud's inbox routes with the `cayu cloud login` (or a selected
-context's API key) and prints one JSON document. `list` reads every Agent the caller may see
-(`GET /v1/inbox`), or one Agent's own inbox with `--application`; a decision is carried to the
+context's API key) and prints one JSON document. `list` and `count` read what waits from Cloud's
+own records (`GET /v1/inbox/rows` and `/v1/inbox/count`), which wakes no Agent and says nothing of
+what an Agent's item asks. `list --from-agents` reads the Agents instead (`GET /v1/inbox`), and
+`list --application` one Agent's own inbox. A decision is carried to the
 Agent as the signed-in person (`POST /v1/applications/{id}/inbox/{item_id}/settle`), and
 `decisions` lists Cloud's records of the decisions it carried and what each Agent answered.
 
@@ -65,8 +67,9 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         "inbox",
         help="What your Agents are waiting on a person for, and deciding it.",
         description=(
-            "What the Agents you may see are waiting on a person for: approvals, questions, "
-            "recovery items and knowledge proposals, across your Organization. Decide an item "
+            "What waits on a person across your Organization: the approvals, questions, recovery "
+            "items and knowledge proposals of the Agents you may see, connection requests, and "
+            "what Console, Compass and Compound ask. Decide an Agent's item "
             "as yourself, and read the decisions Cayu Cloud carried and what each Agent "
             "answered. To review an approval's arguments and decide with that review, which "
             "an Agent with a human-review policy needs, use `cayu inbox --application NAME`. "
@@ -77,15 +80,36 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
 
     listing = actions.add_parser(
         "list",
-        help="Everything waiting across the Agents you may see, oldest first.",
+        help="Everything waiting on you, oldest first, without waking an Agent.",
         description=(
-            "Everything waiting across the active Agents you may see, oldest first, with "
-            "`agents` saying which Agents were read and why any weren't. A sleeping Agent is "
-            "read only when one of its sessions waits for a person. With --application, that "
-            "one Agent's own inbox, read even while it sleeps (which wakes it)."
+            "Everything Cayu Cloud's Inbox lists for you, oldest first, from Cloud's own records, "
+            "so no Agent is woken. An Agent's row says that it waits and since when; `show` its "
+            "`item_id` for what it asks. Knowledge proposals and notices are only on the Agents: "
+            "--from-agents or --application lists them."
         ),
     )
-    listing.add_argument("--application", help=_APPLICATION_HELP)
+    where = listing.add_mutually_exclusive_group()
+    where.add_argument(
+        "--application",
+        help=(
+            f"{_APPLICATION_HELP} Lists that Agent's own inbox, read even while it sleeps "
+            "(which wakes it)."
+        ),
+    )
+    where.add_argument(
+        "--from-agents",
+        action="store_true",
+        help=(
+            "Read each active Agent you may see instead: what its items ask, its knowledge "
+            "proposals and its notices, with `agents` saying why any wasn't read. A sleeping "
+            "Agent is read, and woken, only when one of its sessions waits for a person."
+        ),
+    )
+    actions.add_parser(
+        "count",
+        help="How many items `list` has, without waking an Agent.",
+        description="How many items `cayu cloud inbox list` has, from Cayu Cloud's own records.",
+    )
 
     show = actions.add_parser(
         "show",
@@ -203,9 +227,14 @@ def inbox_command(
     """
 
     action = arguments.inbox_command
+    if action == "count":
+        return _answer(action, _records(client, "count"))
     if action == "list":
-        path = "/v1/inbox" if application_id is None else _agent(application_id)
-        return _answer(action, client.request("GET", path))
+        if application_id is not None:
+            return _answer(action, client.request("GET", _agent(application_id)))
+        if arguments.from_agents:
+            return _answer(action, client.request("GET", "/v1/inbox"))
+        return _answer(action, _records(client, "rows"))
     if action == "decisions":
         return _answer(action, _decisions(arguments, client, application_id))
     assert application_id is not None
@@ -233,6 +262,24 @@ def inbox_command(
         )
         raise
     return {**_answer(action, result), "idempotency_key": key}
+
+
+def _records(client: CloudApiClient, what: str) -> dict[str, Any]:
+    """Cloud's own list of what waits (``rows``), or how many (``count``)."""
+
+    try:
+        return client.request("GET", f"/v1/inbox/{what}")
+    except CloudApiError as exc:
+        # Neither route takes a name that could be missing, so a 404 or 405 that gives no
+        # reason of its own means the route itself is.
+        if exc.status_code in {404, 405} and exc.code is None and not exc.structured:
+            raise CloudApiError(
+                "inbox_records_unsupported",
+                "This Cayu Cloud doesn't list what waits from its own records yet. "
+                "`cayu cloud inbox list --from-agents` reads the Agents.",
+                status_code=exc.status_code,
+            ) from None
+        raise
 
 
 def _decision(arguments: argparse.Namespace) -> dict[str, object]:

@@ -6238,14 +6238,15 @@ A push runs no tests or evals; to check a change as a Console save would, run `u
 check --deploy`, `uv run pytest -q` and `uv run cayu eval run` in the directory first.
 ## The Organization's inbox
 
-`cayu cloud inbox` lists what the Agents you may see are waiting on a person for (approvals,
-questions, recovery items and knowledge proposals), decides an item as you, and reads the
-decisions Cayu Cloud carried. It is the same inbox Cayu Cloud Home shows, read live from each
-Agent's own inbox ([Approvals in Cayu Cloud](#approvals-in-cayu-cloud)); Cloud keeps no copy of
-the items.
+`cayu cloud inbox` lists and counts what waits on you across your Organization, decides an
+Agent's item as you, and reads the decisions Cayu Cloud carried. It prints what Cayu Cloud's
+Inbox page shows. An Agent's items live on the Agent ([Approvals in Cayu
+Cloud](#approvals-in-cayu-cloud)); Cloud records that they wait, not what they ask.
 
 ```console
+cayu cloud inbox count
 cayu cloud inbox list
+cayu cloud inbox list --from-agents
 cayu cloud inbox list --application my-agent
 cayu cloud inbox show ITEM_ID --application my-agent
 cayu cloud inbox approve ITEM_ID --application my-agent --reason "Checked the totals."
@@ -6260,12 +6261,19 @@ cayu cloud inbox drop ITEM_ID --application my-agent
 cayu cloud inbox decisions --application my-agent --since 2d --outcome failed --outcome refused
 ```
 
-- **Listing.** `list` reads every active Agent you may see, oldest first. Each item names its
-  Agent (`application_id`), its `kind` and the `decisions` it takes; `agents` says which
-  Agents were read and why any weren't (`asleep`, `not_serving`, `unavailable` with a reason,
-  or `unsupported`), and `complete` is false when one couldn't be read whole. A sleeping Agent
-  is read only while one of its sessions waits for a person, so listing doesn't wake every
-  Agent. With `--application` it reads that one Agent's inbox, waking it if it sleeps.
+- **Listing.** `list` prints everything waiting on you, oldest first, from Cloud's own records,
+  so it wakes no Agent, and `count` how many there are (`waiting`). Each item has its `source`
+  (`agent`, `cloud`, `console`, or a list of Compass, Compound or case review), `kind`, Agent
+  (`application_id`), `since` and `title`, and the `page` that decides it when that isn't the
+  Inbox. An `agent` item has no `title`: `show` its `item_id` to read what it asks, which wakes
+  a sleeping Agent. `products` says when each product's list was last read.
+- **Reading the Agents.** Knowledge proposals and notices are only on the Agents, so they aren't
+  in that list. `list --from-agents` reads every active Agent you may see: each item with what it
+  asks and the `decisions` it takes, `agents` saying which were read and why any weren't
+  (`asleep`, `not_serving`, `unavailable` with a reason, or `unsupported`), and `complete` false
+  when one couldn't be read whole. A sleeping Agent is read, and woken, only while one of its
+  sessions waits for a person. `--application` reads one Agent's inbox, waking it if it sleeps.
+  A Cloud without its own records answers `list` and `count` with `inbox_records_unsupported`.
 - **Deciding.** `approve`, `deny`, `answer`, `recover`, `dismiss`, `keep` and `drop` settle one
   item in the Agent itself, so its own pages show it settled too, with you as the person who
   decided. `approve --arguments-file` approves with changes: a JSON object of the arguments

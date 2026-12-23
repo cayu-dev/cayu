@@ -60,16 +60,23 @@ def test_help_lists_every_inbox_command(capsys: pytest.CaptureFixture[str]) -> N
 
     assert raised.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
-    for command in ("list", "show", *DECISIONS, "decisions"):
+    for command in ("list", "count", "show", *DECISIONS, "decisions"):
         assert command in help_text
     assert "cayu inbox --application NAME" in help_text
 
 
-def test_list_reads_every_agent_or_one_agents_own_inbox_without_an_organization_check(
+def test_list_reads_clouds_records_or_the_agents_without_an_organization_check(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    rows = {
+        "as_of": "2026-01-02T03:04:05+00:00",
+        "items": [{"source": "agent", "kind": "approval", "item_id": "inbox_1", "title": None}],
+        "products": {},
+    }
     fake = cloud(
         {
+            ("GET", "/v1/inbox/rows"): httpx.Response(200, json=rows),
+            ("GET", "/v1/inbox/count"): httpx.Response(200, json={"waiting": 1}),
             ("GET", "/v1/inbox"): httpx.Response(
                 200, json={"items": [{"id": "inbox_1"}], "agents": [], "complete": True}
             ),
@@ -83,7 +90,14 @@ def test_list_reads_every_agent_or_one_agents_own_inbox_without_an_organization_
 
     code, everything = _run(["list"], capsys)
     assert (code, everything["operation"]) == (0, "inbox.list"), everything
-    assert everything["result"]["items"] == [{"id": "inbox_1"}]
+    assert everything["result"] == rows
+    code, count = _run(["count"], capsys)
+    assert (code, count["operation"], count["result"]) == (0, "inbox.count", {"waiting": 1})
+    # Neither asked an Agent anything.
+    assert [request.url.path for request in fake.requests] == ["/v1/inbox/rows", "/v1/inbox/count"]
+
+    code, asked = _run(["list", "--from-agents"], capsys)
+    assert (code, asked["result"]["items"]) == (0, [{"id": "inbox_1"}]), asked
 
     code, one = _run(["list", "--application", "Month-end close"], capsys)
     assert (code, one["result"]["complete"]) == (0, True), one
@@ -93,6 +107,38 @@ def test_list_reads_every_agent_or_one_agents_own_inbox_without_an_organization_
 
     assert "organization" not in everything and "organization" not in shown
     assert all(request.url.path not in {_ME, _ORGANIZATIONS} for request in fake.requests)
+
+
+@pytest.mark.parametrize("command", ["list", "count"])
+def test_a_cloud_without_its_own_records_says_how_to_read_the_agents(
+    cloud, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    path = "/v1/inbox/rows" if command == "list" else "/v1/inbox/count"
+    cloud({("GET", path): httpx.Response(404, json={"detail": "Not Found"})})
+
+    code, refused = _run([command], capsys)
+
+    assert (code, refused["error"]["category"]) == (2, "inbox_records_unsupported"), refused
+    assert "--from-agents" in refused["error"]["message"]
+
+
+@pytest.mark.parametrize("status", [404, 405])
+def test_a_refusal_with_its_own_reason_is_not_taken_for_a_missing_route(
+    cloud, capsys: pytest.CaptureFixture[str], status: int
+) -> None:
+    refusal = {"detail": {"code": "membership_missing", "message": "You are not a member."}}
+    cloud({("GET", "/v1/inbox/rows"): httpx.Response(status, json=refusal)})
+
+    code, refused = _run(["list"], capsys)
+
+    assert code != 0
+    assert refused["error"]["category"] != "inbox_records_unsupported", refused
+
+
+def test_list_takes_one_agent_or_all_of_them(capsys: pytest.CaptureFixture[str]) -> None:
+    code, refused = _run(["list", "--from-agents", "--application", "month-end-close"], capsys)
+
+    assert (code, refused["error"]["category"]) == (2, "invalid_input")
 
 
 def test_each_decision_is_settled_on_the_agent_under_a_key(
