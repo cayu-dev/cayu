@@ -6,9 +6,14 @@ deadline and the fence check commit together.
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
-from cayu._validation import copy_session_metadata
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+
+from cayu._clock import normalize_utc_datetime
+from cayu._validation import copy_durable_json_object, copy_session_metadata
 from cayu.deadlines import (
     EXECUTION_DEADLINE_METADATA_KEY,
     EXECUTION_DEADLINE_METADATA_KEYS,
@@ -17,17 +22,23 @@ from cayu.deadlines import (
     TASK_EVENT_BINDING_METADATA_KEY,
     TASK_EVENT_DEADLINE_METADATA_KEY,
     ExecutionDeadline,
+    ExecutionDeadlineExceeded,
     ExecutionDeadlineRenewal,
     current_task_event_deadline,
     current_task_event_id,
     deadline_from_metadata,
     deadline_metadata,
     effective_deadline,
+    resumed_execution_deadline,
     task_event_deadline_from_metadata,
 )
 from cayu.sessions._invocation_scope import _current_session_run_epoch
 from cayu.sessions.authority import SessionRunFenced
+from cayu.sessions.invocation import SessionInvocationBinding
 from cayu.sessions.records import SessionStatus, SessionStatusConflict
+
+if TYPE_CHECKING:
+    from cayu.sessions.records import Session
 
 # A session in one of these states has a run in progress (or about to start),
 # and that run already holds the deadline it was admitted with.
@@ -142,3 +153,132 @@ def metadata_with_execution_deadline(
     if renewal is not None and deadline.expires_at is not None:
         replaced[EXECUTION_DEADLINE_RENEWAL_METADATA_KEY] = renewal.model_dump(mode="json")
     return copy_session_metadata(replaced)
+
+
+def execution_deadline_metadata_snapshot(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Exact subset of ``EXECUTION_DEADLINE_METADATA_KEYS`` present in ``metadata``."""
+
+    return copy_durable_json_object(
+        {key: metadata[key] for key in EXECUTION_DEADLINE_METADATA_KEYS if key in metadata},
+        "execution deadline metadata",
+    )
+
+
+class ExecutionDeadlineAdmission(BaseModel):
+    """Exact pre- and post-admission deadline metadata bound to one invocation."""
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, hide_input_in_errors=True, revalidate_instances="always"
+    )
+
+    session_instance_id: str
+    expected_run_epoch: StrictInt = Field(ge=0)
+    expected_status: SessionStatus
+    expected_metadata: dict[str, Any]
+    target_metadata: dict[str, Any]
+
+    @field_validator("session_instance_id")
+    @classmethod
+    def validate_session_instance_id(cls, value: str) -> str:
+        return SessionInvocationBinding.validate_session_instance_id(value)
+
+    @field_validator("expected_metadata", "target_metadata", mode="before")
+    @classmethod
+    def copy_deadline_metadata(cls, value: object, info: Any) -> dict[str, Any]:
+        if type(value) is not dict:
+            raise TypeError(f"{info.field_name} must be a mapping.")
+        copied = copy_durable_json_object(value, info.field_name)
+        if any(key not in EXECUTION_DEADLINE_METADATA_KEYS for key in copied):
+            raise ValueError(
+                f"{info.field_name} may contain only execution deadline metadata keys."
+            )
+        return copied
+
+    @model_validator(mode="after")
+    def validate_source_status(self) -> ExecutionDeadlineAdmission:
+        if self.expected_status in RUN_IN_PROGRESS_STATUSES:
+            raise ValueError("Execution deadline admission cannot target an in-progress session.")
+        return self
+
+
+def copy_optional_execution_deadline_admission(
+    admission: object,
+) -> ExecutionDeadlineAdmission | None:
+    if admission is None:
+        return None
+    if type(admission) is ExecutionDeadlineAdmission:
+        return ExecutionDeadlineAdmission.model_validate(admission.model_dump(mode="python"))
+    if type(admission) is dict:
+        return ExecutionDeadlineAdmission.model_validate(admission)
+    raise TypeError("deadline_admission must be an ExecutionDeadlineAdmission.")
+
+
+def require_execution_deadline_admission_transition(
+    admission: ExecutionDeadlineAdmission | None,
+    *,
+    to_status: SessionStatus,
+    has_interaction_admission: bool,
+    has_store_time_transform: bool,
+    has_result_transform: bool,
+) -> None:
+    """Restrict deadline admission plans to typed invocation admission into RUNNING."""
+    if admission is None:
+        return
+    from cayu.sessions import _checkpoint_preservation as checkpoint_preservation
+
+    if not checkpoint_preservation._INVOCATION_LIFECYCLE_AUTHORITY_MUTATION_ALLOWED.get():
+        raise SessionRunFenced(
+            "Execution deadline admission must use the typed lifecycle command boundary."
+        )
+    if (
+        to_status is not SessionStatus.RUNNING
+        or not has_interaction_admission
+        or not has_store_time_transform
+        or not has_result_transform
+    ):
+        raise ValueError(
+            "Execution deadline admission requires typed invocation admission into running."
+        )
+
+
+def require_execution_deadline_admission(
+    session: Session, admission: ExecutionDeadlineAdmission, *, now: datetime | None = None
+) -> None:
+    """Verify the locked session still matches the planned deadline source and expiry."""
+    if (
+        session.instance_id != admission.session_instance_id
+        or session.run_epoch != admission.expected_run_epoch
+        or session.status is not admission.expected_status
+        or execution_deadline_metadata_snapshot(session.metadata) != admission.expected_metadata
+    ):
+        raise SessionRunFenced(
+            f"Session {session.id} changed before its execution deadline could be replaced."
+        )
+    if now is not None:
+        effective = resumed_execution_deadline(deadline_from_metadata(admission.target_metadata))
+        if effective.expires_at is not None and effective.expires_at <= normalize_utc_datetime(
+            now, "now"
+        ):
+            failure = ExecutionDeadlineExceeded(effective, "resume")
+            failure.diagnostics["remaining_seconds"] = 0.0
+            raise failure
+        effective.require_admission("resume")
+
+
+def session_metadata_after_execution_deadline_admission(
+    session: Session,
+    admission: ExecutionDeadlineAdmission | None,
+    *,
+    transition_metadata: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Apply frozen deadline fields onto admitted metadata without touching other keys."""
+    if admission is None:
+        return transition_metadata
+    require_execution_deadline_admission(session, admission)
+    if admission.target_metadata == admission.expected_metadata:
+        return transition_metadata
+    base = dict(session.metadata if transition_metadata is None else transition_metadata)
+    for key in EXECUTION_DEADLINE_METADATA_KEYS:
+        base.pop(key, None)
+    base.update(admission.target_metadata)
+    return copy_session_metadata(base)

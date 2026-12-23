@@ -19,7 +19,7 @@ from cayu.evals import ScriptedModelProvider
 from cayu.messages import ProviderStatePart
 from cayu.providers import ModelStreamEvent, OpenAIWebSearch
 from cayu.providers.openai import build_openai_payload
-from cayu.sessions import ModelFailoverPolicy, ModelTarget
+from cayu.sessions import InMemorySessionStore, ModelFailoverPolicy, ModelTarget
 from cayu.tools import TargetedToolGrant
 from cayu.tools.exposure import StaticToolExposurePolicy
 
@@ -238,7 +238,10 @@ def test_deadline_during_admitted_resume_reconnect_yields_its_exact_terminal(str
     provider = ScriptedModelProvider(
         [answer("tool") if structured else [ModelStreamEvent.completed()]]
     )
-    app = CayuApp(enable_logging=False)
+    app = CayuApp(
+        session_store=InMemorySessionStore(ownership_clock=lambda: clock.wall),
+        enable_logging=False,
+    )
     app.register_environment_factory(EnvironmentSpec(name="managed"), factory, default=True)
     app.register_provider(provider, default=True)
     app.register_agent(AgentSpec(name="agent", model="fake"))

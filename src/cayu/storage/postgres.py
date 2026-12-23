@@ -3235,6 +3235,7 @@ class PostgresSessionStore(
             return loaded
 
     replaces_execution_deadline_in_admitted_run: ClassVar[bool] = True
+    _supports_atomic_resume_deadline_admission: ClassVar[bool] = True
 
     async def replace_execution_deadline(
         self,
@@ -3393,11 +3394,15 @@ class PostgresSessionStore(
         expected_latest_interaction_event_id: str | None = None,
         require_no_active_model_completion_dispatch: bool = False,
         temporary_service_admission: TemporaryServiceAdmission | None = None,
+        deadline_admission: deadline_replacement.ExecutionDeadlineAdmission | None = None,
     ) -> Session:
         from cayu.sessions._temporary_continuation_scope import prepare_temporary_transition
         from cayu.sessions.pending_actions import pending_action_event_storage_values
 
         temporary_service_admission = prepare_temporary_transition(temporary_service_admission)
+        prepared_deadline_admission = (
+            deadline_replacement.copy_optional_execution_deadline_admission(deadline_admission)
+        )
 
         session_id = require_clean_nonblank(session_id, "session_id")
         allowed_statuses = _validate_status_set(from_statuses, "from_statuses")
@@ -3442,6 +3447,13 @@ class PostgresSessionStore(
             raise ValueError("An execution-profile decision requires atomic interaction admission.")
         if admission is not None and to_status is not SessionStatus.RUNNING:
             raise ValueError("Interaction admission requires a transition to running.")
+        deadline_replacement.require_execution_deadline_admission_transition(
+            prepared_deadline_admission,
+            to_status=to_status,
+            has_interaction_admission=admission is not None,
+            has_store_time_transform=store_time_checkpoint_transform is not None,
+            has_result_transform=result_checkpoint_transform is not None,
+        )
         await self._ensure_ready()
         async with self._connection() as conn:
             try:
@@ -3574,6 +3586,13 @@ class PostgresSessionStore(
                         prepared_tool_capability_ceiling,
                         transition_metadata=transition_metadata,
                         require_existing_ceiling=prepared_execution_profile is not None,
+                    )
+                    transition_metadata = (
+                        deadline_replacement.session_metadata_after_execution_deadline_admission(
+                            loaded,
+                            prepared_deadline_admission,
+                            transition_metadata=transition_metadata,
+                        )
                     )
 
                     current_checkpoint = await self._load_checkpoint(cur, session_id)

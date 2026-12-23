@@ -23,7 +23,9 @@ from cayu.execution_profiles import (
 )
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime import _runtime_records as runtime_records
+from cayu.runtime import _session_checkpoint_admission as session_checkpoint_admission
 from cayu.runtime import _session_request_boundary as session_request_boundary
+from cayu.runtime._continuation_deadline import _ResumeDeadlineState
 from cayu.runtime._delegated_event_stream import _close_delegated_event_stream
 from cayu.runtime._environment_lifecycle import (
     EnvironmentLifecycle,
@@ -1487,6 +1489,7 @@ class SessionRecovery:
         continuation_handoff: _ResumeAdmissionHandoff | None = None,
         participant_context: CollaborationAccessContext | None = None,
         execution_to_wait: _ExternalExecutionToWait | None = None,
+        resume_deadline: _ResumeDeadlineState | None = None,
         on_admitted: Callable[[Session], None] | None = None,
     ) -> AsyncGenerator[Event, None]:
         preparation = await self._engine.prepare_resume(
@@ -1510,20 +1513,40 @@ class SessionRecovery:
             continuation_handoff=continuation_handoff,
             participant_context=participant_context,
             execution_to_wait=execution_to_wait,
+            deadline_admission=(None if resume_deadline is None else resume_deadline.admission),
+            deadline_blocked=bool(resume_deadline is not None and resume_deadline.blocked),
         )
+        if resume_deadline is not None:
+            try:
+                resume_deadline.require_matches(preparation.loaded_session)
+            except SessionRunFenced as exc:
+                if (
+                    request.profile_adoption is not None
+                    and preparation.loaded_session.status
+                    in session_checkpoint_admission._RESUMABLE_SESSION_STATUSES
+                ):
+                    preparation = replace(preparation, stale_deadline_fence=exc)
+                else:
+                    raise
 
-        def retain_recovery_run_epoch(run_epoch: int) -> None:
-            nonlocal preparation
-            preparation = replace(preparation, recovered_run_epoch=run_epoch)
+        if preparation.stale_deadline_fence is None:
 
-        recovery_events = await self.recover_abandoned_execution(
-            preparation.loaded_session,
-            participant_context=participant_context,
-            replays_tool_calls=True,
-            retain_recovery_run_epoch=retain_recovery_run_epoch,
-        )
-        for event in recovery_events:
-            yield event
+            def retain_recovery_run_epoch(run_epoch: int) -> None:
+                nonlocal preparation
+                preparation = replace(preparation, recovered_run_epoch=run_epoch)
+
+            recovery_events = await self.recover_abandoned_execution(
+                preparation.loaded_session,
+                participant_context=participant_context,
+                replays_tool_calls=True,
+                retain_recovery_run_epoch=retain_recovery_run_epoch,
+            )
+            for event in recovery_events:
+                yield event
+        else:
+            await self._require_participant_execution(
+                preparation.loaded_session, participant_context
+            )
         stream = self._engine.resume(preparation, on_admitted=on_admitted)
         async with _close_delegated_event_stream(stream) as owned_stream:
             async for event in owned_stream:
@@ -1537,6 +1560,7 @@ class SessionRecovery:
         continuation_handoff: _ResumeAdmissionHandoff | None = None,
         participant_context: CollaborationAccessContext | None = None,
         execution_to_wait: _ExternalExecutionToWait | None = None,
+        resume_deadline: _ResumeDeadlineState | None = None,
         on_admitted: Callable[[Session], None] | None = None,
     ) -> AsyncGenerator[Event, None]:
         request = session_request_boundary.prepare_resume_request(
@@ -1600,6 +1624,7 @@ class SessionRecovery:
             start_task_on_enter=False,
             continuation_handoff=continuation_handoff,
             execution_to_wait=execution_to_wait,
+            resume_deadline=resume_deadline,
             on_admitted=on_admitted,
         )
         session_id = request.session_id

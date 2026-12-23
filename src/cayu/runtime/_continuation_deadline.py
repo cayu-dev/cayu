@@ -19,11 +19,13 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from cayu.approvals.tools import ToolApprovalRequest
 from cayu.approvals.user_input import UserInputResponse
+from cayu.approvals.wakes import PENDING_WAKE_CHECKPOINT_KEY
 from cayu.deadlines import (
+    EXECUTION_DEADLINE_METADATA_KEYS,
     ExecutionDeadline,
     ExecutionDeadlineRenewal,
     current_task_event_deadline,
@@ -38,12 +40,16 @@ from cayu.events import Event, EventType
 from cayu.runtime._run_limit_stream import DeadlineOutcomeAdmission
 from cayu.sessions._deadline_replacement import (
     RUN_IN_PROGRESS_STATUSES,
+    ExecutionDeadlineAdmission,
     continuation_event_metadata,
+    execution_deadline_metadata_snapshot,
     metadata_with_execution_deadline,
+    require_execution_deadline_admission,
 )
 from cayu.sessions._pending_approval_reader import PENDING_TOOL_APPROVAL_CHECKPOINT_KEY
+from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.event_queries import EventOrder, EventQuery
-from cayu.sessions.records import Session
+from cayu.sessions.records import Session, SessionStatus, SessionStatusConflict
 from cayu.sessions.requests import ResumeRequest
 from cayu.sessions.store import SessionStore
 
@@ -149,6 +155,7 @@ async def continuation_deadline_replacement(
     requested: ExecutionDeadline | None,
     *,
     human_decision: bool,
+    checkpoint: dict[str, Any] | None = None,
 ) -> tuple[ExecutionDeadline, ExecutionDeadlineRenewal | None] | None:
     """The admitted deadline to store before ``session`` continues; ``None`` keeps its own.
 
@@ -161,10 +168,9 @@ async def continuation_deadline_replacement(
 
     if session.status in RUN_IN_PROGRESS_STATUSES:
         return None
-    checkpoint = await store.load_checkpoint(session.id) or {}
-    allow_rebind = not human_decision and not (
-        checkpoint.get(PENDING_TOOL_APPROVAL_CHECKPOINT_KEY) or checkpoint.get("pending_user_input")
-    )
+    if checkpoint is None:
+        checkpoint = await store.load_checkpoint(session.id) or {}
+    allow_rebind = not human_decision and not _has_pending_pause(checkpoint)
     metadata = continuation_event_metadata(
         session.metadata, session.status, explicit=requested is not None, allow_rebind=allow_rebind
     )
@@ -215,24 +221,12 @@ async def continuation_deadline_replacement(
     return retained, renewal
 
 
-async def _continues_the_session_as_it_is(
-    store: SessionStore, session: Session, request: ContinuationRequest
+def _continues_the_session_as_it_is(
+    request: ToolApprovalRequest | UserInputResponse,
+    checkpoint: dict[str, Any],
 ) -> bool:
-    """Whether the request's own fences and pause identity match the session now.
+    """Whether the approval or answer names the exact pause the session waits on."""
 
-    A resume needs its expected incarnation and run epoch to match and no
-    approval or question pending; an approval or answer must name the exact
-    pause the session waits on.
-    """
-
-    checkpoint = await store.load_checkpoint(session.id) or {}
-    if type(request) is ResumeRequest:
-        return (
-            request.expected_session_instance_id in (None, session.instance_id)
-            and request.expected_run_epoch in (None, session.run_epoch)
-            and not checkpoint.get(PENDING_TOOL_APPROVAL_CHECKPOINT_KEY)
-            and not checkpoint.get("pending_user_input")
-        )
     if type(request) is ToolApprovalRequest:
         pending = checkpoint.get(PENDING_TOOL_APPROVAL_CHECKPOINT_KEY)
         return (
@@ -247,6 +241,49 @@ async def _continues_the_session_as_it_is(
 
 
 @dataclass(frozen=True)
+class _ResumeDeadlineState:
+    """Planned resume deadline state threaded through recovery as one argument."""
+
+    admission: ExecutionDeadlineAdmission | None = None
+    session_instance_id: str | None = None
+    run_epoch: int | None = None
+    status: SessionStatus | None = None
+    deadline_metadata: dict[str, Any] | None = None
+    blocked: bool = False
+
+    @classmethod
+    def from_session(cls, session: Session, *, blocked: bool = False) -> _ResumeDeadlineState:
+        return cls(
+            session_instance_id=session.instance_id,
+            run_epoch=session.run_epoch,
+            status=session.status,
+            deadline_metadata=execution_deadline_metadata_snapshot(session.metadata),
+            blocked=blocked,
+        )
+
+    def require_matches(self, session: Session) -> None:
+        if self.admission is not None:
+            if session.instance_id != self.admission.session_instance_id:
+                raise SessionStatusConflict(
+                    "The session was replaced before this turn could resume."
+                )
+            require_execution_deadline_admission(session, self.admission)
+            return
+        if self.session_instance_id is None:
+            raise SessionStatusConflict("The session was created after resume planning.")
+        if session.instance_id != self.session_instance_id:
+            raise SessionStatusConflict("The session was replaced before this turn could resume.")
+        if (
+            session.run_epoch != self.run_epoch
+            or session.status is not self.status
+            or execution_deadline_metadata_snapshot(session.metadata) != self.deadline_metadata
+        ):
+            raise SessionRunFenced(
+                f"Session {session.id} changed before its execution deadline could be replaced."
+            )
+
+
+@dataclass(frozen=True)
 class ContinuationDeadlinePlan:
     """The session as loaded for a continuation, and the deadline to store at admission.
 
@@ -258,9 +295,19 @@ class ContinuationDeadlinePlan:
     session: Session
     deadline: ExecutionDeadline | None = None
     renewal: ExecutionDeadlineRenewal | None = None
+    deadline_admission: ExecutionDeadlineAdmission | None = None
+    resume_state: _ResumeDeadlineState | None = None
 
     def timed_session(self) -> Session:
         """The session as it will be stored, for timing the continuation before admission."""
+        if self.deadline_admission is not None:
+            metadata = {
+                key: value
+                for key, value in self.session.metadata.items()
+                if key not in EXECUTION_DEADLINE_METADATA_KEYS
+            }
+            metadata.update(self.deadline_admission.target_metadata)
+            return self.session.model_copy(update={"metadata": metadata})
         if self.deadline is None:
             return self.session
         return self.session.model_copy(
@@ -349,6 +396,58 @@ async def _store_before_admission(
         return current
 
 
+def _supports_invocation_lifecycle_v1(store: SessionStore) -> bool:
+    checker = getattr(store, "_supports_invocation_lifecycle_command_protocol", None)
+    return callable(checker) and checker() is True
+
+
+def _supports_atomic_resume_deadline_admission(store: SessionStore) -> bool:
+    """Require an explicit native declaration on the concrete store class itself."""
+    concrete_declarations = type.__getattribute__(type(store), "__dict__")
+    return (
+        concrete_declarations.get("_supports_atomic_resume_deadline_admission") is True
+        and _replaces_deadlines(store)
+        and bool(getattr(store, "replaces_execution_deadline_in_admitted_run", False))
+    )
+
+
+def _has_pending_wake(checkpoint: dict[str, Any]) -> bool:
+    if checkpoint.get(PENDING_WAKE_CHECKPOINT_KEY):
+        return True
+    pending_input = checkpoint.get("pending_user_input")
+    return isinstance(pending_input, dict) and pending_input.get("wake") is not None
+
+
+def _has_pending_pause(checkpoint: dict[str, Any]) -> bool:
+    return bool(
+        checkpoint.get(PENDING_TOOL_APPROVAL_CHECKPOINT_KEY)
+        or checkpoint.get("pending_user_input")
+        or checkpoint.get(PENDING_WAKE_CHECKPOINT_KEY)
+    )
+
+
+class _ParticipantExecutionOwner(Protocol):
+    @property
+    def _require_participant_execution(
+        self,
+    ) -> Callable[[Session, CollaborationAccessContext | None], Awaitable[None]]: ...
+
+
+async def _require_execution_authority(
+    owner: _ParticipantExecutionOwner,
+    current: Session,
+    participant_context: CollaborationAccessContext | None,
+) -> None:
+    from cayu.resource_access import current_binding
+
+    binding = current_binding()
+    if binding is not None and binding != current.invocation.resource_access:
+        from cayu._resource_access_errors import ResourceAccessDenied
+
+        raise ResourceAccessDenied()
+    await owner._require_participant_execution(current, participant_context)
+
+
 async def plan_continuation_deadline(
     app: CayuApp,
     session: Session,
@@ -356,30 +455,42 @@ async def plan_continuation_deadline(
     *,
     participant_context: CollaborationAccessContext | None,
 ) -> ContinuationDeadlinePlan | None:
-    """Check a settle's deadline replacement and plan it for admission.
+    """Plan the execution deadline for a resume, approval, or user-input continuation.
 
-    ``request`` is the approval or answer about to continue the session, with
-    private session and action identities. A replacement is planned only when
-    the request names the pause the session waits on now and the caller has
-    the authority to continue it; the plan always carries the session as
-    loaded now. Stores that set ``replaces_execution_deadline_in_admitted_run``
-    (the built-in ones) store it after admission. Other stores keep the
-    "between runs only" contract, so their replacement is stored here, before
-    admission, as it was before; an adapter that raises
-    ``NotImplementedError`` does so before the decision is claimed.
+    Built-in stores commit settled resume deadline changes atomically inside
+    ``transition_status_and_checkpoint``; other non-atomic adapters store them
+    before admission after checking lifecycle v1 (and inherited
+    ``admit_session_invocation`` prerequisites when using the default method),
+    so a later admission failure or concurrent change can still leave that
+    separate write in place. Approvals and answers keep committing after
+    decision admission on stores with
+    ``replaces_execution_deadline_in_admitted_run`` and before admission on
+    other adapters.
     """
 
+    if isinstance(request, ResumeRequest):
+        return await _plan_resume_deadline(
+            app, session, request, participant_context=participant_context
+        )
     current = await app.session_store.load(session.id)
     if current is None:
         return None
+    checkpoint = (
+        None
+        if current.status in RUN_IN_PROGRESS_STATUSES
+        else (await app.session_store.load_checkpoint(current.id) or {})
+    )
     replacement = await continuation_deadline_replacement(
         app.session_store,
         current,
         request.execution_deadline,
-        human_decision=type(request) is not ResumeRequest,
+        human_decision=True,
+        checkpoint=checkpoint,
     )
-    if replacement is None or not await _continues_the_session_as_it_is(
-        app.session_store, current, request
+    if (
+        replacement is None
+        or checkpoint is None
+        or not _continues_the_session_as_it_is(request, checkpoint)
     ):
         return ContinuationDeadlinePlan(session=current)
     explicit = request.execution_deadline is not None
@@ -389,20 +500,9 @@ async def plan_continuation_deadline(
                 "This SessionStore does not support replace_execution_deadline."
             )
         return ContinuationDeadlinePlan(session=current)
-    from cayu.resource_access import current_binding
-
-    binding = current_binding()
-    if binding is not None and binding != current.invocation.resource_access:
-        # Only the subject that owns the session may change its deadline.
-        from cayu._resource_access_errors import ResourceAccessDenied
-
-        raise ResourceAccessDenied()
-    # Changing the deadline needs the same authority as continuing the session.
-    await app._require_participant_execution(current, participant_context)
+    await _require_execution_authority(app, current, participant_context)
     deadline, renewal = replacement
-    if type(request) is ResumeRequest or not getattr(
-        app.session_store, "replaces_execution_deadline_in_admitted_run", False
-    ):
+    if not getattr(app.session_store, "replaces_execution_deadline_in_admitted_run", False):
         stored = await _store_before_admission(
             app.session_store, current, deadline, renewal, explicit=explicit
         )
@@ -410,22 +510,109 @@ async def plan_continuation_deadline(
     return ContinuationDeadlinePlan(session=current, deadline=deadline, renewal=renewal)
 
 
-async def prepare_continuation_deadline(
+async def _plan_resume_deadline(
     app: CayuApp,
-    session: Session,
+    current: Session,
     request: ResumeRequest,
     *,
     participant_context: CollaborationAccessContext | None,
-) -> Session:
-    """Store a resume's new deadline before it is admitted; return the session as stored.
-
-    A resume's own preconditions (its fences, no pending approval or
-    question, the caller's authority) are checked first. Settles store their
-    deadline only once their decision is admitted; see
-    ``plan_continuation_deadline``.
-    """
-
-    plan = await plan_continuation_deadline(
-        app, session, request, participant_context=participant_context
+) -> ContinuationDeadlinePlan:
+    await _require_execution_authority(app, current, participant_context)
+    source = _ResumeDeadlineState.from_session(current)
+    if current.status in RUN_IN_PROGRESS_STATUSES:
+        return ContinuationDeadlinePlan(session=current, resume_state=source)
+    checkpoint = await app.session_store.load_checkpoint(current.id) or {}
+    if _has_pending_wake(checkpoint):
+        current.execution_deadline.require_admission("resume")
+        requested = (
+            None
+            if request.execution_deadline is None
+            else request.execution_deadline.with_origin("explicit")
+        )
+        if requested is not None:
+            requested.require_admission("resume")
+        event = effective_deadline(
+            task_event_deadline_from_metadata(current.metadata),
+            current_task_event_deadline(),
+        )
+        if event.expired:
+            resumed_execution_deadline(event).require_admission("resume")
+        if requested is not None:
+            resumed_execution_deadline(effective_deadline(requested, event)).require_admission(
+                "resume"
+            )
+        return ContinuationDeadlinePlan(
+            session=current,
+            resume_state=_ResumeDeadlineState.from_session(current, blocked=True),
+        )
+    replacement = await continuation_deadline_replacement(
+        app.session_store,
+        current,
+        request.execution_deadline,
+        human_decision=False,
+        checkpoint=checkpoint,
     )
-    return session if plan is None else plan.session
+    if _has_pending_pause(checkpoint):
+        return ContinuationDeadlinePlan(
+            session=current,
+            resume_state=_ResumeDeadlineState.from_session(current, blocked=True),
+        )
+    if request.expected_session_instance_id not in (
+        None,
+        current.instance_id,
+    ) or request.expected_run_epoch not in (None, current.run_epoch):
+        return ContinuationDeadlinePlan(session=current, resume_state=source)
+    atomic_resume = _supports_atomic_resume_deadline_admission(app.session_store)
+    deadline: ExecutionDeadline | None = None
+    renewal: ExecutionDeadlineRenewal | None = None
+    assert source.deadline_metadata is not None
+    target_metadata = source.deadline_metadata
+    if replacement is not None:
+        explicit = request.execution_deadline is not None
+        if not _replaces_deadlines(app.session_store):
+            if explicit:
+                raise NotImplementedError(
+                    "This SessionStore does not support replace_execution_deadline."
+                )
+            return ContinuationDeadlinePlan(session=current, resume_state=source)
+        deadline, renewal = replacement
+        if not atomic_resume:
+            if not _supports_invocation_lifecycle_v1(app.session_store):
+                raise NotImplementedError(
+                    "This SessionStore does not support invocation lifecycle command version 1."
+                )
+            admit = getattr(app.session_store, "admit_session_invocation", None)
+            admit_func = getattr(admit, "__func__", None)
+            inherited_wrapper = getattr(
+                type(app.session_store), "_runtime_inherited_admit_session_invocation", None
+            )
+            if admit_func is SessionStore.admit_session_invocation or (
+                inherited_wrapper is not None and admit_func is inherited_wrapper
+            ):
+                app.session_store._require_inherited_invocation_admission_capabilities()
+            stored = await _store_before_admission(
+                app.session_store, current, deadline, renewal, explicit=explicit
+            )
+            return ContinuationDeadlinePlan(
+                session=stored, resume_state=_ResumeDeadlineState.from_session(stored)
+            )
+        updated_metadata = metadata_with_execution_deadline(
+            current.metadata, deadline, renewal, status=current.status
+        )
+        target_metadata = execution_deadline_metadata_snapshot(updated_metadata)
+    if not atomic_resume:
+        return ContinuationDeadlinePlan(session=current, resume_state=source)
+    admission = ExecutionDeadlineAdmission(
+        session_instance_id=current.instance_id,
+        expected_run_epoch=current.run_epoch,
+        expected_status=current.status,
+        expected_metadata=source.deadline_metadata,
+        target_metadata=target_metadata,
+    )
+    return ContinuationDeadlinePlan(
+        session=current,
+        deadline=deadline,
+        renewal=renewal,
+        deadline_admission=admission,
+        resume_state=_ResumeDeadlineState(admission=admission),
+    )

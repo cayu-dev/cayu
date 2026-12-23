@@ -244,6 +244,7 @@ if TYPE_CHECKING:
         CompletedTurnSnapshot,
         ContextViewPublicationSource,
     )
+    from cayu.sessions._deadline_replacement import ExecutionDeadlineAdmission
     from cayu.sessions._external_wait_records import ExternalWaitScheduleObservation
     from cayu.sessions._external_wait_transition import ExternalWaitMutation
     from cayu.sessions._invocation_lifecycle import (
@@ -1169,6 +1170,7 @@ class SessionStore(ABC):
         expected_latest_interaction_event_id: str | None = None,
         require_no_active_model_completion_dispatch: bool = False,
         temporary_service_admission: TemporaryServiceAdmission | None = None,
+        deadline_admission: ExecutionDeadlineAdmission | None = None,
     ) -> Session:
         """Atomically persist status, checkpoint, interaction, target, and profile admission.
 
@@ -1195,6 +1197,7 @@ class SessionStore(ABC):
         defer_interaction_source: bool = False,
         model_transition: SessionModelTransition | None = None,
         temporary_service_admission: TemporaryServiceAdmission | None = None,
+        deadline_admission: ExecutionDeadlineAdmission | None = None,
     ) -> Session:
         """Atomically compare a profile through the normal resume transition."""
 
@@ -1220,9 +1223,21 @@ class SessionStore(ABC):
             transition_kwargs["adopted_runtime_identity"] = adopted_runtime_identity
         if temporary_service_admission is not None:
             transition_kwargs["temporary_service_admission"] = temporary_service_admission
+        if deadline_admission is not None:
+            transition_kwargs["deadline_admission"] = deadline_admission
         if store_time_checkpoint_transform is not None:
             transition_kwargs["store_time_checkpoint_transform"] = store_time_checkpoint_transform
         return await self.transition_status_and_checkpoint(session_id, **transition_kwargs)
+
+    def _require_inherited_invocation_admission_capabilities(self) -> None:
+        if not self._supports_active_invocation_execution_profile_protocol():
+            raise NotImplementedError(
+                "This SessionStore does not support atomic active-invocation execution profiles."
+            )
+        if not self.supports_execution_profile_admission:
+            raise NotImplementedError(
+                "This SessionStore does not support atomic execution-profile admission."
+            )
 
     async def admit_session_invocation(
         self,
@@ -1232,14 +1247,7 @@ class SessionStore(ABC):
     ) -> Session:
         """Atomically claim one valid profiled invocation and its interaction."""
 
-        if not self._supports_active_invocation_execution_profile_protocol():
-            raise NotImplementedError(
-                "This SessionStore does not support atomic active-invocation execution profiles."
-            )
-        if not self.supports_execution_profile_admission:
-            raise NotImplementedError(
-                "This SessionStore does not support atomic execution-profile admission."
-            )
+        self._require_inherited_invocation_admission_capabilities()
         if type(admission) is not SessionInvocationAdmission:
             raise TypeError("admission must be a SessionInvocationAdmission.")
         if not checkpoint_preservation._INVOCATION_LIFECYCLE_AUTHORITY_MUTATION_ALLOWED.get():
@@ -1323,6 +1331,8 @@ class SessionStore(ABC):
             transition_kwargs["result_checkpoint_transform"] = admission.result_checkpoint_transform
         if admission.temporary_service_admission is not None:
             transition_kwargs["temporary_service_admission"] = admission.temporary_service_admission
+        if admission.deadline_admission is not None:
+            transition_kwargs["deadline_admission"] = admission.deadline_admission
         if active_profile is None:
             return await self.admit_execution_profile_resume(
                 session_id,
@@ -6128,10 +6138,15 @@ class SessionStore(ABC):
         session at that epoch from the caller holding its run fence. An
         unbounded ``deadline`` removes the stored one. ``renewal`` records the pause a renewed
         ``run_default`` deadline was computed for; any other replacement clears
-        it. The runtime calls this when a resume or a
-        settled approval or question carries ``execution_deadline``, and when a
-        settled pause renews an inherited task-handler deadline, after it has
-        admitted the new deadline.
+        it. Built-in stores commit settled resume deadline changes atomically
+        inside ``transition_status_and_checkpoint``; non-atomic v1 adapters
+        still call this before admission (after the lifecycle v1 check and, for
+        the inherited ``admit_session_invocation``, its execution-profile
+        admission prerequisites), so a later admission failure or concurrent
+        change can leave that separate write in place. Approvals and answers
+        call it after admitting their decision on stores that set
+        ``replaces_execution_deadline_in_admitted_run``, and before admission on
+        other adapters.
 
         Raises ``KeyError`` if the session does not exist. Default raises
         ``NotImplementedError`` before any mutation when unsupported. The runtime

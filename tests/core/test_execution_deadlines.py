@@ -416,9 +416,12 @@ def test_expiry_after_resume_admission_finalizes_before_delivery_returns(
 ):
     async def scenario():
         store = (
-            InMemorySessionStore()
+            InMemorySessionStore(ownership_clock=lambda: clock.wall)
             if store_kind == "memory"
-            else SQLiteSessionStore(tmp_path / "resume-admission.sqlite3")
+            else SQLiteSessionStore(
+                tmp_path / "resume-admission.sqlite3",
+                ownership_clock=lambda: clock.wall,
+            )
         )
         output = StructuredOutputSpec(
             strategy="native",
@@ -721,7 +724,7 @@ def test_failed_step_retry_does_not_receive_a_fresh_child_duration(clock):
 
 def test_continuation_uses_original_expiry_and_rejects_transient_tightening(clock):
     async def run():
-        app, provider = _app()
+        app, provider = _app(store=InMemorySessionStore(ownership_clock=lambda: clock.wall))
         boundary = ExecutionDeadline.after(100)
         events = [
             e

@@ -384,9 +384,9 @@ from cayu.runtime._checkpoint_store import (
 from cayu.runtime._compaction.automatic import AutomaticCompaction
 from cayu.runtime._compaction.explicit import SessionCompaction
 from cayu.runtime._continuation_deadline import (
+    _ResumeDeadlineState,
     after_settle_admission,
     plan_continuation_deadline,
-    prepare_continuation_deadline,
 )
 from cayu.runtime._continuation_task_failure import ApprovalTaskFailureIdentity
 from cayu.runtime._delegated_event_stream import (
@@ -7398,13 +7398,23 @@ class CayuApp(
         fork_workspace = await self._fork_workspace_scope(stored)
         request = self._with_application_run_defaults(request, stored)
         request = _validate_resume_request(request)
-        if stored is not None:
-            stored = await prepare_continuation_deadline(
+        deadline_plan = (
+            None
+            if stored is None
+            else await plan_continuation_deadline(
                 self, stored, request, participant_context=participant_context
             )
-        boundary = resumed_execution_deadline(
-            stored.execution_deadline if stored is not None else ExecutionDeadline()
         )
+        if deadline_plan is not None:
+            stored = deadline_plan.timed_session()
+        target_deadline = stored.execution_deadline if stored is not None else ExecutionDeadline()
+        if (
+            deadline_plan is not None
+            and deadline_plan.deadline_admission is not None
+            and deadline_plan.deadline is not None
+        ):
+            target_deadline = effective_deadline(target_deadline, deadline_plan.deadline)
+        boundary = resumed_execution_deadline(target_deadline)
         boundary.require_admission("resume")
         admission = DeadlineOutcomeAdmission()
         stream = self._session_recovery.resume(
@@ -7413,6 +7423,9 @@ class CayuApp(
             continuation_handoff=continuation_handoff,
             participant_context=participant_context,
             execution_to_wait=execution_to_wait,
+            resume_deadline=(
+                _ResumeDeadlineState() if deadline_plan is None else deadline_plan.resume_state
+            ),
             on_admitted=admission.observe,
         )
         session_id = request.session_id

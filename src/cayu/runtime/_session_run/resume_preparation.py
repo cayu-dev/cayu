@@ -10,6 +10,7 @@ from cayu.budgets.base import BudgetPolicy
 from cayu.collaboration.access import CollaborationAccessContext
 from cayu.execution_profiles import ExecutionProfileIdentity
 from cayu.runtime._external_execution_to_wait import _ExternalExecutionToWait
+from cayu.sessions._deadline_replacement import ExecutionDeadlineAdmission
 from cayu.sessions._foreground_child_checkpoint import (
     ForegroundChildTerminal,
     ForegroundChildWait,
@@ -59,3 +60,6 @@ class _ResumePreparation:
     loaded_session: Session
     recovery_required: bool
     recovered_run_epoch: int | None = None
+    deadline_admission: ExecutionDeadlineAdmission | None = None
+    deadline_blocked: bool = False
+    stale_deadline_fence: SessionRunFenced | None = None

@@ -93,7 +93,16 @@ def model_store_surface(kind):
                 and name not in supported
                 and iscoroutinefunction(operation)
             ):
-                setattr(cls, name, guarded(operation))
+                wrapped = guarded(operation)
+                if kind == "sessions" and name == "admit_session_invocation":
+                    from cayu.sessions.store import SessionStore
+
+                    inherited = getattr(cls, "_runtime_inherited_admit_session_invocation", None)
+                    if operation is SessionStore.admit_session_invocation or (
+                        inherited is not None and operation is inherited
+                    ):
+                        cls._runtime_inherited_admit_session_invocation = wrapped
+                setattr(cls, name, wrapped)
         return cls
 
     return decorate

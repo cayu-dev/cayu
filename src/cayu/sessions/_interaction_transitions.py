@@ -41,6 +41,7 @@ from cayu.sessions.transcript_input import copy_transcript_messages
 from cayu.tools.exposure import ToolCapabilityCeiling, copy_tool_capability_ceiling
 
 if TYPE_CHECKING:
+    from cayu.sessions._deadline_replacement import ExecutionDeadlineAdmission
     from cayu.sessions._temporary_continuation import TemporaryServiceAdmission
 
 
@@ -374,8 +375,19 @@ class SessionInvocationAdmission:
     allow_pending_initial_interaction: bool = False
     temporary_service_admission: TemporaryServiceAdmission | None = None
     store_time_checkpoint_transform: StoreTimeCheckpointTransform | None = None
+    deadline_admission: ExecutionDeadlineAdmission | None = None
 
     def __post_init__(self) -> None:
+        if self.deadline_admission is not None:
+            from cayu.sessions._deadline_replacement import (
+                copy_optional_execution_deadline_admission,
+            )
+
+            object.__setattr__(
+                self,
+                "deadline_admission",
+                copy_optional_execution_deadline_admission(self.deadline_admission),
+            )
         if self.temporary_service_admission is not None:
             from cayu.collaboration._preparation import prepare_contract
             from cayu.sessions._temporary_continuation import TemporaryServiceAdmission

@@ -91,6 +91,7 @@ from cayu.runtime._tool_completion import (
 )
 from cayu.runtime._user_input_recovery_evidence import UserInputRecoveryEvidence
 from cayu.sessions._checkpoint_mutations import SessionRuntimePublicationConflict
+from cayu.sessions._deadline_replacement import execution_deadline_metadata_snapshot
 from cayu.sessions._invocation_terminal_decision import InvocationTerminalDecision
 from cayu.sessions._paired_writes import owed_decision_of_status
 from cayu.sessions._terminal_evidence import (
@@ -1291,6 +1292,7 @@ class TerminalEvidenceFinalization:
         session: Session,
         checkpoint: dict[str, Any] | None,
         expected_run_epoch: int | None = None,
+        on_own_repair: Callable[[int, Session], None] | None = None,
     ) -> tuple[Session, dict[str, Any] | None]:
         """Finish a previous run's terminal publication before claiming the next run.
 
@@ -1319,16 +1321,21 @@ class TerminalEvidenceFinalization:
             raise RuntimeError(
                 f"Session has active work while terminal evidence is incomplete: {session.id}"
             )
-        await self.repair_owned(
+        repair_result = await self.repair_owned(
             session=session,
             inactive_for_seconds=None,
             previous_status=session.status,
             required_run_epoch=expected_run_epoch,
         )
+        won_repair = (
+            IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE in repair_result.actions
+        )
         current = await self._recovery.require_session(session.id)
         # The repair claim fences the expected epoch once and its release
-        # advances it once more. Any other epoch means someone else ran.
-        if expected_run_epoch is not None and current.run_epoch != expected_run_epoch + 2:
+        # advances it once more. Any other epoch or a lost claim means someone else ran.
+        if expected_run_epoch is not None and (
+            not won_repair or current.run_epoch != expected_run_epoch + 2
+        ):
             raise SessionRunFenced(
                 f"Resume expected run epoch {expected_run_epoch}, but the session moved to "
                 f"{current.run_epoch} during terminal repair."
@@ -1344,4 +1351,13 @@ class TerminalEvidenceFinalization:
             raise RuntimeError(
                 "Session terminal evidence recovery did not finish the previous run boundary."
             )
+        if (
+            on_own_repair is not None
+            and expected_run_epoch is not None
+            and current.instance_id == session.instance_id
+            and current.status is session.status
+            and execution_deadline_metadata_snapshot(current.metadata)
+            == execution_deadline_metadata_snapshot(session.metadata)
+        ):
+            on_own_repair(expected_run_epoch, current)
         return current, current_checkpoint

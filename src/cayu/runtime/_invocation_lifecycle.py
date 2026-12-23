@@ -1000,6 +1000,8 @@ def checkpoint_with_invocation_lifecycle_receipt(
         result_session=result_session,
         external_execution_origin=external_execution_origin(command, ledger),
     )
+    if type(command) is AdmitInvocationCommand:
+        _require_receipt_result_matches_command(receipt, command, result_session)
     retained = {
         item.command_identity: item
         for item in ledger.receipts
@@ -1351,10 +1353,13 @@ async def apply_invocation_lifecycle_command(
 
         def admit_checkpoint(session: Session, checkpoint: dict[str, Any] | None, now: datetime):
             from cayu.runtime._producer_output_store import require_native_admission
+            from cayu.sessions._deadline_replacement import require_execution_deadline_admission
             from cayu.sessions._session_continuation_store import require_admission_claim
 
             require_native_admission(checkpoint, copied, now=now)
             require_admission_claim(session, checkpoint, copied)
+            if copied.deadline_admission is not None:
+                require_execution_deadline_admission(session, copied.deadline_admission, now=now)
             require_invocation_admission_source_authority(
                 session,
                 checkpoint,
@@ -1434,6 +1439,7 @@ async def apply_invocation_lifecycle_command(
                             copied.allow_pending_initial_interaction
                         ),
                         temporary_service_admission=temporary_service,
+                        deadline_admission=copied.deadline_admission,
                     ),
                 )
         except Exception as failure:

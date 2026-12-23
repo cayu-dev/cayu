@@ -63,6 +63,11 @@ from cayu.sessions._checkpoint_mutations import (
     RuntimePublicationMutation,
     apply_runtime_publication_checkpoint_mutation,
 )
+from cayu.sessions._deadline_replacement import (
+    ExecutionDeadlineAdmission,
+    copy_optional_execution_deadline_admission,
+    execution_deadline_metadata_snapshot,
+)
 from cayu.sessions._durable_operation_ownership import DurableOperationOwnership
 from cayu.sessions._execution_profile_checkpoint import (
     ActiveInvocationExecutionProfile,
@@ -443,6 +448,9 @@ class AdmitInvocationCommand(_InvocationCommandModel):
     participant_permit_operation: str | None = None
     participant_permit_commitment: str | None = None
     temporary_service_operation_key: str | None = None
+    deadline_admission: ExecutionDeadlineAdmission | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("expected_statuses", mode="before")
     @classmethod
@@ -495,6 +503,11 @@ class AdmitInvocationCommand(_InvocationCommandModel):
             return copy_session_runtime_identity(value)
         return SessionRuntimeIdentity.model_validate(value)
 
+    @field_validator("deadline_admission", mode="before")
+    @classmethod
+    def copy_deadline_admission(cls, value: object) -> ExecutionDeadlineAdmission | None:
+        return copy_optional_execution_deadline_admission(value)
+
     @field_validator("continued_interaction_id")
     @classmethod
     def validate_continued_interaction(cls, value: str | None) -> str | None:
@@ -506,6 +519,12 @@ class AdmitInvocationCommand(_InvocationCommandModel):
 
     @model_validator(mode="after")
     def validate_admission_authority(self) -> AdmitInvocationCommand:
+        if self.deadline_admission is not None and (
+            self.deadline_admission.session_instance_id != self.expected_session_instance_id
+            or self.deadline_admission.expected_run_epoch != self.expected_run_epoch
+            or self.deadline_admission.expected_status not in self.expected_statuses
+        ):
+            raise ValueError("Execution deadline admission conflicts with invocation source.")
         if self.temporary_service_operation_key is not None:
             from cayu.sessions._session_continuation import CONTINUATION_SERVICE_PREFIX
 
@@ -1308,6 +1327,11 @@ def _require_receipt_result_matches_command(
                     or result.runtime_build_provenance
                     != command.adopted_runtime_identity.runtime_build_provenance
                 )
+            )
+            or (
+                command.deadline_admission is not None
+                and execution_deadline_metadata_snapshot(result.metadata)
+                != command.deadline_admission.target_metadata
             )
         ):
             raise RuntimeError("Durable invocation admission receipt forged its result snapshot.")
