@@ -2344,6 +2344,13 @@ where the environment is registered, and are released by the close where it is. 
 without the environment too, since the environment is needed only to continue the
 run. Under the same claim:
 
+A close that has marked the session failed succeeds even when a sweep takes over the
+rest. The owner that took over publishes the closing events and releases the binding,
+and the close reports which moment it lost the session at: `skipped_execution_owner`
+when it was fenced during that work, `skipped_active` when it found the session taken
+over, or `skipped_terminal` when the work was already done. A sweep that loses the
+session reports the same.
+
 - A model call that reached its provider (an assistant turn, a context compaction, or
   an auxiliary call a tool made) has its budget reservations charged at their
   reserved amount (its spend is unknown), under the dispatch identity its purpose

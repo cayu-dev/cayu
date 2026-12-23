@@ -2071,24 +2071,28 @@ class IncompleteSessionRecovery:
                 run_epoch=session.run_epoch,
             )
         ):
-            if external_recovery_record is not None:
-                current = await self._recovery_ownership.require_session(session.id)
-                if (
-                    current.instance_id == session.instance_id
-                    and current.run_epoch != session.run_epoch
-                ):
-                    # A competing owner advanced between the session and
-                    # checkpoint reads. Do not reinterpret that newer profile
-                    # or acquire another epoch from the stale wait snapshot.
-                    # The adapter separately reconciles the exact native ticket.
-                    return IncompleteSessionRecoveryResult(
-                        session_id=session.id,
-                        previous_status=previous_status,
-                        status=current.status,
-                        actions=(IncompleteSessionRecoveryAction.SKIPPED_ACTIVE,),
-                        events=(),
-                        message="Another owner advanced external wait recovery.",
-                    )
+            current = await self._recovery_ownership.require_session(session.id)
+            if (
+                current.instance_id == session.instance_id
+                and current.run_epoch != session.run_epoch
+            ):
+                # A competing owner advanced between the session and
+                # checkpoint reads. Do not reinterpret that newer profile
+                # or acquire another epoch from the stale snapshot. For an
+                # external wait, the adapter separately reconciles the exact
+                # native ticket.
+                return IncompleteSessionRecoveryResult(
+                    session_id=session.id,
+                    previous_status=previous_status,
+                    status=current.status,
+                    actions=(IncompleteSessionRecoveryAction.SKIPPED_ACTIVE,),
+                    events=(),
+                    message=(
+                        "Another owner advanced the session's recovery."
+                        if external_recovery_record is None
+                        else "Another owner advanced external wait recovery."
+                    ),
+                )
             raise RuntimeError(
                 "Active invocation execution profile does not match the recovery epoch."
             )

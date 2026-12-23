@@ -850,7 +850,10 @@ def test_a_sweep_racing_another_closer_fails_each_child_once(monkeypatch, other)
         assert not isinstance(outcome, BaseException), outcome
         if type(outcome) is tuple:
             [outcome] = outcome
-            if outcome.actions == (IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,):
+            if {
+                IncompleteSessionRecoveryAction.SKIPPED_ACTIVE,
+                IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,
+            } & set(outcome.actions):
                 return False
             assert IncompleteSessionRecoveryAction.CLOSED in outcome.actions
             assert IncompleteSessionRecoveryAction.FAILED not in outcome.actions
@@ -1025,6 +1028,147 @@ def test_deleting_a_parent_waiting_on_a_subagent_closes_both_once() -> None:
             for session_id in ("parent", child.id):
                 stored = await app.session_store.load(session_id)
                 assert stored is not None and stored.status is SessionStatus.FAILED
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+
+async def _closed_while(app, monkeypatch, step, sweep):
+    """Close a waiting session, running ``sweep`` right after its store's first ``step``."""
+
+    from cayu import RunRequest
+
+    async for _event in app.run(
+        RunRequest(session_id="raced", agent_name="approver", messages=[Message.text("user", "go")])
+    ):
+        pass
+    store = type(app.session_store)
+    original = getattr(store, step)
+    swept = []
+
+    async def then_sweep(self, *args, **options):
+        result = await original(self, *args, **options)
+        if not swept:
+            swept.append(None)
+            swept[0] = await sweep()
+        return result
+
+    monkeypatch.setattr(store, step, then_sweep)
+    closed = await app.close_session("raced", reason="Nobody will approve it.")
+    return closed, swept[0]
+
+
+async def _assert_ended_once(app) -> None:
+    events = await app.session_store.load_events("raced")
+    assert len(_failures(events)) == 1
+    assert [event.type for event in events].count(EventType.INTERACTION_FAILED) == 1
+
+
+@pytest.mark.parametrize("step", ["transition_status_and_checkpoint", "inspect_session_execution"])
+def test_a_close_the_sweep_finishes_first_still_succeeds(monkeypatch, step) -> None:
+    import asyncio
+
+    from cayu.sessions import IncompleteSessionRecoveryAction
+
+    async def scenario() -> None:
+        app = _app()
+        try:
+            closed, [swept] = await _closed_while(
+                app,
+                monkeypatch,
+                step,
+                lambda: app.reconcile_orphaned_sessions(inactive_for_seconds=0),
+            )
+            assert closed.status is SessionStatus.FAILED
+            assert IncompleteSessionRecoveryAction.CLOSED in closed.actions
+            assert swept.actions == (IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE,)
+            await _assert_ended_once(app)
+            assert await app.reconcile_orphaned_sessions(inactive_for_seconds=0) == ()
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_a_close_another_close_finishes_after_the_checks_replays_it(monkeypatch) -> None:
+    import asyncio
+
+    from cayu import RunRequest
+
+    async def scenario() -> None:
+        app = _app()
+        try:
+            run = RunRequest(
+                session_id="raced", agent_name="approver", messages=[Message.text("user", "go")]
+            )
+            async for _event in app.run(run):
+                pass
+            check = app._session_abandonment._require_closable
+            finished = []
+
+            async def then_close(*args, **options):
+                await check(*args, **options)
+                if not finished:
+                    finished.append(None)
+                    finished[0] = await app.close_session("raced", reason="First.")
+
+            monkeypatch.setattr(app._session_abandonment, "_require_closable", then_close)
+            second = await app.close_session("raced", reason="Second.")
+            assert finished[0].status is second.status is SessionStatus.FAILED
+            [failed] = _failures(await app.session_store.load_events("raced"))
+            assert failed.payload["metadata"]["reason"] == "First."
+            await _assert_ended_once(app)
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_a_finisher_another_owner_fences_reports_the_ended_session(monkeypatch) -> None:
+    import asyncio
+
+    from cayu.sessions import IncompleteSessionRecoveryAction
+    from cayu.sessions.authority import SessionRunFenced
+
+    async def scenario() -> None:
+        app = _app()
+        recovery = type(app._session_recovery)
+        original = recovery.recover_incomplete_session
+        fences = 0
+
+        async def fenced(self, *args, **options):
+            nonlocal fences
+            if fences:
+                fences -= 1
+                raise SessionRunFenced("Interaction-transition receipt belongs to another.")
+            return await original(self, *args, **options)
+
+        monkeypatch.setattr(recovery, "recover_incomplete_session", fenced)
+
+        async def sweep():
+            nonlocal fences
+            fences = 1
+            results = await app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            # The close is fenced next.
+            fences = 1
+            return results
+
+        try:
+            closed, [yielded] = await _closed_while(
+                app, monkeypatch, "transition_status_and_checkpoint", sweep
+            )
+            assert fences == 0
+            assert closed.actions == (
+                IncompleteSessionRecoveryAction.CLOSED,
+                IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,
+            )
+            assert closed.status is SessionStatus.FAILED
+            assert yielded.actions == (IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,)
+            # Nobody finished it, so the next sweep does.
+            [finished] = await app.reconcile_orphaned_sessions(inactive_for_seconds=0)
+            assert finished.actions == (IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE,)
+            await _assert_ended_once(app)
         finally:
             await app.aclose()
 
