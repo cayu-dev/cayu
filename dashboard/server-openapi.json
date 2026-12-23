@@ -29704,7 +29704,6 @@
             "type": "string"
           },
           "text": {
-            "maxLength": 4096,
             "minLength": 1,
             "title": "Text",
             "type": "string"

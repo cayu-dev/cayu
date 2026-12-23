@@ -32,9 +32,9 @@ gates are unavailable for execution and explicitly identify blocked recovery.
 No view promises that a gating call is the only call that can proceed.
 
 Display fields are untrusted text, limited to 32 fields, 128 characters per
-label and 4,096 characters per field after HTML escaping, and 16 KiB of UTF-8
-before escaping. A disclosure whose field outgrows its limit when escaped is
-rejected when constructed. The response declares `html_escaped_text`:
+label after HTML escaping, and 1 MiB of UTF-8 for all of them before escaping.
+One field may take all of that. A disclosure whose label or summary outgrows its
+limit when escaped is rejected when constructed. The response declares `html_escaped_text`:
 render these fields as escaped text, never as Markdown, a template, a command,
 or trusted operator instructions. Escape application-added labels and other UI
 content too. Oversized or invalid projections yield typed unavailable outcomes;
@@ -118,7 +118,7 @@ continue to quarantine pre-execution arguments.
 
 ## Long fields
 
-A value longer than the display field limits above can be shown in part in the view and read whole
+A value that doesn't fit the display limits above can be shown in part in the view and read whole
 on its own. The policy lists it in `HumanReviewDisclosure.long_fields` as a
 `HumanReviewLongField` with a `key`, a `label` and its length in `characters`,
 and returns its complete text from `project_long_field(context, source, key)`.
@@ -195,11 +195,10 @@ app = CayuApp(
 - In a list, an approval's line is the listed argument called `title`, else the first
   listed one that has text (its first line). Only calls approving would run count.
 - Complete selected values are checked for known secrets before formatting or splitting.
-- A long argument is split across numbered fields. The view stays within the
-  limits above, and what doesn't fit is replaced by a note saying how many
-  characters are not shown. Each listed argument that doesn't fit in one field
-  is also a long field, so the approver can read it whole (see Long fields
-  above). The decision still binds the complete arguments.
+- An argument is one field, however long. The view stays within the limits
+  above, and what doesn't fit is replaced by a note saying how many characters
+  are not shown. Each listed argument the view doesn't show whole is also a long
+  field, so the approver can read it on its own (see Long fields above). The decision still binds the complete arguments.
 - Any authenticated recipient may inspect and decide with its `purpose`
   (`"approvals"` by default). Pass `authorize_recipient` to narrow that.
 - The server points the dashboard at that purpose unless the dashboard's

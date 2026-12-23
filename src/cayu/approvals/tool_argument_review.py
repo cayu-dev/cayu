@@ -19,8 +19,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from cayu.approvals.review import (
     _FIELD_LABEL_MAX_CHARS,
-    _FIELD_TEXT_MAX_CHARS,
     _FIELDS_MAX_BYTES,
+    _SUMMARY_TEXT_MAX_CHARS,
     HumanReviewContext,
     HumanReviewDisclosure,
     HumanReviewField,
@@ -76,11 +76,10 @@ class ToolArgumentReview(HumanReviewPolicy):
     policy: the view names the tool and says its arguments are not shown. A
     question from ``ask_user`` shows its question and options only in static
     secret scope, unless ``attest_questions=True`` explicitly attests that text.
-    A long argument is split across numbered fields; the
-    whole view stays within the review limits (32 fields, 16 KiB), and what
-    doesn't fit is replaced by a note saying how many characters are not shown.
-    Every listed argument the view doesn't show in one field is also a long
-    field the approver can read whole. The decision still covers the complete
+    An argument is one field, however long. The whole view stays within the review
+    limits (32 fields, 1 MiB), and what doesn't fit is replaced by a note saying
+    how many characters are not shown. Every listed argument the view doesn't show
+    whole is also a long field the approver can read on its own. The decision still covers the complete
     arguments.
 
     A list of approvals names each by one of these arguments (the view's
@@ -250,7 +249,7 @@ class ToolArgumentReview(HumanReviewPolicy):
         fields, whole = _fit([(label, text) for label, text, _ in entries])
         # The disclosure holds at most 32; the note still counts what's past them.
         long_fields = tuple(
-            HumanReviewLongField(key=key, label=_label(label, 1, 1), characters=len(text))
+            HumanReviewLongField(key=key, label=_label(label), characters=len(text))
             for index, (label, text, key) in enumerate(entries)
             if key is not None and index not in whole
         )[:_MAX_FIELDS]
@@ -297,7 +296,7 @@ class ToolArgumentReview(HumanReviewPolicy):
         if not lines:
             return None
         name, line = next((line for line in lines if line[0].lower() == "title"), lines[0])
-        return HumanReviewField(label=_label(name, 1, 1), text=_pieces(line)[0])
+        return HumanReviewField(label=_label(name), text=_start(line))
 
     def _tool_entries(
         self, source: HumanReviewSource
@@ -329,26 +328,21 @@ def _text(value: object) -> str:
     return text or "(empty)"
 
 
-def _label(base: str, part: int, parts: int) -> str:
-    suffix = f" ({part}/{parts})" if parts > 1 else ""
-    room = _FIELD_LABEL_MAX_CHARS - len(suffix)
-    while len(html.escape(base)) > room:
-        base = base[: max(len(base) - 8, 1)] if len(base) > 1 else ""
-    return (base or "Field") + suffix
+def _label(base: str) -> str:
+    while len(html.escape(base)) > _FIELD_LABEL_MAX_CHARS:
+        base = base[:-8]
+    return base or "Field"
 
 
-def _pieces(text: str) -> list[str]:
-    pieces: list[str] = []
-    start = escaped_size = 0
-    for index, character in enumerate(text):
-        width = len(html.escape(character))
-        if escaped_size + width > _FIELD_TEXT_MAX_CHARS:
-            pieces.append(text[start:index])
-            start, escaped_size = index, 0
-        escaped_size += width
-    if start < len(text):
-        pieces.append(text[start:])
-    return pieces
+def _start(line: str) -> str:
+    """As much of a summary's line as its limit takes once escaped."""
+
+    size = 0
+    for index, character in enumerate(line):
+        size += len(html.escape(character))
+        if size > _SUMMARY_TEXT_MAX_CHARS:
+            return line[:index]
+    return line
 
 
 def _size(fields: list[HumanReviewField]) -> int:
@@ -359,9 +353,9 @@ def _size(fields: list[HumanReviewField]) -> int:
 
 
 def _fit(entries: list[tuple[str, str]]) -> tuple[tuple[HumanReviewField, ...], set[int]]:
-    """Split long text across fields and stop, with a note, before the view's limits.
+    """A field for each entry until the view's limits, then a note of how much is left out.
 
-    Also returns the indexes of the entries shown whole in a single field.
+    Also returns the indexes of the entries shown whole.
     """
 
     fields: list[HumanReviewField] = []
@@ -369,22 +363,21 @@ def _fit(entries: list[tuple[str, str]]) -> tuple[tuple[HumanReviewField, ...], 
     budget = _FIELDS_MAX_BYTES - _NOTE_RESERVE_BYTES
     left_out = 0
     for index, (label, text) in enumerate(entries):
-        pieces = _pieces(text)
-        if len(pieces) == 1 and not left_out:
+        if left_out:
+            left_out += len(text)
+            continue
+        field = HumanReviewField(label=_label(label), text=text)
+        # Room is kept for the note, unless this is the last entry and none is needed.
+        last = index == len(entries) - 1
+        places, room = (_MAX_FIELDS, _FIELDS_MAX_BYTES) if last else (_MAX_FIELDS - 1, budget)
+        if len(fields) < places and _size([*fields, field]) <= room:
+            fields.append(field)
             whole.add(index)
-        for part, piece in enumerate(pieces, start=1):
-            if left_out:
-                left_out += len(piece)
-                continue
-            field = HumanReviewField(label=_label(label, part, len(pieces)), text=piece)
-            if len(fields) < _MAX_FIELDS - 1 and _size([*fields, field]) <= budget:
-                fields.append(field)
-                continue
-            shown = _longest_prefix_that_fits(fields, field, budget)
-            if shown:
-                fields.append(HumanReviewField(label=field.label, text=piece[:shown]))
-            left_out = len(piece) - shown
-            whole.discard(index)
+            continue
+        shown = _longest_prefix_that_fits(fields, field, budget)
+        if shown:
+            fields.append(HumanReviewField(label=field.label, text=text[:shown]))
+        left_out = len(text) - shown
     if left_out:
         fields.append(
             HumanReviewField(

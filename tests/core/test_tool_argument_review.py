@@ -121,22 +121,49 @@ def test_questions_in_dynamic_scope_require_explicit_attestation(tmp_path) -> No
     asyncio.run(scenario())
 
 
-def test_long_arguments_are_split_and_the_rest_is_counted() -> None:
+def test_a_long_argument_is_one_field() -> None:
     body = "".join(f"line {n} <&> of the issue body\n" for n in range(4000))
     policy = ToolArgumentReview({"file_issue": ("title", "body")}, binding_key=KEY)
     view = _view(policy, _source(("file_issue", {"title": "[bot] Lost job", "body": body})))
 
     assert view.status == "permitted", view
-    shown = _shown(view)
-    assert shown[0] == ("title", "[bot] Lost job")
-    assert shown[1][0].startswith("body (1/")
-    assert shown[-1][0] == "Not shown"
-    shown_body = "".join(text for label, text in shown[1:-1])
-    assert body.startswith(shown_body)
-    left_out = int(shown[-1][1].split(" ", 1)[0])
-    assert len(shown_body) + left_out == len(body)
-    assert len(view.fields) <= 32
-    assert all(len(item.text) <= 4096 for item in view.fields)
+    assert _shown(view) == [("title", "[bot] Lost job"), ("body", body)]
+    assert view.long_fields == ()
+
+
+def test_arguments_past_the_views_limit_are_cut_and_the_rest_is_counted() -> None:
+    body = "".join(f"line {n} <&> of the issue body\n" for n in range(40_000))
+    arguments = {"title": "Lost job", "body": body, "labels": "bug"}
+    policy = ToolArgumentReview({"file_issue": tuple(arguments)}, binding_key=KEY)
+    view = _view(policy, _source(("file_issue", arguments)))
+
+    assert view.status == "permitted", view
+    title, (label, shown_body), (note, text) = _shown(view)
+    assert title == ("title", "Lost job") and label == "body" and note == "Not shown"
+    assert shown_body and body.startswith(shown_body)
+    left_out = int(text.split(" ", 1)[0])
+    assert len(shown_body) + left_out == len(body) + len("bug")
+    assert [item.label for item in view.long_fields] == ["body", "labels"]
+
+
+def test_arguments_past_the_field_count_are_counted() -> None:
+    arguments = {f"a{n}": "value" for n in range(40)}
+    policy = ToolArgumentReview({"file_issue": tuple(arguments)}, binding_key=KEY)
+    view = _view(policy, _source(("file_issue", arguments)))
+    assert len(view.fields) == 32
+    assert _shown(view)[-1][1].startswith(f"{9 * len('value')} more characters")
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{f"a{n}": "value" for n in range(32)}, {"body": "x" * (1024 * 1024 - 60)}],
+    ids=["every field", "nearly every byte"],
+)
+def test_arguments_that_just_fit_need_no_note(arguments) -> None:
+    policy = ToolArgumentReview({"file_issue": tuple(arguments)}, binding_key=KEY)
+    view = _view(policy, _source(("file_issue", arguments)))
+    assert view.status == "permitted", view
+    assert _shown(view) == list(arguments.items()) and view.long_fields == ()
 
 
 def test_a_round_of_several_calls_names_each_call() -> None:
@@ -225,13 +252,12 @@ def test_questions_obey_secret_scope_and_explicit_question_attestation(scope, at
 
 
 @pytest.mark.parametrize("character", ['"', "'", "&", "<", "a"])
-def test_escaping_heavy_text_splits_with_forward_progress(character):
-    from cayu.approvals.tool_argument_review import _pieces
-
-    text = character * 10000
-    pieces = _pieces(text)
-    assert "".join(pieces) == text
-    assert all(piece and len(html.escape(piece)) <= 4096 for piece in pieces)
+def test_a_lists_line_stays_within_its_limit_once_escaped(character):
+    policy = ToolArgumentReview({"file_issue": ("title",)}, binding_key=KEY)
+    view = _view(policy, _source(("file_issue", {"title": character * 10000})))
+    assert view.status == "permitted", view
+    assert 4096 - len(html.escape(character)) < len(view.summary.text) <= 4096
+    assert _shown(view) == [("title", character * 10000)]
 
 
 @pytest.mark.parametrize("kind", ["tool", "question", "option", "nested"])

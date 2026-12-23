@@ -11,7 +11,7 @@ pytest.importorskip("fastapi")
 
 from fastapi.testclient import TestClient
 from tests.core.test_human_review import pause
-from tests.core.test_human_review_long_fields import BODY, KEY, _app
+from tests.core.test_human_review_long_fields import KEY, LONG, _app
 
 from cayu.approvals import ToolArgumentReview
 from cayu.server import AuthContext, ServerConfig, create_server
@@ -25,7 +25,7 @@ def test_an_approver_reads_a_long_field_through_the_protected_route(tmp_path) ->
     policy = ToolArgumentReview(
         {"side_effect": ("value",)}, binding_key=KEY, attest_listed_arguments=True
     )
-    app, tool = _app(store, policy, BODY)
+    app, tool = _app(store, policy, LONG)
     asyncio.run(pause(app))
 
     def auth(request):
@@ -44,8 +44,8 @@ def test_an_approver_reads_a_long_field_through_the_protected_route(tmp_path) ->
         assert response.headers["cache-control"] == "no-store"
         field = response.json()
         assert field["status"] == "permitted"
-        assert html.unescape(field["text"]) == BODY
-        assert field["characters"] == len(BODY)
+        assert html.unescape(field["text"]) == LONG
+        assert field["characters"] == len(LONG)
 
         # The reference must name the caller.
         assert client.post(ROUTE, json=body, headers={"x-subject": "guest"}).status_code == 403

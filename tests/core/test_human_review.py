@@ -251,9 +251,9 @@ def test_unauthorized_and_unknown_scope_fail_closed(tmp_path):
     [
         ("<img src=x onerror=alert(1)>", None, "permitted"),
         ("secret-value", "secret-value", "redacted"),
-        ("x" * 4097, None, "unavailable"),
-        # Escaped display text exactly fills the per-field bound.
-        ("x" * 4091 + "&", None, "permitted"),
+        # One field may take the whole view, however much its text grows when escaped.
+        ("&" * (1024 * 1024 - 100), None, "permitted"),
+        ("x" * 1024 * 1024, None, "unavailable"),
     ],
 )
 def test_display_bounds_escaping_and_secret_checks(text, secret, status):
@@ -269,23 +269,23 @@ def test_display_bounds_escaping_and_secret_checks(text, secret, status):
 
 
 def test_disclosure_rejects_fields_that_outgrow_their_bound_when_escaped():
-    # Admitted fields must never overflow the view's bound after escaping.
-    for field in (
-        HumanReviewField(label="Question", text="x" * 4095 + "&"),
-        HumanReviewField(label="<" * 33, text="text"),
-    ):
+    # Admitted labels and summaries must never overflow the view's bounds after escaping.
+    label = HumanReviewField(label="<" * 33, text="text")
+    line = HumanReviewField(label="Question", text="x" * 4095 + "&")
+    for shown in ({"fields": (label,)}, {"summary": label}, {"summary": line}):
         with pytest.raises(ValueError, match="size limit after HTML escaping"):
-            HumanReviewDisclosure(status="permitted", fields=(field,))
+            HumanReviewDisclosure(status="permitted", **shown)
+    assert HumanReviewDisclosure(status="permitted", fields=(line,)).fields == (line,)
 
 
 def test_aggregate_display_bound_measures_utf8_and_reports_unavailable():
-    # 3 x 1500 CJK characters is 13.5 KB of UTF-8 but 27 KB of ASCII-escaped JSON.
-    fitting = [(f"Field {i}", "審" * 1500) for i in range(3)]
+    # 3 x 100,000 CJK characters is 0.9 MB of UTF-8 but 1.8 MB of ASCII-escaped JSON.
+    fitting = [(f"Field {i}", "審" * 100_000) for i in range(3)]
     view = _build_static_review(fitting)
     assert view.status == "permitted"
     assert len(view.fields) == 3
 
-    oversized = [(f"Field {i}", "審" * 2000) for i in range(3)]
+    oversized = [(f"Field {i}", "審" * 120_000) for i in range(3)]
     view = _build_static_review(oversized)
     assert view.status == "unavailable"
     assert not view.fields

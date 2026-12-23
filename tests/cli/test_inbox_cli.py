@@ -148,6 +148,9 @@ def test_a_local_approval_shows_the_reviewed_arguments_and_settles(
 
 
 def test_a_long_argument_is_read_whole_only_with_full(monkeypatch, tmp_path, capsys) -> None:
+    # A view this argument outgrows, without a megabyte of it.
+    for module in ("review", "tool_argument_review"):
+        monkeypatch.setattr(f"cayu.approvals.{module}._FIELDS_MAX_BYTES", 4096)
     policy = ToolArgumentReview(
         {"side_effect": ("value",)}, binding_key=KEY, attest_listed_arguments=True
     )

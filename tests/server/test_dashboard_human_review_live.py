@@ -263,7 +263,7 @@ def test_withheld_and_missing_review_clicks(status):
 
 def test_long_field_click_reads_the_complete_value_then_approves(tmp_path):
     from playwright.async_api import async_playwright, expect
-    from tests.core.test_human_review_long_fields import BODY, KEY
+    from tests.core.test_human_review_long_fields import KEY, LONG
     from tests.core.test_human_review_long_fields import _app as long_field_app
 
     from cayu.approvals import ToolArgumentReview
@@ -276,7 +276,7 @@ def test_long_field_click_reads_the_complete_value_then_approves(tmp_path):
             purpose="delivery",
             attest_listed_arguments=True,
         )
-        app, tool = long_field_app(store, policy, BODY)
+        app, tool = long_field_app(store, policy, LONG)
         await pause(app)
         root = os.environ["CAYU_BROWSER_DASHBOARD_URL"].rstrip("/")
         long_field_bodies = []
@@ -323,10 +323,10 @@ def test_long_field_click_reads_the_complete_value_then_approves(tmp_path):
                     await page.goto(f"{root}/review-test")
                     await page.get_by_role("button", name="Show review").click()
                     show = page.get_by_role(
-                        "button", name=f"Show all {len(BODY):,} characters of value"
+                        "button", name=f"Show all {len(LONG):,} characters of value"
                     )
                     await show.click()
-                    last_line = BODY.splitlines()[-1]
+                    last_line = LONG.splitlines()[-1]
                     await expect(page.locator("pre")).to_contain_text(last_line)
                     await expect(show).to_have_count(0)
                     [body] = long_field_bodies
@@ -338,7 +338,7 @@ def test_long_field_click_reads_the_complete_value_then_approves(tmp_path):
                     await expect(page.get_by_role("alert")).to_have_count(0)
                 finally:
                     await browser.close()
-        assert tool.calls == [{"value": BODY}]
+        assert tool.calls == [{"value": LONG}]
         await store.close()
 
     asyncio.run(scenario())

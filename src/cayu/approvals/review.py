@@ -38,13 +38,16 @@ _REVIEW_KEY_MIN_BYTES = 32
 _REVIEW_KEY_MAX_BYTES = 512
 _REVIEW_KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 
-# Per-field limits apply to the HTML-escaped display text; the aggregate applies
-# to the UTF-8 JSON of the selected fields before escaping.
+# Label and summary limits apply to the HTML-escaped display text. A list of many
+# reviews carries one summary each, so a summary stays short; a field's text has no
+# limit of its own.
 _FIELD_LABEL_MAX_CHARS = 128
-_FIELD_TEXT_MAX_CHARS = 4096
-_FIELDS_MAX_BYTES = 16 * 1024
+_SUMMARY_TEXT_MAX_CHARS = 4096
 # A long field is read on its own, outside the view, up to this many UTF-8 bytes.
 _LONG_FIELD_MAX_BYTES = 1024 * 1024
+# The selected fields together, as UTF-8 JSON before escaping: what a person can read
+# whole one value at a time, they can read in one view.
+_FIELDS_MAX_BYTES = _LONG_FIELD_MAX_BYTES
 _LONG_FIELD_KEY_PATTERN = r"^[A-Za-z0-9._:-]{1,64}$"
 
 
@@ -72,7 +75,7 @@ class HumanReviewField(_ReviewModel):
     """Untrusted plain text selected by the application policy."""
 
     label: str = Field(min_length=1, max_length=_FIELD_LABEL_MAX_CHARS)
-    text: str = Field(min_length=1, max_length=_FIELD_TEXT_MAX_CHARS, repr=False)
+    text: str = Field(min_length=1, repr=False)
 
 
 class HumanReviewLongField(_ReviewModel):
@@ -105,15 +108,13 @@ class HumanReviewDisclosure(_ReviewModel):
 
     @model_validator(mode="after")
     def bound_escaped_fields(self) -> HumanReviewDisclosure:
-        # The view returns escaped text under the same field bounds, so admit only
-        # fields that still fit after escaping instead of failing the view later.
+        # The view returns escaped text under the same bounds, so admit only labels and a
+        # summary that still fit after escaping instead of failing the view later.
+        summary = () if self.summary is None else (self.summary,)
         if any(
             len(html.escape(item.label)) > _FIELD_LABEL_MAX_CHARS
-            or len(html.escape(item.text)) > _FIELD_TEXT_MAX_CHARS
-            for item in (*self.fields, *(() if self.summary is None else (self.summary,)))
-        ) or any(
-            len(html.escape(item.label)) > _FIELD_LABEL_MAX_CHARS for item in self.long_fields
-        ):
+            for item in (*self.fields, *summary, *self.long_fields)
+        ) or any(len(html.escape(item.text)) > _SUMMARY_TEXT_MAX_CHARS for item in summary):
             raise ValueError("Human-review field exceeds its size limit after HTML escaping.")
         if len({item.key for item in self.long_fields}) != len(self.long_fields):
             raise ValueError("Human-review long field keys must be unique.")

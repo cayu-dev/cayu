@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -41,6 +42,9 @@ from cayu.vaults import SecretRedactor
 KEY = b"test-fixture-only-binding-key-32-bytes"
 CONTEXT = HumanReviewContext(recipient="operator", purpose="approvals")
 BODY = "".join(f"line {n} <&> of a long issue body\n" for n in range(2000))
+# Within what one long field may hold, and too much for the view beside anything else: the
+# view measures JSON, where a quote takes two bytes.
+LONG = "\n".join(f"line {n} " + '"' * 1500 for n in range(400))
 
 
 def _source(arguments: dict, *, tool: str = "file_issue") -> HumanReviewSource:
@@ -82,19 +86,18 @@ def _read(policy, source, key, redactor=None):
 
 def test_a_value_the_view_shows_in_part_is_listed_and_read_whole() -> None:
     policy = ToolArgumentReview({"file_issue": ("title", "body")}, binding_key=KEY)
-    source = _source({"title": "Lost job", "body": BODY, "token": "unselected"})
+    source = _source({"title": "Lost job", "body": LONG, "token": "unselected"})
     view = _view(policy, source)
 
     assert view.status == "permitted"
-    # The title fits one field, so only the body is a long field.
+    # The title fits, so only the body is a long field.
     assert [item.model_dump() for item in view.long_fields] == [
-        {"key": "1.2", "label": "body", "characters": len(BODY)}
+        {"key": "1.2", "label": "body", "characters": len(LONG)}
     ]
     field = _read(policy, source, "1.2")
     assert field.status == "permitted"
-    assert html.unescape(field.text) == BODY
-    assert field.characters == len(BODY)
-    assert len(field.text) > 16 * 1024
+    assert html.unescape(field.text) == LONG
+    assert field.characters == len(LONG)
 
 
 def test_only_listed_fields_open_and_unselected_arguments_never_do() -> None:
@@ -148,16 +151,17 @@ def test_long_fields_bind_into_the_reference() -> None:
     policy = ToolArgumentReview({"file_issue": ("body",)}, binding_key=KEY)
     short = _view(policy, _source({"body": "short"}))
     assert short.long_fields == ()
-    longer = _view(policy, _source({"body": BODY}))
-    shorter_long = _view(policy, _source({"body": BODY[:-1]}))
+    longer = _view(policy, _source({"body": LONG}))
+    shorter_long = _view(policy, _source({"body": LONG[:-1]}))
     assert longer.reference.content_tag != shorter_long.reference.content_tag
 
 
-def test_the_existing_view_limits_still_hold() -> None:
+def test_the_view_stays_within_its_limit() -> None:
     policy = ToolArgumentReview({"file_issue": ("body",)}, binding_key=KEY)
-    view = _view(policy, _source({"body": BODY * 4}))
-    assert len(view.fields) <= 32
-    assert all(len(item.text) <= 4096 for item in view.fields)
+    view = _view(policy, _source({"body": LONG * 4}))
+    assert view.status == "permitted"
+    shown = [{"label": item.label, "text": html.unescape(item.text)} for item in view.fields]
+    assert len(json.dumps(shown, ensure_ascii=False).encode()) <= 1024 * 1024
 
 
 def test_too_long_values_are_unavailable() -> None:
@@ -189,7 +193,7 @@ def test_an_approver_reads_a_long_argument_whole_then_approves(tmp_path) -> None
         policy = ToolArgumentReview(
             {"side_effect": ("value",)}, binding_key=KEY, attest_listed_arguments=True
         )
-        app, tool = _app(store, policy, BODY)
+        app, tool = _app(store, policy, LONG)
         await pause(app)
         view = await app.inspect_human_review("review-session", context=CONTEXT)
         assert view.status == "permitted", view
@@ -197,9 +201,9 @@ def test_an_approver_reads_a_long_argument_whole_then_approves(tmp_path) -> None
         field = await app.read_human_review_long_field(
             "review-session", reference=view.reference, key=long_field.key
         )
-        assert html.unescape(field.text) == BODY
+        assert html.unescape(field.text) == LONG
         await resolve(app, decision(view, approval=True))
-        assert tool.calls == [{"value": BODY}]
+        assert tool.calls == [{"value": LONG}]
         # The approval is settled, so its reference reads nothing any more.
         with pytest.raises(HumanReviewConflict):
             await app.read_human_review_long_field(
