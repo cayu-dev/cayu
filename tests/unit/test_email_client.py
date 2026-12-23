@@ -452,7 +452,7 @@ def test_the_cap_counts_a_utc_day_and_a_bounce_suppresses_its_recipient() -> Non
     assert _refused(_sending(fake, "k2")).code == "mail_daily_cap_reached"
     now[0] += timedelta(days=1)
     assert _run(fake.client().settings())["sending"]["sent_today"] == 0
-    fake.bounce(sent, "ana@example.com")
+    _run(fake.bounce(sent, "ana@example.com"))
     found = _run(fake.client().find_send("k1"))
     assert found is not None and found["recipients"][0]["state"] == "bounced"
     error = _refused(_sending(fake, "k2"))

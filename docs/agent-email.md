@@ -48,6 +48,9 @@ Each part works alone: the client without the tools, the tools without the appro
   outcome `already_picked_up` and is left to that session. When the confirm succeeds and reading the
   waiting mail then fails, the error still holds each outcome in `confirmed`. Nothing polls: the tool
   asks when the model calls it.
+- **A reserved reply.** A reply still on its way to the session it answers has the outcome
+  `reserved` when another session confirms it, and the answer says to leave it alone. If its own
+  session doesn't take it, it shows up in the waiting mail and can be confirmed then.
 - **Untrusted content.** Anyone allowed to write decides what a mail says, so the three reading
   tools declare `untrusted_content_source`. Name them as taint sources of a `TaintAwareToolPolicy`
   to guard the Agent's external tools; `cayu check` reports them otherwise. `sender_proven` says
@@ -182,6 +185,52 @@ It says what happened and to which message, never a subject, an address or text:
 `body` of the task's input, with the `event`, its `event_id` and the `message`'s `id`, which
 `read_message` reads. Answering an event with an error leaves its mail waiting.
 
+## Replies go back to the session
+
+Registering an agent with `email_send` also handles `mail.reply`, `mail.bounced` and
+`mail.complained` on the tool's slot, so a session gets the answers to the mail it sent. An event the
+application handles itself, before or after, stays with the application's handler.
+
+- **A reply** is added to the session that sent the mail, once: its new text, who wrote it, whether
+  the address was proven, whether it is automatic mail, its subject, attachments and ids. It is
+  marked as content from outside, and counts as a result of `email_read_mail` for a
+  `TaintAwareToolPolicy`. No larger than a tool's answer, it is cut with `shortened: true`.
+- **When the session gets it.** A running session gets it after its current turn, and one whose turn
+  had ended is resumed with it. A session waiting for a person's approval or answer goes on
+  waiting: a mail is never that decision. See
+  [content from outside the application](runtime-contracts.md#content-from-outside-the-application).
+- **A bounce or a complaint** adds the event's name, the message's id and the recipient's position,
+  once. It reads and confirms nothing.
+- **One session has a reply.** The receiver confirms it for the session before it answers the event.
+  It refuses a reply whose session isn't in this application's store, was stopped and waits for
+  nothing, or has no agent here. A refused reply waits as other mail does, for `email_take_mail`.
+- **Something must run the task.** The rest happens in a task of the type `email-event.v1`,
+  which every `run_task_worker` of the application runs itself; a worker whose query names types
+  has to name this one. The receiver takes a reply only when it knows that such a worker runs: one
+  in its own process, or one of the same Release that has run a small probe task of the type, which
+  is queued when a worker or the receiving process starts. Otherwise the reply waits, and the
+  receiver queues a probe, unless one is due already, so that a worker that starts only for due
+  work has something to start for. An application that knows better says so.
+- **Failures.** A task that fails for now, because the service or the session's last run isn't
+  ready, is queued again with growing waits for up to a day. A resume the application's current
+  agent refuses keeps the mail queued in its session.
+
+`email.resume_on_reply(app, slot="email", *, client=None, context=None, prepare_resume=None,
+runs_tasks=False)` does the same for an application that sends with `EmailClient`, or to say what
+registering the tool can't:
+
+```python
+email.resume_on_reply(app, runs_tasks=True)
+```
+
+`runs_tasks` says that a worker runs the application's tasks, `context` is whom a
+`SessionMessageAccessPolicy` is asked about (without it such an application refuses the events), and
+`client` is the connection client, the tools' own when left out. `prepare_resume` changes the resume
+of a session, for example to adopt the present agent for sessions that began before it changed,
+which also needs the application's `ExecutionProfilePolicy`. Only
+a received event makes a task of this type run: one created any other way fails. A send through `EmailClient` names its `session` for a reply to
+find it. The application needs a task store and the `server` packages.
+
 ## Testing with a fake email
 
 `cayu.connectors.email.testing.FakeEmail` is a connection client that answers every call from
@@ -201,10 +250,22 @@ assert sent.to == ("ana@example.com",) and sent.in_reply_to == message_id
 - **Arriving mail.** `await receive(sender, text, *, subject, new_text, html, attachments,
   in_reply_to, sender_proven, automatic, ...)` puts in a mail and answers its id. It is let in as
   the service would: from a proven sender on `senders`, or a proven sender answering mail that was
-  sent to them. Any other is in `held` until `await release(id)`. Received mail waits to be taken;
-  no event is delivered to the application's handlers.
+  sent to them. Any other is in `held` until `await release(id)`. Received mail waits to be taken.
+- **Events.** After `deliver_to(app)`, mail that arrives or bounces is also an event for `app`'s
+  handlers, given to its receiver as the service would. `events` holds each with the `status` it was
+  answered, and `await send_again(event_id)` sends one again. Until a reply's event is answered for
+  good, another session's confirm of it is `reserved`. The tasks run in a worker of `app`:
+
+  ```python
+  from cayu.tasks import run_task_worker_until_idle
+
+  email.resume_on_reply(app, client=fake, runs_tasks=True)
+  fake.deliver_to(app)
+  await fake.receive("ana@example.com", "Yes, Tuesday works.", in_reply_to=fake.sent[0].id)
+  await run_task_worker_until_idle(app, app.task_store, handler, worker_id="test")
+  ```
 - **Sent mail.** `sent` holds each `SentEmail` as it was given, attachments included, and
-  `message(id)` is any message as it stands. `bounce(id, recipient)` marks a recipient bounced, or
+  `message(id)` is any message as it stands. `await bounce(id, recipient)` marks a recipient bounced, or
   with `complained=True` complained, and later sends to them are refused. `send_state = "unknown"`
   makes sends end in that state.
 - **Refusals.** Set what causes one: `daily_cap`, `paused`, `suppressed`, `max_recipients`,

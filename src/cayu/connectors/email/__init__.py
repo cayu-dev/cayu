@@ -9,7 +9,8 @@ application holds no mail credential: it needs a Cayu Cloud that serves agent em
 ``tools(client=None, slot="email")`` answers ``email_take_mail``, ``email_list_mail`` and
 ``email_read_mail``; with ``include_writes=True`` also ``email_send`` and
 ``email_propose_sender``. ``approval_policy(inner)`` asks for approval before each send;
-``review_fields()`` shows the approver all of it. See ``docs/agent-email.md``.
+``review_fields()`` shows the approver all of it. ``resume_on_reply(app, slot="email")`` gives a
+session the replies to mail it sent, which an agent with ``email_send`` has already. See ``docs/agent-email.md``.
 """
 
 from typing import Any as _Any

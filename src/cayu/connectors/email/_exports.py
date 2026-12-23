@@ -7,6 +7,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "EmailContent": ("cayu.connectors.email.client", "EmailContent"),
     "EmailError": ("cayu.connectors.email.client", "EmailError"),
     "approval_policy": ("cayu.connectors.email.toolkit", "approval_policy"),
+    "resume_on_reply": ("cayu.connectors.email.replies", "resume_on_reply"),
     "review_fields": ("cayu.connectors.email.toolkit", "review_fields"),
     "tools": ("cayu.connectors.email.toolkit", "tools"),
 }

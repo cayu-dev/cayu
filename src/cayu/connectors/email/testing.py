@@ -21,15 +21,19 @@ import json
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
 from cayu._clock import utc_clock
 from cayu.connections import MAX_BODY_BYTES, ConnectionCallError, ConnectionResponse, Query
 from cayu.connections.client import checked_headers
+from cayu.connections.slots import event_matches
 from cayu.connectors.email.client import DEFAULT_SLOT, EmailAttachment, EmailClient
+
+if TYPE_CHECKING:
+    from cayu.applications import CayuApp
 
 CONTRACT = "cayu.agent-email/v1"
 DEFAULT_ADDRESS = "helpdesk@example.com"
@@ -83,6 +87,17 @@ class SentEmail:
     attachments: tuple[EmailAttachment, ...]
     in_reply_to: str | None
     session: Mapping[str, str | None] | None
+
+
+@dataclass(frozen=True)
+class FakeEvent:
+    """An event the fake gave the application's receiver, and the last answer it got: ``status``
+    202 for one that was taken, 404 for one refused, 503 for one the service would send again."""
+
+    event_id: str
+    event: str
+    body: Mapping[str, Any]
+    status: int
 
 
 @dataclass
@@ -142,11 +157,17 @@ class FakeEmail:
         #: Each proposed sender's ``address``, ``state``, ``at`` and ``reason``, by its address;
         #: ``decide()`` settles one.
         self.proposals: dict[str, dict[str, Any]] = {}
+        #: Every event given to the application of ``deliver_to()``, oldest first.
+        self.events: list[FakeEvent] = []
+        self._app: CayuApp | None = None
+        #: Replies whose event is still to be answered for good: no session is shown them.
+        self._undelivered: set[str] = set()
         self._clock = utc_clock(clock)
         self._messages: dict[str, dict[str, Any]] = {}
         self._contents: dict[tuple[str, str], tuple[str, bytes]] = {}
         self._keys: dict[str, tuple[str, str]] = {}
         self._ids = itertools.count(1)
+        self._event_ids = itertools.count(1)
         self._faults: list[_Fault] = []
 
     def client(self) -> EmailClient:
@@ -232,11 +253,85 @@ class FakeEmail:
         await self._let_in(message)
 
     async def _let_in(self, message: dict[str, Any]) -> None:
-        """Every arriving mail passes here once it is the Agent's, so it is where an event for it
-        would be handed on. None is: the mail waits, as for an application that takes no email
-        events."""
+        """Every arriving mail passes here once it is the Agent's: an event for it goes to the
+        application of ``deliver_to()``, a reply's to the session it answers where the slot takes
+        it. Refused, or without an application or a handler, the mail waits."""
 
         self._messages[message["id"]] = message
+        body = {
+            "message": {name: message[name] for name in ("id", "thread_id")},
+            "in_reply_to": message["in_reply_to"],
+        }
+        session = (self._messages.get(message["in_reply_to"] or "") or {}).get("session")
+        if session is not None:
+            self._undelivered.add(message["id"])
+            status = await self._send_event("mail.reply", {**body, "session": session})
+            if status == 503:
+                return
+            self._undelivered.discard(message["id"])
+            if status == 202:
+                return
+        await self._send_event("mail.new", body)
+
+    def deliver_to(self, app: CayuApp) -> None:
+        """Give ``app``'s handlers the events of mail that arrives or bounces from now on, as its
+        receiver would: with the same checks, one task for each event, and the same answer, kept
+        in ``events``. A worker of ``app`` runs the tasks. Say so with
+        ``resume_on_reply(app, runs_tasks=True)`` when it runs only after the mail arrives."""
+
+        self._app = app
+
+    async def send_again(self, event_id: str) -> int:
+        """Send an event once more, as the service does after a 503 or a lost answer, and answer
+        its status."""
+
+        [sent] = [item for item in self.events if item.event_id == event_id]
+        status = await self._handed_on(sent.event, sent.body)
+        assert status is not None
+        self.events[self.events.index(sent)] = replace(sent, status=status)
+        message_id = sent.body["message"]["id"]
+        if status != 503 and message_id in self._undelivered:
+            self._undelivered.discard(message_id)
+            if status != 202:
+                body = {name: sent.body[name] for name in ("message", "in_reply_to")}
+                await self._send_event("mail.new", body)
+        return status
+
+    async def _send_event(self, event: str, fields: Mapping[str, Any]) -> int | None:
+        """Give the application a new event; None when its slot doesn't take it."""
+
+        # Unique for the application, which may have a fake on another slot too.
+        event_id = f"evt_{self.slot}_{next(self._event_ids):02d}"
+        head = {"contract": CONTRACT, "event": event, "event_id": event_id, "at": self._now()}
+        body = {**head, **copy.deepcopy(dict(fields))}
+        status = await self._handed_on(event, body)
+        if status is not None:
+            self.events.append(FakeEvent(event_id, event, body, status))
+        return status
+
+    async def _handed_on(self, event: str, body: Mapping[str, Any]) -> int | None:
+        receiver = None if self._app is None else self._app._cloud_webhook_receiver
+        scope = "mail:read" if event in ("mail.reply", "mail.new") else "mail:send"
+        if receiver is None or scope not in self.scopes or not self.declared:
+            return None
+        handlers = receiver.slot_handlers(self.slot)
+        if not any(event_matches(name, event) for item in handlers for name in item.events):
+            return None
+        from cayu.server.cloud_webhooks import CloudWebhookDelivery
+
+        claims = {
+            "jti": f"whd_{body['event_id']}",
+            "org": "org-example",
+            "kind": "connector",
+            "connection": "email",
+            "slot": self.slot,
+            "sender": "email",
+            "delivery_id": body["event_id"],
+            "received_at": body["at"],
+        }
+        headers = {"content-type": "application/json"}
+        delivery = CloudWebhookDelivery.from_claims(claims, headers, json.dumps(body).encode())
+        return (await receiver.answer(handlers, delivery)).status_code
 
     def _sent_before(self, message: dict[str, Any] | None) -> dict[str, Any] | None:
         """The newest sent message of those ``message`` and its predecessors are."""
@@ -247,15 +342,23 @@ class FakeEmail:
 
     # ---------------------------------------------------------------- behaviour
 
-    def bounce(self, message_id: str, recipient: str, *, complained: bool = False) -> None:
+    async def bounce(self, message_id: str, recipient: str, *, complained: bool = False) -> None:
         """Say that ``recipient`` of a sent message won't get it, or with ``complained`` that
-        they reported it. Later sends to them are refused (``suppressed``)."""
+        they reported it. Later sends to them are refused (``suppressed``), and the application
+        of ``deliver_to()`` gets the event."""
 
         state = "complained" if complained else "bounced"
-        for item in self._messages[message_id]["recipients"]:
+        message = self._messages[message_id]
+        for place, item in enumerate(message["recipients"]):
             if _folded(item["address"]) == _folded(recipient):
                 item.update(state=state, at=self._now())
                 self.suppressed[_folded(recipient)] = state
+                body = {
+                    "message": {name: message[name] for name in ("id", "thread_id")},
+                    "recipient": place,
+                    "session": message["session"],
+                }
+                await self._send_event(f"mail.{state}", body)
                 return
         raise KeyError(recipient)
 
@@ -641,7 +744,7 @@ def _waiting(fake: FakeEmail, call: Call) -> ConnectionResponse:
     waiting = [
         {name: value for name, value in message.items() if name != "text"}
         for message in fake._messages.values()
-        if message["state"] == "waiting"
+        if message["state"] == "waiting" and message["id"] not in fake._undelivered
     ]
     return _page(call, waiting, newest_first=False)
 
@@ -658,6 +761,11 @@ def _confirm(fake: FakeEmail, call: Call) -> ConnectionResponse:
         if message is None or message["direction"] != "received":
             items.append({"id": message_id, "outcome": "not_found", "picked_up": None})
             continue
+        if message_id in fake._undelivered and message["state"] == "waiting":
+            answered = fake._messages[message["in_reply_to"]]
+            if answered["session"] != session:
+                items.append({"id": message_id, "outcome": "reserved", "picked_up": None})
+                continue
         if message["state"] == "waiting":
             message.update(state="picked_up", picked_up={"session": session, "at": fake._now()})
         mine = message["picked_up"]["session"] == session

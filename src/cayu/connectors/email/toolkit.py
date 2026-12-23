@@ -7,6 +7,7 @@ import json
 import mimetypes
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from functools import partial
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -79,6 +80,9 @@ _MOST_MESSAGES = _common.ANSWER_BUDGET_BYTES // len(
 )
 #: The longest outcome of a confirm, which bounds what its outcomes take in an answer.
 _LONGEST_OUTCOME = "already_picked_up"
+#: Said with the outcomes when one is ``reserved``, not in the tool's description: a session keeps
+#: the description it started with, and one that changes is refused when the session goes on.
+_RESERVED = "Leave a reserved message alone: it is on its way to the session it answers."
 #: The built-in types alone, so a file has the same type on every machine.
 _TYPES = mimetypes.MimeTypes()
 
@@ -101,6 +105,7 @@ def tools(
     a sender, calling through ``client`` (default: Cayu Cloud's broker)."""
 
     from cayu.connectors.email._sends import send_reconciler
+    from cayu.connectors.email.replies import handle_by_default
 
     resolved = _common.resolved_client(client)
     kinds: tuple[type[_EmailTool], ...] = (_TakeMail, _ListMail, _ReadMail)
@@ -119,6 +124,8 @@ def tools(
     for tool in made:
         if isinstance(tool, _Send):
             tool.tool_effect_reconciler = send_reconciler(resolved, slot)
+            # A reply to what it sends goes back to the session that sent it.
+            tool.on_registered = partial(handle_by_default, slot=slot, client=resolved)
     return made
 
 
@@ -235,6 +242,9 @@ def error_result(
         structured["confirmed"] = confirmed
         shown = json.dumps(confirmed, ensure_ascii=False, separators=(",", ":"))
         content += f" Only the waiting mail couldn't be read. confirmed: {shown}"
+        if _any_reserved(confirmed):
+            structured["advice"] = f"{advice} {_RESERVED}"
+            content += f" {_RESERVED}"
     return ToolResult(
         content=_common.storable(content), structured=_common.storable(structured), is_error=True
     )
@@ -313,13 +323,14 @@ class _TakeMail(_EmailTool):
         ids = _strings(args, "confirm")
         # What a confirm did can't be left untold, so one whose outcomes wouldn't fit isn't made.
         expected = [{"id": message_id, "outcome": _LONGEST_OUTCOME} for message_id in ids]
-        nothing = {"confirmed": expected, "messages": [], "more": False}
+        nothing = {"confirmed": expected, "advice": _RESERVED, "messages": [], "more": False}
         if not _common.answer_fits(_common.answer_result(_common.storable(nothing))):
             raise _InvalidArguments("confirm names too many ids for one answer; confirm fewer.")
         confirmed = await email.confirm(ids, await _session(ctx)) if ids else []
         outcomes = _common.storable(
             [{name: item.get(name) for name in ("id", "outcome")} for item in confirmed]
         )
+        reserved = {"advice": _RESERVED} if _any_reserved(outcomes) else {}
         try:
             page = await email.waiting(limit=limit)
             items = _items(page)
@@ -328,7 +339,7 @@ class _TakeMail(_EmailTool):
 
         def answer(messages: list[dict[str, Any]]) -> dict[str, Any]:
             more = len(messages) < len(items) or page.get("next_cursor") is not None
-            return {"confirmed": outcomes, "messages": messages, "more": more}
+            return {"confirmed": outcomes, **reserved, "messages": messages, "more": more}
 
         # The messages left out still wait, so the next call has them.
         count = _fitting(items, answer)
@@ -617,6 +628,10 @@ def _content_type(name: str) -> str:
     if encoding == "gzip":
         return "application/gzip"
     return kind if kind is not None and encoding is None else "application/octet-stream"
+
+
+def _any_reserved(outcomes: list[dict[str, Any]]) -> bool:
+    return any(item.get("outcome") == "reserved" for item in outcomes)
 
 
 def _items(page: Mapping[str, Any]) -> list[dict[str, Any]]:

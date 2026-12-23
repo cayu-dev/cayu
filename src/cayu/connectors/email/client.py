@@ -208,6 +208,8 @@ class EmailClient:
         """Say that ``session`` has the ``messages`` (ids), once they are part of what it keeps:
         each one's ``outcome`` in the order given. ``picked_up`` is this session's, now or since
         an earlier confirm; ``already_picked_up`` is another session's, to be left to it;
+        ``reserved`` is a reply still on its way to the session it answers, which nobody has yet:
+        leave it, and confirm it only if it shows up in the waiting mail afterwards;
         ``not_found`` isn't a received message."""
 
         if isinstance(messages, (str, bytes)):
