@@ -428,6 +428,68 @@ def test_a_slack_mention_reaches_its_slot_and_others_are_refused() -> None:
     asyncio.run(scenario())
 
 
+def _mail(event: object, **fields: Any) -> bytes:
+    return json.dumps({"event": event, "event_id": "evt_1", **fields}).encode()
+
+
+def test_an_email_event_reaches_the_handler_that_names_it_once() -> None:
+    async def scenario() -> None:
+        app = _app()
+        app.require_connection("email", connectors=("agent-email",))
+        app.on_connection_event("email", events=["mail.new"], task=TaskCreate(type="read-mail"))
+        source = {"kind": "connector", "connection": "mail_1", "slot": "email"}
+
+        async def deliver(client: httpx.AsyncClient, body: bytes, jti: str) -> httpx.Response:
+            headers = _headers(body, delivery=jti, source=source, sender="email")
+            path = "/.cayu/webhooks/connections/email"
+            return await client.post(path, content=body, headers=headers)
+
+        taken = _mail("mail.new", message={"id": "msg_1"})
+        async with _client(app) as client:
+            first = await deliver(client, taken, "whd_1")
+            again = await deliver(client, taken, "whd_1")
+            # Events no handler names, one with no name, and one whose name can't be one: each
+            # answer is final, so the mail waits instead of holding later deliveries back.
+            refused = [
+                await deliver(client, _mail(event), f"whd_{place}")
+                for place, event in enumerate(("mail.reply", "mail", None, 7, "Mail!"), start=2)
+            ]
+        assert (first.status_code, again.status_code) == (202, 202)
+        assert first.json() == {"task_id": again.json()["task_id"], "duplicate": False}
+        assert again.json()["duplicate"] is True
+        assert [answer.status_code for answer in refused] == [404] * 5
+        [task] = await _tasks(app)
+        assert (task.type, task.input["event"], task.input["sender"]) == (
+            "read-mail",
+            "mail.new",
+            "email",
+        )
+        assert json.loads(task.input["body"])["message"] == {"id": "msg_1"}
+
+    asyncio.run(scenario())
+
+
+def test_a_handler_for_mail_takes_every_email_event() -> None:
+    events = ("mail.new", "mail.reply", "mail.bounced", "mail.complained")
+    app = _app()
+    app.on_connection_event("email", events=["mail"], task=TaskCreate(type="mail"))
+    receiver = app._cloud_webhook_receiver
+    assert receiver is not None
+    claims = {
+        "jti": "whd_1",
+        "org": "org_1",
+        "kind": "connector",
+        "connection": "mail_1",
+        "slot": "email",
+        "sender": "email",
+        "received_at": "2026-12-19T08:00:00Z",
+    }
+    for event in events:
+        delivery = CloudWebhookDelivery.from_claims(claims, {}, _mail(event))
+        assert delivery.event == event
+        assert receiver._matching(receiver.slots["email"], delivery) is not None
+
+
 def test_an_unsubscribed_delivery_is_refused_without_reading_its_body() -> None:
     app = _subscribed()
     receiver = app._cloud_webhook_receiver

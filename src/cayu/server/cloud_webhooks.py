@@ -144,7 +144,8 @@ class CloudWebhookDelivery:
     ``connection``, ``slot`` and ``event`` for ``kind`` ``connector``: ``event`` is the
     sender's event, ``app_mention`` for a Slack mention, ``pull_request.opened`` (event and
     action) for a GitHub event. ``body`` is the bytes the token names; the sender's query
-    string isn't, and isn't kept.
+    string isn't, and isn't kept. An event of the Agent's own email is ``mail.reply``,
+    ``mail.new``, ``mail.bounced`` or ``mail.complained``.
     """
 
     delivery_id: str
@@ -652,7 +653,7 @@ def _overlaps(first: str, second: str) -> bool:
 
 
 def _connection_event(sender: str, headers: Mapping[str, str], body: bytes) -> str | None:
-    """The sender's event: Slack's ``event.type``; GitHub's ``X-GitHub-Event`` and action."""
+    """The sender's event, read where that sender names it (``_EVENT_NAMES``)."""
 
     try:
         payload = json.loads(body)
@@ -660,14 +661,29 @@ def _connection_event(sender: str, headers: Mapping[str, str], body: bytes) -> s
         payload = None
     if not isinstance(payload, dict):
         payload = {}
-    if sender == "slack":
-        event = payload.get("event")
-        name = event.get("type") if isinstance(event, dict) else None
-    elif sender == "github":
-        name = headers.get("x-github-event")
-        action = payload.get("action")
-        if name and type(action) is str and action:
-            name = f"{name}.{action}"
-    else:
-        name = None
+    read = _EVENT_NAMES.get(sender)
+    name = None if read is None else read(headers, payload)
     return name if type(name) is str and CONNECTION_EVENT_PATTERN.fullmatch(name) else None
+
+
+def _slack_event(headers: Mapping[str, str], payload: dict[str, Any]) -> object:
+    event = payload.get("event")
+    return event.get("type") if isinstance(event, dict) else None
+
+
+def _github_event(headers: Mapping[str, str], payload: dict[str, Any]) -> object:
+    name, action = headers.get("x-github-event"), payload.get("action")
+    return f"{name}.{action}" if name and type(action) is str and action else name
+
+
+def _named_event(headers: Mapping[str, str], payload: dict[str, Any]) -> object:
+    return payload.get("event")
+
+
+#: How each sender names its event: Slack in ``event.type``, GitHub in ``X-GitHub-Event`` and
+#: the body's action, the Agent's own email in ``event``.
+_EVENT_NAMES: Final[Mapping[str, Callable[[Mapping[str, str], dict[str, Any]], object]]] = {
+    "slack": _slack_event,
+    "github": _github_event,
+    "email": _named_event,
+}

@@ -154,6 +154,34 @@ page = await client.waiting()
 | `send_key_reused` | An earlier call with this key sent another message, `detail["message_id"]` |
 | `senders_in_code` | The allowed senders are written in the application's code, so none can be proposed |
 
+## Events
+
+A Cayu Cloud that serves agent email sends the Agent an event when something happens to its mail,
+through the same slot. A handler makes each one a task:
+
+```python
+from cayu.tasks.creation import TaskCreate
+
+app.on_connection_event(
+    "email", events=["mail.new"], task=TaskCreate(type="read-mail", assigned_agent_name="desk")
+)
+```
+
+| Event | What happened |
+| --- | --- |
+| `mail.new` | A mail arrived and waits to be taken |
+| `mail.reply` | A mail arrived that answers one a session sent |
+| `mail.bounced` | A recipient won't get a message the Agent sent |
+| `mail.complained` | A recipient reported a message the Agent sent as unwanted |
+
+`mail` takes all four. The slot declares the events its handlers name, and only those are sent, so an
+Agent without a handler for `mail.new` isn't woken: the mail waits until a session takes it. An
+event is delivered as every
+[event through a connection](cayu-cloud.md#webhooks-cayu-cloud-verifies) is, one task for each however often it is sent.
+It says what happened and to which message, never a subject, an address or text: its JSON is the
+`body` of the task's input, with the `event`, its `event_id` and the `message`'s `id`, which
+`read_message` reads. Answering an event with an error leaves its mail waiting.
+
 ## Testing with a fake email
 
 `cayu.connectors.email.testing.FakeEmail` is a connection client that answers every call from
