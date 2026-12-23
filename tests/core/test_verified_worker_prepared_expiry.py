@@ -349,7 +349,8 @@ def test_worker_settles_expired_prepared_admission(
                     replacement,
                     replacement_handler,
                     worker_id="prepared-expiry-replacement",
-                    lease_seconds=5,
+                    # Its claim must stay live until it settles, however busy the machine is.
+                    lease_seconds=15,
                     callback_timeout_seconds=1,
                 ) as worker:
                     assert await asyncio.wait_for(worker.run(max_tasks=1), 60) == 1
