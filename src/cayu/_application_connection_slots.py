@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from cayu.connections.slots import (
     MAX_CONNECTION_SLOTS,
@@ -42,6 +42,7 @@ class ConnectionSlotEntrances:
         connectors: Iterable[str] = (),
         scopes: Iterable[str] = (),
         description: str | None = None,
+        settings: Mapping[str, Any] | None = None,
     ) -> ConnectionSlot:
         """Declare a connection slot: an outside system the application calls through, by name.
 
@@ -54,6 +55,10 @@ class ConnectionSlotEntrances:
         and description given here win and the scopes are both's. Cayu Cloud shows the
         declaration when an admin binds the Agent's slots; the binding, not the declaration,
         decides what calls through the slot may do.
+
+        ``settings`` are a JSON object for the slot's connector, on a slot whose
+        ``connectors`` name exactly one. Cayu sends them with the declaration as given, for
+        the connector to read; they hold no secret.
         """
 
         if isinstance(connectors, str) or isinstance(scopes, str):
@@ -63,6 +68,7 @@ class ConnectionSlotEntrances:
             connectors=tuple(connectors),
             scopes=tuple(scopes),
             description=description,
+            settings=settings,
         )
         if declared.name in self._connection_slot_declarations:
             raise ValueError(f"The connection slot {declared.name} is declared more than once.")
@@ -138,6 +144,11 @@ class ConnectionSlotEntrances:
                 if type(slot) is not ConnectionSlot:
                     raise TypeError(
                         f"Tool {tool.name!r} declares a connection slot that isn't one."
+                    )
+                if slot.settings is not None:
+                    raise ValueError(
+                        f"Tool {tool.name!r} declares settings on the connection slot "
+                        f"{slot.name}; give them with require_connection."
                     )
                 kept = toolkit.get(slot.name)
                 toolkit[slot.name] = slot if kept is None else merged_slot(kept, slot)

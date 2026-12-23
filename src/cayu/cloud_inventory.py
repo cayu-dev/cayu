@@ -160,8 +160,13 @@ _REFUSED_PARTS = {
     "model_slots_invalid": "model_slots",
     "settings_schema_invalid": "settings_schema",
 }
-#: How a Cloud from before connection slots' events refuses a slot that carries them.
-_SLOT_EVENTS_UNKNOWN = "has an unknown field `events`"
+#: How a Cloud from before connection slots' events, or their settings, refuses a slot that
+#: carries them. The path ends at the slot, so a key inside its settings never matches.
+_SLOT_FIELD_UNKNOWN = re.compile(
+    r"`connection_slots\[\d+\]` has an unknown field `(events|settings)`"
+)
+#: The field a Cloud that reads slots' settings names when it refuses some.
+_SLOT_SETTINGS_FIELD = re.compile(r"connection_slots\[\d+\]\.settings(?:[.\[].*)?", re.DOTALL)
 
 
 class CloudRegistration(_Model):
@@ -182,6 +187,7 @@ class CloudRegistration(_Model):
     model_slots: list[dict[str, Any]] | None = None
     # The Release's connection slots, [{"name", "connectors", "scopes", "description"?,
     # "events"?}]; left out when it declares none.
+    # A slot given settings for its connector carries them as "settings".
     connection_slots: list[dict[str, Any]] | None = None
 
 
@@ -485,10 +491,13 @@ async def _build_registration(
     model_slots: bool = True,
     connection_slots: bool = True,
     connection_slot_events: bool = True,
+    connection_slot_settings: bool = True,
     listed: _ListedKnowledge | None = None,
 ) -> tuple[CloudRegistration, _Registered]:
     """Build the registration; ``listed`` reuses a knowledge listing instead of reading.
-    Without ``connection_slot_events``, the connection slots leave out their events."""
+    Without ``connection_slot_events``, the connection slots leave out their events.
+    Without ``connection_slot_settings``, the slots that have settings are left out whole: a
+    slot sent without its settings could mean something else to its connector."""
     from cayu.mcp.tools import McpToolAdapter
     from cayu.runtime.manifest import describe_inventory_tools
 
@@ -610,6 +619,8 @@ async def _build_registration(
             update={"model_slots": [slot.declaration() for slot in declared_slots]}
         )
     declared_connections = app.connection_slots() if connection_slots else ()
+    if not connection_slot_settings:
+        declared_connections = tuple(slot for slot in declared_connections if slot.settings is None)
     if declared_connections:
         # Added after redaction too: declaring a connection slot refuses a secret.
         registration_value = registration_value.model_copy(
@@ -637,6 +648,34 @@ def _handled_slots(slots: list[dict[str, Any]] | None) -> list[str]:
     """The declared slots whose handlers take events, by name."""
 
     return sorted(slot["name"] for slot in slots or () if slot.get("events"))
+
+
+def _slots_with_settings(slots: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """The declared slots that carry settings for their connector."""
+
+    return [slot for slot in slots or () if "settings" in slot]
+
+
+def _unknown_slot_field(refusal: Mapping[str, Any]) -> str | None:
+    """The field of a slot (its events or settings) that one of Cloud's refusals doesn't know."""
+
+    message = refusal.get("message")
+    if refusal.get("code") != "connection_slots_invalid" or not isinstance(message, str):
+        return None
+    unknown = _SLOT_FIELD_UNKNOWN.search(message)
+    return None if unknown is None else unknown.group(1)
+
+
+def _refuses_slot_settings(refusal: Mapping[str, Any]) -> bool:
+    """Whether one of Cloud's refusals (code, message, field) is about slots' settings: the
+    field is unknown to it, or it names a place in them."""
+
+    if refusal.get("code") != "connection_slots_invalid":
+        return False
+    field = refusal.get("field")
+    return _unknown_slot_field(refusal) == "settings" or (
+        isinstance(field, str) and _SLOT_SETTINGS_FIELD.fullmatch(field) is not None
+    )
 
 
 def _unsent_events(slots: list[dict[str, Any]] | None) -> str:
@@ -922,6 +961,7 @@ class CloudRegistryRefused(Exception):
         *,
         named_parts: frozenset[str] = frozenset(),
         slot_events_unknown: bool = False,
+        slot_settings_refused: bool = False,
     ) -> None:
         super().__init__(f"Cayu Cloud refused the agent registry request ({status}).")
         self.status = status
@@ -933,6 +973,9 @@ class CloudRegistryRefused(Exception):
         #: Cloud refused the connection slots for carrying ``events``, as one from before
         #: them does.
         self.slot_events_unknown = slot_events_unknown
+        #: Cloud refused the connection slots for their ``settings``: it doesn't know the
+        #: field, or refused what one holds.
+        self.slot_settings_refused = slot_settings_refused
 
 
 class _ReporterStopped(Exception):
@@ -977,6 +1020,9 @@ class CloudInventoryPublisher:
         # A Cloud from before connection slots' events refuses slots that carry them; later
         # registrations declare the slots without their events.
         self._connection_slot_events_refused = False
+        # A Cloud that refuses slots' settings gets the slots without any; later registrations
+        # leave out the slots that have settings.
+        self._connection_slot_settings_refused = False
         # What the last registration Cloud accepted declared (``_declared``) and the use it
         # counts, so a pass registers again only when either has changed; None registers again.
         self._declared: tuple[bytes, _Registered] | None = None
@@ -1049,11 +1095,11 @@ class CloudInventoryPublisher:
                 for part in _OPTIONAL_PARTS
                 if isinstance(message, str) and f"`{part}`" in message
             ),
-            slot_events_unknown=any(
-                item.get("code") == "connection_slots_invalid"
-                and isinstance(item.get("message"), str)
-                and _SLOT_EVENTS_UNKNOWN in item["message"]
-                for item in refusals
+            slot_events_unknown=any(_unknown_slot_field(item) == "events" for item in refusals),
+            # The first refusal names its field in ``detail``, the others in themselves.
+            slot_settings_refused=any(
+                _refuses_slot_settings(item)
+                for item in ({**error, "field": detail.get("field")}, *refusals[1:])
             ),
         )
 
@@ -1109,6 +1155,7 @@ class CloudInventoryPublisher:
                 model_slots=not self._model_slots_refused,
                 connection_slots=not self._connection_slots_refused,
                 connection_slot_events=not self._connection_slot_events_refused,
+                connection_slot_settings=not self._connection_slot_settings_refused,
                 listed=listed,
             )
             declared = (_declared(registration), registered)
@@ -1148,6 +1195,10 @@ class CloudInventoryPublisher:
         slots whose connector events it won't send. Any other named 422 leaves out only the
         settings schema. What is left out stays out for the process's life, so a Cloud
         upgraded while the process runs gets the declarations only once it restarts.
+
+        A Cloud that refuses slots' settings, for that unknown field or for what they hold,
+        gets only the slots that have none: the others are left out whole, with a warning
+        naming them.
         """
 
         if refused.status != 422:
@@ -1164,6 +1215,18 @@ class CloudInventoryPublisher:
                 ", ".join(handled),
             )
             self._connection_slot_events_refused = True
+        configured = _slots_with_settings(registration.connection_slots)
+        # The slots without settings stay; one with settings is never sent without them.
+        settings_refused = refused.slot_settings_refused and bool(configured)
+        if settings_refused:
+            logger.warning(
+                "Cayu Cloud refused the settings of this Release's connection slots; registering "
+                "without the slots that have settings (%s), so Cloud can't offer them when its "
+                "slots are bound%s. They are declared again when the Agent restarts.",
+                ", ".join(slot["name"] for slot in configured),
+                _unsent_events(configured),
+            )
+            self._connection_slot_settings_refused = True
         also = refused.detail.get("also")
         also_codes = {
             item.get("code")
@@ -1186,7 +1249,7 @@ class CloudInventoryPublisher:
             # its earlier fallback.
             dropped = {"settings_schema"}
         dropped &= set(sent)
-        if events_unknown:
+        if events_unknown or settings_refused:
             dropped.discard("connection_slots")
         if "connection_slots" in dropped:
             logger.warning(
@@ -1207,7 +1270,7 @@ class CloudInventoryPublisher:
                 "registering without it, so Cloud can't manage its Agent settings."
             )
             self._settings_schema_refused = True
-        return events_unknown or bool(dropped)
+        return events_unknown or settings_refused or bool(dropped)
 
     async def _knowledge_signal(
         self,

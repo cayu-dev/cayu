@@ -5120,6 +5120,22 @@ gives them, and its scopes are added. A slot takes at most 16 connectors and 64 
 an application declares at most 64 slots, from tools and declarations together, and a slot name is
 declared once across connection and model slots. A declaration holds no credential, and one that
 contains a secret is refused. The app manifest lists them as `connection_slots`.
+`cayu check --json` reports them under the same name, as the registration sends them: an empty
+list when the application declares none, and no field when it couldn't be loaded.
+
+`settings` is a JSON object that belongs to the slot's connector, on a slot whose `connectors`
+name exactly one:
+
+```python
+app.require_connection("feed", connectors=("example",), settings={"topics": ["orders"]})
+```
+
+Cayu carries it as given and doesn't read it; the connector says which keys it takes. Only
+`require_connection` gives settings, also for a slot a toolkit's tools declare. A slot given none
+has no `settings` field in the manifest or the registration. When Cayu Cloud refuses a slot's
+settings, or is from before them, the Release registers without the slots that have settings,
+never with their settings removed, logs which ones it left out and declares them again at its
+next start.
 
 ### Connector package tools
 

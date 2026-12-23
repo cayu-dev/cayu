@@ -523,6 +523,8 @@ class ConnectionSlotManifest(_ManifestModel):
     description: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # Absent from slots without handlers, so their manifests and fingerprints don't change.
     events: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    # The connector's own settings, absent from slots given none.
+    settings: FrozenJsonObject | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class AppManifest(_ManifestModel):

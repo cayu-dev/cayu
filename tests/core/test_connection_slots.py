@@ -17,6 +17,7 @@ from cayu.cloud_inventory import CloudInventoryPublisher
 from cayu.connections import ConnectionSlot, LocalConnections
 from cayu.connectors import github, sap, slack, snowflake
 from cayu.managed_settings import model_setting
+from cayu.runtime.checks import check_manifest
 from cayu.runtime.manifest import AppManifest
 from cayu.vaults.redaction import SecretRedactor
 
@@ -131,6 +132,66 @@ def test_a_declaration_holding_a_secret_is_refused():
     app = CayuApp(secret_redactor=SecretRedactor(SECRET), enable_logging=False)
     with pytest.raises(ValueError, match="secret value"):
         app.require_connection("crm", description=f"Reads {SECRET}")
+    assert app.connection_slots() == ()
+
+
+_SETTINGS = {"topics": ["orders", "returns"], "limits": {"daily": 5}, "note": None}
+_FEED = {"name": "feed", "connectors": ["example"], "scopes": [], "settings": _SETTINGS}
+
+
+def test_settings_are_carried_as_given_and_left_out_when_unset():
+    async def scenario():
+        app = await _declaring_app()
+        plain = app.describe()
+        assert '"settings"' not in json.dumps(plain.model_dump(mode="json")["connection_slots"])
+        given = json.loads(json.dumps(_SETTINGS))
+        slot = app.require_connection("feed", connectors=["example"], settings=given)
+        app.require_connection("bare", connectors=["example"], settings={})
+        given["topics"].append("later")
+        with pytest.raises(TypeError):
+            slot.settings["topics"] = []
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert slot.model_dump()["settings"] == _SETTINGS
+            assert ConnectionSlot.model_validate_json(slot.model_dump_json()) == slot
+        cloud = _Cloud()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            await CloudInventoryPublisher(app, _config(), client=client).publish_once()
+        bare = {"name": "bare", "connectors": ["example"], "scopes": [], "settings": {}}
+        (body,) = _bodies(cloud)
+        assert body["connection_slots"] == [bare, _ANY, _SAP, _FEED]
+        manifest = app.describe()
+        assert manifest.fingerprint != plain.fingerprint
+        recorded = manifest.model_dump(mode="json")
+        assert recorded["connection_slots"] == body["connection_slots"]
+        assert AppManifest.model_validate(recorded).model_dump(mode="json") == recorded
+        assert (
+            check_manifest(manifest).model_dump(mode="json")["connection_slots"]
+            == (body["connection_slots"])
+        )
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("connectors", "settings", "message"),
+    [
+        (("example",), ["orders"], "must be a JSON object"),
+        (("example",), {1: "orders"}, "keys must be strings"),
+        (("example",), {"topics": {"orders"}}, "JSON-compatible values"),
+        (("example",), {"ratio": float("nan")}, "finite JSON numbers"),
+        ((), {"topics": []}, "exactly one connector"),
+        (("example", "other"), {}, "exactly one connector"),
+        (("example",), {"topics": [f"for {SECRET}"]}, "secret value"),
+        (("example",), {SECRET: True}, "secret value"),
+    ],
+)
+def test_settings_that_break_a_rule_are_refused(connectors, settings, message):
+    app = CayuApp(secret_redactor=SecretRedactor(SECRET), enable_logging=False)
+    with pytest.raises(ValueError, match=message) as refused:
+        app.require_connection("feed", connectors=connectors, settings=settings)
+    assert SECRET not in str(refused.value)
     assert app.connection_slots() == ()
 
 
@@ -264,6 +325,96 @@ def test_a_cloud_from_before_both_slot_kinds_leaves_out_each_field_it_names():
                 {"settings_schema"},
             )
             assert cloud.current == RELEASE.id
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+_UNKNOWN_SETTINGS = "`connection_slots[1]` has an unknown field `settings`."
+
+
+@pytest.mark.parametrize(
+    ("refusal", "kept"),
+    [
+        # A Cloud from before slots' settings refuses the field.
+        (
+            _refused("connection_slots_invalid", _UNKNOWN_SETTINGS, field="connection_slots[1]"),
+            _PARTS,
+        ),
+        # One that reads them names the place it refuses.
+        (_refused("connection_slots_invalid", field="connection_slots[1].settings"), _PARTS),
+        (
+            _refused(
+                "settings_schema_invalid",
+                field="settings",
+                also=[
+                    {
+                        "code": "connection_slots_invalid",
+                        "message": "no",
+                        "field": "connection_slots[1].settings.topics[0]",
+                    }
+                ],
+            ),
+            _PARTS - {"settings_schema"},
+        ),
+        # Any other refusal of the slots can't be told apart, so all are left out.
+        (
+            _refused("connection_slots_invalid", field="connection_slots[1].scopes"),
+            _PARTS - {"connection_slots"},
+        ),
+    ],
+)
+def test_refused_settings_leave_out_only_the_slots_that_have_them(refusal, kept, caplog):
+    async def scenario():
+        app = await _declaring_app()
+        app.require_connection("feed", connectors=["example"], settings=_SETTINGS)
+        cloud = _Cloud()
+        cloud.next_errors.append(refusal)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            publisher = CloudInventoryPublisher(app, _config(), client=client)
+            with caplog.at_level(logging.WARNING, logger="cayu.cloud_inventory"):
+                await publisher.register()
+            await publisher.register()
+            first, *later = _bodies(cloud)
+            assert first["connection_slots"] == [_ANY, _SAP, _FEED]
+            assert len(later) == 2
+            for body in later:
+                assert _PARTS & set(body) == kept
+                assert body.get("connection_slots", [_ANY, _SAP]) == [_ANY, _SAP]
+            named = "without the slots that have settings (feed)" in caplog.text
+            assert named is ("connection_slots" in kept)
+            # The next process declares them again.
+            await CloudInventoryPublisher(app, _config(), client=client).register()
+            assert _bodies(cloud)[-1]["connection_slots"] == [_ANY, _SAP, _FEED]
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_a_cloud_from_before_events_and_settings_keeps_the_slots_it_can_read(caplog):
+    async def scenario():
+        app = await _declaring_app()
+        app.require_connection("feed", connectors=["example"], settings=_SETTINGS)
+        events = app.connection_slots
+        app.connection_slots = lambda: tuple(
+            slot.model_copy(update={"events": ("push",)}) for slot in events()
+        )
+        cloud = _Cloud()
+        cloud.next_errors.extend(
+            _refused(
+                "connection_slots_invalid",
+                f"`connection_slots[1]` has an unknown field `{field}`.",
+                field="connection_slots[1]",
+            )
+            for field in ("events", "settings")
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cloud)) as client:
+            with caplog.at_level(logging.WARNING, logger="cayu.cloud_inventory"):
+                await CloudInventoryPublisher(app, _config(), client=client).register()
+        assert [body["connection_slots"] for body in _bodies(cloud)][1:] == [
+            [_ANY, _SAP, _FEED],
+            [_ANY, _SAP],
+        ]
         await app.aclose()
 
     asyncio.run(scenario())
@@ -423,6 +574,23 @@ def test_the_applications_own_declaration_wins_for_connectors_and_description():
     (slot,) = _declared(described)
     assert slot["connectors"] == ["sap", "sap-certificate", "sap-sandbox"]
     assert slot["description"] == "Supplier invoices to reconcile"
+
+
+def test_a_toolkits_slot_takes_the_applications_settings_and_none_of_its_own():
+    before = CayuApp(enable_logging=False)
+    before.require_connection("erp", connectors=("sap",), settings=_SETTINGS)
+    _agent(before, "reader", sap.tools(_LOCAL, slot="erp"))
+    after = CayuApp(enable_logging=False)
+    _agent(after, "reader", sap.tools(_LOCAL, slot="erp"))
+    after.require_connection("erp", connectors=("sap",), settings=_SETTINGS)
+    for app in (before, after):
+        (slot,) = _declared(app)
+        assert (slot["scopes"], slot["settings"]) == (_SAP_READS, _SETTINGS)
+    tool = slack.tools(_LOCAL)[0]
+    tool.connection_slots = (ConnectionSlot(name="feed", connectors=("example",), settings={}),)
+    with pytest.raises(ValueError, match="give them with require_connection"):
+        _agent(after, "poster", [tool])
+    assert "poster" not in after._agent_registry.registrations
 
 
 def test_a_toolkit_slot_named_like_a_model_slot_or_past_the_limit_is_refused():

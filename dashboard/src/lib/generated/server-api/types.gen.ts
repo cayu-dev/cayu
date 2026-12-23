@@ -6572,6 +6572,12 @@ export type ConnectionSlotManifest = {
      * Scopes
      */
     scopes: Array<string>;
+    /**
+     * Settings
+     */
+    settings?: {
+        [key: string]: unknown;
+    } | null;
 };
 
 /**

@@ -397,6 +397,7 @@ def test_cli_check_scans_a_module_the_factory_imports_inside_a_function(
 
     assert not marker.exists()
     assert report["manifest_fingerprint"] == "unavailable"
+    assert "connection_slots" not in report
     assert ("SCAFFOLD_IMPORT_SIDE_EFFECT", f"{module}:3") in [
         (item["code"], item["path"]) for item in report["diagnostics"]
     ]

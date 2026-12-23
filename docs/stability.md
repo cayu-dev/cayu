@@ -57,6 +57,10 @@ These are the parts every application and generated project touches.
 | Cayu Cloud agent contract | `CLOUD_AGENT_CONTRACT_VERSIONS` in `cayu.cloud_reporting`, served at `{api}/cloud/contract` | Within a version, fields and values are only added and readers ignore those they don't know. A new version ships only in a minor release, under its own `{api}/cloud/v{N}` routes, and stopping an older one is listed under `Breaking changes`. See [the contract](runtime-contracts.md#cayu-cloud-agent-contract). |
 | Trusted proxy identity | `PROXY_IDENTITY_TOKEN_TYPE` in `cayu.server.proxy_identity`, the token's JWS `typ` | Within v1, claims are only added and servers ignore those they don't use. A change a v1 server would misread uses a new `typ`. See [the contract](runtime-contracts.md#trusted-proxy-identity). |
 
+A connection slot's `settings` came later within app manifest schema 20, as its `events` did: a
+manifest with a slot that has settings doesn't parse on a Runtime from before them, and any other
+manifest is unchanged.
+
 ### Provisional
 
 Public, supported, documented, and still moving. These may change in any minor

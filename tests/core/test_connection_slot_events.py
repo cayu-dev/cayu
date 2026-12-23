@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import re
+import warnings
 
 import httpx
 import pytest
@@ -236,6 +237,39 @@ def test_a_cloud_before_slot_events_keeps_the_slots_and_says_which_events_it_won
         assert "without their events for code" in warning
         assert "GitHub App events can't be routed" in warning
         assert "restart or redeploy the Agent" in warning
+        await app.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_refused_settings_key_named_events_keeps_the_other_slots_events(nested):
+    message = "`connection_slots[2].settings` has an unknown field `events`."
+    item = {
+        "code": "connection_slots_invalid",
+        "message": message,
+        "field": "connection_slots[2].settings",
+    }
+
+    async def scenario():
+        app = _app()
+        # A slot with settings and handlers of its own is read without a warning.
+        app.require_connection("feed", connectors=["example"], settings={"events": ["orders"]})
+        for slot in ("code", "feed"):
+            app.on_connection_event(slot, events=["push"], task=TaskCreate(type="review"))
+        cloud = _Cloud()
+        cloud.next_errors.append(
+            _refused("settings_schema_invalid", "refused", field="settings", also=[item])
+            if nested
+            else _refused(item["code"], message, field=item["field"])
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            await _registered(app, cloud)
+        first, *later = _slots(cloud)
+        code = {**_CODE, "events": ["push"]}
+        assert [slot["name"] for slot in first] == ["code", "crm", "feed"]
+        assert len(later) == 2 and all(slots == [code, _CRM] for slots in later)
         await app.aclose()
 
     asyncio.run(scenario())

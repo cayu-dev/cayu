@@ -115,6 +115,12 @@ running Agent its declarations appear only once the Agent restarts. An unnamed 4
 leaves out the connection slots before the model slots. See
 [Connection slots](cayu-cloud.md#connection-slots).
 
+A slot that `require_connection` gave `settings` carries that JSON object as `settings`. Cloud
+refuses settings with `connection_slots_invalid`, either for the unknown field `settings` or with
+`detail.field` naming a place in them (`connection_slots[0].settings.topics`). The reporter then
+leaves out every slot that has settings for the rest of the process's life, logs a warning naming
+them, and keeps the other slots.
+
 Each tool is reported once by name, with every specialist that has it, its
 declared description, effect, approval and source:
 

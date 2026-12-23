@@ -75,6 +75,7 @@ Built-in collectors report content-free operational evidence:
 - Cayu, Python, operating-system, and machine identity;
 - redacted project/release identity and the application manifest fingerprint;
 - the complete structured `cayu check` report;
+  its `connection_slots` are left out, since their descriptions and settings are content;
 - bounded agent/provider resolution, environment component and MCP server
   counts, MCP policy presence, capability summaries, and typed workspace branch
   capabilities and attached lifecycle status, including configured environment

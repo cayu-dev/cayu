@@ -8,7 +8,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from cayu.agents import AgentAuthoringState
-from cayu.runtime.manifest import AppManifest, FrozenJsonObject, ToolManifest
+from cayu.runtime.manifest import (
+    AppManifest,
+    ConnectionSlotManifest,
+    FrozenJsonObject,
+    ToolManifest,
+)
 from cayu.runtime.service_manifest import (
     PlaceholderReason,
     PublicServiceManifest,
@@ -145,6 +150,11 @@ class ProjectCheckReport(BaseModel):
     # Every code this Runtime's built-in checks can report, so a reader can tell a check
     # that found nothing from one this Runtime doesn't have.
     diagnostic_codes: tuple[str, ...] = BUILTIN_DIAGNOSTIC_CODES
+    # The application's connection slots as its Cloud registration declares them, empty when
+    # it declares none; absent when the application didn't load, so its slots aren't known.
+    connection_slots: tuple[ConnectionSlotManifest, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def check_manifest(
@@ -738,6 +748,7 @@ def check_manifest(
         manifest_fingerprint=manifest.fingerprint,
         diagnostics=tuple(selected),
         service_evidence=_service_evidence(service_manifest, diagnostics),
+        connection_slots=manifest.connection_slots,
     )
 
 

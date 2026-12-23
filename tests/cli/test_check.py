@@ -55,6 +55,47 @@ def test_check_prints_the_readable_report_by_default(
     )
 
 
+def test_check_json_reports_the_connection_slots_as_the_registration_sends_them(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    (tmp_path / "slots_app.py").write_text(
+        """
+from cayu import CayuApp
+
+
+def none():
+    return CayuApp(enable_logging=False)
+
+
+def some():
+    app = none()
+    app.require_connection("crm")
+    app.require_connection("feed", connectors=("example",), settings={"topics": ["orders"]})
+    return app
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    sys.modules.pop("slots_app", None)
+
+    reported = {}
+    for factory in ("none", "some"):
+        main(["check", f"slots_app:{factory}", "--tag", "security", "--json"])
+        reported[factory] = json.loads(capsys.readouterr().out)["connection_slots"]
+    assert reported == {
+        "none": [],
+        "some": [
+            {"name": "crm", "connectors": [], "scopes": []},
+            {
+                "name": "feed",
+                "connectors": ["example"],
+                "scopes": [],
+                "settings": {"topics": ["orders"]},
+            },
+        ],
+    }
+
+
 def test_readable_check_output_shows_control_characters_instead_of_sending_them(
     tmp_path: Path,
     monkeypatch,

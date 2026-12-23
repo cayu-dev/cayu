@@ -170,6 +170,8 @@ def build_app():
 
     assert main(["check", "project:build_app", "--json"]) == 1
     check_document = json.loads(capsys.readouterr().out)
+    # The bundle leaves out the slots, whose settings are the application's content.
+    assert check_document.pop("connection_slots") == []
     assert collectors["check"]["evidence"]["report"] == check_document
 
 
@@ -1526,6 +1528,7 @@ def build_service(*, mode, project_context=None):
     assert collectors["project_identity"]["evidence"]["service_declared"] is True
     check_report = collectors["check"]["evidence"]["report"]
     assert check_report["service_evidence"]["service_contract"] == ("verified_maintained")
+    assert "connection_slots" not in check_report
     diagnostic_codes = {item["code"] for item in check_report["diagnostics"]}
     assert "PUBLIC_SERVICE_SESSION_STORE_NOT_DURABLE" not in diagnostic_codes
     assert "PUBLIC_SERVICE_TASK_STORE_NOT_DURABLE" not in diagnostic_codes

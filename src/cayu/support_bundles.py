@@ -1258,7 +1258,9 @@ async def _collect_project_identity(context: SupportBundleContext) -> SupportCol
 
 
 async def _collect_check(context: SupportBundleContext) -> SupportCollectorOutput:
-    return collected(CheckReportEvidence(report=context.check_report))
+    # A slot's description and settings are the application's own content; a bundle has none.
+    report = context.check_report.model_copy(update={"connection_slots": None})
+    return collected(CheckReportEvidence(report=report))
 
 
 async def _collect_control_plane(context: SupportBundleContext) -> SupportCollectorOutput:

@@ -11,15 +11,29 @@ declaration is a hint for people: the broker still serves whatever the slot is b
 binding's scopes, and an undeclared slot can still be bound. A slot's ``events`` are the ones the
 application's ``on_connection_event`` handlers take through it, which Cloud reads to send a
 connector's events (a GitHub App's) only to the Agents that handle them.
+
+A slot's ``settings`` are a JSON object that belongs to its one connector. Cayu carries them as
+given and doesn't read them; only ``require_connection`` gives them, never a toolkit's tools.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictStr,
+    ValidationError,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
+from cayu._validation import copy_durable_json_object, freeze_json_value, thaw_json_value
 from cayu.connections.client import _SLOT
 
 #: A slot name, and a connector id: 1-63 lowercase letters, digits or interior hyphens.
@@ -55,6 +69,7 @@ class ConnectionSlot(BaseModel):
 
     ``CayuApp.connection_slots()`` fills ``events`` from those handlers alone and replaces any
     given with a declaration, so the handlers are the one place an application names them.
+    ``settings`` are a JSON object for the slot's connector, on a slot that names exactly one.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -66,6 +81,7 @@ class ConnectionSlot(BaseModel):
         default=None, max_length=MAX_CONNECTION_SLOT_DESCRIPTION_LENGTH
     )
     events: tuple[StrictStr, ...] = Field(default=(), max_length=MAX_SLOT_EVENTS)
+    settings: Mapping[str, Any] | None = None
 
     @field_validator("name")
     @classmethod
@@ -117,10 +133,29 @@ class ConnectionSlot(BaseModel):
                     )
         return events
 
+    @field_validator("settings", mode="plain")
+    @classmethod
+    def _settings(cls, value: object) -> Mapping[str, Any] | None:
+        if value is None:
+            return None
+        given = dict(value) if isinstance(value, Mapping) else value
+        return freeze_json_value(copy_durable_json_object(given, "settings"))
+
+    @field_serializer("settings")
+    def _plain_settings(self, value: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        return thaw_json_value(value)
+
+    @model_validator(mode="after")
+    def _settings_belong_to_one_connector(self) -> ConnectionSlot:
+        if self.settings is not None and len(self.connectors) != 1:
+            raise ValueError("A connection slot with settings names exactly one connector.")
+        return self
+
     def declaration(self) -> dict[str, Any]:
         """The slot as the agent registry publishes it: ``{"name", "connectors", "scopes",
         "description"?, "events"?}``, with ``events`` only where a handler takes some, so a
-        Cloud from before them sees a slot without handlers as it always has."""
+        Cloud from before them sees a slot without handlers as it always has. ``settings``
+        come last, only where the slot was given some (an empty object is some)."""
 
         declared: dict[str, Any] = {
             "name": self.name,
@@ -131,15 +166,25 @@ class ConnectionSlot(BaseModel):
             declared["description"] = self.description
         if self.events:
             declared["events"] = list(self.events)
+        if self.settings is not None:
+            declared["settings"] = thaw_json_value(self.settings)
         return declared
 
 
 def _combined(
-    name: str, connectors: tuple[str, ...], scopes: set[str], description: str | None
+    name: str,
+    connectors: tuple[str, ...],
+    scopes: set[str],
+    description: str | None,
+    settings: Mapping[str, Any] | None = None,
 ) -> ConnectionSlot:
     try:
         return ConnectionSlot(
-            name=name, connectors=connectors, scopes=tuple(scopes), description=description
+            name=name,
+            connectors=connectors,
+            scopes=tuple(scopes),
+            description=description,
+            settings=settings,
         )
     except ValidationError as error:
         raise ValueError(
@@ -152,6 +197,7 @@ def merged_slot(first: ConnectionSlot, second: ConnectionSlot) -> ConnectionSlot
     """One slot as two tools declare it: their scopes together, the connectors both accept
     (no connectors accepts any), and the first description given (``first`` is the slot as
     the tools registered earlier declare it, so the earliest registered tool's description wins).
+    Tools declare no settings, so the merged slot has none.
 
     Raises ``ValueError`` when both name connectors and share none.
     """
@@ -176,13 +222,15 @@ def merged_slot(first: ConnectionSlot, second: ConnectionSlot) -> ConnectionSlot
 
 def overridden_slot(toolkit: ConnectionSlot, explicit: ConnectionSlot) -> ConnectionSlot:
     """A toolkit's slot with the application's own declaration of it: the declaration's
-    connectors and description where it gives them, and both's scopes."""
+    connectors and description where it gives them, both's scopes, and the declaration's
+    settings."""
 
     return _combined(
         toolkit.name,
         explicit.connectors or toolkit.connectors,
         {*toolkit.scopes, *explicit.scopes},
         explicit.description or toolkit.description,
+        explicit.settings,
     )
 
 

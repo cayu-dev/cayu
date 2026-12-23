@@ -51,6 +51,9 @@ connectors:
 app.require_connection("erp", description="Supplier invoices to reconcile")
 ```
 
+It is also the only place that gives a slot `settings` for its connector; a tool whose slot
+carries some is refused.
+
 A package's own toolkit declares its slots the same way: set `Tool.connection_slots` to a
 `cayu.connections.ConnectionSlot` on each tool it returns.
 

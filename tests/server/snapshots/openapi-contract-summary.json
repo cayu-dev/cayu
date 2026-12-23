@@ -10639,6 +10639,18 @@
           },
           "title": "Scopes",
           "type": "array"
+        },
+        "settings": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Settings"
         }
       },
       "required": [
