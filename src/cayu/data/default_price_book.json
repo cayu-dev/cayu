@@ -1,7 +1,7 @@
 {
   "contextual_pricing_requirements": [],
-  "generated_at": "2026-12-22",
-  "price_book_version": "2026-12-22",
+  "generated_at": "2026-12-23",
+  "price_book_version": "2026-12-23",
   "prices": [
     {
       "aliases": [],
@@ -2054,7 +2054,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-30",
+            "as_of": "2026-12-23",
             "source": "official",
             "url": "https://cloud.google.com/model-garden/partner-models/pricing"
           }
@@ -2191,7 +2191,7 @@
             ]
           },
           "provenance": {
-            "as_of": "2026-11-30",
+            "as_of": "2026-12-23",
             "source": "official",
             "url": "https://cloud.google.com/model-garden/partner-models/pricing"
           }
