@@ -2687,8 +2687,9 @@ run records, which the Agent keeps in `/data/data-moves`. See
 
 ## Running an Agent's evals
 
-`cayu cloud eval` runs a suite of a portable [eval corpus](evals.md#portable-corpus-documents)
-against a deployed Agent and reads its eval runs. It runs in one of two places:
+`cayu cloud eval` runs a Release's own evaluation or a suite from a portable
+[eval corpus](evals.md#portable-corpus-documents) and reads the results. A Release's own
+evaluation always runs isolated. A corpus suite can run in either place.
 
 - **Isolated** (the default): Cayu Cloud's evaluation service runs the suite against one of the
   Agent's Releases, in allocations of their own, so nothing it does reaches the live Agent's
@@ -2710,7 +2711,19 @@ cayu cloud eval environment show --application my-agent
 
 ### Isolated eval runs
 
-`eval run` reads the corpus file (at most 8 MiB), checks that it has the suite, and states the
+To run the evaluation declared by the Release, name its target and omit both `--corpus` and
+`--suite`.
+
+```console
+cayu cloud eval run --application my-agent --target evals.agent:build_eval --output receipt.json
+```
+
+The command states the allocation count, concurrency, environment and any `--max-run-cost`
+before it starts. The Release determines the cases and timeouts. Both forms use the same
+Release selection, operation ID, continuation command and receipt handling.
+
+With `--corpus` and `--suite`, the command reads the corpus file (at most 8 MiB),
+checks that it has the suite, and states the
 run's bound on standard error and as `bound`: cases × trials per case × `--trials` (each a run
 of the whole suite in its own allocation, default 1) = total trials,
 `--max-concurrency` (cases at once in each allocation), each trial's timeout, and

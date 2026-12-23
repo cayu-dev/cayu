@@ -80,7 +80,11 @@ class _EvaluationsCloud:
                     "id": evaluation_id,
                     "status": "queued",
                     "release_id": payload["release_id"],
-                    "suite": {"kind": "corpus", "suite_id": payload["suite"]["suite_id"]},
+                    "suite": (
+                        {"kind": "corpus", "suite_id": payload["suite"]["suite_id"]}
+                        if "corpus" in payload["suite"]
+                        else payload["suite"]
+                    ),
                     "created_at": "2026-11-16T10:00:00+00:00",
                     "failure": None,
                     "environment": {"database": "postgres", "isolation": "trial", "databases": []},
@@ -185,6 +189,64 @@ def test_a_run_is_isolated_by_default_and_never_asks_the_live_agent(
     assert "Isolated evaluation of Release dep_selected" in progress
     assert "nothing reaches the live Agent's stores" in progress
     assert "executes on the live Agent" not in progress
+
+
+@pytest.mark.parametrize("target", ["evals.agent:build_eval", "evals.agent:Suite.build_eval"])
+def test_plain_evaluation_continues_with_the_same_release_target_and_cost_limit(
+    target: str, tmp_path: Path, cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    receipt = tmp_path / "receipt.json"
+    code, answer, progress = _eval(
+        capsys,
+        "run",
+        "--application",
+        _AGENT,
+        "--target",
+        target,
+        "--max-run-cost",
+        "2.50",
+        "--output",
+        str(receipt),
+        "--no-wait",
+    )
+    assert code == 0, answer
+    result = answer["result"]
+    assert result["on"] == "isolated" and result["corpus_revision"] is None
+    assert result["receipt"] is None and not receipt.exists()
+    assert result["bound"]["eval_target"] == target
+    assert "total_trials" not in result["bound"]
+    assert target in progress and _RELEASE in progress and "1 allocation" in progress
+    assert "at most 1 trial at a time" in progress and "2.50 USD" in progress
+    (body,) = cloud.submitted
+    assert body["suite"] == {"eval_target": target}
+    assert body["release_id"] == _RELEASE
+    assert body["max_run_cost"] == {"amount": "2.50", "currency": "USD"}
+    assert body["idempotency_key"] == result["operation_id"]
+    again = shlex.split(result["commands"]["continue"])
+    assert "--release" in again and "--suite" not in again and "--corpus" not in again
+    code, repeated, _ = _eval(capsys, *again[3:], *_FAST)
+    assert code == 0, repeated
+    assert cloud.submitted == [body, body] and len(cloud.keys) == 1
+    assert repeated["result"]["receipt"] == json.loads(receipt.read_text()) == _RECEIPT
+    assert repeated["result"]["summary"]["accuracy"] == 0.5
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        (),
+        ("--target", "bad-target"),
+        ("--target", "evals.agent:build_eval", "--suite", "example"),
+        ("--target", "evals.agent:build_eval", "--corpus", "missing.json"),
+        ("--target", "evals.agent:build_eval", "--on", "live"),
+    ],
+)
+def test_incomplete_or_live_plain_runs_are_refused_before_contacting_cloud(
+    options: tuple[str, ...], cloud: _EvaluationsCloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, answer, _ = _eval(capsys, "run", "--application", _AGENT, *options)
+    assert code == 2 and answer["error"]["category"] == "invalid_input"
+    assert cloud.requests == []
 
 
 def test_a_runs_options_reach_its_request_and_its_continuation_repeats_it(
@@ -813,6 +875,10 @@ def test_a_cloud_without_isolated_corpus_runs_says_to_run_live(
     assert code == 2, answer
     assert answer["error"]["category"] == "isolated_runs_unavailable"
     assert "--on live" in answer["error"]["message"]
+
+    code, answer, _ = _eval(capsys, "run", "--application", _AGENT, "--target", "evals:run")
+    assert code == 2 and answer["error"]["category"] == "isolated_runs_unavailable"
+    assert "--on live" not in answer["error"]["message"]
 
 
 def test_the_api_client_keeps_the_refusals_eval_run_explains() -> None:

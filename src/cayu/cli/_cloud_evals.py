@@ -1,9 +1,9 @@
 """`cayu cloud eval`: run and read a deployed Agent's evals from the terminal.
 
 By default `eval run` runs isolated (`_cloud_eval_isolated`): Cayu Cloud's evaluation service
-runs the corpus suite against one of the Agent's Releases in allocations of its own, with no
+runs a Release's own evaluation or a corpus suite in allocations of its own, with no
 live secret and, where the install gives one, its own database, so nothing lands in the live
-Agent's stores. `--on live` runs it on the live Agent instead, as described below, and says so
+Agent's stores. `--on live` runs a corpus on the live Agent and says so
 on standard error.
 
 The live commands call the eval API the Agent's own Cayu serves (`/api/evals/...`), the way
@@ -12,7 +12,7 @@ its Developer dashboard login, and the CLI sends that login to the Agent (`_clou
 live run executes on the Agent's eval worker, in its current release, with its secrets,
 sandboxes and stores; the CLI imports the corpus, admits the run and reads it.
 
-`eval run` loads a local corpus, checks the suite against the eval target the Agent publishes
+`eval run --on live` loads a local corpus, checks the suite against the eval target the Agent publishes
 (`GET /evals/targets`), states the run's bound, imports the corpus and admits one run under an
 idempotency key, then waits for it and downloads its report. The key is `--operation-id`, or a
 fresh one the command prints, in a continuation command that also pins the eval target's
@@ -136,9 +136,8 @@ def add_eval_parser(
         "eval",
         help="Run and read a deployed Agent's evals.",
         description=(
-            "Run a corpus suite against a deployed Agent: isolated in Cayu Cloud's evaluation "
-            "service by default, or on the live Agent's own eval worker with --on live; and "
-            "read, cancel, compare and approve its runs."
+            "Run a Release's own evaluation or a corpus suite. Read, cancel, compare and "
+            "approve runs."
         ),
     )
     actions = evals.add_subparsers(dest="eval_command", required=True)
@@ -146,8 +145,9 @@ def add_eval_parser(
     run = actions.add_parser(
         "run",
         description=(
-            "Run one suite of a corpus and wait for the result, stating the run's bound before "
-            "it starts. By default it runs isolated: Cayu Cloud runs it against one of the "
+            "Run a Release's own evaluation with --target or supply --corpus and --suite. "
+            "The command states the run's bound and waits for the result. By default "
+            "Cayu Cloud runs it isolated against one of the "
             "Agent's Releases in allocations of their own, with no live secret and, where the "
             "install gives one, a database of their own, and returns a receipt. With --on live "
             "it imports the corpus into the live Agent and admits the run on the eval target "
@@ -174,8 +174,8 @@ def add_eval_parser(
         "--target",
         metavar="MODULE:ATTRIBUTE",
         help=(
-            "Isolated only: the eval target to run the corpus through, one the Release declares "
-            "(default: its [tool.cayu].eval_target)."
+            "Isolated only. Run this declared eval target. Required without a corpus. "
+            "With a corpus it defaults to the Release's [tool.cayu].eval_target."
         ),
     )
     run.add_argument(
@@ -224,8 +224,8 @@ def add_eval_parser(
             "one, the default) or none."
         ),
     )
-    run.add_argument("--corpus", type=Path, required=True, metavar="FILE", help="Corpus JSON.")
-    run.add_argument("--suite", required=True, metavar="ID", help="The corpus suite to run.")
+    run.add_argument("--corpus", type=Path, metavar="FILE", help="Corpus JSON.")
+    run.add_argument("--suite", metavar="ID", help="The corpus suite to run.")
     run.add_argument(
         "--max-concurrency",
         type=_positive_count,
@@ -275,7 +275,7 @@ def add_eval_parser(
         "--output",
         type=Path,
         metavar="FILE",
-        help="Write the run's JSON report here, the file `cayu eval compare` reads.",
+        help="Write the isolated run's JSON receipt or the live run's JSON report here.",
     )
     run.add_argument("--no-wait", action="store_true", help="Return once the run is admitted.")
     run.add_argument(
@@ -673,13 +673,24 @@ def _run(
 def require_place_options(arguments: argparse.Namespace) -> None:
     """Refuse an option the run's place doesn't take, rather than ignore it."""
 
+    if (arguments.corpus is None) != (arguments.suite is None):
+        raise CloudEvalError("invalid_input", "Use --corpus and --suite together.")
+    if arguments.corpus is None:
+        if arguments.on == "live":
+            raise CloudEvalError("invalid_input", "--on live requires --corpus and --suite.")
+        from cayu.evals._objective_fields import _EVAL_TARGET_PATTERN
+
+        if not _EVAL_TARGET_PATTERN.fullmatch(arguments.target or ""):
+            raise CloudEvalError(
+                "invalid_input", "Without a corpus, specify --target MODULE:ATTRIBUTE."
+            )
     if arguments.on == "isolated":
         given = [name for name in _LIVE_ONLY if getattr(arguments, name) is not None]
         if given:
             raise CloudEvalError(
                 "invalid_input",
                 f"{_options(given)} only with --on live: an isolated run's trial limits are "
-                "its corpus suite's own.",
+                "its suite's own.",
             )
         return
     given = [name for name in _ISOLATED_ONLY if getattr(arguments, name) is not None]
@@ -705,15 +716,17 @@ def _run_isolated(
     sleep: Callable[[float], None],
     monotonic: Callable[[], float],
 ) -> dict[str, Any]:
-    if arguments.output is not None:
-        from cayu.cli.evals import _reject_output_path_aliases
+    corpus = suite = None
+    if arguments.corpus is not None:
+        if arguments.output is not None:
+            from cayu.cli.evals import _reject_output_path_aliases
 
-        _reject_output_path_aliases(
-            outputs=(("--output", str(arguments.output)),),
-            protected=(("the eval corpus", str(arguments.corpus)),),
-        )
-    corpus = _load_corpus(arguments.corpus)
-    suite = _corpus_suite(corpus, arguments.suite)
+            _reject_output_path_aliases(
+                outputs=(("--output", str(arguments.output)),),
+                protected=(("the eval corpus", str(arguments.corpus)),),
+            )
+        corpus = _load_corpus(arguments.corpus)
+        suite = _corpus_suite(corpus, arguments.suite)
     application_id = _application_id(client, arguments.application)
     return isolated.run_isolated(
         arguments,

@@ -1,4 +1,4 @@
-"""`cayu cloud eval run --on isolated`: run a corpus suite in Cayu Cloud's evaluation service.
+"""`cayu cloud eval run --on isolated`: run a Release's evaluation or a corpus suite.
 
 An isolated run never touches the deployed Agent. Cloud runs each trial in its own allocation
 of one of the Agent's Releases (its selected Release unless `--release` names another), with
@@ -6,8 +6,8 @@ the Release's own code and migrations, no live secret, and, where the install gi
 database of its own that is dropped when the trial or run ends. Nothing it does lands in the
 live Agent's sessions, tasks, inbox, knowledge or usage.
 
-The command loads the corpus locally, checks the suite and states the run's bound, submits the
-corpus with one evaluation under an idempotency key (`--operation-id`, or a fresh one it prints
+The command checks any supplied corpus locally, states the run's bound and submits one
+evaluation under an idempotency key (`--operation-id`, or a fresh one it prints
 in a continuation command: the same key and request answer with the evaluation it already
 started), waits for it to finish and reads its receipt. `runs list|show|cancel` read and cancel
 these evaluations by id; ids starting with `evl_` are Cloud's, others the Agent's own runs.
@@ -55,8 +55,8 @@ def run_isolated(
     *,
     client: CloudApiClient,
     application_id: str,
-    corpus: EvalCorpusDocument,
-    suite: EvalCorpusSuiteInspectionV1,
+    corpus: EvalCorpusDocument | None,
+    suite: EvalCorpusSuiteInspectionV1 | None,
     recovery_arguments: Sequence[str],
     sleep: Callable[[float], None],
     monotonic: Callable[[], float],
@@ -67,10 +67,10 @@ def run_isolated(
 
     release_id = arguments.release or _selected_release(client, application_id, error=error)
     operation_id = arguments.operation_id or f"cayu-cli-eval-{secrets.token_hex(16)}"
-    suite_request: dict[str, Any] = {
-        "corpus": corpus.model_dump(mode="json"),
-        "suite_id": suite.id,
-    }
+    suite_request: dict[str, Any] = {}
+    if corpus is not None:
+        assert suite is not None
+        suite_request.update(corpus=corpus.model_dump(mode="json"), suite_id=suite.id)
     if arguments.target is not None:
         suite_request["eval_target"] = arguments.target
     body: dict[str, Any] = {
@@ -92,22 +92,27 @@ def run_isolated(
     }
     if environment:
         body["environment"] = environment
-    bound = {
+    bound: dict[str, Any] = {
         "release_id": release_id,
-        "suite_id": suite.id,
-        "cases": suite.case_count,
-        "trials_per_case": suite.trials,
         "allocations": arguments.trials,
         # A run sharing one database runs its allocations one at a time, whatever it asks.
         "parallel_allocations": 1
         if arguments.isolation == "run"
         else min(arguments.max_parallel_trials or 1, arguments.trials),
-        "total_trials": suite.case_count * suite.trials * arguments.trials,
         "max_concurrency": arguments.max_concurrency,
-        "timeout_seconds_per_trial": suite.timeout_seconds,
         "environment": environment or None,
         "max_run_cost": arguments.max_run_cost,
     }
+    if suite is None:
+        bound["eval_target"] = arguments.target
+    else:
+        bound.update(
+            suite_id=suite.id,
+            cases=suite.case_count,
+            trials_per_case=suite.trials,
+            total_trials=suite.case_count * suite.trials * arguments.trials,
+            timeout_seconds_per_trial=suite.timeout_seconds,
+        )
     note(_bound_text(bound))
     commands = _continuation(
         arguments,
@@ -128,7 +133,9 @@ def run_isolated(
         if exc.code in _NOT_OFFERED:
             raise error(
                 "isolated_runs_unavailable",
-                "This Cayu Cloud doesn't run corpus suites in an isolated environment yet "
+                f"This Cayu Cloud can't run this isolated evaluation ({exc.code})."
+                if corpus is None
+                else "This Cayu Cloud doesn't run corpus suites in an isolated environment yet "
                 f"({exc.code}); run the suite on the live Agent with --on live.",
                 details={"code": exc.code},
             ) from None
@@ -154,7 +161,7 @@ def run_isolated(
         "application_id": application_id,
         "on": "isolated",
         "operation_id": operation_id,
-        "corpus_revision": corpus.revision,
+        "corpus_revision": corpus.revision if corpus is not None else None,
         "bound": bound,
         "run": evaluation,
         "summary": None,
@@ -712,11 +719,15 @@ def _continuation(
 
     command = [
         *("cayu", "cloud", *recovery_arguments, "eval", "run"),
-        *("--application", application_id, "--corpus", str(arguments.corpus)),
-        *("--suite", arguments.suite, "--release", release_id),
-        *("--trials", str(arguments.trials), "--max-concurrency", str(arguments.max_concurrency)),
+        "--application",
+        application_id,
     ]
     for option, value in (
+        ("--corpus", arguments.corpus),
+        ("--suite", arguments.suite),
+        ("--release", release_id),
+        ("--trials", arguments.trials),
+        ("--max-concurrency", arguments.max_concurrency),
         ("--max-parallel-trials", arguments.max_parallel_trials),
         ("--max-run-cost", arguments.max_run_cost),
         ("--target", arguments.target),
@@ -758,17 +769,25 @@ def _bound_text(bound: Mapping[str, Any]) -> str:
         else f" The whole run may spend at most {cap} USD on model calls; Cloud's Gateway "
         "refuses calls past it."
     )
-    return "\n".join(
-        [
-            f"Isolated evaluation of Release {bound['release_id']}, suite {bound['suite_id']}: "
+    if "eval_target" in bound:
+        workload = (
+            f"target {bound['eval_target']}, {count(bound['allocations'], 'allocation')}, "
+            f"at most {count(bound['max_concurrency'], 'trial')} at a time in each allocation.\n"
+            "The Release defines the cases and timeouts."
+        )
+    else:
+        workload = (
+            f"suite {bound['suite_id']}: "
             f"{count(bound['cases'], 'case')} x {count(bound['trials_per_case'], 'trial')}"
             f" x {count(bound['allocations'], 'allocation')} = "
             f"{count(bound['total_trials'], 'trial')}, at most {bound['max_concurrency']} "
-            "running at a time in each allocation.",
-            f"Each trial: {bound['timeout_seconds_per_trial']}s. Each allocation gets {where} "
-            f"(isolation {isolation}); nothing reaches the live Agent's stores.{at_once}"
-            f"{capped}",
-        ]
+            "running at a time in each allocation.\n"
+            f"Each trial: {bound['timeout_seconds_per_trial']}s."
+        )
+    return (
+        f"Isolated evaluation of Release {bound['release_id']}, {workload} "
+        f"Each allocation gets {where} (isolation {isolation}); "
+        f"nothing reaches the live Agent's stores.{at_once}{capped}"
     )
 
 
