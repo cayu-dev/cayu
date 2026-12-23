@@ -18,6 +18,7 @@ from cayu.external_agents import (
     ClaudeAgentAdapter,
     CodexAgentAdapter,
     ExternalCleanupIncomplete,
+    codex_proxy_overrides,
     linux_agent_launch,
     local_agent_launch,
     run_external_agent,
@@ -239,6 +240,29 @@ def test_codex_without_a_gateway_keeps_its_own_provider():
     assert {"project_doc_max_bytes=0", 'web_search="disabled"'} <= set(local.overrides)
     proxied = CodexAgentAdapter(model="codex", base_url="http://gateway/models", launch=launch)
     assert 'model_provider="cayu"' in proxied.overrides
+
+
+@pytest.mark.parametrize("base_url", [None, "http://gateway/models"])
+def test_codex_reads_the_projects_docs_and_searches_only_when_asked(base_url):
+    def overrides(**options):
+        adapter = CodexAgentAdapter(
+            model="codex", base_url=base_url, launch=lambda context: None, **options
+        )
+        return [
+            item for item in adapter.overrides if item.startswith(("project_doc", "web_search"))
+        ]
+
+    assert overrides() == ["project_doc_max_bytes=0", 'web_search="disabled"']
+    assert overrides(project_docs=True) == ['web_search="disabled"']
+    if base_url is None:
+        assert overrides(web_search=True) == ["project_doc_max_bytes=0", 'web_search="live"']
+    else:
+        # The gateway refuses a request that offers the provider's own search.
+        with pytest.raises(ValueError, match="through the Cayu gateway"):
+            overrides(web_search=True)
+    # A launch passes the proxy's settings after the adapter's: they leave both alone.
+    proxy = codex_proxy_overrides("http://gateway/models")
+    assert not any(item.startswith(("project_doc", "web_search")) for item in proxy)
 
 
 # Speaks the Claude Code stream-json control protocol the SDK drives: answers

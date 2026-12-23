@@ -11,7 +11,7 @@ from contextlib import AbstractAsyncContextManager, aclosing, suppress
 from dataclasses import dataclass
 from decimal import Decimal
 from importlib import import_module
-from typing import Any
+from typing import Any, Literal, get_args
 
 from jsonschema import Draft202012Validator
 
@@ -136,6 +136,11 @@ def _usage(value: dict[str, Any]) -> dict[str, int]:
     return result
 
 
+# The Agent SDK's own names.
+_SettingSource = Literal["user", "project", "local"]
+_SETTING_SOURCES = get_args(_SettingSource)
+
+
 class ClaudeAgentAdapter:
     """Run Claude Code as a Cayu session. See ``cayu guide external-agents``."""
 
@@ -152,12 +157,22 @@ class ClaudeAgentAdapter:
         mcp_servers: dict[str, Any] | None = None,
         fail_on_nonzero_exit: bool = False,
         raw_events: bool = False,
+        setting_sources: tuple[_SettingSource, ...] = (),
     ) -> None:
         """``model=None`` runs the model Claude Code picks for its login and records it.
+
+        ``setting_sources`` names the settings Claude Code reads as it does for a person:
+        ``"project"`` (the folder's ``CLAUDE.md``, settings and hooks), ``"user"`` and
+        ``"local"``. None by default.
 
         ``raw_events=True`` also records each event as Claude Code wrote it, except
         partial messages.
         """
+        if isinstance(setting_sources, str) or any(
+            name not in _SETTING_SOURCES for name in setting_sources
+        ):
+            raise ValueError(f"setting_sources takes a tuple of {', '.join(_SETTING_SOURCES)}.")
+        self.setting_sources = setting_sources
         self.raw_events = raw_events
         self.fail_on_nonzero_exit = fail_on_nonzero_exit
         self.model = model
@@ -241,7 +256,7 @@ class ClaudeAgentAdapter:
                     allowed_tools=[],
                     can_use_tool=permission,
                     hooks={"PreToolUse": [sdk.HookMatcher(hooks=[pre_tool])]},
-                    setting_sources=[],
+                    setting_sources=list(self.setting_sources),
                     include_partial_messages=True,
                     # Guest diagnostics bypass recorder policy and can contain
                     # scoped capabilities or private tool data. Never publish them.

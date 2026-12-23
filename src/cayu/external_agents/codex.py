@@ -30,7 +30,7 @@ from cayu.external_agents.base import (
     used_up_quota,
 )
 from cayu.external_agents.environment import (
-    CODEX_RUN_OVERRIDES,
+    CODEX_PROXY_PROVIDER,
     codex_proxy_overrides,
     join_cleanup,
     scrub_external_environment,
@@ -81,6 +81,8 @@ class CodexAgentAdapter:
         config_overrides: tuple[str, ...] = (),
         fail_on_nonzero_exit: bool = False,
         raw_events: bool = False,
+        project_docs: bool = False,
+        web_search: bool = False,
     ) -> None:
         """``base_url`` routes model calls through a Cayu gateway capability.
 
@@ -90,15 +92,35 @@ class CodexAgentAdapter:
         ``model=None`` runs the model Codex picks for its login and records it.
         ``raw_events=True`` also records each app-server message as Codex wrote it,
         except deltas.
+
+        ``project_docs=True`` lets Codex read the folder's ``AGENTS.md``, and
+        ``web_search=True`` lets it search the live web. Both are off by default. The
+        search runs at the model provider, and a Cayu gateway forwards no request that
+        offers it, so ``web_search=True`` can't be used with ``base_url``, or with a launch
+        that passes ``codex_proxy_overrides``.
         """
+        self.web_search = web_search
+        if base_url is not None:
+            self._refuse_search_through_proxy(codex_proxy_overrides(base_url))
         self.raw_events = raw_events
         self.fail_on_nonzero_exit = fail_on_nonzero_exit
         self.model = model
         self.launch = launch
         self.effort = effort
         self.sandbox = sandbox
-        provider = CODEX_RUN_OVERRIDES if base_url is None else codex_proxy_overrides(base_url)
-        self.overrides = (*provider, *config_overrides)
+        self.overrides = (
+            *(() if base_url is None else codex_proxy_overrides(base_url)),
+            *(() if project_docs else ("project_doc_max_bytes=0",)),
+            f'web_search="{"live" if web_search else "disabled"}"',
+            *config_overrides,
+        )
+
+    def _refuse_search_through_proxy(self, overrides: tuple[str, ...]) -> None:
+        if self.web_search and CODEX_PROXY_PROVIDER in overrides:
+            raise ValueError(
+                "web_search=True can't be used through the Cayu gateway, which refuses "
+                "requests that offer the provider's own web search."
+            )
 
     async def stream(self, context: ExternalAgentContext) -> AsyncGenerator[ExternalAgentEvent]:
         try:
@@ -164,6 +186,7 @@ class CodexAgentAdapter:
             pending: asyncio.Task[Any] | None = None
             try:
                 launch.protect_secrets(context.protect_secret)
+                self._refuse_search_through_proxy(launch.codex_config_overrides)
 
                 class Client(BoundedCodexTransport, sdk.CodexClient):
                     pass

@@ -21,8 +21,9 @@ from cayu.external_agents.codex import CodexAgentAdapter
 
 
 @pytest.mark.parametrize("model_alias", [False, True])
+@pytest.mark.parametrize("sources", [(), ("project",)])
 def test_claude_observations_deduplicate_usage_and_gate_every_tool(
-    monkeypatch, model_alias, capsys
+    sources, monkeypatch, model_alias, capsys
 ):
     import cayu.external_agents.claude as module
 
@@ -140,7 +141,7 @@ def test_claude_observations_deduplicate_usage_and_gate_every_tool(
             authorization.append((name, args, call_id))
             return True
 
-        adapter = ClaudeAgentAdapter(model="claude", launch=launch)
+        adapter = ClaudeAgentAdapter(setting_sources=sources, model="claude", launch=launch)
         events = [
             event
             async for event in adapter.stream(
@@ -219,11 +220,17 @@ def test_claude_observations_deduplicate_usage_and_gate_every_tool(
         assert next(e for e in events if e.kind == "result").payload == {"output": {"answer": 42}}
         assert len(authorization) == 1 and closed == [True]
         options = options_seen[0]
-        assert options.setting_sources == [] and options.allowed_tools == []
+        assert options.setting_sources == list(sources) and options.allowed_tools == []
         assert options.env["HOST_ONLY_SECRET"] == ""
         assert "private guest diagnostic" not in capsys.readouterr().err
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("sources", ["project", ("projects",)])
+def test_claude_refuses_a_setting_source_the_sdk_does_not_have(sources):
+    with pytest.raises(ValueError, match="setting_sources takes a tuple of user, project, local"):
+        ClaudeAgentAdapter(model=None, launch=lambda context: None, setting_sources=sources)
 
 
 def test_docker_launcher_keeps_capabilities_out_of_host_argv(tmp_path, monkeypatch):
@@ -630,5 +637,44 @@ def test_codex_guest_teardown_unblocks_a_buffered_sdk_write(
             stopped.set()
             watchdog.cancel()
             watchdog.join()
+
+    asyncio.run(scenario())
+
+
+def test_codex_does_not_start_a_live_search_through_a_launch_that_uses_the_gateway(monkeypatch):
+    import cayu.external_agents.codex as module
+    from cayu.external_agents import codex_proxy_overrides
+
+    async def scenario():
+        started, closed = [], []
+
+        class Client:
+            def __init__(self, config, approval_handler):
+                started.append(config)
+
+        monkeypatch.setattr(
+            module,
+            "import_module",
+            lambda name: SimpleNamespace(CodexClient=Client, CodexConfig=SimpleNamespace),
+        )
+
+        async def close():
+            closed.append(True)
+
+        @asynccontextmanager
+        async def launch(context):
+            yield ExternalAgentLaunch(
+                "/sandbox/codex",
+                "/checkout",
+                close,
+                codex_config_overrides=codex_proxy_overrides("http://gateway/models"),
+            )
+
+        adapter = CodexAgentAdapter(model="codex", launch=launch, web_search=True)
+        context = ExternalAgentContext("session", "review", ExecutionDeadline.after(20))
+        with pytest.raises(ValueError, match="through the Cayu gateway"):
+            async for _ in adapter.stream(context):
+                pass
+        assert started == [] and closed == [True]
 
     asyncio.run(scenario())

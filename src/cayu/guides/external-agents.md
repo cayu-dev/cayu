@@ -567,6 +567,37 @@ admitting work; the run cannot complete successfully with unsettled accounting.
 Limits with
 `action="notify"` report the threshold without interrupting the run.
 
+## Let the CLI read the project's own instructions
+
+By default a run gets its instructions from your application alone: neither CLI reads the
+folder's instruction files or searches the web. To run one as a person would run it in that
+folder, turn on what it needs:
+
+```python
+claude = ClaudeAgentAdapter(
+    model=None,
+    launch=launch,
+    setting_sources=("project",),
+    tools=("Read", "Grep", "Glob", "WebSearch", "WebFetch"),
+)
+codex = CodexAgentAdapter(model=None, launch=launch_codex, project_docs=True, web_search=True)
+```
+
+| | Claude Code | Codex |
+| --- | --- | --- |
+| The project's instructions | `setting_sources=("project",)` reads its `CLAUDE.md` | `project_docs=True` reads its `AGENTS.md` |
+| Web search | name `WebSearch` and `WebFetch` in `tools` | `web_search=True` |
+
+Codex's search runs at the model provider, and a Cayu gateway refuses a request that offers
+a provider's own tools. So `web_search=True` needs Codex's own login: the adapter refuses
+it with `base_url`, and a run whose launch passes `codex_proxy_overrides` fails before
+Codex starts.
+
+`setting_sources` takes the Agent SDK's names, `"project"`, `"user"` and `"local"`. With
+`"project"` Claude Code also loads that folder's settings, and the hooks in them run
+commands, so use it for a folder you trust or in a sandbox. Your `authorize` callback is
+still asked about each tool call.
+
 ## Record a CLI's own behaviour
 
 By default Cayu stores only what a session needs. To measure a CLI itself, for example
@@ -589,6 +620,17 @@ adapter = ClaudeAgentAdapter(model=None, launch=launch, raw_events=True)
   messages, including those the SDK doesn't know. Partial messages and deltas are left
   out: a complete event repeats their text, and a secret split across two pieces
   couldn't be recognized in either.
+
+Codex's raw events are its app-server's messages, not the lines `codex exec --json`
+prints, so a parser written for those finds nothing in them. Read `event.get("method")`,
+and skip the replies to requests, which have none:
+
+| What | `method` | Where |
+| --- | --- | --- |
+| The end of a turn | `turn/completed` | `params.turn` |
+| A command | `item/completed` | `params.item`, its `type` is `commandExecution` |
+| A web search | `item/completed` | `params.item`, its `type` is `webSearch` |
+| Token usage | `thread/tokenUsage/updated` | `params.tokenUsage` |
 
 The secrets Cayu knows (the app's redactor, the launcher's and the gateway's) are scrubbed
 from each raw event, also where they are escaped inside JSON text. A credential only the
