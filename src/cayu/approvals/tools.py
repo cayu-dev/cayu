@@ -821,6 +821,10 @@ class PendingToolCallApprovalEventView(BaseModel):
     arguments: dict[str, Any] | None
     policy_evidence: ToolPolicyEvidence | None = None
     policy_decision: str | None = None
+    command_denial_code: CommandDenialCode | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
     reason: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     active_taint_labels: list[str] = Field(default_factory=list)
@@ -982,6 +986,7 @@ class PendingToolApprovalEventView(BaseModel):
         payload.pop("publish_arguments", None)
         payload.pop("secret_resolution_scope", None)
         payload.pop("run_limit_accounting", None)
+        payload.pop("max_steps_unbounded", None)
         payload["arguments_state"] = state
         payload["arguments"] = None if arguments_quarantined else pending.arguments
         payload["tool_calls"] = [

@@ -1,8 +1,7 @@
 """Private shared read-only completion evidence reader for managed deliveries.
 
 Proves only that one exact originally admitted interaction completed and
-released at its original admitted epoch via an ordinary status-changing
-settlement (never recovery, rebind, deferred status, or queued handoff).
+released either directly or after authenticated action closures.
 Returns ``None`` whenever positive proof is missing, pruned, or changed, and
 grants no execution, recovery, or task authority.
 """
@@ -56,7 +55,8 @@ async def _probe_original_interaction_completion(
         )
     except (RuntimeError, SessionRunFenced, TypeError, ValueError):
         return None
-    if release is None:
+    # A normal answer needs an interrupted release, a rebind and a final release.
+    if release is None and session.run_epoch < active_profile.run_epoch + 3:
         return None
 
     store = app._runtime_session_store
@@ -95,14 +95,16 @@ async def _probe_original_interaction_completion(
         except (KeyError, NotImplementedError, RuntimeError, SessionRunFenced, ValueError):
             return None
 
+    endpoint = receipt.invocation_active_profile
     if (
-        receipt.recovery_claim_id is not None
-        or receipt.invocation_active_profile != active_profile
+        endpoint is None
+        or receipt.recovery_claim_id is not None
+        or (release is not None and endpoint != active_profile)
         or receipt.invocation_authority_state not in {None, "active"}
         or not receipt.status_changed
         or receipt.to_status is not SessionStatus.COMPLETED
         or receipt.session.status is not SessionStatus.COMPLETED
-        or receipt.session.run_epoch != active_profile.run_epoch
+        or receipt.session.run_epoch != endpoint.run_epoch
         or receipt.event != completion_event
         or (
             receipt.terminal_event is not None
@@ -110,6 +112,30 @@ async def _probe_original_interaction_completion(
         )
     ):
         return None
+
+    chain = None
+    # The authenticated completion counts starts, including calls without an effect journal.
+    # A tool-free direct turn needs only the original admission and release checks.
+    starts = completion_event.payload.get("tool_call_count")
+    if release is None or type(starts) is not int or starts != 0:
+        from cayu.runtime._answered_delivery import _answered_chain, _answered_lineage
+
+        try:
+            release = _historical_completed_release_from_state(
+                session,
+                checkpoint,
+                session_id=session.id,
+                session_instance_id=session.instance_id,
+                active_profile=endpoint,
+            )
+            if release is None:
+                return None
+            async with _runtime_owned_store_access():
+                chain = await _answered_chain(
+                    app, session, checkpoint, active_profile, endpoint, completion_event
+                )
+        except (LookupError, RuntimeError, TypeError, ValueError):
+            return None
 
     rechecked = await recheck_snapshot()
     if rechecked is None:
@@ -122,14 +148,43 @@ async def _probe_original_interaction_completion(
     ):
         return None
     try:
+        if chain is not None:
+            async with _runtime_owned_store_access():
+                confirmed = await loader(
+                    session.id,
+                    expected_session_instance_id=session.instance_id,
+                    expected_event=completion_event,
+                    expected_profile=active_profile.profile,
+                )
+                if confirmed != receipt or chain != await _answered_chain(
+                    app, final_session, final_checkpoint, active_profile, endpoint, completion_event
+                ):
+                    return None
+    except (LookupError, RuntimeError, TypeError, ValueError):
+        return None
+
+    # The second scan uses runtime-owned access. Reauthorize after its last await.
+    if chain is not None:
+        refreshed = await recheck_snapshot()
+        if refreshed is None:
+            return None
+        final_session, final_checkpoint = refreshed
+    try:
+        if chain is not None:
+            retained = _answered_lineage(final_session, final_checkpoint, active_profile, endpoint)
+            if (
+                final_session.tool_capability_ceiling != session.tool_capability_ceiling
+                or tuple(r.record_sha256 for r in retained) != chain[0]
+            ):
+                return None
         final_release = _historical_completed_release_from_state(
             final_session,
             final_checkpoint,
             session_id=session.id,
             session_instance_id=session.instance_id,
-            active_profile=active_profile,
+            active_profile=endpoint,
         )
-    except (RuntimeError, SessionRunFenced, TypeError, ValueError):
+    except (LookupError, RuntimeError, TypeError, ValueError):
         return None
     if final_release != release:
         return None
