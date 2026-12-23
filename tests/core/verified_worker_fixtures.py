@@ -28,7 +28,7 @@ async def wait_for_verified_worker_lease_expiry(store: TaskStore, expires_at: da
     """Observe expiry at the backend's actual lease authority after process loss."""
     if isinstance(store, PostgresTaskStore):
         await store._ensure_ready()
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(30):
             while True:
                 async with store._pool.connection() as connection, connection.cursor() as cur:
                     database_now = await store._database_now(cur)

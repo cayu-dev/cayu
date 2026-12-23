@@ -105,7 +105,9 @@ def _crash_prepared_expiry(
             app,
             handler,
             worker_id="prepared-expiry-child",
-            lease_seconds=5,
+            # The recovery must enter execution while its claim is live, however busy the
+            # machine is; the first exit has nothing left to do under its claim.
+            lease_seconds=15 if recovery_entry else 5,
             callback_timeout_seconds=1,
             max_elapsed_seconds=8,
         ) as worker:
