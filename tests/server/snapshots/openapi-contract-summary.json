@@ -19895,6 +19895,89 @@
       "title": "InboxApproval",
       "type": "object"
     },
+    "InboxAskConversation": {
+      "additionalProperties": false,
+      "description": "What one person asked about an item, and what the agent answered.\n\n``answering`` is true while an answer is on its way: read the conversation again for it.\n``failed`` is true when the last question ended without one; asking again continues.\n``session_id`` is the session that holds the conversation, ``None`` before the first\nquestion.",
+      "properties": {
+        "answering": {
+          "default": false,
+          "title": "Answering",
+          "type": "boolean"
+        },
+        "failed": {
+          "default": false,
+          "title": "Failed",
+          "type": "boolean"
+        },
+        "item_id": {
+          "title": "Item Id",
+          "type": "string"
+        },
+        "messages": {
+          "items": {
+            "$ref": "#/components/schemas/InboxAskMessage"
+          },
+          "title": "Messages",
+          "type": "array"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Session Id"
+        }
+      },
+      "required": [
+        "item_id"
+      ],
+      "title": "InboxAskConversation",
+      "type": "object"
+    },
+    "InboxAskMessage": {
+      "additionalProperties": false,
+      "description": "One message of the conversation; ``text`` is untrusted and redacted for known secrets.",
+      "properties": {
+        "sender": {
+          "enum": [
+            "person",
+            "agent"
+          ],
+          "title": "Sender",
+          "type": "string"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sender",
+        "text"
+      ],
+      "title": "InboxAskMessage",
+      "type": "object"
+    },
+    "InboxAskRequest": {
+      "additionalProperties": false,
+      "description": "A person's question about an approval or question an agent is waiting on.",
+      "properties": {
+        "question": {
+          "description": "What to ask the agent.",
+          "title": "Question",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "title": "InboxAskRequest",
+      "type": "object"
+    },
     "InboxConflict": {
       "additionalProperties": false,
       "description": "Why a settle was refused, with the item's current state when it is known.",
@@ -42171,6 +42254,110 @@
             "content": {
               "application/json": {
                 "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/inbox/{item_id}/ask": {
+      "get": {
+        "operation_id": "get_inbox_conversation_api_inbox__item_id__ask_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "pattern": "^inbox_[A-Za-z0-9_-]{1,8192}$",
+              "title": "Item Id",
+              "type": "string"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {}
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/InboxAskConversation"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/ApiErrorResponse"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/HTTPValidationError"
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operation_id": "ask_about_inbox_item_api_inbox__item_id__ask_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "pattern": "^inbox_[A-Za-z0-9_-]{1,8192}$",
+              "title": "Item Id",
+              "type": "string"
+            }
+          }
+        ],
+        "request_body": {
+          "content": {
+            "application/json": {
+              "$ref": "#/components/schemas/InboxAskRequest"
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/InboxAskConversation"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/ApiErrorResponse"
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ApiErrorResponse"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InboxConflictResponse"
+                  }
+                ],
+                "title": "Response 409 Ask About Inbox Item Api Inbox  Item Id  Ask Post"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "$ref": "#/components/schemas/ApiErrorResponse"
               }
             }
           }

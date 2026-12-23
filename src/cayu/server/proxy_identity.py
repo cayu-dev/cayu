@@ -165,6 +165,7 @@ _READ_AND_DECIDE_ROUTES: Final = frozenset(
             "/inbox",
             "/inbox/counts",
             "/inbox/{item_id}",
+            "/inbox/{item_id}/ask",
             "/knowledge",
             "/knowledge/pending",
             "/knowledge/pending/clusters",
@@ -216,6 +217,8 @@ _READ_AND_DECIDE_ROUTES: Final = frozenset(
         for route in (
             # Decisions.
             "/inbox/{item_id}/settle",
+            # A question about one: answered without tools, and it decides nothing.
+            "/inbox/{item_id}/ask",
             "/knowledge/{entry_id}/approve",
             "/knowledge/{entry_id}/reject",
             "/knowledge/{entry_id}/confirm",

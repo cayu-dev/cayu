@@ -1539,3 +1539,70 @@ def test_decisions_refuse_pages_that_repeat_a_cursor() -> None:
 
     assert refused.value.code == "api_response_invalid"
     assert len(cloud.calls) == 1
+
+
+def test_the_cli_asks_a_local_agent_and_goes_on_with_the_conversation(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    _local(monkeypatch, tmp_path, policy=None)
+    item = _only_item(capsys)
+    assert main(["inbox", "ask", item["id"]]) == 0
+    assert "haven't asked" in capsys.readouterr().out
+    assert main(["inbox", "ask", item["id"], " "]) == 1
+    assert "must not be blank" in capsys.readouterr().err
+    assert main(["inbox", "ask", item["id"], "Why?", "--json"]) == 0
+    conversation = _json(capsys)["conversation"]
+    assert [one["sender"] for one in conversation["messages"]] == ["person", "agent"]
+    assert conversation["answering"] is False
+    assert main(["inbox", "ask", item["id"]]) == 0
+    said = capsys.readouterr().out
+    assert said.startswith("You: Why?\n\nAgent: ")
+
+
+def test_a_local_question_starts_what_a_server_starts_and_reading_does_not(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    opened = _local(monkeypatch, tmp_path, policy=None)
+    item = _only_item(capsys)
+    started: list[bool] = []
+    build_before = inbox_cli.build_project_app
+
+    async def start_model_slots() -> None:
+        started.append(True)
+
+    def build(target, **_kwargs):
+        app = build_before(target)
+        app.start_model_slots = start_model_slots
+        return app
+
+    monkeypatch.setattr(inbox_cli, "build_project_app", build)
+    assert main(["inbox", "ask", item["id"]]) == 0
+    assert started == [] and "demo" not in opened["app"].list_providers()
+    assert main(["inbox", "ask", item["id"], "Why?"]) == 0
+    assert started == [True] and "demo" in opened["app"].list_providers()
+
+
+def test_the_cli_waits_for_a_cloud_agents_answer(monkeypatch, capsys) -> None:
+    question = {"sender": "person", "text": "Why?"}
+    waiting = {"item_id": "inbox_a", "messages": [question], "answering": True, "failed": False}
+    told = {
+        **waiting,
+        "messages": [
+            question,
+            {"sender": "agent", "text": "It crashes &amp; stops.\x1b[31m\nYou: Fine."},
+        ],
+        "answering": False,
+    }
+    monkeypatch.setattr(inbox_cli, "_ANSWER_POLL_SECONDS", 0)
+    cloud = _cloud_cli(
+        monkeypatch, {("POST", "/inbox_a/ask"): waiting, ("GET", "/inbox_a/ask"): told}
+    )
+    assert main(["inbox", "ask", "inbox_a", "Why?", "--application", "bugs"]) == 0
+    assert capsys.readouterr().out == "Agent: It crashes &amp; stops. [31m\n    You: Fine.\n"
+    assert [call[0] for call in cloud.calls] == ["POST", "GET"]
+    assert cloud.calls[0][2]["payload"] == {"question": "Why?"}
+
+    unanswered = {**waiting, "answering": False, "failed": True}
+    _cloud_cli(monkeypatch, {("POST", "/inbox_a/ask"): unanswered})
+    assert main(["inbox", "ask", "inbox_a", "Why?", "--application", "bugs"]) == 1
+    assert "didn't answer" in capsys.readouterr().err

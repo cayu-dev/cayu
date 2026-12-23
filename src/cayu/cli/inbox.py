@@ -53,6 +53,8 @@ _DEFAULT_PURPOSE = "approvals"
 #: The longest Idempotency-Key Cayu Cloud's inbox settle route takes.
 _IDEMPOTENCY_KEY_MAX_CHARS = 128
 _CELL_MAX_CHARS = 60
+# An answer is one model call, seconds long, and each read on Cloud goes to the Agent.
+_ANSWER_POLL_SECONDS = 1.0
 _DISMISSABLE = frozenset({"recovery", "approval", "question"})
 #: The Runtime's bound on one inbox page, and the page --cursor alone reads.
 _MAX_PAGE_LIMIT = 200
@@ -170,6 +172,27 @@ def add_inbox_parser(subparsers: Any) -> None:
             _add_grant_options(command)
         _add_review_options(command)
         _add_target_options(command)
+
+    ask = commands.add_parser(
+        "ask",
+        help="Ask the agent about an approval or question before you decide it.",
+        description=(
+            "Ask the agent about an approval or question it is waiting on, and print its "
+            "answer. The question goes to a side conversation that starts from the paused "
+            "session and has no tools: it can explain and can't act, and the item stays as it "
+            "is until you decide it. Ask again to go on with the conversation. Without "
+            "QUESTION it prints what was said so far, which also works once the item is "
+            "settled. An answer is one turn on the paused session's budget."
+        ),
+    )
+    _add_item_options(ask)
+    ask.add_argument(
+        "question",
+        metavar="QUESTION",
+        nargs="?",
+        help="What to ask. With --session, the only positional argument.",
+    )
+    _add_target_options(ask)
 
     answer = commands.add_parser(
         "answer",
@@ -573,6 +596,8 @@ async def _run(args: argparse.Namespace) -> int:
             )
         if args.inbox_command == "answer":
             _answer_arguments(args)
+        if args.inbox_command == "ask":
+            _ask_arguments(args)
         if args.inbox_command == "recover":
             args.recover_evidence = recovery_evidence(args)
         if args.inbox_command != "list" and (args.item_id is None) == (args.session is None):
@@ -587,6 +612,8 @@ async def _run(args: argparse.Namespace) -> int:
                 return await _list(args, inbox)
             if args.inbox_command == "show":
                 return await _show(args, inbox)
+            if args.inbox_command == "ask":
+                return await _ask(args, inbox)
             return await _decide(args, inbox)
     except InboxClientError as exc:
         message = str(exc)
@@ -641,13 +668,15 @@ async def _inbox(
             if service is None
             else service.cayu_app
         )
-        deciding = getattr(args, "inbox_command", None) in _CONTINUING
+        command_name = getattr(args, "inbox_command", None)
+        deciding = command_name in _CONTINUING
+        asking = command_name == "ask" and args.question is not None
         local: LocalInbox | None = None
         try:
             as_subject = args.as_subject
             reviewer = as_subject or args.reviewer or _local_reviewer()
-            if deciding:
-                # A decision runs the agent here, so start what a server starts first;
+            if deciding or asking:
+                # A decision or a question runs the agent here, so start what a server starts first;
                 # closing the app stops it.
                 await app.start_model_slots()
                 # A demonstration session continues here as under `cayu serve --dev`.
@@ -899,6 +928,39 @@ async def _show(args: argparse.Namespace, inbox: InboxClient) -> int:
     if isinstance(item, dict) and item.get("kind") == "recovery":
         print()
         print(_recovery_hint(args, item))
+    return 0
+
+
+async def _ask(args: argparse.Namespace, inbox: InboxClient) -> int:
+    item_id = await _resolve_item_id(args, inbox, frozenset({"approval", "question"}))
+    told = (
+        await inbox.conversation(item_id)
+        if args.question is None
+        else await inbox.ask(item_id, args.question)
+    )
+    # A person waits here for the answer; Ctrl-C stops waiting, not the agent.
+    while told.get("answering") is True:
+        await asyncio.sleep(_ANSWER_POLL_SECONDS)
+        told = await inbox.conversation(item_id)
+    failed = told.get("failed") is True
+    if args.output_format == "json":
+        _print_json({"where": inbox.where, "conversation": told})
+        return 1 if failed else 0
+    messages = [one for one in told.get("messages") or () if isinstance(one, dict)]
+    if args.question is not None:
+        # Only the answer: the person just typed the question.
+        messages = [] if failed else messages[-1:]
+    elif not messages:
+        print("You haven't asked the agent about this item.")
+    for index, message in enumerate(messages):
+        if index:
+            print()
+        who = "Agent" if message.get("sender") == "agent" else "You"
+        # Later lines are indented, so an answer can't print one that looks like the person's.
+        print(f"{who}: {_plain(message.get('text')).replace(chr(10), chr(10) + '    ')}")
+    if failed:
+        print("error: the agent didn't answer; ask again.", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1157,6 +1219,17 @@ async def _decision_reference(
             f"{review.get('guidance')} You can dismiss it.",
         )
     return reference
+
+
+def _ask_arguments(args: argparse.Namespace) -> None:
+    """Sort out ITEM_ID and QUESTION: with --session, the one positional is the question."""
+
+    if args.session is not None and args.item_id is not None and args.question is None:
+        args.item_id, args.question = None, args.item_id
+    if args.question is not None and not args.question.strip():
+        raise ValueError("The question must not be blank.")
+    if args.as_subject is not None:
+        raise ValueError("--as can't ask the agent: a person's own inbox has no conversation.")
 
 
 def _answer_arguments(args: argparse.Namespace) -> None:

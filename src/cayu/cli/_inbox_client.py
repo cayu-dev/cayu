@@ -274,6 +274,14 @@ class InboxClient(Protocol):
         """One long review field, whole."""
         ...
 
+    async def conversation(self, item_id: str) -> dict[str, Any]:
+        """What the caller asked the agent about the item, and its answers."""
+        ...
+
+    async def ask(self, item_id: str, question: str) -> dict[str, Any]:
+        """Ask the agent about the item; the conversation, with ``answering`` until it answers."""
+        ...
+
     async def settle(self, item_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """``{"replayed", "item"}`` once the decision was durably accepted."""
         ...
@@ -527,6 +535,14 @@ class LocalInbox:
             "POST",
             f"/sessions/{quote(session_id, safe='')}/human-review/long-field",
             payload={"review_reference": reference, "key": key},
+        )
+
+    async def conversation(self, item_id: str) -> dict[str, Any]:
+        return await self._json("GET", f"/inbox/{quote(item_id, safe='')}/ask")
+
+    async def ask(self, item_id: str, question: str) -> dict[str, Any]:
+        return await self._json(
+            "POST", f"/inbox/{quote(item_id, safe='')}/ask", payload={"question": question}
         )
 
     async def settle(self, item_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -911,6 +927,27 @@ class CloudInbox:
         except InboxClientError as exc:
             if exc.code == "http_404":
                 raise _review_unsupported() from None
+            raise
+
+    async def conversation(self, item_id: str) -> dict[str, Any]:
+        return await self._asked("GET", item_id)
+
+    async def ask(self, item_id: str, question: str) -> dict[str, Any]:
+        return await self._asked("POST", item_id, payload={"question": question})
+
+    async def _asked(self, method: str, item_id: str, **options: Any) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                self._request, method, f"/{quote(item_id, safe='')}/ask", **options
+            )
+        except InboxClientError as exc:
+            # Cloud names a missing item (item_not_found), so a plain 404 is a missing route.
+            if exc.code == "http_404":
+                raise InboxClientError(
+                    "ask_unsupported",
+                    "This Cayu Cloud can't ask an Agent about an item yet. Decide it from "
+                    "what `cayu inbox show` says.",
+                ) from None
             raise
 
     async def settle(self, item_id: str, body: dict[str, Any]) -> dict[str, Any]:

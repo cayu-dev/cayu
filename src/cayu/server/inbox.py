@@ -628,6 +628,42 @@ class InboxSettleResponse(_InboxModel):
     item: InboxItemState
 
 
+class InboxAskRequest(_InboxModel):
+    """A person's question about an approval or question an agent is waiting on."""
+
+    question: str = Field(description="What to ask the agent.")
+
+    @field_validator("question")
+    @classmethod
+    def validate_question(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("`question` must not be blank.")
+        return value
+
+
+class InboxAskMessage(_InboxModel):
+    """One message of the conversation; ``text`` is untrusted and redacted for known secrets."""
+
+    sender: Literal["person", "agent"]
+    text: str
+
+
+class InboxAskConversation(_InboxModel):
+    """What one person asked about an item, and what the agent answered.
+
+    ``answering`` is true while an answer is on its way: read the conversation again for it.
+    ``failed`` is true when the last question ended without one; asking again continues.
+    ``session_id`` is the session that holds the conversation, ``None`` before the first
+    question.
+    """
+
+    item_id: str
+    session_id: str | None = None
+    messages: list[InboxAskMessage] = Field(default_factory=list)
+    answering: bool = False
+    failed: bool = False
+
+
 class InboxConflict(_InboxModel):
     """Why a settle was refused, with the item's current state when it is known."""
 
@@ -686,6 +722,9 @@ def resource_access_rule(app: Any) -> InboxAccess:
 __all__ = [
     "INBOX_DECISIONS",
     "InboxAccess",
+    "InboxAskConversation",
+    "InboxAskMessage",
+    "InboxAskRequest",
     "InboxConflict",
     "InboxConflictCode",
     "InboxConflictResponse",

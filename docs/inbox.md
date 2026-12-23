@@ -14,6 +14,7 @@ The optional server serves it next to the rest of the control plane:
 | --- | --- |
 | `GET /api/inbox` | Lists what is waiting: approvals, questions and recovery items, then notices, then knowledge proposals |
 | `GET /api/inbox/{item_id}` | Reads one item's current state, wherever it was settled |
+| `GET`, `POST /api/inbox/{item_id}/ask` | Reads and continues the caller's side conversation with the agent about one item |
 | `POST /api/inbox/{item_id}/settle` | Approves, denies, answers, dismisses, keeps, drops or acknowledges one item as the caller |
 
 `GET /api/contract` advertises the routes under `capabilities.surfaces.inbox`. A
@@ -402,6 +403,54 @@ redacted text and identities. Knowledge search covers its visible title and
 preview, not undisclosed source text. Arguments are never searchable. Search
 runs after access and redaction and may produce an empty page with a continuation;
 counts traverse those same pages to exhaustion. Changing `q` invalidates a cursor.
+
+## Ask the agent about an item
+
+`POST /api/inbox/{item_id}/ask` with `{"question": "Why this vendor?"}` asks the agent about an
+approval or a question it is waiting on, and `GET` reads the conversation:
+
+```json
+{
+  "item_id": "inbox_...",
+  "session_id": "inbox-ask-...",
+  "messages": [
+    {"sender": "person", "text": "Why this vendor?"},
+    {"sender": "agent", "text": "It is the one on the signed order."}
+  ],
+  "answering": false,
+  "failed": false
+}
+```
+
+The `POST` returns once the question was accepted, with `answering: true`; read the conversation
+until it is `false`. `failed` says the last question ended without an answer; asking again goes
+on from there. A second question while one is being answered gets 409, and so does a question
+about an item that is settled. The conversation can still be read afterwards.
+
+The question goes to a [fork](session-forks.md) of the paused session, one for each person and
+item, so:
+
+- The paused session takes no part. Its pending call doesn't change, and it can be decided at any
+  point, also while an answer is on its way. It never learns what was said: put what the agent
+  should know in the decision's `reason`.
+- The fork has no tools. It answers from the conversation up to the pause and can't act, look
+  anything up or ask for an approval of its own.
+- It is told what is waiting in the words the item shows: the tool and the policy's reason, or the
+  question and its options. It isn't told the arguments, and neither is a session's reader: a
+  [human review](human-review.md) shows those to one person, and the fork is an ordinary session
+  that others may read. Quote an argument in the question to ask about it.
+- An answer is one turn with the conversation as its input. It is charged to the paused session's
+  causal budget and held to the budget limits that run was given. The web search a provider runs
+  for the agent is left out, and no before-stop policy keeps the turn going: those are for the
+  paused work.
+- It keeps the paused run's settings, so an agent with a structured output answers in that
+  structure, shown as JSON.
+
+Whoever may settle an item may ask about it, with the same [access rule](#who-decides-and-who-may);
+anyone else gets 404. An answer can quote anything in the agent's conversation, so give the inbox
+only to people who may read its sessions' transcripts, as the control plane's own roles do. A
+person's [scoped inbox](resource-access.md) doesn't serve these routes. Recovery items, notices
+and knowledge proposals have no paused conversation to ask, and get 409.
 
 ## Settle an item
 
@@ -859,6 +908,7 @@ $ cayu inbox recover inbox_... --reason "Ask Slack whether it was posted."
 $ cayu inbox recover inbox_... --reason "Found it in #ops." --structured @message.json
 $ cayu inbox dismiss inbox_... --reason "The run ended on Oct 25."
 $ cayu inbox approve --session invoice-7 --reason "Checked."
+$ cayu inbox ask inbox_... "Why this vendor?"
 $ cayu inbox answer inbox_... "Week of 17 November"
 $ cayu inbox answer --session auditor-visit --option 1
 $ cayu inbox acknowledge inbox_... --reason "Disk cleaned up; watching the next run."
@@ -884,6 +934,9 @@ reports it settled once it is. `cayu inbox` sends no `review_reference` with a
 recovery, so in an application with a human-review policy a call from an approval's
 round is refused with `not_settleable`; recover it through the settle route with a
 review issued to you.
+`ask` asks the agent about an approval or a question, waits for the answer and prints it
+([Ask the agent about an item](#ask-the-agent-about-an-item)); without a question it prints the
+conversation so far. It exits non-zero when the agent didn't answer.
 `dismiss` takes recovery items, approvals and questions, as described above.
 `acknowledge` takes notices. On a Cayu Cloud Agent (`--application`),
 `acknowledge --idempotency-key KEY` (1 to 128 characters) sends the acknowledgement under

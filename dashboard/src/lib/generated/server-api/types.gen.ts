@@ -14742,6 +14742,69 @@ export type InboxApproval = {
 };
 
 /**
+ * InboxAskConversation
+ *
+ * What one person asked about an item, and what the agent answered.
+ *
+ * ``answering`` is true while an answer is on its way: read the conversation again for it.
+ * ``failed`` is true when the last question ended without one; asking again continues.
+ * ``session_id`` is the session that holds the conversation, ``None`` before the first
+ * question.
+ */
+export type InboxAskConversation = {
+    /**
+     * Answering
+     */
+    answering?: boolean;
+    /**
+     * Failed
+     */
+    failed?: boolean;
+    /**
+     * Item Id
+     */
+    item_id: string;
+    /**
+     * Messages
+     */
+    messages?: Array<InboxAskMessage>;
+    /**
+     * Session Id
+     */
+    session_id?: string | null;
+};
+
+/**
+ * InboxAskMessage
+ *
+ * One message of the conversation; ``text`` is untrusted and redacted for known secrets.
+ */
+export type InboxAskMessage = {
+    /**
+     * Sender
+     */
+    sender: 'person' | 'agent';
+    /**
+     * Text
+     */
+    text: string;
+};
+
+/**
+ * InboxAskRequest
+ *
+ * A person's question about an approval or question an agent is waiting on.
+ */
+export type InboxAskRequest = {
+    /**
+     * Question
+     *
+     * What to ask the agent.
+     */
+    question: string;
+};
+
+/**
  * InboxConflict
  *
  * Why a settle was refused, with the item's current state when it is known.
@@ -32529,6 +32592,80 @@ export type GetInboxItemApiInboxItemIdGetResponses = {
 };
 
 export type GetInboxItemApiInboxItemIdGetResponse = GetInboxItemApiInboxItemIdGetResponses[keyof GetInboxItemApiInboxItemIdGetResponses];
+
+export type GetInboxConversationApiInboxItemIdAskGetData = {
+    body?: never;
+    path: {
+        /**
+         * Item Id
+         */
+        item_id: string;
+    };
+    query?: never;
+    url: '/api/inbox/{item_id}/ask';
+};
+
+export type GetInboxConversationApiInboxItemIdAskGetErrors = {
+    /**
+     * Not Found
+     */
+    404: ApiErrorResponse;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type GetInboxConversationApiInboxItemIdAskGetError = GetInboxConversationApiInboxItemIdAskGetErrors[keyof GetInboxConversationApiInboxItemIdAskGetErrors];
+
+export type GetInboxConversationApiInboxItemIdAskGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: InboxAskConversation;
+};
+
+export type GetInboxConversationApiInboxItemIdAskGetResponse = GetInboxConversationApiInboxItemIdAskGetResponses[keyof GetInboxConversationApiInboxItemIdAskGetResponses];
+
+export type AskAboutInboxItemApiInboxItemIdAskPostData = {
+    body: InboxAskRequest;
+    path: {
+        /**
+         * Item Id
+         */
+        item_id: string;
+    };
+    query?: never;
+    url: '/api/inbox/{item_id}/ask';
+};
+
+export type AskAboutInboxItemApiInboxItemIdAskPostErrors = {
+    /**
+     * Not Found
+     */
+    404: ApiErrorResponse;
+    /**
+     * Response 409 Ask About Inbox Item Api Inbox  Item Id  Ask Post
+     *
+     * Conflict
+     */
+    409: ApiErrorResponse | InboxConflictResponse;
+    /**
+     * The question is blank.
+     */
+    422: ApiErrorResponse;
+};
+
+export type AskAboutInboxItemApiInboxItemIdAskPostError = AskAboutInboxItemApiInboxItemIdAskPostErrors[keyof AskAboutInboxItemApiInboxItemIdAskPostErrors];
+
+export type AskAboutInboxItemApiInboxItemIdAskPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: InboxAskConversation;
+};
+
+export type AskAboutInboxItemApiInboxItemIdAskPostResponse = AskAboutInboxItemApiInboxItemIdAskPostResponses[keyof AskAboutInboxItemApiInboxItemIdAskPostResponses];
 
 export type SettleInboxItemApiInboxItemIdSettlePostData = {
     body: InboxSettleRequest;

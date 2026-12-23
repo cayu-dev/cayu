@@ -9,6 +9,7 @@ created it, or its parent's.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Literal, cast, get_args
 
 TITLE_METADATA_KEY = "cayu:title"
@@ -31,6 +32,11 @@ AGENT_KNOWLEDGE_SCOPE_METADATA_KEY = "cayu:agent_knowledge_scope"
 #: values the session started with: ``{key: {"value", "source", "refused"}}``. Runtime
 #: authority, written when the session is created.
 SESSION_SETTINGS_METADATA_KEY = "cayu:session_settings"
+#: What marks a side conversation about an inbox item (``cayu.server._inbox_ask``), and says
+#: which item it is about, who asks and where its own messages start. Runtime authority,
+#: written when the fork is created and not copied to forks of it. Such a session only answers:
+#: its model gets no provider-hosted tools and no before-stop policy keeps its turn going.
+INBOX_ASK_METADATA_KEY = "cayu:inbox_ask"
 MAX_SESSION_TITLE_LENGTH = 256
 MAX_SESSION_SUMMARY_LENGTH = 4096
 MAX_AGENT_DESCRIPTION_LENGTH = 1024
@@ -41,6 +47,12 @@ SESSION_DISPLAY_METADATA_KEYS = (
     SUMMARY_METADATA_KEY,
     SUMMARY_TONE_METADATA_KEY,
 )
+
+
+def is_inbox_ask(metadata: Mapping[str, Any]) -> bool:
+    """Whether the session is a side conversation about an inbox item."""
+
+    return INBOX_ASK_METADATA_KEY in metadata
 
 
 def validate_display_text(value: object, *, limit: int) -> str:

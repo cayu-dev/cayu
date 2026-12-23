@@ -138,7 +138,11 @@ from cayu.runtime.execution_profiles import (
     ExecutionProfileMigrationRequired,
 )
 from cayu.runtime.loop_policies import LoopPolicy
-from cayu.session_metadata import SESSION_SETTINGS_METADATA_KEY, inherited_display_metadata
+from cayu.session_metadata import (
+    INBOX_ASK_METADATA_KEY,
+    SESSION_SETTINGS_METADATA_KEY,
+    inherited_display_metadata,
+)
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions._checkpoint_publication import _initial_transcript_pending_interaction_id
@@ -215,6 +219,7 @@ from cayu.sessions.requests import (
     ForkSessionRequest,
     _fork_initial_invocation_request_sha256,
     copy_fork_session_request,
+    runtime_inbox_ask,
 )
 from cayu.sessions.store import SessionStore
 from cayu.sessions.transcript_input import system_prompt_messages_sha256
@@ -2214,6 +2219,9 @@ class SessionFork:
         )
         fork_metadata = copy_durable_metadata(request.metadata)
         fork_metadata.update(inherited_display_metadata(source_session.metadata))
+        inbox_ask = runtime_inbox_ask(request)
+        if inbox_ask is not None:
+            fork_metadata[INBOX_ASK_METADATA_KEY] = inbox_ask
         # A fork names the source's model slot only while it keeps the source's agent and
         # the slot's model.
         source_slot = session_model_slot(source_session)

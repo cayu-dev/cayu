@@ -93,6 +93,7 @@ from cayu.runtime.tool_effects import (
 )
 from cayu.server._artifact_query import read_titles
 from cayu.server._inbox_access import PENDING_KINDS, InboxAccessGate, has_full_access
+from cayu.server._inbox_ask import InboxAsk
 from cayu.server._inbox_counts import conditional_counts, count_inbox
 from cayu.server._inbox_cursor import InboxCursorSeal
 from cayu.server._inbox_reliance import inbox_knowledge_reliance, with_approver_access
@@ -103,6 +104,8 @@ from cayu.server.contracts import ApiErrorResponse
 from cayu.server.inbox import (
     INBOX_DECISIONS,
     InboxApproval,
+    InboxAskConversation,
+    InboxAskRequest,
     InboxConflict,
     InboxConflictCode,
     InboxConflictResponse,
@@ -822,6 +825,8 @@ class InboxOperations:
     state: Callable[[str, AuthContext | None], Awaitable[InboxItemState]]
     settle: Callable[[str, InboxSettleRequest, AuthContext | None], Awaitable[InboxSettleResponse]]
     pending_item: Callable[..., InboxItem]
+    ask: Callable[[str, str, AuthContext | None], Awaitable[InboxAskConversation]]
+    conversation: Callable[[str, AuthContext | None], Awaitable[InboxAskConversation]]
 
 
 def inbox_operations(
@@ -2949,7 +2954,34 @@ def inbox_operations(
             raise _state_conflict(shown)
         return InboxSettleResponse(replayed=True, item=shown)
 
+    asking = InboxAsk(
+        cayu_app=cayu_app,
+        session_store=session_store,
+    )
+
+    async def ask(
+        item_id: str, question: str, auth_context: AuthContext | None
+    ) -> InboxAskConversation:
+        state, source = await visible_item(item_id, auth_context)
+        if not isinstance(source, _SessionItem) or source.kind not in ("approval", "question"):
+            raise _conflict("not_settleable", f"A {state.kind} has no agent to ask.", state)
+        if state.item is None or source.pending is None:
+            raise _state_conflict(state)
+        return await asking.ask(
+            source.session, state.item, source.reference.attention_id, auth_context, question
+        )
+
+    async def conversation(item_id: str, auth_context: AuthContext | None) -> InboxAskConversation:
+        _state, source = await visible_item(item_id, auth_context)
+        if not isinstance(source, _SessionItem):
+            return InboxAskConversation(item_id=item_id)
+        return await asking.conversation(
+            source.session, item_id, source.reference.attention_id, auth_context
+        )
+
     return InboxOperations(
+        ask=ask,
+        conversation=conversation,
         page=inbox_page,
         counts=counts,
         state=item_state,
@@ -3076,5 +3108,47 @@ def register_inbox_routes(
     ) -> InboxSettleResponse:
         response.headers.update(_NO_STORE)
         return await operations.settle(item_id, body, auth_context)
+
+    @router.get(
+        "/inbox/{item_id}/ask",
+        response_model=InboxAskConversation,
+        responses={404: {"model": ApiErrorResponse}},
+        description=(
+            "Read what the caller asked the agent about this item, and its answers. It can "
+            "still be read once the item is settled."
+        ),
+    )
+    async def get_inbox_conversation(
+        item_id: ItemIdPath,
+        response: Response,
+        auth_context: AuthContext | None = inbox_auth_context,
+    ) -> InboxAskConversation:
+        response.headers.update(_NO_STORE)
+        return await operations.conversation(item_id, auth_context)
+
+    @bounded_router.post(
+        "/inbox/{item_id}/ask",
+        response_model=InboxAskConversation,
+        responses={
+            404: {"model": ApiErrorResponse},
+            409: {"model": ApiErrorResponse | InboxConflictResponse},
+            422: {"model": ApiErrorResponse, "description": "The question is blank."},
+        },
+        description=(
+            "Ask the agent about an approval or question it is waiting on. The question goes "
+            "to a side conversation, a fork of the paused session without tools; the item "
+            "stays as it is and can be decided at any point. Returns once the question was "
+            "accepted, with `answering: true`: read the conversation for the answer. Refused "
+            "with 409 once the item is settled, or while the last answer is on its way."
+        ),
+    )
+    async def ask_about_inbox_item(
+        item_id: ItemIdPath,
+        body: InboxAskRequest,
+        response: Response,
+        auth_context: AuthContext | None = inbox_auth_context,
+    ) -> InboxAskConversation:
+        response.headers.update(_NO_STORE)
+        return await operations.ask(item_id, body.question, auth_context)
 
     return operations

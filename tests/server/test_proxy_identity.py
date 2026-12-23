@@ -314,6 +314,8 @@ def test_unreachable_keys_answer_503(jwks, signing_key) -> None:
         ("GET", "/api/inbox"),
         ("GET", "/api/inbox/item-1"),
         ("POST", "/api/inbox/item-1/settle"),
+        ("POST", "/api/inbox/item-1/ask"),
+        ("GET", "/api/inbox/item-1/ask"),
         ("POST", "/api/tool-approvals/resolve"),
         ("POST", "/api/user-input/resolve"),
         ("POST", "/api/knowledge/entry-1/approve"),

@@ -362,6 +362,7 @@ from cayu.runtime.retry_policy import (
     retry_diagnostic_payload,
     retry_event_payload,
 )
+from cayu.session_metadata import is_inbox_ask
 from cayu.sessions import _model_completion_publication as model_completion_publication
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions._execution_profile_checkpoint import (
@@ -1443,7 +1444,8 @@ class ModelStepExecutor:
         )
         if type(provider_options) is not dict:
             raise AssertionError("Agent provider options copied as a non-object.")
-        if finishing:
+        answering = is_inbox_ask(session.metadata)
+        if finishing or answering:
             # The final request owns its remaining output mechanism. A forced
             # ordinary tool (or a blanket prohibition) must not survive withdrawal.
             for protocol_options in provider_options.values():
@@ -1580,7 +1582,7 @@ class ModelStepExecutor:
             model=effective_model,
             messages=redacted_messages,
             tools=redacted_tools,
-            hosted_tools=() if finishing else registered_agent.hosted_tools,
+            hosted_tools=() if finishing or answering else registered_agent.hosted_tools,
             targeted_tool_projection=redacted_targeted_tool_projection,
             tool_discovery_projection=(
                 ToolDiscoveryProjectionRequest(loaded_tools=discovery_native_tools)
