@@ -42,6 +42,7 @@ from cayu.sandbox_broker import coding as coding_module
 from cayu.sessions import InMemorySessionStore, SessionStore
 from cayu.storage import SQLiteSessionStore
 from cayu.storage._phase_timing import SQLiteTimingConnection, SQLiteTimingCursor
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.tools import (
     EditFileTool,
     ExecCommandTool,
@@ -54,7 +55,6 @@ from cayu.tools._resources import invocation_workspace_handle
 from cayu.tools.base import ToolContext
 from cayu.vaults import SecretRedactor
 from cayu.workspaces import LocalWorkspace
-from tests.sandbox_broker.fake_broker import FakeBroker
 
 if TYPE_CHECKING:
     import httpx

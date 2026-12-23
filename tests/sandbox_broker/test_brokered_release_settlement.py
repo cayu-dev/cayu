@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING
 import pytest
 from pydantic import SecretStr
 from tests.core.test_human_review import identity
-from tests.sandbox_broker.fake_broker import FakeBroker, _error
 
 from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest
 from cayu.environments import EnvironmentLifecyclePolicy, EnvironmentSpec
@@ -34,6 +33,8 @@ from cayu.sandbox_broker import (
 )
 from cayu.sandbox_broker import runner as runner_module
 from cayu.storage import SQLiteSessionStore
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
+from cayu.testing.sandbox_broker import _error
 from cayu.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from cayu.workspaces import LocalWorkspace
 

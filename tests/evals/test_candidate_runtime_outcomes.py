@@ -9,7 +9,6 @@ from typing import get_args
 
 import pytest
 from tests.core.postgres_contention_support import drop_cayu_tables
-from tests.sandbox_broker.fake_broker import FakeBroker
 
 from cayu import AgentSpec, CayuApp, Message, RunRequest
 from cayu.budgets.run_limits import RunLimits
@@ -55,6 +54,7 @@ from cayu.sandbox_broker import BrokeredSandboxCodingEnvironmentFactory
 from cayu.sessions import InMemorySessionStore
 from cayu.storage import PostgresSessionStore, SQLiteSessionStore
 from cayu.storage.migrations import SchemaMode
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from cayu.vaults import SecretRedactor
 from cayu.vaults.redaction import REDACTED_SECRET

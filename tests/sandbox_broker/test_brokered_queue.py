@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.sandbox_broker.fake_broker import FakeBroker
 
 from cayu.environments import (
     EnvironmentFactoryOperation,
@@ -40,6 +39,7 @@ from cayu.sandbox_broker import (
 from cayu.sandbox_broker import coding as coding_module
 from cayu.sandbox_broker.client import MAX_QUEUE_SECONDS
 from cayu.sandbox_broker.coding import BrokeredCodingBackendOptions
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.workspaces import LocalWorkspace
 
 _PROVISIONING = EnvironmentLifecyclePhase.FACTORY_PROVISIONING
@@ -229,6 +229,8 @@ def test_a_queued_create_without_a_reporter_still_waits(tmp_path: Path, monkeypa
 def test_a_queue_that_outlasts_the_wait_destroys_the_sandbox(tmp_path: Path, monkeypatch) -> None:
     broker = FakeBroker(tmp_path / "cloud")
     broker.agent_limit = 1
+    # A broker that is late to give up the queued create itself.
+    monkeypatch.setattr(broker, "_settle_queue", lambda: None)
 
     async def scenario() -> None:
         occupier, _ = await _occupy(broker)

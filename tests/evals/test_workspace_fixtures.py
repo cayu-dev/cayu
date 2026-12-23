@@ -20,7 +20,6 @@ from pydantic import SecretStr, ValidationError
 from tests.core.test_human_review import identity
 from tests.docker_toolchain import docker_toolchain_profile
 from tests.environments.test_coding_backend_conformance import _profile as conformance_profile
-from tests.sandbox_broker.fake_broker import FakeBroker
 
 from cayu import AgentSpec, CayuApp, Message, RunRequest
 from cayu.budgets.usage import SessionUsageSummary, session_usage_summary_payload
@@ -71,6 +70,7 @@ from cayu.runners import DockerImageIdentity
 from cayu.runtime.public_authority import PublicAuthorityAliasCodec, PublicAuthorityAliasKeyring
 from cayu.sandbox_broker import BrokeredSandboxCodingEnvironmentFactory
 from cayu.storage import SQLiteSessionStore
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from cayu.workspaces import GitWorkspaceSource, LocalWorkspace, WorkspaceSource
 

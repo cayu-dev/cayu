@@ -20,14 +20,6 @@ import pytest
 from pydantic import SecretStr
 from tests.core.test_human_review import identity
 from tests.core.test_workspace_mutation_receipts import _SingleToolProvider
-from tests.sandbox_broker.fake_broker import (
-    API_URL,
-    APPLICATION,
-    EGRESS_DENY_BY_DEFAULT,
-    GUARANTEES_V1,
-    TOKEN,
-    FakeBroker,
-)
 
 from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest
 from cayu.egress.sandbox_coding import SandboxWorkspaceTransferLimits
@@ -70,6 +62,14 @@ from cayu.sandbox_broker import client as client_module
 from cayu.sandbox_broker import runner as runner_module
 from cayu.sandbox_broker.client import MAX_COMMAND_OUTPUT_BYTES
 from cayu.storage import InMemoryKnowledgeStore, KnowledgeAccessScope, SQLiteSessionStore
+from cayu.testing.sandbox_broker import (
+    API_URL,
+    APPLICATION,
+    EGRESS_DENY_BY_DEFAULT,
+    GUARANTEES_V1,
+    TOKEN,
+)
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.tools import GitChangesTool
 from cayu.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from cayu.workspaces import LocalWorkspace

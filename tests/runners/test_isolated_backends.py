@@ -7,7 +7,6 @@ import contextlib
 from pathlib import Path
 
 import pytest
-from tests.sandbox_broker.fake_broker import FakeBroker
 
 from cayu.runners import (
     CloudIsolatedOptions,
@@ -20,6 +19,7 @@ from cayu.runners import (
     open_isolated_runner,
     run_isolated,
 )
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 
 pytestmark = pytest.mark.anyio
 

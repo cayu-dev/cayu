@@ -9,7 +9,6 @@ from typing import Any
 
 import httpx
 import pytest
-from tests.sandbox_broker.fake_broker import API_URL, APPLICATION, TOKEN, FakeBroker
 
 from cayu.environments import EnvironmentFactoryReleaseAction, EnvironmentFactoryRequest
 from cayu.sandbox_broker import (
@@ -23,6 +22,8 @@ from cayu.sandbox_broker import (
     SandboxQuotaExceededError,
 )
 from cayu.sandbox_broker.client import MAX_KEEP_FREE
+from cayu.testing.sandbox_broker import API_URL, APPLICATION, TOKEN
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.workspaces import LocalWorkspace
 
 

@@ -11,7 +11,6 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import ValidationError
-from tests.sandbox_broker.fake_broker import API_URL, APPLICATION, TOKEN, FakeBroker
 
 from cayu.sandbox_broker import (
     SandboxBrokerClient,
@@ -22,6 +21,8 @@ from cayu.sandbox_broker import (
     SandboxNotFoundError,
 )
 from cayu.sandbox_broker import client as client_module
+from cayu.testing.sandbox_broker import API_URL, APPLICATION, TOKEN
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 
 # The example in Cloud's contract (docs/contracts/sandbox-broker-v1.md, "Capacity"), as
 # a Cloud that doesn't report queue positions yet answered it.

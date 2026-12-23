@@ -49,3 +49,4 @@ from cayu.testing.base import (
 from cayu.testing.base import verify_tool_effect as verify_tool_effect
 from cayu.testing.restart import RestartHarness as RestartHarness
 from cayu.testing.restart import RestartStep as RestartStep
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeSandboxBroker

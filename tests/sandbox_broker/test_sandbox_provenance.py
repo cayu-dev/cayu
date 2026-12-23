@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 
 import pytest
-from tests.sandbox_broker.fake_broker import API_URL, APPLICATION, TOKEN, FakeBroker
 
 from cayu.environments import EnvironmentFactoryReleaseAction, EnvironmentFactoryRequest
 from cayu.runtime._task_lease_authority import (
@@ -23,6 +22,8 @@ from cayu.sandbox_broker import (
     SandboxProvenance,
 )
 from cayu.sandbox_broker.client import MAX_PROVENANCE_ID_CHARS
+from cayu.testing.sandbox_broker import API_URL, APPLICATION, TOKEN
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.workspaces import LocalWorkspace
 
 _ENV = {

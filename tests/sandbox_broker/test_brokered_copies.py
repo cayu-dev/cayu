@@ -16,7 +16,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from tests.sandbox_broker.fake_broker import FakeBroker, _error
 from tests.sandbox_broker.test_brokered_sandbox import (
     _bind,
     _factory,
@@ -44,6 +43,8 @@ from cayu.sandbox_broker import (
 )
 from cayu.sandbox_broker import client as client_module
 from cayu.sandbox_broker import runner as runner_module
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
+from cayu.testing.sandbox_broker import _error
 from cayu.workspaces import LocalWorkspace
 from cayu.workspaces._tar import tar_archive_size_bound
 

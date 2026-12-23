@@ -19,7 +19,6 @@ from tests.environments.test_durable_shared_allocations import (
     _records,
     _World,
 )
-from tests.sandbox_broker.fake_broker import FakeBroker
 from tests.sandbox_broker.test_brokered_sandbox import _factory, _project
 from tests.sandbox_broker.test_brokered_shared_allocation import (
     _call,
@@ -40,6 +39,7 @@ from cayu.environments.bindings import SyncBindingSourceConflictError
 from cayu.evals import ScriptedModelProvider
 from cayu.runtime.public_authority import PublicAuthorityAliasCodec
 from cayu.storage import SQLiteSessionStore
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 
 
 def _run(world: _World, scenario):

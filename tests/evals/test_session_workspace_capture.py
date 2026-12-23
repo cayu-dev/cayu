@@ -19,7 +19,6 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 from tests.core.test_human_review import identity
 from tests.evals.test_structured_output_field_assertions import _workflow_target
-from tests.sandbox_broker.fake_broker import FakeBroker
 from tests.server.test_server_eval_session_additions import _destination
 from tests.server.test_server_eval_session_additions import (
     addition_environment as addition_environment,
@@ -36,6 +35,7 @@ from cayu.evals.trajectory import trajectory_from_session
 from cayu.events import EventType
 from cayu.providers import ModelProvider, ModelRequest, ModelStreamEvent
 from cayu.sandbox_broker import BrokeredSandboxCodingEnvironmentFactory
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.workspaces import GitWorkspaceSource, LocalWorkspace
 
 

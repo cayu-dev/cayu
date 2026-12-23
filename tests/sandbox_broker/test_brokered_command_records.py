@@ -8,7 +8,6 @@ from pathlib import Path
 
 from tests.core.test_human_review import identity
 from tests.core.test_workspace_mutation_receipts import _SingleToolProvider
-from tests.sandbox_broker.fake_broker import FakeBroker
 
 from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest
 from cayu.cli.session import _runner_commands_cell
@@ -27,6 +26,7 @@ from cayu.sessions._call_inspection import (
 )
 from cayu.sessions.base import EventRecord
 from cayu.storage import SQLiteSessionStore
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from cayu.vaults import SecretRedactor
 from cayu.workspaces import LocalWorkspace

@@ -14,7 +14,6 @@ import pytest
 from pydantic import SecretStr
 from tests.core.test_human_review import identity
 from tests.core.test_workspace_mutation_receipts import _SingleToolProvider
-from tests.sandbox_broker.fake_broker import API_URL, APPLICATION, FakeBroker, FakeSandbox
 from tests.sandbox_broker.test_brokered_sandbox import _project
 
 from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest
@@ -36,6 +35,8 @@ from cayu.sandbox_broker import (
     SandboxBrokerSettings,
 )
 from cayu.storage import SQLiteSessionStore
+from cayu.testing.sandbox_broker import API_URL, APPLICATION, FakeSandbox
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from cayu.workspaces import LocalWorkspace
 

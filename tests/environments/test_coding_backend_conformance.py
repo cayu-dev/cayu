@@ -18,7 +18,6 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 
 import pytest
-from tests.sandbox_broker.fake_broker import FakeBroker
 
 from cayu import ToolContext
 from cayu.environments import (
@@ -33,6 +32,7 @@ from cayu.environments import (
 )
 from cayu.runners import DockerImageIdentity
 from cayu.sandbox_broker import BrokeredSandboxCodingEnvironmentFactory
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.tools import (
     EditFileTool,
     ExactNamedCheckCommandPolicy,

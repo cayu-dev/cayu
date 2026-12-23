@@ -1,5 +1,10 @@
 """An in-memory Cayu Cloud sandbox broker (contract ``cayu.cloud.sandbox`` v1) for tests.
 
+It isolates nothing: commands run on this machine as the current user, so give it only
+code you trust. ``FakeSandboxBroker(tmp_path)`` keeps its sandboxes under that directory,
+``client()`` is a ``SandboxBrokerClient`` of it and ``runner()`` a ``BrokeredSandboxRunner``
+over a new sandbox. See "Test code that uses a sandbox" in ``cayu guide untrusted-code``.
+
 Each sandbox's ``/workspace`` is a host directory. Commands run there as real
 processes with a scrubbed environment, so Runtime code runs unchanged against
 the fake. Arguments naming ``/workspace`` are mapped to that directory, and the
@@ -13,8 +18,9 @@ to host directories the same way, and ``image_identities`` gives a catalog image
 the identity a broker reports for an image it built.
 ``GET /sandboxes/capacity`` answers in Cloud's shape from ``agent_limit``,
 ``organization_limit``, ``install_limit`` and the sandboxes not yet destroyed.
-A create with ``queue_seconds`` while the Agent is at ``agent_limit`` waits in the
-queue until a read finds a place free; ``/capacity`` lists the queued ones in order.
+A create while one of them is full answers 429 ``sandbox_quota_exceeded``; one with
+``queue_seconds`` waits in the queue until a place is free, oldest first, and
+``/capacity`` lists the queued ones in order.
 ``hand_over`` moves a sandbox to another broker owner as Cloud does when its broker goes
 away: running commands end ``failed`` with ``interrupted: "broker_handover"``, operations
 answer 503 ``sandbox_handover`` a given number of times, then the new owner serves it with
@@ -42,8 +48,10 @@ from typing import Any
 import httpx
 
 from cayu.sandbox_broker import (
+    BrokeredSandboxRunner,
     SandboxBrokerClient,
     SandboxBrokerSettings,
+    SandboxEgressMode,
     validate_egress_hosts,
     validate_git_repositories,
 )
@@ -175,7 +183,10 @@ class FakeSandbox:
         }
 
 
-class FakeBroker:
+class FakeSandboxBroker:
+    """The broker and its sandboxes, kept under ``base``. Its attributes set what it offers
+    and how it fails, and hold what it was asked; the module's docstring names them."""
+
     def __init__(self, base: Path) -> None:
         self.base = base
         self.sandboxes: dict[str, FakeSandbox] = {}
@@ -250,12 +261,43 @@ class FakeBroker:
         self.command_finished_fields: dict[str, Any] = {}
 
     def client(self, **settings: Any) -> SandboxBrokerClient:
+        """A client of this broker; ``settings`` are ``SandboxBrokerSettings`` fields."""
+
+        fields: dict[str, Any] = {
+            "api_url": API_URL,
+            "application_id": APPLICATION,
+            "token": TOKEN,
+            **settings,
+        }
         return SandboxBrokerClient(
-            SandboxBrokerSettings(
-                **{"api_url": API_URL, "application_id": APPLICATION, "token": TOKEN, **settings}
-            ),
-            transport=httpx.MockTransport(self.transport),
+            SandboxBrokerSettings(**fields), transport=httpx.MockTransport(self.transport)
         )
+
+    async def runner(
+        self,
+        *,
+        image: str = "coding-python",
+        egress_mode: SandboxEgressMode = "none",
+        lease_seconds: int = 900,
+        **create: Any,
+    ) -> BrokeredSandboxRunner:
+        """A runner over a new sandbox that is ready; ``create`` goes to the client's create.
+
+        Nothing renews its lease: give the runner a ``SandboxLeaseKeeper`` of your own to
+        test that."""
+
+        client = self.client()
+        create.setdefault("idempotency_key", f"fake-{os.urandom(16).hex()}")
+        created = await client.create(
+            image=image, egress_mode=egress_mode, lease_seconds=lease_seconds, **create
+        )
+        queue_seconds = create.get("queue_seconds") or 0
+        sandbox = await client.wait_until_ready(
+            created.id,
+            timeout_s=queue_seconds + 5,
+            poll_interval_s=0.05 if queue_seconds else 0,
+        )
+        return BrokeredSandboxRunner(client, sandbox, poll_wait_seconds=1)
 
     def live(self) -> list[FakeSandbox]:
         return [sandbox for sandbox in self.sandboxes.values() if sandbox.status != "destroyed"]
@@ -349,9 +391,10 @@ class FakeBroker:
         if not path.startswith(prefix):
             return httpx.Response(404, json={"error": {"code": "x", "message": "", "detail": {}}})
         parts = path.removeprefix(prefix).strip("/").split("/") if path != prefix else []
+        self._settle_queue()
         # Before the read by id, as Cloud routes it.
         if parts == ["capacity"] and request.method == "GET":
-            return self._capacity(request)
+            return self._capacity(request, application)
         if not parts or parts == [""]:
             if request.method == "POST":
                 return self._create(json.loads(request.content), application)
@@ -366,8 +409,6 @@ class FakeBroker:
             return httpx.Response(404, json={"error": {"code": "x", "message": "", "detail": {}}})
         action = parts[1:]
         if request.method == "GET" and not action:
-            if sandbox.queued_until is not None and self._in_use() < self.agent_limit:
-                sandbox.queued_until = None
             if sandbox.status == "provisioning" and sandbox.queued_until is None:
                 sandbox.polls_until_ready -= 1
                 if sandbox.polls_until_ready <= 0:
@@ -443,7 +484,7 @@ class FakeBroker:
             return self._copy(sandbox, request, action[1:])
         return httpx.Response(404, json={"error": {"code": "x", "message": "", "detail": {}}})
 
-    def _capacity(self, request: httpx.Request) -> httpx.Response:
+    def _capacity(self, request: httpx.Request, application: str) -> httpx.Response:
         """``GET /sandboxes/capacity`` in Cloud's shape (``SandboxOccupancy.capacity``)."""
 
         if self.capacity_body is not None:
@@ -451,26 +492,31 @@ class FakeBroker:
         organization = request.url.params.get("organization")
         if organization is not None and organization not in self.hosted_organizations:
             return _error(403, "on_behalf_of_not_allowed")
-        in_use = self._in_use()
-        queued = self._queued()
-
-        def scope(limit: int, used: int) -> dict[str, int]:
-            return {
-                "limit": limit,
-                "in_use": used,
-                "queued": len(queued),
-                "available": max(0, limit - used),
-            }
-
+        queued = self._queued(application)
         scopes: dict[str, dict[str, Any]] = {
-            "agent": scope(self.agent_limit, in_use),
-            "organization": {
-                "id": organization or self.organization_id,
-                **scope(self.organization_limit, in_use),
-            },
+            name: {
+                "limit": limit,
+                "in_use": in_use,
+                "queued": len(self._queued(application if name == "agent" else None)),
+                "available": max(0, limit - in_use),
+            }
+            for name, (limit, in_use) in self._places(application).items()
         }
-        if self.install_limit is not None:
-            scopes["install"] = scope(self.install_limit, in_use + self.install_in_use_elsewhere)
+        scopes["organization"]["id"] = organization or self.organization_id
+
+        def place(sandbox: FakeSandbox) -> dict[str, Any]:
+            """The first limit that holds a queued create back, and how many places have to
+            free up there, or no number when another limit holds it back too."""
+
+            needed = {}
+            for name, scope in scopes.items():
+                line = queued if name == "agent" else self._queued()
+                if (places := line.index(sandbox) + 1 - (scope["limit"] - scope["in_use"])) > 0:
+                    needed[name] = places
+            waiting_for = next(iter(needed), None)
+            position = needed[waiting_for] if waiting_for and len(needed) == 1 else None
+            return {"waiting_for": waiting_for, "position": position}
+
         # The first of the tightest, in the order a create checks them.
         limited_by = min(scopes, key=lambda name: scopes[name]["available"])
         return httpx.Response(
@@ -484,35 +530,67 @@ class FakeBroker:
                 "queue": {
                     "available": max(0, self.agent_limit - len(queued)),
                     "max_seconds": 3600,
-                    # Only the Agent's own limit queues here, so the line is in order.
                     "requests": [
                         {
                             "id": sandbox.id,
                             "queued_until": sandbox.record()["queued_until"],
-                            "waiting_for": "agent",
-                            "position": position,
+                            **place(sandbox),
                         }
-                        for position, sandbox in enumerate(queued, start=1)
+                        for sandbox in queued
                     ],
                 },
             },
         )
 
-    def _in_use(self) -> int:
+    def _places(self, application: str) -> dict[str, tuple[int, int]]:
+        """Each limit and the sandboxes that count toward it, in the order a create checks."""
+
+        everyone = self._in_use()
+        places = {
+            "agent": (self.agent_limit, self._in_use(application)),
+            "organization": (self.organization_limit, everyone),
+        }
+        if self.install_limit is not None:
+            places["install"] = (self.install_limit, everyone + self.install_in_use_elsewhere)
+        return places
+
+    def _full_limits(self, application: str) -> list[str]:
+        return [name for name, (limit, used) in self._places(application).items() if used >= limit]
+
+    def _in_use(self, application: str | None = None) -> int:
         """Every sandbox not yet destroyed or failed, and out of the queue, holds a place."""
 
         return sum(
             1
             for sandbox in self.sandboxes.values()
-            if sandbox.status not in {"destroyed", "failed"} and sandbox.queued_until is None
+            if sandbox.status not in {"destroyed", "failed"}
+            and sandbox.queued_until is None
+            and application in (None, sandbox.application)
         )
 
-    def _queued(self) -> list[FakeSandbox]:
+    def _queued(self, application: str | None = None) -> list[FakeSandbox]:
         return [
             sandbox
             for sandbox in self.sandboxes.values()
-            if sandbox.status == "provisioning" and sandbox.queued_until is not None
+            if sandbox.status == "provisioning"
+            and sandbox.queued_until is not None
+            and application in (None, sandbox.application)
         ]
+
+    def _settle_queue(self) -> None:
+        """Fail each queued create whose ``queue_seconds`` are over, whatever is free by then,
+        and give the free places to the others, oldest first."""
+
+        for sandbox in self._queued():
+            if sandbox.queued_until is not None and sandbox.queued_until <= datetime.now(UTC):
+                sandbox.queued_until = None
+                sandbox.status = "failed"
+                sandbox.failure = {
+                    "code": "capacity_unavailable",
+                    "message": "No capacity freed up while the sandbox waited in the queue.",
+                }
+            elif not self._full_limits(sandbox.application):
+                sandbox.queued_until = None
 
     def _create(self, body: dict[str, Any], application: str) -> httpx.Response:
         if self.refuse_create is not None:
@@ -564,19 +642,27 @@ class FakeBroker:
             return httpx.Response(200, json=existing.record())
         # A replay above returns its sandbox whatever is free now; a new create keeps its places.
         keep_free = body.get("keep_free", 0)
-        available = self.agent_limit - self._in_use()
+        places = self._places(application)
+        available, limited_by = min(
+            ((limit - used, name) for name, (limit, used) in places.items()),
+            key=lambda item: item[0],
+        )
         if keep_free and available - 1 < keep_free:
             return _error(
                 409,
                 "sandbox_places_kept_free",
-                {"keep_free": keep_free, "available": available, "limited_by": "agent"},
+                {
+                    "keep_free": keep_free,
+                    "available": max(0, available),
+                    "limited_by": limited_by,
+                },
             )
         queue_seconds = body.get("queue_seconds", 0)
-        queued_until = (
-            datetime.now(UTC) + timedelta(seconds=queue_seconds)
-            if queue_seconds and self._in_use() >= self.agent_limit
-            else None
-        )
+        full = self._full_limits(application)
+        if full and not queue_seconds:
+            detail = {"scope": full[0], "limit": places[full[0]][0]}
+            return _error(429, "sandbox_quota_exceeded", detail)
+        queued_until = datetime.now(UTC) + timedelta(seconds=queue_seconds) if full else None
         sandbox_id = f"sbx_{len(self.sandboxes) + 1:04d}"
         root = self.base / sandbox_id
         root.mkdir(parents=True)

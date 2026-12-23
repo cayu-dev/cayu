@@ -7,7 +7,6 @@ import hashlib
 from pathlib import Path
 
 import pytest
-from tests.sandbox_broker.fake_broker import FakeBroker
 
 from cayu.environments import (
     CodingAdmissionProbe,
@@ -25,6 +24,7 @@ from cayu.sandbox_broker import (
     BrokeredSandboxRunner,
     SandboxRecord,
 )
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.workspaces import LocalWorkspace
 
 _LOCK = b"locked\n"

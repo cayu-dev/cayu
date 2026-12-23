@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 from tests.core.test_human_review import identity
-from tests.sandbox_broker.fake_broker import FakeBroker
 from tests.sandbox_broker.test_brokered_sandbox import _factory, _project
 
 from cayu import AgentSpec, CayuApp, EventType
@@ -23,6 +22,7 @@ from cayu.sessions.recovery import (
     IncompleteSessionsRecoveryRequest,
 )
 from cayu.storage import SQLiteSessionStore
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from cayu.workflows import StepRunOptions, WorkflowBase, WorkflowSpec, step
 

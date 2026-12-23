@@ -9,7 +9,6 @@ from pathlib import Path
 
 from pydantic import SecretStr
 from tests.core.test_human_review import identity
-from tests.sandbox_broker.fake_broker import FakeBroker
 from tests.sandbox_broker.test_brokered_sandbox import _factory, _project
 from tests.sandbox_broker.test_brokered_shared_allocation import _call, _done, _Solve, _WritePlan
 
@@ -18,6 +17,7 @@ from cayu.environments import EnvironmentSpec
 from cayu.evals import ScriptedModelProvider
 from cayu.runtime.public_authority import PublicAuthorityAliasCodec, PublicAuthorityAliasKeyring
 from cayu.storage import SQLiteSessionStore
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.workflows import CommandResult, StepRunOptions, WorkflowBase, WorkflowSpec, command, step
 
 _CHECK = (

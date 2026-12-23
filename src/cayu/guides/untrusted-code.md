@@ -238,6 +238,71 @@ holds, a brokered sandbox's, or a Docker one, but not the handle a tool gets as
 `ctx.runner`. It needs Python 3 and `sh` in the image.
 Give the script its credential through virtual egress, not in `parameters`.
 
+## Test code that uses a sandbox
+
+`cayu.testing.FakeSandboxBroker` is Cloud's sandbox broker in memory, so a test can drive
+`SandboxBrokerClient` and `BrokeredSandboxRunner` with no Cloud and no container:
+
+```python
+import asyncio
+import io
+import tarfile
+
+import pytest
+
+from cayu.runners import ExecCommand
+from cayu.sandbox_broker import SandboxQuotaExceededError
+from cayu.testing import FakeSandboxBroker
+
+
+def test_the_report_is_counted_in_a_sandbox(tmp_path):
+    (tmp_path / "report.txt").write_text("one\ntwo\n")
+
+    async def scenario():
+        broker = FakeSandboxBroker(tmp_path / "sandboxes")
+        runner = await broker.runner()
+
+        # Copy a tree in, run a command on it, and copy what it wrote out.
+        tree = io.BytesIO()
+        with tarfile.open(fileobj=tree, mode="w") as tar:
+            tar.add(tmp_path / "report.txt", arcname="report.txt")
+        await runner.copy_in(tree.getvalue(), path="input")
+        counted = await runner.exec(
+            ExecCommand.process("sh", "-c", "wc -l < input/report.txt > lines.txt"),
+            timeout_s=30,
+        )
+        assert counted.exit_code == 0
+        out = io.BytesIO()
+        await runner.copy_out(out, paths=["lines.txt"])
+        out.seek(0)
+        with tarfile.open(fileobj=out) as tar:
+            assert tar.extractfile("lines.txt").read().strip() == b"2"
+
+        # Cloud moves the sandbox to another broker while a command runs.
+        waiting = asyncio.create_task(
+            runner.exec(ExecCommand.process("sleep", "30"), timeout_s=60)
+        )
+        while not broker.running() and not waiting.done():
+            await asyncio.sleep(0.01)
+        await broker.hand_over(runner.sandbox_id)
+        assert (await waiting).cancelled
+
+        # The Agent is at its limit of sandboxes.
+        broker.agent_limit = 1
+        with pytest.raises(SandboxQuotaExceededError):
+            await broker.runner()
+
+    asyncio.run(scenario())
+```
+
+**It isolates nothing.** Commands run as ordinary processes of the machine the test runs
+on, as its user, with only the environment scrubbed. Use it with commands you trust; what
+a real sandbox prevents can't be tested with it.
+
+The broker's attributes set what it offers and how it fails (`agent_limit`, `egress_modes`,
+`staged_copies`, `transient_copies`), and hold what it was asked (`started`, `requests`).
+`broker.client()` is a client on its own, for code that opens its sandboxes itself.
+
 ## Use the parts on their own
 
 The hardening and the egress are separate options:

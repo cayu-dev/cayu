@@ -11,12 +11,12 @@ from typing import Any
 
 import pytest
 from tests.runtime.test_egress_event_settlement import _managed
-from tests.sandbox_broker.fake_broker import FakeBroker
 
 from cayu.events import Event, EventType
 from cayu.runners import ExecCommand, ExecResult, LaunchedRunner, LocalRunner
 from cayu.runners.base import Runner
 from cayu.sandbox_broker import BrokeredSandboxRunner
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.workspaces import (
     SandboxScript,
     SandboxScriptOutputError,

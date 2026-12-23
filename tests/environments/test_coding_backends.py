@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
-from tests.sandbox_broker.fake_broker import API_URL, APPLICATION, TOKEN, FakeBroker
 
 from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest, ToolContext
 from cayu.environments import (
@@ -54,6 +53,8 @@ from cayu.storage import (
     SQLiteKnowledgeStore,
     SQLiteSessionStore,
 )
+from cayu.testing.sandbox_broker import API_URL, APPLICATION, TOKEN
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.tools import (
     CommandPolicyDecision,
     CommandRequest,

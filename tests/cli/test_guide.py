@@ -1111,6 +1111,18 @@ def test_restart_tests_guide_example_runs_across_a_restart(capsys, tmp_path: Pat
     assert "cayu guide restart-tests" in capsys.readouterr().out
 
 
+def test_untrusted_code_guide_sandbox_test_runs(capsys, tmp_path: Path) -> None:
+    assert main(["guide", "untrusted-code"]) == 0
+    guide = capsys.readouterr().out.split("## Test code that uses a sandbox", 1)[1]
+    example = re.search(r"```python\n(.*?)```", guide, re.DOTALL)
+    assert example is not None
+    # Everything it needs is in the installed package.
+    assert "tests." not in example.group(1)
+    namespace: dict[str, Any] = {}
+    exec(compile(example.group(1), "untrusted-code", "exec"), namespace)
+    namespace["test_the_report_is_counted_in_a_sandbox"](tmp_path)
+
+
 def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> None:
     from datetime import timedelta
 

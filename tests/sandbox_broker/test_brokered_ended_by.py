@@ -8,10 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.sandbox_broker.fake_broker import FakeBroker
 
 from cayu.runners import CommandEndedBy, ExecCommand, ExecResult
 from cayu.sandbox_broker import BrokeredSandboxRunner, SandboxCommand
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 
 MEMORY_END = {
     "kind": "memory_watchdog",

@@ -26,9 +26,10 @@ from typing import Any
 
 import httpx
 from cryptography import x509
-from tests.sandbox_broker.fake_broker import FakeBroker, _error
 
 from cayu.egress.proxy_server import SessionCertificateAuthority
+from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
+from cayu.testing.sandbox_broker import _error
 
 LISTENER_NAME = "cayu-agent-broker.invalid"
 CA_PATH = "/var/lib/cayu-sandbox/home/.cayu/egress-ca.pem"
