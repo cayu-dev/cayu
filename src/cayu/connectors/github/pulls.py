@@ -132,7 +132,7 @@ _CHECKS_FIELDS = """
               __typename
               ... on CheckRun {
                 databaseId name status conclusion title detailsUrl startedAt completedAt
-                checkSuite { app { slug } workflowRun { databaseId url } }
+                checkSuite { app { slug } workflowRun { databaseId url event workflow { databaseId } } }
               }
               ... on StatusContext { context state targetUrl createdAt }
             }
@@ -155,6 +155,8 @@ class CheckState(StrEnum):
     - ``failed``: a finished check concluded other than ``success``, ``neutral`` or ``skipped``
       (``cancelled``, ``timed_out``, a status's ``failure`` or ``error``, and also
       ``action_required``, which waits on a person, and ``stale``, a check GitHub gave up on).
+      A cancelled check that a later run of its workflow replaced on this head is left out
+      (``PullChecks.superseded``): that run's checks say how the workflow went.
       A failure stands even when some checks weren't read. Each check keeps its
       ``conclusion``, so a caller can tell one waiting on a person from one that broke before
       rerunning it.
@@ -178,12 +180,16 @@ class CheckWorkflowRun:
     """The GitHub Actions workflow run a check belongs to. ``attempt`` is the run attempt the
     check ran in (1, 2, ... after each rerun); None where it isn't known: in ``list_pulls``, and
     for a job an earlier attempt ran that a rerun of the failed jobs kept. ``name`` and ``url``
-    are empty where they weren't read."""
+    are empty where they weren't read. ``workflow_id`` is the workflow the run is of, the same
+    for every run of one workflow file; None where it wasn't read. ``event`` is what started the
+    run (``pull_request``, ``push``, ``workflow_dispatch``, ...); empty where it wasn't read."""
 
     id: int
     attempt: int | None = None
     name: str = ""
     url: str = ""
+    workflow_id: int | None = None
+    event: str = ""
 
 
 @dataclass(frozen=True)
@@ -216,6 +222,17 @@ class PullCheck:
         return self.finished and self.conclusion not in PASSING_CONCLUSIONS
 
 
+def _workflow_run(check: PullCheck) -> tuple[tuple[str | None, int, str], int] | None:
+    """What a check's run is one of, as the App that ran it, the workflow's id and the event
+    that started the run, and the run's id; None where the run, its workflow or its event
+    wasn't read."""
+
+    run = check.workflow_run
+    if run is None or run.workflow_id is None or not run.event:
+        return None
+    return (check.app, run.workflow_id, run.event), run.id
+
+
 @dataclass(frozen=True)
 class PullChecks:
     """The head commit's checks: ``ci``, and ``reviewer``, the check runs of the reviewer App
@@ -227,8 +244,40 @@ class PullChecks:
     complete: bool = True
 
     @property
+    def superseded(self) -> tuple[PullCheck, ...]:
+        """The cancelled CI checks of a workflow run that a later run of the same workflow,
+        started by the same event, replaced on this head.
+
+        GitHub keeps a cancelled run's checks on the commit beside those of the run that
+        replaced it: two events for one push start two runs, and the workflow's concurrency
+        group cancels the earlier. Workflow run ids rise, so the later run is the one with
+        the higher id. Only ``cancelled`` is left out: the newest run's own cancelled checks
+        fail, and so does an earlier run's check that broke. A run another event started
+        replaces nothing: a workflow can run other jobs for it, so a manual run that passed
+        says nothing of a cancelled pull request run's checks. A check whose run, workflow
+        or event wasn't read is never superseded.
+        """
+
+        runs = [(check, _workflow_run(check)) for check in self.ci]
+        newest: dict[tuple[str | None, int, str], int] = {}
+        for _, found in runs:
+            if found is not None:
+                newest[found[0]] = max(newest.get(found[0], 0), found[1])
+        return tuple(
+            check
+            for check, found in runs
+            if found is not None
+            and check.finished
+            and check.conclusion == "cancelled"
+            and found[1] < newest[found[0]]
+        )
+
+    @property
     def failed(self) -> tuple[PullCheck, ...]:
-        return tuple(check for check in self.ci if check.failed)
+        """The CI checks that failed, the ``superseded`` ones left out."""
+
+        superseded = set(self.superseded)
+        return tuple(check for check in self.ci if check.failed and check not in superseded)
 
     @property
     def running(self) -> tuple[PullCheck, ...]:
@@ -750,13 +799,25 @@ def _rest_run(
 
     if run is not None:
         return CheckWorkflowRun(
-            int(run["id"]), run.get("run_attempt"), run.get("name") or "", run.get("html_url") or ""
+            int(run["id"]),
+            run.get("run_attempt"),
+            run.get("name") or "",
+            run.get("html_url") or "",
+            run.get("workflow_id"),
+            run.get("event") or "",
         )
     run_id = _actions_run_id(item.get("details_url"))
     if run_id is None:
         return None
     listed = runs.get(run_id) or {}
-    return CheckWorkflowRun(run_id, None, listed.get("name") or "", listed.get("html_url") or "")
+    return CheckWorkflowRun(
+        run_id,
+        None,
+        listed.get("name") or "",
+        listed.get("html_url") or "",
+        listed.get("workflow_id"),
+        listed.get("event") or "",
+    )
 
 
 def _actions_run_id(url: object) -> int | None:
@@ -1047,7 +1108,12 @@ def _graphql_check(context: Mapping[str, Any]) -> PullCheck:
         conclusion=conclusion.lower() if isinstance(conclusion, str) else None,
         app=(suite.get("app") or {}).get("slug"),
         id=context.get("databaseId"),
-        workflow_run=CheckWorkflowRun(id=int(run["databaseId"]), url=run.get("url") or "")
+        workflow_run=CheckWorkflowRun(
+            id=int(run["databaseId"]),
+            url=run.get("url") or "",
+            workflow_id=(run.get("workflow") or {}).get("databaseId"),
+            event=run.get("event") or "",
+        )
         if run.get("databaseId")
         else _listed_run(context.get("detailsUrl")),
         title=context.get("title"),

@@ -774,7 +774,12 @@ attempts; `PullRequestList.complete` is false when `max_pages` (10) stopped it.
   read; else `none` with no checks (green or a wait is the caller's rule); else `running` while
   one hasn't finished; else `green`. `action_required` (waiting on a person) and `stale` (a
   check GitHub gave up on) are failures too: read `conclusion` before rerunning one. `failed`,
-  `running` and `failed_names` list them.
+  `running` and `failed_names` list them. A cancelled check doesn't fail when a later run of
+  the same workflow (`CheckWorkflowRun.workflow_id`) that the same event started
+  (`CheckWorkflowRun.event`) is on the head: two events for one push start two runs, the
+  workflow's concurrency group cancels the earlier, and GitHub keeps its checks on the commit.
+  `PullChecks.superseded` lists those; the later run's checks decide. A run another event
+  started, a manual one after a cancelled pull request run for instance, replaces nothing.
 - **Partial answers.** A fact this credential can't read (403) or GitHub can't find (404),
   among the compare, the head commit, check runs, workflow runs and statuses, is left out with
   a `FactGap(fact, reason)` in `gaps`, and the rest stands; so is one read in part, and any

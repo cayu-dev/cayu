@@ -14,7 +14,7 @@ from tests.connector_broker_support import Answer, FakeBroker, Refusal, Sent
 
 from cayu.connectors import github
 from cayu.connectors.github import pulls as pulls_module
-from cayu.connectors.github.pulls import CheckState, PullCheck, PullChecks
+from cayu.connectors.github.pulls import CheckState, CheckWorkflowRun, PullCheck, PullChecks
 from cayu.connectors.github.testing import FakeGitHub
 
 REPO = "acme/widgets"
@@ -127,6 +127,8 @@ def _routes(**changes: Answer | Refusal | Callable[[Sent], Answer]) -> dict[str,
                         "check_suite_id": 11,
                         "run_attempt": 2,
                         "name": "CI",
+                        "workflow_id": 77,
+                        "event": "pull_request",
                         "html_url": f"https://github.com/{REPO}/actions/runs/901",
                     }
                 ]
@@ -225,7 +227,7 @@ def test_read_pull_answers_every_fact_through_rest() -> None:
     assert [check.name for check in failed] == ["test"] and checks.failed_names == ("test",)
     assert failed[0].id == 1 and failed[0].app == "github-actions"
     assert failed[0].workflow_run == github.CheckWorkflowRun(
-        901, 2, "CI", f"https://github.com/{REPO}/actions/runs/901"
+        901, 2, "CI", f"https://github.com/{REPO}/actions/runs/901", 77, "pull_request"
     )
     assert [check.name for check in checks.running] == ["deploy/preview"]
     assert checks.complete and checks.state is CheckState.FAILED
@@ -497,7 +499,7 @@ def test_a_job_kept_from_an_earlier_attempt_names_its_run_without_an_attempt() -
     build, test = _read(_rest(_routes(**runs))).checks.ci[:2]
 
     assert build.workflow_run == github.CheckWorkflowRun(
-        901, None, "CI", f"https://github.com/{REPO}/actions/runs/901"
+        901, None, "CI", f"https://github.com/{REPO}/actions/runs/901", 77, "pull_request"
     )
     assert test.workflow_run is not None and test.workflow_run.attempt == 2
 
@@ -538,6 +540,103 @@ def test_what_the_check_words_mean(checks: PullChecks, state: CheckState) -> Non
     assert checks.state is state
 
 
+def _job(
+    name: str,
+    run: int,
+    conclusion: str | None = "success",
+    *,
+    workflow: int | None = 77,
+    event: str = "pull_request",
+) -> PullCheck:
+    return PullCheck(
+        name=name,
+        status="completed" if conclusion else "in_progress",
+        conclusion=conclusion,
+        app="github-actions",
+        workflow_run=CheckWorkflowRun(run, workflow_id=workflow, event=event),
+    )
+
+
+def test_a_cancelled_run_replaced_by_a_later_run_of_its_workflow_does_not_fail() -> None:
+    # Two events for one push start two runs; the concurrency group cancels the earlier. A
+    # matrix job cancelled before it started keeps its unexpanded name, so names can't pair.
+    cancelled = (
+        _job("test (${{ matrix.python }})", 900, "cancelled"),
+        _job("lint", 900, "cancelled"),
+    )
+    checks = PullChecks((*cancelled, _job("test (3.13)", 901), _job("lint", 901)))
+
+    assert checks.superseded == cancelled
+    assert checks.failed == () and checks.failed_names == ()
+    assert checks.state is CheckState.GREEN
+    assert all(check.failed for check in cancelled)
+
+
+@pytest.mark.parametrize(
+    ("ci", "state", "failed"),
+    [
+        # The later run decides: still running, or broken.
+        ((_job("lint", 900, "cancelled"), _job("lint", 901, None)), CheckState.RUNNING, ()),
+        (
+            (_job("lint", 900, "cancelled"), _job("lint", 901, "failure")),
+            CheckState.FAILED,
+            ("lint",),
+        ),
+        # The newest run's own cancelled check fails, whatever an earlier run did.
+        ((_job("lint", 900), _job("lint", 901, "cancelled")), CheckState.FAILED, ("lint",)),
+        # Only cancelled is left out: an earlier run's failure stands.
+        ((_job("lint", 900, "failure"), _job("lint", 901)), CheckState.FAILED, ("lint",)),
+        # Another workflow's later run replaces nothing.
+        (
+            (_job("lint", 900, "cancelled"), _job("docs", 901, workflow=78)),
+            CheckState.FAILED,
+            ("lint",),
+        ),
+        # Nor does a run whose workflow wasn't read.
+        (
+            (_job("lint", 900, "cancelled", workflow=None), _job("lint", 901, workflow=None)),
+            CheckState.FAILED,
+            ("lint",),
+        ),
+        (
+            (_job("lint", 900, "cancelled"), _job("lint", 901, workflow=None)),
+            CheckState.FAILED,
+            ("lint",),
+        ),
+        # A run another event started can run other jobs, so it replaces nothing.
+        (
+            (_job("lint", 900, "cancelled"), _job("lint", 901, event="workflow_dispatch")),
+            CheckState.FAILED,
+            ("lint",),
+        ),
+        # Nor does a run whose event wasn't read.
+        (
+            (_job("lint", 900, "cancelled", event=""), _job("lint", 901, event="")),
+            CheckState.FAILED,
+            ("lint",),
+        ),
+    ],
+)
+def test_only_a_later_run_of_the_same_workflow_replaces_a_cancelled_check(
+    ci: tuple[PullCheck, ...], state: CheckState, failed: tuple[str, ...]
+) -> None:
+    checks = PullChecks(ci)
+
+    assert (checks.state, checks.failed_names) == (state, failed)
+
+
+def test_a_cancelled_check_of_another_app_is_not_replaced_by_an_actions_run() -> None:
+    other = PullCheck(
+        "lint",
+        "completed",
+        "cancelled",
+        app="buildbot",
+        workflow_run=CheckWorkflowRun(900, workflow_id=77, event="pull_request"),
+    )
+
+    assert PullChecks((other, _job("lint", 901))).failed_names == ("lint",)
+
+
 def test_read_pull_refuses_a_bad_number_or_wait() -> None:
     gh = github.GitHubClient(_rest({}).client)
     with pytest.raises(ValueError, match="positive"):
@@ -566,7 +665,12 @@ def _context_run(name: str, conclusion: str | None, app: str = "github-actions")
         "completedAt": _at(11, 9) if conclusion else None,
         "checkSuite": {
             "app": {"slug": app},
-            "workflowRun": {"databaseId": 901, "url": "https://run"}
+            "workflowRun": {
+                "databaseId": 901,
+                "url": "https://run",
+                "event": "pull_request",
+                "workflow": {"databaseId": 77},
+            }
             if app == "github-actions"
             else None,
         },
@@ -687,13 +791,17 @@ def test_list_pulls_reads_open_pulls_with_bot_logins_as_rest_writes_them() -> No
     assert (pull.behind_by, pull.comments) == (None, None)
     assert [check.name for check in pull.checks.ci] == ["test"]
     assert [check.name for check in pull.checks.reviewer] == ["Review"]
-    assert pull.checks.ci[0].workflow_run == github.CheckWorkflowRun(901, None, "", "https://run")
+    assert pull.checks.ci[0].workflow_run == github.CheckWorkflowRun(
+        901, None, "", "https://run", 77, "pull_request"
+    )
     assert pull.checks.state is CheckState.GREEN and pull.gaps == ()
     (query,) = _queries(broker)
     assert query["variables"]["states"] == ["OPEN"] and query["variables"]["first"] == 20
     # Small enough for GitHub's timeouts and the slot's 5 MiB: no check summaries or workflow
-    # names, and the viewer's own pending review left out.
-    assert "summary" not in query["query"] and "workflow {" not in query["query"]
+    # names (only each run's workflow id and event, which tell a replaced run's cancelled
+    # checks), and the viewer's own pending review left out.
+    assert "summary" not in query["query"]
+    assert "databaseId url event workflow { databaseId }" in query["query"]
     assert "states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]" in query["query"]
     assert query["variables"]["owner"] == "acme" and query["variables"]["name"] == "widgets"
 

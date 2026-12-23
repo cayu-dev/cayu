@@ -340,6 +340,8 @@ class WorkflowRun:
     run_attempt: int = 1
     check_suite_id: int = 0
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    # The workflow the run is of; runs of one workflow file share it.
+    workflow_id: int | None = None
 
 
 @dataclass
@@ -1373,6 +1375,7 @@ def _run_body(repository: Repository, run: WorkflowRun) -> dict[str, Any]:
         "conclusion": run.conclusion,
         "run_attempt": run.run_attempt,
         "check_suite_id": run.check_suite_id,
+        "workflow_id": run.workflow_id,
         "html_url": f"https://github.com/{repository.full_name}/actions/runs/{run.id}",
         "created_at": _iso(run.created_at),
     }
