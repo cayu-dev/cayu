@@ -73,8 +73,8 @@ top-level commands are:
   [working on one with your own coding agent](#working-on-a-console-project-locally);
 - `inbox list|count|mark-read|mark-unread|show|approve|deny|answer|dismiss|keep|drop|decisions` for
   [what your Agents are waiting on a person for](#the-organizations-inbox);
-- `email show|set|senders|sending` for an Agent's [own email address, who may write to it and
-  what the Organization may send](#agent-email);
+- `email show|set|senders|held|messages|sending` for an Agent's [own email: its address, who
+  may write to it, its mail and what the Organization may send](#agent-email);
 - `eval run|runs|compare|baseline` to [run an Agent's evals](#running-an-agents-evals) and
   read its eval runs;
 - `api-keys create|list|revoke` for the Organization's
@@ -1800,6 +1800,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `gateway limits set|alerts`, `organizations limits set`,
 `organizations telemetry enable|disable`,
 `email set`, `email senders add|remove|approve|deny`, `email sending set`,
+`email held release|delete`, `email messages delete|delete-all`,
 `organizations tool-guards set|exempt|unexempt` and
 `connections add|connect|authorize|agents|binding|rotate|remove|bind|unbind|approve|decline` and
 `connectors personal`. Commands that
@@ -6450,6 +6451,65 @@ cayu cloud email senders approve PROPOSAL_ID --application help-desk
 
 Reading the senders needs a signed-in developer or admin, and every change a signed-in admin of
 the Organization.
+
+### Held mail
+
+Mail from someone the Agent doesn't take mail from, whose sender isn't proven, or that couldn't be
+checked for spam and viruses, can be held: the Agent doesn't see it until an admin decides.
+
+```console
+cayu cloud email held list
+cayu cloud email held list --application help-desk
+cayu cloud email held show MAIL_ID --application help-desk
+cayu cloud email held release MAIL_ID --application help-desk --add-sender
+cayu cloud email held delete MAIL_ID --application help-desk
+```
+
+- `held list` prints what waits across the Organization, or for one Agent, oldest first: who it
+  says it is from, whether that is proven (`sender_proven`) and why it is held (`reason`:
+  `not_on_list`, `not_proven` or `not_scanned`; more may come). `held show` prints what one says. Both need a signed-in developer
+  or admin.
+- `held release` makes it the Agent's mail, waiting for it like any other; `--add-sender` puts its
+  sender on the senders list too. When nothing proves that the message is from the address it
+  names, it is refused with `sender_not_proven`: read it, and pass `--confirm-unproven` to release
+  it anyway. The list then lets in only their later mail that proves the address.
+- `held delete` removes it for good. Deciding needs a signed-in admin. A message decided before
+  answers `held_mail_not_found`.
+
+### The Agent's mail
+
+```console
+cayu cloud email messages list --application help-desk --state waiting
+cayu cloud email messages search "invoice" --application help-desk --direction received
+cayu cloud email messages show MAIL_ID --application help-desk --text
+cayu cloud email messages save MAIL_ID ATTACHMENT_ID --application help-desk --output invoice.pdf
+cayu cloud email messages delete MAIL_ID --application help-desk
+cayu cloud email messages delete-all --application help-desk --yes
+```
+
+- **Listing.** `messages list` says when each message came or went, its thread, its state and the
+  session that has it, and never an address, a subject or a text, so anyone who can see the Agent
+  may read it. `messages search` adds addresses and subjects, and with words lists only the
+  messages that have them in either. Both take `--direction`, `--state` (`waiting` or `picked_up`)
+  and `--thread`, newest first.
+- **Reading.** `messages show` prints a message with its new text, or with `--text` all of it.
+  `messages save` writes one part to a file: `new_text`, `text`, `html` or an attachment's id. It
+  writes to `MAIL_ID-PART` (`.txt` is added for a text and `.html` for the HTML) unless `--output`
+  names a file, never to a name the message gives, and
+  replaces a file only with `--force`. A part that didn't arrive whole is not written.
+- **Deleting.** `messages delete` removes one message for good, from the Agent too. One that is
+  still being sent is refused with `mail_message_sending`: it can be deleted once its state is
+  `sent`, or 25 seconds after it was handed to the mail service. `messages delete-all` removes all of them; it asks you to type the Agent's id, or takes
+  `--yes`. It exits `3` when it left messages that were being sent (`sending` counts them): run it
+  again. Held mail stays.
+
+Searching and reading need a signed-in developer or admin, and deleting a signed-in admin.
+
+A list of mail prints one page (`--limit`; Cloud decides the page when it is left out). Go on with
+the `next_cursor` it printed as `--cursor`, with the same options. A page can hold fewer
+messages than its limit with more to come: only a null `next_cursor` ends the list. What a message says, its
+sender's name and an attachment's name included, was written by whoever sent it: treat it as
+untrusted, also when a coding agent reads it for you. Text output escapes its control characters.
 
 ### What the Organization may send
 

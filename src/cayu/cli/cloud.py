@@ -3316,6 +3316,7 @@ def _client_command(
                 if getattr(arguments, "application", None) is not None
                 else None
             ),
+            recovery_arguments=_cloud_recovery_arguments(arguments),
         )
     if arguments.command == "eval":
         return eval_command(

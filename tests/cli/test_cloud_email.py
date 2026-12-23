@@ -134,6 +134,29 @@ def test_set_sends_only_what_it_names(
     assert _sent(fake) == ("PUT", body)
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["set", *_AGENT, "--reset-display"],
+        ["set", *_AGENT, "--local", "help"],
+        ["sending", "set", "--reset-daily"],
+        ["sending", "set", "--daily", "5"],
+        ["held", "release", "msg_1", *_AGENT, "--confirm"],
+        ["held", "release", "msg_1", *_AGENT, "--add"],
+        ["messages", "save", "msg_1", "text", *_AGENT, "--forc"],
+        ["messages", "delete-all", *_AGENT, "--ye"],
+    ],
+)
+def test_a_shortened_option_changes_nothing(
+    cloud, capsys: pytest.CaptureFixture[str], arguments: list[str]
+) -> None:
+    fake = cloud({})
+
+    code, output = _json(arguments, capsys)
+
+    assert (code, output["error"]["category"], fake.requests) == (2, "invalid_input", [])
+
+
 def test_set_without_a_change_is_refused_unsent(cloud, capsys: pytest.CaptureFixture[str]) -> None:
     fake = cloud({_AGENTS: _LISTED})
 

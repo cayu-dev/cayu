@@ -308,9 +308,12 @@ def _publish_new(temporary: str, output: Path) -> None:
     except OSError:
         pass
     # Opening with "x" creates the name or raises FileExistsError, leaving another file alone.
-    with open(temporary, "rb") as source, open(output, "xb") as target:
+    with open(temporary, "rb") as source:
+        target = open(output, "xb")  # noqa: SIM115
         try:
-            shutil.copyfileobj(source, target, _COPY_BYTES)
+            # Closing writes what is still buffered, so it can fail like the copy.
+            with target:
+                shutil.copyfileobj(source, target, _COPY_BYTES)
         except BaseException:
             output.unlink(missing_ok=True)
             raise

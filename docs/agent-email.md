@@ -29,7 +29,7 @@ app.require_connection("email", connectors=("agent-email",), scopes=("mail:send"
 
 Each part works alone: the client without the tools, the tools without the approval policy.
 
-People work with the Agent's address and senders with `cayu cloud email`
+People work with the Agent's address, senders and mail with `cayu cloud email`
 ([Agent email](cayu-cloud.md#agent-email)).
 
 ## Tools

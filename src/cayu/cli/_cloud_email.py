@@ -7,6 +7,8 @@
   changed there. `senders show` reads one address the Agent asked to hear from, decided or not,
   and `senders approve|deny` decides it; one decided before is answered as it was, and exits
   `EXIT_DECIDED_OTHERWISE` when that isn't what was asked.
+- `held` (`_cloud_email_held`) and `messages` (`_cloud_email_messages`): the mail that waits
+  for an admin, and the mail the Agent sent and received.
 - `sending show|set`: what the Organization's Agents sent today, all of them together, against
   its daily cap, and whether sending is paused.
 
@@ -16,10 +18,12 @@ Each prints text, or the JSON envelope with `--json`.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_email_held import add_held_parser, held_command
+from cayu.cli._cloud_email_messages import add_messages_parser, messages_command
 from cayu.cli._cloud_email_routes import (
     MAIL_OFF,
     add_application,
@@ -37,6 +41,8 @@ _SENDING = "/v1/organization/email-sending"
 CHANGES: dict[tuple[str, ...], str] = {
     ("set",): "agent",
     **{("senders", action): "agent" for action in ("add", "remove", "approve", "deny")},
+    **{("held", action): "agent" for action in ("release", "delete")},
+    **{("messages", action): "agent" for action in ("delete", "delete-all")},
     ("sending", "set"): "organization",
 }
 #: `senders approve|deny`'s exit status when the proposal had been decided the other way.
@@ -55,11 +61,12 @@ def add_email_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
 
     email = commands.add_parser(
         "email",
-        help="An Agent's email address, who may write to it, and the Organization's sending.",
+        help="An Agent's email: its address, senders, held mail, messages and daily cap.",
         description=(
             "Work with the email of an Agent that has an address of its own: the address, the "
-            "senders allowed to write to it, and what the Organization's Agents may send in a "
-            "day. Needs a Cayu Cloud that serves agent email."
+            "senders allowed to write to it, the mail held for an admin, the mail it sent and "
+            "received, and what the Organization's Agents may send in a day. Needs a Cayu "
+            "Cloud that serves agent email."
         ),
     )
     actions = email.add_subparsers(dest="email_command", required=True)
@@ -92,7 +99,21 @@ def add_email_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
     )
     add_output_argument(change, render_address)
     _add_senders_parser(actions)
+    add_held_parser(actions)
+    add_messages_parser(actions)
     _add_sending_parser(actions)
+    _require_whole_options(email)
+
+
+def _require_whole_options(parser: argparse.ArgumentParser) -> None:
+    """Take each option of ``parser`` and its commands only by its whole name, so that a shortened
+    one, such as --confirm for --confirm-unproven, never consents to more than it says."""
+
+    parser.allow_abbrev = False
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for command in action.choices.values():
+                _require_whole_options(command)
 
 
 def _add_senders_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -217,15 +238,29 @@ def _messages(value: str) -> int:
 
 
 def email_command(
-    arguments: argparse.Namespace, *, client: CloudApiClient, application_id: str | None
+    arguments: argparse.Namespace,
+    *,
+    client: CloudApiClient,
+    application_id: str | None,
+    recovery_arguments: Sequence[str],
 ) -> dict[str, Any]:
     """Run one `cayu cloud email` command and return its JSON answer. ``application_id`` is the
-    Agent `--application` names, already resolved, or None."""
+    Agent `--application` names, already resolved, or None, and ``recovery_arguments`` what makes
+    a command it suggests act where this one did."""
 
     action = arguments.email_command
     if action == "sending":
         return _sending(arguments, client)
+    if action == "held":
+        return held_command(
+            arguments,
+            client=client,
+            application_id=application_id,
+            recovery_arguments=recovery_arguments,
+        )
     assert application_id is not None
+    if action == "messages":
+        return messages_command(arguments, client=client, application_id=application_id)
     if action == "senders":
         return _senders(arguments, client, application_id)
     path = email_path(application_id)

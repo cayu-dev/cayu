@@ -550,6 +550,12 @@ _REPORTED_API_REFUSALS = frozenset(
         # `cayu cloud email`: why Cloud refused an address, a display name, the senders
         # list, a proposed sender or the Organization's daily cap.
         (404, "sender_proposal_not_found"),
+        # ... or held mail or a message: one that isn't there, one whose sender nothing
+        # proves, or one being sent at that moment.
+        (404, "held_mail_not_found"),
+        (404, "mail_message_not_found"),
+        (409, "mail_message_sending"),
+        (409, "sender_not_proven"),
         (409, "address_taken"),
         (409, "daily_cap_over_ceiling"),
         (409, "mail_not_declared"),
@@ -1125,7 +1131,7 @@ class CloudApiClient:
         path: str,
         destination: BinaryIO,
         *,
-        max_bytes: int,
+        max_bytes: int | None,
         accept: str = "application/gzip",
     ) -> DownloadedFile:
         """Stream a binary answer of at most ``max_bytes`` into ``destination``.
@@ -1133,10 +1139,15 @@ class CloudApiClient:
         Cloud's refusals are JSON and raise the same `CloudApiError` as `request`. The body
         is written as it arrives, so a large answer is never held in memory, and its SHA-256
         digest is computed on the way.
+
+        With ``max_bytes`` None the answer may be of any size, and must be as long as its
+        `Content-Length` says: Cloud ends one short that it can't finish. It is then asked
+        for unencoded, so that the length is the content's.
         """
 
         api_key = self._current_api_key()
         request = f"GET {path}"
+        plain = {"Accept-Encoding": "identity"} if max_bytes is None else {}
         try:
             with httpx.Client(follow_redirects=False, timeout=self.timeout_seconds) as client:
                 for attempt in range(2):
@@ -1144,6 +1155,7 @@ class CloudApiClient:
                         "GET",
                         self.api_url.rstrip("/") + path,
                         headers={
+                            **plain,
                             "Accept": f"{accept}, application/json",
                             "Authorization": f"Bearer {api_key}",
                         },
@@ -1167,7 +1179,7 @@ class CloudApiClient:
                         written = 0
                         for chunk in response.iter_bytes(_DOWNLOAD_CHUNK_BYTES):
                             written += len(chunk)
-                            if written > max_bytes:
+                            if max_bytes is not None and written > max_bytes:
                                 raise CloudApiError(
                                     "api_response_too_large",
                                     f"Cayu Cloud answered {request} with more than "
@@ -1175,6 +1187,14 @@ class CloudApiClient:
                                 )
                             digest.update(chunk)
                             destination.write(chunk)
+                        length = response.headers.get("Content-Length")
+                        if max_bytes is None and length != str(written):
+                            raise CloudApiError(
+                                "api_response_incomplete",
+                                f"Cayu Cloud answered {request} with {written} of "
+                                f"{length or 'an unknown number of'} bytes; run the "
+                                "command again.",
+                            )
                         return DownloadedFile(
                             # httpx already gives the names in lowercase.
                             headers=dict(response.headers.items()),

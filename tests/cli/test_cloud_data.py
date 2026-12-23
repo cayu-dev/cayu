@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import io
 import json
 import os
 import tarfile
@@ -307,6 +308,31 @@ def test_without_hard_links_get_still_never_replaces_a_file_that_appears(
     assert code == 2
     assert "run.json exists; pass --force" in err
     assert (tmp_path / "run.json").read_text() == "written meanwhile"
+
+
+def test_without_hard_links_a_file_whose_last_bytes_fail_to_write_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _without_hard_links(monkeypatch)
+
+    class _FullOnClose(io.BufferedWriter):
+        """As a mount over its quota, which refuses the bytes still buffered on close."""
+
+        def close(self) -> None:
+            if not self.closed:
+                self.raw.close()
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+    def opened(path: Any, mode: str) -> Any:
+        return _FullOnClose(io.FileIO(path, "x")) if mode == "xb" else open(path, mode)
+
+    monkeypatch.setattr(_cloud_data, "open", opened, raising=False)
+    (tmp_path / "temporary").write_bytes(b"whole")
+
+    with pytest.raises(OSError, match="No space left"):
+        _cloud_data._publish_new(str(tmp_path / "temporary"), tmp_path / "saved")
+
+    assert not (tmp_path / "saved").exists()
 
 
 def test_get_downloads_a_directory_as_an_archive(
