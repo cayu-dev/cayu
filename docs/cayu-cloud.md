@@ -73,6 +73,8 @@ top-level commands are:
   [working on one with your own coding agent](#working-on-a-console-project-locally);
 - `inbox list|count|mark-read|mark-unread|show|approve|deny|answer|dismiss|keep|drop|decisions` for
   [what your Agents are waiting on a person for](#the-organizations-inbox);
+- `email show|set|senders|sending` for an Agent's [own email address, who may write to it and
+  what the Organization may send](#agent-email);
 - `eval run|runs|compare|baseline` to [run an Agent's evals](#running-an-agents-evals) and
   read its eval runs;
 - `api-keys create|list|revoke` for the Organization's
@@ -1797,6 +1799,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `gateway models use|reset|set`, `gateway providers add|replace|sign-in|remove|on|off`,
 `gateway limits set|alerts`, `organizations limits set`,
 `organizations telemetry enable|disable`,
+`email set`, `email senders add|remove|approve|deny`, `email sending set`,
 `organizations tool-guards set|exempt|unexempt` and
 `connections add|connect|authorize|agents|binding|rotate|remove|bind|unbind|approve|decline` and
 `connectors personal`. Commands that
@@ -6405,6 +6408,64 @@ protected review and decides with it, remembers an approval as a grant, and sett
 approval after the Agent's execution profile changed. An Agent with a human-review policy
 refuses an approve, deny or answer that carries no review (`agent_refused`); its items say so
 with `arguments_unavailable_reason: "quarantined"`, so decide those with `cayu inbox`.
+
+## Agent email
+
+An Agent whose code declares email has an address of its own ([An Agent's own
+email](agent-email.md)). `cayu cloud email` works with it from here. It needs a Cayu Cloud that
+serves agent email; one that doesn't is said as `agent_email_unsupported`. Every command prints
+text, or the JSON envelope with `--json`, whose `result` is Cloud's answer. Times are in UTC.
+
+### The address and who may write to it
+
+```console
+cayu cloud email show --application help-desk
+cayu cloud email set --application help-desk --local-part help --display-name "Help desk"
+cayu cloud email senders list --application help-desk
+cayu cloud email senders add ana@example.com ben@example.com --application help-desk
+cayu cloud email senders remove ben@example.com --application help-desk
+cayu cloud email senders show PROPOSAL_ID --application help-desk
+cayu cloud email senders approve PROPOSAL_ID --application help-desk
+```
+
+- **The address.** `show` prints the address and the name mail is sent under, for anyone who can
+  see the Agent, or says that mail is off on this Cayu Cloud or that the Agent has no address.
+  `set` changes `--local-part` (the part before the `@`), `--display-name`, or both at once;
+  `--reset-display-name` goes back to the Agent's own name. The old address stays with your
+  Organization. `address_taken`, `address_reserved`, `address_invalid` and `display_name_invalid`
+  say why one was refused. `in_force` says whether the Release the Agent runs declares email:
+  while it doesn't, the Agent keeps its address and mail to it waits, but it can't send or read
+  any. It is null when Cloud can't tell just then.
+- **Senders.** `senders list` prints who may write to the Agent and where that list is kept
+  (`managed_in`): in `cloud`, where `add` and `remove` change it, or in the Agent's `code`, where
+  they are refused with `senders_in_code`. It is null until a Release has declared email. A change
+  counts for the mail that arrives after it, and releases nothing that is held. Someone the Agent
+  wrote to can still answer that mail without being on the list, when their address is proven.
+- **Proposed senders.** An Agent can ask to hear from someone, which waits in `proposals`.
+  `senders show` reads one, also after it was decided, and `senders approve` or `deny` decides
+  it. One that was decided before stays as it was: the answer
+  says how (`proposal.state`), and the command exits `3` when that isn't what you asked for.
+  `reason` is why the Agent asked. In the list it is null beside its size (`reason_bytes`) when
+  it was left out for its length; `senders show` has it whole.
+
+Reading the senders needs a signed-in developer or admin, and every change a signed-in admin of
+the Organization.
+
+### What the Organization may send
+
+```console
+cayu cloud email sending show
+cayu cloud email sending set --daily-cap 200
+cayu cloud email sending set --reset-daily-cap
+```
+
+One daily cap covers everything the Organization's Agents send, all of them together. `show`
+prints what they sent today (`sent_today`), the cap in force (`daily_cap`), the one an admin set
+(`daily_cap_set`, null for the default), the ceiling over it (`daily_cap_ceiling`), when the count
+starts again (`resets_at`), and why sending is paused when it is (`paused`: `bounces`,
+`complaints` or `operator`). A developer, an admin or an API key that can read may read it. An
+admin sets the cap, from 0; one over the ceiling is refused with `daily_cap_over_ceiling`, and
+only the install's operator raises that.
 
 ## Tools and knowledge registration
 

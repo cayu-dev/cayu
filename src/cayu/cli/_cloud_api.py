@@ -547,6 +547,19 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "agent_start_failed"),
         (422, "invalid_filter"),
         (503, "not_sent"),
+        # `cayu cloud email`: why Cloud refused an address, a display name, the senders
+        # list, a proposed sender or the Organization's daily cap.
+        (404, "sender_proposal_not_found"),
+        (409, "address_taken"),
+        (409, "daily_cap_over_ceiling"),
+        (409, "mail_not_declared"),
+        (409, "mail_off"),
+        (409, "senders_in_code"),
+        (422, "address_invalid"),
+        (422, "address_reserved"),
+        (422, "display_name_invalid"),
+        (422, "invalid_daily_cap"),
+        (503, "agent_service_unavailable"),
         # A settings change's (`cayu cloud settings`): an archived Agent, or settings that
         # changed since they were read; and a source download's (`cayu cloud deployment source`).
         (409, "agent_archived"),

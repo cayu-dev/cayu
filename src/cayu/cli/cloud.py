@@ -119,6 +119,8 @@ from cayu.cli._cloud_deployment_lifecycle import (
 )
 from cayu.cli._cloud_diagnostics import CloudDeploymentFailure as _CloudDeploymentFailure
 from cayu.cli._cloud_diagnostics import parse_build_failure, safe_text
+from cayu.cli._cloud_email import CHANGES as EMAIL_CHANGES
+from cayu.cli._cloud_email import add_email_parser, email_command
 from cayu.cli._cloud_evals import CloudEvalError, add_eval_parser, eval_command
 from cayu.cli._cloud_evidence import EvidenceRecorder
 from cayu.cli._cloud_features import WRITES as FEATURE_WRITES
@@ -299,6 +301,8 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("console", "deploy"): "agent_slug",
     # A decision on an inbox item acts on the Agent whose item it is.
     **{("inbox", action): "agent" for action in INBOX_DECISIONS},
+    # An Agent's address, senders and mail, and the Organization's daily cap.
+    **{("email", *action): change for action, change in EMAIL_CHANGES.items()},
     # The person's own marks, in the Inbox of the Organization acted in.
     **{("inbox", action): "organization" for action in INBOX_MARKS},
     ("eval", "run"): "agent",
@@ -1944,6 +1948,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     add_compound_parser(commands, seconds=_positive_finite_seconds)
     add_console_parser(commands, application=_application_slug, seconds=_positive_finite_seconds)
     add_inbox_parser(commands)
+    add_email_parser(commands)
 
     add_eval_parser(commands, seconds=_positive_finite_seconds)
 
@@ -3294,6 +3299,16 @@ def _client_command(
         )
     if arguments.command == "inbox":
         return inbox_command(
+            arguments,
+            client=client,
+            application_id=(
+                _application_id(client, arguments.application)
+                if getattr(arguments, "application", None) is not None
+                else None
+            ),
+        )
+    if arguments.command == "email":
+        return email_command(
             arguments,
             client=client,
             application_id=(
