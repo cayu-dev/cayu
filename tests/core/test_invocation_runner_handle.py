@@ -22,6 +22,7 @@ import cayu.runtime._invocation_secrets as invocation_secrets_module
 import cayu.tools._operation_boundary as operation_boundary_module
 import cayu.tools._resources as resources_module
 import cayu.tools._runner as runner_module
+from cayu._command_summary import CommandSummary, SummaryProgram
 from cayu._exception_groups import iter_exception_tree
 from cayu._task_wait import capture_awaitable_outcome
 from cayu._validation import compact_json_utf8_size
@@ -717,14 +718,49 @@ def test_runner_execution_observer_brackets_dispatch_with_bounded_evidence() -> 
             "preview_format": "exec_command_json_prefix",
             "preview": '{"argv":["echo","hello"],"kind":"process","shell":null}',
             "truncated": False,
+            # Only the evidence's projection of it is ever recorded.
+            "summary": CommandSummary((SummaryProgram("echo", listed=True),), "read_only"),
         },
     }
-    assert completed["command"] == started["command"]
+    assert completed["command"] == {
+        key: value for key, value in started["command"].items() if key != "summary"
+    }
     assert completed["exit_code"] == 0
     assert completed["timed_out"] is False
     assert type(completed["duration_ms"]) is int
     assert "stdout" not in completed
     assert "stderr" not in completed
+
+
+def test_runner_environment_overrides_make_a_read_only_summary_unknown() -> None:
+    summaries: list[CommandSummary] = []
+
+    async def observe(
+        phase: str,
+        payload: dict[str, Any],
+        command_evidence_revision: int,
+    ) -> None:
+        del command_evidence_revision
+        if phase == "started":
+            summaries.append(payload["command"]["summary"])
+
+    async def scenario() -> None:
+        handle = InvocationRunnerHandle(
+            _ImmediateRunner(),
+            redactor_snapshot_provider=lambda: InvocationRedactorSnapshot(
+                revision=0,
+                redactor=SecretRedactor(),
+            ),
+            execution_observer=observe,
+        )
+        command = ExecCommand.process("git", "log", "-1")
+        await handle.exec(command)
+        # ``GIT_TRACE`` makes ``git log`` write a file.
+        await handle.exec(command, env={"GIT_TRACE": "/tmp/trace"})
+
+    asyncio.run(scenario())
+
+    assert [summary.effect_class for summary in summaries] == ["read_only", "unknown"]
 
 
 def test_runner_execution_observer_bounds_and_redacts_command_evidence() -> None:
@@ -761,13 +797,13 @@ def test_runner_execution_observer_bounds_and_redacts_command_evidence() -> None
     assert [phase for phase, _payload in observations] == ["started", "completed"]
     started = observations[0][1]["command"]
     completed = observations[1][1]["command"]
-    assert started == completed
+    assert {key: value for key, value in started.items() if key != "summary"} == completed
     assert started["arguments_state"] == "redacted_and_truncated"
     assert started["truncated"] is True
     assert REDACTED_SECRET in started["preview"]
     assert secret not in started["preview"]
     assert "unretained-tail" not in started["preview"]
-    assert compact_json_utf8_size(started) <= runner_module._RUNNER_COMMAND_EVIDENCE_MAX_BYTES
+    assert compact_json_utf8_size(completed) <= runner_module._RUNNER_COMMAND_EVIDENCE_MAX_BYTES
 
 
 @pytest.mark.parametrize(
@@ -1137,6 +1173,7 @@ def test_runtime_persists_runner_start_before_dispatch_and_seals_completion() ->
     assert runner_events_during_invocation[0].payload["command"] == {
         "kind": "process",
         "arguments_state": "unavailable",
+        "summary": {"programs": ["echo"], "effect_class": "read_only", "programs_withheld": False},
     }
     runner_events = [
         event
@@ -1150,6 +1187,7 @@ def test_runtime_persists_runner_start_before_dispatch_and_seals_completion() ->
     assert runner_events[0].payload["command"] == {
         "kind": "process",
         "arguments_state": "unavailable",
+        "summary": {"programs": ["echo"], "effect_class": "read_only", "programs_withheld": False},
     }
     assert runner_events[1].payload["command"]["arguments_state"] == "available"
     assert "public-command-material" in runner_events[1].payload["command"]["preview"]

@@ -1474,6 +1474,7 @@ class ToolInvocation:
             event_writer=self._event_writer,
             resolved_redactor_observer=resolved_redactor_observer,
             publish_arguments_as_unavailable=publish_arguments_as_unavailable,
+            secret_resolution_scope=policy_output_secret_resolution_scope,
         )
         runner_events = evidence.runner_events
         invocation_resources = self.resources.bind(

@@ -23,6 +23,7 @@ from pydantic import (
     model_validator,
 )
 
+from cayu._command_summary import EffectClass
 from cayu._server_contract_version import SERVER_CONTRACT_VERSION
 from cayu._time_buckets import TimeSeriesSpec, time_buckets
 from cayu._validation import (
@@ -3491,9 +3492,21 @@ class SessionModelCallsResponse(ApiBaseModel):
     price_book: ApiPriceBookIdentity | None = None
 
 
+class ApiRunnerCommandSummary(ApiBaseModel):
+    """What a runner command ran, without its arguments, as its `runner.exec.started`
+    recorded it: program names and one effect class from a fixed table in Cayu. A
+    program the table doesn't list is named only when its round's secrets were all
+    known up front; otherwise `programs_withheld` is true."""
+
+    programs: list[str]
+    effect_class: EffectClass
+    programs_withheld: StrictBool
+
+
 class ApiSessionRunnerCommand(ApiBaseModel):
     """One runner command a tool call ran, from its `runner.exec.completed` event.
 
+    `summary` is what the command ran, when its `runner.exec.started` recorded it.
     `runtime_ms` is how long the Runtime waited for the runner. When the
     runner's backend keeps its own record of the command, such as a sandbox
     broker, `id` is the backend's command id and the times are the backend's:
@@ -3511,6 +3524,15 @@ class ApiSessionRunnerCommand(ApiBaseModel):
     backend_ms: StrictInt | None = Field(ge=0)
     queue_ms: StrictInt | None = Field(ge=0)
     run_ms: StrictInt | None = Field(ge=0)
+    summary: ApiRunnerCommandSummary | None = None
+
+
+class ApiSessionUnfinishedRunnerCommand(ApiBaseModel):
+    """A runner command whose `runner.exec.started` has no completion, as for a call
+    whose process died mid-command: its runner and what it ran."""
+
+    adapter: str | None
+    summary: ApiRunnerCommandSummary | None
 
 
 class ApiSessionToolCall(ApiBaseModel):
@@ -3537,6 +3559,9 @@ class ApiSessionToolCall(ApiBaseModel):
     returned: StrictInt | None = Field(ge=0)
     truncated: StrictBool | None
     runner_commands: list[ApiSessionRunnerCommand] = Field(default_factory=list)
+    unfinished_runner_commands: list[ApiSessionUnfinishedRunnerCommand] = Field(
+        default_factory=list
+    )
 
 
 class SessionTimingResponse(SessionTiming):

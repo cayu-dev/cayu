@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
+from cayu._command_summary import CommandSummary, project_command_summary
 from cayu._exception_groups import (
     iter_exception_tree,
 )
@@ -84,6 +85,7 @@ class InvocationEvidence:
         resolved_redactor_observer: Callable[[str, InvocationRedactorSnapshot], Awaitable[None]]
         | None,
         publish_arguments_as_unavailable: bool,
+        secret_resolution_scope: Literal["static", "dynamic", "unknown"],
     ) -> None:
         self._call = call
         self._secret_scope = secret_scope
@@ -92,6 +94,7 @@ class InvocationEvidence:
         self._event_writer = event_writer
         self._resolved_redactor_observer = resolved_redactor_observer
         self._publish_arguments_as_unavailable = publish_arguments_as_unavailable
+        self._secret_resolution_scope = secret_resolution_scope
         self._staged_runner_completion_events: list[tuple[Event, int]] = []
         self.runner_events: list[Event] = []
         registered_environment = call.registered_environment
@@ -114,6 +117,13 @@ class InvocationEvidence:
     ) -> None:
         if type(command_evidence_revision) is not int or command_evidence_revision < 0:
             raise TypeError("Runner command evidence revision must be a non-negative integer.")
+        # The runner hands over its in-memory summary beside the command; only
+        # its projection below is ever recorded.
+        summary = None
+        if isinstance(payload.get("command"), dict) and "summary" in payload["command"]:
+            command = dict(payload["command"])
+            summary = command.pop("summary")
+            payload = {**payload, "command": command}
         event = Event(
             type=(
                 EventType.RUNNER_EXEC_STARTED
@@ -155,16 +165,20 @@ class InvocationEvidence:
             # invocation/profile linkage is durable. Command arguments can
             # become secret only after dispatch, so the pre-dispatch record
             # is deliberately content-free instead of being held in memory.
+            # Its summary holds only table constants, plus unlisted program
+            # names when the round's static scope makes this redactor final.
+            started_command: dict[str, Any] = {
+                "kind": command["kind"],
+                "arguments_state": "unavailable",
+            }
+            if isinstance(summary, CommandSummary):
+                started_command["summary"] = project_command_summary(
+                    summary,
+                    show_unlisted=self._secret_resolution_scope == "static",
+                    redactor=self._secret_scope.redactor,
+                )
             event = event.model_copy(
-                update={
-                    "payload": {
-                        **event.payload,
-                        "command": {
-                            "kind": command["kind"],
-                            "arguments_state": "unavailable",
-                        },
-                    }
-                },
+                update={"payload": {**event.payload, "command": started_command}},
                 deep=True,
             )
             self.runner_events.append(

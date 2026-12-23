@@ -166,7 +166,7 @@ def test_runner_events_and_tool_calls_name_the_brokers_commands(tmp_path: Path) 
         (command["backend_ms"], command["queue_ms"], command["run_ms"]) for command in commands
     } == {(1000, 250, 750)}
     cell = _runner_commands_cell(call)
-    assert cell is not None and cell.startswith(f"{ids[0]} runtime=")
+    assert cell is not None and cell.startswith(f"{ids[0]} true (read_only) runtime=")
     assert "backend=1000ms queue=250ms run=750ms" in cell
     # The server's tool-call contract carries the same rows.
     response = SessionToolCallsResponse.model_validate(
@@ -212,3 +212,88 @@ def test_a_command_without_a_backend_record_still_shows_its_runtime() -> None:
     # A call without runner commands keeps an empty list.
     (plain,) = tool_call_rows([record(1, EventType.TOOL_CALL_STARTED, arguments={})])
     assert plain["runner_commands"] == [] and _runner_commands_cell(plain) is None
+
+
+def test_starts_pair_by_execution_id_and_legacy_starts_are_skipped() -> None:
+    def record(sequence: int, event_type: EventType, **payload: object) -> EventRecord:
+        return runner_inspection_record(
+            EventRecord(
+                sequence=sequence,
+                event=Event(
+                    type=event_type,
+                    session_id="s",
+                    tool_name="exec_command",
+                    payload={
+                        "tool_call_id": "call-1",
+                        "model_step_id": "mstep_" + "1" * 32,
+                        "model_attempt_id": "matt_" + "2" * 32,
+                        "tool_round_id": "tround_" + "3" * 32,
+                        "adapter": "LocalRunner",
+                        **payload,
+                    },
+                ),
+            )
+        )
+
+    push = {"programs": ["git"], "effect_class": "push", "programs_withheld": False}
+    ls = {"programs": ["ls"], "effect_class": "read_only", "programs_withheld": False}
+    command = {"kind": "shell", "arguments_state": "unavailable"}
+    runner_records = [
+        # Recorded before execution ids: one completed command, no phantom start.
+        record(2, EventType.RUNNER_EXEC_STARTED, command=command),
+        record(3, EventType.RUNNER_EXEC_COMPLETED, duration_ms=5),
+        record(
+            4, EventType.RUNNER_EXEC_STARTED, execution_id="e1", command={**command, "summary": ls}
+        ),
+        record(5, EventType.RUNNER_EXEC_COMPLETED, execution_id="e1", duration_ms=6),
+        record(
+            6,
+            EventType.RUNNER_EXEC_STARTED,
+            execution_id="e2",
+            command={**command, "summary": push},
+        ),
+    ]
+    (row,) = tool_call_rows(
+        [
+            EventRecord(
+                sequence=1,
+                event=Event(
+                    type=EventType.TOOL_CALL_STARTED,
+                    session_id="s",
+                    tool_name="exec_command",
+                    payload={
+                        "tool_call_id": "call-1",
+                        "model_step_id": "mstep_" + "1" * 32,
+                        "model_attempt_id": "matt_" + "2" * 32,
+                        "tool_round_id": "tround_" + "3" * 32,
+                        "arguments": {},
+                    },
+                ),
+            )
+        ],
+        runner_records,
+    )
+
+    assert [(command["runtime_ms"], command["summary"]) for command in row["runner_commands"]] == [
+        (5, None),
+        (6, ls),
+    ]
+    assert all(type(command["completed_at"]) is str for command in row["runner_commands"])
+    assert row["unfinished_runner_commands"] == [{"adapter": "LocalRunner", "summary": push}]
+    assert _runner_commands_cell(row) == (
+        "LocalRunner runtime=5ms; LocalRunner ls (read_only) runtime=6ms; "
+        "LocalRunner git (push) unfinished"
+    )
+    response = SessionToolCallsResponse.model_validate(
+        {
+            "session_id": "s",
+            "calls": [_public_tool_call(row, "s", None)],
+            "offset": 0,
+            "next_offset": None,
+            "has_more": False,
+            "total_calls": 1,
+        }
+    )
+    assert response.calls[0].model_dump()["unfinished_runner_commands"] == [
+        {"adapter": "LocalRunner", "summary": push}
+    ]

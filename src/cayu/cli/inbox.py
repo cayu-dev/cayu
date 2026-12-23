@@ -1308,6 +1308,7 @@ def _print_state(state: dict[str, Any]) -> None:
             ("title", item.get("title")),
             ("severity", (item.get("notice") or {}).get("severity")),
             ("tool", item.get("tool_name")),
+            ("command", _command_summary_text(item.get("command_summary"))),
             *_approval_rows(item),
             ("detail", item.get("detail")),
             ("question", item.get("question")),
@@ -1341,6 +1342,19 @@ def _print_state(state: dict[str, Any]) -> None:
         if value is not None:
             # A value of several lines (the numbered options) keeps its column.
             print(f"{name.ljust(width)}  " + _plain(value).replace("\n", "\n" + " " * (width + 2)))
+
+
+def _command_summary_text(summary: Any) -> str | None:
+    """A recovery item's commands: ``sleep, git (push)``, and whether names are withheld."""
+
+    if not isinstance(summary, dict):
+        return None
+    programs = ", ".join(summary.get("programs") or ())
+    effect_class = summary.get("effect_class")
+    text = f"{programs} ({effect_class})" if programs else str(effect_class)
+    if summary.get("programs_withheld") is True:
+        text += ", more withheld" if programs else ", programs withheld"
+    return text
 
 
 def _relied_on_text(relied: Any) -> str | None:

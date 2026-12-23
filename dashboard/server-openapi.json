@@ -4587,6 +4587,41 @@
         "title": "ApiReviewedKnowledgeEntry",
         "type": "object"
       },
+      "ApiRunnerCommandSummary": {
+        "additionalProperties": false,
+        "description": "What a runner command ran, without its arguments, as its `runner.exec.started`\nrecorded it: program names and one effect class from a fixed table in Cayu. A\nprogram the table doesn't list is named only when its round's secrets were all\nknown up front; otherwise `programs_withheld` is true.",
+        "properties": {
+          "effect_class": {
+            "enum": [
+              "read_only",
+              "local_write",
+              "network",
+              "push",
+              "unknown"
+            ],
+            "title": "Effect Class",
+            "type": "string"
+          },
+          "programs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Programs",
+            "type": "array"
+          },
+          "programs_withheld": {
+            "title": "Programs Withheld",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "programs",
+          "effect_class",
+          "programs_withheld"
+        ],
+        "title": "ApiRunnerCommandSummary",
+        "type": "object"
+      },
       "ApiRuntimeTimingCall": {
         "additionalProperties": false,
         "description": "One tool call of a timed round, named by its public `tool_call_correlation_id`.",
@@ -5841,7 +5876,7 @@
       },
       "ApiSessionRunnerCommand": {
         "additionalProperties": false,
-        "description": "One runner command a tool call ran, from its `runner.exec.completed` event.\n\n`runtime_ms` is how long the Runtime waited for the runner. When the\nrunner's backend keeps its own record of the command, such as a sandbox\nbroker, `id` is the backend's command id and the times are the backend's:\n`accepted_at` when it took the request, `started_at` when it handed the\ncommand to the machine that runs it, `finished_at` when the command ended,\nwith `backend_ms`, `queue_ms` and `run_ms` between them.",
+        "description": "One runner command a tool call ran, from its `runner.exec.completed` event.\n\n`summary` is what the command ran, when its `runner.exec.started` recorded it.\n`runtime_ms` is how long the Runtime waited for the runner. When the\nrunner's backend keeps its own record of the command, such as a sandbox\nbroker, `id` is the backend's command id and the times are the backend's:\n`accepted_at` when it took the request, `started_at` when it handed the\ncommand to the machine that runs it, `finished_at` when the command ended,\nwith `backend_ms`, `queue_ms` and `run_ms` between them.",
         "properties": {
           "accepted_at": {
             "anyOf": [
@@ -5949,6 +5984,16 @@
               }
             ],
             "title": "Started At"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiRunnerCommandSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -6164,6 +6209,13 @@
               }
             ],
             "title": "Truncated"
+          },
+          "unfinished_runner_commands": {
+            "items": {
+              "$ref": "#/components/schemas/ApiSessionUnfinishedRunnerCommand"
+            },
+            "title": "Unfinished Runner Commands",
+            "type": "array"
           }
         },
         "required": [
@@ -6334,6 +6386,39 @@
           "last_activity_at"
         ],
         "title": "ApiSessionTopologyNode",
+        "type": "object"
+      },
+      "ApiSessionUnfinishedRunnerCommand": {
+        "additionalProperties": false,
+        "description": "A runner command whose `runner.exec.started` has no completion, as for a call\nwhose process died mid-command: its runner and what it ran.",
+        "properties": {
+          "adapter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adapter"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiRunnerCommandSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "adapter",
+          "summary"
+        ],
+        "title": "ApiSessionUnfinishedRunnerCommand",
         "type": "object"
       },
       "ApiSharedAllocation": {
@@ -30027,6 +30112,44 @@
         "title": "InboxAskRequest",
         "type": "object"
       },
+      "InboxCommandSummary": {
+        "additionalProperties": false,
+        "description": "What a recovery item's call ran, recorded before each runner command started.\n\nNo argument text: program names and one effect class from a fixed table in\nCayu. A program the table doesn't list is named only when its round's secrets\nwere all known up front; otherwise it is withheld.",
+        "properties": {
+          "effect_class": {
+            "description": "push if any command publishes (git push, npm publish), else unknown if any program or command isn't in the table, else the widest of read_only, local_write and network.",
+            "enum": [
+              "read_only",
+              "local_write",
+              "network",
+              "push",
+              "unknown"
+            ],
+            "title": "Effect Class",
+            "type": "string"
+          },
+          "programs": {
+            "description": "The programs the call ran, in order, at most eight.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Programs",
+            "type": "array"
+          },
+          "programs_withheld": {
+            "description": "Some program names are not shown: unlisted ones whose secrets weren't all known up front, or more than eight.",
+            "title": "Programs Withheld",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "programs",
+          "effect_class",
+          "programs_withheld"
+        ],
+        "title": "InboxCommandSummary",
+        "type": "object"
+      },
       "InboxConflict": {
         "additionalProperties": false,
         "description": "Why a settle was refused, with the item's current state when it is known.",
@@ -30288,6 +30411,17 @@
             ],
             "description": "Human-attention identity of an approval, question or recovery item, as pending-action reads, supervision events and the attention handoff name it.",
             "title": "Attention Id"
+          },
+          "command_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InboxCommandSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A recovery item's runner commands, without their arguments. Present on a single-item read (GET /api/inbox/{item_id}); null in the list, for other kinds and when the call recorded none."
           },
           "created_at": {
             "format": "date-time",

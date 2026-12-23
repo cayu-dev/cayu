@@ -2362,6 +2362,29 @@ export type ApiReviewedKnowledgeEntry = {
 };
 
 /**
+ * ApiRunnerCommandSummary
+ *
+ * What a runner command ran, without its arguments, as its `runner.exec.started`
+ * recorded it: program names and one effect class from a fixed table in Cayu. A
+ * program the table doesn't list is named only when its round's secrets were all
+ * known up front; otherwise `programs_withheld` is true.
+ */
+export type ApiRunnerCommandSummary = {
+    /**
+     * Effect Class
+     */
+    effect_class: 'read_only' | 'local_write' | 'network' | 'push' | 'unknown';
+    /**
+     * Programs
+     */
+    programs: Array<string>;
+    /**
+     * Programs Withheld
+     */
+    programs_withheld: boolean;
+};
+
+/**
  * ApiRuntimeTimingCall
  *
  * One tool call of a timed round, named by its public `tool_call_correlation_id`.
@@ -2980,6 +3003,7 @@ export type ApiSessionOutcome = {
  *
  * One runner command a tool call ran, from its `runner.exec.completed` event.
  *
+ * `summary` is what the command ran, when its `runner.exec.started` recorded it.
  * `runtime_ms` is how long the Runtime waited for the runner. When the
  * runner's backend keeps its own record of the command, such as a sandbox
  * broker, `id` is the backend's command id and the times are the backend's:
@@ -3028,6 +3052,7 @@ export type ApiSessionRunnerCommand = {
      * Started At
      */
     started_at: string | null;
+    summary?: ApiRunnerCommandSummary | null;
 };
 
 /**
@@ -3126,6 +3151,10 @@ export type ApiSessionToolCall = {
      * Truncated
      */
     truncated: boolean | null;
+    /**
+     * Unfinished Runner Commands
+     */
+    unfinished_runner_commands?: Array<ApiSessionUnfinishedRunnerCommand>;
 };
 
 /**
@@ -3207,6 +3236,20 @@ export type ApiSessionTopologyNode = {
      * Updated At
      */
     updated_at: string;
+};
+
+/**
+ * ApiSessionUnfinishedRunnerCommand
+ *
+ * A runner command whose `runner.exec.started` has no completion, as for a call
+ * whose process died mid-command: its runner and what it ran.
+ */
+export type ApiSessionUnfinishedRunnerCommand = {
+    /**
+     * Adapter
+     */
+    adapter: string | null;
+    summary: ApiRunnerCommandSummary | null;
 };
 
 /**
@@ -14805,6 +14848,36 @@ export type InboxAskRequest = {
 };
 
 /**
+ * InboxCommandSummary
+ *
+ * What a recovery item's call ran, recorded before each runner command started.
+ *
+ * No argument text: program names and one effect class from a fixed table in
+ * Cayu. A program the table doesn't list is named only when its round's secrets
+ * were all known up front; otherwise it is withheld.
+ */
+export type InboxCommandSummary = {
+    /**
+     * Effect Class
+     *
+     * push if any command publishes (git push, npm publish), else unknown if any program or command isn't in the table, else the widest of read_only, local_write and network.
+     */
+    effect_class: 'read_only' | 'local_write' | 'network' | 'push' | 'unknown';
+    /**
+     * Programs
+     *
+     * The programs the call ran, in order, at most eight.
+     */
+    programs: Array<string>;
+    /**
+     * Programs Withheld
+     *
+     * Some program names are not shown: unlisted ones whose secrets weren't all known up front, or more than eight.
+     */
+    programs_withheld: boolean;
+};
+
+/**
  * InboxConflict
  *
  * Why a settle was refused, with the item's current state when it is known.
@@ -14937,6 +15010,10 @@ export type InboxItem = {
      * Human-attention identity of an approval, question or recovery item, as pending-action reads, supervision events and the attention handoff name it.
      */
     attention_id?: string | null;
+    /**
+     * A recovery item's runner commands, without their arguments. Present on a single-item read (GET /api/inbox/{item_id}); null in the list, for other kinds and when the call recorded none.
+     */
+    command_summary?: InboxCommandSummary | null;
     /**
      * Created At
      */

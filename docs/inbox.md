@@ -135,6 +135,34 @@ verified caller. The list is `private, no-store`: don't log or cache these lines
 Each one costs the reads of one review and calls the policy's `audit` once. A search
 (`q`) doesn't match them.
 
+A recovery item's `command_summary`, on a single-item read (`GET /api/inbox/{item_id}`,
+`cayu inbox show`) and null in the list, says what the call's runner commands ran,
+without their arguments: `programs` (in order, at most eight), one `effect_class`
+and `programs_withheld`. Each command records it on `runner.exec.started` before it
+runs, so it survives a crash mid-command. The class comes from a fixed table in
+Cayu. Names come only from plain commands: `NAME=value` assignments, a program
+word, its arguments, `|`, `&&`, `||`, `;`, newlines and plain redirects. Any other
+shell syntax (`$`, quotes around the program, `(`, `{`, `#`, `\`, keywords such as
+`if` or `eval`, a heredoc, a wrapper such as `sudo` with options) makes the whole
+summary `unknown` with no names. A quote makes that command's class `unknown`. Otherwise
+the class is `push` if any command publishes (`git push`, `docker push`, `npm
+publish`, `twine upload`, `cargo publish`), else `unknown` if any program or
+subcommand isn't in the table, or a read-only program has an option that runs or
+writes (`find -exec`, `find -delete`), else the widest of `read_only`, `local_write`
+(a `>` redirect counts) and `network`. Environment variables set for the command,
+inline or by the tool, make a read-only command `unknown`. A program word maps to the
+table, or is looked through as a wrapper, only when it is a bare name or a path in
+`/usr/bin`, `/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, `/usr/sbin` or `/sbin`;
+any other path, such as `script/test` or `./env`, is the workload's own program:
+`unknown` and unlisted. A program the
+table doesn't list is named only when the round's secrets were all known before it
+ran (a static secret scope) and its name passes redaction; otherwise it is withheld
+and `programs_withheld` is true. It is null for other kinds, for a tool that doesn't
+publish its arguments, and for a call recorded before Cayu kept it. `cayu inbox
+show` prints it as `command  sleep, git (push)`, and `cayu session tools` lists each
+runner command with its summary, and in `unfinished_runner_commands` each one that
+started and never completed.
+
 The list is paged. Follow `next_cursor` until it is `null`, including when a page
 has no items. Knowledge proposals come after the session items, starting pages of
 their own. Each request scans at most ten knowledge store pages of 200 proposals,

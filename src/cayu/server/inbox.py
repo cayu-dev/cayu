@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cayu._command_summary import EffectClass
 from cayu._validation import (
     canonical_bounded_durable_json_bytes,
     copy_durable_json_object,
@@ -239,6 +240,28 @@ class InboxItemReview(_InboxModel):
     )
 
 
+class InboxCommandSummary(_InboxModel):
+    """What a recovery item's call ran, recorded before each runner command started.
+
+    No argument text: program names and one effect class from a fixed table in
+    Cayu. A program the table doesn't list is named only when its round's secrets
+    were all known up front; otherwise it is withheld.
+    """
+
+    programs: list[str] = Field(description="The programs the call ran, in order, at most eight.")
+    effect_class: EffectClass = Field(
+        description=(
+            "push if any command publishes (git push, npm publish), else unknown if any "
+            "program or command isn't in the table, else the widest of read_only, "
+            "local_write and network."
+        )
+    )
+    programs_withheld: bool = Field(
+        description="Some program names are not shown: unlisted ones whose secrets weren't "
+        "all known up front, or more than eight."
+    )
+
+
 class InboxItem(_InboxModel):
     """One thing waiting on a person.
 
@@ -305,6 +328,14 @@ class InboxItem(_InboxModel):
         description=(
             "What recovering this recovery item takes; null for other kinds and for a "
             "recovery item that can only be dismissed."
+        ),
+    )
+    command_summary: InboxCommandSummary | None = Field(
+        default=None,
+        description=(
+            "A recovery item's runner commands, without their arguments. Present on a "
+            "single-item read (GET /api/inbox/{item_id}); null in the list, for other kinds "
+            "and when the call recorded none."
         ),
     )
     execution_deadline: ExecutionDeadlineReport | None = Field(

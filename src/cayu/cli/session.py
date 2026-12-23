@@ -2690,26 +2690,44 @@ async def _session_tools(args: argparse.Namespace, reader: SessionReader) -> int
 
 
 def _runner_commands_cell(call: dict[str, Any]) -> str | None:
-    """A call's runner commands in one cell: each id (or runner), then its times."""
+    """A call's runner commands in one cell: each id (or runner), what it ran
+    (``git (push)``) and its times, then each command that never completed."""
 
-    commands = call.get("runner_commands")
-    if not isinstance(commands, list) or not commands:
-        return None
     cells = []
-    for command in commands:
-        if not isinstance(command, dict):
-            continue
-        times = " ".join(
-            f"{label}={command[field]}ms"
-            for label, field in (
-                ("runtime", "runtime_ms"),
-                ("backend", "backend_ms"),
-                ("queue", "queue_ms"),
-                ("run", "run_ms"),
+    for key in ("runner_commands", "unfinished_runner_commands"):
+        commands = call.get(key)
+        for command in commands if isinstance(commands, list) else ():
+            if not isinstance(command, dict):
+                continue
+            times = " ".join(
+                f"{label}={command[field]}ms"
+                for label, field in (
+                    ("runtime", "runtime_ms"),
+                    ("backend", "backend_ms"),
+                    ("queue", "queue_ms"),
+                    ("run", "run_ms"),
+                )
+                if command.get(field) is not None
             )
-            if command.get(field) is not None
-        )
-        cells.append(f"{command.get('id') or command.get('adapter') or '-'} {times}".strip())
+            summary = command.get("summary")
+            ran = (
+                f"{', '.join(summary.get('programs') or ()) or '-'} ({summary.get('effect_class')})"
+                if isinstance(summary, dict)
+                else ""
+            )
+            unfinished = "unfinished" if key == "unfinished_runner_commands" else ""
+            cells.append(
+                " ".join(
+                    part
+                    for part in (
+                        command.get("id") or command.get("adapter") or "-",
+                        ran,
+                        unfinished,
+                        times,
+                    )
+                    if part
+                )
+            )
     return "; ".join(cells) or None
 
 

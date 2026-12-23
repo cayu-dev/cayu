@@ -22,6 +22,7 @@ from decimal import Decimal
 from functools import partial
 from typing import Any, Protocol, cast
 
+from cayu._command_summary import stored_command_summary
 from cayu._validation import compact_json_utf8_size, durable_json_object_from_pairs
 from cayu.budgets.aggregates import (
     hosted_tool_cost_metrics_from_event_payload,
@@ -460,15 +461,17 @@ _TOOL_EXECUTION_TERMINAL_TYPES = frozenset(
 )
 
 
-# A tool call's runner commands come from these, joined to it by call identity.
-RUNNER_INSPECTION_EVENT_TYPES = (EventType.RUNNER_EXEC_COMPLETED,)
+# A tool call's runner commands come from these, joined to it by call identity
+# and paired with each other by execution id.
+RUNNER_INSPECTION_EVENT_TYPES = (EventType.RUNNER_EXEC_STARTED, EventType.RUNNER_EXEC_COMPLETED)
 
 
 def tool_call_rows(
     records: list[EventRecord],
     runner_records: Sequence[EventRecord] = (),
 ) -> list[dict[str, Any]]:
-    """Paired tool calls; ``runner_records`` (``runner.exec.completed``) list each call's commands."""
+    """Paired tool calls; ``runner_records`` (``runner.exec.started`` and ``.completed``)
+    list each call's commands."""
 
     starts: dict[_ToolCallKey, EventRecord] = {}
     terminals: dict[_ToolCallKey, EventRecord] = {}
@@ -828,12 +831,29 @@ def tool_call_rows(
         round_widths[round_key] = round_widths.get(round_key, 0) + 1
 
     runner_commands: dict[_ToolCallKey, list[dict[str, Any]]] = {}
+    # Starts still waiting for their completion, by execution id. A start recorded
+    # without one (before execution ids existed) can't be paired, so it is skipped.
+    unfinished_runner_commands: dict[_ToolCallKey, dict[str, dict[str, Any]]] = {}
     for record in runner_records:
         call_id = _tool_event_call_id(record)
-        if call_id is not None:
-            runner_commands.setdefault(_tool_call_key(record, call_id), []).append(
-                _runner_command_row(record)
-            )
+        if call_id is None:
+            continue
+        call_key = _tool_call_key(record, call_id)
+        execution_id = _optional_string(record.event.payload.get("execution_id"))
+        if record.event.type is EventType.RUNNER_EXEC_STARTED:
+            if execution_id is not None:
+                unfinished_runner_commands.setdefault(call_key, {})[execution_id] = (
+                    _runner_started_row(record)
+                )
+            continue
+        started = (
+            None
+            if execution_id is None
+            else unfinished_runner_commands.get(call_key, {}).pop(execution_id, None)
+        )
+        runner_commands.setdefault(call_key, []).append(
+            _runner_command_row(record, summary=None if started is None else started["summary"])
+        )
 
     rows: list[dict[str, Any]] = []
     ordered_call_keys = sorted(
@@ -1022,12 +1042,27 @@ def tool_call_rows(
                     else None
                 ),
                 "runner_commands": [] if evidence_conflict else runner_commands.get(call_key, []),
+                "unfinished_runner_commands": (
+                    []
+                    if evidence_conflict
+                    else list(unfinished_runner_commands.get(call_key, {}).values())
+                ),
             }
         )
     return rows
 
 
-def _runner_command_row(record: EventRecord) -> dict[str, Any]:
+def _runner_started_row(record: EventRecord) -> dict[str, Any]:
+    """A runner command's start: its runner and what it ran."""
+
+    payload = record.event.payload
+    return {
+        "adapter": _optional_string(payload.get("adapter")),
+        "summary": stored_command_summary(payload.get("command")),
+    }
+
+
+def _runner_command_row(record: EventRecord, *, summary: dict[str, Any] | None) -> dict[str, Any]:
     """One runner command of a call: the Runtime's time, and the backend's record if any."""
 
     payload = record.event.payload
@@ -1051,6 +1086,8 @@ def _runner_command_row(record: EventRecord) -> dict[str, Any]:
         "backend_ms": _elapsed_ms(accepted_at, finished_at),
         "queue_ms": _elapsed_ms(accepted_at, started_at),
         "run_ms": _elapsed_ms(started_at, finished_at),
+        # What its start recorded the command ran (``runner.exec.started``).
+        "summary": summary,
     }
 
 
@@ -1071,7 +1108,7 @@ def _elapsed_ms(start: datetime | None, end: datetime | None) -> int | None:
 
 
 def runner_inspection_record(record: EventRecord) -> EventRecord:
-    """A ``runner.exec.completed`` record cut to what a tool call's command row shows."""
+    """A ``runner.exec`` record cut to what a tool call's command row shows."""
 
     event = record.event
     payload = {
@@ -1081,11 +1118,16 @@ def runner_inspection_record(record: EventRecord) -> EventRecord:
             "model_step_id",
             "model_attempt_id",
             "tool_round_id",
+            "execution_id",
             "adapter",
             "duration_ms",
         )
         if key in event.payload
     }
+    if event.type is EventType.RUNNER_EXEC_STARTED:
+        summary = stored_command_summary(event.payload.get("command"))
+        if summary is not None:
+            payload["command"] = {"summary": summary}
     backend = event.payload.get("runner_command")
     if type(backend) is dict:
         payload["runner_command"] = {

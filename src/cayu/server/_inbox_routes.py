@@ -28,6 +28,7 @@ from fastapi import APIRouter, Header, HTTPException, Path, Query, Response
 from pydantic import ValidationError
 
 from cayu._application_provider_registry import ProviderNotRegistered
+from cayu._command_summary import merged_command_summary, stored_command_summary
 from cayu._event_schema import private_event_linkage_value
 from cayu.approvals.actors import (
     RESOLUTION_DECISION_DIGEST_FIELD,
@@ -106,6 +107,7 @@ from cayu.server.inbox import (
     InboxApproval,
     InboxAskConversation,
     InboxAskRequest,
+    InboxCommandSummary,
     InboxConflict,
     InboxConflictCode,
     InboxConflictResponse,
@@ -931,6 +933,47 @@ def inbox_operations(
                 route = None
             recovery = None if route is None else route.offer
         return pending_item(kind, action, titles, recovery)
+
+    async def recovery_command_summary(action: PendingActionRecord) -> InboxCommandSummary | None:
+        """What the call's runner commands ran, from their ``runner.exec.started`` events.
+
+        The newest starts of the tool are read back to the call's own
+        ``tool.call.started``, so the read stays bounded however long the session is.
+        """
+
+        try:
+            records = await session_store.query_events(
+                EventQuery(
+                    session_id=action.session.id,
+                    event_types=(EventType.TOOL_CALL_STARTED, EventType.RUNNER_EXEC_STARTED),
+                    tool_name=action.tool_name,
+                    order_by=EventOrder.SEQUENCE_DESC,
+                    limit=_PENDING_SCAN_LIMIT,
+                )
+            )
+        except (RuntimeError, TypeError, ValueError):
+            return None
+        summaries = []
+        reached_start = False
+        for record in records:
+            payload = record.event.payload
+            if (
+                payload.get("tool_call_id") != action.tool_call_id
+                or payload.get("tool_round_id") != action.round_id
+            ):
+                continue
+            if record.event.type is EventType.TOOL_CALL_STARTED:
+                reached_start = True
+                break
+            summary = stored_command_summary(payload.get("command"))
+            if summary is not None:
+                summaries.append(summary)
+        if not reached_start and (summaries or len(records) >= _PENDING_SCAN_LIMIT):
+            # Earlier commands of the call may lie past the rows read back: their
+            # names are withheld and the class can't be narrower than unknown.
+            summaries.append({"programs": [], "effect_class": "unknown", "programs_withheld": True})
+        merged = merged_command_summary(summaries[::-1])
+        return None if merged is None else InboxCommandSummary.model_validate(merged)
 
     def retains_paused_round(checkpoint: dict[str, Any] | None) -> bool:
         """Whether the checkpoint keeps a paused round recovery can continue: one that
@@ -2863,6 +2906,22 @@ def inbox_operations(
             )
             if relied is not None:
                 state = state.model_copy(update={"knowledge_relied_on": relied})
+        if (
+            isinstance(source, _SessionItem)
+            and source.kind == "recovery"
+            and source.pending is not None
+            and source.pending.round_id is not None
+            and source.pending.tool_call_id is not None
+            and state.item is not None
+        ):
+            # Only here, one item at a time: the list never reads the session's events.
+            command_summary = await recovery_command_summary(source.pending)
+            if command_summary is not None:
+                state = state.model_copy(
+                    update={
+                        "item": state.item.model_copy(update={"command_summary": command_summary})
+                    }
+                )
         return state
 
     async def settle(

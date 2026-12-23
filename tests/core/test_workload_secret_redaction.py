@@ -2654,15 +2654,15 @@ def test_runtime_fails_closed_when_secret_resolves_after_bounded_runner_completi
         )
     )
 
-    assert len(runner_events) == 2
-    assert all(
-        event.payload["command"]
-        == {
+    # The vault makes the scope dynamic, so the unlisted interpreter's name is withheld.
+    assert [event.payload["command"] for event in runner_events] == [
+        {
             "kind": "process",
             "arguments_state": "unavailable",
-        }
-        for event in runner_events
-    )
+            "summary": {"programs": [], "effect_class": "unknown", "programs_withheld": True},
+        },
+        {"kind": "process", "arguments_state": "unavailable"},
+    ]
     assert unknown.payload["state"] == "outcome_unknown"
     assert "result" not in unknown.payload
     assert events[-1].type is EventType.SESSION_INTERRUPTED

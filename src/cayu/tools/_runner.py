@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from cayu._command_summary import summarize_command
 from cayu._exception_groups import (
     exception_group_children,
     rebuild_exception_group,
@@ -1184,7 +1185,17 @@ async def _capture_runner_dispatch_outcome(
                 {
                     "execution_id": execution_id,
                     "adapter": _safe_runner_adapter(runner),
-                    "command": command_evidence,
+                    # The evidence records the summary's projection, never the command.
+                    "command": (
+                        {
+                            **command_evidence,
+                            "summary": summarize_command(
+                                command, env_overrides=bool(kwargs.get("env"))
+                            ),
+                        }
+                        if publish_execution_arguments
+                        else command_evidence
+                    ),
                 },
                 command_evidence_revision,
             )
