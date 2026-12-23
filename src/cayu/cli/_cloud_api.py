@@ -92,6 +92,7 @@ _INBOX_REFUSALS = frozenset(
         (409, "grants_not_served"),
         (409, "identity_refused"),
         (409, "not_settleable"),
+        (409, "notice_decisions_off"),
         (409, "preauthorization_refused"),
         (409, "preauthorizations_not_served"),
         (409, "profile_changed"),

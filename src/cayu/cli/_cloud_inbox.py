@@ -58,7 +58,7 @@ from cayu.cli._inbox_client import (
 )
 
 #: The decisions an item takes, each a command of its own.
-DECISIONS = ("approve", "deny", "answer", "recover", "dismiss", "keep", "drop")
+DECISIONS = ("approve", "deny", "answer", "recover", "dismiss", "keep", "drop", "acknowledge")
 #: What marks items as opened by the person, or not.
 MARKS = ("mark-read", "mark-unread")
 _APPLICATION_HELP = "The Agent's name, slug or id."
@@ -90,12 +90,13 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
 
     listing = actions.add_parser(
         "list",
-        help="Everything waiting on you, oldest first, without waking an Agent.",
+        help="Everything waiting on you or for your information, without waking an Agent.",
         description=(
             "Everything Cayu Cloud's Inbox lists for you, oldest first, from Cloud's own records, "
             "so no Agent is woken. An Agent's row says that it waits and since when; `show` its "
-            "`item_id` for what it asks. Knowledge proposals and notices are only on the Agents: "
-            "--from-agents or --application lists them."
+            "`item_id` for what it asks. A row with `fyi` true only informs you and has nothing "
+            "to decide. `unlisted` names the Agents whose knowledge proposals or notices Cloud "
+            "doesn't hold whole: --from-agents or --application lists those."
         ),
     )
     where = listing.add_mutually_exclusive_group()
@@ -120,12 +121,21 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         action="store_true",
         help="Only what you haven't opened, in the portal or by `mark-read`.",
     )
+    where.add_argument(
+        "--fyi",
+        action="store_true",
+        help=(
+            "Only what you have nothing to decide on here, such as a budget that crossed a "
+            "threshold."
+        ),
+    )
     actions.add_parser(
         "count",
-        help="How many items `list` has, without waking an Agent.",
+        help="How many items wait on your decision, without waking an Agent.",
         description=(
-            "How many items `cayu cloud inbox list` has (`waiting`), and how many of them you "
-            "haven't opened (`unseen`), from Cayu Cloud's own records."
+            "How many items of `cayu cloud inbox list` wait on your decision (`waiting`), and how "
+            "many of them you haven't opened (`unseen`), from Cayu Cloud's own records. What only "
+            "informs you isn't counted."
         ),
     )
     for name, what in (
@@ -171,6 +181,7 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         ("dismiss", "Dismiss a recovery item whose session won't continue, abandoning it."),
         ("keep", "Keep a knowledge proposal."),
         ("drop", "Drop a knowledge proposal."),
+        ("acknowledge", "Acknowledge a notice, which takes it out of the inbox."),
     ):
         decide = actions.add_parser(
             name,
@@ -186,6 +197,8 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         decide.add_argument("--application", required=True, help=_APPLICATION_HELP)
         if name in {"approve", "deny"}:
             decide.add_argument("--reason", help="Why, recorded on the approval.")
+        if name == "acknowledge":
+            decide.add_argument("--reason", help="Why, recorded with the acknowledgement.")
         if name == "dismiss":
             decide.add_argument(
                 "--reason", required=True, help="Why, recorded with the session's abandonment."
@@ -275,8 +288,12 @@ def inbox_command(
             return _answer(action, client.request("GET", "/v1/inbox"))
         if arguments.unread:
             _require_person(client)
-            return _answer(action, _unread(_records(client, "rows")))
-        return _answer(action, _records(client, "rows"))
+        rows = _records(client, "rows")
+        if arguments.unread:
+            rows = _only(rows, "seen", is_=False, missing=_marks_unsupported())
+        elif arguments.fyi:
+            rows = _only(rows, "fyi", is_=True, missing=_fyi_unsupported())
+        return _answer(action, rows)
     if action in MARKS:
         return _answer(action, _mark(client, arguments.row_ids, seen=action == "mark-read"))
     if action == "decisions":
@@ -307,6 +324,18 @@ def inbox_command(
                     CLOUD_CANT_RECOVER,
                     status_code=422,
                     code="recover_unsupported",
+                ),
+                idempotency_key=key,
+            ) from None
+        if action == "acknowledge" and cloud_predates_recover(exc):
+            # The same refusal of a decision it doesn't know, from a Cloud older still.
+            raise CloudWriteError(
+                CloudApiError(
+                    "api_request_rejected",
+                    "This Cayu Cloud can't acknowledge a notice yet. Acknowledge it in the "
+                    "Agent's own app.",
+                    status_code=409,
+                    code="notice_decisions_off",
                 ),
                 idempotency_key=key,
             ) from None
@@ -350,6 +379,13 @@ def _marks_unsupported(status_code: int | None = None) -> CloudApiError:
     )
 
 
+def _fyi_unsupported() -> CloudApiError:
+    return CloudApiError(
+        "inbox_fyi_unsupported",
+        "This Cayu Cloud doesn't say which items have nothing to decide yet.",
+    )
+
+
 def _require_person(client: CloudApiClient) -> None:
     """Refuse an API key, whose list Cloud answers with every item unopened."""
 
@@ -363,14 +399,15 @@ def _require_person(client: CloudApiClient) -> None:
         )
 
 
-def _unread(rows: dict[str, Any]) -> dict[str, Any]:
-    """Cloud's list with only what the person hasn't opened."""
+def _only(rows: dict[str, Any], field: str, *, is_: bool, missing: CloudApiError) -> dict[str, Any]:
+    """Cloud's list with only the items whose ``field`` is ``is_``; ``missing`` when it lists
+    any without that field, as a Cloud that predates it does."""
 
     items = rows.get("items")
     items = items if isinstance(items, list) else []
-    if any(not isinstance(item, dict) or not isinstance(item.get("seen"), bool) for item in items):
-        raise _marks_unsupported()
-    return {**rows, "items": [item for item in items if not item["seen"]]}
+    if any(not isinstance(item, dict) or not isinstance(item.get(field), bool) for item in items):
+        raise missing
+    return {**rows, "items": [item for item in items if item[field] is is_]}
 
 
 def _mark(client: CloudApiClient, row_ids: list[str], *, seen: bool) -> dict[str, Any]:

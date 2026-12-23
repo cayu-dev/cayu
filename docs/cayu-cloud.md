@@ -6247,6 +6247,7 @@ Cloud](#approvals-in-cayu-cloud)); Cloud records that they wait, not what they a
 cayu cloud inbox count
 cayu cloud inbox list
 cayu cloud inbox list --unread
+cayu cloud inbox list --fyi
 cayu cloud inbox mark-read ID ID
 cayu cloud inbox list --from-agents
 cayu cloud inbox list --application my-agent
@@ -6260,29 +6261,38 @@ cayu cloud inbox recover ITEM_ID --application my-agent --reason "Found it." --s
 cayu cloud inbox dismiss ITEM_ID --application my-agent --reason "The run ended long ago."
 cayu cloud inbox keep ITEM_ID --application my-agent
 cayu cloud inbox drop ITEM_ID --application my-agent
+cayu cloud inbox acknowledge ITEM_ID --application my-agent --reason "Rotated the key."
 cayu cloud inbox decisions --application my-agent --since 2d --outcome failed --outcome refused
 ```
 
 - **Listing.** `list` prints everything waiting on you, oldest first, from Cloud's own records,
-  so it wakes no Agent, and `count` how many there are (`waiting`). Each item has its `source`
+  so it wakes no Agent, and `count` how many of them you decide (`waiting`). Each item has its `source`
   (`agent`, `cloud`, `console`, or a list of Compass, Compound or case review), `kind`, Agent
   (`application_id`), `since` and `title`, and the `page` that decides it when that isn't the
   Inbox. An `agent` item has no `title`: `show` its `item_id` to read what it asks, which wakes
   a sleeping Agent. `products` says when each product's list was last read.
+- **For your information.** An item with `fyi` true has nothing for you to decide here and isn't
+  counted, such as a budget that crossed a threshold (`budget` has its limit and what was spent).
+  `list --fyi` lists only those.
+- **Notices.** Where Cloud carries the decision on a notice an Agent raised, the notice waits for
+  you like any item and `acknowledge` takes it out of the inbox. Where it doesn't, the notice is
+  `fyi`, and `acknowledge` answers `notice_decisions_off`: acknowledge it in the Agent's own app.
+  Read the notice with `show` first: acknowledging a [knowledge flag](inbox.md#notices) says the
+  flagged entry is still correct. To say only that you have seen an item, use `mark-read`.
 - **Read and unread.** Cloud keeps which items each person has opened, so an item says whether
   you have (`seen`), `count` says how many you haven't (`unseen`), and `list --unread` lists only
   those. Opening an item in the portal marks it; `mark-read` and `mark-unread` take one or more
   `id`s from the list and do the same from here. Marks are yours alone and decide nothing. An
   API key has none (`person_required`), and a Cloud that keeps no marks answers
   `inbox_marks_unsupported`.
-- **Reading the Agents.** Knowledge proposals and notices are only on the Agents, so they aren't
-  in that list. `list --from-agents` reads every active Agent you may see: each item with what it
+- **Reading the Agents.** An Agent on an earlier Cayu doesn't hand Cloud its knowledge proposals
+  and notices, so they aren't in that list; `unlisted` names such Agents. `list --from-agents` reads every active Agent you may see: each item with what it
   asks and the `decisions` it takes, `agents` saying which were read and why any weren't
   (`asleep`, `not_serving`, `unavailable` with a reason, or `unsupported`), and `complete` false
   when one couldn't be read whole. A sleeping Agent is read, and woken, only while one of its
   sessions waits for a person. `--application` reads one Agent's inbox, waking it if it sleeps.
   A Cloud without its own records answers `list` and `count` with `inbox_records_unsupported`.
-- **Deciding.** `approve`, `deny`, `answer`, `recover`, `dismiss`, `keep` and `drop` settle one
+- **Deciding.** `approve`, `deny`, `answer`, `recover`, `dismiss`, `keep`, `drop` and `acknowledge` settle one
   item in the Agent itself, so its own pages show it settled too, with you as the person who
   decided. `approve --arguments-file` approves with changes: a JSON object of the arguments
   the tool runs with instead. `answer` takes `--answer` or `--answer-file`, and `dismiss` (for

@@ -179,6 +179,27 @@ def test_a_cloud_that_keeps_no_marks_says_so(
     assert (code, refused["error"]["category"]) == (2, "inbox_marks_unsupported"), refused
 
 
+def test_fyi_lists_only_what_has_nothing_to_decide(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waiting, notice = {"id": "row-1", "fyi": False}, {"id": "row-2", "fyi": True}
+    cloud({("GET", "/v1/inbox/rows"): httpx.Response(200, json={"items": [waiting, notice]})})
+
+    code, listed = _run(["list", "--fyi"], capsys)
+
+    assert (code, listed["result"]["items"]) == (0, [notice]), listed
+
+
+def test_a_cloud_that_does_not_say_what_only_informs_says_so(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud({("GET", "/v1/inbox/rows"): httpx.Response(200, json={"items": [{"id": "row-1"}]})})
+
+    code, refused = _run(["list", "--fyi"], capsys)
+
+    assert (code, refused["error"]["category"]) == (2, "inbox_fyi_unsupported"), refused
+
+
 def test_an_api_key_has_opened_nothing_to_list_by(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -215,7 +236,7 @@ def test_each_decision_is_settled_on_the_agent_under_a_key(
         ("GET", _ORGANIZATIONS): _NAMED,
         ("GET", _APPS): httpx.Response(200, json=_AGENTS),
     }
-    for item in ("a", "b", "c", "r", "d", "e", "f"):
+    for item in ("a", "b", "c", "r", "d", "e", "f", "n"):
         routes[("POST", f"{_INBOX}/{item}/settle")] = httpx.Response(200, json=_SETTLED)
     fake = cloud(routes)
     agent = ["--application", "Month-end close"]
@@ -228,6 +249,7 @@ def test_each_decision_is_settled_on_the_agent_under_a_key(
         ["dismiss", "d", *agent, "--reason", "The run ended long ago."],
         ["keep", "e", *agent],
         ["drop", "f", *agent],
+        ["acknowledge", "n", *agent, "--reason", "Rotated the key."],
     ):
         code, output = _run(arguments, capsys)
         assert code == 0, output
@@ -251,6 +273,7 @@ def test_each_decision_is_settled_on_the_agent_under_a_key(
         (f"{_INBOX}/d/settle", {"decision": "dismiss", "reason": "The run ended long ago."}),
         (f"{_INBOX}/e/settle", {"decision": "keep"}),
         (f"{_INBOX}/f/settle", {"decision": "drop"}),
+        (f"{_INBOX}/n/settle", {"decision": "acknowledge", "reason": "Rotated the key."}),
     ]
     keys = [key for _path, _body, key in writes]
     assert keys[1] == "deny-1"
@@ -287,6 +310,25 @@ def test_a_refused_decision_names_its_code_key_and_the_items_state(
     assert output["error"]["code"] == "already_settled"
     assert output["error"]["idempotency_key"].startswith("inbox-approve-")
     assert output["error"]["item"]["settlement"]["decision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    ("status", "detail"),
+    [
+        (409, {"code": "notice_decisions_off", "message": "Acknowledge it in the Agent's app."}),
+        # One that predates the decision.
+        (422, [{"loc": ["body", "decision"], "type": "literal_error", "msg": "Unknown"}]),
+    ],
+)
+def test_a_cloud_that_does_not_carry_a_notices_decision_says_so_by_code(
+    cloud, capsys: pytest.CaptureFixture[str], status: int, detail: object
+) -> None:
+    cloud(_settle_routes(httpx.Response(status, json={"detail": detail})))
+
+    code, output = _run(["acknowledge", "r", "--application", "month-end-close"], capsys)
+
+    assert (code, output["error"]["code"]) == (2, "notice_decisions_off"), output
+    assert "Acknowledge it in the Agent's" in output["error"]["message"]
 
 
 def _settle_routes(answer: httpx.Response) -> dict[tuple[str, str], httpx.Response]:
