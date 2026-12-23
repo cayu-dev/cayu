@@ -1579,6 +1579,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "WorkspaceFixtureSpec": ("cayu.evals.workspace_fixtures", "WorkspaceFixtureSpec"),
     "WorkspaceStructuralEvidenceV1": ("cayu.evals.evidence", "WorkspaceStructuralEvidenceV1"),
     "add_eval_case": ("cayu.evals.suite_authoring", "add_eval_case"),
+    "agent_run_eval_target": ("cayu.evals.agent_run_target", "agent_run_eval_target"),
     "assertion_spec_revision": ("cayu.evals.corpus", "assertion_spec_revision"),
     "authored_suite_launch_settings": (
         "cayu.evals.suite_execution",
@@ -2790,6 +2791,7 @@ PUBLIC_NAMES = [
     "WorkspaceFixtureSpec",
     "WorkspaceStructuralEvidenceV1",
     "add_eval_case",
+    "agent_run_eval_target",
     "assertion_spec_revision",
     "authored_suite_launch_settings",
     "browser_acceptance_report_from_json",

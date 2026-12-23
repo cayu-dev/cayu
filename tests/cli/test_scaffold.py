@@ -520,8 +520,9 @@ def test_cayu_new_coding_emits_explicit_composition_and_clean_git_baseline(
     manifest = app.describe()
     assert {agent.name for agent in manifest.agents} == {"coder", "coder-reviewer"}
     registered_primary = app._agents["coder"]
-    assert registered_primary.tools["subagent"].tool.spec.execution_profile_identity is None
-    assert registered_primary.tools["subagent_result"].tool.spec.execution_profile_identity is None
+    assert registered_primary.tools["subagent"].tool.spec.execution_profile_identity is not None
+    result_tool = registered_primary.tools["subagent_result"].tool
+    assert result_tool.spec.execution_profile_identity is not None
     primary = next(agent for agent in manifest.agents if agent.name == "coder")
     assert {tool.name for tool in primary.tools} >= {
         "list_files",
@@ -3716,6 +3717,40 @@ def test_presets_with_evals_declare_valid_compass_objectives(tmp_path: Path, pre
     assert list(declaration.config.host_scorers) == ["evals.agent:build_eval"]
     assert list(declaration.config.held_out) == ["evals.agent:build_eval"]
     assert "cayu guide improvable-agents" in files["AGENTS.md"]
+
+
+@pytest.mark.parametrize("preset", ["agent", "service", "coding", "b2b"])
+def test_generated_eval_runs_its_agent_in_a_workflow(preset: str, tmp_path: Path) -> None:
+    """A host scorer decides a case only when a workflow ran it."""
+    from cayu.cli.scaffold import project_files
+
+    for relative, content in project_files("workflow-agent", preset=preset).items():
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).write_text(content, encoding="utf-8")
+    # The coding preset works in a Git repository.
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    program = (
+        "import asyncio\n"
+        "from cayu.evals import run_workflow_eval_suite\n"
+        "from evals.agent import build_eval\n"
+        "plan = build_eval()\n"
+        "run = asyncio.run(run_workflow_eval_suite(plan.workflow_target, plan.suite))\n"
+        "print([(case.case_id, case.status.value) for case in run.cases])\n"
+    )
+    environment = {**os.environ, "CAYU_MEMORY_EVIDENCE_KEY": "k" * 32, "PYTHONPATH": str(tmp_path)}
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == str(
+        [("returns-output", "passed"), ("returns-output-reworded", "passed")]
+    )
 
 
 @pytest.mark.parametrize("preset", ["agent", "service", "coding", "b2b"])

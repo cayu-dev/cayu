@@ -2686,6 +2686,23 @@ workflow_target = WorkflowEvalTarget(
 eval_plan = EvalPlan(workflow_target=workflow_target)
 ```
 
+`close` brings a trial's work to rest, and the runner reads the application again
+afterwards to check that nothing changed. To shut down an application built for one
+trial, pass `release`: it runs after that last read, however the trial ended.
+
+When each case is one request to one agent, `agent_run_eval_target` builds this target
+from a function that returns a new application, so there is no workflow to write:
+
+```python
+from cayu.evals import EvalPlan, agent_run_eval_target
+
+target = agent_run_eval_target(build_trial_app, key="agent-output", agent_name="assistant")
+eval_plan = EvalPlan(workflow_target=target, suite=suite)
+```
+
+The agent's final text is the output the assertions read. A run that fails or stops for a
+person fails the trial's workflow. Projects from `cayu new` use it for their own eval.
+
 The factory is invoked exactly once per concrete case trial. Its input contains
 only bounded case messages, public run/suite/case/trial identities, the
 recovery-stable workflow run ID and idempotency key, and the target's bounded

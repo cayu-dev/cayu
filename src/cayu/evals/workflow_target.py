@@ -426,11 +426,17 @@ class WorkflowEvalOutputEvidenceV1(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class WorkflowEvalExecution:
-    """The exact application/workflow pair and optional quiescence callback for one trial."""
+    """The exact application/workflow pair and optional callbacks for one trial.
+
+    ``close`` brings the trial's work to rest; the runner then reads the application
+    again to check nothing changed. ``release`` runs after that last read, however the
+    trial ended, and is where an application built for the trial shuts down.
+    """
 
     app: CayuApp
     workflow: WorkflowBase
     close: Callable[[], Awaitable[None]] | None = None
+    release: Callable[[], Awaitable[None]] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.app, CayuApp):
@@ -441,6 +447,8 @@ class WorkflowEvalExecution:
             raise ValueError("WorkflowEvalExecution workflow must belong to its declared app.")
         if self.close is not None and not callable(self.close):
             raise TypeError("WorkflowEvalExecution close must be callable or None.")
+        if self.release is not None and not callable(self.release):
+            raise TypeError("WorkflowEvalExecution release must be callable or None.")
 
 
 WorkflowEvalFactory: TypeAlias = Callable[

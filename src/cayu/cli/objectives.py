@@ -272,6 +272,11 @@ def _report(
             f"- {item['metric_id']} {item['code']}: {item['message']}\n" for item in checks
         )
     report += _readiness_text(readiness)
+    if declaration.config.host_scorers:
+        report += (
+            "A host scorer decides cases only when the eval's plan has a workflow_target. This "
+            f"command runs no project code, so it did not check that; see {_GUIDE}.\n"
+        )
     if declaration.objectives.mandatory_controls:
         report += (
             "Mandatory controls are declared here, not checked against the application's tool "

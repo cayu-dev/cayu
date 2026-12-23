@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import logging
 import math
 import re
 import traceback
@@ -297,6 +298,8 @@ _ENVIRONMENT_FAILURE_EVENT_TYPES = frozenset(
     }
 )
 _EXECUTION_LIMITS = frozenset(get_args(EvalExecutionLimit))
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from cayu.evals.corpus import EvalCorpusDocument
@@ -2420,6 +2423,18 @@ _WORKFLOW_FAILURE_DIAGNOSTICS = {
 }
 
 
+async def _release_workflow_trial(
+    release: Callable[[], Awaitable[None]], timeout_seconds: float
+) -> None:
+    """Let go of what a trial's factory built. The trial is decided, so a failure is logged."""
+
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            await release()
+    except Exception:
+        logger.warning("Releasing a workflow trial's application failed.", exc_info=True)
+
+
 async def _run_workflow_case_once_with_public_projection(
     target: WorkflowEvalTarget,
     case: EvalCase,
@@ -2438,6 +2453,7 @@ async def _run_workflow_case_once_with_public_projection(
     workflow_instance_tracker: _WorkflowInstanceTracker,
     workflow_execution_profile_fingerprint: str,
     pricing: _ValidatedPricingSnapshot | None,
+    trial_scope: AsyncExitStack,
 ) -> tuple[EvalTrialResult, _EvalTrialPublicData | None]:
     """Execute one workflow trial and bind output to durable current-attempt evidence."""
 
@@ -2569,6 +2585,10 @@ async def _run_workflow_case_once_with_public_projection(
                     "Workflow target factory returned an invalid execution.",
                 )
             execution = built
+            if execution.release is not None:
+                trial_scope.push_async_callback(
+                    _release_workflow_trial, execution.release, target.close_timeout_seconds
+                )
             workflow_instance_tracker.observe(execution)
             runtime_app = execution.app
             # Shared providers were reserved before the factory ran. Other
@@ -3282,24 +3302,27 @@ async def _run_case_once_with_public_projection(
             raise ValueError("Workflow eval execution requires an instance tracker.")
         if workflow_execution_profile_fingerprint is None:
             raise ValueError("Workflow eval execution requires an execution-profile identity.")
-        return await _run_workflow_case_once_with_public_projection(
-            workflow_target,
-            case,
-            trial_number=trial_number,
-            suite_id=suite_id,
-            run_id=run_id,
-            retain_trajectory=retain_trajectory,
-            retain_final_output=retain_final_output,
-            timeout_seconds=timeout_seconds,
-            public_output_preview_bytes=public_output_preview_bytes,
-            memory_attribution_bounds=memory_attribution_bounds,
-            memory_attribution_source_limit=memory_attribution_source_limit,
-            memory_attribution_max_bytes=memory_attribution_max_bytes,
-            memory_attribution_read_lifecycle=memory_attribution_read_lifecycle,
-            workflow_instance_tracker=workflow_instance_tracker,
-            workflow_execution_profile_fingerprint=(workflow_execution_profile_fingerprint),
-            pricing=pricing,
-        )
+        # What a trial's factory built is released once its evidence has been read.
+        async with AsyncExitStack() as trial_scope:
+            return await _run_workflow_case_once_with_public_projection(
+                workflow_target,
+                case,
+                trial_number=trial_number,
+                suite_id=suite_id,
+                run_id=run_id,
+                retain_trajectory=retain_trajectory,
+                retain_final_output=retain_final_output,
+                timeout_seconds=timeout_seconds,
+                public_output_preview_bytes=public_output_preview_bytes,
+                memory_attribution_bounds=memory_attribution_bounds,
+                memory_attribution_source_limit=memory_attribution_source_limit,
+                memory_attribution_max_bytes=memory_attribution_max_bytes,
+                memory_attribution_read_lifecycle=memory_attribution_read_lifecycle,
+                workflow_instance_tracker=workflow_instance_tracker,
+                workflow_execution_profile_fingerprint=(workflow_execution_profile_fingerprint),
+                pricing=pricing,
+                trial_scope=trial_scope,
+            )
     # A trial's workspace checkout lives until its evidence and assertions have read it.
     async with AsyncExitStack() as workspace_scope:
         return await _run_session_case_once(

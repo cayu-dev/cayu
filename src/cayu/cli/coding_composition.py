@@ -382,11 +382,11 @@ def _subagent_tool_identity(
     reviewer_agent: AgentSpec,
     reviewer_identity: ExecutionProfileBehaviorIdentity | None,
     *,
-    generated_session_store: bool,
+    known_session_store: bool,
 ) -> ExecutionProfileBehaviorIdentity | None:
     """Bind delegation settings to the reviewer behavior declaration."""
 
-    if reviewer_identity is None or not generated_session_store:
+    if reviewer_identity is None or not known_session_store:
         return None
     material = "\0".join(
         (
@@ -410,11 +410,11 @@ def _subagent_tool_identity(
 
 
 def _subagent_result_tool_identity(
-    *, generated_session_store: bool
+    *, known_session_store: bool
 ) -> ExecutionProfileBehaviorIdentity | None:
-    """Recovery identity for subagent results; needs the generated session store."""
+    """Recovery identity for subagent results; needs a session store of a known class."""
 
-    return _SUBAGENT_RESULT_TOOL_IDENTITY if generated_session_store else None
+    return _SUBAGENT_RESULT_TOOL_IDENTITY if known_session_store else None
 
 
 def _build_artifact_store() -> LocalArtifactStore:
@@ -1366,7 +1366,7 @@ def build_coding_app(
             scope=selected_scope,
             generated_stores=(
                 artifact_store is None
-                and (not _KNOWLEDGE_ENABLED or stores.generated_knowledge_store)
+                and (not _KNOWLEDGE_ENABLED or stores.known_knowledge_store)
             ),
             store_profile=stores.store_profile,
         )
@@ -1447,7 +1447,7 @@ def build_coding_app(
                         execution_profile_identity=_subagent_tool_identity(
                             reviewer_agent,
                             reviewer_execution_profile_identity,
-                            generated_session_store=stores.generated_session_store,
+                            known_session_store=stores.known_session_store,
                         ),
                     ),
                     SubagentResultTool(
@@ -1455,7 +1455,7 @@ def build_coding_app(
                         background_registry=background_registry,
                         default_timeout_s=30,
                         execution_profile_identity=_subagent_result_tool_identity(
-                            generated_session_store=stores.generated_session_store,
+                            known_session_store=stores.known_session_store,
                         ),
                     ),
                 )
@@ -1826,12 +1826,13 @@ from pathlib import Path
 
 from cayu.storage import (
     ApplicationStores,
+    InMemoryKnowledgeStore,
     KnowledgeAccessScope,
     KnowledgeStore,
     configured_database_url,
     open_application_stores,
 )
-from cayu.sessions import SessionStore
+from cayu.sessions import InMemorySessionStore, SessionStore
 from cayu.tasks import TaskStore
 
 from configuration.settings import configured_public_authority_alias_codec
@@ -1842,9 +1843,15 @@ class CodingStores:
     session_store: SessionStore
     task_store: TaskStore | None
     knowledge_store: KnowledgeStore | None
-    generated_session_store: bool
-    generated_knowledge_store: bool
-    # "sqlite" or "postgres" for generated stores; "injected" otherwise.
+    # Whether each store is one this module opened or Cayu's own in-memory one, so the
+    # identities that depend on it can be declared. An injected store of any other class
+    # may behave differently. An in-memory knowledge store counts only beside an in-memory
+    # session store: durable sessions outlive it, and one could resume over a replacement
+    # with another scope.
+    known_session_store: bool
+    known_knowledge_store: bool
+    # "sqlite" or "postgres" when this module opened the knowledge store or there is none;
+    # "injected" otherwise.
     store_profile: str
     # Stores built here and their shared connection pool; close() releases them.
     configured: ApplicationStores | None
@@ -1893,9 +1900,21 @@ def build_coding_stores(
             if build_knowledge and configured is not None
             else knowledge_store
         ),
-        generated_session_store=session_store is None,
-        generated_knowledge_store=build_knowledge,
-        store_profile="injected" if configured is None else configured.backend.value,
+        known_session_store=(
+            session_store is None or type(session_store) is InMemorySessionStore
+        ),
+        known_knowledge_store=(
+            build_knowledge
+            or (
+                type(session_store) is InMemorySessionStore
+                and type(knowledge_store) is InMemoryKnowledgeStore
+            )
+        ),
+        store_profile=(
+            "injected"
+            if configured is None or knowledge_store is not None
+            else configured.backend.value
+        ),
         configured=configured,
     )
 '''
@@ -4177,7 +4196,7 @@ def build_coding_composition(
             scope=selected_scope,
             generated_stores=(
                 artifact_store is None
-                and (not _KNOWLEDGE_ENABLED or stores.generated_knowledge_store)
+                and (not _KNOWLEDGE_ENABLED or stores.known_knowledge_store)
             ),
             store_profile=stores.store_profile,
         )
@@ -4288,7 +4307,7 @@ def build_coding_composition(
                         execution_profile_identity=_subagent_tool_identity(
                             reviewer_agent,
                             reviewer_execution_profile_identity,
-                            generated_session_store=stores.generated_session_store,
+                            known_session_store=stores.known_session_store,
                         ),
                     ),
                     SubagentResultTool(
@@ -4296,7 +4315,7 @@ def build_coding_composition(
                         background_registry=background_registry,
                         default_timeout_s=30,
                         execution_profile_identity=_subagent_result_tool_identity(
-                            generated_session_store=stores.generated_session_store,
+                            known_session_store=stores.known_session_store,
                         ),
                     ),
                 )
@@ -6992,7 +7011,7 @@ def test_coding_execution_identities_fail_closed_and_bind_reviewer_version(
             behavior_version="1",
             implementation_version="1",
         ),
-        generated_session_store=True,
+        known_session_store=True,
     )
     second = composition._subagent_tool_identity(
         reviewer,
@@ -7001,7 +7020,7 @@ def test_coding_execution_identities_fail_closed_and_bind_reviewer_version(
             behavior_version="2",
             implementation_version="1",
         ),
-        generated_session_store=True,
+        known_session_store=True,
     )
     assert first is not None
     assert second is not None
@@ -7010,7 +7029,7 @@ def test_coding_execution_identities_fail_closed_and_bind_reviewer_version(
         composition._subagent_tool_identity(
             reviewer,
             None,
-            generated_session_store=True,
+            known_session_store=True,
         )
         is None
     )
@@ -7022,13 +7041,45 @@ def test_coding_execution_identities_fail_closed_and_bind_reviewer_version(
                 behavior_version="1",
                 implementation_version="1",
             ),
-            generated_session_store=False,
+            known_session_store=False,
         )
         is None
     )
     primary = app._agents["__AGENT_NAME__"]
-    assert primary.tools["subagent"].tool.spec.execution_profile_identity is None
-    assert primary.tools["subagent_result"].tool.spec.execution_profile_identity is None
+    # Two apps over in-memory stores, such as an eval's trials, share the subagent
+    # tools' identities. A store of another class gives them none.
+    assert primary.tools["subagent"].tool.spec.execution_profile_identity is not None
+    assert primary.tools["subagent_result"].tool.spec.execution_profile_identity is not None
+
+    class CustomSessionStore(InMemorySessionStore):
+        pass
+
+    custom = build_app(
+        provider=_CompositionProvider(),
+        session_store=CustomSessionStore(),
+        task_store=InMemoryTaskStore(),
+        workspace_root=workspace,
+        artifact_store=LocalArtifactStore(tmp_path / "custom-artifacts"),
+        knowledge_store=InMemoryKnowledgeStore(access_scope=scope),
+    )._agents["__AGENT_NAME__"]
+    assert custom.tools["subagent"].tool.spec.execution_profile_identity is None
+    assert custom.tools["subagent_result"].tool.spec.execution_profile_identity is None
+
+    # Durable sessions outlive an in-memory knowledge store, so over one the
+    # environment declares no identity that a session could resume on.
+    from configuration.coding_storage import build_coding_stores
+
+    for session_store, known in ((None, False), (InMemorySessionStore(), True)):
+        stores = build_coding_stores(
+            tmp_path / "known-stores",
+            scope,
+            session_store=session_store,
+            task_store=InMemoryTaskStore(),
+            knowledge_store=InMemoryKnowledgeStore(access_scope=scope),
+        )
+        assert stores.known_knowledge_store is known
+        if stores.configured is not None:
+            asyncio.run(stores.configured.close())
 
 
 def test_coding_dependency_diagnostics_do_not_publish_command_output(

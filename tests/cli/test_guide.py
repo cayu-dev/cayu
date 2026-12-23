@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
 import os
@@ -191,8 +192,20 @@ def test_improvable_agents_guide_examples_match_what_cayu_new_writes(capsys) -> 
     assert "cayu cloud compound readiness --application my-agent" in guide
     for code in ("no_host_scorer", "no_held_out_split", "held_out_split_missing"):
         assert f"`{code}`" in guide
-    [scorer] = re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
+    plan, scorer = re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
     compile(scorer, "improvable-agents", "exec")
+    # The eval's plan runs its agent in a workflow, as the generated one does.
+    generated_eval = project_files("my-agent")["evals/agent.py"]
+    for call in ("agent_run_eval_target", "EvalPlan"):
+        [shown], [written] = (
+            [
+                ast.unparse(node)
+                for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.Call) and ast.unparse(node.func) == call
+            ]
+            for source in (plan, generated_eval)
+        )
+        assert shown == written
     split, declaration = re.findall(r"```toml\n(.*?)```", guide, re.DOTALL)
     config = ProjectImprovementConfigV1.model_validate(
         tomllib.loads(declaration)["tool"]["cayu"]["improvement"]

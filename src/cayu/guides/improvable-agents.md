@@ -11,7 +11,8 @@ Agent; missions need all four items.
 1. **Objectives**: `cayu-objectives.toml`, named by `objectives` in
    `[tool.cayu.improvement]` (`cayu guide evals-production#objectives-for-compass`).
 2. **An eval target**: `eval_targets` names the eval a change is scored on, in
-   the `module:attribute` form of `[tool.cayu].eval_target`.
+   the `module:attribute` form of `[tool.cayu].eval_target`. Its plan must run a
+   workflow (see "Run the agent in a workflow" below).
 3. **A host scorer** for each eval target: a `[tool.cayu.improvement.host_scorers]`
    entry whose checks decide every case outside the agent's process.
 4. **A held-out split** for each eval target: a `[tool.cayu.improvement.held_out]`
@@ -53,6 +54,31 @@ asks the owner four questions and writes down the answers:
 
 Never invent objectives to get past a check: leave the file out and say what
 the owner has to decide. Improvement loops only read the file and never edit it.
+
+## Run the agent in a workflow
+
+The evaluator decides a case in its own process only when the eval's plan has a
+`workflow_target`: the workflow's record says whether the agent finished, apart from
+how the case's checks went. A mission refuses a plan made with `EvalPlan(app=...)`
+when it starts. `cayu objectives validate` runs none of the project's code, so it can
+only remind you of this. When each case is one request to one agent,
+`agent_run_eval_target` makes the target:
+
+```python
+# evals/agent.py
+from cayu.evals import EvalPlan, agent_run_eval_target
+
+
+def build_eval():
+    target = agent_run_eval_target(build_trial_app, key="agent-output", agent_name="my-agent")
+    return EvalPlan(workflow_target=target, suite=suite)
+```
+
+`build_trial_app` returns a new application for each trial, with stores of its own.
+The parts it builds each time need stable identities (`execution_profile_identity`), or
+the trial is refused because its application doesn't match the target's. An agent whose
+answer waits for a person's approval needs a workflow of its own that settles it: see
+`WorkflowEvalTarget` in the evals documentation.
 
 ## Write a host scorer
 

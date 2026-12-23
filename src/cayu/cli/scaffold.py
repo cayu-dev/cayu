@@ -719,10 +719,11 @@ _EVAL_PY = """from cayu.evals import (
     EvalSuite,
     ScriptedModelProvider,
     SessionCompleted,
+    agent_run_eval_target,
 )
 from cayu.sessions import InMemorySessionStore
 from cayu.tasks import InMemoryTaskStore
-from cayu import Message, RunRequest
+from cayu import CayuApp, Message, RunRequest
 from cayu.providers import ModelStreamEvent
 from cayu.runtime import ExecutionProfileBehaviorIdentity
 
@@ -760,13 +761,16 @@ class ScriptedReply(ScriptedModelProvider):
         )
 
 
-def build_eval() -> EvalPlan:
-    provider = ScriptedReply()
-    app = build_app(
-        provider=provider,
+def build_trial_app() -> CayuApp:
+    # Each trial runs in an application of its own, so no case sees another's data.
+    return build_app(
+        provider=ScriptedReply(),
         session_store=InMemorySessionStore(),
         task_store=InMemoryTaskStore(),
     )
+
+
+def build_eval() -> EvalPlan:
     suite = EvalSuite(
         id="agent-output",
         cases=[
@@ -783,7 +787,12 @@ def build_eval() -> EvalPlan:
             for case_id, text in REQUESTS.items()
         ],
     )
-    return EvalPlan(app=app, suite=suite)
+    # Cayu Cloud's evaluator decides a case itself only when a workflow runs it; this one
+    # runs the agent once per trial.
+    target = agent_run_eval_target(
+        build_trial_app, key="agent-output", agent_name="__AGENT_NAME__"
+    )
+    return EvalPlan(workflow_target=target, suite=suite)
 """
 
 _PYPROJECT = """[project]
