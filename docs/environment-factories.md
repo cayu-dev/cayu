@@ -1069,6 +1069,48 @@ same `Dockerfile.coding`. Until the install builds that image for the Agent,
 a catalog image without the project's dependencies fails
 admission with a code naming what is missing.
 
+### Hold a brokered sandbox yourself
+
+`open_brokered_sandbox` gives code outside a session one sandbox of its own: it creates
+the sandbox, waits until it is ready, keeps its lease, and destroys it when the block
+ends, also when the wait fails or the block raises. A sandbox over a limit is refused
+with the client's own errors, unless `queue_seconds` lets it wait.
+
+To let runs work in it, register an environment over its runner and remove it after the
+last run. Every run that names it shares the sandbox and its files, and none of them
+closes it.
+
+```python
+from cayu import Message, RunRequest, run_to_completion
+from cayu.environments import Environment, EnvironmentSpec
+from cayu.sandbox_broker import SandboxBrokerClient, open_brokered_sandbox
+from cayu.workspaces import RunnerWorkspace
+
+
+async def review(app, name: str) -> None:
+    async with (
+        SandboxBrokerClient.from_env() as client,
+        open_brokered_sandbox(client, egress_mode="none") as runner,
+    ):
+        app.register_environment(
+            Environment(EnvironmentSpec(name=name), workspace=RunnerWorkspace(runner), runner=runner)
+        )
+        for question in ("What does it do?", "What is missing?"):
+            request = RunRequest(
+                agent_name="reviewer",
+                environment_name=name,
+                messages=[Message.text("user", question)],
+            )
+            outcome = await run_to_completion(app, request)
+            if outcome.status == "interrupted":  # for example, it waits for an approval
+                await app.close_session(outcome.session_id, reason="The sandbox goes away.")
+        await app.unregister_environment(name)
+```
+
+`name` is one no other environment of the application has. `unregister_environment`
+refuses while a session could still run in it, and the sandbox ends with the block, so
+the example closes a session that stopped before its end.
+
 ### Choosing a coding backend
 
 `cayu.environments.coding_backends` picks where one toolchain profile runs,

@@ -4116,6 +4116,12 @@
           "StructuredOutputResult",
           "run_to_completion"
         ],
+        "cayu.sessions.outside_content": [
+          "OutsideContent",
+          "OutsideContentDelivery",
+          "deliver_outside_content",
+          "takes_outside_content"
+        ],
         "cayu.sessions.pending_action_contracts": [
           "DelegatedActionReference",
           "PendingActionIssue",
@@ -4290,6 +4296,7 @@
         "MAX_SESSION_ID_BYTES",
         "MAX_SESSION_LIST_CURSOR_BYTES",
         "MIN_SUPPORTED_CHECKPOINT_SCHEMA_VERSION",
+        "OUTSIDE_CONTENT_NOTICE",
         "RECOVERY_CLEANUP_MAX_TIMEOUT_SECONDS",
         "RECOVERY_PLAN_MAX_CONCURRENCY",
         "RECOVERY_PLAN_MAX_INSPECTIONS",
@@ -7131,6 +7138,9 @@
         ],
         "cayu.sandbox_broker.coding": [
           "BrokeredSandboxCodingEnvironmentFactory"
+        ],
+        "cayu.sandbox_broker.held": [
+          "open_brokered_sandbox"
         ],
         "cayu.sandbox_broker.runner": [
           "BrokeredSandboxWorkspace"

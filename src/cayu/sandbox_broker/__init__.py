@@ -10,6 +10,7 @@ The parts compose but each works alone:
   staged copies.
 - ``report_sandbox_queue_position`` reports a queued create's place in Cloud's queue as
   environment lifecycle progress.
+- ``open_brokered_sandbox`` holds one sandbox for a block of code, outside any session.
 - ``BrokeredSandboxCodingEnvironmentFactory`` assembles them into per-session coding sandboxes.
 
 See "Coding in a sandbox brokered by Cayu Cloud" in ``docs/environment-factories.md``.
@@ -73,6 +74,7 @@ from cayu.sandbox_broker.coding import (
     BrokeredSandboxPool,
     BrokeredSandboxReuse,
 )
+from cayu.sandbox_broker.held import open_brokered_sandbox
 from cayu.sandbox_broker.lease import SandboxLeaseKeeper
 from cayu.sandbox_broker.queue import report_sandbox_queue_position
 from cayu.sandbox_broker.runner import (
@@ -137,6 +139,7 @@ __all__ = [
     "SandboxStagedCopies",
     "SandboxStdinWrite",
     "SandboxStdoutChunk",
+    "open_brokered_sandbox",
     "report_sandbox_queue_position",
     "sandbox_capability_claims",
     "validate_egress_hosts",

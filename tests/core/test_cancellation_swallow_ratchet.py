@@ -257,13 +257,6 @@ ALLOWED: dict[str, dict[str, int]] = {
         # task. Candidates for cancel_and_join.
         "StdioMcpSession._cancel_background_task": 1,
     },
-    "sandbox_broker/lease.py": {
-        # Stopping a task it owns, where a caller cancellation arriving during the
-        # wait is absorbed too: a close, stop or lifespan exit while the component
-        # shuts down, a start that was cancelled, or a finished process's control
-        # task. Candidates for cancel_and_join.
-        "SandboxLeaseKeeper.stop": 1,
-    },
     "server/__init__.py": {
         # Stopping a task it owns, where a caller cancellation arriving during the
         # wait is absorbed too: a close, stop or lifespan exit while the component

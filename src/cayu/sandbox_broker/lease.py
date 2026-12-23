@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
+from cayu._task_wait import cancel_and_join
 from cayu.sandbox_broker.client import (
     SandboxBrokerClient,
     SandboxBrokerRefusedError,
@@ -99,10 +99,15 @@ class SandboxLeaseKeeper:
 
     async def stop(self) -> None:
         task, self._task = self._task, None
-        if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        try:
+            if task is not None and not task.done():
+                failure = await cancel_and_join(task)
+                if failure is not None:
+                    raise failure
+        finally:
+            await self._settle_pool_deliveries()
+
+    async def _settle_pool_deliveries(self) -> None:
         # Stopping renewal ends the allocation, including after a failed checkout.
         # The broker refuses a report once the sandbox is no longer ready, so disposal
         # waits for the pending ones, but never past the last report's own deadline.
