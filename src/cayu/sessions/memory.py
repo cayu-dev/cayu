@@ -3187,6 +3187,31 @@ class InMemorySessionStore(
             paired_writes.require_owed_outcome_kept(
                 session.status, to_status, self._checkpoints.get(session_id)
             )
+            from cayu.sessions._standing_admission import current_standing_admission
+
+            standing = current_standing_admission()
+            if standing is not None:
+                pending = (
+                    any(
+                        (session_id, mode) in self._pending_session_messages
+                        for mode in SessionMessageDeliveryMode
+                    )
+                    or MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY
+                    in self._session_operation_records.get(session_id, {})
+                )
+                cursor = len(self._transcripts.get(session_id, []))
+                checkpoint = self._checkpoints.get(session_id)
+                standing.require_locked(
+                    self,
+                    session,
+                    checkpoint,
+                    pending=pending,
+                    cursor=cursor,
+                    admission=admission,
+                    decision=prepared_execution_profile_decision,
+                    ceiling=prepared_tool_capability_ceiling,
+                )
+                expected_latest_interaction_event_id = standing.grant.previous.completion_event_id
             if expected_latest_interaction_event_id is not None:
                 latest_interactions = self._latest_interaction_event_records_by_sequence.get(
                     session_id,
@@ -3290,14 +3315,19 @@ class InMemorySessionStore(
                     runtime_name=prepared_adopted_runtime_identity.runtime_name,
                     runtime_version=prepared_adopted_runtime_identity.runtime_version,
                 )
-            transition_metadata = (
-                session_profile_rules._session_metadata_after_tool_capability_ceiling_admission(
-                    session,
-                    prepared_tool_capability_ceiling,
-                    transition_metadata=transition_metadata,
-                    require_existing_ceiling=prepared_execution_profile is not None,
+            if standing is not None and standing.grant.additions:
+                transition_metadata = standing.metadata(
+                    transition_metadata, prepared_tool_capability_ceiling
                 )
-            )
+            else:
+                transition_metadata = (
+                    session_profile_rules._session_metadata_after_tool_capability_ceiling_admission(
+                        session,
+                        prepared_tool_capability_ceiling,
+                        transition_metadata=transition_metadata,
+                        require_existing_ceiling=prepared_execution_profile is not None,
+                    )
+                )
             transition_metadata = (
                 deadline_replacement.session_metadata_after_execution_deadline_admission(
                     session,

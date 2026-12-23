@@ -68,7 +68,9 @@ if TYPE_CHECKING:
     from cayu._resource_access_binding import ResourceExecutionBinding
     from cayu.applications import CayuApp
     from cayu.collaboration.access import CollaborationAccessContext
+    from cayu.execution_profiles import ExecutionProfileAdoptionIntent
     from cayu.resource_access import ResourceAccessPolicy
+    from cayu.runtime._standing_adoption import _StandingDeployment
 
 
 class _SettledDeliveryConflict(ValueError):
@@ -134,6 +136,7 @@ class _SettledDeliveryPreparation:
     profile_sha256: str
     interaction_id: str
     attempt_nonce: str
+    adoption_request_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
         _validate_target(self.session_id, self.session_instance_id, self.expected_run_epoch)
@@ -143,6 +146,8 @@ class _SettledDeliveryPreparation:
         require_durable_clean_nonblank(self.attempt_nonce, "attempt_nonce")
         _require_sha256(self.command_sha256, "command_sha256")
         _require_sha256(self.profile_sha256, "profile_sha256")
+        if self.adoption_request_fingerprint is not None:
+            _require_sha256(self.adoption_request_fingerprint, "adoption_request_fingerprint")
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +206,10 @@ class _SettledDeliveryProbeResult:
 
 
 class _SettledDeliveryOwner(Protocol):
+    async def lookup_delivery(self, pin: _SettledDeliveryPin) -> _SettledDeliveryElection | None:
+        """Read this scoped event without reserving it. Reject any conflicting pin."""
+        ...
+
     async def elect_delivery(self, pin: _SettledDeliveryPin) -> _SettledDeliveryElection: ...
 
     async def acknowledge_preparation(
@@ -229,6 +238,7 @@ class _SettledDeliveryHandoff:
     caller_policy: ResourceAccessPolicy | None = field(repr=False)
     session_binding: ResourceExecutionBinding | None
     interaction_started_at: datetime
+    deployment: _StandingDeployment | None = None
     interaction_id: str = field(default_factory=lambda: str(uuid4()))
     interaction_started_event_id: str = field(default_factory=lambda: str(uuid4()))
     run_operation_id: str = field(default_factory=lambda: str(uuid4()))
@@ -264,6 +274,9 @@ class _SettledDeliveryHandoff:
             )
         ):
             raise _SettledDeliveryConflict("Prepared admission drifted from pinned target/intent.")
+        adoption_request_fingerprint = None
+        if self.deployment is not None:
+            adoption_request_fingerprint = self.deployment.require_decision(command)
         prep = _SettledDeliveryPreparation(
             session_id=command.session_id,
             session_instance_id=command.expected_session_instance_id,
@@ -274,6 +287,7 @@ class _SettledDeliveryHandoff:
             profile_sha256=target.profile.fingerprint,
             interaction_id=self.interaction_id,
             attempt_nonce=nonce,
+            adoption_request_fingerprint=adoption_request_fingerprint,
         )
         cancel_before_ack = current_cancellation_requests()
         try:
@@ -293,11 +307,41 @@ class _SettledDeliveryHandoff:
         rechecked = await _load_authorized_no_write_snapshot(
             self.app, pin=self.pin, context=self.context, resume=self
         )
-        _, rechecked_checkpoint, _ = _require_completed_predecessor(rechecked, self.pin)
+        rechecked_session, rechecked_checkpoint, _ = _require_completed_predecessor(
+            rechecked, self.pin
+        )
         if invocation_checkpoint_state_sha256(rechecked_checkpoint) != (
             command.expected_checkpoint_sha256
         ):
             raise SessionRunFenced("Session checkpoint changed during preparation acknowledgement.")
+        if self.deployment is not None:
+            latest = await self.deployment.require_ready(
+                self.app,
+                self.pin,
+                self.context,
+                rechecked_session,
+                rechecked_checkpoint,
+                resume=self,
+            )
+            self.deployment.require_decision(command)
+            current_execution_deadline().require_admission("resume")
+            await require_dispatch(require_inspection=True)
+            # The stream dispatches under the app policy. A narrower caller
+            # must still authorize the same session after that final await.
+            if self.caller_binding is not None:
+                if self.caller_policy is not self.app.resource_access_policy:
+                    bounds = await effective_bounds(self.caller_binding, self.caller_policy)
+                    bounds.require_action(latest, "inspect_state")
+                    bounds.require_action(latest, "execute")
+                if (
+                    current_binding() != self.caller_binding
+                    or self.caller_binding != self.session_binding
+                ):
+                    raise ResourceAccessDenied()
+            if current_cancellation_requests():
+                raise asyncio.CancelledError()
+            current_execution_deadline().require_admission("resume")
+            self.deployment.require_current()
         if invocation_admission_command_sha256(command) != prep.command_sha256:
             raise _SettledDeliveryConflict(
                 "Prepared admission command changed after acknowledgement."
@@ -392,6 +436,7 @@ async def _probe_settled_delivery_tracked(
     pin: _SettledDeliveryPin,
     preparation: _SettledDeliveryPreparation | None,
     context: CollaborationAccessContext | None = None,
+    deployment: _StandingDeployment | None = None,
 ) -> _SettledDeliveryProbeResult:
     if preparation is not None and (
         type(preparation) is not _SettledDeliveryPreparation
@@ -455,6 +500,15 @@ async def _probe_settled_delivery_tracked(
             return None
         return r_session, r_checkpoint
 
+    if deployment is not None:
+        if preparation.adoption_request_fingerprint is None:
+            raise PermissionError("Standing admission lacks the approved request fingerprint.")
+        await deployment.require_observed_decision(
+            matched, adoption_request_fingerprint=preparation.adoption_request_fingerprint
+        )
+        if await recheck() is None:
+            raise SessionRunFenced("Standing admission changed while verifying its decision.")
+
     completion = await _probe_original_interaction_completion(
         app,
         session=session,
@@ -485,6 +539,68 @@ async def _probe_settled_delivery(
     )
 
 
+def _settled_request(
+    pin: _SettledDeliveryPin, intent: ExecutionProfileAdoptionIntent | None
+) -> ResumeRequest:
+    return ResumeRequest(
+        profile_adoption=intent,
+        session_id=pin.session_id,
+        messages=[Message.text("user", pin.text)],
+        expected_session_instance_id=pin.session_instance_id,
+        expected_run_epoch=pin.expected_run_epoch,
+    )
+
+
+async def _lookup_advanced_deployment(
+    app: CayuApp,
+    owner: _SettledDeliveryOwner,
+    pin: _SettledDeliveryPin,
+    context: CollaborationAccessContext | None,
+    deployment: _StandingDeployment,
+) -> _SettledDeliveryElection:
+    # A different event could have advanced the epoch. Never reserve this one here.
+    latest = await _load_authorized_no_write_snapshot(app, pin=pin, context=context)
+    deployment.require_current()
+    if (
+        latest is None
+        or latest[0].id != pin.session_id
+        or latest[0].instance_id != pin.session_instance_id
+        or latest[0].run_epoch <= pin.expected_run_epoch
+    ):
+        raise SessionRunFenced("Standing predecessor movement could not be confirmed.")
+    saved = await owner.lookup_delivery(pin)
+    deployment.require_current()
+    if type(saved) is not _SettledDeliveryElection or saved.elected:
+        raise SessionRunFenced("No saved standing delivery for the advanced predecessor.")
+    return saved
+
+
+async def _observe_settled_delivery(
+    app: CayuApp,
+    pin: _SettledDeliveryPin,
+    context: CollaborationAccessContext | None,
+    deployment: _StandingDeployment | None,
+    election: _SettledDeliveryElection,
+) -> _SettledDeliveryProbeResult:
+    if election.elected:
+        raise _SettledDeliveryUncertain("A fresh election cannot be observed as a duplicate.")
+    if deployment is not None:
+        deployment.require_current()
+        if (
+            election.preparation is not None
+            and election.preparation.profile_sha256 != deployment.target_profile
+        ):
+            raise _SettledDeliveryConflict(
+                "Stored preparation differs from the approved deployment."
+            )
+    result = await _probe_settled_delivery_tracked(
+        app, pin=pin, preparation=election.preparation, context=context, deployment=deployment
+    )
+    if deployment is not None:
+        deployment.require_current()
+    return result
+
+
 @_admitted_entrance
 async def _deliver_settled_text_resume_admitted(
     app: CayuApp,
@@ -492,10 +608,45 @@ async def _deliver_settled_text_resume_admitted(
     *,
     pin: _SettledDeliveryPin,
     context: CollaborationAccessContext | None = None,
+    deployment: _StandingDeployment | None = None,
 ) -> _SettledDeliveryProbeResult | None:
     caller_binding = current_binding()
     caller_policy = _current_execution_policy()
+
+    def require_caller() -> None:
+        if current_binding() != caller_binding or _current_execution_policy() is not caller_policy:
+            raise ResourceAccessDenied()
+
+    def require_owner_access() -> None:
+        require_caller()
+        current_execution_deadline().require_admission("resume")
+        if current_cancellation_requests():
+            raise asyncio.CancelledError()
+        if deployment is not None:
+            deployment.require_current()
+
     preflight = await _load_authorized_no_write_snapshot(app, pin=pin, context=context)
+    intent = None
+    if deployment is not None:
+        from cayu.runtime._standing_adoption import (
+            _StandingDeployment,
+            _StandingPredecessorAdvanced,
+        )
+
+        if type(deployment) is not _StandingDeployment:
+            raise TypeError("Expected a trusted standing deployment.")
+        if preflight is None:
+            raise SessionRunFenced("Pinned standing session changed.")
+        try:
+            await deployment.require_ready(app, pin, context, preflight[0], preflight[1])
+            await deployment.require_candidate(context)
+        except _StandingPredecessorAdvanced:
+            require_owner_access()
+            saved = await _lookup_advanced_deployment(app, owner, pin, context, deployment)
+            require_caller()
+            return await _observe_settled_delivery(app, pin, context, deployment, saved)
+        # Validate the durable grant and audit fields before reserving the event.
+        intent = deployment.intent
     current_execution_deadline().require_admission("resume")
     # A later epoch may be the result of this very delivery. Its deadline
     # cannot decide whether the original admission can be probed.
@@ -505,8 +656,7 @@ async def _deliver_settled_text_resume_admitted(
         and preflight[0].status is SessionStatus.COMPLETED
     ):
         await require_settled_resume_deadline(app.session_store, preflight[0], preflight[1] or {})
-    if current_cancellation_requests():
-        raise asyncio.CancelledError()
+    require_owner_access()
     try:
         election = await owner.elect_delivery(pin)
     except (_SettledDeliveryConflict, _SettledDeliveryUncertain):
@@ -515,27 +665,21 @@ async def _deliver_settled_text_resume_admitted(
         raise _SettledDeliveryUncertain("Exclusive delivery election failed.") from exc
     if type(election) is not _SettledDeliveryElection:
         raise _SettledDeliveryUncertain("Delivery election returned an invalid record.")
-    if current_binding() != caller_binding or _current_execution_policy() is not caller_policy:
-        raise ResourceAccessDenied()
+    require_caller()
     if not election.elected:
-        return await _probe_settled_delivery(
-            app, pin=pin, preparation=election.preparation, context=context
-        )
+        return await _observe_settled_delivery(app, pin, context, deployment, election)
     session, _, store_resolved_id = _require_completed_predecessor(preflight, pin)
 
-    message = Message.text("user", pin.text)
-    request = ResumeRequest(
-        session_id=pin.session_id,
-        messages=[message],
-        expected_session_instance_id=pin.session_instance_id,
-        expected_run_epoch=pin.expected_run_epoch,
-    )
+    if deployment is not None:
+        deployment.require_current()
+    request = _settled_request(pin, intent)
     handoff = _SettledDeliveryHandoff(
+        deployment=deployment,
         app=app,
         owner=owner,
         pin=pin,
         election=election,
-        message=message,
+        message=request.messages[0],
         context=context,
         caller_binding=caller_binding,
         caller_policy=caller_policy,
@@ -560,6 +704,7 @@ async def _deliver_settled_text_resume(
     *,
     pin: _SettledDeliveryPin,
     context: CollaborationAccessContext | None = None,
+    deployment: _StandingDeployment | None = None,
 ) -> _SettledDeliveryProbeResult | None:
     """Elect once under app admission; drain projected winner stream (None) or probe.
 
@@ -567,4 +712,6 @@ async def _deliver_settled_text_resume(
     run fence for the same ``session_id`` are conservatively refused even across
     stores.
     """
-    return await _deliver_settled_text_resume_admitted(app, owner, pin=pin, context=context)
+    return await _deliver_settled_text_resume_admitted(
+        app, owner, pin=pin, context=context, deployment=deployment
+    )

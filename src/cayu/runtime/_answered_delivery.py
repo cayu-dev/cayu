@@ -882,7 +882,8 @@ async def _answered_chain(
     chain = _answered_lineage(session, checkpoint, original, endpoint)
     commitments: list[str] = []
     store = app._runtime_session_store
-    events = await _history(store, session, original, commitments)
+    # A later admission can change the tool ceiling used to verify exposure.
+    events = await _history(store, chain[0].result_session, original, commitments)
     started = events.popleft()
     _require(
         started.type == E.INTERACTION_STARTED and completion.payload["start_event_id"] == started.id

@@ -45,6 +45,7 @@ from cayu.runtime._first_delivery import (
 )
 from cayu.runtime._settled_delivery import (
     _deliver_settled_text_resume,
+    _SettledDeliveryConflict,
     _SettledDeliveryElection,
     _SettledDeliveryPin,
 )
@@ -91,11 +92,20 @@ class _Owner:
     def __init__(self, election=_FirstDeliveryElection):
         self.election = election
         self.preparation = None
+        self.pin = None
+
+    async def lookup_delivery(self, pin):
+        if self.pin is None:
+            return None
+        if self.pin != pin:
+            raise _SettledDeliveryConflict("Delivery pin changed.")
+        return self.election(False, "reserve", preparation=self.preparation)
 
     async def elect_delivery(self, pin):
-        if self.preparation is None:
-            return self.election(True, "reserve", "nonce")
-        return self.election(False, "reserve", preparation=self.preparation)
+        if (saved := await self.lookup_delivery(pin)) is not None:
+            return saved
+        self.pin = pin
+        return self.election(True, "reserve", "nonce")
 
     async def acknowledge_preparation(self, election, preparation):
         self.preparation = preparation

@@ -129,6 +129,16 @@ class ExecutionProfileClassifier:
     def policy_identity(self) -> str | None:
         return self._execution_profile_policy_identity
 
+    def for_resume(self, deployment: ExecutionProfilePolicy | None) -> ExecutionProfileClassifier:
+        if deployment is None or self._execution_profile_policy is not None:
+            return self
+        return ExecutionProfileClassifier(
+            policy=deployment,
+            policy_identity=deployment.identity,
+            redactor=self._secret_redactor,
+            clock=self._clock,
+        )
+
     async def classify(
         self,
         *,

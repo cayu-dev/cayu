@@ -17,6 +17,7 @@ from cayu.runtime._settled_delivery import (
     _deliver_settled_text_resume,
     _SettledDeliveryElection,
     _SettledDeliveryPin,
+    _SettledDeliveryPreparation,
     _SettledDeliveryProbeStatus,
 )
 from cayu.sessions import InMemorySessionStore
@@ -25,17 +26,23 @@ from cayu.sessions import InMemorySessionStore
 class _Owner:
     """One event for a single store, caller, access scope and immutable pin."""
 
-    def __init__(self, pin):
+    def __init__(self, pin: _SettledDeliveryPin):
         self.pin = pin
         self.elections = 0
-        self.preparation = None
+        self.preparation: _SettledDeliveryPreparation | None = None
 
-    async def elect_delivery(self, pin):
+    async def lookup_delivery(self, pin: _SettledDeliveryPin) -> _SettledDeliveryElection | None:
         assert pin == self.pin
-        self.elections += 1
-        if self.elections == 1:
-            return _SettledDeliveryElection(True, "reservation", "attempt")
+        if not self.elections:
+            return None
         return _SettledDeliveryElection(False, "reservation", preparation=self.preparation)
+
+    async def elect_delivery(self, pin: _SettledDeliveryPin) -> _SettledDeliveryElection:
+        existing = await self.lookup_delivery(pin)
+        self.elections += 1
+        if existing is not None:
+            return existing
+        return _SettledDeliveryElection(True, "reservation", "attempt")
 
     async def acknowledge_preparation(self, election, preparation):
         assert self.preparation is None and election.elected
@@ -49,6 +56,7 @@ def test_live_tighter_scope_leaves_same_event_available_and_duplicate_probeable(
         async with _make_app(sessions, on_model=calls.append) as app:
             await _seed_completed(app, "thread")
             before = await sessions.load("thread")
+            assert before is not None
             checkpoint = await sessions.load_checkpoint("thread")
             assert before.execution_deadline.expires_at is None
             pin = _SettledDeliveryPin(
@@ -59,18 +67,24 @@ def test_live_tighter_scope_leaves_same_event_available_and_duplicate_probeable(
             with bind_execution_deadline(live), pytest.raises(ValueError, match="Cannot tighten"):
                 await _deliver_settled_text_resume(app, owner, pin=pin)
             assert not live.expired
+            assert await owner.lookup_delivery(pin) is None
             assert owner.elections == 0 and owner.preparation is None
             assert await sessions.load("thread") == before
             assert await sessions.load_checkpoint("thread") == checkpoint
             assert calls == [1]
 
             assert await _deliver_settled_text_resume(app, owner, pin=pin) is None
+            saved = await owner.lookup_delivery(pin)
+            assert (
+                saved is not None and not saved.elected and saved.preparation == owner.preparation
+            )
             assert owner.elections == 1 and owner.preparation is not None
             after = await sessions.load("thread")
+            assert after is not None
             assert after.run_epoch == before.run_epoch + 2
             with bind_execution_deadline(live):
                 probe = await _deliver_settled_text_resume(app, owner, pin=pin)
-            assert probe.status is _SettledDeliveryProbeStatus.ADMITTED
+            assert probe is not None and probe.status is _SettledDeliveryProbeStatus.ADMITTED
             assert probe.completion and probe.interaction_id == owner.preparation.interaction_id
             assert await sessions.load("thread") == after
             assert calls == [1, 2]
@@ -86,6 +100,7 @@ def test_new_event_checks_the_restored_base_before_reserving():
             async with task_event_deadline_scope(first, event_id="old"):
                 await _seed_completed(app, "thread")
             before = await sessions.load("thread")
+            assert before is not None
             assert before.execution_deadline.expires_at == first.expires_at
             pin = _SettledDeliveryPin(
                 "thread", before.instance_id, before.run_epoch, "plain", "next"
@@ -100,9 +115,9 @@ def test_new_event_checks_the_restored_base_before_reserving():
             assert owner.elections == 0 and await sessions.load("thread") == before
             async with task_event_deadline_scope(second, event_id="new"):
                 assert await _deliver_settled_text_resume(app, owner, pin=pin) is None
-            assert (
-                await sessions.load("thread")
-            ).execution_deadline.expires_at == second.expires_at
+            after = await sessions.load("thread")
+            assert after is not None
+            assert after.execution_deadline.expires_at == second.expires_at
             assert calls == [1, 2]
 
     asyncio.run(scenario())
@@ -117,6 +132,7 @@ def test_event_can_bound_an_unbounded_resume_without_an_early_write(adapter, mon
         async with _make_app(sessions, on_model=calls.append) as app:
             await _seed_completed(app, "thread")
             before = await sessions.load("thread")
+            assert before is not None
             if adapter == "separate":
                 monkeypatch.setattr(
                     InMemorySessionStore, "_supports_atomic_resume_deadline_admission", False
@@ -147,7 +163,9 @@ def test_event_can_bound_an_unbounded_resume_without_an_early_write(adapter, mon
                     return
                 with default_run_deadline(ExecutionDeadline.after(120, source="task_worker")):
                     assert await _deliver_settled_text_resume(app, owner, pin=pin) is None
-            assert (await sessions.load("thread")).execution_deadline.expires_at == event.expires_at
+            after = await sessions.load("thread")
+            assert after is not None
+            assert after.execution_deadline.expires_at == event.expires_at
             assert calls == [1, 2]
 
     asyncio.run(scenario())

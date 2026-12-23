@@ -3916,18 +3916,8 @@ class SessionEngine(BeforeStopPolicies):
             loaded_session, expected_failover_progress
         )
         registered_agent = self._get_registered_agent(loaded_session.agent_name)
-        stored_tool_capability_ceiling = (
-            _session_execution_profile._session_tool_capability_ceiling(
-                loaded_session,
-            )
-        )
-        effective_tool_capability_ceiling = resolve_tool_capability_ceiling(
-            request.tool_capability_ceiling,
-            registered_agent.tool_capabilities,
-            maximum=stored_tool_capability_ceiling,
-        )
-        tool_capability_ceiling_narrowed = (
-            effective_tool_capability_ceiling != stored_tool_capability_ceiling
+        effective_tool_capability_ceiling, tool_capability_ceiling_narrowed = (
+            preparation.resume_ceiling(loaded_session, registered_agent)
         )
         if registered_agent.tool_discovery_mode is not None:
             if not self.session_store.supports_atomic_session_operation_initialization:
@@ -4676,7 +4666,7 @@ class SessionEngine(BeforeStopPolicies):
                         max_steps=request.max_steps,
                         limits=request.limits,
                         retry_policy=self._effective_retry_policy(request.retry_policy),
-                        tool_capability_ceiling=stored_tool_capability_ceiling,
+                        tool_capability_ceiling=loaded_session.tool_capability_ceiling,
                         tool_completion=request.tool_completion,
                     )
                     source_registration_profile = execution_profile_with_component(
@@ -4757,7 +4747,8 @@ class SessionEngine(BeforeStopPolicies):
                     ),
                 )
             else:
-                execution_profile_decision = await self._profile_classifier.classify(
+                classifier = self._profile_classifier.for_resume(preparation.deployment)
+                execution_profile_decision = await classifier.classify(
                     session=loaded_session,
                     expected_profile=expected_execution_profile,
                     candidate_profile=candidate_execution_profile,
@@ -5326,7 +5317,7 @@ class SessionEngine(BeforeStopPolicies):
             admission_command = AdmitInvocationCommand(
                 session_id=loaded_session.id,
                 expected_session_instance_id=loaded_session.instance_id,
-                expected_statuses=tuple(_session_checkpoint_admission._RESUMABLE_SESSION_STATUSES),
+                expected_statuses=preparation.admission_statuses(),
                 expected_run_epoch=loaded_session.run_epoch,
                 expected_checkpoint_sha256=invocation_checkpoint_state_sha256(checkpoint),
                 target_active_profile=target_active_profile,
@@ -5366,8 +5357,8 @@ class SessionEngine(BeforeStopPolicies):
                     await prepare_admission(admission_command, prepared_invocation_context)
                 admission_baseline = current_cancellation_requests()
                 try:
-                    admission_result = await self.session_store.apply_invocation_lifecycle_command(
-                        admission_command
+                    admission_result = await preparation.submit(
+                        self.session_store, admission_command
                     )
                 except BaseException as admission_failure:
                     if not continuing_recovery_boundary:

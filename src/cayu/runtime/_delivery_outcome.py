@@ -12,10 +12,16 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from cayu._validation import MAX_DURABLE_JSON_INTEGER
 from cayu.events import EventType
 from cayu.resource_access import _runtime_owned_store_access
 from cayu.sessions._execution_profile_checkpoint import ActiveInvocationExecutionProfile
-from cayu.sessions._invocation_lifecycle import _historical_completed_release_from_state
+from cayu.sessions._invocation_lifecycle import (
+    InvocationLifecycleCommandKind,
+    _historical_completed_release_from_state,
+    _invocation_lifecycle_receipt_ledger_from_checkpoint,
+    _InvocationLifecycleCommandReceipt,
+)
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.records import Session, SessionStatus
@@ -34,6 +40,35 @@ class _CompletedDeliveryProof:
     admitted_run_epoch: int
     released_run_epoch: int
     completion_event_id: str
+
+    def valid_epochs(self) -> bool:
+        # Structural only. Every answered pause adds a release and a rebind.
+        return (
+            type(self.admitted_run_epoch) is int
+            and type(self.released_run_epoch) is int
+            and 1 <= self.admitted_run_epoch < self.released_run_epoch <= MAX_DURABLE_JSON_INTEGER
+            and (self.released_run_epoch - self.admitted_run_epoch) % 2 == 1
+        )
+
+    def original_admission(
+        self, checkpoint: dict[str, Any] | None
+    ) -> _InvocationLifecycleCommandReceipt | None:
+        """Find the original admission, never a continuation at a later epoch."""
+        kind = (
+            InvocationLifecycleCommandKind.CREATE
+            if self.admitted_run_epoch == 1
+            else InvocationLifecycleCommandKind.ADMIT
+        )
+        matches = [
+            r
+            for r in _invocation_lifecycle_receipt_ledger_from_checkpoint(checkpoint).receipts
+            if r.kind is kind
+            and r.session_id == self.session_id
+            and r.session_instance_id == self.session_instance_id
+            and r.active_profile.interaction_id == self.interaction_id
+            and r.active_profile.run_epoch == self.admitted_run_epoch
+        ]
+        return matches[0] if len(matches) == 1 else None
 
 
 async def _probe_original_interaction_completion(

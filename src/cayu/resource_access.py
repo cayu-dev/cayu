@@ -308,7 +308,7 @@ async def work_admitted_without_knowledge(
     )
 
 
-async def require_dispatch() -> None:
+async def require_dispatch(*, require_inspection: bool = False) -> None:
     active = _active.get()
     if active is None:
         return
@@ -325,7 +325,11 @@ async def require_dispatch() -> None:
         if session is None or session.invocation.resource_access != active.binding:
             raise ResourceAccessDenied()
         labels = session.labels
-    if not bounds.matches(labels) or not bounds.matches(labels, "execute"):
+    if (
+        not bounds.matches(labels)
+        or not bounds.matches(labels, "execute")
+        or (require_inspection and not bounds.matches(labels, "inspect_state"))
+    ):
         raise ResourceAccessDenied()
 
 

@@ -93,21 +93,32 @@ class _SQLiteTestDeliveryOwner:
     def _load_prep(raw: str | None) -> _SettledDeliveryPreparation | None:
         return None if raw is None else _SettledDeliveryPreparation(**json.loads(raw))
 
+    def _lookup(
+        self, conn: sqlite3.Connection, pin: _SettledDeliveryPin
+    ) -> _SettledDeliveryElection | None:
+        row = conn.execute(
+            "SELECT reservation_id, intent_sha256, preparation_json FROM deliveries "
+            "WHERE store_identity = ? AND access_scope = ? AND event_key = ?",
+            self.key,
+        ).fetchone()
+        if row is None:
+            return None
+        res_id, stored_intent, prep_raw = row
+        if stored_intent != pin.intent_sha256:
+            raise _SettledDeliveryConflict("Stored delivery pin conflicts with caller pin.")
+        return _SettledDeliveryElection(
+            elected=False, reservation_id=res_id, preparation=self._load_prep(prep_raw)
+        )
+
+    async def lookup_delivery(self, pin: _SettledDeliveryPin) -> _SettledDeliveryElection | None:
+        with sqlite3.connect(self.db_path) as conn:
+            return self._lookup(conn, pin)
+
     async def elect_delivery(self, pin: _SettledDeliveryPin) -> _SettledDeliveryElection:
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT reservation_id, intent_sha256, preparation_json FROM deliveries "
-                "WHERE store_identity = ? AND access_scope = ? AND event_key = ?",
-                self.key,
-            ).fetchone()
-            if row is not None:
-                res_id, stored_intent, prep_raw = row
-                if stored_intent != pin.intent_sha256:
-                    raise _SettledDeliveryConflict("Stored delivery pin conflicts with caller pin.")
-                return _SettledDeliveryElection(
-                    elected=False, reservation_id=res_id, preparation=self._load_prep(prep_raw)
-                )
+            if (saved := self._lookup(conn, pin)) is not None:
+                return saved
             res_id, nonce = f"res_{uuid4().hex}", f"nonce_{uuid4().hex}"
             conn.execute(
                 "INSERT INTO deliveries VALUES (?, ?, ?, ?, ?, ?, NULL)",

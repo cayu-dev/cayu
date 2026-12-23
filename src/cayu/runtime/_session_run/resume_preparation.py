@@ -17,7 +17,7 @@ from cayu.sessions._foreground_child_checkpoint import (
     ForegroundParentContinuation,
 )
 from cayu.sessions.authority import SessionRunFenced
-from cayu.sessions.records import Session
+from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.requests import ResumeRequest
 
 if TYPE_CHECKING:
@@ -63,3 +63,39 @@ class _ResumePreparation:
     deadline_admission: ExecutionDeadlineAdmission | None = None
     deadline_blocked: bool = False
     stale_deadline_fence: SessionRunFenced | None = None
+
+    @property
+    def deployment(self):
+        from cayu.runtime._settled_delivery import _SettledDeliveryHandoff
+
+        handoff = self.continuation_handoff
+        if type(handoff) is _SettledDeliveryHandoff and handoff.deployment is not None:
+            return handoff.deployment
+        return None
+
+    def admission_statuses(self) -> tuple[SessionStatus, ...]:
+        from cayu.runtime._session_checkpoint_admission import _RESUMABLE_SESSION_STATUSES
+
+        if self.deployment is not None:
+            return (SessionStatus.COMPLETED,)
+        return tuple(_RESUMABLE_SESSION_STATUSES)
+
+    def resume_ceiling(self, session: Session, agent):
+        from cayu.tools.exposure import resolve_tool_capability_ceiling
+
+        previous = session.tool_capability_ceiling
+        deployment = self.deployment
+        maximum = previous if deployment is None else deployment.ceiling(session)
+        effective = resolve_tool_capability_ceiling(
+            self.request.tool_capability_ceiling, agent.tool_capabilities, maximum=maximum
+        )
+        return effective, effective != previous and not (deployment and deployment.additions)
+
+    async def submit(self, store, command):
+        deployment = self.deployment
+        if deployment is None:
+            return await store.apply_invocation_lifecycle_command(command)
+        from cayu.sessions._standing_admission import _standing_admission
+
+        with _standing_admission(deployment, command):
+            return await store.apply_invocation_lifecycle_command(command)

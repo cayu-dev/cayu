@@ -29,6 +29,7 @@ from cayu.runtime._first_delivery import (
 )
 from cayu.runtime._settled_delivery import (
     _deliver_settled_text_resume,
+    _SettledDeliveryConflict,
     _SettledDeliveryElection,
     _SettledDeliveryPin,
     _SettledDeliveryPreparation,
@@ -123,6 +124,7 @@ class _SQLiteOwner:
                 "reservation_id": prep.reservation_id,
                 "command_sha256": prep.command_sha256,
                 "profile_sha256": prep.profile_sha256,
+                "adoption_request_fingerprint": prep.adoption_request_fingerprint,
                 "interaction_id": prep.interaction_id,
                 "attempt_nonce": prep.attempt_nonce,
             },
@@ -142,6 +144,20 @@ class _SQLiteOwner:
                 expectation=InvocationCreationExpectation.model_validate(data["expectation"]),
             )
         return _SettledDeliveryPreparation(**data)
+
+    async def lookup_delivery(self, pin):
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT res_id, intent, prep_json, nonce FROM deliveries "
+                "WHERE kind = ? AND store_id = ? AND scope = ? AND event_key = ?",
+                (self.kind, *self.key),
+            ).fetchone()
+        if row is None:
+            return None
+        prep = self._load(row[2])
+        if row[1] != pin.intent_sha256 or (prep is not None and prep.attempt_nonce != row[3]):
+            raise _SettledDeliveryConflict("Stored delivery conflicts with caller pin.")
+        return _SettledDeliveryElection(False, row[0], preparation=prep)
 
     async def elect_delivery(self, pin):
         cls = _FirstDeliveryElection if self.kind == "first" else _SettledDeliveryElection

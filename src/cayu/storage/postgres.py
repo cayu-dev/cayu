@@ -3475,6 +3475,33 @@ class PostgresSessionStore(
                         )
                     if to_status is SessionStatus.RUNNING:
                         await self._require_external_wait_admission(cur, loaded)
+                    from cayu.sessions._standing_admission import current_standing_admission
+
+                    standing = current_standing_admission()
+                    if standing is not None:
+                        await cur.execute(
+                            "SELECT 1 FROM cayu_session_message_queue "
+                            "WHERE session_id = %s AND status = 'queued' "
+                            "UNION ALL SELECT 1 FROM cayu_session_operations "
+                            "WHERE session_id = %s AND idempotency_key = %s LIMIT 1",
+                            (session_id, session_id, MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY),
+                        )
+                        pending = await cur.fetchone() is not None
+                        cursor = await transcript_ops.transcript_cursor(cur, session_id)
+                        checkpoint = await self._load_checkpoint(cur, session_id)
+                        standing.require_locked(
+                            self,
+                            loaded,
+                            checkpoint,
+                            pending=pending,
+                            cursor=cursor,
+                            admission=admission,
+                            decision=prepared_execution_profile_decision,
+                            ceiling=prepared_tool_capability_ceiling,
+                        )
+                        expected_latest_interaction_event_id = (
+                            standing.grant.previous.completion_event_id
+                        )
                     if expected_latest_interaction_event_id is not None:
                         await cur.execute(
                             "SELECT retained.event_id "
@@ -3581,12 +3608,19 @@ class PostgresSessionStore(
                         model_transition=prepared_model_transition,
                         execution_profile_metadata=transition_metadata,
                     )
-                    transition_metadata = _session_metadata_after_tool_capability_ceiling_admission(
-                        loaded,
-                        prepared_tool_capability_ceiling,
-                        transition_metadata=transition_metadata,
-                        require_existing_ceiling=prepared_execution_profile is not None,
-                    )
+                    if standing is not None and standing.grant.additions:
+                        transition_metadata = standing.metadata(
+                            transition_metadata, prepared_tool_capability_ceiling
+                        )
+                    else:
+                        transition_metadata = (
+                            _session_metadata_after_tool_capability_ceiling_admission(
+                                loaded,
+                                prepared_tool_capability_ceiling,
+                                transition_metadata=transition_metadata,
+                                require_existing_ceiling=prepared_execution_profile is not None,
+                            )
+                        )
                     transition_metadata = (
                         deadline_replacement.session_metadata_after_execution_deadline_admission(
                             loaded,

@@ -1298,8 +1298,12 @@ async def apply_invocation_lifecycle_command(
     copied = copy_invocation_lifecycle_command(command)
     temporary_service = None
     if type(copied) is AdmitInvocationCommand:
+        from cayu.sessions._standing_admission import current_standing_admission
         from cayu.sessions._temporary_continuation_scope import require_temporary_admission
 
+        standing = current_standing_admission()
+        if standing is not None:
+            standing.require_command(store, copied)
         temporary_service = require_temporary_admission(copied)
     if type(copied) is ReleaseInvocationCommand:
         copied = await _prepare_release_invocation_command_for_store(store, copied)
