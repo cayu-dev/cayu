@@ -3511,6 +3511,8 @@ class RecoveryCoordinator:
         self._reject_approval_owned_tool_round_recovery(checkpoint)
         if pending_round.tool_round_id != requested_round_id:
             raise ValueError("Tool round id does not match pending round.")
+        if task_id != pending_round.task_id:
+            raise TaskClaimLost("Pending tool round lost its attached task identity.")
         effective_structured_output = _effective_tool_round_structured_output(
             structured_output=requested_structured_output,
             pending_round=pending_round,
