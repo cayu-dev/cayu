@@ -361,6 +361,7 @@ from cayu.tasks.retry_budgets import (
     expire_task_retry_key,
     observe_task_retry_key_transition,
     raise_task_retry_key_closed,
+    retry_key_task_holds,
     task_event_retry_refusal,
     task_retry_key_request,
     warn_implicit_event_budget,
@@ -2395,11 +2396,15 @@ class InMemoryTaskStore(TaskStore):
             keyed = task_retry_key_request(request, task)
             key_state = None
             if keyed is not None:
+                prior = self._task_retry_keys.get(keyed[0])
                 key_state, admitted = admit_task_retry_key(
-                    self._task_retry_keys.get(keyed[0]),
+                    prior,
+                    held=prior is not None
+                    and retry_key_task_holds(request, self._tasks.get(prior.latest_task_id)),
                     retry_key=keyed[0],
                     budget=keyed[1],
-                    budget_is_explicit=request.retry_budget is not None,
+                    budget_is_explicit=request.retry_budget is not None
+                    and not request._one_task_per_retry_key,
                     implicit_budget=request.retry_budget is None and request.retry_policy is None,
                     task_id=task.id,
                     now=self._clock(),  # Read right before the decision.

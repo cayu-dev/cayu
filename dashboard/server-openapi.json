@@ -50970,7 +50970,7 @@
       },
       "TaskCreationDefaults": {
         "additionalProperties": false,
-        "description": "Creation fields every task of a declared type gets (``TaskTypeSpec.creation``).\n\nEach is optional and means what the same field of ``TaskCreate`` means.\n``concurrency_key`` is the whole key, or with ``concurrency_key_input`` its\nbeginning: the value of that top-level input field is appended, so\n``concurrency_key=\"audit-\", concurrency_key_input=\"site\"`` gives the input\n``{\"site\": \"docs\"}`` the key ``audit-docs``. The field must then hold a string or\nan integer that makes a valid key; other input is refused when the task is\ncreated, so make the field required in the type's input schema.",
+        "description": "Creation fields every task of a declared type gets (``TaskTypeSpec.creation``).\n\nEach is optional and means what the same field of ``TaskCreate`` means.\n``concurrency_key`` is the whole key, or with ``concurrency_key_input`` its\nbeginning: the value of that top-level input field is appended, so\n``concurrency_key=\"audit-\", concurrency_key_input=\"site\"`` gives the input\n``{\"site\": \"docs\"}`` the key ``audit-docs``. The field must then hold a string or\nan integer that makes a valid key; other input is refused when the task is\ncreated, so make the field required in the type's input schema.\n\n``retry_key`` and ``retry_key_input`` make a key the same way, and the tasks of one\nkey are one task, as with ``create_task_once``: creating it again, whoever asks,\nreturns the task that is queued, running or completed for the key.",
         "properties": {
           "concurrency_key": {
             "anyOf": [
@@ -51016,6 +51016,29 @@
             "title": "Restartable",
             "type": "boolean"
           },
+          "retry_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry Key"
+          },
+          "retry_key_input": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry Key Input"
+          },
           "title": {
             "anyOf": [
               {
@@ -51032,14 +51055,21 @@
         "type": "object"
       },
       "TaskCreationResponse": {
+        "description": "The task an operation made, or the one that already holds its declared retry key.",
         "properties": {
+          "created": {
+            "description": "False when the type's retry key already has this task and none was made.",
+            "title": "Created",
+            "type": "boolean"
+          },
           "task_id": {
             "title": "Task Id",
             "type": "string"
           }
         },
         "required": [
-          "task_id"
+          "task_id",
+          "created"
         ],
         "title": "TaskCreationResponse",
         "type": "object"
@@ -51295,6 +51325,7 @@
                   "task_type_not_declared",
                   "specialist_unavailable",
                   "input_invalid",
+                  "one_task_per_retry_key",
                   "source_identity_unavailable",
                   "not_task_session",
                   "task_source_unavailable",

@@ -25847,6 +25847,10 @@ export type TaskCountsCheck = {
  * ``{"site": "docs"}`` the key ``audit-docs``. The field must then hold a string or
  * an integer that makes a valid key; other input is refused when the task is
  * created, so make the field required in the type's input schema.
+ *
+ * ``retry_key`` and ``retry_key_input`` make a key the same way, and the tasks of one
+ * key are one task, as with ``create_task_once``: creating it again, whoever asks,
+ * returns the task that is queued, running or completed for the key.
  */
 export type TaskCreationDefaults = {
     /**
@@ -25866,6 +25870,14 @@ export type TaskCreationDefaults = {
      */
     restartable?: boolean;
     /**
+     * Retry Key
+     */
+    retry_key?: string | null;
+    /**
+     * Retry Key Input
+     */
+    retry_key_input?: string | null;
+    /**
      * Title
      */
     title?: string | null;
@@ -25873,8 +25885,16 @@ export type TaskCreationDefaults = {
 
 /**
  * TaskCreationResponse
+ *
+ * The task an operation made, or the one that already holds its declared retry key.
  */
 export type TaskCreationResponse = {
+    /**
+     * Created
+     *
+     * False when the type's retry key already has this task and none was made.
+     */
+    created: boolean;
     /**
      * Task Id
      */
@@ -26034,7 +26054,7 @@ export type TaskReplayAvailability = {
     /**
      * Unavailable Reason
      */
-    unavailable_reason?: 'unsupported' | 'task_type_not_declared' | 'specialist_unavailable' | 'input_invalid' | 'source_identity_unavailable' | 'not_task_session' | 'task_source_unavailable' | 'task_source_ambiguous' | null;
+    unavailable_reason?: 'unsupported' | 'task_type_not_declared' | 'specialist_unavailable' | 'input_invalid' | 'one_task_per_retry_key' | 'source_identity_unavailable' | 'not_task_session' | 'task_source_unavailable' | 'task_source_ambiguous' | null;
 };
 
 /**

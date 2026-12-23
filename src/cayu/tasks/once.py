@@ -7,8 +7,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from cayu.tasks.creation import TaskCreate
-from cayu.tasks.records import Task, TaskStatus
+from cayu.tasks.records import Task
 from cayu.tasks.retry_budgets import (
+    ENDED_WITHOUT_COMPLETING,
     TaskEventAlreadyCompleted,
     TaskRetryBudget,
     TaskRetryBudgetExhausted,
@@ -16,12 +17,6 @@ from cayu.tasks.retry_budgets import (
     TaskRetryKeyStatus,
 )
 from cayu.tasks.store import TaskStore
-
-# A key's task that ended without completing; another may be queued while the key's
-# budget allows.
-_ENDED_WITHOUT_COMPLETING = frozenset(
-    {TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.DEPENDENCY_SKIPPED}
-)
 
 
 @dataclass(frozen=True)
@@ -93,10 +88,12 @@ async def create_task_once(
         if task_id_for is None
         else _chosen_task_id(task_id_for, key, attempt, state)
     )
+    attempted = request.model_copy(update={"task_id": task_id, "retry_budget": budget})
+    # A creation that names its task otherwise, such as a declared type's, doesn't collide
+    # on the ID, so the store checks the key's task too.
+    attempted._one_task_per_retry_key = True
     try:
-        task = await task_store.create_task(
-            request.model_copy(update={"task_id": task_id, "retry_budget": budget})
-        )
+        task = await task_store.create_task(attempted)
     except (TaskRetryBudgetExhausted, TaskEventAlreadyCompleted) as exc:
         holder = await task_store.load_task(exc.state.latest_task_id)
         return TaskOnce(task=holder, created=False, key=exc.state)
@@ -119,7 +116,7 @@ def _admits_another(state: TaskRetryKeyState, holder: Task | None) -> bool:
     if state.status is not TaskRetryKeyStatus.ACTIVE or holder is None:
         return False
     remaining = state.attempts_remaining
-    return holder.status in _ENDED_WITHOUT_COMPLETING and (remaining is None or remaining > 0)
+    return holder.status in ENDED_WITHOUT_COMPLETING and (remaining is None or remaining > 0)
 
 
 def _chosen_task_id(

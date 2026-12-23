@@ -885,6 +885,37 @@ compared with, and a stored series keeps its template until it is saved again.
 A request passed to `create_task_operation` still can't set a concurrency key or
 `restartable` itself; only the declaration can.
 
+A type can also say that the same input is one task, whoever asks for it:
+
+```python
+DIGEST = TaskTypeSpec(
+    name="daily-digest",
+    input_schema={
+        "type": "object",
+        "properties": {"day": {"type": "string"}},
+        "required": ["day"],
+    },
+    creation=TaskCreationDefaults(retry_key="digest-", retry_key_input="day"),
+)
+once = await create_task_once(task_store, task_create_for(DIGEST, {"day": "2026-11-12"}))
+```
+
+`retry_key` and `retry_key_input` make the key as the concurrency pair does. While the
+key's task is queued or running, and once it completed, `POST /api/tasks` and
+`cayu task create` return that task with `"created": false`, under any operation id and
+for any person, and so does `create_task_once` in the application, whichever came first.
+The key's first use fixes its attempts: one through the API, or the application's
+`attempts`. When the only attempt failed, its task keeps the key, and the same work
+again needs other input. Retrying an operation that made a task returns that task with
+`"created": true`. If the key's task was deleted, creation answers 409
+`task_creation_result_deleted`. Such a type can't be used in a graph
+(`task_graph_retry_key_unsupported`) or a series, and its tasks aren't offered for
+replay, since a replay would be a second task for the key. As with a concurrency key,
+a caller whose access is limited by labels can't create one.
+
+A row queued with `task_outbox_row` keeps the rule too: draining it makes no second task,
+and reports the row in `refused` with the task that has the key.
+
 ### Task pages, relations, and cancellation
 
 The Tasks page groups exact server counts into Active, Waiting, Held, Failed and

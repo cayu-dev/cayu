@@ -109,7 +109,10 @@ def _mutation_result(args: argparse.Namespace, body: dict[str, Any], result: Any
         if args.task_command == "create":
             if not _receipt_identity(result.get("task_id")):
                 raise invalid
-            return {"task_id": result["task_id"]}
+            # False when the type's retry key already had this task, so none was made.
+            created = result.get("created")
+            told = {"created": created} if type(created) is bool else {}
+            return {"task_id": result["task_id"], **told}
         if args.task_command == "graph-create":
             task_ids, nodes = result.get("task_ids"), body.get("nodes")
             if (

@@ -5,6 +5,8 @@ export type TaskOperationState = {
   body?: TaskCreationInput
   operationId?: string
   taskId?: string
+  /** The input already had its one task, so nothing was queued. */
+  existing?: boolean
   error?: unknown
 }
 export class TaskOperation {
@@ -13,9 +15,12 @@ export class TaskOperation {
   private readonly send: (
     body: TaskCreationInput,
     operationId: string,
-  ) => Promise<{ task_id: string }>
+  ) => Promise<{ task_id: string; created?: boolean }>
   constructor(
-    send: (body: TaskCreationInput, operationId: string) => Promise<{ task_id: string }>,
+    send: (
+      body: TaskCreationInput,
+      operationId: string,
+    ) => Promise<{ task_id: string; created?: boolean }>,
   ) {
     this.send = send
   }
@@ -44,7 +49,13 @@ export class TaskOperation {
       const result = await this.send(request, operationId)
       if (typeof result.task_id !== "string" || !result.task_id.trim())
         throw new Error("Task response has no task identity; recover the same operation.")
-      this.publish({ phase: "succeeded", body: request, operationId, taskId: result.task_id })
+      this.publish({
+        phase: "succeeded",
+        body: request,
+        operationId,
+        taskId: result.task_id,
+        existing: result.created === false,
+      })
     } catch (error) {
       const status =
         typeof error === "object" && error !== null && "status" in error ? error.status : null

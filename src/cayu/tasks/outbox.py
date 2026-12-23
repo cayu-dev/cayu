@@ -51,6 +51,11 @@ TASK_OUTBOX_COLUMNS = ("id", "request_json", "created_at")
 #: The most rows one drain reads.
 MAX_TASK_OUTBOX_DRAIN = 1000
 _DRAIN_BATCH = 100
+#: Set in a row's ``metadata`` when its retry key takes one task at a time
+#: (``TaskCreationDefaults.retry_key``), which isn't part of the request's own JSON. The drain
+#: takes it out again. One that doesn't know it still creates the task: a field of its own
+#: would make that drain refuse the row, and the work would be lost.
+_ONE_TASK = "cayu:one_task_per_retry_key"
 _logger = logging.getLogger(__name__)
 _TABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}(\.[A-Za-z_][A-Za-z0-9_]{0,62})?")
 
@@ -92,6 +97,8 @@ def task_outbox_row(request: TaskCreate) -> dict[str, str]:
         raise ValueError("An outbox row can't carry runtime invocation provenance.")
     if request.task_id is None:
         request = request.model_copy(update={"task_id": f"task_{uuid4().hex}"})
+    if request._one_task_per_retry_key:
+        request = request.model_copy(update={"metadata": {**request.metadata, _ONE_TASK: True}})
     assert request.task_id is not None
     return {"id": request.task_id, "request_json": request.model_dump_json()}
 
@@ -118,6 +125,7 @@ class TaskOutbox(ABC):
 
 def _request(entry: TaskOutboxEntry) -> TaskCreate:
     request = TaskCreate.model_validate_json(entry.request_json)
+    request._one_task_per_retry_key = request.metadata.pop(_ONE_TASK, False) is True
     if request.task_id != entry.id:
         raise ValueError(f"Outbox row {entry.id} queues a task with another id.")
     return request
@@ -214,7 +222,7 @@ async def drain_task_outbox(
     """Create the task of each queued row in the order written, then remove the rows.
 
     A request the store refuses (it doesn't parse, its parent is missing, its retry
-    key is spent) is logged, reported in ``refused`` and removed, so it can't hold up
+    key is spent or is held by the task its input already has) is logged, reported in ``refused`` and removed, so it can't hold up
     the rows after it. A failure of the store or the outbox itself raises; the rows
     handled before it are removed, and the rest stay for the next drain.
     """

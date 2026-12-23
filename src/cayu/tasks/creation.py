@@ -155,6 +155,9 @@ class TaskCreate(BaseModel):
     _verified_invocation_origin: InvocationOrigin | None = PrivateAttr(default=None)
     _runtime_invocation_source: TaskExecutionSource | None = PrivateAttr(default=None)
     _runtime_session_binding: SessionInvocationBinding | None = PrivateAttr(default=None)
+    # Whether the retry key takes no other task while its latest one is queued, running or
+    # completed. The store decides it in the transaction that inserts the task.
+    _one_task_per_retry_key: bool = PrivateAttr(default=False)
 
     @model_validator(mode="after")
     def validate_restartable(self) -> TaskCreate:
@@ -347,6 +350,7 @@ def copy_task_create(request: TaskCreate) -> TaskCreate:
         else copy_invocation_origin(request._verified_invocation_origin)
     )
     copied._runtime_invocation_source = request._runtime_invocation_source
+    copied._one_task_per_retry_key = request._one_task_per_retry_key
     copied._runtime_session_binding = _copy_optional_session_binding(
         request._runtime_session_binding
     )

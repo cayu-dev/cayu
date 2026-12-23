@@ -268,6 +268,7 @@ from cayu.tasks.retry_budgets import (
     expire_task_retry_key,
     observe_task_retry_key_transition,
     raise_task_retry_key_closed,
+    retry_key_task_holds,
     stored_task_retry_key_state,
     task_event_retry_refusal,
     task_retry_key_request,
@@ -1361,6 +1362,11 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
             raise ValueError(f"Task already exists: {task.id}")
         await self._lock_verified_work_identity(cur, "retry-key", keyed[0])
         prior = await self._load_task_retry_key_row(cur, keyed[0])
+        held = (
+            request._one_task_per_retry_key
+            and prior is not None
+            and retry_key_task_holds(request, await self._load_task(cur, prior.latest_task_id))
+        )
         # Store time sampled after the key lock wait, right before the decision.
         now = await self._verified_evidence_now(cur)
         state, admitted = admit_task_retry_key(
@@ -1369,8 +1375,10 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
             budget=keyed[1],
             task_id=task.id,
             now=now,
-            budget_is_explicit=request.retry_budget is not None,
+            budget_is_explicit=request.retry_budget is not None
+            and not request._one_task_per_retry_key,
             implicit_budget=request.retry_budget is None and request.retry_policy is None,
+            held=held,
         )
         if state is not prior:
             await cur.execute(

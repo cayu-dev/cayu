@@ -189,7 +189,7 @@ export const realApi: Api = {
   async createTask(body, operationId) {
     if (!operationId) throw new Error("Task creation requires an operation identity.")
     const result = await createDeclaredTask({ ...body, operation_id: operationId })
-    return { task_id: result.task_id, session_id: null }
+    return { task_id: result.task_id, session_id: null, created: result.created }
   },
   /** Direct specialist replay; task replay belongs to the task creation owner. */
   async runAgain(sessionId, options) {

@@ -98,7 +98,10 @@ def test_declared_task_create_and_replay_use_real_store_and_exact_receipt() -> N
         response = client.post("/api/tasks", json=body)
         assert response.status_code == 200, response.text
         first = response.json()["task_id"]
-        assert client.post("/api/tasks", json=body).json() == {"task_id": first}
+        assert client.post("/api/tasks", json=body).json() == {
+            "task_id": first,
+            "created": True,
+        }
         changed = {**body, "input": {"answer": 1}}
         assert client.post("/api/tasks", json=changed).status_code == 409
         selected = client.get(f"/api/tasks/{first}/replay").json()
@@ -108,7 +111,10 @@ def test_declared_task_create_and_replay_use_real_store_and_exact_receipt() -> N
         assert response.status_code == 200, response.text
         second = response.json()["task_id"]
         assert second != first
-        assert client.post(f"/api/tasks/{first}/replay", json=replay).json() == {"task_id": second}
+        assert client.post(f"/api/tasks/{first}/replay", json=replay).json() == {
+            "task_id": second,
+            "created": True,
+        }
         task = client.get(f"/api/tasks/{second}").json()
         assert task["input"] == {"answer": True}
         assert task["session_id"] is None

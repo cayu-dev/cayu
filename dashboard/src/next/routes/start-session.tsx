@@ -248,7 +248,9 @@ function StartSessionForm({ onClose, initialMode, onPendingChange }: StartSessio
             ? "Creating task…"
             : taskSnapshot.phase === "unknown"
               ? "The creation outcome is unknown. Retry the same operation to recover its result; no second task will be created."
-              : "Task created."}
+              : taskSnapshot.existing
+                ? "This input already has a task, so no new one was queued."
+                : "Task created."}
         </p>
         {taskSnapshot.error != null && <ErrorState error={taskSnapshot.error} />}
         {taskSnapshot.phase === "unknown" && (
@@ -262,7 +264,7 @@ function StartSessionForm({ onClose, initialMode, onPendingChange }: StartSessio
               done(taskRoute(id))
             }}
           >
-            Open created task
+            {taskSnapshot.existing ? "Open that task" : "Open created task"}
           </Button>
         )}
         <Button

@@ -316,6 +316,8 @@ export type Api = {
   ): Promise<{
     task_id: string
     session_id: string | null
+    /** False when the input already had the one task its type allows. */
+    created?: boolean
   }>
   /**
    * Start the same specialist with its first user text and labels (`POST /api/run`).

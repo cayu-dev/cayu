@@ -31,6 +31,11 @@ from cayu.tasks.records import TaskRetrySeriesDisposition, TaskStatus
 
 TASK_RETRY_KEY_MAX_BYTES = 256
 _TERMINAL_TASK_STATUSES = frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED})
+# A key's task that ended without completing; another may be queued while the key's
+# budget allows.
+ENDED_WITHOUT_COMPLETING = frozenset(
+    {TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.DEPENDENCY_SKIPPED}
+)
 # Every other status: the tasks whose event deadline can still be enforced. Stores name
 # them in `expired_task_event_ids` rather than excluding the terminal ones, so their
 # status index serves the read instead of a scan over every finished task.
@@ -210,6 +215,18 @@ class TaskRetryBudgetExhausted(ValueError):
         )
 
 
+class TaskRetryKeyHeld(TaskRetryBudgetExhausted):
+    """The key's latest task is still queued or running, and it takes one at a time."""
+
+    def __init__(self, state: TaskRetryKeyState) -> None:
+        self.state = state
+        ValueError.__init__(
+            self,
+            f"Retry key {state.retry_key!r} is held by task {state.latest_task_id!r}; "
+            "no task was created.",
+        )
+
+
 class TaskEventAlreadyCompleted(ValueError):
     """The event already succeeded; a new attempt would duplicate completed work."""
 
@@ -221,6 +238,8 @@ class TaskEventAlreadyCompleted(ValueError):
 def raise_task_retry_key_closed(state: TaskRetryKeyState) -> NoReturn:
     if state.status is TaskRetryKeyStatus.SUCCEEDED:
         raise TaskEventAlreadyCompleted(state)
+    if state.attempts_remaining != 0:
+        raise TaskRetryKeyHeld(state)
     raise TaskRetryBudgetExhausted(state)
 
 
@@ -386,6 +405,18 @@ def task_retry_key_request(request: Any, task: Any = None) -> tuple[str, TaskRet
     return key, budget or DEFAULT_TASK_RETRY_BUDGET
 
 
+def retry_key_task_holds(request: Any, latest: Any) -> bool:
+    """Whether ``latest``, the key's latest task, keeps ``request`` from queueing another.
+
+    Only for a request that wants one task per key. A deleted task holds its key too:
+    nothing says how it ended.
+    """
+
+    return request._one_task_per_retry_key and (
+        latest is None or latest.status not in ENDED_WITHOUT_COMPLETING
+    )
+
+
 def admit_task_retry_key(
     state: TaskRetryKeyState | None,
     *,
@@ -395,6 +426,7 @@ def admit_task_retry_key(
     now: datetime,
     budget_is_explicit: bool = True,
     implicit_budget: bool = False,
+    held: bool = False,
 ) -> tuple[TaskRetryKeyState, bool]:
     """Decide one new task for ``retry_key`` from store-authoritative ``now``.
 
@@ -402,7 +434,8 @@ def admit_task_retry_key(
     this inside the transaction that inserts the task, after it has ruled out a
     duplicate task ID, and persists the state even when the task is refused.
     The first admission fixes policy. Omitted budgets inherit it; an explicit
-    budget must match. No request can reopen a terminal event.
+    budget must match. No request can reopen a terminal event. ``held`` says that the
+    key's latest task keeps it (``retry_key_task_holds``).
     """
     now = normalize_utc_datetime(now, "now")
     if state is None:
@@ -420,7 +453,7 @@ def admit_task_retry_key(
         return initial, True
     if state.retry_key != retry_key:
         raise AssertionError("Retry key state belongs to another key.")
-    if state.status is not TaskRetryKeyStatus.ACTIVE:
+    if state.status is not TaskRetryKeyStatus.ACTIVE or held:
         return state, False
     if budget_is_explicit and budget != state.budget:
         raise ValueError("An event's retry budget is fixed by its first admission.")

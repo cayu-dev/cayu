@@ -36,6 +36,7 @@ from cayu.tasks.operations import (
     TaskReplaySource,
     task_replay_source,
 )
+from cayu.tasks.retry_budgets import TaskEventAlreadyCompleted, TaskRetryBudgetExhausted
 from cayu.tasks.types import (
     TaskTypeSpec,
     apply_creation_defaults,
@@ -128,7 +129,12 @@ class TaskReplayBody(_TaskOperationBody):
 
 
 class TaskCreationResponse(BaseModel):
+    """The task an operation made, or the one that already holds its declared retry key."""
+
     task_id: str
+    created: bool = Field(
+        description="False when the type's retry key already has this task and none was made."
+    )
 
 
 class TaskReplayAvailability(BaseModel):
@@ -139,6 +145,7 @@ class TaskReplayAvailability(BaseModel):
             "task_type_not_declared",
             "specialist_unavailable",
             "input_invalid",
+            "one_task_per_retry_key",
             "source_identity_unavailable",
             "not_task_session",
             "task_source_unavailable",
@@ -202,6 +209,11 @@ def register_task_catalog_routes(
             valid = False
         if not valid:
             return TaskReplayAvailability(available=False, unavailable_reason="input_invalid")
+        if spec.creation is not None and spec.creation.retry_key is not None:
+            # The key's task is this one, or a later one: a replay would only return it.
+            return TaskReplayAvailability(
+                available=False, unavailable_reason="one_task_per_retry_key"
+            )
         if (task.session_id is None) != (task.session_instance_id is None):
             return TaskReplayAvailability(
                 available=False, unavailable_reason="source_identity_unavailable"
@@ -320,11 +332,21 @@ def register_task_catalog_routes(
             raise HTTPException(409, detail={"code": "task_creation_conflict"}) from None
         except NotImplementedError:
             raise HTTPException(501, detail={"code": "task_creation_unsupported"}) from None
+        except (TaskRetryBudgetExhausted, TaskEventAlreadyCompleted) as exc:
+            if spec.creation is None or spec.creation.retry_key is None:
+                # An event's own key, not one task per input: nothing was created.
+                raise HTTPException(422, detail={"code": "task_creation_invalid"}) from None
+            holder = await store.load_task(exc.state.latest_task_id)
+            if holder is None:
+                raise HTTPException(409, detail={"code": "task_creation_result_deleted"}) from None
+            if cayu_app.redact_json(holder.id) != holder.id:
+                raise HTTPException(503, detail={"code": "task_creation_result_invalid"}) from None
+            return TaskCreationResponse(task_id=holder.id, created=False)
         except (TypeError, ValueError):
             raise HTTPException(422, detail={"code": "task_creation_invalid"}) from None
         if result.id != task_id:
             raise HTTPException(503, detail={"code": "task_creation_result_invalid"})
-        return TaskCreationResponse(task_id=result.id)
+        return TaskCreationResponse(task_id=result.id, created=True)
 
     @mutation_router.post(
         "/task-graphs", response_model=TaskGraphCreationResponse, dependencies=protected
@@ -371,6 +393,15 @@ def register_task_catalog_routes(
             spec = declaration(node.type)
             if isinstance(spec, str):
                 raise HTTPException(422, detail={"code": spec})
+            if spec.creation is not None and spec.creation.retry_key is not None:
+                raise HTTPException(
+                    422,
+                    detail={
+                        "code": "task_graph_retry_key_unsupported",
+                        "message": "A task type that declares a retry_key can't be used in a "
+                        "task graph.",
+                    },
+                )
             try:
                 valid = task_input_validator(spec).is_valid(node.input)
             except Exception:

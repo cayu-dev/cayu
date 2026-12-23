@@ -54,3 +54,17 @@ test("a recovery rejection cannot establish that the original unknown operation 
   await owner.submit({ type: "other", input: {} })
   assert.deepEqual(calls[0], calls[2])
 })
+
+test("an answer that names an existing task isn't reported as a new one", async () => {
+  for (const [created, existing] of [
+    [false, true],
+    [true, false],
+    [undefined, false],
+  ]) {
+    const owner = new TaskOperation(async () => ({ task_id: "held", created }))
+    await owner.submit({ type: "report", input: {} })
+    assert.equal(owner.state.phase, "succeeded")
+    assert.equal(owner.state.taskId, "held")
+    assert.equal(owner.state.existing, existing)
+  }
+})

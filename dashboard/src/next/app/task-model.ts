@@ -157,6 +157,7 @@ const REPLAY_UNAVAILABLE: Record<ReplayUnavailable, string> = {
     "Only the agent's code starts tasks of this type; it isn't one you can create here.",
   specialist_unavailable: "The specialist that runs it isn't available.",
   input_invalid: "Its input no longer fits its task type.",
+  one_task_per_retry_key: "Its task type allows one task for each input.",
   source_identity_unavailable: "Its original run can't be matched exactly.",
   not_task_session: "It wasn't started as a task.",
   task_source_unavailable: "Its original run can't be found.",

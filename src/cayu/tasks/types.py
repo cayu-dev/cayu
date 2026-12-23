@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from jsonschema import Draft202012Validator, SchemaError
 from pydantic import (
@@ -12,6 +12,7 @@ from pydantic import (
     StrictBool,
     StrictInt,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -30,6 +31,7 @@ from cayu._validation import (
 )
 from cayu.tasks._concurrency_keys import ConcurrencyKey
 from cayu.tasks.records import TASK_MAX_RESTARTS_LIMIT
+from cayu.tasks.retry_budgets import validate_task_retry_key
 
 
 class TaskCreationDefaults(BaseModel):
@@ -42,6 +44,10 @@ class TaskCreationDefaults(BaseModel):
     ``{"site": "docs"}`` the key ``audit-docs``. The field must then hold a string or
     an integer that makes a valid key; other input is refused when the task is
     created, so make the field required in the type's input schema.
+
+    ``retry_key`` and ``retry_key_input`` make a key the same way, and the tasks of one
+    key are one task, as with ``create_task_once``: creating it again, whoever asks,
+    returns the task that is queued, running or completed for the key.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -49,6 +55,11 @@ class TaskCreationDefaults(BaseModel):
     title: str | None = None
     concurrency_key: ConcurrencyKey = None
     concurrency_key_input: str | None = Field(default=None, max_length=256)
+    #: Left out of JSON when unset, so a declaration without them keeps its identity.
+    retry_key: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    retry_key_input: str | None = Field(
+        default=None, max_length=256, exclude_if=lambda value: value is None
+    )
     restartable: StrictBool = False
     max_restarts: StrictInt | None = Field(default=None, ge=0, le=TASK_MAX_RESTARTS_LIMIT)
 
@@ -57,17 +68,24 @@ class TaskCreationDefaults(BaseModel):
     def validate_title(cls, value: str | None) -> str | None:
         return None if value is None else require_nonblank(value, "title")
 
-    @field_validator("concurrency_key_input")
+    @field_validator("concurrency_key_input", "retry_key_input")
     @classmethod
-    def validate_key_input(cls, value: str | None) -> str | None:
+    def validate_key_input(cls, value: str | None, info: ValidationInfo) -> str | None:
         if value is None:
             return None
-        return require_durable_clean_nonblank(value, "concurrency_key_input")
+        return require_durable_clean_nonblank(value, info.field_name or "key input")
+
+    @field_validator("retry_key")
+    @classmethod
+    def validate_retry_key(cls, value: str | None) -> str | None:
+        return None if value is None else validate_task_retry_key(value)
 
     @model_validator(mode="after")
     def validate_combination(self) -> TaskCreationDefaults:
         if self.concurrency_key_input is not None and self.concurrency_key is None:
             raise ValueError("concurrency_key_input requires concurrency_key, the key's beginning.")
+        if self.retry_key_input is not None and self.retry_key is None:
+            raise ValueError("retry_key_input requires retry_key, the key's beginning.")
         if self.max_restarts is not None and not self.restartable:
             raise ValueError("max_restarts requires restartable=True.")
         return self
@@ -160,26 +178,43 @@ def declared_concurrency_key(spec: TaskTypeSpec, task_input: dict[str, Any]) -> 
     message names the field and never its value.
     """
 
+    return _declared_key(spec, task_input, "concurrency_key")
+
+
+def declared_retry_key(spec: TaskTypeSpec, task_input: dict[str, Any]) -> str | None:
+    """The retry key ``spec`` gives a task with ``task_input``, or ``None``.
+
+    Raises ``ValueError`` as ``declared_concurrency_key`` does.
+    """
+
+    return _declared_key(spec, task_input, "retry_key")
+
+
+def _declared_key(
+    spec: TaskTypeSpec,
+    task_input: dict[str, Any],
+    name: Literal["concurrency_key", "retry_key"],
+) -> str | None:
     creation = spec.creation
-    if creation is None or creation.concurrency_key is None:
+    beginning = None if creation is None else getattr(creation, name)
+    if beginning is None:
         return None
-    if creation.concurrency_key_input is None:
-        return creation.concurrency_key
-    value = task_input.get(creation.concurrency_key_input)
+    field = getattr(creation, f"{name}_input")
+    if field is None:
+        return beginning
+    label = name.replace("_", " ")
+    value = task_input.get(field)
     if type(value) not in (str, int) or value == "":
         raise ValueError(
-            f"Task input field {creation.concurrency_key_input!r} must be a nonempty string or "
-            "an integer: the task type's concurrency key needs it."
+            f"Task input field {field!r} must be a nonempty string or "
+            f"an integer: the task type's {label} needs it."
         )
     try:
         # The finished key passes the same validation as a declared one.
-        key = TaskCreationDefaults(concurrency_key=f"{creation.concurrency_key}{value}")
+        key = TaskCreationDefaults.model_validate({name: f"{beginning}{value}"})
     except ValidationError:
-        raise ValueError(
-            f"Task input field {creation.concurrency_key_input!r} doesn't make a valid "
-            "concurrency key."
-        ) from None
-    return key.concurrency_key
+        raise ValueError(f"Task input field {field!r} doesn't make a valid {label}.") from None
+    return getattr(key, name)
 
 
 def apply_creation_defaults(
@@ -187,8 +222,9 @@ def apply_creation_defaults(
 ) -> TaskCreate:
     """``request`` with the creation fields ``spec`` declares; a title it has is kept.
 
-    The concurrency key comes from ``request.input``, so call this once the input is
-    final. A graph member stays not restartable, since no task of a graph can be.
+    The keys come from ``request.input``, so call this once the input is final. A graph
+    member stays not restartable, since no task of a graph can be, and a type with a
+    ``retry_key`` can't be one: a graph's tasks are always its own.
     """
 
     from cayu.tasks.creation import copy_task_create
@@ -196,17 +232,23 @@ def apply_creation_defaults(
     creation = spec.creation
     if creation is None:
         return request
+    if graph_member and creation.retry_key is not None:
+        raise ValueError("A task type that declares a retry_key can't be used in a task graph.")
     restartable = creation.restartable and not graph_member
-    return copy_task_create(
+    created = copy_task_create(
         request.model_copy(
             update={
                 "title": creation.title if request.title is None else request.title,
                 "concurrency_key": declared_concurrency_key(spec, request.input),
+                "retry_key": declared_retry_key(spec, request.input),
                 "restartable": restartable,
                 "max_restarts": creation.max_restarts if restartable else None,
             }
         )
     )
+    # Every way of queueing it takes one task at a time, a plain ``create_task`` too.
+    created._one_task_per_retry_key = creation.retry_key is not None
+    return created
 
 
 def task_create_for(
@@ -215,9 +257,13 @@ def task_create_for(
     """The ``TaskCreate`` every path makes for a task of type ``spec`` with ``task_input``.
 
     Use it in the application's own code and for a ``TaskSeries`` template, so those
-    tasks get the same agent, title, concurrency key and restart settings as ones made
+    tasks get the same agent, title, keys and restart settings as ones made
     with ``cayu task create`` or ``POST /api/tasks``. Raises ``ValueError`` when the
-    input doesn't match the type's schema or can't complete its concurrency key.
+    input doesn't match the type's schema or can't complete one of its keys.
+
+    Queue a type that declares a ``retry_key`` with ``create_task_once``, which returns
+    the key's task when it has one: ``create_task`` raises ``TaskRetryKeyHeld`` while that
+    task is queued or running. A series can't use such a type.
     """
 
     from cayu.tasks.creation import TaskCreate

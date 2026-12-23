@@ -383,6 +383,7 @@ from cayu.tasks.retry_budgets import (
     expire_task_retry_key,
     observe_task_retry_key_transition,
     raise_task_retry_key_closed,
+    retry_key_task_holds,
     stored_task_retry_key_state,
     task_event_retry_refusal,
     task_retry_key_request,
@@ -3852,8 +3853,12 @@ class SQLiteTaskStore(TaskStore):
             budget=keyed[1],
             task_id=task.id,
             now=self._clock(),
-            budget_is_explicit=request.retry_budget is not None,
+            budget_is_explicit=request.retry_budget is not None
+            and not request._one_task_per_retry_key,
             implicit_budget=request.retry_budget is None and request.retry_policy is None,
+            held=request._one_task_per_retry_key
+            and prior is not None
+            and retry_key_task_holds(request, self._load_task_unlocked(prior.latest_task_id)),
         )
         if state is not prior:
             self._connection.execute(
