@@ -62,9 +62,16 @@ from cayu.cli._cloud_settings import _cell
 
 #: The `cases` commands that turn case review on or off.
 WRITES = ("enable", "disable")
+ALLOWANCE_WRITES = ("set-portable-allowance", "withdraw-portable-allowance")
+_DISCLOSURE = (
+    "The evaluator for this Agent is shown the full development roster. "
+    "It may be able to tell which groups are held out. Each admission spends one submission "
+    "and is never refunded. A new confirmed-case mission needs two free submissions, "
+    "one for the original and one for a candidate. Both the sealed and portable limits apply."
+)
 #: The `cases` commands that change the Agent's: turning case review on or off, starting
 #: Compass's case writers or marking them to run again, and deciding a proposed case.
-CHANGES = (*WRITES, "write", "retry-writers", "edit", "confirm", "discard")
+CHANGES = (*WRITES, *ALLOWANCE_WRITES, "write", "retry-writers", "edit", "confirm", "discard")
 #: The `cases` commands that keep requests on this computer, as the person signed in
 #: (`_cloud_case_state`).
 KEEPING = ("write", "writes", "list", "show", "edit", "confirm", "discard")
@@ -162,6 +169,37 @@ def add_cases_parser(
     disable.add_argument("--application", required=True, help=APPLICATION_HELP)
     disable.add_argument("--yes", action="store_true", help="Turn it off without asking first.")
     add_output_argument(disable, render_cases)
+    for name, help_text in (
+        (
+            "allowance",
+            "Show the Agent's sealed and portable submission limits and remaining submissions.",
+        ),
+        (
+            "set-portable-allowance",
+            "Set the lifetime portable total as an Organization admin. " + _DISCLOSURE,
+        ),
+        (
+            "withdraw-portable-allowance",
+            "Withdraw the Agent's portable approval as an Organization admin.",
+        ),
+    ):
+        command = actions.add_parser(name, help=help_text, description=help_text)
+        command.add_argument("--application", required=True, help=APPLICATION_HELP)
+        if name == "set-portable-allowance":
+            command.add_argument(
+                "--raised-to", type=int, required=True, help="Lifetime total, 1 to 1,000."
+            )
+            command.add_argument("--reason", help="Optional reason, up to 4,096 characters.")
+            command.add_argument(
+                "--accept-full-development-roster",
+                action="store_true",
+                help="Required with --yes. " + _DISCLOSURE,
+            )
+        if name in ALLOWANCE_WRITES:
+            command.add_argument(
+                "--yes", action="store_true", help="Confirm this change without a prompt."
+            )
+        add_output_argument(command, _render_allowance)
     add_write_parsers(actions, seconds=seconds, render=render_writes)
     add_retry_parser(actions, render=render_retry)
     add_review_parsers(actions, render=render_review)
@@ -208,6 +246,8 @@ def cases_command(
             recovery_arguments=recovery_arguments,
         )
     path = f"/v1/applications/{quote(application_id, safe='')}/case-review"
+    if action in ("allowance", *ALLOWANCE_WRITES):
+        return _allowance(arguments, client, application_id, path, recovery_arguments)
     if action == "disable" and not arguments.yes and not _confirmed(application_id):
         raise _command_error("not_confirmed", "Nothing was changed.")
     try:
@@ -239,6 +279,112 @@ def cases_command(
             else None
         ),
     }
+
+
+def _allowance(
+    arguments: argparse.Namespace,
+    client: CloudApiClient,
+    agent: str,
+    path: str,
+    recovery: Sequence[str],
+) -> dict[str, Any]:
+    action = arguments.cases_command
+    if not arguments.timeout_seconds_given:
+        client = dataclasses.replace(
+            client, timeout_seconds=max(client.timeout_seconds, CHANGE_TIMEOUT_SECONDS)
+        )
+    method = "GET"
+    payload: dict[str, object] | None = None
+    if action in ALLOWANCE_WRITES:
+        setting = action == "set-portable-allowance"
+        if setting:
+            total = arguments.raised_to
+            if not 1 <= total <= 1000 or len(arguments.reason or "") > 4096:
+                raise _command_error(
+                    "invalid_allowance",
+                    "Use a lifetime total from 1 to 1,000 and a reason of at most 4,096 characters.",
+                )
+            method = "PUT"
+            payload = {"raised_to": total, "disclosure": "full-development-roster-v1"}
+            if arguments.reason:
+                payload["reason"] = arguments.reason
+            question = f"Set the portable allowance for Agent {_cell(agent)} to {total}?"
+            print(_DISCLOSURE, file=sys.stderr)
+            if arguments.yes and not arguments.accept_full_development_roster:
+                raise _command_error(
+                    "confirmation_required",
+                    "With --yes, also pass --accept-full-development-roster to agree. Nothing changed.",
+                )
+        else:
+            method = "DELETE"
+            question = f"Withdraw portable approval for Agent {_cell(agent)}? This stops new portable admissions without refunding any submissions."
+        if not arguments.yes:
+            if not sys.stdin.isatty():
+                raise _command_error(
+                    "confirmation_required",
+                    "Run at a terminal to confirm or see --help for noninteractive confirmation. Nothing changed.",
+                )
+            print(question + " [y/N] ", end="", file=sys.stderr, flush=True)
+            if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
+                raise _command_error("not_confirmed", "Nothing was changed.")
+    endpoint = "/sealed-budget" if method == "GET" else "/portable-allowance"
+    try:
+        result = client.request(method, path + endpoint, payload=payload)
+        if (
+            any(
+                type(result.get(key)) is not int or result[key] < 0
+                for key in ("allowance", "count", "left")
+            )
+            or result["left"] != max(0, result["allowance"] - result["count"])
+            or "raised_to" not in result
+            or (
+                method != "GET"
+                and result["raised_to"] != (payload["raised_to"] if payload else None)
+            )
+        ):
+            raise CloudApiError("api_response_invalid", "Cloud returned an invalid allowance.")
+    except CloudApiError as exc:
+        if method != "GET" and (
+            _answer_lost(exc)
+            or (exc.code is None and (exc.status_code or 0) >= 500)
+            or exc.code == "case_review_outcome_unknown"
+            or exc.category == "api_response_invalid"
+        ):
+            read = _command("allowance", agent, recovery)
+            raise _reworded(
+                exc,
+                f"The change may have gone through. Check `{read}` before deciding whether to change it again.",
+            ) from None
+        if _route_missing(exc):
+            raise _reworded(exc, "This Cloud does not support this allowance command.") from None
+        if exc.code == "person_required":
+            raise _reworded(
+                exc,
+                "Sign in with `cayu cloud login` and run without an API key. Only an Organization admin can change this allowance.",
+            ) from None
+        raise
+    return {"operation": f"cases.{action}", "result": result}
+
+
+def _render_allowance(output: Mapping[str, Any]) -> str:
+    result = output["result"]
+    used = _cell(result.get("count"))
+    if output["operation"] == "cases.allowance":
+        sealed = f"Sealed submissions: {used} used, {_cell(result.get('left'))} left of {_cell(result.get('allowance'))}."
+        if "portable_left" not in result or "portable_raised_to" not in result:
+            return sealed + "\nPortable allowance unavailable on this case service."
+        total = result["portable_raised_to"]
+        return (
+            sealed
+            + f"\nPortable approval: {_cell(total) if total is not None else 'none'}, {_cell(result['portable_left'])} left under both limits."
+        )
+    total = result.get("raised_to")
+    approved = (
+        f"Portable total set to {_cell(total)}."
+        if total is not None
+        else "Portable approval withdrawn."
+    )
+    return f"{approved} {used} used, {_cell(result.get('left'))} left under both limits."
 
 
 def _confirmed(application_id: str) -> bool:

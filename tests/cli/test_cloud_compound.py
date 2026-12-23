@@ -186,6 +186,8 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
             "up, so missions can't start yet.",
         ),
         (409, "confirmed_cases_unavailable", "Cloud cannot attach confirmed cases."),
+        (409, "portable_allowance_required", "Ask an admin to raise the portable allowance."),
+        (503, "portable_allowance_unavailable", "Cloud could not check the portable allowance."),
         (
             409,
             "sealed_cohort_spent",

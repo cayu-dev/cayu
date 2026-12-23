@@ -668,3 +668,103 @@ def test_enable_on_an_agent_already_on_reads_as_status(
     assert code == 0
     assert fake.changes() == [("PUT", _ROUTE)]
     assert output["grant_command"] == "cayu cloud cases enable --application example-agent"
+
+
+def test_portable_budget_distinguishes_missing_from_withdrawn(cloud, capsys) -> None:
+    record = dict(allowance=5, count=2, left=3, derived_allowance=5, raised_to=None)
+    fake = cloud({})
+    for extra, expected in (
+        ({}, "Portable allowance unavailable"),
+        (dict(portable_raised_to=None, portable_left=0), "none, 0 left"),
+        (dict(portable_raised_to=8, portable_left=3), "8, 3 left under both limits"),
+    ):
+        fake.routes["GET", _ROUTE + "/sealed-budget"] = httpx.Response(
+            200, json={**record, **extra}
+        )
+        code, out, _ = _text(["allowance", "--application", "Example agent"], capsys)
+        assert code == 0 and expected in out
+        assert "2 used, 3 left of 5" in out and not fake.changes()
+
+
+def test_portable_total_requires_explicit_disclosure_before_sending(
+    cloud, capsys, monkeypatch
+) -> None:
+    route = _ROUTE + "/portable-allowance"
+    response = dict(raised_to=8, allowance=5, derived_allowance=0, left=3, count=2)
+    fake = cloud({("PUT", route): httpx.Response(200, json=response)})
+    args = [
+        "set-portable-allowance",
+        "--application",
+        "Example agent",
+        "--raised-to",
+        "8",
+        "--reason",
+        "More trials",
+    ]
+    answer = io.StringIO("n\ny\n")
+    answer.isatty = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr("sys.stdin", answer)
+    code, _, err = _text(args, capsys)
+    assert code == 2 and not fake.changes()
+    assert "full development roster" in err and "never refunded" in err and "two free" in err
+    assert err.index("full development roster") < err.index("[y/N]")
+    code, out, _ = _text(args, capsys)
+    assert code == 0 and "8" in out and "3 left" in out
+    assert fake.changes() == [("PUT", route)]
+    assert json.loads(fake.requests[-1].content) == dict(
+        raised_to=8, disclosure="full-development-roster-v1", reason="More trials"
+    )
+    code, result = _json([*args, "--yes"], capsys)
+    assert code == 2 and result["error"]["category"] == "confirmation_required"
+    assert len(fake.changes()) == 1
+    code, result = _json([*args, "--yes", "--accept-full-development-roster"], capsys)
+    assert code == 0 and result["result"] == response
+    assert len(fake.changes()) == 2
+
+
+def test_withdraw_portable_with_no_body_or_automatic_retry(cloud, capsys) -> None:
+    route = _ROUTE + "/portable-allowance"
+    args = ["withdraw-portable-allowance", "--application", "example-agent", "--yes"]
+    fake = cloud({("DELETE", route): _refusal(504, "case_review_outcome_unknown", "Check first.")})
+    code, _, err = _text(args, capsys)
+    assert code and "cases allowance" in err
+    assert fake.changes() == [("DELETE", route)] and not fake.requests[-1].content
+    fake.routes["DELETE", route] = httpx.Response(204)
+    code, out, err = _text(args, capsys)
+    assert code and "cases allowance" in err and "withdrawn" not in out
+    assert len(fake.changes()) == 2
+    fake.routes["DELETE", route] = httpx.Response(
+        200, json=dict(raised_to=None, allowance=0, derived_allowance=0, left=0, count=2)
+    )
+    code, out, _ = _text(args, capsys)
+    assert code == 0 and "approval withdrawn" in out and "2 used" in out
+
+
+@pytest.mark.parametrize("status", [500, 503])
+def test_uncoded_allowance_error_preserves_explicit_timeout_and_recommends_a_read(
+    cloud, capsys, monkeypatch, status
+) -> None:
+    route = _ROUTE + "/portable-allowance"
+    fake = cloud({("DELETE", route): httpx.Response(status)})
+    monkeypatch.setattr(
+        cloud_cli,
+        "_cloud_client",
+        lambda *_args, **_kwargs: CloudApiClient(
+            api_url="https://cloud.example", api_key="login-token", timeout_seconds=5
+        ),
+    )
+    code = main(
+        [
+            "cloud",
+            "--timeout-seconds",
+            "5",
+            "cases",
+            "withdraw-portable-allowance",
+            "--application",
+            "example-agent",
+            "--yes",
+        ]
+    )
+    assert code and "cases allowance" in capsys.readouterr().err
+    assert fake.changes() == [("DELETE", route)]
+    assert fake.requests[-1].extensions["timeout"]["read"] == 5
