@@ -176,6 +176,15 @@ def add_inbox_parser(subparsers: Any) -> None:
         )
         _add_continuation_options(command)
         if decision == "approve":
+            command.add_argument(
+                "--knowledge-seen",
+                metavar="DIGEST",
+                help=(
+                    "Approve only what you were shown: the knowledge digest `cayu inbox show` "
+                    "printed. Refused with knowledge_changed, and the call keeps waiting, "
+                    "when what it rests on has changed since."
+                ),
+            )
             _add_grant_options(command)
         _add_review_options(command)
         _add_target_options(command)
@@ -1071,6 +1080,8 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
         body["reason"] = args.reason
     if decision == "recover":
         body.update(args.recover_evidence)
+    if getattr(args, "knowledge_seen", None) is not None:
+        body["knowledge_seen"] = args.knowledge_seen
     if getattr(args, "claim_task", False):
         body["task_continuation"] = "claim"
     if getattr(args, "adopt_profile", False):
@@ -1342,7 +1353,10 @@ def _print_state(state: dict[str, Any]) -> None:
         deadline = item.get("execution_deadline")
         if isinstance(deadline, dict):
             rows.append(("deadline", deadline.get("expires_at")))
-        rows.append(("relies on", _relied_on_text(state.get("knowledge_relied_on"))))
+        relied = state.get("knowledge_relied_on")
+        rows.append(("relies on", _relied_on_text(relied)))
+        if isinstance(relied, dict):
+            rows.append(("knowledge digest", relied.get("digest")))
     settlement = state.get("settlement")
     if isinstance(settlement, dict):
         decided_by = settlement.get("decided_by") or {}

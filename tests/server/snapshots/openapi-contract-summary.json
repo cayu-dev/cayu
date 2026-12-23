@@ -20135,6 +20135,7 @@
             "not_settleable",
             "conflict",
             "profile_changed",
+            "knowledge_changed",
             "evidence_rejected",
             "outcome_still_unknown"
           ],
@@ -20741,6 +20742,11 @@
           "title": "Complete",
           "type": "boolean"
         },
+        "digest": {
+          "description": "Names all of the above. Send it as knowledge_seen when approving, and the approval is refused if this is no longer what the call rests on.",
+          "title": "Digest",
+          "type": "string"
+        },
         "in_doubt": {
           "description": "A listed revision is flagged, replaced, retired, gone, or couldn't be read. It says nothing about what is withheld.",
           "title": "In Doubt",
@@ -20770,7 +20776,8 @@
       "required": [
         "revisions",
         "in_doubt",
-        "complete"
+        "complete",
+        "digest"
       ],
       "title": "InboxKnowledgeReliance",
       "type": "object"
@@ -21006,7 +21013,7 @@
     },
     "InboxSettleRequest": {
       "additionalProperties": false,
-      "description": "A person's decision on one inbox item.\n\n``approve`` and ``deny`` settle an approval. Every decision accepts an optional\ndurable ``reason``.\n``approve`` can carry the changed ``arguments`` the tool runs with, or an\n``approval_revision`` naming an edit the application stored itself.\n``answer`` settles a question. ``recover`` settles a recovery item with the\nevidence its ``recovery`` names (``structured``, or ``outcome`` and ``message``)\nand a ``reason``, continuing its session; when its ``recovery.answer_required``\nit also takes the question's ``answer``. ``dismiss`` settles a recovery item by\nabandoning its session, or an approval or question whose session can't resume\nby closing that session, and requires a ``reason``. ``keep`` and ``drop``\nsettle a knowledge proposal, and ``acknowledge`` a notice. An approval can\ncarry ``profile_adoption`` to settle after an upgrade changed the\napplication's execution profile.\n``review_reference`` is\nrequired when the application configures a human-review policy; read it from\n``GET /api/sessions/{id}/human-review``.\nTask-linked approvals and questions require ordinary worker/handoff authority,\nor explicit ``task_continuation=\"claim\"`` to acquire a new workerless handoff.\nControlled claims never borrow an active worker's authority.",
+      "description": "A person's decision on one inbox item.\n\n``approve`` and ``deny`` settle an approval. Every decision accepts an optional\ndurable ``reason``.\n``approve`` can carry the changed ``arguments`` the tool runs with, or an\n``approval_revision`` naming an edit the application stored itself.\n``answer`` settles a question. ``recover`` settles a recovery item with the\nevidence its ``recovery`` names (``structured``, or ``outcome`` and ``message``)\nand a ``reason``, continuing its session; when its ``recovery.answer_required``\nit also takes the question's ``answer``. ``dismiss`` settles a recovery item by\nabandoning its session, or an approval or question whose session can't resume\nby closing that session, and requires a ``reason``. ``keep`` and ``drop``\nsettle a knowledge proposal, and ``acknowledge`` a notice. An approval can\ncarry ``profile_adoption`` to settle after an upgrade changed the\napplication's execution profile.\nAn approval can carry ``knowledge_seen``, the ``digest`` of the\n``knowledge_relied_on`` its approver was shown, and is refused with\n``knowledge_changed`` when the call no longer rests on that.\n``review_reference`` is\nrequired when the application configures a human-review policy; read it from\n``GET /api/sessions/{id}/human-review``.\nTask-linked approvals and questions require ordinary worker/handoff authority,\nor explicit ``task_continuation=\"claim\"`` to acquire a new workerless handoff.\nControlled claims never borrow an active worker's authority.",
       "properties": {
         "answer": {
           "anyOf": [
@@ -21055,6 +21062,18 @@
           ],
           "title": "Decision",
           "type": "string"
+        },
+        "knowledge_seen": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Knowledge Seen"
         },
         "message": {
           "anyOf": [
@@ -36178,6 +36197,19 @@
         },
         "decision": {
           "$ref": "#/components/schemas/ToolApprovalDecision"
+        },
+        "knowledge_seen": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The digest of the knowledge_relied_on the approver was shown. The approval is refused (409) when the call no longer rests on that.",
+          "title": "Knowledge Seen"
         },
         "limits": {
           "anyOf": [

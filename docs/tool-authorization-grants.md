@@ -309,6 +309,10 @@ left running behind a closed stream:
 5. Activate the grant once the runtime has durably approved the call with one
    of the grant's request digests.
 
+When the approval says what its approver was shown (`knowledge_seen`), step 3 waits until
+that is confirmed, just before the approval is claimed: an approval refused because the
+knowledge changed leaves no grant, and the next one may ask for other terms.
+
 A staged grant never authorizes anything. If the process stops after step 3,
 the approval is still pending and retrying the same call continues from the
 staged grant. If it stops after step 4, the call already ran exactly once and

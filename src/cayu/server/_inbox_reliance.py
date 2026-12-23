@@ -8,9 +8,15 @@ which takes the caller and holds back what the knowledge and notice routes would
 
 from __future__ import annotations
 
+import asyncio
+import hmac
+import json
 import logging
+from contextvars import copy_context
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
+from cayu.knowledge._approved_call_check import KnowledgeChangedSinceSeen
 from cayu.knowledge.reliance import (
     KnowledgeRelianceNow,
     KnowledgeReliedOnNow,
@@ -53,25 +59,21 @@ async def inbox_knowledge_reliance(
     now = await knowledge_relied_on(cayu_app, session_id, approval_id)
     if now is None:
         return None
-    if not _limited(person, gate, roles):
-        return InboxKnowledgeReliance(
-            revisions=[_revision(revision) for revision in now.revisions],
-            in_doubt=now.in_doubt,
-            complete=now.complete,
-            incomplete_because=list(now.incomplete_because),
-        )
-    return await _limited_view(now, person, gate, workflow, roles)
+    return await _view(now, person, gate, workflow, roles)
 
 
 def with_approver_access(
     request: ToolApprovalRequest,
     *,
+    app: Any,
     person: AuthContext | None,
     gate: InboxAccessGate,
     workflow: KnowledgeReviewWorkflow | None,
     roles: ControlPlaneRoles | None,
+    seen: str | None = None,
 ) -> ToolApprovalRequest:
-    """``request``, saying what ``person`` can't see of what the call rests on.
+    """``request``, saying what ``person`` can't see of what the call rests on, and, with
+    the ``digest`` of what their card showed as ``seen``, that they approve only that.
 
     The approval keeps that with the doubts it covers. It is judged on the very read
     those doubts come from, by the rule ``inbox_knowledge_reliance`` shows a card with.
@@ -83,7 +85,76 @@ def with_approver_access(
             return (await _limited_view(now, person, gate, workflow, roles)).withheld
 
         request._knowledge_withheld = withheld
+    if seen is not None:
+        named = request.session_id, request.approval_id
+        # The approval runs with the session's own access to resources, which can be
+        # narrower than what the card was read with. The card is read again as it was.
+        here = copy_context()
+
+        async def card() -> bool:
+            # A caller may name both by their public aliases.
+            session_id = await app._resolve_public_session_id(named[0])
+            approval_id = await app._resolve_public_action_linkage(
+                session_id=session_id, value=named[1], field_name="approval_id"
+            )
+            shown = await inbox_knowledge_reliance(
+                app,
+                session_id,
+                approval_id,
+                person=person,
+                gate=gate,
+                workflow=workflow,
+                roles=roles,
+            )
+            return shown is not None and hmac.compare_digest(shown.digest, seen)
+
+        async def as_seen() -> bool:
+            return await asyncio.create_task(card(), context=here.copy())
+
+        request._knowledge_as_seen = as_seen
     return request
+
+
+def conflict_detail(error: BaseException, message: str) -> str | dict[str, str]:
+    """A 409's ``detail``: ``message``, under a code when a client must tell it apart."""
+
+    if isinstance(error, KnowledgeChangedSinceSeen):
+        return {"code": "knowledge_changed", "message": message}
+    return message
+
+
+async def _view(
+    now: KnowledgeRelianceNow,
+    person: AuthContext | None,
+    gate: InboxAccessGate,
+    workflow: KnowledgeReviewWorkflow | None,
+    roles: ControlPlaneRoles | None,
+) -> InboxKnowledgeReliance:
+    """``now`` as ``person`` may see it."""
+
+    if _limited(person, gate, roles):
+        return await _limited_view(now, person, gate, workflow, roles)
+    return _shown(
+        revisions=[_revision(revision) for revision in now.revisions],
+        in_doubt=now.in_doubt,
+        complete=now.complete,
+        incomplete_because=list(now.incomplete_because),
+    )
+
+
+def _shown(**fields: Any) -> InboxKnowledgeReliance:
+    """The answer with the digest of everything in it, which an approval can send back."""
+
+    shown = InboxKnowledgeReliance(digest="", **fields)
+    said = shown.model_dump(mode="json", exclude={"digest"})
+    # Stores are read side by side, so what was found can come in any order.
+    said["incomplete_because"].sort()
+    for revision in said["revisions"]:
+        revision["shown_as"].sort()
+        revision["flags"].sort()
+    said["revisions"].sort(key=lambda revision: json.dumps(revision, sort_keys=True))
+    digest = sha256(json.dumps(said, sort_keys=True).encode()).hexdigest()
+    return shown.model_copy(update={"digest": digest})
 
 
 def _limited(
@@ -133,7 +204,7 @@ async def _limited_view(
             reasons.append("flags_unavailable")
         if any(flag.store_id is None for revision in shown for flag in revision.open_flags):
             reasons.append("flag_store_unnamed")
-    return InboxKnowledgeReliance(
+    return _shown(
         revisions=[_revision(revision) for revision in shown],
         in_doubt=any(revision.in_doubt for revision in shown),
         complete=not reasons,

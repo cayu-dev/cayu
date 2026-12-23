@@ -16,7 +16,7 @@ import {
 import { cn } from "@kit/lib"
 import { Button } from "@kit/ui"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Fragment, type ReactNode, useState } from "react"
+import { Fragment, type ReactNode, useEffect, useRef, useState } from "react"
 import { relativeTime } from "../format"
 import { type PartChange, useDraft, useInboxHost } from "../host"
 import { partKeys } from "../keys"
@@ -32,7 +32,7 @@ import type {
 import { isProfileChangedConflict, withProfileAdoption } from "./inbox-adoption"
 import { approvalMarks } from "./inbox-approval"
 import { noticeLines } from "./inbox-notice"
-import { relianceNotes } from "./inbox-reliance"
+import { isKnowledgeChangedConflict, relianceNotes, withKnowledgeSeen } from "./inbox-reliance"
 import { inboxKeys, refreshAfterChange } from "./keys"
 
 const KIND: Record<InboxItem["kind"], { icon: KitIcon; label: string }> = {
@@ -118,6 +118,12 @@ export function InboxCard({
     refetchInterval: pollMs,
     retry: false,
   })
+  // What the open section last showed. A read that ends after it was closed isn't seen.
+  const shown = reliedOpen ? reliedOn.data?.knowledge_relied_on?.digest : undefined
+  const seen = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (shown) seen.current = shown
+  }, [shown])
   const queryClient = useQueryClient()
   // Kept by the host until sent, so a sign-in reload or gate can't drop what was typed.
   const [answer, setAnswer] = useDraft(`inbox:${item.id}:answer`, "")
@@ -137,7 +143,9 @@ export function InboxCard({
   // The Inbox's own queries, then the host's, by contract.
   const refresh = (change: PartChange) => refreshAfterChange(queryClient, host, change)
   const settleItem = useMutation({
-    mutationFn: (body: InboxSettleRequest) => api.settle(item.id, body),
+    // Every way to approve on this card ends here, a protected review's and a retry too.
+    mutationFn: (body: InboxSettleRequest) =>
+      api.settle(item.id, withKnowledgeSeen(body, seen.current)),
     onSuccess: (state, body) => {
       // Sent: nothing of it is a draft any more.
       setAnswer("")
@@ -146,6 +154,12 @@ export function InboxCard({
       setClaimTask(false)
       setOverride(false)
       return refresh({ part: "inbox", item: state, decision: body.decision })
+    },
+    onError: (error) => {
+      if (!isKnowledgeChangedConflict(error)) return
+      // Show what it rests on now, before the next approval can name it as seen.
+      setReliedOpen(true)
+      void reliedOn.refetch()
     },
   })
   const recover = useMutation({
@@ -523,6 +537,7 @@ export function InboxCard({
         {item.kind === "approval" && !!api.item && (
           <details
             className="text-xs text-muted-foreground"
+            open={reliedOpen}
             onToggle={(event) => setReliedOpen(event.currentTarget.open)}
           >
             <summary className="cursor-pointer">Knowledge it rests on</summary>

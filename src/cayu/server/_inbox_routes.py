@@ -59,6 +59,7 @@ from cayu.execution_profiles import (
     ExecutionProfileAdoptionIntent,
     ExecutionProfileComponentClass,
 )
+from cayu.knowledge._approved_call_check import KnowledgeChangedSinceSeen
 from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
 from cayu.knowledge.corrections import knowledge_correction_target, proposed_edit_record
 from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
@@ -558,6 +559,8 @@ def _refused_settlement(
     cause = exc.__cause__
     if isinstance(cause, ProviderNotRegistered):
         return "not_settleable", str(exc.detail)
+    if isinstance(cause, KnowledgeChangedSinceSeen):
+        return "knowledge_changed", str(cause)
     # A run-settings mismatch is the same refusal with a narrower cause.
     if not isinstance(cause, ExecutionProfileMismatchError) or type(cause) not in (
         ExecutionProfileMismatchError,
@@ -1560,12 +1563,14 @@ def inbox_operations(
         if isinstance(request, ToolApprovalRequest):
             request = with_approver_access(
                 request,
+                app=cayu_app,
                 person=auth_context,
                 gate=inbox_gate,
                 workflow=(
                     None if knowledge_review_workflow is None else knowledge_review_workflow()
                 ),
                 roles=control_plane_roles,
+                seen=body.knowledge_seen,
             )
         stream = (
             controlled_inbox_continuation(cayu_app, request, item.reference)

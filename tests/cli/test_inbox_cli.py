@@ -1092,6 +1092,35 @@ def test_an_approval_is_settled_with_a_changed_profile_adopted(monkeypatch, caps
     assert _json(capsys)["error"]["code"] == "profile_adoption_unsupported"
 
 
+def test_an_approval_can_name_the_knowledge_that_show_printed(monkeypatch, capsys) -> None:
+    digest = "a" * 64
+    relied = {"revisions": [], "in_doubt": False, "complete": True, "digest": digest}
+    shown = {
+        **_STATE,
+        "item": {**_PENDING, "arguments_unavailable_reason": "no_review_policy"},
+        "knowledge_relied_on": relied,
+    }
+    cloud = _cloud_cli(
+        monkeypatch, {("GET", "/inbox_a"): shown, ("POST", "/inbox_a/settle"): _SETTLED}
+    )
+    assert main(["inbox", "show", "inbox_a", "--application", "bugs"]) == 0
+    assert digest in capsys.readouterr().out
+    command = ["inbox", "approve", "inbox_a", "--application", "bugs", "--knowledge-seen", digest]
+    assert main(command) == 0
+    capsys.readouterr()
+    assert cloud.calls[-1][2]["payload"] == {"decision": "approve", "knowledge_seen": digest}
+
+    # A Cloud whose settle route doesn't take it approves nothing, and says so.
+    cloud.routes[("POST", "/inbox_a/settle")] = CloudApiError(
+        "api_request_rejected",
+        "HTTP 422.",
+        status_code=422,
+        rejected_fields=(("body.knowledge_seen", "extra_forbidden"),),
+    )
+    assert main([*command, "--json"]) == 1
+    assert _json(capsys)["error"]["code"] == "knowledge_seen_unsupported"
+
+
 def test_session_show_names_the_item_the_local_inbox_lists(monkeypatch, tmp_path, capsys) -> None:
     _local(monkeypatch, tmp_path, policy=None)
     item = _only_item(capsys)

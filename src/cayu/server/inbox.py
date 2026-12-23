@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -69,6 +69,18 @@ InboxItemStatus = Literal["pending", "settled", "superseded", "unavailable"]
 # ``evidence_rejected`` and ``outcome_still_unknown``: a recovery's reconciler found
 # the evidence doesn't match the call, or couldn't tell what happened; the item
 # stays pending.
+#: A ``digest`` of ``InboxKnowledgeReliance``, as an approval sends it back.
+KNOWLEDGE_SEEN_PATTERN = "^[0-9a-f]{64}$"
+KnowledgeSeen = Annotated[
+    str | None,
+    Field(
+        pattern=KNOWLEDGE_SEEN_PATTERN,
+        description=(
+            "The digest of the knowledge_relied_on the approver was shown. The approval is "
+            "refused (409) when the call no longer rests on that."
+        ),
+    ),
+]
 InboxConflictCode = Literal[
     "already_settled",
     "superseded",
@@ -77,6 +89,7 @@ InboxConflictCode = Literal[
     "not_settleable",
     "conflict",
     "profile_changed",
+    "knowledge_changed",
     "evidence_rejected",
     "outcome_still_unknown",
 ]
@@ -437,6 +450,12 @@ class InboxKnowledgeReliance(_InboxModel):
             "about them."
         ),
     )
+    digest: str = Field(
+        description=(
+            "Names all of the above. Send it as knowledge_seen when approving, and the "
+            "approval is refused if this is no longer what the call rests on."
+        )
+    )
 
 
 class InboxItemState(_InboxModel):
@@ -548,6 +567,9 @@ class InboxSettleRequest(_InboxModel):
     settle a knowledge proposal, and ``acknowledge`` a notice. An approval can
     carry ``profile_adoption`` to settle after an upgrade changed the
     application's execution profile.
+    An approval can carry ``knowledge_seen``, the ``digest`` of the
+    ``knowledge_relied_on`` its approver was shown, and is refused with
+    ``knowledge_changed`` when the call no longer rests on that.
     ``review_reference`` is
     required when the application configures a human-review policy; read it from
     ``GET /api/sessions/{id}/human-review``.
@@ -569,6 +591,7 @@ class InboxSettleRequest(_InboxModel):
     task_handoff_id: str | None = None
     task_continuation: Literal["claim"] | None = None
     profile_adoption: InboxProfileAdoption | None = None
+    knowledge_seen: str | None = Field(default=None, pattern=KNOWLEDGE_SEEN_PATTERN)
 
     @field_validator("task_worker_id", "task_handoff_id")
     @classmethod
@@ -618,6 +641,8 @@ class InboxSettleRequest(_InboxModel):
             raise ValueError("arguments and approval_revision require decision=approve.")
         if self.profile_adoption is not None and self.decision not in {"approve", "deny"}:
             raise ValueError("profile_adoption applies to approvals.")
+        if self.knowledge_seen is not None and self.decision != "approve":
+            raise ValueError("knowledge_seen requires decision=approve.")
         if self.decision == "answer" and self.answer is None:
             raise ValueError("answer is required for decision=answer.")
         if self.answer is not None and self.decision not in {"answer", "recover"}:

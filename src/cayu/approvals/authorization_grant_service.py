@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictInt, field_validator
 
 from cayu._clock import utc_clock
 from cayu._validation import copy_durable_json_value, copy_durable_metadata
@@ -104,6 +104,8 @@ class PreparedToolAuthorizationGrant(BaseModel):
 
     grant: ToolAuthorizationGrant
     approval_request: ToolApprovalRequest
+    # ``grant`` until it is written, when that waits for what the approver was shown.
+    _unstaged: list[ToolAuthorizationGrant] = PrivateAttr(default_factory=list)
 
 
 class ToolAuthorizationGrantService:
@@ -291,6 +293,22 @@ class ToolAuthorizationGrantService:
         )
         if authorized is not True:
             raise ToolAuthorizationGrantDenied("The actor is not authorized to create this grant.")
+        if existing is None and (as_seen := request._knowledge_as_seen) is not None:
+            # An approval of only what its approver was shown can still be refused for
+            # that. It is staged once that holds, right before the approval is claimed,
+            # so a refusal leaves the person free to choose other terms.
+            prepared = PreparedToolAuthorizationGrant(grant=draft, approval_request=request)
+            prepared._unstaged.append(draft)
+
+            async def seen_and_staged() -> bool:
+                if not await as_seen():
+                    return False
+                await self._store.stage(draft)
+                prepared._unstaged.clear()
+                return True
+
+            request._knowledge_as_seen = seen_and_staged
+            return prepared
         stored = await self._store.stage(draft)
         return PreparedToolAuthorizationGrant(grant=stored, approval_request=request)
 
@@ -328,6 +346,11 @@ class ToolAuthorizationGrantService:
                 self._app.resolve_tool_approval(prepared.approval_request, context=context)
             ) as resolution:
                 async for event in resolution:
+                    if prepared._unstaged:
+                        # Accepted without comparing what was seen, as a retry of a decision
+                        # is, the grant wasn't staged. This refuses terms other than those
+                        # the approval has; the same ones, staged or active, change nothing.
+                        await self._store.stage(prepared._unstaged.pop())
                     if not settled and event.type == EventType.TOOL_CALL_APPROVED:
                         settled = (
                             await self.reconcile(grant_id)

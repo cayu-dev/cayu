@@ -313,6 +313,65 @@ and the dashboard's approval card has it under "Knowledge it rests on", read whe
 section is opened. In code, `cayu.knowledge.reliance.knowledge_relied_on(app,
 session_id, approval_id)` gives the same read.
 
+### Approving only what you were shown
+
+An approval covers the doubts that stand when it is given, and one can appear between
+reading the card and approving. `knowledge_relied_on.digest` names everything that answer
+said. Send it as `knowledge_seen` with `approve`, and the Runtime reads that
+answer again for this caller, just before the approval is claimed, and compares. When they differ the
+answer is 409 `knowledge_changed`: nothing is approved and the call keeps waiting, so
+read the item again and decide. The digest is of what the caller was shown, so a change in
+what is withheld from them doesn't refuse their approval; the approval covers it, as below.
+Without `knowledge_seen` nothing is compared.
+
+`cayu inbox show` prints it as "knowledge digest", for `cayu inbox approve ITEM_ID
+--knowledge-seen DIGEST`. The approval card sends it once "Knowledge it rests on" was
+opened, and opens that section with the current answer when the approval is refused.
+`POST /api/tool-approvals/resolve` and the route that approves and remembers a grant take
+`knowledge_seen` too.
+
+### Finding the waiting calls a changed revision affects
+
+Nothing is kept per revision. When one turns out wrong, read the approvals that are
+waiting and ask each what it rests on:
+
+```python
+from cayu.knowledge.reliance import knowledge_relied_on
+from cayu.sessions.pending_action_contracts import PendingActionKind, PendingActionQuery
+
+
+async def waiting_on(app, store_id: str, entry_id: str, revision: int):
+    """The waiting approvals that rest on this store's revision, and those that may."""
+
+    rests, may_rest, cursor = [], [], None
+    while True:
+        page = await app.session_store.query_pending_actions(
+            PendingActionQuery(kind=PendingActionKind.TOOL_APPROVAL, cursor=cursor, limit=200)
+        )
+        for action in page.actions:
+            if action.approval_id is None:
+                continue
+            now = await knowledge_relied_on(app, action.session.id, action.approval_id)
+            if now is None:
+                continue
+            stores = {
+                r.store_id for r in now.revisions if (r.entry_id, r.revision) == (entry_id, revision)
+            }
+            if store_id in stores:
+                rests.append(action)
+            elif None in stores or not now.complete:
+                may_rest.append(action)
+        cursor = page.next_cursor
+        if cursor is None:
+            return rests, may_rest
+```
+
+`store_id` is `await store.read_store_identity()`: two stores can hold an entry of the same
+id. It costs one checkpoint read and the knowledge reads for each waiting approval, so run it
+when a revision is flagged or replaced, not on a timer. Without it nothing unsafe runs: an
+approval given before the change is stopped at dispatch, as the next section says, and one
+given after it shows the doubt.
+
 ### When the knowledge changes after the approval
 
 Approving the call keeps, with the decision, the doubts that read found: each flag, newer
@@ -591,6 +650,7 @@ caller can show who decided instead:
 | `not_settleable` | A recovery item whose session can't be abandoned now (still active, a task still running, or waiting on something else); recover it instead. A recovery of an external call no matching reconciler can check, or of a call whose `recovery.answer_required` is true without the `answer`. Also a question asked before the application changed, which can't adopt the change (answer it from a server running the configuration it was asked under, or dismiss it), and an item whose session was started under a provider this server doesn't register |
 | `conflict` | The Runtime refused this decision and the item is still pending, for example an edit its schema rejects |
 | `profile_changed` | The application changed while the approval waited and the decision didn't adopt the change; settle again with `profile_adoption` |
+| `knowledge_changed` | The approval's `knowledge_seen` isn't what the call rests on now; read the item again, then decide |
 | `evidence_rejected` | The tool's reconciler found the recovery's evidence doesn't match the call; the item is raised again, in `detail.item` |
 | `outcome_still_unknown` | The tool's reconciler couldn't tell what the call did (nothing found, couldn't finish, or its wait ran out); the item is raised again, in `detail.item` |
 
@@ -1067,6 +1127,8 @@ withholds the call's content can only be denied. For a session whose task worker
 it go while it waits, `--claim-task` sends `task_continuation: "claim"`. When a settle
 is refused with `profile_changed`, settle again with `--adopt-profile --reason ...`,
 which sends `profile_adoption` (see [Approvals across an upgrade](#approvals-across-an-upgrade)).
+`approve --knowledge-seen DIGEST` approves only what `show` printed under "relies on" (see
+[Approving only what you were shown](#approving-only-what-you-were-shown)).
 `dismiss` dismisses a recovery item, with the required `--reason`, by abandoning its
 session (see [Dismissing a recovery item](#dismissing-a-recovery-item)).
 

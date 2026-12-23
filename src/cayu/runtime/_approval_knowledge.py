@@ -9,13 +9,21 @@ from cayu.deadlines import current_execution_deadline, effective_deadline
 
 
 async def approval_knowledge_coverage_for(
-    coordinator: Any, request: ToolApprovalRequest, decision: ToolApprovalDecision, session: Any
+    coordinator: Any,
+    request: ToolApprovalRequest,
+    decision: ToolApprovalDecision,
+    session: Any,
+    *,
+    claimed: bool,
 ) -> dict[str, Any] | None:
     """The covered-doubts record for approving ``request``, read with the application's
     stores (``RecoveryCoordinator.approval_knowledge``), or ``None``: a denial, or an
     application that reads none. The claim's transform can't wait, so this runs before
     it; a doubt raised in between isn't covered and stops the call at dispatch. The
-    request carries what its route knows about the person approving.
+    request carries what its route knows about the person approving. When it says what
+    their card showed and it would no longer show it, ``KnowledgeChangedSinceSeen`` is
+    raised and nothing is claimed, so the call still waits. ``claimed`` is a retry of a
+    decision already accepted, which is not judged again.
 
     The read gets the time the approval's own deadline leaves. That is the deadline the
     continuation runs under, which an application renews when the approval settles (a
@@ -38,4 +46,5 @@ async def approval_knowledge_coverage_for(
         request.approval_id,
         request._knowledge_withheld,
         deadline.remaining_seconds(),
+        None if claimed else request._knowledge_as_seen,
     )

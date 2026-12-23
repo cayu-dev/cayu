@@ -47,7 +47,7 @@ from cayu.server.auth import (
     server_auth_dependency,
 )
 from cayu.server.contracts import BOUNDED_STREAMING_ENDPOINT_RESPONSES
-from cayu.server.inbox import InboxAccess
+from cayu.server.inbox import InboxAccess, KnowledgeSeen
 from cayu.server.proxy_identity import ControlPlaneRoles
 from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
@@ -76,6 +76,7 @@ class ToolAuthorizationGrantApproveBody(BaseModel):
     reason: str | None = Field(default=None, min_length=1)
     metadata: dict[str, Any] = Field(default_factory=dict)
     review_reference: HumanReviewReference | None = None
+    knowledge_seen: KnowledgeSeen = None
     grant: ToolAuthorizationGrantRequest
 
     @field_validator("metadata", mode="before")
@@ -275,10 +276,12 @@ class ToolAuthorizationGrantServer:
                 )
                 approval = with_approver_access(
                     approval,
+                    app=service.app,
                     person=principal,
                     gate=inbox_gate,
                     workflow=knowledge_workflow(),
                     roles=roles if isinstance(roles, ControlPlaneRoles) else None,
+                    seen=body.knowledge_seen,
                 )
                 # Authorize and stage before any approval state is touched, so
                 # a refusal is an ordinary HTTP error with nothing changed.

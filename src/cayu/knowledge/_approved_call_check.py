@@ -28,6 +28,11 @@ was withheld from them, and the call's terminal event says so in place of any ot
 reason (``withheld_from_approver``). Anyone who reads the session reads its events and
 results, so a call such a person approved is stopped without naming the doubt.
 
+A person who sends what their card showed (``knowledge_seen``) approves only that. After
+the read that says what the approval covers, their card is read once more, with their own
+access, so nothing covered is newer than what is compared. One that differs, or that can't
+be read, refuses the approval (``KnowledgeChangedSinceSeen``) with the call still waiting. Without it an approval covers what stands when it is given, seen or not.
+
 A doubt raised after the approval's read and before its write is not covered, so it
 stops the call. A call approved by a release that kept no covered doubts runs, marked
 ``coverage_unrecorded``: nothing says who approved it or what they were shown.
@@ -70,6 +75,16 @@ WITHHELD_FROM_APPROVER = "withheld_from_approver"
 
 #: The ``error`` of the result a stopped call ends with.
 KNOWLEDGE_CHANGED_ERROR = "knowledge_changed_since_approval"
+
+
+class KnowledgeChangedSinceSeen(RuntimeError):
+    """An approval named what its approver was shown, and that isn't what stands now."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "What this call rests on is not what you were shown when you decided. "
+            "Nothing was approved: read it again, then decide."
+        )
 
 
 class KnowledgeDoubt(BaseModel):
@@ -134,6 +149,7 @@ async def approval_knowledge_coverage(
     approval_id: str,
     withheld_from_approver: Callable[[KnowledgeRelianceNow], Awaitable[bool]] | None = None,
     within_seconds: float | None = None,
+    as_seen_by_approver: Callable[[], Awaitable[bool]] | None = None,
 ) -> dict[str, Any] | None:
     """The covered-doubts record to write with the approval of ``approval_id``, or
     ``None`` when the call isn't waiting or rests on no record. A read that fails covers
@@ -144,7 +160,11 @@ async def approval_knowledge_coverage(
     ``None`` when nothing is. When it can't say, part of it counts as withheld.
 
     ``within_seconds`` is what the approval's own deadline leaves; what isn't read by
-    then isn't covered (see ``knowledge_reliance_now``)."""
+    then isn't covered (see ``knowledge_reliance_now``).
+
+    ``as_seen_by_approver`` reads the approver's card again and says whether it is what
+    they were shown. When it isn't, or nothing can say, as when the call has no record,
+    ``KnowledgeChangedSinceSeen`` is raised."""
 
     limited = withheld_from_approver is not None
     started = asyncio.get_running_loop().time()
@@ -153,6 +173,8 @@ async def approval_knowledge_coverage(
         now = await knowledge_relied_on(app, session_id, approval_id, within_seconds=within_seconds)
     except Exception as error:
         _LOG.warning("An approval's knowledge unread: %s", type(error).__name__)
+        if as_seen_by_approver is not None:
+            raise KnowledgeChangedSinceSeen from None
         coverage = KnowledgeCoverage(
             approval_id=approval_id,
             covered=(),
@@ -162,15 +184,26 @@ async def approval_knowledge_coverage(
             withheld=limited,
         )
         return coverage.model_dump(mode="json")
+    if now is None and as_seen_by_approver is not None:
+        raise KnowledgeChangedSinceSeen
     if now is None:
         return None
     withheld = False
+    left = (
+        None
+        if within_seconds is None
+        else within_seconds - (asyncio.get_running_loop().time() - started)
+    )
+    if as_seen_by_approver is not None:
+        try:
+            async with asyncio.timeout(left):
+                as_seen = await as_seen_by_approver()
+        except Exception as error:
+            _LOG.warning("What an approver was shown unread: %s", type(error).__name__)
+            as_seen = False
+        if not as_seen:
+            raise KnowledgeChangedSinceSeen
     if withheld_from_approver is not None:
-        left = (
-            None
-            if within_seconds is None
-            else within_seconds - (asyncio.get_running_loop().time() - started)
-        )
         try:
             async with asyncio.timeout(left):
                 withheld = await withheld_from_approver(now)

@@ -463,6 +463,19 @@
         "grant": {
           "$ref": "#/components/schemas/ToolAuthorizationGrantRequest"
         },
+        "knowledge_seen": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The digest of the knowledge_relied_on the approver was shown. The approval is refused (409) when the call no longer rests on that.",
+          "title": "Knowledge Seen"
+        },
         "metadata": {
           "additionalProperties": true,
           "title": "Metadata",

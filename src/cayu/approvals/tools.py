@@ -173,6 +173,9 @@ class ToolApprovalRequest(BaseModel):
     # knowledge the call rests on, as just read, was withheld from that caller. ``None``
     # for a caller who sees all of it, or no caller. In-process only, as above.
     _knowledge_withheld: Callable[[Any], Awaitable[bool]] | None = PrivateAttr(default=None)
+    # Set when the caller sent what their card showed of that knowledge: whether their card
+    # would still show it. ``None`` when they sent nothing. In-process only.
+    _knowledge_as_seen: Callable[[], Awaitable[bool]] | None = PrivateAttr(default=None)
 
     @field_validator("session_id", "approval_id", "tool_round_id", "tool_call_id")
     @classmethod
@@ -1136,6 +1139,7 @@ def copy_tool_approval_request(request: ToolApprovalRequest) -> ToolApprovalRequ
         ),
     )
     copied._knowledge_withheld = request._knowledge_withheld
+    copied._knowledge_as_seen = request._knowledge_as_seen
     return copied
 
 

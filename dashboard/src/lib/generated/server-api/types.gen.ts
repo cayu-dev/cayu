@@ -14893,7 +14893,7 @@ export type InboxConflict = {
     /**
      * Code
      */
-    code: 'already_settled' | 'superseded' | 'expired' | 'unavailable' | 'not_settleable' | 'conflict' | 'profile_changed' | 'evidence_rejected' | 'outcome_still_unknown';
+    code: 'already_settled' | 'superseded' | 'expired' | 'unavailable' | 'not_settleable' | 'conflict' | 'profile_changed' | 'knowledge_changed' | 'evidence_rejected' | 'outcome_still_unknown';
     item?: InboxItemState | null;
     /**
      * Message
@@ -15183,6 +15183,12 @@ export type InboxKnowledgeReliance = {
      */
     complete: boolean;
     /**
+     * Digest
+     *
+     * Names all of the above. Send it as knowledge_seen when approving, and the approval is refused if this is no longer what the call rests on.
+     */
+    digest: string;
+    /**
      * In Doubt
      *
      * A listed revision is flagged, replaced, retired, gone, or couldn't be read. It says nothing about what is withheld.
@@ -15373,6 +15379,9 @@ export type InboxRecovery = {
  * settle a knowledge proposal, and ``acknowledge`` a notice. An approval can
  * carry ``profile_adoption`` to settle after an upgrade changed the
  * application's execution profile.
+ * An approval can carry ``knowledge_seen``, the ``digest`` of the
+ * ``knowledge_relied_on`` its approver was shown, and is refused with
+ * ``knowledge_changed`` when the call no longer rests on that.
  * ``review_reference`` is
  * required when the application configures a human-review policy; read it from
  * ``GET /api/sessions/{id}/human-review``.
@@ -15396,6 +15405,10 @@ export type InboxSettleRequest = {
      * Decision
      */
     decision: 'approve' | 'deny' | 'answer' | 'recover' | 'dismiss' | 'keep' | 'drop' | 'acknowledge';
+    /**
+     * Knowledge Seen
+     */
+    knowledge_seen?: string | null;
     /**
      * Message
      */
@@ -26539,6 +26552,12 @@ export type ToolApprovalBody = {
      */
     budget_limits?: Array<BudgetLimit> | null;
     decision: ToolApprovalDecision;
+    /**
+     * Knowledge Seen
+     *
+     * The digest of the knowledge_relied_on the approver was shown. The approval is refused (409) when the call no longer rests on that.
+     */
+    knowledge_seen?: string | null;
     limits?: RunLimits | null;
     /**
      * Max Steps

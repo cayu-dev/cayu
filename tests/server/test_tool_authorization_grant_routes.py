@@ -166,6 +166,69 @@ def test_approving_with_a_grant_says_what_knowledge_was_withheld(tmp_path, limit
     assert told == [True if limited else None]
 
 
+def test_a_grant_approval_that_names_other_knowledge_leaves_no_grant_behind(
+    tmp_path, monkeypatch
+) -> None:
+    from cayu.knowledge import _approved_call_check
+    from cayu.knowledge.reliance import KnowledgeRelianceNow
+    from cayu.server import _inbox_reliance
+
+    harness = Harness(tmp_path, turns=_command_turn("call_1", ["ls"]))
+    asyncio.run(harness.run("s1"))
+    pending = asyncio.run(harness.pending("s1"))
+    asked = []
+    unread = [True]
+
+    async def relied_on(_app, session_id, approval_id):
+        if unread:
+            unread.clear()
+            raise ConnectionError("the store is away")
+        asked.append((session_id, approval_id))
+        return KnowledgeRelianceNow(approval_id=approval_id, revisions=(), complete=True)
+
+    async def relied_on_now(app, session_id, approval_id, **_):
+        return await relied_on(app, session_id, approval_id)
+
+    monkeypatch.setattr(_inbox_reliance, "knowledge_relied_on", relied_on)
+    monkeypatch.setattr(_approved_call_check, "knowledge_relied_on", relied_on_now)
+    client = _client(harness)
+    owner = {"x-test-subject": "owner"}
+
+    def approve(seen: str, **grant):
+        return client.post(
+            "/api/tool-authorization-grants/approve",
+            json={**_approve_body(pending, **grant), "knowledge_seen": seen},
+            headers=owner,
+        )
+
+    # The first try's read fails; the second finds other knowledge.
+    for _ in range(2):
+        refused = approve("0" * 64, justification="the first terms")
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["code"] == "knowledge_changed"
+    assert asyncio.run(harness.pending("s1")).approval_id == pending.approval_id
+    listed = client.get("/api/tool-authorization-grants", headers=owner)
+    assert listed.json()["grants"] == []
+
+    shown = {"revisions": [], "in_doubt": False, "complete": True, "incomplete_because": []}
+    current = _inbox_reliance._shown(**shown).digest
+    stage, staged = harness.grants.stage, []
+
+    async def stage_once(grant):
+        # Once accepted, the approval doesn't wait on another write of its grant.
+        assert not staged
+        staged.append(grant)
+        return await stage(grant)
+
+    monkeypatch.setattr(harness.grants, "stage", stage_once)
+    approved = approve(current, justification="other terms")
+    assert approved.status_code == 200, approved.text
+    assert set(asked) == {("s1", pending.approval_id)}
+    listed = client.get("/api/tool-authorization-grants", headers=owner)
+    [grant] = listed.json()["grants"]
+    assert (grant["grant"]["status"], grant["grant"]["justification"]) == ("active", "other terms")
+
+
 def test_grant_lifecycle_over_http(tmp_path) -> None:
     turns = _command_turn("call_1", ["ls"]) + _command_turn("call_2", ["ls"])
     harness = Harness(tmp_path, turns=turns)

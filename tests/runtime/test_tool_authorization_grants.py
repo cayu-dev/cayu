@@ -217,6 +217,49 @@ def test_revocation_requires_authority_and_is_idempotent(tmp_path) -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("minutes", [5, 10])
+def test_an_approval_accepted_meanwhile_with_other_terms_is_not_answered_as_this_one(
+    tmp_path, minutes
+) -> None:
+    harness = Harness(tmp_path, turns=_command_turn("call_1", ["ls"]))
+
+    async def approve(minutes: int, seen=None) -> list:
+        approval = await harness.approval("s1")
+        approval._knowledge_as_seen = seen
+        terms = _session_grant(expires_in_seconds=minutes * 60)
+        return [e async for e in harness.service.approve_and_grant(approval, terms)]
+
+    async def scenario(minutes: int) -> None:
+        pending = []
+
+        class Slow(AllowedActorsGrantAuthority):
+            async def authorize_creation(self, creation):
+                if pending:
+                    # Someone else's approval is accepted while this one is authorized.
+                    pending.clear()
+                    await approve(10)
+                return await super().authorize_creation(creation)
+
+        async def as_seen() -> bool:
+            return True
+
+        harness.service._authority = Slow(creators=["owner"])
+        await harness.run("s1")
+        pending.append(True)
+        if minutes == 10:
+            await approve(minutes, as_seen)
+        else:
+            with pytest.raises(ToolAuthorizationGrantConflict):
+                await approve(minutes, as_seen)
+        assert not pending
+        (grant,) = await harness.service.list_grants()
+        assert grant.status is ToolAuthorizationGrantStatus.ACTIVE
+        assert grant.lifetime_seconds == 600
+        assert harness.tool.calls == [{"argv": ["ls"]}]
+
+    asyncio.run(scenario(minutes))
+
+
 def test_unauthorized_creation_leaves_approval_and_grants_unchanged(tmp_path) -> None:
     harness = Harness(tmp_path, turns=_command_turn("call_1", ["ls"]))
 

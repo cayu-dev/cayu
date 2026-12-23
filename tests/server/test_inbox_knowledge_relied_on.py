@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from contextlib import aclosing
 
 import pytest
@@ -19,6 +20,7 @@ from cayu.messages import MessageRole
 from cayu.notices import InMemoryNoticeStore
 from cayu.server import ServerConfig, create_server
 from cayu.server.auth import AuthContext
+from cayu.server.inbox import KNOWLEDGE_SEEN_PATTERN
 from cayu.server.proxy_identity import ControlPlaneRoles
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.storage.knowledge_memory import InMemoryKnowledgeStore
@@ -134,7 +136,9 @@ def _relied(work: Work, prepare, *, role: str = "admin", rule=None) -> dict:
         [item] = listed.json()["items"]
         state = client.get(f"/api/inbox/{item['id']}", headers=_headers(role))
         assert state.status_code == 200, state.text
-        return state.json()["knowledge_relied_on"]
+        relied = state.json()["knowledge_relied_on"]
+        assert re.fullmatch(KNOWLEDGE_SEEN_PATTERN, relied.pop("digest"))
+        return relied
 
 
 def _only(*kinds: str, entries: tuple[str, ...] | None = None):
@@ -317,9 +321,11 @@ def test_a_member_of_the_scoped_inbox_is_shown_no_knowledge() -> None:
         [item] = client.get(f"{PREFIX}/inbox", headers=_member("alice")).json()["items"]
         state = client.get(f"{PREFIX}/inbox/{item['id']}", headers=_member("alice"))
         assert state.status_code == 200, state.text
-        assert state.json()["knowledge_relied_on"] == ALL_WITHHELD
+        relied = state.json()["knowledge_relied_on"]
+        assert relied.pop("digest")
+        assert relied == ALL_WITHHELD
         inbox = portal.call(from_python, item["id"])
-        assert inbox.knowledge_relied_on.model_dump() == ALL_WITHHELD
+        assert inbox.knowledge_relied_on.model_dump(exclude={"digest"}) == ALL_WITHHELD
 
 
 def test_when_the_callers_access_cant_be_read_everything_is_withheld(monkeypatch) -> None:

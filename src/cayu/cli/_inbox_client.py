@@ -617,7 +617,11 @@ class LocalInbox:
             "tool_round_id": action["round_id"],
             "tool_call_id": action["tool_call_id"],
             "grant": grant,
-            **{key: body[key] for key in ("reason", "review_reference") if key in body},
+            **{
+                key: body[key]
+                for key in ("reason", "review_reference", "knowledge_seen")
+                if key in body
+            },
         }
         if self._wait_seconds is not None and self._wait_deadline is None:
             self._wait_deadline = self._monotonic() + self._wait_seconds
@@ -1140,6 +1144,16 @@ def _cloud_refusal(exc: CloudApiError, sent: dict[str, Any] | None = None) -> In
         path == "body.profile_adoption" for path, _ in exc.rejected_fields
     ):
         code = "profile_adoption_unsupported"
+    elif exc.status_code == 422 and any(
+        path == "body.knowledge_seen" for path, _ in exc.rejected_fields
+    ):
+        return InboxClientError(
+            "knowledge_seen_unsupported",
+            "This Cayu Cloud can't check an approval against the knowledge you were shown. "
+            "Nothing was approved. Approve in the Agent's Developer dashboard, or without "
+            "--knowledge-seen.",
+            status_code=422,
+        )
     elif exc.status_code == 422 and any(path == "body.grant" for path, _ in exc.rejected_fields):
         return _grants_unsupported()
     elif (sent or {}).get("decision") == "recover" and cloud_predates_recover(exc):

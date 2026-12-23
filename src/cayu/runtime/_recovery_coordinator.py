@@ -2506,7 +2506,11 @@ class RecoveryCoordinator:
                 redactor=self._secret_redactor,
             )
         covered = await approval_knowledge_coverage_for(
-            self, request, candidate_decision, loaded_session
+            self,
+            request,
+            candidate_decision,
+            loaded_session,
+            claimed=candidate_intent is not None,
         )
         pending_approval: PendingToolApproval | None = None
         pending_round: pending_rounds.PendingToolRound | None = None

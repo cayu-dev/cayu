@@ -60,6 +60,7 @@ class Approved:
             self.card = client.get(f"/api/inbox/{item['id']}", headers=headers).json()[
                 "knowledge_relied_on"
             ]
+            self.card.pop("digest")
             if route == "inbox":
                 answer = client.post(
                     f"/api/inbox/{item['id']}/settle",
