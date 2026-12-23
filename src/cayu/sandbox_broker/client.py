@@ -24,7 +24,7 @@ import secrets
 import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import partial
 from math import isfinite
 from typing import Annotated, Any, BinaryIO, Literal, get_args
@@ -1202,6 +1202,14 @@ def validate_keep_free(keep_free: int, *, queue_seconds: int = 0) -> int:
     return keep_free
 
 
+def validate_command_id(command_id: object) -> str:
+    """``command_id`` as the broker takes it: 1 to 128 of ``[A-Za-z0-9._:-]``."""
+
+    if type(command_id) is not str or _COMMAND_ID.fullmatch(command_id) is None:
+        raise ValueError("Sandbox command_id must be 1 to 128 of [A-Za-z0-9._:-].")
+    return command_id
+
+
 def validate_command_shape(
     argv: Sequence[str], env: Mapping[str, str] | None, stdin: str | None
 ) -> None:
@@ -1495,8 +1503,33 @@ class SandboxBrokerClient:
         status: SandboxStatus | None = None,
         limit: int = 50,
         cursor: str | None = None,
+        session: str | None = None,
+        task: str | None = None,
+        labels: Mapping[str, str] | None = None,
+        since: datetime | None = None,
     ) -> tuple[list[SandboxRecord], str | None]:
-        params: dict[str, str] = {"limit": str(limit)}
+        """One page of the Agent's sandboxes, newest first, and the next page's ``cursor``.
+
+        ``session`` and ``task`` are what a create named as its provenance, ``labels`` must
+        all match, and ``since`` is the earliest creation time. Raises when the broker
+        didn't apply one of these, as an older Cayu Cloud wouldn't.
+        """
+
+        if since is not None and since.tzinfo is None:
+            raise ValueError("Sandbox list since must have a time zone.")
+        if session == "" or task == "":
+            raise ValueError("Sandbox list session and task must not be empty.")
+        params: dict[str, str | list[str]] = {"limit": str(limit)}
+        if session is not None:
+            params["session"] = session
+        if task is not None:
+            params["task"] = task
+        if labels:
+            params["label"] = [f"{name}={value}" for name, value in labels.items()]
+        if since is not None:
+            # In UTC, as the broker echoes it: a repeated hour equals no other zone's time.
+            since = since.astimezone(UTC)
+            params["since"] = since.isoformat()
         if status is not None:
             params["status"] = status
         if cursor is not None:
@@ -1504,6 +1537,8 @@ class SandboxBrokerClient:
         body, _ = await self._json("GET", self._base, params=params)
         if not isinstance(body, Mapping) or not isinstance(body.get("items"), list):
             raise SandboxBrokerError("Sandbox broker list has an unexpected shape.")
+        asked = {"session": session, "task": task, "labels": dict(labels or {}), "since": since}
+        _require_filters_applied({k: v for k, v in asked.items() if v}, body.get("filters"))
         next_cursor = body.get("next_cursor")
         return (
             [self._model(SandboxRecord, item) for item in body["items"]],
@@ -1687,8 +1722,7 @@ class SandboxBrokerClient:
         Cancelling it stops its whole process tree.
         """
 
-        if type(command_id) is not str or _COMMAND_ID.fullmatch(command_id) is None:
-            raise ValueError("Sandbox command_id must be 1 to 128 of [A-Za-z0-9._:-].")
+        validate_command_id(command_id)
         validate_command_shape(argv, env, stdin)
         if type(timeout_seconds) is not int or timeout_seconds < 1:
             raise ValueError("Sandbox command timeout_seconds must be a positive integer.")
@@ -1952,48 +1986,52 @@ class SandboxBrokerClient:
         A seekable sink is written again from where it stood after a transport error.
         """
 
-        if transfer.method != "GET":
-            raise SandboxBrokerError("A staged download must be a GET.")
-        url = _staged_url(transfer.url)
-        seekable = getattr(sink, "seekable", None)
-        start = sink.tell() if callable(seekable) and seekable() else None
+        start = _position(sink)
         attempts = 1 + len(_RETRY_DELAYS_SECONDS) if start is not None else 1
         for attempt in range(attempts):
             if start is not None and attempt:
                 sink.seek(start)
-            digest = hashlib.sha256()
-            received = 0
             try:
-                async with (
-                    self._connection() as http,
-                    http.stream(
-                        "GET",
-                        url,
-                        headers=transfer.headers,
-                        timeout=self.settings.request_timeout_s,
-                    ) as response,
-                ):
-                    if response.status_code >= 300:
-                        raise SandboxBrokerError(
-                            f"Staged download answered HTTP {response.status_code}.",
-                            status=response.status_code,
-                        )
-                    async for chunk in response.aiter_bytes():
-                        received += len(chunk)
-                        if received > size:
-                            raise SandboxBrokerError("The staged copy is larger than reported.")
-                        digest.update(chunk)
-                        sink.write(chunk)
-            except httpx.TransportError as exc:
-                if attempt + 1 < attempts:
-                    await asyncio.sleep(_RETRY_DELAYS_SECONDS[attempt])
-                    continue
-                raise SandboxBrokerUnavailableError(
-                    f"Staged download failed: {type(exc).__name__}."
-                ) from None
-            if received != size or digest.hexdigest() != sha256:
-                raise SandboxBrokerError("The staged copy doesn't match its size and digest.")
-            return
+                return await self._download_once(transfer, sink, size=size, sha256=sha256)
+            except SandboxBrokerUnavailableError:
+                if attempt + 1 == attempts:
+                    raise
+            await asyncio.sleep(_RETRY_DELAYS_SECONDS[attempt])
+
+    async def _download_once(
+        self, transfer: SandboxSignedTransfer, sink: BinaryIO, *, size: int, sha256: str
+    ) -> None:
+        if transfer.method != "GET":
+            raise SandboxBrokerError("A staged download must be a GET.")
+        digest = hashlib.sha256()
+        received = 0
+        try:
+            async with (
+                self._connection() as http,
+                http.stream(
+                    "GET",
+                    _staged_url(transfer.url),
+                    headers=transfer.headers,
+                    timeout=self.settings.request_timeout_s,
+                ) as response,
+            ):
+                if response.status_code >= 300:
+                    raise SandboxBrokerError(
+                        f"Staged download answered HTTP {response.status_code}.",
+                        status=response.status_code,
+                    )
+                async for chunk in response.aiter_bytes():
+                    received += len(chunk)
+                    if received > size:
+                        raise SandboxBrokerError("The staged copy is larger than reported.")
+                    digest.update(chunk)
+                    sink.write(chunk)
+        except httpx.TransportError as exc:
+            raise SandboxBrokerUnavailableError(
+                f"Staged download failed: {type(exc).__name__}."
+            ) from None
+        if received != size or digest.hexdigest() != sha256:
+            raise SandboxBrokerError("The staged copy doesn't match its size and digest.")
 
     async def copy_in(
         self,
@@ -2197,6 +2235,13 @@ class SandboxBrokerClient:
         until ``timeout_s`` after its first start (by default ten minutes plus a second per
         MiB of the largest tar it may be). Nothing is written to ``sink`` before the copy
         is done, so any sink will do.
+
+        A download that fails is tried again on a fresh URL while the broker keeps the
+        finished copy and that time lasts, so the tree isn't copied again. A sink that can't
+        seek is written only once: a download that breaks off part-way raises there.
+
+        ``copy_id`` names the copy; one started again has another id. The returned copy's
+        ``copy_id`` is the one that finished, to read with ``get_copy``.
         """
 
         if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 1):
@@ -2235,8 +2280,39 @@ class SandboxBrokerClient:
             )
         if copy.download is None:
             raise SandboxBrokerError("The staged copy's download is no longer available.")
-        await self.download_staged(copy.download, sink, size=copy.size, sha256=copy.sha256)
-        return copy
+        start = _position(sink)
+        attempt = 0
+        while True:
+            try:
+                # One try at a time, so the deadline is looked at before each.
+                await self._download_once(copy.download, sink, size=copy.size, sha256=copy.sha256)
+                return copy
+            except SandboxBrokerError as error:
+                refused = error.status is not None and error.status >= 400
+                broken_off = isinstance(error, SandboxBrokerUnavailableError)
+                if not refused and not (broken_off and start is not None):
+                    raise
+                if deadline.passed():
+                    raise
+                while True:
+                    await asyncio.sleep(deadline.pause(attempt))
+                    if deadline.passed():
+                        raise
+                    attempt += 1
+                    try:
+                        # Each read signs a fresh URL for as long as the broker keeps the object.
+                        copy = await self.get_copy(sandbox_id, copy.copy_id)
+                        break
+                    except SandboxBrokerUnavailableError:
+                        # What broke the download can keep the broker from answering too.
+                        continue
+                kept = copy.expires_at is None or copy.expires_at > datetime.now(UTC)
+                if copy.download is None or copy.size is None or copy.sha256 is None or not kept:
+                    raise
+                if deadline.passed():
+                    raise
+            if start is not None:
+                sink.seek(start)
 
     async def _largest_copy(self, sandbox_id: str) -> int | None:
         """The largest staged copy the sandbox's record says it takes, when it can be read."""
@@ -2302,8 +2378,7 @@ class SandboxBrokerClient:
         return f"{self._base}/{quote(sandbox_id, safe='')}"
 
     def _command_url(self, sandbox_id: str, command_id: str) -> str:
-        if type(command_id) is not str or _COMMAND_ID.fullmatch(command_id) is None:
-            raise ValueError("Sandbox command_id must be 1 to 128 of [A-Za-z0-9._:-].")
+        validate_command_id(command_id)
         return f"{self._sandbox_url(sandbox_id)}/commands/{quote(command_id, safe='')}"
 
     def _copy_url(self, sandbox_id: str, copy_id: str) -> str:
@@ -2347,7 +2422,7 @@ class SandboxBrokerClient:
         *,
         max_bytes: int,
         payload: Any = None,
-        params: Mapping[str, str] | None = None,
+        params: Mapping[str, str | list[str]] | None = None,
         timeout_s: float | None = None,
         retry: bool = True,
     ) -> tuple[bytes, httpx.Headers]:
@@ -2464,6 +2539,22 @@ async def _start_again(
     return not deadline.passed()
 
 
+def _require_filters_applied(asked: Mapping[str, Any], echoed: object) -> None:
+    """The broker echoes the filters it applied; one that ignores them returns everything."""
+
+    applied = dict(echoed) if isinstance(echoed, Mapping) else {}
+    if "since" in asked:
+        try:
+            applied["since"] = datetime.fromisoformat(applied.get("since") or "")
+        except (TypeError, ValueError):
+            applied["since"] = None
+    ignored = [name for name, value in asked.items() if applied.get(name) != value]
+    if ignored:
+        raise SandboxBrokerError(
+            f"This Cayu Cloud didn't filter the sandboxes by {', '.join(ignored)}."
+        )
+
+
 def _attempt_copy_id(copy_id: str, attempt: int) -> str:
     """The id of a copy's ``attempt``: its own, then ones that name it, within the length."""
 
@@ -2474,6 +2565,13 @@ def _attempt_copy_id(copy_id: str, attempt: int) -> str:
         # Two long ids can share their start, so a cut one carries its digest.
         suffix = f".{hashlib.sha256(copy_id.encode()).hexdigest()[:16]}{suffix}"
     return copy_id[: _MAX_ID_CHARS - len(suffix)] + suffix
+
+
+def _position(sink: BinaryIO) -> int | None:
+    """Where ``sink`` stands, or None for one that can't go back there."""
+
+    seekable = getattr(sink, "seekable", None)
+    return sink.tell() if callable(seekable) and seekable() else None
 
 
 def _measured(source: BinaryIO, size: int | None) -> tuple[int, str]:

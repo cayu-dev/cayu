@@ -80,6 +80,7 @@ from cayu.sandbox_broker.client import (
     SandboxRecord,
     SandboxStagedCopies,
     _CopyInDispatch,
+    validate_command_id,
     validate_command_shape,
 )
 from cayu.sandbox_broker.lease import SandboxLeaseKeeper
@@ -253,7 +254,8 @@ class BrokeredSandboxRunner(Runner):
     with that number). A dropped connection is recovered by replaying the same id,
     which the broker never runs twice. A command cancelled by its caller is
     cancelled in the sandbox; only if the broker can't confirm it stopped is
-    the runner's exec path closed for good. Bounds that can't be met (stdin
+    the runner's exec path closed for good. ``exec(command_id=...)`` names the
+    command, to come back to it: see ``exec``. Bounds that can't be met (stdin
     over 1 MiB, argv over 256 KiB, env over 1,000 variables or 256 KiB) are
     refused, and output is captured up to 2 MiB per stream as the broker
     encodes it in JSON (fewer raw bytes when the output is full of control characters or
@@ -392,15 +394,41 @@ class BrokeredSandboxRunner(Runner):
         timeout_s: int | None = None,
         stdin: str | None = None,
         output_limit_bytes: int | None = DEFAULT_EXEC_OUTPUT_LIMIT_BYTES,
+        command_id: str | None = None,
     ) -> ExecResult:
+        """Run ``command`` and return its result.
+
+        ``command_id`` names it in the sandbox, so that a process that lost its place can
+        come back: the same id with the same command waits for the first run and returns its
+        result, from this runner or a new one over the same sandbox, and never runs it again.
+        The same command means the same argv, ``cwd``, environment, ``stdin`` and
+        ``timeout_s``, which it therefore needs; another one under a used id is refused
+        (``SandboxBrokerRefusedError``, code ``command_id_conflict``). So is one whose
+        ``output_limit_bytes`` asks the broker for another limit; where two limits ask for
+        the same, each caller's own cuts what it gets back.
+        A command a handover stopped stays stopped: run it again under another id.
+
+        Cancelling the caller of a named command, or failing to reach the broker about it,
+        leaves it running: it ends at its own timeout or with the sandbox. Without
+        ``command_id`` a cancelled command is stopped in the sandbox.
+        """
+
         self._ensure_exec_open()
+        if command_id is not None:
+            validate_command_id(command_id)
+            if timeout_s is None:
+                raise ValueError("A command with a command_id needs a timeout_s.")
         owned = copy_exec_command(command)
         working_dir = self.resolve_cwd(cwd)
         environment = self._command_env(env, env_remove)
         standard_input = validate_stdin(stdin)
         argv = _argv(owned)
         validate_command_shape(argv, environment, standard_input)
-        timeout_seconds = self._timeout_seconds(validate_timeout(timeout_s))
+        timeout = validate_timeout(timeout_s)
+        # A named command may have started already, when more of the lifetime was left. The
+        # broker checks the timeout of one it doesn't know.
+        named = command_id is not None and timeout is not None
+        timeout_seconds = timeout if named else self._timeout_seconds(timeout)
         limit = validate_output_limit(output_limit_bytes)
         requested_limit = MAX_COMMAND_OUTPUT_BYTES if limit is None else limit
         # The broker measures each stream as encoded in its JSON response, where
@@ -412,8 +440,9 @@ class BrokeredSandboxRunner(Runner):
         )
         relative_cwd = posixpath.relpath(working_dir, BROKERED_SANDBOX_ROOT)
         self._require_lease()
-        command_id = f"cayu-{secrets.token_hex(16)}"
-        dispatch = _Dispatch()
+        if command_id is None:
+            command_id = f"cayu-{secrets.token_hex(16)}"
+        dispatch = _Dispatch(named=named)
         try:
             finished = await self._run(
                 command_id,
@@ -426,6 +455,9 @@ class BrokeredSandboxRunner(Runner):
                 output_limit_bytes=broker_limit,
             )
         except asyncio.CancelledError as cancellation:
+            if named:
+                dispatch.release()
+                raise
             settled = await self._settle_cancelled(command_id, dispatch)
             attach_cancellation_artifacts(
                 cancellation, [_kill_receipt("completed" if settled else "failed")]
@@ -516,6 +548,7 @@ class BrokeredSandboxRunner(Runner):
         max_bytes: int | None = None,
         paths: Sequence[str] = (),
         excludes: Sequence[str] = (),
+        copy_id: str | None = None,
     ) -> SandboxCopy:
         """Write a tar of ``paths`` to ``sink``; see ``SandboxBrokerClient.copy_out``.
 
@@ -532,6 +565,7 @@ class BrokeredSandboxRunner(Runner):
                 max_bytes=max_bytes,
                 paths=paths,
                 excludes=excludes,
+                copy_id=copy_id,
                 _admit=self._admit_copy,
             )
         except (SandboxNotReadyError, SandboxNotFoundError) as error:
@@ -769,7 +803,9 @@ class BrokeredSandboxRunner(Runner):
                 # its own clock, and only for a command id it has not stored,
                 # so this refusal started nothing. Ask once more, for the
                 # lifetime it named.
-                remaining = None if lifetime_retried else _refused_remaining_lifetime(error)
+                # Another timeout would be another command under a name the caller keeps.
+                once = lifetime_retried or dispatch.named
+                remaining = None if once else _refused_remaining_lifetime(error)
                 if remaining is not None and remaining < options["timeout_seconds"]:
                     lifetime_retried = True
                     options = {**options, "timeout_seconds": remaining}
@@ -810,8 +846,12 @@ class BrokeredSandboxRunner(Runner):
     async def _settle_cancelled(self, command_id: str, dispatch: _Dispatch) -> bool:
         """Stop a command the caller abandoned; poison the runner unless the broker confirms.
 
-        Returns whether nothing from this command can still run.
+        Returns whether nothing from this command can still run. A named command is left
+        alone: its caller comes back to it.
         """
+
+        if dispatch.named:
+            return False
 
         async def settle() -> bool:
             loop = asyncio.get_running_loop()
@@ -1672,6 +1712,14 @@ class _Dispatch:
     attempt: asyncio.Future[SandboxCommand] | None = None
     outcome_unknown: bool = False
     cleanup_required: bool = False
+    # Whether the caller chose the command's id.
+    named: bool = False
+
+    def release(self) -> None:
+        """Let a start still on its way finish with nobody waiting for its answer."""
+
+        if self.attempt is not None:
+            self.attempt.add_done_callback(lambda done: done.cancelled() or done.exception())
 
     @property
     def definitively_refused(self) -> bool:

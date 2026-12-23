@@ -40,6 +40,7 @@ import json
 import os
 import signal
 import tarfile
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -135,6 +136,7 @@ class FakeSandbox:
     destroy_reason: str | None = None
     failure: dict[str, str] | None = None
     commands: dict[str, FakeCommand] = field(default_factory=dict)
+    starting: asyncio.Lock = field(default_factory=asyncio.Lock)
     copies: dict[str, dict[str, Any]] = field(default_factory=dict)
     staged_copies: dict[str, int] | None = None
     interactive_commands: bool = True
@@ -144,6 +146,7 @@ class FakeSandbox:
     owner_epoch: int = 1
     # Operations still to answer 503 sandbox_handover before the new owner serves them.
     handover_answers: int = 0
+    created_at: str = "2026-10-18T12:00:00Z"
     # The application whose routes serve it.
     application: str = APPLICATION
 
@@ -157,7 +160,7 @@ class FakeSandbox:
             "failure": self.failure,
             "labels": self.body.get("labels", {}),
             "provider": "aws-lambda-microvm",
-            "created_at": "2026-10-18T12:00:00Z",
+            "created_at": self.created_at,
             "ready_at": None,
             "lease_expires_at": None
             if self.lease_expires_at is None
@@ -225,6 +228,10 @@ class FakeSandboxBroker:
         self.fail_copy_ins = 0
         # Copies, either way, that end ``copy_transient`` when they would run.
         self.transient_copies = 0
+        # Downloads the storage refuses with 403, as it does a signed URL past its time.
+        self.refuse_downloads = 0
+        # Downloads whose connection breaks off part-way.
+        self.break_downloads = 0
         # How many copies out were asked for.
         self.copy_outs = 0
         # Whether new sandboxes run interactive commands; Cloud before them refuses the field.
@@ -233,6 +240,8 @@ class FakeSandboxBroker:
         self.provenance = True
         # Whether creates may ask places to stay free; Cloud before it refuses the field.
         self.keeps_free = True
+        # Whether the list applies and echoes its filters; Cloud before them ignores them.
+        self.list_filters = True
         # Staged objects by key, and every request the storage received.
         self.objects: dict[str, bytes] = {}
         self.storage_requests: list[httpx.Request] = []
@@ -314,6 +323,13 @@ class FakeSandboxBroker:
         sandbox = self.sandboxes[sandbox_id]
         sandbox.status = "destroyed"
         sandbox.destroy_reason = "lease_expired"
+
+    def expire_copy(self, sandbox_id: str, copy_id: str) -> None:
+        """Remove a finished copy's staged object, as Cloud does when its time is up."""
+
+        copy = self.sandboxes[sandbox_id].copies[copy_id]
+        self.objects.pop(copy["key"], None)
+        copy["status"] = "expired"
 
     async def hand_over(self, sandbox_id: str, *, answers: int = 1) -> None:
         """Move the sandbox to another broker owner, which stops every running command."""
@@ -398,12 +414,7 @@ class FakeSandboxBroker:
         if not parts or parts == [""]:
             if request.method == "POST":
                 return self._create(json.loads(request.content), application)
-            items = [
-                sandbox.record()
-                for sandbox in self.sandboxes.values()
-                if sandbox.application == application
-            ]
-            return httpx.Response(200, json={"items": items, "next_cursor": None})
+            return self._list(request, application)
         sandbox = self.sandboxes.get(parts[0])
         if sandbox is None or sandbox.application != application:
             return httpx.Response(404, json={"error": {"code": "x", "message": "", "detail": {}}})
@@ -463,7 +474,11 @@ class FakeSandboxBroker:
             self.renewals += 1
             return httpx.Response(200, json=sandbox.record())
         if action == ["commands"] and request.method == "POST":
-            return await self._start(sandbox, json.loads(request.content))
+            if self.start_delay:
+                await asyncio.sleep(self.start_delay)
+            # One at a time, so two starts under one id can't both find it unused.
+            async with sandbox.starting:
+                return await self._start(sandbox, json.loads(request.content))
         if action[:1] == ["commands"] and action[2:] == ["cancel"]:
             command = sandbox.commands.get(action[1])
             if command is None:
@@ -483,6 +498,37 @@ class FakeSandboxBroker:
         if action[:1] == ["copies"]:
             return self._copy(sandbox, request, action[1:])
         return httpx.Response(404, json={"error": {"code": "x", "message": "", "detail": {}}})
+
+    def _list(self, request: httpx.Request, application: str) -> httpx.Response:
+        query = request.url.params
+        labels = dict(item.split("=", 1) for item in query.get_list("label"))
+        since = datetime.fromisoformat(query["since"]) if "since" in query else None
+        asked = {name: query.get(name) for name in ("status", "session", "task")}
+
+        def matches(record: dict[str, Any]) -> bool:
+            provenance = record["provenance"] or {}
+            return (
+                asked["status"] in (None, record["status"])
+                and asked["session"] in (None, provenance.get("session_id"))
+                and asked["task"] in (None, provenance.get("task_id"))
+                and labels.items() <= record["labels"].items()
+                and (since is None or datetime.fromisoformat(record["created_at"]) >= since)
+            )
+
+        records = [
+            sandbox.record()
+            for sandbox in self.sandboxes.values()
+            if sandbox.application == application
+        ]
+        if not self.list_filters:
+            return httpx.Response(200, json={"items": records, "next_cursor": None})
+        filters = {
+            **asked,
+            "labels": labels,
+            "since": None if since is None else since.astimezone(UTC).isoformat(),
+        }
+        items = [record for record in records if matches(record)]
+        return httpx.Response(200, json={"items": items, "next_cursor": None, "filters": filters})
 
     def _capacity(self, request: httpx.Request, application: str) -> httpx.Response:
         """``GET /sandboxes/capacity`` in Cloud's shape (``SandboxOccupancy.capacity``)."""
@@ -687,8 +733,6 @@ class FakeSandboxBroker:
         return httpx.Response(202, json=sandbox.record())
 
     async def _start(self, sandbox: FakeSandbox, body: dict[str, Any]) -> httpx.Response:
-        if self.start_delay:
-            await asyncio.sleep(self.start_delay)
         existing = sandbox.commands.get(body["command_id"])
         if existing is not None:
             if existing.body != body:
@@ -863,8 +907,14 @@ class FakeSandboxBroker:
                 return httpx.Response(400)
             self.objects[key] = request.content
             return httpx.Response(200)
+        if self.refuse_downloads:
+            self.refuse_downloads -= 1
+            return httpx.Response(403)
         if key not in self.objects:
             return httpx.Response(404)
+        if self.break_downloads:
+            self.break_downloads -= 1
+            return httpx.Response(200, stream=_BrokenStream(self.objects[key][:100]))
         return httpx.Response(200, content=self.objects[key])
 
     def _copy(
@@ -960,8 +1010,22 @@ class FakeSandboxBroker:
         copy.update(status="done", sha256=hashlib.sha256(data).hexdigest())
 
 
+class _BrokenStream(httpx.AsyncByteStream):
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._data
+        raise httpx.ReadError("connection reset")
+
+
 def _copy_view(copy: dict[str, Any]) -> dict[str, Any]:
-    signed = {"url": f"{STORAGE_URL}/{copy['key']}", "expires_at": "2026-10-18T12:15:00Z"}
+    # Each read signs a fresh URL.
+    copy["signed"] = copy.get("signed", 0) + 1
+    signed = {
+        "url": f"{STORAGE_URL}/{copy['key']}?signature={copy['signed']}",
+        "expires_at": "2026-10-18T12:15:00Z",
+    }
     view = {
         "copy_id": copy["copy_id"],
         "direction": copy["direction"],

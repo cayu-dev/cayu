@@ -1001,11 +1001,19 @@ a command the broker never started there reads `interrupted: "never_started"`.
 
 Each part also works alone:
 
-- `SandboxBrokerClient` is the wire client;
+- `SandboxBrokerClient` is the wire client. `list_sandboxes(session=..., task=...,
+  labels={...}, since=...)` returns only the sandboxes that match all of them, and
+  raises against a Cayu Cloud that doesn't filter;
 - `SandboxLeaseKeeper` renews one lease;
 - `report_sandbox_queue_position(broker, sandbox_id)` reports a queued
   sandbox's position through the current lifecycle reporter until it leaves
   the queue; run it beside `wait_until_ready` and cancel it when that returns;
+- `BrokeredSandboxRunner.exec(command, timeout_s=..., command_id="build-1")` names a
+  command, so that a task handler whose worker was replaced finds it again: the same
+  call from a new runner over the same sandbox waits for the first run and returns its
+  result. A named command goes on when its caller is cancelled;
+- `BrokeredSandboxRunner.copy_out(sink, paths=[...])` downloads a finished copy again
+  when a download fails, for as long as Cloud keeps it, without copying the tree again;
 - `BrokeredSandboxRunner` is a `Runner` over one sandbox and destroys it when
   closed. Where the broker runs interactive commands (the sandbox record's
   `interactive_commands`), its `interactive_process_capability()` opens them
