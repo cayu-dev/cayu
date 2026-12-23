@@ -21,6 +21,7 @@ from urllib.parse import quote
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, CayuApiNotFound
 from cayu.cli.store_targets import SessionStoreBackend, SessionStoreTarget
 from cayu.tasks._value_filters import TaskValueFilters
+from cayu.tasks.operations import OPERATION_ID_METADATA_KEY
 from cayu.tasks.records import TaskStatus
 
 if TYPE_CHECKING:
@@ -349,6 +350,11 @@ class ApiTaskReader:
             self._require_surface(
                 "task_value_filters", "can't filter tasks by input, metadata or run"
             )
+            if any(key == OPERATION_ID_METADATA_KEY for key, _value in request.values.metadata):
+                # Such a server would answer with no tasks, as if none had been created.
+                self._require_surface(
+                    "task_operation_ids", "doesn't record the operation id of its tasks"
+                )
             query["input"] = [f"{key}={value}" for key, value in request.values.input]
             query["metadata"] = [f"{key}={value}" for key, value in request.values.metadata]
         if request.labels:
@@ -372,7 +378,7 @@ class ApiTaskReader:
         if capability is not True:
             raise CayuApiError(
                 "unsupported",
-                f"{self._api.description} {missing}; its Cayu predates those filters.",
+                f"{self._api.description} {missing}; its Cayu predates that.",
             )
 
     async def latest_tasks(self, request: TaskLatestRequest) -> list[dict[str, Any]]:

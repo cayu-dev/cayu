@@ -230,6 +230,9 @@ class TaskStore(ABC):
 
     supports_delayed_availability: ClassVar[bool] = False
     supports_task_graphs: ClassVar[bool] = False
+    #: Each task of a declared creation or graph gets its operation id in its metadata
+    #: (``cayu_operation_id``), as the preparation the built-in stores share does.
+    records_task_operation_ids: ClassVar[bool] = False
     supports_task_groups: ClassVar[bool] = False
     supports_task_group_quiescence: ClassVar[bool] = False
 

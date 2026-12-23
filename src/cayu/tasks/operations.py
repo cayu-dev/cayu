@@ -61,6 +61,12 @@ def task_replay_source(task: Task) -> TaskReplaySource:
     )
 
 
+#: The task metadata key with the operation id a declared task, or a graph's task, was
+#: created with, so ``cayu task list --operation-id ID`` (and ``GET /api/tasks?metadata=``)
+#: finds it whoever created it: the task's own id also depends on the actor.
+OPERATION_ID_METADATA_KEY = "cayu_operation_id"
+
+
 class TaskCreationOperation(BaseModel):
     """Complete declared intent paired with a caller-stable TaskCreate.task_id."""
 
@@ -160,6 +166,8 @@ def prepare_creation_operation(
         prepared.labels = replay_labels(source, prepared.labels)
         prepared = copy_task_create(prepared)
     require_declared_task_input(operation.declaration, prepared.input)
+    # Recorded here and not in the request, whose digest a retry is compared by.
+    prepared.metadata = {**prepared.metadata, OPERATION_ID_METADATA_KEY: operation.operation_id}
     # The caller can't set these fields (``creation_operation_digest``); only the
     # declaration, which the digest covers, can. A replay's key comes from its source's input.
     return apply_creation_defaults(prepared, operation.declaration)

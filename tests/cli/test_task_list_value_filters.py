@@ -15,6 +15,7 @@ from cayu.cli._task_readers import ApiTaskReader, StoreTaskReader, TaskListReque
 from cayu.storage import SQLiteTaskStore
 from cayu.storage import migrations as schema
 from cayu.tasks.creation import TaskCreate
+from cayu.tasks.operations import OPERATION_ID_METADATA_KEY
 
 
 def _tasks() -> list[TaskCreate]:
@@ -80,6 +81,27 @@ def test_input_metadata_and_run_select_tasks_by_value(
     ) == ["pass-cayu"]
     assert _list(capsys, database, "--input", "dry_run=false") == ["pass-cayu"]
     assert _list(capsys, database, "--input", "api_token=token-canary") == []
+
+
+def test_operation_id_is_a_metadata_filter_by_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "operations.db"
+
+    async def seed() -> None:
+        store = SQLiteTaskStore(path)
+        try:
+            for name in ("report-1", "report-2"):
+                metadata = {OPERATION_ID_METADATA_KEY: name}
+                await store.create_task(TaskCreate(task_id=name, type="report", metadata=metadata))
+        finally:
+            await store.close()
+
+    asyncio.run(seed())
+    assert _list(capsys, path, "--operation-id", "report-1") == ["report-1"]
+    twice = ["--operation-id", "report-1", "--metadata", f"{OPERATION_ID_METADATA_KEY}=report-2"]
+    assert main(["task", "list", "--sqlite", str(path), *twice]) == 2
+    assert "key once: cayu_operation_id" in capsys.readouterr().err
 
 
 def test_value_filters_page_through_the_matching_tasks(
@@ -194,6 +216,24 @@ def test_a_server_without_value_filters_is_refused_before_it_lists() -> None:
     with pytest.raises(CayuApiError, match="can't filter tasks by input"):
         asyncio.run(reader.list_tasks(TaskListRequest(metadata={"run": "round-1"})))
     assert api.paths == ["/contract"]
+
+
+def test_a_server_that_records_no_operation_ids_is_refused_before_it_lists() -> None:
+    class FiltersOnly(_OldServer):
+        def get(self, path: str, *, query: Any = None, resource: str) -> Any:
+            super().get(path, query=query, resource=resource)
+            enabled = {"task_value_filters": {"read": {"enabled": True}}}
+            return {"capabilities": {"surfaces": enabled}} if path == "/contract" else []
+
+    api = FiltersOnly()
+    reader = ApiTaskReader(api, source={})  # type: ignore[arg-type]
+    asyncio.run(reader.list_tasks(TaskListRequest(metadata={"run": "round-1"})))
+    assert api.paths.pop() == "/tasks"
+    with pytest.raises(CayuApiError, match="doesn't record the operation id"):
+        asyncio.run(
+            reader.list_tasks(TaskListRequest(metadata={OPERATION_ID_METADATA_KEY: "report-1"}))
+        )
+    assert "/tasks" not in api.paths
 
 
 def test_a_filtered_local_read_is_one_index_snapshot(database: Path) -> None:

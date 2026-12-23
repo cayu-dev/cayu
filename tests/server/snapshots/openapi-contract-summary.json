@@ -11099,6 +11099,16 @@
             }
           ]
         },
+        "task_operation_ids": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/OptionalSurfaceCapability"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "task_value_filters": {
           "anyOf": [
             {

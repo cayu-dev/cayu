@@ -455,6 +455,7 @@ class InMemoryTaskStore(TaskStore):
 
     supports_delayed_availability: ClassVar[bool] = True
     supports_task_graphs: ClassVar[bool] = True
+    records_task_operation_ids: ClassVar[bool] = True
     supports_task_groups: ClassVar[bool] = True
     supports_task_group_quiescence: ClassVar[bool] = True
 

@@ -27,6 +27,7 @@ from cayu.tasks.graphs import (
     TaskGraphConflict,
     TaskGraphCreate,
     TaskGraphNode,
+    task_graph_with_operation_id,
 )
 from cayu.tasks.operations import (
     TaskCreationConflict,
@@ -407,7 +408,9 @@ def register_task_catalog_routes(
             )
         try:
             result = await cayu_app.create_task_graph(
-                TaskGraphCreate(graph_id=graph_id, nodes=tuple(nodes))
+                task_graph_with_operation_id(
+                    TaskGraphCreate(graph_id=graph_id, nodes=tuple(nodes)), body.operation_id
+                )
             )
         except TaskGraphConflict:
             raise HTTPException(409, detail={"code": "task_graph_creation_conflict"}) from None

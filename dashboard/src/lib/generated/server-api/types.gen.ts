@@ -6683,6 +6683,7 @@ export type ControlPlaneSurfaceCapabilities = {
     task_graph_creation?: OptionalSurfaceCapability | null;
     task_index?: OptionalSurfaceCapability | null;
     task_label_filters?: OptionalSurfaceCapability | null;
+    task_operation_ids?: OptionalSurfaceCapability | null;
     task_value_filters?: OptionalSurfaceCapability | null;
     tasks: OptionalSurfaceCapability;
     tool_authorization_grants?: OptionalSurfaceCapability | null;

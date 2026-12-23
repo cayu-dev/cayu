@@ -1057,6 +1057,13 @@ cayu task latest --type report --server-url http://127.0.0.1:8000 --json
 cayu task wait TASK_ID --server-url http://127.0.0.1:8000 --json
 ```
 
+A task keeps the operation id it was created with in its metadata, as
+`cayu_operation_id`. `cayu task list --operation-id report-2026-10-29 --server-url
+http://127.0.0.1:8000` finds it, whoever created it. The same id used by two people makes
+two tasks, and both are listed. The contract's `task_operation_ids` surface says the
+server records the ids; the command refuses one that doesn't, whose answer would be an
+empty list.
+
 `wait` reads the task until it ends and exits with how it ended
 ([exit codes](project-workers.md#inspect-tasks)). `hold` uses the task pause
 transition; it does not interrupt work already owned by a worker. The server

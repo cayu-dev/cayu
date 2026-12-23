@@ -48,6 +48,7 @@ const MEMBER_READ_SURFACES = new Set([
   "task_index",
   "task_value_filters",
   "task_label_filters",
+  "task_operation_ids",
   "task_creation",
   "session_display_metadata",
   "structured_output_transcript",

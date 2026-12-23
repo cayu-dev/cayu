@@ -42,6 +42,7 @@ const SURFACE: Partial<Record<keyof ControlPlaneSurfaceCapabilities, string>> = 
   task_graph_creation: "Task graph creation",
   task_index: "Task filters and counts",
   task_label_filters: "Task label filters",
+  task_operation_ids: "Task operation ids",
   task_value_filters: "Task input and metadata filters",
   tasks: "Tasks",
   tool_authorization_grants: "Remembered approvals",

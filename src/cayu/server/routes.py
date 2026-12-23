@@ -4734,6 +4734,7 @@ def create_router(
         task_index_supported=task_store is not None
         and inspect.unwrap(type(task_store).query_task_index) is not TaskStore.query_task_index,
         task_graph_creation_supported=task_store is not None and task_store.supports_task_graphs,
+        task_operation_ids_recorded=getattr(task_store, "records_task_operation_ids", False),
         task_creation_supported=task_store is not None
         and task_store.supports_task_creation_operations,
         browser_recordings_configured=browser_recordings_configured,

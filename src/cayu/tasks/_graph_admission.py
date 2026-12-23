@@ -20,6 +20,7 @@ from cayu.tasks.graphs import (
     TaskGraphEvent,
     TaskGraphEventType,
 )
+from cayu.tasks.operations import OPERATION_ID_METADATA_KEY
 from cayu.tasks.records import Task, TaskStatus, copy_task
 
 
@@ -74,8 +75,13 @@ def prepare_graph_admission(
             if req.parent_task_id is not None and parent is None:
                 raise TaskGraphConflict("Graph parent authority is unavailable.")
             validate_task(req)
+            created = req
+            if request._operation_id is not None:
+                # Before the task is built: a retry series seals the metadata it starts with.
+                metadata = {**req.metadata, OPERATION_ID_METADATA_KEY: request._operation_id}
+                created = req.model_copy(update={"metadata": metadata})
             task = _task_from_create(
-                req,
+                created,
                 task_id=req.task_id,
                 parent_task=parent,
                 retry_started_at=now,

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
+
 import pytest
 
 pytest.importorskip("fastapi")
@@ -111,6 +114,113 @@ def test_declared_task_create_and_replay_use_real_store_and_exact_receipt() -> N
         assert task["session_id"] is None
         assert task["invocation"]["source"] == "http_task"
         assert len(client.get("/api/tasks").json()) == 2
+
+
+def test_a_task_is_found_by_its_operation_id_whoever_created_it() -> None:
+    from cayu.server import AuthContext
+    from cayu.tasks import TaskTypeSpec
+
+    app = CayuApp(task_store=InMemoryTaskStore(), enable_logging=False)
+    app.register_task_type(TaskTypeSpec(name="report", input_schema={"type": "object"}))
+    people = {"Bearer one": "person-one", "Bearer two": "person-two"}
+
+    async def authenticate(request):
+        return AuthContext(subject=people[request.headers["authorization"]])
+
+    def created(client, person: str, path: str, body: dict):
+        response = client.post(path, json=body, headers={"Authorization": person})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    config = ServerConfig.protected(authenticate)
+    with TestClient(create_server(app, config=config)) as client:
+        body = {"operation_id": "2026", "type": "report", "input": {}}
+        first = created(client, "Bearer one", "/api/tasks", body)["task_id"]
+        # The retried creation still matches its receipt.
+        assert created(client, "Bearer one", "/api/tasks", body)["task_id"] == first
+        second = created(client, "Bearer two", "/api/tasks", body)["task_id"]
+        assert second != first
+        created(client, "Bearer one", "/api/tasks", {**body, "operation_id": "2027"})
+        graph = {"operation_id": "daily", "nodes": [{"key": "a", "type": "report", "input": {}}]}
+        members = created(client, "Bearer one", "/api/task-graphs", graph)["task_ids"]
+        assert created(client, "Bearer one", "/api/task-graphs", graph)["task_ids"] == members
+
+        def found(operation_id: str) -> set[str]:
+            listed = client.get(
+                "/api/tasks",
+                params={"metadata": f"cayu_operation_id={operation_id}"},
+                headers={"Authorization": "Bearer two"},
+            )
+            assert listed.status_code == 200, listed.text
+            return {task["id"] for task in listed.json()}
+
+        assert found("2026") == {first, second}
+        assert found("daily") == set(members.values())
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_the_store_records_an_operation_id_outside_the_retried_request(
+    tmp_path: Path, backend: str
+) -> None:
+    from cayu.storage import SQLiteTaskStore
+    from cayu.tasks import TaskCreate, TaskRetryPolicy, TaskTypeSpec
+    from cayu.tasks.graphs import TaskGraphCreate, TaskGraphNode, task_graph_with_operation_id
+    from cayu.tasks.operations import TaskCreationOperation
+
+    async def scenario() -> None:
+        store = InMemoryTaskStore() if backend == "memory" else SQLiteTaskStore(tmp_path / "t.db")
+        app = CayuApp(task_store=store, enable_logging=False)
+        spec = TaskTypeSpec(name="report", input_schema={"type": "object"})
+        app.register_task_type(spec)
+        # A creation through the SDK, with metadata of its own.
+        request = TaskCreate(task_id="one", type="report", metadata={"run": "7"})
+        operation = TaskCreationOperation(operation_id="op-1", declaration=spec)
+        for _attempt in range(2):
+            task = await app.create_task_operation(request, operation)
+            assert task.metadata == {"run": "7", "cayu_operation_id": "op-1"}
+
+        # A graph admitted before ids were recorded still answers the same request.
+        def graph(name: str) -> TaskGraphCreate:
+            node = TaskGraphNode(task=TaskCreate(task_id=f"{name}-a", type="report"))
+            return TaskGraphCreate(graph_id=name, nodes=(node,))
+
+        plain = await app.create_task_graph(graph("old"))
+        again = await app.create_task_graph(task_graph_with_operation_id(graph("old"), "op-2"))
+        assert again == plain
+        await app.create_task_graph(task_graph_with_operation_id(graph("new"), "op-2"))
+        member = await store.load_task("new-a")
+        assert member is not None and member.metadata == {"cayu_operation_id": "op-2"}
+        # A member that is tried again seals its metadata when its series starts.
+        retried = TaskCreate(
+            task_id="tried", type="report", retry_policy=TaskRetryPolicy(max_attempts=2)
+        )
+        nodes = (TaskGraphNode(task=retried),)
+        await app.create_task_graph(
+            task_graph_with_operation_id(TaskGraphCreate(graph_id="tries", nodes=nodes), "op-3")
+        )
+        member = await store.load_task("tried")
+        assert member is not None and member.metadata == {"cayu_operation_id": "op-3"}
+        await app.aclose()
+        if isinstance(store, SQLiteTaskStore):
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_store_that_records_no_operation_ids_is_not_said_to() -> None:
+    class PlainStore(InMemoryTaskStore):
+        records_task_operation_ids = False
+
+    def surface(store: InMemoryTaskStore) -> bool:
+        app = CayuApp(task_store=store, enable_logging=False)
+        config = ServerConfig.local_development()
+        with TestClient(create_server(app, config=config)) as client:
+            surfaces = client.get("/api/contract").json()["capabilities"]["surfaces"]
+        assert surfaces["task_value_filters"]["read"]["enabled"] is True
+        return surfaces["task_operation_ids"]["read"]["enabled"]
+
+    assert surface(InMemoryTaskStore()) is True
+    assert surface(PlainStore()) is False
 
 
 def test_task_create_acknowledgement_loss_is_retryable_without_duplicate_work() -> None:

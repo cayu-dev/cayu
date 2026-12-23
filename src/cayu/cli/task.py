@@ -25,6 +25,7 @@ from cayu.cli._read_targets import (
     run_read_command,
 )
 from cayu.tasks._value_filters import TaskValueFilters
+from cayu.tasks.operations import OPERATION_ID_METADATA_KEY
 from cayu.tasks.records import TaskStatus
 
 if TYPE_CHECKING:
@@ -300,6 +301,14 @@ def add_task_parser(subparsers: Any) -> None:
         help="Only tasks of this run: their metadata's `run` (the same as --metadata run=RUN).",
     )
     list_parser.add_argument(
+        "--operation-id",
+        metavar="ID",
+        help=(
+            "Only tasks created with this operation id (`cayu task create`, `replay` or "
+            "`graph-create`), whoever created them."
+        ),
+    )
+    list_parser.add_argument(
         "--label",
         action="append",
         dest="label_filters",
@@ -501,7 +510,7 @@ def _value_filter_argument(value: str) -> tuple[str, str]:
 
 
 def _value_filters(pairs: list[tuple[str, str]], flag: str) -> dict[str, str]:
-    """``--input`` or ``--metadata`` (with ``--run``) values by key. A key given twice is
+    """``--input`` or ``--metadata`` (with ``--run`` and ``--operation-id``) values by key. A key given twice is
     refused, since no task has two values for it."""
 
     keys = [key for key, _value in pairs]
@@ -523,9 +532,11 @@ def run_task(args: argparse.Namespace) -> int:
         return 2
     if args.task_command == "list":
         metadata = [*args.metadata_filters, *([] if args.run is None else [("run", args.run)])]
+        if args.operation_id is not None:
+            metadata.append((OPERATION_ID_METADATA_KEY, args.operation_id))
         try:
             args.input_values = _value_filters(args.input_filters, "--input")
-            args.metadata_values = _value_filters(metadata, "--metadata (or --run)")
+            args.metadata_values = _value_filters(metadata, "--metadata (or --run, --operation-id)")
             # At most eight of each, as the server takes.
             TaskValueFilters.of(args.input_values, args.metadata_values)
             args.labels = parse_label_filters(args.label_filters)

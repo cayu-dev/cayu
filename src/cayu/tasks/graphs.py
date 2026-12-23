@@ -101,6 +101,7 @@ class TaskGraphCreate(BaseModel):
     nodes: tuple[TaskGraphNode, ...] = Field(min_length=1, max_length=TASK_GRAPH_MAX_NODES)
     _submitted_request_sha256: str | None = PrivateAttr(default=None)
     _parent_invocations: tuple[TaskInvocationSnapshot, ...] = PrivateAttr(default=())
+    _operation_id: str | None = PrivateAttr(default=None)
 
     @field_validator("graph_id")
     @classmethod
@@ -167,6 +168,7 @@ def copy_task_graph_create(request: TaskGraphCreate) -> TaskGraphCreate:
     if any(type(parent) is not TaskInvocationSnapshot for parent in parents):
         raise ValueError("Invalid graph parent authority.")
     copied._submitted_request_sha256 = submitted
+    copied._operation_id = request._operation_id
     copied._parent_invocations = tuple(
         TaskInvocationSnapshot.model_validate(parent.model_dump(mode="python", warnings=False))
         for parent in parents
@@ -175,6 +177,17 @@ def copy_task_graph_create(request: TaskGraphCreate) -> TaskGraphCreate:
         sorted({parent.id for parent in copied._parent_invocations})
     ):
         raise ValueError("Graph parent authority must be unique and ordered.")
+    return copied
+
+
+def task_graph_with_operation_id(request: TaskGraphCreate, operation_id: str) -> TaskGraphCreate:
+    """Have the store record ``operation_id`` in the metadata of each task it creates.
+
+    It isn't part of the graph's digest: the graph's id already names the operation, and
+    a retry is compared by what the caller submitted.
+    """
+    copied = copy_task_graph_create(request)
+    copied._operation_id = operation_id
     return copied
 
 

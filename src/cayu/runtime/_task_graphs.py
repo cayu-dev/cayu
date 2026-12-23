@@ -26,6 +26,7 @@ from cayu.tasks.graphs import (
     copy_task_graph_create,
     graph_identifier,
     task_graph_request_sha256,
+    task_graph_with_operation_id,
     task_graph_with_runtime_admission,
 )
 
@@ -48,11 +49,15 @@ def validate_graph_request(app: CayuApp, request: TaskGraphCreate) -> TaskGraphC
     if copied is None:
         raise ValueError("Task graph validation failed.")
     # Public submissions never inherit another SDK call's internal preparation.
+    operation_id = copied._operation_id
     copied = TaskGraphCreate(graph_id=copied.graph_id, nodes=copied.nodes)
+    if operation_id is not None:
+        # The caller's own name for the submission, not preparation.
+        copied = task_graph_with_operation_id(copied, operation_id)
     store = app.task_store
     if store is None or not store.supports_task_graphs:
         raise NotImplementedError("A graph-capable task store is required.")
-    identities: list[str | None] = [copied.graph_id]
+    identities: list[str | None] = [copied.graph_id, operation_id]
     for node in copied.nodes:
         identities.extend(
             [node.task.task_id, node.task.parent_task_id, *node.prerequisite_task_ids]
@@ -277,6 +282,8 @@ async def prepare_graph_request(app: CayuApp, copied: TaskGraphCreate) -> TaskGr
                 task = bound.result
         prepared.append(TaskGraphNode(task=task, prerequisite_task_ids=node.prerequisite_task_ids))
     prepared_request = TaskGraphCreate(graph_id=copied.graph_id, nodes=tuple(prepared))
+    if copied._operation_id is not None:
+        prepared_request = task_graph_with_operation_id(prepared_request, copied._operation_id)
     member_ids = {node.task.task_id for node in prepared_request.nodes}
     external_parents = sorted(
         {
