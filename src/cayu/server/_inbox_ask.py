@@ -1,8 +1,9 @@
 """Asking an agent about an approval or question it is waiting on.
 
 The paused session takes no part: a question goes to a fork of it that starts from the
-conversation up to the pause and has no tools, so it can explain and can't act. There is one
-fork for each person and item, and a follow-up question resumes it. The source's checkpoint
+conversation up to the pause and has no tools, or only those that change nothing and need no
+approval where the managed setting ``inbox.ask_tools`` is on, so it can explain and
+can't act. There is one fork for each person and item, and a follow-up question resumes it. The source's checkpoint
 and pending action don't change, so the item can be decided at any point.
 
 The fork's transcript doesn't hold the paused turn, so its first message says what is waiting,
@@ -19,10 +20,12 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
+from cayu._application_managed_settings import INBOX_ASK_TOOLS_KEY
 from cayu.approvals.user_input import pending_user_input_from_checkpoint
 from cayu.deadlines import ExecutionDeadlineExceeded
 from cayu.events import EventType
-from cayu.messages import Message, MessageRole, StructuredOutputPart, TextPart
+from cayu.fork_controllers import effect_free_tools_without_approval
+from cayu.messages import Message, MessageRole, StructuredOutputPart, TextPart, ToolCallPart
 from cayu.server._provider_setup_errors import provider_setup_http_error
 from cayu.server.inbox import InboxAskConversation, InboxAskMessage, InboxItem
 from cayu.session_metadata import INBOX_ASK_METADATA_KEY
@@ -36,7 +39,10 @@ from cayu.sessions.forks import ForkRefused, ForkRequestConflict
 from cayu.sessions.records import SessionStatus
 from cayu.sessions.requests import ForkSessionRequest, ResumeRequest, bind_inbox_ask
 from cayu.sessions.transcript_queries import TranscriptQuery
-from cayu.tools.exposure import ToolCapabilityCeiling
+from cayu.tools.exposure import (
+    ToolCapabilityCeiling,
+    tool_capability_ceiling_from_session_metadata,
+)
 
 if TYPE_CHECKING:
     from cayu.budgets.base import BudgetLimit
@@ -47,18 +53,25 @@ if TYPE_CHECKING:
 _PAGE = 1000
 _BUSY = "The agent is still answering your last question."
 _UNAVAILABLE = "The agent can't be asked about this right now."
+_NO_AGENT = "This server no longer has the agent, so it can't be asked about this."
 _OUT_OF_TIME = "The time its run was given has passed, so the agent can't be asked about this."
 
 
-def ask_session_id(session: Session, attention_id: str, person: AuthContext | None) -> str:
-    """The one fork of ``session`` that answers ``person`` about this item."""
+def ask_session_id(
+    session: Session,
+    attention_id: str,
+    person: AuthContext | None,
+    number: int = 0,
+) -> str:
+    """The fork of ``session`` that is ``person``'s conversation ``number`` about this item."""
 
     who = None if person is None else [person.subject, person.tenant]
-    named = json.dumps([session.id, session.instance_id, attention_id, who])
+    later = [number] if number else []
+    named = json.dumps([session.id, session.instance_id, attention_id, who, *later])
     return f"inbox-ask-{hashlib.sha256(named.encode()).hexdigest()}"
 
 
-def _briefing(item: InboxItem) -> str:
+def _briefing(item: InboxItem, tools: tuple[str, ...]) -> str:
     """What is waiting, as the item shows it, and what is asked of the agent."""
 
     if item.kind == "question":
@@ -72,11 +85,16 @@ def _briefing(item: InboxItem) -> str:
         if item.detail:
             waiting.append(f"Why it needs approval: {item.detail}")
         waiting.append("Its arguments aren't shown here.")
+    able = (
+        "You can look things up with the tools you have here, which change nothing"
+        if tools
+        else "You have no tools here"
+    )
     return "\n".join(
         [
             *waiting,
             "Before deciding, that person asks you about it in this side conversation. Answer "
-            "from what you already know. You have no tools here, nothing said here decides the "
+            f"from what you already know. {able}, nothing said here decides the "
             "request, and your paused work won't see it. Say so when you don't know.",
         ]
     )
@@ -95,6 +113,10 @@ def _structured(message: Message) -> str | None:
     return None
 
 
+def _held(session: Session) -> frozenset[str]:
+    return frozenset(tool_capability_ceiling_from_session_metadata(session.metadata).tool_names)
+
+
 class InboxAsk:
     """Reads and continues one person's conversation about one item."""
 
@@ -107,12 +129,30 @@ class InboxAsk:
         self._app = cayu_app
         self._store = session_store
 
+    def _tools(self, source: Session) -> tuple[str, ...]:
+        """What an answer may use now: of the paused session's own tools, those the application
+        allows for it."""
+
+        try:
+            registered = self._app._get_registered_agent(source.agent_name)
+        except KeyError:
+            raise HTTPException(status_code=409, detail=_NO_AGENT) from None
+        if not self._app.managed_setting_value(INBOX_ASK_TOOLS_KEY):
+            return ()
+        own = _held(source)
+        return tuple(name for name in effect_free_tools_without_approval(registered) if name in own)
+
     async def _fork(
         self, source: Session, attention_id: str, person: AuthContext | None
-    ) -> tuple[Session, int] | None:
-        """The person's fork and where its own messages start; ``None`` before the first ask."""
+    ) -> tuple[Session, int, int] | None:
+        """The person's newest conversation, where its own messages start and its number;
+        ``None`` before the first ask."""
 
-        fork = await self._store.load(ask_session_id(source, attention_id, person))
+        fork, number = None, 0
+        while (
+            later := await self._store.load(ask_session_id(source, attention_id, person, number))
+        ) is not None:
+            fork, number = later, number + 1
         if fork is None:
             return None
         recorded = fork.metadata.get(INBOX_ASK_METADATA_KEY)
@@ -123,7 +163,7 @@ class InboxAsk:
             or type(recorded.get("after")) is not int
         ):
             raise HTTPException(status_code=409, detail=_UNAVAILABLE)
-        return fork, recorded["after"]
+        return fork, recorded["after"], number - 1
 
     async def _answering(self, fork: Session) -> bool:
         """Whether a run still holds the fork: its answer is stored a moment before it lets go,
@@ -144,10 +184,11 @@ class InboxAsk:
         found = await self._fork(source, attention_id, person)
         if found is None:
             return InboxAskConversation(item_id=item_id)
-        fork, after = found
+        fork, after, _number = found
         # Read before the messages: what ends the answer is stored after it.
         answering = await self._answering(fork)
         messages: list[InboxAskMessage] = []
+        answered = False
         # The first message after the fork point is the briefing.
         offset = after + 1
         while True:
@@ -163,9 +204,18 @@ class InboxAsk:
                     if messages and messages[-1].sender == "agent":
                         messages.pop()
                     sender, text = "agent", structured
+                    answered = True
                 elif record.message.role in (MessageRole.USER, MessageRole.ASSISTANT):
                     sender = "person" if record.message.role is MessageRole.USER else "agent"
                     text = _said(record.message)
+                    # What it says before a lookup isn't the answer yet.
+                    answered = (
+                        sender == "agent"
+                        and bool(text)
+                        and not any(
+                            isinstance(part, ToolCallPart) for part in record.message.content
+                        )
+                    )
                 else:
                     continue
                 if text:
@@ -183,7 +233,7 @@ class InboxAsk:
             # Its last question ended without a whole answer; asking again continues it.
             failed=not answering
             and bool(messages)
-            and (fork.status is not SessionStatus.COMPLETED or messages[-1].sender == "person"),
+            and (fork.status is not SessionStatus.COMPLETED or not answered),
         )
 
     async def ask(
@@ -199,18 +249,25 @@ class InboxAsk:
         from cayu.server.routes import _accepted_detached_mutation
 
         found = await self._fork(source, attention_id, person)
-        if found is None:
-            await self._create(source, item, attention_id, person)
-            found = await self._fork(source, attention_id, person)
-            if found is None:
-                raise HTTPException(status_code=409, detail=_UNAVAILABLE)
-        fork, after = found
-        if await self._answering(fork):
+        if found is not None and await self._answering(found[0]):
             raise HTTPException(status_code=409, detail=_BUSY)
+        # A fork keeps the tools it was made with, so once the application allows others the next
+        # question starts another: nothing asked afterwards can reach a tool it withdrew.
+        tools = self._tools(source)
+        if found is None or _held(found[0]) != frozenset(tools):
+            number = 0 if found is None else found[2] + 1
+            await self._create(source, item, attention_id, person, tools, number)
+            found = await self._fork(source, attention_id, person)
+            if found is None or _held(found[0]) != frozenset(tools):
+                raise HTTPException(status_code=409, detail=_UNAVAILABLE)
+            if await self._answering(found[0]):
+                # Asked twice at once: the other question was admitted first.
+                raise HTTPException(status_code=409, detail=_BUSY)
+        fork, after, _number = found
         kept = await self._store.query_transcript(TranscriptQuery(session_id=fork.id, limit=1))
         messages = [Message.text("user", question)]
         if kept.total_records <= after:
-            messages.insert(0, Message.text("user", _briefing(item)))
+            messages.insert(0, Message.text("user", _briefing(item, tools)))
         request = ResumeRequest(
             session_id=fork.id,
             messages=messages,
@@ -233,16 +290,22 @@ class InboxAsk:
         return await self.conversation(source, item.id, attention_id, person)
 
     async def _create(
-        self, source: Session, item: InboxItem, attention_id: str, person: AuthContext | None
+        self,
+        source: Session,
+        item: InboxItem,
+        attention_id: str,
+        person: AuthContext | None,
+        tools: tuple[str, ...],
+        number: int,
     ) -> None:
         kept = await self._store.query_transcript(TranscriptQuery(session_id=source.id, limit=1))
         request = ForkSessionRequest(
             source_session_id=source.id,
-            session_id=ask_session_id(source, attention_id, person),
+            session_id=ask_session_id(source, attention_id, person, number),
             # Past compacted messages, so not how many are kept.
             transcript_cursor=await self._store.load_transcript_cursor(source.id),
             copy_checkpoint=False,
-            tool_capability_ceiling=ToolCapabilityCeiling(tool_names=()),
+            tool_capability_ceiling=ToolCapabilityCeiling(tool_names=tools),
         )
         bind_inbox_ask(
             request,

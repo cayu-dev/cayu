@@ -463,6 +463,7 @@ item, so:
   should know in the decision's `reason`.
 - The fork has no tools. It answers from the conversation up to the pause and can't act, look
   anything up or ask for an approval of its own.
+  [An application can let it look things up](#let-an-answer-look-things-up).
 - It is told what is waiting in the words the item shows: the tool and the policy's reason, or the
   question and its options. It isn't told the arguments, and neither is a session's reader: a
   [human review](human-review.md) shows those to one person, and the fork is an ordinary session
@@ -479,6 +480,22 @@ anyone else gets 404. An answer can quote anything in the agent's conversation, 
 only to people who may read its sessions' transcripts, as the control plane's own roles do. A
 person's [scoped inbox](resource-access.md) doesn't serve these routes. Recovery items, notices
 and knowledge proposals have no paused conversation to ask, and get 409.
+
+### Let an answer look things up
+
+The [managed setting](managed-settings.md) `inbox.ask_tools` is off unless the code says
+otherwise with `CayuApp(inbox_ask_tools=True)`. A value set in Cayu Cloud wins over the code's and
+applies to the next question. When it is on, an answer may use those of the paused session's own tools that declare
+`effect=ToolEffect.NONE`, that their tool policy always allows, and that don't
+pause the session. A tool that changes something, one a person approves, one whose policy decides
+call by call, and every MCP tool stay out, so nothing asked here can act or raise an approval. An
+answer can then take several model calls, each held to the same budget limits.
+
+A conversation keeps the tools it began with. When the setting changes which tools an answer may
+use, an answer on its way finishes and can still be read, and the next question begins a new
+conversation, which is the one shown from then on. A release that changes the agent's tools also
+changes what the paused session was started with, so asking may be refused with 409 until the
+item is settled.
 
 ## Settle an item
 

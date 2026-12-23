@@ -1022,6 +1022,7 @@ class CayuApp(
         loop_policies: Iterable[LoopPolicy] | None = None,
         mcp_manifest_policy: McpManifestPolicy | None = None,
         human_review_policy: HumanReviewPolicy | None = None,
+        inbox_ask_tools: bool = False,
         session_message_access_policy: SessionMessageAccessPolicy | None = None,
         collaboration_store: CollaborationStore | None = None,
         collaboration: CollaborationRegistration | None = None,
@@ -1418,6 +1419,10 @@ class CayuApp(
         )
         self._runtime_hooks = tuple(hooks)
         self._loop_policies = tuple(policies)
+        if type(inbox_ask_tools) is not bool:
+            raise TypeError("inbox_ask_tools must be bool.")
+        # The code's default for the managed setting ``inbox.ask_tools``.
+        self._inbox_ask_tools = inbox_ask_tools
         # Read once, here; a malformed value fails the build rather than being skipped.
         review_key = _human_review_key_from_environment()
         self._configure_human_review(

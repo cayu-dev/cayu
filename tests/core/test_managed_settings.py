@@ -239,7 +239,11 @@ def test_framework_declares_chosen_config_fields_and_keyed_app_budget_limits():
 def test_a_hand_assembled_app_with_no_declarations_still_has_a_schema():
     schema = CayuApp(enable_logging=False).managed_settings_schema()
     assert schema["contract"] == "cayu.managed-settings-schema/v1"
-    assert {item["owner"] for item in schema["settings"]} == {"config", "budget:ceiling"}
+    assert {item["owner"] for item in schema["settings"]} == {
+        "config",
+        "budget:ceiling",
+        "inbox",
+    }
 
 
 def _declare(app: CayuApp, order: list[str]) -> None:

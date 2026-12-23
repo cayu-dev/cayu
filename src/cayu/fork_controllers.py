@@ -991,11 +991,12 @@ def fork_overlay_agent_name(
     return fork_controller_agent_name(host_agent_name, controller.name)
 
 
-def fork_controller_rule_host_tools(
-    controller: ForkController,
+def effect_free_tools_without_approval(
     registered_agent: RegisteredAgentState,
+    *,
+    excluded: Iterable[str] = (),
 ) -> tuple[str, ...]:
-    """The host tools the controller's ``host_tool_rule`` admits for one agent, sorted.
+    """The agent's own tools that change nothing and run without a person, sorted.
 
     Read from the agent's registration as this process holds it now, so the
     answer follows each release, and an MCP refresh, with nothing stored. A
@@ -1003,30 +1004,44 @@ def fork_controller_rule_host_tools(
     run without a person's approval (static coverage ``allowed``, the registry's
     approval ``never``; conditional, gated, denied and unreadable policies
     don't qualify), it is not an MCP tool (its effect is the server's hint) and
-    not a tool the controller serves, it does not pause the session
+    not a tool a fork controller serves, it does not pause the session
     (``tool_pauses_session``: a fork must not park itself and be continued by a
-    wake or an answer, outside its controller), and ``excluded_host_tools``
-    doesn't name it.
+    wake or an answer), and ``excluded`` doesn't name it.
     """
 
-    if controller.host_tool_rule is None:
-        return ()
     from cayu.mcp.tools import McpToolAdapter
     from cayu.runtime.manifest import _tool_policy_coverage
     from cayu.tools.base import ToolEffect
 
-    excluded = {*controller.excluded_host_tools, *registered_agent.fork_controller_tool_names}
+    left_out = {*excluded, *registered_agent.fork_controller_tool_names}
     return tuple(
         sorted(
             name
             for name, registered in registered_agent.tools.items()
-            if name not in excluded
+            if name not in left_out
             and registered.effect is ToolEffect.NONE
             and not isinstance(registered.tool, McpToolAdapter)
             and not tool_pauses_session(registered.tool)
             and _tool_policy_coverage(registered_agent.tool_policy, name, registered.schema)
             == "allowed"
         )
+    )
+
+
+def fork_controller_rule_host_tools(
+    controller: ForkController,
+    registered_agent: RegisteredAgentState,
+) -> tuple[str, ...]:
+    """The host tools the controller's rule admits for this agent, sorted.
+
+    Those of ``effect_free_tools_without_approval`` that ``excluded_host_tools``
+    doesn't name.
+    """
+
+    if controller.host_tool_rule is None:
+        return ()
+    return effect_free_tools_without_approval(
+        registered_agent, excluded=controller.excluded_host_tools
     )
 
 

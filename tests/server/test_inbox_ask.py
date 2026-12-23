@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -39,6 +40,9 @@ from cayu.tasks.creation import TaskCreate
 from cayu.tasks.memory import InMemoryTaskStore
 from cayu.tasks.queries import TaskQuery
 from cayu.tasks.worker import TaskHandlerOutcome, run_task_worker
+from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
+from cayu.tools.policy import AllowAllToolPolicy
+from cayu.tools.policy_router import ToolPolicyRouter
 from cayu.tools.user_input import UserInputTool
 
 BUDGET = BudgetLimit.usd(5, scope="causal", key="paused", allow_unpriced=True)
@@ -333,6 +337,175 @@ def test_a_session_paused_inside_a_task_can_be_asked() -> None:
         assert _portal(client).call(tasks.load_task, "job-1") == before
 
 
+class _LookUp(Tool):
+    """Reads something, as its ``effect`` says."""
+
+    def __init__(self, name: str, effect: ToolEffect = ToolEffect.NONE) -> None:
+        super().__init__(
+            ToolSpec(
+                name=name,
+                description="Look an order up.",
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                effect=effect,
+            )
+        )
+
+    async def run(self, ctx: ToolContext, args: dict) -> ToolResult:
+        return ToolResult(content="The order was signed on Monday.")
+
+
+def test_an_application_may_let_an_answer_look_things_up() -> None:
+    offered: list[list[str]] = []
+    answers = _Model()
+
+    def model(request: ModelRequest) -> list[ModelStreamEvent]:
+        if not any("side conversation" in _text(message) for message in request.messages):
+            return answers(request)
+        offered.append(sorted(tool["name"] for tool in request.tools))
+        if request.tools and request.messages[-1].role is not MessageRole.TOOL:
+            return [
+                ModelStreamEvent.text_delta("Let me check."),
+                ModelStreamEvent.tool_call(id="look", name="find_order", arguments={}),
+                ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+            ]
+        return [
+            ModelStreamEvent.text_delta("It was signed on Monday."),
+            ModelStreamEvent.completed({"finish_reason": "stop"}),
+        ]
+
+    app = CayuApp(enable_logging=False, inbox_ask_tools=True)
+    app.register_provider(ScriptedModelProvider(response_factory=model), default=True)
+    app.register_agent(
+        AgentSpec(name="approver", model="approve"),
+        tools=[
+            _NoteTool(),
+            _LookUp("find_order"),
+            _LookUp("send_order", ToolEffect.EXTERNAL),
+            _LookUp("read_ledger"),
+        ],
+        # Neither what changes something nor what a person approves is ever offered.
+        tool_policy=ToolPolicyRouter(
+            {"record": _ApproveNotes(), "read_ledger": _ApproveNotes()},
+            default=AllowAllToolPolicy(),
+        ),
+    )
+    with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
+        _pause(client, app, "paused", "approver")
+        (item,) = _items(client, "signer")
+        before = _portal(client).call(app.session_store.load_checkpoint, "paused")
+        assert _ask(client, item["id"], "When was it signed?").status_code == 200
+        told = _conversation(client, item["id"])
+
+        assert offered == [["find_order"], ["find_order"]]
+        assert [one["text"] for one in told["messages"]] == [
+            "When was it signed?",
+            "Let me check.",
+            "It was signed on Monday.",
+        ]
+        assert not told["failed"]
+        assert _portal(client).call(app.session_store.load_checkpoint, "paused") == before
+
+        # Once the setting is off the answer can still be read, and no question reaches the tool.
+        app._inbox_ask_tools = False
+        assert _conversation(client, item["id"]) == told
+        assert _ask(client, item["id"], "Are you sure?").status_code == 200
+        assert [one["text"] for one in _conversation(client, item["id"])["messages"]] == [
+            "Are you sure?",
+            "It was signed on Monday.",
+        ]
+        assert offered[-1] == []
+
+        # Turned on again: a third conversation, not the first one.
+        app._inbox_ask_tools = True
+        assert _ask(client, item["id"], "And who signed?").status_code == 200
+        assert _conversation(client, item["id"])["messages"][0]["text"] == "And who signed?"
+
+
+def test_changing_the_setting_while_the_agent_answers_loses_nothing() -> None:
+    model = _Model()
+    app = CayuApp(enable_logging=False, inbox_ask_tools=True)
+    app.register_provider(_Provider(model), default=True)
+    app.register_agent(
+        AgentSpec(name="approver", model="approve"),
+        tools=[_NoteTool(), _LookUp("find_order")],
+        tool_policy=ToolPolicyRouter({"record": _ApproveNotes()}, default=AllowAllToolPolicy()),
+    )
+    with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
+        _pause(client, app, "paused", "approver")
+        (item,) = _items(client, "signer")
+        model.held = True
+        asked = _ask(client, item["id"], "Why?").json()
+        app._inbox_ask_tools = False
+        told = client.get(f"/api/inbox/{item['id']}/ask", headers=_as("signer")).json()
+        assert told["answering"] is True and told["session_id"] == asked["session_id"]
+        assert _ask(client, item["id"], "Well?").status_code == 409
+        model.held = False
+        assert [one["text"] for one in _conversation(client, item["id"])["messages"]] == [
+            "Why?",
+            "Answer 1.",
+        ]
+
+
+def test_words_before_a_lookup_are_not_the_answer() -> None:
+    paused = _Model()
+
+    def model(request: ModelRequest) -> list[ModelStreamEvent]:
+        if not any("side conversation" in _text(message) for message in request.messages):
+            return paused(request)
+        if request.messages[-1].role is MessageRole.TOOL:
+            return [ModelStreamEvent.completed({"finish_reason": "stop"})]
+        return [
+            ModelStreamEvent.text_delta("Let me check."),
+            ModelStreamEvent.tool_call(id="look", name="find_order", arguments={}),
+            ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+        ]
+
+    app = CayuApp(enable_logging=False, inbox_ask_tools=True)
+    app.register_provider(ScriptedModelProvider(response_factory=model), default=True)
+    app.register_agent(
+        AgentSpec(name="approver", model="approve"),
+        tools=[_NoteTool(), _LookUp("find_order")],
+        tool_policy=ToolPolicyRouter({"record": _ApproveNotes()}, default=AllowAllToolPolicy()),
+    )
+    with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
+        _pause(client, app, "paused", "approver")
+        (item,) = _items(client, "signer")
+        assert _ask(client, item["id"], "When was it signed?").status_code == 200
+        told = _conversation(client, item["id"])
+        assert told["messages"][-1]["text"] == "Let me check."
+        assert told["failed"] is True
+
+
+def test_an_agent_this_server_no_longer_has_cannot_be_asked() -> None:
+    app = CayuApp(enable_logging=False, inbox_ask_tools=True)
+    app.register_provider(_Provider(_Model()), default=True)
+    app.register_agent(
+        AgentSpec(name="approver", model="approve"),
+        tools=[_NoteTool()],
+        tool_policy=_ApproveNotes(),
+    )
+    with TestClient(
+        create_server(app, config=ServerConfig.protected(_authenticate)),
+        raise_server_exceptions=False,
+    ) as client:
+        _pause(client, app, "paused", "approver")
+        (item,) = _items(client, "signer")
+        app._agents.pop("approver")
+        asked = _ask(client, item["id"], "Why?")
+        assert asked.status_code == 409, asked.text
+
+
+def test_looking_things_up_is_a_setting_that_is_off_by_default() -> None:
+    (setting,) = [
+        one
+        for one in CayuApp(enable_logging=False).managed_settings()
+        if one.key == "inbox.ask_tools"
+    ]
+    assert (setting.default, setting.applies) == (False, "live")
+    app = CayuApp(enable_logging=False, inbox_ask_tools=True)
+    assert app.managed_setting_value("inbox.ask_tools") is True
+
+
 def _run(client: TestClient, app: CayuApp, **options) -> None:
     async def run() -> None:
         async for _event in app.run(
@@ -443,11 +616,17 @@ def test_an_answer_cut_off_is_not_an_answer() -> None:
         assert _conversation(client, item["id"])["failed"] is True
 
 
-def test_a_run_out_of_time_is_refused_with_the_reason() -> None:
+def test_a_run_out_of_time_is_refused_with_the_reason(monkeypatch) -> None:
     with _serving(_says("Late.")) as (client, app, asked):
-        _run(client, app, execution_deadline=ExecutionDeadline.after(2))
+        _run(client, app, execution_deadline=ExecutionDeadline.after(3600))
         (item,) = _items(client, "signer")
-        time.sleep(2.1)
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(hours=2)
+
+        monkeypatch.setattr("cayu.deadlines.datetime", Later)
         refused = _ask(client, item["id"], "Why?")
     assert refused.status_code == 409, refused.text
     assert refused.json()["detail"].startswith("The time its run was given has passed")

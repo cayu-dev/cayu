@@ -270,6 +270,29 @@ def budget_ceiling_settings() -> tuple[ManagedSetting, ...]:
     )
 
 
+INBOX_ASK_TOOLS_KEY = "inbox.ask_tools"
+
+
+def inbox_settings(*, ask_tools: bool) -> tuple[ManagedSetting, ...]:
+    """What an answer about an inbox item may use (``cayu.server._inbox_ask``)."""
+
+    return (
+        ManagedSetting(
+            key=INBOX_ASK_TOOLS_KEY,
+            owner="inbox",
+            type="bool",
+            default=ask_tools,
+            applies="live",
+            label="Look things up when asked about an inbox item",
+            description=(
+                "Whether an agent asked about an approval or question may use those of its "
+                "tools that change nothing and never need approval. When off, it answers only "
+                "from its conversation."
+            ),
+        ),
+    )
+
+
 def _agent_model_key(key: str) -> str | None:
     """The agent whose ``model`` setting ``key`` is, if it is one."""
 
@@ -861,6 +884,7 @@ class ManagedSettingsEntrances:
                     *config_settings(self._managed_code_config()),
                     *budgets,
                     *budget_ceiling_settings(),
+                    *inbox_settings(ask_tools=self._inbox_ask_tools),
                     *declared,
                 ),
                 key=lambda item: item.key,

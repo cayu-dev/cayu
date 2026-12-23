@@ -288,6 +288,10 @@ bound in Cloud overrides it. Add a
 project's own settings in `build_app` with `app.declare_settings([...])`, and
 pass `settings=` when registering further agents.
 
+`inbox.ask_tools` says whether an agent asked about an inbox item may look things up
+([Inbox](inbox.md#let-an-answer-look-things-up)). It is `live`: a change applies to the next
+question.
+
 ## The Release's schema
 
 `app.managed_settings_schema()` returns the assembled
