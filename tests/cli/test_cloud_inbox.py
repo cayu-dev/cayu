@@ -465,21 +465,63 @@ def test_decisions_sends_its_filters_and_paging(cloud, capsys: pytest.CaptureFix
     )
 
 
+def test_a_decision_says_who_makes_it_and_records_are_chosen_by_that(
+    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", f"{_INBOX}/a/settle"): httpx.Response(200, json=_SETTLED),
+            ("GET", "/v1/inbox/decisions?actor_type=agent&acting_agent=codex"): httpx.Response(
+                200,
+                json={
+                    "items": [],
+                    "next_cursor": None,
+                    "filters": {"actor_type": "agent", "acting_agent": "codex"},
+                },
+            ),
+            ("GET", "/v1/inbox/decisions?actor_type=person"): httpx.Response(
+                200, json={"items": [], "next_cursor": None, "filters": {"since": None}}
+            ),
+        }
+    )
+    approve = ["approve", "a", "--application", "Month-end close"]
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-1")
+    for arguments, said in (
+        (approve, "agent:claude-code:s-1"),
+        ([*approve, "--acting-agent", "helper:7"], "agent:helper:7"),
+    ):
+        code, output = _run(arguments, capsys)
+        assert code == 0, output
+        assert fake.requests[-1].headers["X-Cayu-Actor"] == said
+
+    code, chosen = _run(["decisions", "--actor-type", "agent", "--acting-agent", "codex"], capsys)
+    assert code == 0, chosen
+    # A Cloud that applies its other filters but not this one would list everyone's.
+    code, refused = _run(["decisions", "--actor-type", "person"], capsys)
+    assert (code, refused["error"]["category"]) == (2, "decision_filters_unsupported"), refused
+    assert "--actor-type" in refused["error"]["message"]
+
+
 def test_decisions_refuses_filters_a_cloud_did_not_apply(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    ignored = httpx.Response(200, json={"items": [{"id": "dec_1"}], "next_cursor": None})
     cloud(
         {
-            ("GET", "/v1/inbox/decisions?item_id=a"): httpx.Response(
-                200, json={"items": [{"id": "dec_1"}], "next_cursor": None}
-            )
+            ("GET", "/v1/inbox/decisions?item_id=a"): ignored,
+            ("GET", "/v1/inbox/decisions?actor_type=agent"): ignored,
         }
     )
 
-    code, output = _run(["decisions", "--item", "a"], capsys)
+    for flag, value in (("--item", "a"), ("--actor-type", "agent")):
+        code, output = _run(["decisions", flag, value], capsys)
 
-    assert code == 2
-    assert output["error"]["category"] == "decision_filters_unsupported"
+        assert code == 2
+        assert output["error"]["category"] == "decision_filters_unsupported"
+        assert flag in output["error"]["message"]
 
 
 def test_decisions_sends_a_large_limit_and_shows_clouds_refusal(

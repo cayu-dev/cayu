@@ -66,11 +66,14 @@ def send_write(
     key: str,
     payload: dict[str, object] | None = None,
     query: Mapping[str, str | Sequence[str]] | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Send one write under ``key``; a refusal or lost answer carries the key."""
 
     try:
-        return client.request(method, path, payload=payload, idempotency_key=key, query=query)
+        return client.request(
+            method, path, payload=payload, idempotency_key=key, query=query, headers=headers
+        )
     except CloudApiError as exc:
         raise CloudWriteError(exc, idempotency_key=key) from None
 

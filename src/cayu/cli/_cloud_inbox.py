@@ -30,6 +30,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from cayu.cli._cloud_actor import (
+    actor_headers,
+    add_acting_agent_argument,
+    add_actor_filter_arguments,
+)
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_compass_probes import _positive_whole_number
@@ -41,12 +46,14 @@ from cayu.cli._cloud_writes import (
     write_key,
 )
 from cayu.cli._inbox_client import (
+    ACTOR_FILTERS_UNSUPPORTED,
     CLOUD_CANT_RECOVER,
     DECISION_FILTERS_UNSUPPORTED,
     DECISION_OUTCOMES,
     add_recovery_evidence_arguments,
     check_reason,
     cloud_predates_recover,
+    ignores_actor_filters,
     recovery_evidence,
 )
 
@@ -201,6 +208,7 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
             text.add_argument("--answer", help="The answer.")
             text.add_argument("--answer-file", type=Path, help="Read the answer from this file.")
         add_idempotency_key_argument(decide)
+        add_acting_agent_argument(decide)
 
     decisions = actions.add_parser(
         "decisions",
@@ -238,6 +246,7 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         metavar="SESSION_ID",
         help="Only decisions on this session's items, including ones asked again after a Release.",
     )
+    add_actor_filter_arguments(decisions)
     decisions.add_argument(
         "--limit",
         type=_positive_whole_number,
@@ -276,9 +285,20 @@ def inbox_command(
     item = f"{_agent(application_id)}/{quote(arguments.item_id, safe='')}"
     if action == "show":
         return _answer(action, client.request("GET", item))
+    try:
+        actor = actor_headers(arguments.acting_agent)
+    except ValueError as exc:
+        raise CloudApiError("invalid_input", str(exc)) from None
     key = write_key(arguments, f"inbox.{action}")
     try:
-        result = send_write(client, "POST", f"{item}/settle", key=key, payload=_decision(arguments))
+        result = send_write(
+            client,
+            "POST",
+            f"{item}/settle",
+            key=key,
+            payload=_decision(arguments),
+            headers=actor,
+        )
     except CloudWriteError as exc:
         if action == "recover" and cloud_predates_recover(exc):
             raise CloudWriteError(
@@ -414,6 +434,8 @@ def _decisions(
             ("outcome", arguments.outcome),
             ("item_id", arguments.item_id),
             ("session_id", arguments.session_id),
+            ("actor_type", arguments.actor_type),
+            ("acting_agent", arguments.acting_agent),
         )
         if value is not None
     }
@@ -432,6 +454,8 @@ def _decisions(
     if filters and not isinstance(result.get("filters"), dict):
         # A Cloud that doesn't echo the filters ignored them, and listed every record.
         raise CloudApiError("decision_filters_unsupported", DECISION_FILTERS_UNSUPPORTED)
+    if ignores_actor_filters(filters, result.get("filters")):
+        raise CloudApiError("decision_filters_unsupported", ACTOR_FILTERS_UNSUPPORTED)
     return result
 
 

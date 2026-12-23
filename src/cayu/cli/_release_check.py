@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TextIO, cast
 
+from cayu.cli._cloud_actor import AGENT_SESSION_VARIABLES
 from cayu.cli._output import OutputKind
 from cayu.cli._scaffold_test_tools import _package_name
 
@@ -51,12 +52,6 @@ _MAX_AGE = re.compile(r"(?:^|[\s,])max-age=(\d+)", flags=re.IGNORECASE)
 _NOTICE_INTERVAL_S = 24 * 60 * 60
 _CACHE_FILENAME = "release-check.json"
 _NOTICE_FILENAME = "release-notices.json"
-# What coding agents set in the commands they run to name the session running them.
-_AGENT_SESSION_VARIABLES = (
-    "CLAUDE_CODE_SESSION_ID",
-    "CODEX_THREAD_ID",
-    "ANTIGRAVITY_CONVERSATION_ID",
-)
 # A claim lock older than this was left by a process that died while holding it.
 _NOTICE_LOCK_STALE_S = 60.0
 _JSON_FORMATS = frozenset({"json", "jsonl"})
@@ -623,7 +618,7 @@ def notice_session(environ: Mapping[str, str] = os.environ, *, stream: TextIO | 
 
     parts = [
         f"{variable}={value}"
-        for variable in _AGENT_SESSION_VARIABLES
+        for variable in AGENT_SESSION_VARIABLES
         if (value := environ.get(variable, "").strip())
     ]
     if not parts and hasattr(os, "getsid") and _is_terminal(stream):

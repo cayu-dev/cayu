@@ -617,6 +617,15 @@ def test_a_cloud_acknowledgement_is_sent_under_the_callers_idempotency_key(
     first, second = (call[2]["idempotency_key"] for call in cloud.calls if call[0] == "POST")
     assert first != second and len(first) >= 24
 
+    monkeypatch.setenv("CODEX_THREAD_ID", "t-1")
+    assert main(acknowledge) == 0
+    assert cloud.calls[-1][2]["headers"] == {"X-Cayu-Actor": "agent:codex:t-1"}
+    # Reading an item decides nothing, so it names nobody.
+    assert "headers" not in next(call for call in cloud.calls if call[0] == "GET")[2]
+    capsys.readouterr()
+    assert main(["inbox", "acknowledge", "inbox_a", "--acting-agent", "helper", "--json"]) == 1
+    assert "--application" in _json(capsys)["error"]["message"]
+
 
 @pytest.mark.parametrize(
     ("arguments", "message"),

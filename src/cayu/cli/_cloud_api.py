@@ -889,8 +889,10 @@ class CloudApiClient:
         payload: dict[str, object] | None = None,
         idempotency_key: str | None = None,
         query: Mapping[str, str | Sequence[str]] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Send the request and answer Cloud's JSON object, or raise `CloudApiError`.
+        """Send the request, with ``headers`` beside its own, and answer Cloud's JSON object, or
+        raise `CloudApiError`.
 
         While Cloud answers that the Compass or Compound the request needs is starting, the
         request is sent again after the wait Cloud names (`_starting_wait`), saying so once on
@@ -917,6 +919,7 @@ class CloudApiClient:
                     payload=payload,
                     idempotency_key=idempotency_key,
                     query=query,
+                    headers=headers,
                     timeout=timeout,
                     held=waking is not None,
                 )
@@ -980,6 +983,7 @@ class CloudApiClient:
         query: Mapping[str, str | Sequence[str]] | None,
         timeout: float,
         held: bool,
+        headers: Mapping[str, str] | None = None,
     ) -> httpx.Response:
         api_key = self._current_api_key()
         response = self._send(
@@ -989,6 +993,7 @@ class CloudApiClient:
             payload=payload,
             idempotency_key=idempotency_key,
             query=query,
+            headers=headers,
             timeout=timeout,
             held=held,
         )
@@ -1004,6 +1009,7 @@ class CloudApiClient:
                     payload=payload,
                     idempotency_key=idempotency_key,
                     query=query,
+                    headers=headers,
                     timeout=timeout,
                     held=held,
                 )
@@ -1173,12 +1179,14 @@ class CloudApiClient:
         query: Mapping[str, str | Sequence[str]] | None,
         timeout: float,
         held: bool,
+        headers: Mapping[str, str] | None = None,
     ) -> httpx.Response:
         """Cloud's whole answer. For a ``held`` read (`_WAKING_ROUTES`), a failure before the
         answer began raises `_NoAnswerError`, and one while its body arrived the plain
         `_unavailable`, which every other request raises for both."""
 
         headers = {
+            **(headers or {}),
             "Accept": "application/json",
             "Authorization": f"Bearer {api_key}",
         }

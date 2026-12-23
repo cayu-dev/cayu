@@ -44,8 +44,10 @@ def pypi(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, object]:
     cache = tmp_path / "cache" / "release-check.json"
     monkeypatch.delenv(release_check.NO_VERSION_CHECK_VARIABLE, raising=False)
     monkeypatch.delenv("CI", raising=False)
-    for variable in release_check._AGENT_SESSION_VARIABLES:
+    for variable in release_check.AGENT_SESSION_VARIABLES:
         monkeypatch.delenv(variable, raising=False)
+    # A command an earlier test ran may have noted its own output.
+    monkeypatch.setattr("cayu.cli._output._noted_output", [])
     monkeypatch.setattr(release_check, "fetch_latest_release", fetch)
     monkeypatch.setattr(release_check, "release_cache_path", lambda: cache)
     monkeypatch.setattr(release_check, "installed_release", lambda: "0.8.1")
@@ -93,7 +95,7 @@ def test_notice_follows_the_command_once_a_day_in_one_session(
     assert "available" not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("variable", release_check._AGENT_SESSION_VARIABLES)
+@pytest.mark.parametrize("variable", release_check.AGENT_SESSION_VARIABLES)
 def test_every_agent_session_is_told(
     pypi: dict[str, object], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, variable: str
 ) -> None:

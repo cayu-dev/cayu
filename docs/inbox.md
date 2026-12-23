@@ -1099,5 +1099,18 @@ them (`decision_filters_unsupported`) instead of listing records they would have
 left out. These records are Cloud's own, so the command needs `--application`.
 Cloud shows them to anyone who may see the Agent.
 
+A coding agent decides with the login of the person it works for, so with
+`--application` each decision also says who made it, and Cloud records that beside the
+person it was made for. The CLI recognizes Claude Code, Codex and Antigravity by what they
+set in the commands they run. Any other agent names itself with `--acting-agent
+NAME[:SESSION]` or the `CAYU_ACTING_AGENT` environment variable; so does one that another
+agent runs, since the CLI can't tell which of the two decides and then says nothing. With no
+agent at all, the decision is recorded as the person's own when standard input is a terminal,
+which includes a script started from one, and otherwise says nothing. In
+the records, `actor_type` is `person`, `agent` or null, with `acting_agent` and
+`acting_agent_session`; the table shows an agent after the person (`user_... via codex`).
+`--actor-type person|agent` and `--acting-agent NAME` choose by them. This is a record of
+what the caller said: it never changes whose decision it is or who may decide.
+
 The output is a table by default and JSON with `--json`, with a `schema_version`.
 An item someone else settled first is reported with who decided and when.

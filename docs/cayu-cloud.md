@@ -6306,6 +6306,10 @@ cayu cloud inbox decisions --application my-agent --since 2d --outcome failed --
   It answers one page (`--limit`; Cloud decides the page when it is left out); go on with the
   `next_cursor` it printed as
   `--cursor`, with the same filters.
+- **Who decided.** Each decision also tells Cloud whether you made it or a coding agent did
+  for you, and `decisions` prints it (`actor_type`, `acting_agent`, `acting_agent_session`)
+  and chooses by it (`--actor-type`, `--acting-agent`). [Inbox](inbox.md) says how an agent is
+  recognized and how one names itself.
 
 Each decision takes `--idempotency-key`; without one a fresh key is chosen and printed, on an
 error too. Sending the same decision again under its key acts once: the Agent answers with the

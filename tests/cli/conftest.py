@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from cayu.cli import _build_parser
+from cayu.cli._cloud_actor import ACTING_AGENT_VARIABLE, AGENT_SESSION_VARIABLES
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -17,6 +18,13 @@ def _cli_command_modules_imported_unpatched() -> None:
     """
 
     _build_parser()
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a coding agent that runs the tests from being named as making their decisions."""
+    for variable in (ACTING_AGENT_VARIABLE, *AGENT_SESSION_VARIABLES):
+        monkeypatch.delenv(variable, raising=False)
 
 
 @pytest.fixture(autouse=True)

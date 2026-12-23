@@ -28,7 +28,7 @@ import asyncio
 import contextlib
 import secrets
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import quote
@@ -52,8 +52,14 @@ _KINDS = ("approval", "question", "recovery", "knowledge", "notice")
 DECISION_OUTCOMES = ("pending", "settled", "replayed", "refused", "failed")
 #: Why decision records can't be chosen from a Cloud that doesn't echo the filters it applied.
 DECISION_FILTERS_UNSUPPORTED = (
-    "This Cayu Cloud can't choose decision records by time, outcome, item or session yet. List "
-    "them without --since, --until, --outcome, --item or --session."
+    "This Cayu Cloud can't choose decision records yet. List "
+    "them without --since, --until, --outcome, --item, --session, --actor-type or "
+    "--acting-agent."
+)
+#: The same for a Cloud that doesn't record who made a decision for the person.
+ACTOR_FILTERS_UNSUPPORTED = (
+    "This Cayu Cloud doesn't record who made a decision for a person yet. List the decisions "
+    "without --actor-type or --acting-agent."
 )
 #: The most decision records one request to Cloud reads.
 _DECISIONS_PAGE_LIMIT = 100
@@ -149,6 +155,14 @@ CLOUD_CANT_RECOVER = (
     "This Cayu Cloud can't recover a tool call yet. Recover it in the Agent's Developer "
     "dashboard, or dismiss it."
 )
+
+
+def ignores_actor_filters(asked: Mapping[str, object], applied: object) -> bool:
+    """Whether Cloud was asked for the decisions of a kind of actor, or of one agent, and its
+    answer's ``filters`` don't say it chose by that."""
+
+    said = applied if isinstance(applied, dict) else {}
+    return any(name in asked and name not in said for name in ("actor_type", "acting_agent"))
 
 
 def cloud_predates_recover(exc: CloudApiError) -> bool:
@@ -685,6 +699,7 @@ class CloudInbox:
         *,
         where: str = "",
         idempotency_key: Callable[[], str] = lambda: secrets.token_urlsafe(24),
+        actor: Mapping[str, str] | None = None,
     ) -> None:
         self._client = client
         self._application_id = application_id
@@ -693,6 +708,8 @@ class CloudInbox:
         self._base = f"/v1/applications/{quote(application_id, safe='')}/inbox"
         self._grants = f"/v1/applications/{quote(application_id, safe='')}{_GRANTS}"
         self._idempotency_key = idempotency_key
+        # The header saying who decides under the login (`_cloud_actor`), when anyone is named.
+        self._actor: dict[str, Any] = {"headers": dict(actor)} if actor else {}
 
     def _request(self, method: str, path: str, **options: Any) -> dict[str, Any]:
         return self._cloud(method, self._base + path, **options)
@@ -714,7 +731,8 @@ class CloudInbox:
 
         ``filters`` (``since``, ``until``, ``outcome``, ``item_id``, ``session_id``) go with
         every page. A Cloud that answers without ``filters`` doesn't apply them, so asking it
-        for any is refused rather than listing records they would have left out.
+        for any is refused rather than listing records they would have left out; so is asking
+        by who decided (``actor_type``, ``acting_agent``) when its ``filters`` name neither.
         """
 
         items: list[dict[str, Any]] = []
@@ -732,6 +750,8 @@ class CloudInbox:
             said = answer.get("filters")
             if filters and not isinstance(said, dict):
                 raise InboxClientError("decision_filters_unsupported", DECISION_FILTERS_UNSUPPORTED)
+            if ignores_actor_filters(filters, said):
+                raise InboxClientError("decision_filters_unsupported", ACTOR_FILTERS_UNSUPPORTED)
             applied = said if isinstance(said, dict) else applied
             items.extend(row for row in answer.get("items", []) if isinstance(row, dict))
             cursor = answer.get("next_cursor")
@@ -958,6 +978,7 @@ class CloudInbox:
                 f"/{quote(item_id, safe='')}/settle",
                 payload=body,
                 idempotency_key=self._idempotency_key(),
+                **self._actor,
             )
         except InboxClientError as exc:
             if exc.code == "review_reference_unsupported":
@@ -1049,6 +1070,7 @@ class CloudInbox:
                 f"/{quote(item_id, safe='')}/settle",
                 payload={**body, "grant": grant},
                 idempotency_key=self._idempotency_key(),
+                **self._actor,
             )
         except InboxClientError as exc:
             if exc.code == "review_reference_unsupported":
