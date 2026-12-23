@@ -733,6 +733,9 @@ class ResumeRequest(BaseModel):
     )
     _runtime_transport_metadata_authority: object | None = PrivateAttr(default=None)
     _input_redactions_applied: bool = PrivateAttr(default=False)
+    _renews_inherited_deadline: bool = PrivateAttr(default=False)
+    # A runtime DeadlineOutcomeAdmission: request models name no implementation type.
+    _observed_admission: Any = PrivateAttr(default=None)
 
     @field_validator("failover", mode="before")
     @classmethod
@@ -1346,6 +1349,21 @@ def copy_run_request(request: RunRequest) -> RunRequest:
     return copied
 
 
+def resume_for_later_content(request: ResumeRequest, admission: Any) -> ResumeRequest:
+    """``request``, noting in the runtime's ``admission`` the run it is admitted as, if it is.
+
+    It also replaces a deadline the session only inherited: the limit of the task handler
+    its last turn started in. The caller's own limit is stored in its place in the admission
+    itself, so a resume that isn't admitted changes nothing. A deadline set for the session
+    holds.
+    """
+
+    copied = copy_resume_request(request)
+    copied._renews_inherited_deadline = True
+    copied._observed_admission = admission
+    return copied
+
+
 def copy_resume_request(request: ResumeRequest) -> ResumeRequest:
     if type(request) is not ResumeRequest:
         raise TypeError("Session resume requires a ResumeRequest.")
@@ -1423,6 +1441,8 @@ def copy_resume_request(request: ResumeRequest) -> ResumeRequest:
     ):
         copied._runtime_transport_metadata_authority = authority
     copied._input_redactions_applied = request._input_redactions_applied
+    copied._renews_inherited_deadline = request._renews_inherited_deadline
+    copied._observed_admission = request._observed_admission
     return copied
 
 

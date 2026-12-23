@@ -468,7 +468,9 @@ async def enqueue_session_message(
             closure_records._check_closure_lineage_owner(owner, (request.session_id,))
         from cayu.runtime._session_message_queue import require_open_admission
 
-        require_open_admission(session.status, state.checkpoints.get(session.id))
+        require_open_admission(
+            session.status, state.checkpoints.get(session.id), admit_idle=request.admit_idle
+        )
         accepted_at = state.ownership_clock()
         queue_id = str(uuid4())
         source = request.conditions.source
@@ -490,6 +492,7 @@ async def enqueue_session_message(
                 session_id=session.id,
                 agent_name=session.agent_name,
                 environment_name=session.environment_name,
+                tool_name=request.source_tool,
                 timestamp=accepted_at,
                 payload={
                     **session_messaging._queued_session_message_event_payload(

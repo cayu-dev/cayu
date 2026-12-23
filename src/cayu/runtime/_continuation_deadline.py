@@ -9,6 +9,8 @@ before it continues:
   whose deadline was only the default for runs started inside a task handler
   (origin ``run_default``): the session gets back the time it had left when it
   paused, so the wait for the person doesn't count;
+- a resume that asks for it replaces a top-level session's inherited default with
+  the caller's own, in the admission itself;
 - a task event durably bounds any existing session it continues, including
   approvals and answers, before work runs under that bound.
 
@@ -26,8 +28,10 @@ from cayu.approvals.user_input import UserInputResponse
 from cayu.approvals.wakes import PENDING_WAKE_CHECKPOINT_KEY
 from cayu.deadlines import (
     EXECUTION_DEADLINE_METADATA_KEYS,
+    TASK_EVENT_BINDING_METADATA_KEY,
     ExecutionDeadline,
     ExecutionDeadlineRenewal,
+    _independent_run_default,
     current_task_event_deadline,
     effective_deadline,
     independent_event_deadline,
@@ -155,6 +159,7 @@ async def continuation_deadline_replacement(
     requested: ExecutionDeadline | None,
     *,
     human_decision: bool,
+    worker_default: ExecutionDeadline | None = None,
     checkpoint: dict[str, Any] | None = None,
 ) -> tuple[ExecutionDeadline, ExecutionDeadlineRenewal | None] | None:
     """The admitted deadline to store before ``session`` continues; ``None`` keeps its own.
@@ -186,6 +191,8 @@ async def continuation_deadline_replacement(
     renewal: ExecutionDeadlineRenewal | None = None
     if requested is not None:
         replacement = requested.with_origin("explicit")
+    elif worker_default is not None:
+        replacement = worker_default
     elif human_decision:
         renewed = await renewed_human_wait_deadline(store, session)
         if renewed is None:
@@ -207,6 +214,7 @@ async def continuation_deadline_replacement(
     stored = session.execution_deadline
     if (
         requested is None
+        and worker_default is None
         and not event_changed
         and stored.expires_at == replacement.expires_at
         and stored.origin == replacement.origin
@@ -214,7 +222,7 @@ async def continuation_deadline_replacement(
         return None
     # Stores apply the event bound atomically. Preserve the independent explicit
     # or renewed bound so the next event restores the current session limit.
-    if renewal is None and requested is None:
+    if renewal is None and requested is None and worker_default is None:
         retained = replacement
     retained = retained.model_copy()
     retained._event_rebinding_allowed = event_rebound and allow_rebind
@@ -524,6 +532,43 @@ async def plan_continuation_deadline(
     return ContinuationDeadlinePlan(session=current, deadline=deadline, renewal=renewal)
 
 
+def _renewed_inherited_default(
+    store: SessionStore, session: Session, request: ResumeRequest
+) -> ExecutionDeadline | None:
+    """The caller's own default, for a request that renews the one ``session`` inherited.
+
+    ``None`` keeps the stored deadline. What the session inherited is its bound without the
+    task event's, which can hide it. The caller's is likewise its handler's, unbounded outside
+    one, within any scope around the call; its event is bound in the same admission. A store
+    that can't replace the deadline in the admission keeps the stored one, so a refused resume
+    never changes it."""
+
+    if (
+        not request._renews_inherited_deadline
+        or request.execution_deadline is not None
+        or session.parent_session_id is not None
+        or not _supports_atomic_resume_deadline_admission(store)
+    ):
+        return None
+    stored = session.execution_deadline
+    binding = session.metadata.get(TASK_EVENT_BINDING_METADATA_KEY)
+    if isinstance(binding, dict):
+        # Beside an event the record names the session's own bound, which the stored deadline
+        # is, or the event's where that ends first. Any other was set for the session since.
+        event = task_event_deadline_from_metadata(session.metadata)
+        inherited = binding.get("base_origin") == "run_default" and (
+            stored.origin == "run_default" or stored.expires_at == event.expires_at
+        )
+    else:
+        inherited = stored.origin == "run_default"
+    if not inherited:
+        return None
+    enclosing = independent_event_deadline(ExecutionDeadline(), explicit=True)
+    current = effective_deadline(_independent_run_default() or ExecutionDeadline(), enclosing)
+    # Only this call's, so a later one renews it again.
+    return current.with_origin("run_default")
+
+
 async def _plan_resume_deadline(
     app: CayuApp,
     current: Session,
@@ -559,11 +604,13 @@ async def _plan_resume_deadline(
             session=current,
             resume_state=_ResumeDeadlineState.from_session(current, blocked=True),
         )
+    worker_default = _renewed_inherited_default(app.session_store, current, request)
     replacement = await continuation_deadline_replacement(
         app.session_store,
         current,
         request.execution_deadline,
         human_decision=False,
+        worker_default=worker_default,
         checkpoint=checkpoint,
     )
     if _has_pending_pause(checkpoint):
@@ -611,7 +658,11 @@ async def _plan_resume_deadline(
                 session=stored, resume_state=_ResumeDeadlineState.from_session(stored)
             )
         updated_metadata = metadata_with_execution_deadline(
-            current.metadata, deadline, renewal, status=current.status
+            current.metadata,
+            deadline,
+            renewal,
+            status=current.status,
+            replace_worker_default=worker_default is not None,
         )
         target_metadata = execution_deadline_metadata_snapshot(updated_metadata)
     if not atomic_resume:

@@ -7430,7 +7430,7 @@ class CayuApp(
             target_deadline = effective_deadline(target_deadline, deadline_plan.deadline)
         boundary = resumed_execution_deadline(target_deadline)
         boundary.require_admission("resume")
-        admission = DeadlineOutcomeAdmission()
+        admission = request._observed_admission or DeadlineOutcomeAdmission()
         stream = self._session_recovery.resume(
             request=request,
             store_resolved_session_id=store_resolved_session_id,

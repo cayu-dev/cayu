@@ -348,6 +348,15 @@ class EnqueueSessionMessageRequest(BaseModel):
     delivery_mode: SessionMessageDeliveryMode
     requested_by: ResolutionActor | None = None
     conditions: SessionMessageConditions = Field(default_factory=SessionMessageConditions)
+    # Accept the message for a session that isn't running too: one whose turn ended, or that
+    # waits for a person. It stays queued until a run delivers it; nothing starts one.
+    admit_idle: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+    # The tool whose results would have brought this content in, for content someone outside
+    # the application wrote. Its taint labels hold from the message's acceptance on. A replay
+    # keeps the first acceptance's.
+    source_tool: str | None = Field(
+        default=None, max_length=256, exclude_if=lambda value: value is None
+    )
     _input_redactions_applied: bool = PrivateAttr(default=False)
 
     @field_validator("conditions", mode="before")
@@ -361,6 +370,11 @@ class EnqueueSessionMessageRequest(BaseModel):
     @classmethod
     def validate_required_strings(cls, value: str, info) -> str:
         return require_clean_nonblank(value, info.field_name)
+
+    @field_validator("source_tool")
+    @classmethod
+    def validate_source_tool(cls, value: str | None) -> str | None:
+        return None if value is None else require_clean_nonblank(value, "source_tool")
 
     @field_validator("content")
     @classmethod
@@ -622,6 +636,8 @@ def copy_enqueue_session_message_request(
         delivery_mode=request.delivery_mode,
         requested_by=copy_resolution_actor(request.requested_by),
         conditions=copy_session_message_conditions(request.conditions),
+        admit_idle=request.admit_idle,
+        source_tool=request.source_tool,
     )
     copied._input_redactions_applied = request._input_redactions_applied
     return copied

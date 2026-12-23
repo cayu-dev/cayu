@@ -287,6 +287,19 @@ _DEFAULT_RUN: ContextVar[ExecutionDeadline | None] = ContextVar(
 )
 
 
+def _independent_run_default() -> ExecutionDeadline | None:
+    """The entered handler default, leaving the event to its own durable binding."""
+    default = _DEFAULT_RUN.get()
+    if default is None:
+        return None
+    if (
+        default.source == "task_event"
+        and default.expires_at == current_task_event_deadline().expires_at
+    ):
+        return ExecutionDeadline()
+    return default.with_origin("run_default")
+
+
 def new_run_execution_deadline() -> ExecutionDeadline:
     """Select a new top-level run's default at admission, not deserialization."""
     current = _CURRENT.get()

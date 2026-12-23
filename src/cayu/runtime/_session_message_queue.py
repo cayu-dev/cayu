@@ -35,17 +35,27 @@ class OversizedStorageValue:
     storage_type: str | None = None
 
 
-def require_open_admission(status: str, checkpoint: object) -> None:
-    """Validate the shared queue gate under the receiving transaction."""
+def require_open_admission(status: str, checkpoint: object, *, admit_idle: bool = False) -> None:
+    """Validate the shared queue gate under the receiving transaction.
+
+    ``admit_idle`` opens it for a session no run owns too. A run started later delivers what
+    is queued before its first step, and a run can't complete a session over a queued message,
+    so an accepted message is never passed over. The finalization marker stays closed either
+    way: the run that set it has already decided that the queue is empty. So does a session that
+    was closed for good, since no run is ever admitted to it again.
+    """
+    from cayu.sessions._abandonment_checkpoint import ABANDONED_SESSION_CHECKPOINT_KEY
     from cayu.sessions._completion_finalization import (
         PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
     )
     from cayu.sessions.records import SessionStatusConflict
 
-    if status not in {"pending", "running"}:
+    if not admit_idle and status not in {"pending", "running"}:
         raise SessionStatusConflict(
             "Session messages may be enqueued only while a session is pending or running."
         )
+    if isinstance(checkpoint, dict) and ABANDONED_SESSION_CHECKPOINT_KEY in checkpoint:
+        raise SessionStatusConflict("A closed session takes no messages.")
     if isinstance(checkpoint, dict) and (
         PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY in checkpoint
     ):

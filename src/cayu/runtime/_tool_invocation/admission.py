@@ -56,7 +56,7 @@ from cayu.runtime import _approval_support as approval_support
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_execution as tool_execution
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
-from cayu.runtime._approval_context import approval_context
+from cayu.runtime._approval_context import TAINT_SOURCE_EVENT_TYPES, approval_context
 from cayu.runtime._durable_tool_round import (
     InterruptedToolRoundRequest as InterruptedToolRoundRequest,
 )
@@ -1296,7 +1296,7 @@ class ToolInvocationAdmission:
         taint_policy = _taint_policy(policy)
         if taint_policy is None:
             return labels
-        for event_type in (EventType.TOOL_CALL_COMPLETED, EventType.TOOL_CALL_FAILED):
+        for event_type in TAINT_SOURCE_EVENT_TYPES:
             records = await query_all_event_records(
                 self._session_store,
                 EventQuery(

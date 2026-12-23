@@ -119,6 +119,7 @@ def metadata_with_execution_deadline(
     renewal: ExecutionDeadlineRenewal | None = None,
     *,
     status: SessionStatus | None = None,
+    replace_worker_default: bool = False,
 ) -> dict[str, Any]:
     """Session metadata with ``deadline``, its origin and renewal in place of the stored ones."""
 
@@ -129,7 +130,7 @@ def metadata_with_execution_deadline(
         allow_rebind=deadline._event_rebinding_allowed,
     )
     binding = metadata.get(TASK_EVENT_BINDING_METADATA_KEY)
-    replaces_base = deadline.origin == "explicit" or renewal is not None
+    replaces_base = replace_worker_default or deadline.origin == "explicit" or renewal is not None
     base = deadline if replaces_base else deadline_from_metadata(metadata)
     replaced = {
         key: value for key, value in metadata.items() if key not in EXECUTION_DEADLINE_METADATA_KEYS

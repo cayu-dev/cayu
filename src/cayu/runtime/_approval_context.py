@@ -28,7 +28,12 @@ from cayu.tools.policy import (
 )
 
 # The events after which a source tool's labels are active (as ``prior_taint_labels`` reads them).
-TAINT_SOURCE_EVENT_TYPES = (EventType.TOOL_CALL_COMPLETED, EventType.TOOL_CALL_FAILED)
+# A queued message names the tool whose results would have brought its content in, if any.
+TAINT_SOURCE_EVENT_TYPES = (
+    EventType.TOOL_CALL_COMPLETED,
+    EventType.TOOL_CALL_FAILED,
+    EventType.SESSION_MESSAGE_QUEUED,
+)
 
 
 async def approval_context(

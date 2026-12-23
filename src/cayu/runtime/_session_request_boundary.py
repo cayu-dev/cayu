@@ -865,7 +865,7 @@ def prepare_enqueue_message_request(
         redactor=redactor,
         authority_kind="durable queued-message authority",
     )
-    for field_name in ("idempotency_key",):
+    for field_name in ("idempotency_key", "source_tool"):
         require_secret_free_session_authority(
             getattr(request, field_name),
             field_name=field_name,
@@ -928,6 +928,8 @@ def prepare_enqueue_message_request(
             field_name="requested_by",
             redactor=redactor,
         ),
+        admit_idle=request.admit_idle,
+        source_tool=request.source_tool,
     )
     prepared._input_redactions_applied = (
         request._input_redactions_applied

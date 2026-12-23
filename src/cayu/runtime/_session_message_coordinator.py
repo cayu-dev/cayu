@@ -165,6 +165,20 @@ class SessionMessageCoordinator:
             raise SessionMessageAccessDenied()
         return session, resolved
 
+    async def may_enqueue(
+        self, session_id: str, context: SessionMessageAccessContext | None
+    ) -> bool:
+        """Whether ``enqueue`` would authorize ``context`` for the session; without a policy or a
+        context, any trusted caller is."""
+
+        if self._policy is None and context is None:
+            return True
+        try:
+            await self._authorize(session_id, self._context(context), "enqueue")
+        except SessionMessageAccessDenied:
+            return False
+        return True
+
     def _authority(self, value: str | None, field_name: str) -> None:
         require_secret_free_session_authority(
             value,

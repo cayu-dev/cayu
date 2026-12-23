@@ -403,6 +403,11 @@ from cayu.sessions.outcomes import RunInterruption as RunInterruption
 from cayu.sessions.outcomes import RunOutcome as RunOutcome
 from cayu.sessions.outcomes import StructuredOutputResult as StructuredOutputResult
 from cayu.sessions.outcomes import run_to_completion as run_to_completion
+from cayu.sessions.outside_content import OUTSIDE_CONTENT_NOTICE as OUTSIDE_CONTENT_NOTICE
+from cayu.sessions.outside_content import OutsideContent as OutsideContent
+from cayu.sessions.outside_content import OutsideContentDelivery as OutsideContentDelivery
+from cayu.sessions.outside_content import deliver_outside_content as deliver_outside_content
+from cayu.sessions.outside_content import takes_outside_content as takes_outside_content
 from cayu.sessions.pending_action_contracts import (
     DEFAULT_PENDING_ACTION_RESULT_MAX_BYTES as DEFAULT_PENDING_ACTION_RESULT_MAX_BYTES,
 )
@@ -641,6 +646,7 @@ __all__ = [
     "MAX_SESSION_ID_BYTES",
     "MAX_SESSION_LIST_CURSOR_BYTES",
     "MIN_SUPPORTED_CHECKPOINT_SCHEMA_VERSION",
+    "OUTSIDE_CONTENT_NOTICE",
     "RECOVERY_CLEANUP_MAX_TIMEOUT_SECONDS",
     "RECOVERY_PLAN_MAX_CONCURRENCY",
     "RECOVERY_PLAN_MAX_INSPECTIONS",
@@ -775,6 +781,8 @@ __all__ = [
     "ModelCompletionStageSettlementRequest",
     "ModelFailoverPolicy",
     "ModelTarget",
+    "OutsideContent",
+    "OutsideContentDelivery",
     "ParticipantSessionBinding",
     "ParticipantSessionCreationReceipt",
     "ParticipantSessionCreationRequest",
@@ -956,6 +964,7 @@ __all__ = [
     "copy_recovery_cleanup_policy",
     "copy_session_user_metadata",
     "decode_supervision_event_cursor",
+    "deliver_outside_content",
     "encode_supervision_event_cursor",
     "exception_detail",
     "is_runtime_owned_session_metadata_key",
@@ -975,4 +984,5 @@ __all__ = [
     "session_invocation_from_task",
     "session_prompt_anatomy_transition",
     "system_prompt_messages_sha256",
+    "takes_outside_content",
 ]

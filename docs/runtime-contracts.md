@@ -3532,6 +3532,65 @@ unknown tool outcome; those control actions retain their dedicated resolution
 and recovery APIs. The optional server exposes the replayable mutation as
 `POST /api/sessions/{session_id}/messages`.
 
+#### Messages for a session that isn't running
+
+`EnqueueSessionMessageRequest(admit_idle=True)` is also accepted for a session no run owns:
+one that is `completed`, `failed` or `interrupted`, but not one closed for good. The message stays queued until a run
+delivers it, as an ordinary one does after an interruption, and enqueueing starts no run. A
+session whose completion is being finalized still refuses it for the moment. The HTTP API
+doesn't offer the field.
+
+`source_tool` names the tool whose results would have brought the content in. Its
+`TaintAwareToolPolicy` labels then hold for the session from the acceptance on, and an approval
+they cause names that tool. A replay keeps what the first acceptance said.
+
+#### Content from outside the application
+
+`cayu.sessions.deliver_outside_content(app, OutsideContent(...))` adds something that arrived
+for a session (a customer's reply, a finished export) to it exactly once by the caller's `key`:
+
+```python
+from cayu.sessions import OutsideContent, deliver_outside_content
+
+delivery = await deliver_outside_content(
+    app,
+    OutsideContent(
+        session_id=session_id,
+        key=f"ticket-reply:{reply_id}",
+        title="The customer answered the ticket.",
+        data={"from": sender, "text": text},
+        source_tool="read_ticket",
+    ),
+)
+```
+
+| The session | What happens |
+| --- | --- |
+| is running | It gets the content once its current turn ends, and can't complete before it has |
+| has finished its turn (`completed` or `failed`) | It is resumed, and the new turn starts with the content |
+| waits for an approval, an answer or a timer | It goes on waiting. The content is never that decision, and is delivered once the turn has gone on from it |
+| was interrupted and waits for nothing | It keeps the content and isn't started again: whoever resumes it gets the content with that turn |
+
+The model sees `title`, a notice that what follows came from outside and is neither an instruction
+nor a person's approval or answer, and `data` as escaped JSON. The queue is the one place the key
+is kept, so a repeat, a race between two processes and a delivery that stopped halfway all end
+with one message. A resume carries the run epoch it read, so of several deliveries one starts the
+turn and that turn takes what all of them queued.
+
+The answer's `status` is `delivered` or `queued`, and `run` is the turn the call resumed. Any
+exception leaves the content either not accepted or queued: call again, which resumes a session
+that still has it. A resumed turn keeps the controls recorded for the session's last turn, its
+`tool_completion` included. `prepare_resume` is given the resume and answers the one to make, for
+what isn't recorded: `loop_policies`, a `profile_adoption` for an agent that has changed, or limits
+for the turn. A session that only inherited its task handler's time limit gets the present
+handler's, stored in the resume's own admission; a deadline the application set still holds and
+refuses the resume. So does the limit of the task event that last bounded the session, unless
+another event or `prepare_resume` gives it a new one. `takes_outside_content(app, session_id)`
+says whether a session would read what it is given.
+
+A run that ends as failed or interrupted before it took a queued message leaves it queued, and
+nothing resumes the session by itself: deliver it again, or resume the session.
+
 #### Cooperative in-run stopping
 
 `CayuApp.stop_after_current_tool_round(StopAfterCurrentToolRoundRequest(...))`

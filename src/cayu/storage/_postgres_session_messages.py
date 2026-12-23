@@ -539,7 +539,9 @@ async def enqueue_session_message(
                 for owner in await closure_owners(cur, (request.session_id,)):
                     _check_closure_lineage_owner(owner, (request.session_id,))
                 checkpoint = await load_checkpoint(cur, request.session_id)
-                message_queue.require_open_admission(loaded.status, checkpoint)
+                message_queue.require_open_admission(
+                    loaded.status, checkpoint, admit_idle=request.admit_idle
+                )
                 if request.conditions.source is not None:
                     expected_source = request.conditions.source
                     source = locked[expected_source.session_id]
@@ -612,6 +614,7 @@ async def enqueue_session_message(
                         session_id=request.session_id,
                         agent_name=loaded.agent_name,
                         environment_name=loaded.environment_name,
+                        tool_name=request.source_tool,
                         timestamp=accepted_at,
                         payload={
                             **_queued_session_message_event_payload(
