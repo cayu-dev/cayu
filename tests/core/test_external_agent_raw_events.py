@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import shlex
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,22 +20,27 @@ from cayu.external_agents import (
     ExternalAgentError,
     local_agent_launch,
     run_external_agent,
+    runner_agent_launch,
 )
 from cayu.external_agents.base import used_up_quota
+from cayu.storage.sqlite import SQLiteSessionStore
 from cayu.tasks import InMemoryTaskStore, TaskQuery
+from cayu.testing import FakeSandboxBroker
+
+_FIXTURE = Path(__file__).parents[1] / "fixtures/external_cli_events.py"
 
 # Its quote and backslash are escaped inside JSON text.
 HELD = "held-" + 'value"for\\this-test'
 
 
-def _run(tmp_path, vendor, *, failure="", unstorable="", budget_limits=(), **options):
+def _run(tmp_path, vendor, *, failure="", unstorable="", deltas=0, budget_limits=(), **options):
     """Run the fake CLI; return (raised error, session, task, events)."""
 
     pytest.importorskip("claude_agent_sdk" if vendor == "claude" else "openai_codex.client")
     cli = tmp_path / vendor
     fixture = Path(__file__).parents[1] / "fixtures/external_cli_events.py"
     cli.write_text(
-        f"#!/bin/sh\nexport CLI_FAILURE={failure} CLI_UNSTORABLE={unstorable}\n"
+        f"#!/bin/sh\nexport CLI_FAILURE={failure} CLI_UNSTORABLE={unstorable} CLI_DELTAS={deltas}\n"
         f'exec {shlex.quote(sys.executable)} {shlex.quote(str(fixture))} "$@"\n'
     )
     cli.chmod(0o755)
@@ -205,15 +211,13 @@ def test_an_event_that_cannot_be_stored_is_noted_and_the_run_goes_on(tmp_path, v
     assert len(raw) > len(omitted)
 
 
-def test_raw_events_stop_at_their_own_limit_without_ending_the_run(tmp_path, monkeypatch):
-    import cayu.external_agents.recording as recording
-
-    monkeypatch.setattr(recording, "_MAX_OBSERVED_BYTES", 400)
-    error, _session, _task, events = _run(tmp_path, "claude", model="named", raw_events=True)
-    assert error is None
-    raw = [e.payload for e in events if e.type == "custom.external_agent.raw"]
-    assert raw[-1]["omitted"] == {"reason": "raw_event_limit_reached"}
-    assert sum("omitted" in payload for payload in raw) == 1
+@pytest.mark.parametrize("raw_events", [False, True])
+def test_streamed_pieces_nobody_keeps_do_not_end_the_run(tmp_path, raw_events):
+    error, _session, task, events = _run(
+        tmp_path, "codex", deltas=2_000, model="named", raw_events=raw_events
+    )
+    assert error is None and task.status.value == "completed"
+    assert len(events) < 100
 
 
 def test_prose_in_a_failure_code_is_dropped(tmp_path):
@@ -303,3 +307,70 @@ def test_used_up_quota_waits_for_the_last_window_to_reset():
     assert used_up_quota(windows) == {"quota_window": "b", "quota_resets_at": 9}
     assert used_up_quota([]) == {}
     assert ExternalAgentError(codes={"quota_resets_at": -1}).retry_at is None
+
+
+def test_raw_events_are_stored_while_the_sdk_waits_with_one_executor_thread(tmp_path):
+    """A store that needs the loop's executor isn't kept waiting by the SDK's own call."""
+
+    pytest.importorskip("openai_codex.client")
+    cli = tmp_path / "codex"
+    cli.write_text(
+        f'#!/bin/sh\nexport CLI_FAILURE=quota\nexec {shlex.quote(sys.executable)} {shlex.quote(str(_FIXTURE))} "$@"\n'
+    )
+    cli.chmod(0o755)
+
+    async def scenario():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        adapter = CodexAgentAdapter(
+            model="named",
+            raw_events=True,
+            launch=lambda _context: local_agent_launch(cli=str(cli), cwd=str(tmp_path)),
+        )
+        app = CayuApp(
+            session_store=SQLiteSessionStore(tmp_path / "sessions.sqlite"),
+            task_store=InMemoryTaskStore(),
+            enable_logging=False,
+        )
+        try:
+            request = RunRequest(
+                agent_name="external", messages=[], execution_deadline=ExecutionDeadline.after(20)
+            )
+            with pytest.raises(ExternalAgentError) as caught:
+                await run_external_agent(app, request, adapter, prompt="test")
+            assert caught.value.codes["error_info"] == "usageLimitExceeded"
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_a_run_whose_deadline_passes_while_codex_writes_on_still_ends(tmp_path):
+    pytest.importorskip("openai_codex.client")
+    cli = tmp_path / "codex"
+    cli.write_text(
+        f'#!/bin/sh\nexport CLI_FAILURE=flood\nexec {shlex.quote(sys.executable)} {shlex.quote(str(_FIXTURE))} "$@"\n'
+    )
+    cli.chmod(0o755)
+
+    async def scenario():
+        broker = FakeSandboxBroker(tmp_path / "cloud")
+        runner = await broker.runner()
+        adapter = CodexAgentAdapter(
+            model="named",
+            launch=lambda _context: runner_agent_launch(
+                runner=runner, cli=str(cli), environment={}
+            ),
+        )
+        app = CayuApp(task_store=InMemoryTaskStore(), enable_logging=False)
+        try:
+            request = RunRequest(
+                agent_name="external", messages=[], execution_deadline=ExecutionDeadline.after(4)
+            )
+            with pytest.raises(Exception, match=r"(?i)deadline|time"):
+                async with asyncio.timeout(60):
+                    await run_external_agent(app, request, adapter, prompt="test")
+        finally:
+            await app.aclose()
+            await runner.close()
+
+    asyncio.run(scenario())

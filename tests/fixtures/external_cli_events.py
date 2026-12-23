@@ -113,6 +113,9 @@ def codex(message):
         for piece in (HELD[:5], HELD[5:]):
             params = {**where, "itemId": "answer", "delta": piece}
             send({"method": "item/agentMessage/delta", "params": params})
+        for _ in range(int(os.environ.get("CLI_DELTAS") or 0)):
+            params = {**where, "itemId": "thought", "delta": "more"}
+            send({"method": "item/reasoning/textDelta", "params": params})
         send({"method": "newer/thanTheSdk", "params": {**where, "note": 1}})
         if os.environ.get("CLI_UNSTORABLE"):
             for note in ("a\0b", "x" * 3 * 1024 * 1024):
@@ -135,6 +138,8 @@ def codex(message):
             send({"method": "thread/tokenUsage/updated", "params": params})
         if FAILURE == "hang":
             time.sleep(60)
+        while FAILURE == "flood":
+            send({"method": "newer/thanTheSdk", "params": {**where, "note": "x" * 100_000}})
         if FAILURE == "crash":
             sys.exit(3)
         status, error = "completed", None

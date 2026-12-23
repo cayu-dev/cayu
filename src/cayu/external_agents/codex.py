@@ -10,7 +10,9 @@ import json
 import threading
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractAsyncContextManager, suppress
+from functools import partial
 from importlib import import_module
 from typing import Any
 
@@ -49,18 +51,6 @@ def _turn_codes(turn: dict[str, Any]) -> dict[str, Any]:
         if isinstance(details, dict):
             status_code = details.get("httpStatusCode")
     return {"status": turn["status"], "error_info": info, "http_status_code": status_code}
-
-
-def _quota_codes(
-    windows: dict[tuple[str | None, str], dict[str, Any]] | None,
-) -> dict[str, Any]:
-    """The used-up window of Codex's latest reports, if any."""
-
-    return used_up_quota(
-        (name, window.get("resetsAt"))
-        for (_limit_id, name), window in (windows or {}).items()
-        if type(used := window.get("usedPercent")) is int and used >= 100
-    )
 
 
 class CodexAgentAdapter:
@@ -181,8 +171,14 @@ class CodexAgentAdapter:
                     yield ExternalAgentEvent(
                         "raw", {"event": raw_frames.popleft()}, f"raw:{raw_sequence}"
                     )
+                if client is not None:
+                    client.took()
 
-            pending: asyncio.Task[Any] | None = None
+            pending: asyncio.Future[Any] | None = None
+            # Of its own: a call waits for frames that are read on only once the ones before
+            # were stored, and a store may need the loop's default executor for that.
+            sdk_thread = ThreadPoolExecutor(1, thread_name_prefix="cayu-codex")
+            raw_ready = asyncio.Event()
             try:
                 launch.protect_secrets(context.protect_secret)
                 self._refuse_search_through_proxy(launch.codex_config_overrides)
@@ -202,16 +198,47 @@ class CodexAgentAdapter:
                 if self.raw_events:
                     client.raw_frames = raw_frames
 
+                    def wake() -> None:
+                        loop.call_soon_threadsafe(raw_ready.set)
+
+                    client.on_raw_frame = wake
+
                 # start() only spawns the local stdio tunnel. Keep it on the owning
                 # thread so cancellation cannot race a later process creation.
-                async def call(function, *args):
+                def call(function, *args) -> asyncio.Future[Any]:
                     nonlocal pending
-                    pending = asyncio.create_task(asyncio.to_thread(function, *args))
-                    return await asyncio.shield(pending)
+                    pending = asyncio.ensure_future(
+                        loop.run_in_executor(sdk_thread, partial(function, *args))
+                    )
+                    return pending
+
+                async def raw_before(answer: asyncio.Future[Any]) -> bool:
+                    """Wait for raw frames (true) or, once none is left, for the answer.
+
+                    Codex is read no further until they are taken, the answer included.
+                    """
+                    if not self.raw_events:
+                        await asyncio.shield(answer)
+                    while not raw_frames:
+                        if answer.done():
+                            return False
+                        raw_ready.clear()
+                        if raw_frames:
+                            break
+                        ready = asyncio.create_task(raw_ready.wait())
+                        try:
+                            await asyncio.wait((answer, ready), return_when=asyncio.FIRST_COMPLETED)
+                        finally:
+                            ready.cancel()
+                    return True
 
                 client.start()
-                await call(client.initialize)
-                thread = await call(
+                answer = call(client.initialize)
+                while await raw_before(answer):
+                    for raw in raw_observations():
+                        yield raw
+                answer.result()
+                answer = call(
                     client.thread_start,
                     {
                         **({} if self.model is None else {"model": self.model}),
@@ -223,8 +250,10 @@ class CodexAgentAdapter:
                         else self.sandbox,
                     },
                 )
-                for raw in raw_observations():
-                    yield raw
+                while await raw_before(answer):
+                    for raw in raw_observations():
+                        yield raw
+                thread = answer.result()
                 model = self.model
                 if model is None:
                     model = thread.model
@@ -241,15 +270,22 @@ class CodexAgentAdapter:
                     parameters["effort"] = self.effort
                 if context.output_schema is not None:
                     parameters["outputSchema"] = context.output_schema
-                turn = await call(client.turn_start, thread.thread.id, context.prompt, parameters)
+                answer = call(client.turn_start, thread.thread.id, context.prompt, parameters)
+                while await raw_before(answer):
+                    for raw in raw_observations():
+                        yield raw
+                turn = answer.result()
+                client.turn_id = turn.turn.id
                 counters: dict[str, int] = {}
                 final_text: str | None = None
                 fallback_text: str | None = None
                 sequence = 0
                 while True:
-                    notification = await call(client.next_turn_notification, turn.turn.id)
-                    for raw in raw_observations():
-                        yield raw
+                    answer = call(client.next_turn_notification, turn.turn.id)
+                    while await raw_before(answer):
+                        for raw in raw_observations():
+                            yield raw
+                    notification = answer.result()
                     if not hasattr(notification.payload, "model_dump"):
                         # A notification newer than the SDK; only its raw frame is known.
                         continue
@@ -316,10 +352,11 @@ class CodexAgentAdapter:
                             )
                     elif method == "turn/completed":
                         turn_ended = True
+                        client.release()
                         if payload["turn"]["status"] != "completed":
                             codes = _turn_codes(payload["turn"])
                             if codes["error_info"] == "usageLimitExceeded":
-                                codes |= _quota_codes(client.quota_windows)
+                                codes |= used_up_quota(client.used_up_windows())
                             raise ExternalAgentError(
                                 "Codex turn did not complete.",
                                 codes=failure_codes(context, codes),
@@ -347,7 +384,7 @@ class CodexAgentAdapter:
                 quota = {}
                 if client is not None and client.guest_ended and not turn_ended:
                     # Codex died without ending its turn, so it never said why.
-                    quota = failure_codes(context, _quota_codes(client.quota_windows))
+                    quota = failure_codes(context, used_up_quota(client.used_up_windows()))
                 error = cli_ended_error(failure, launch, quota)
                 if error is failure:
                     raise
@@ -356,6 +393,10 @@ class CodexAgentAdapter:
 
                 async def close() -> None:
                     closing.set()
+                    if client is not None:
+                        # Nobody takes frames now, and a launcher may close only once what
+                        # the CLI wrote was read.
+                        client.release()
                     with futures_lock:
                         for future in tuple(futures):
                             future.cancel()
@@ -376,6 +417,7 @@ class CodexAgentAdapter:
                             finally:
                                 if pending is not None:
                                     await asyncio.gather(pending, return_exceptions=True)
+                                sdk_thread.shutdown(wait=False)
 
                 await join_cleanup(close())
             for raw in raw_observations():

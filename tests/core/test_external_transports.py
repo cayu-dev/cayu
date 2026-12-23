@@ -2,86 +2,148 @@
 
 from __future__ import annotations
 
-import asyncio
 import io
 import json
-from contextlib import asynccontextmanager
+import threading
+from contextlib import suppress
 from types import SimpleNamespace
 
 import pytest
 
-from cayu.deadlines import ExecutionDeadline
-from cayu.external_agents import ExternalAgentContext, ExternalAgentError, ExternalAgentLaunch
+from cayu.external_agents import ExternalAgentError
+from cayu.external_agents import _codex_transport as transport
 from cayu.external_agents._codex_transport import BoundedCodexTransport
-from cayu.external_agents.codex import CodexAgentAdapter
 
 
-@pytest.mark.parametrize("limit", ["frame", "bytes", "messages"])
-def test_codex_adapter_bounds_global_notifications_during_initialize(monkeypatch, limit):
-    import cayu.external_agents._codex_transport as transport
+class _Router:
+    """How the pinned SDK routes a notification, for where the SDK isn't installed."""
 
-    monkeypatch.setattr(transport, "_MAX_FRAME_BYTES", 256)
-    monkeypatch.setattr(transport, "_MAX_TRANSPORT_BYTES", 512)
-    monkeypatch.setattr(transport, "_MAX_TRANSPORT_MESSAGES", 3 if limit == "messages" else 100)
-    payload = "x" * (257 if limit == "frame" else 80 if limit == "bytes" else 1)
-    line = json.dumps({"method": "guest/unknown", "params": {"data": payload}}).encode() + b"\n"
-    clients, closed = [], []
+    def __init__(self) -> None:
+        self._turn_states = {}
 
-    class SDKClient:
-        def __init__(self, config, approval_handler):
-            self.global_notifications = []
-            self.closed = False
-            self._proc = SimpleNamespace(
-                stdout=SimpleNamespace(buffer=io.BytesIO(line * 10)),
-                kill=lambda: None,
-                wait=lambda: None,
-            )
-            clients.append(self)
+    def _notification_login_id(self, notification):
+        method, params = notification
+        return params.get("loginId") if method == "account/login/completed" else None
 
-        def start(self):
-            pass
+    def _notification_turn_id(self, notification):
+        turn_id = notification[1].get("turnId")
+        return turn_id if isinstance(turn_id, str) else None
 
-        def initialize(self):
-            # Mirrors the SDK's global queue before any turn is registered.
-            for _ in range(10):
-                self.global_notifications.append(self._read_message())
-            raise AssertionError("guest notifications escaped the transport bound")
 
-        def _read_message(self):
-            return json.loads(self._proc.stdout.buffer.readline())
+class _Sdk:
+    def __init__(self) -> None:
+        self._router = _Router()
 
-        def close(self):
-            self.closed = True
+    def _coerce_notification(self, method, params):
+        return method, params
 
-    monkeypatch.setattr(
-        "cayu.external_agents.codex.import_module",
-        lambda _: SimpleNamespace(CodexClient=SDKClient, CodexConfig=SimpleNamespace),
+
+def _transport(frames):
+    """The SDK's client over what a guest wrote."""
+
+    try:
+        from openai_codex.client import CodexClient, CodexConfig
+    except ImportError:
+        client = type("Client", (BoundedCodexTransport, _Sdk), {})()
+    else:
+        client = type("Client", (BoundedCodexTransport, CodexClient), {})(
+            CodexConfig(codex_bin="codex")
+        )
+    data = b"".join(json.dumps(frame).encode() + b"\n" for frame in frames)
+    client._proc = SimpleNamespace(
+        stdout=SimpleNamespace(buffer=io.BytesIO(data)), kill=lambda: None, wait=lambda: None
     )
+    return client
 
-    async def scenario():
-        async def close():
-            closed.append(True)
 
-        @asynccontextmanager
-        async def launch(context):
-            yield ExternalAgentLaunch("/guest/codex", "/checkout", close)
+@pytest.mark.parametrize(
+    "method,params",
+    [
+        ("guest/unknown", {"data": "x"}),
+        ("guest/unknown", {"turnId": None, "turn": None}),
+        # One the SDK knows, without a turn of its own.
+        ("thread/goal/updated", {"threadId": "t", "turnId": None, "data": "x"}),
+        ("account/login/completed", {"loginId": "l", "turnId": "t", "success": True}),
+        # Another turn's.
+        ("item/started", {"turnId": "other"}),
+        (["not", "a", "name"], {"turnId": "t"}),
+    ],
+)
+def test_notifications_nobody_reads_are_not_kept(monkeypatch, method, params):
+    frames = [{"method": method, "params": params}] * 1_000
+    client = _transport([*frames, {"id": 1, "result": {}}])
+    client.turn_id = "t"
+    # More of them than one frame may hold end nothing, and the SDK never sees one.
+    monkeypatch.setattr(transport, "_MAX_FRAME_BYTES", 256)
+    assert client._read_message() == {"id": 1, "result": {}}
 
-        adapter = CodexAgentAdapter(model="test", base_url="http://gateway", launch=launch)
-        with pytest.raises(ExternalAgentError, match="size limit"):
-            _ = [
-                event
-                async for event in adapter.stream(
-                    ExternalAgentContext("run", "test", ExecutionDeadline.after(10))
-                )
-            ]
-        [client] = clients
-        assert client.closed and closed == [True]
-        assert len(client.global_notifications) * len(line) <= 512
-        assert len(client.global_notifications) <= transport._MAX_TRANSPORT_MESSAGES
-        if limit == "frame":
-            assert not client.global_notifications
 
-    asyncio.run(scenario())
+@pytest.mark.parametrize("line", ["one long line", "a turn before it started"])
+def test_what_nobody_can_take_yet_is_bounded(monkeypatch, line):
+    monkeypatch.setattr(transport, "_MAX_FRAME_BYTES", 256)
+    data = "x" * (300 if line == "one long line" else 80)
+    client = _transport([{"method": "item/started", "params": {"turnId": "t", "data": data}}] * 10)
+    kept = 0
+    with pytest.raises(ExternalAgentError, match="size limit"):
+        while True:
+            client._read_message()
+            kept += 1
+    assert kept == (0 if line == "one long line" else 1)
+
+
+def test_the_next_frame_is_read_once_the_last_was_taken():
+    frame = {"method": "item/started", "params": {"turnId": "t"}}
+    client = _transport([frame] * 3)
+    client.turn_id = "t"
+    unread = SimpleNamespace(first_event=0, next_event=0)
+    client._router._turn_states["t"] = unread
+    read = []
+
+    def reader():
+        # Let go, it reads to the end, and drops what is left.
+        with suppress(ExternalAgentError):
+            for _ in range(3):
+                read.append(client._read_message())
+                unread.next_event += 1
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    for taken in (1, 2):
+        thread.join(timeout=0.1)
+        assert len(read) == taken
+        unread.first_event += 1
+        client.took()
+    # A run that ends without taking the rest lets the reader go.
+    client.stop_transport()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+def test_nothing_is_queued_once_nobody_reads():
+    client = _transport([{"method": "item/started", "params": {"turnId": "t"}}] * 1_000)
+    client.turn_id = "t"
+    client.release()
+    with pytest.raises(ExternalAgentError, match="closed before completion"):
+        client._read_message()
+    assert client.guest_ended
+
+
+def test_a_guest_cant_fill_memory_with_quota_reports(monkeypatch):
+    def report(limit, used, **more):
+        window = {"usedPercent": used, "resetsAt": 9, **more}
+        limits = {"limitId": limit, "primary": window}
+        return {"method": "account/rateLimits/updated", "params": {"rateLimits": limits}}
+
+    monkeypatch.setattr(transport, "_MAX_FRAME_BYTES", 1_000)
+    names = [report(f"limit-{index}", 100, padding="x" * 100) for index in range(1_000)]
+    client = _transport([report("codex", 100), *names, {"id": 1, "result": {}}])
+    client._read_message()
+    assert 1 < len(client.used_up_windows()) < 10
+    assert client.used_up_windows()[0] == ("primary", 9)
+    # A window that has room again is no reason for anything.
+    client = _transport([report("codex", 100), report("codex", 3), {"id": 1, "result": {}}])
+    client._read_message()
+    assert client.used_up_windows() == []
 
 
 @pytest.mark.parametrize("line", [b"secret invalid JSON\n", b'["secret"]\n', b'"\xffsecret"\n'])

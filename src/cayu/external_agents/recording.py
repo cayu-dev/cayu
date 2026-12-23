@@ -71,10 +71,6 @@ from cayu.tasks.worker import complete_managed_task, fail_managed_task
 CLI_DEFAULT_MODEL = "cli-default"
 
 
-_MAX_OBSERVATIONS = 100_000
-_MAX_OBSERVED_BYTES = 64 * 1024 * 1024
-
-
 class ExternalAgentRecorder:
     """Persist bounded, redacted observations and check normal budget scopes."""
 
@@ -88,11 +84,7 @@ class ExternalAgentRecorder:
         self.usage_lock = asyncio.Lock()
         self.gateway_usage_authoritative = False
         self.budget_exhausted = False
-        self.observed_bytes = 0
-        # Raw events have the same bounds on counters of their own: recording what the
-        # CLI said must not end a run that would succeed without it.
-        self.raw_events = 0
-        self.raw_bytes = 0
+        self.raw_seen = False
         self.redactor = app._secret_redactor
         self.text_stream = self.redactor.stream_bytes(max_retained_bytes=1024 * 1024)
         self.text_decoder = codecs.getincrementaldecoder("utf-8")()
@@ -118,7 +110,7 @@ class ExternalAgentRecorder:
         return self.reported_model or self.session.model
 
     def protect_secret(self, value: str) -> None:
-        if self.seen or self.raw_events:
+        if self.seen or self.raw_seen:
             raise ValueError("External secrets must be declared before the first SDK observation.")
         self.redactor = self.redactor.with_secret(value)
         self.text_stream = self.redactor.stream_bytes(max_retained_bytes=1024 * 1024)
@@ -171,8 +163,6 @@ class ExternalAgentRecorder:
             await self.require_access()
             if self.pending_usage:
                 raise ExternalAgentError("External run accounting requires reconciliation.")
-            if len(self.seen) >= _MAX_OBSERVATIONS or self.observed_bytes >= _MAX_OBSERVED_BYTES:
-                raise ExternalAgentError("External observation limit reached.")
             current = await self.app.session_store.load(self.session.id)
             if (
                 current is None
@@ -236,32 +226,25 @@ class ExternalAgentRecorder:
         """Settle an already admitted gateway call even after SDK quota exhaustion."""
         if observation.kind != "usage":
             raise ValueError("Model accounting requires a usage observation.")
-        await self.record(observation, check_after=False, admitted_model_usage=True)
+        await self.record(observation, check_after=False)
 
     async def _record_raw(self, event: dict[str, Any]) -> None:
         """Store one of the CLI's own events, or a note of the one that can't be stored."""
 
-        if self.raw_events > _MAX_OBSERVATIONS or self.raw_bytes > _MAX_OBSERVED_BYTES:
+        self.raw_seen = True
+        try:
+            # CLIs nest JSON in strings (a tool call's arguments), where a secret's
+            # quotes, backslashes and newlines are escaped.
+            safe = self.redactor.with_python_repr_forms().redact_json(event)
+            await self.emit("custom.external_agent.raw", {"event": safe})
             return
-        self.raw_events += 1
-        size = len(json.dumps(event, ensure_ascii=True))
-        self.raw_bytes += size
-        if self.raw_events > _MAX_OBSERVATIONS or self.raw_bytes > _MAX_OBSERVED_BYTES:
-            # Said once; the raw events after it are left out.
-            omitted = {"reason": "raw_event_limit_reached"}
-        else:
-            try:
-                # CLIs nest JSON in strings (a tool call's arguments), where a secret's
-                # quotes, backslashes and newlines are escaped.
-                safe = self.redactor.with_python_repr_forms().redact_json(event)
-                await self.emit("custom.external_agent.raw", {"event": safe})
-                return
-            except ValueError as exc:
-                # Larger than a stored event may be, or text no store keeps (a NUL byte).
-                refused = extract_durable_value_error(exc)
-                if refused is None:
-                    raise
-                omitted = {"reason": refused.code, "bytes": size}
+        except ValueError as exc:
+            # Larger than a stored event may be, or text no store keeps (a NUL byte).
+            refused = extract_durable_value_error(exc)
+            if refused is None:
+                raise
+            size = len(json.dumps(event, ensure_ascii=True))
+            omitted = {"reason": refused.code, "bytes": size}
         await self.emit("custom.external_agent.raw", {"omitted": omitted})
 
     async def record(
@@ -269,7 +252,6 @@ class ExternalAgentRecorder:
         observation: ExternalAgentEvent,
         *,
         check_after: bool = True,
-        admitted_model_usage: bool = False,
     ) -> None:
         from cayu._validation import canonical_durable_json_bytes
 
@@ -296,11 +278,6 @@ class ExternalAgentRecorder:
             if previous != digest:
                 raise ExternalAgentError("Conflicting external observation identity.")
             return
-        if not admitted_model_usage and len(self.seen) >= _MAX_OBSERVATIONS:
-            raise ExternalAgentError("External observation limit reached.")
-        self.observed_bytes += len(material)
-        if not admitted_model_usage and self.observed_bytes > _MAX_OBSERVED_BYTES:
-            raise ExternalAgentError("External run exceeds its observation size limit.")
         if observation.kind == "usage":
             async with self.usage_lock:
                 event = self.pending_usage.get(observation.id) or Event(

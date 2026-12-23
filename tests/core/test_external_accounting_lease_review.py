@@ -3,25 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from decimal import Decimal
 
-import httpx
 import pytest
-from fastapi import FastAPI
-from tests.core.test_external_agents import ScriptedAdapter, pricing, request
+from tests.core.test_external_agents import ScriptedAdapter, request
 from tests.core.test_external_lifecycle_review import _launch, _noop, _Result, _sdk
 
 from cayu import CayuApp
-from cayu.budgets import BudgetLimit
-from cayu.events import EventType
 from cayu.external_agents import ExternalAgentError, ExternalAgentEvent, run_external_agent
-from cayu.external_agents.base import ExternalAgentBudgetExceeded
 from cayu.external_agents.claude import ClaudeAgentAdapter
-from cayu.external_agents.server import ExternalAgentGateway, ExternalModelRoute
 from cayu.sessions import InterruptSessionRequest
 from cayu.sessions.records import SessionStatus
 from cayu.storage import SQLiteTaskStore
-from cayu.tasks import InMemoryTaskStore, TaskCreate, TaskQuery, TaskStatus, run_task_worker
+from cayu.tasks import InMemoryTaskStore, TaskCreate, TaskStatus, run_task_worker
 
 
 def test_empty_claude_output_schema_uses_structured_result(monkeypatch):
@@ -157,79 +150,5 @@ def test_external_settlement_keeps_original_managed_lease(monkeypatch, tmp_path,
                 worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
             await app.aclose()
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("quota", ["identities", "bytes"])
-def test_admitted_gateway_receipt_survives_sdk_observation_quota(quota):
-    async def scenario():
-        app = CayuApp(task_store=InMemoryTaskStore(), enable_logging=False)
-        recorders = []
-        calls = []
-
-        async def upstream_response(upstream_request):
-            calls.append(upstream_request)
-            recorder = recorders[0]
-            if quota == "identities":
-                recorder.seen.update({f"sdk-{index}": "digest" for index in range(100_000)})
-            else:
-                recorder.observed_bytes = 64 * 1024 * 1024
-            return httpx.Response(
-                200,
-                json={
-                    "model": "test",
-                    "usage": {"input_tokens": 2_000_000, "output_tokens": 0},
-                },
-            )
-
-        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream_response)) as upstream:
-            gateway = ExternalAgentGateway(
-                client=upstream,
-                public_base_url="http://gateway",
-                routes={"model": ExternalModelRoute("https://model.test", {}, ("/responses",))},
-            )
-            surface = FastAPI()
-            surface.include_router(gateway.router)
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=surface)) as guest:
-
-                class Adapter(ScriptedAdapter):
-                    async def stream(self, context):
-                        recorders.append(context.check_budget.__self__)
-                        async with gateway.grant(
-                            context, route="model", models=frozenset({"test"})
-                        ) as grant:
-                            for expected in (200, 403):
-                                response = await guest.post(
-                                    grant.model_base_url + "/responses",
-                                    headers={"Authorization": f"Bearer {grant.token}"},
-                                    json={"model": "test"},
-                                )
-                                assert response.status_code == expected
-                        yield ExternalAgentEvent("result", {"output": "done"}, "result")
-
-                with pytest.raises(ExternalAgentError):
-                    await run_external_agent(app, request(), Adapter([]), prompt="review")
-        [task] = await app.task_store.list_tasks(TaskQuery())
-        assert task.status is TaskStatus.FAILED
-        cost = await app.get_session_cost(task.session_id, pricing=pricing())
-        assert cost.total_cost == Decimal(2) and cost.model_steps == 1
-        assert len(calls) == 1
-        usage = [
-            event
-            for event in await app.session_store.load_events(task.session_id)
-            if event.type is EventType.MODEL_COMPLETED
-        ]
-        assert len(usage) == 1 and usage[0].payload["usage"]["input_tokens"] == 2_000_000
-        next_adapter = ScriptedAdapter([ExternalAgentEvent("result", {"output": "next"}, "result")])
-        with pytest.raises(ExternalAgentBudgetExceeded):
-            await run_external_agent(
-                app,
-                request(budget_limits=(BudgetLimit.usd("1", scope="app", pricing=pricing()),)),
-                next_adapter,
-                prompt="next",
-            )
-        assert next_adapter.consumed == 0
-        await app.aclose()
 
     asyncio.run(scenario())

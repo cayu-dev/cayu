@@ -528,8 +528,9 @@ are not replayable native trajectories.
 SDK text, tool observations and final results appear as `custom.external_agent.*`
 events. Usage appears as normal `model.completed` events, so session inspection,
 usage summaries, the budget store and the dashboard use the usual projections.
-Repeated observation IDs are idempotent; conflicting payloads fail. Observations
-are limited to 8 MiB each, 64 MiB per run and 100,000 distinct IDs. Secret redaction
+Repeated observation IDs are idempotent; conflicting payloads fail. An observation
+is limited to 8 MiB. A run has no limit on how many it makes: its deadline and its budget
+end it, and an event its session store can't take is refused by the store. Secret redaction
 handles text split across SDK chunks. An interrupted call records unknown usage
 rather than implying that it was free.
 SDK tool-call and result observations retain bounded names, IDs, type and status.
@@ -538,10 +539,12 @@ native permission/tool bridge under the tool's publication contract, including
 MCP manifest admission and private-argument controls. Permission-only built-in
 tools refuse approval argument edits: the SDK consumes permission for the
 original invocation and cannot apply the edited arguments.
-Guest stderr is discarded instead of entering service logs. The pinned Codex SDK's
-transport rejects frames over 8 MiB and runs exceeding 64 MiB or 100,000 incoming
-frames, including notifications received before initialization or outside a turn.
-These cumulative limits also bound SDK queues that are never consumed.
+Guest stderr is discarded instead of entering service logs. The Codex transport rejects a
+frame over 8 MiB, since a guest that never ends its line would otherwise be read into
+memory without end. It reads the next frame once the run took the last, so a guest that
+writes faster than its run is recorded waits on its own pipe. Notifications outside a turn
+are not kept. Only what Codex sends for a turn before it answered the turn's start has to
+be held, and that may be as large as one frame.
 
 Budgets are **after-step checks**. The harness makes its own model calls, so Cayu
 cannot reserve their spend. Reservation-based limits are refused before setup.
@@ -644,8 +647,11 @@ arguments are private.
 
 An event that can't be stored, because it is larger than a stored event may be or holds a
 NUL byte, is recorded as `payload["omitted"]` with the reason and its size, and the run
-goes on. Raw events have the observation limits below on a count of their own; at the
-limit one event says so and later ones are left out.
+goes on. There is no limit on how many a run records, so a long run with `raw_events`
+stores as much as its CLI wrote. Those events also take memory: always with
+`InMemorySessionStore`, the default, and with any store while a session or run spend limit
+is checked, which reads the session's events. Leave `raw_events` off for a CLI you don't
+trust.
 
 When a run fails, `ExternalAgentError.codes` says why in the CLI's own codes, and the
 session's `session.failed` event and the task's error carry the same `codes`:
