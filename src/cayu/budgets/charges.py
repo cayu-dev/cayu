@@ -422,8 +422,11 @@ class BudgetCharges:
             loaded = await self._app.budget_ledger.load_reservation(context.reservation_id)
             if loaded is None:
                 raise KeyError(f"Budget reservation not found: {context.reservation_id}")
-            loaded = _validate_ledger_reservation_against_recovery_context(
-                loaded, context=context, dispatch_id=dispatch_id
+            loaded = await _validate_ledger_reservation_against_recovery_context(
+                loaded,
+                session_store=self._app.session_store,
+                context=context,
+                dispatch_id=dispatch_id,
             )
             if loaded.status == "active":
                 # Only the frozen limit's prices are used, as in provider recovery.

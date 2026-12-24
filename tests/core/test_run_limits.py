@@ -24,6 +24,7 @@ from cayu.budgets.base import (
     BudgetPolicy,
     BudgetReservation,
     BudgetReservationIdentityConflict,
+    BudgetReservationRecoveryContext,
     BudgetReservationResult,
     BudgetSettlementFallback,
     BudgetWindow,
@@ -31,10 +32,12 @@ from cayu.budgets.base import (
     SessionBudgetStore,
     _effective_budget_limit_id,
     budget_pricing_preflight_error,
+    budget_reservation_authority_sha256,
+    budget_reservation_payload,
     has_deferred_contextual_price,
     request_budget_limits_for_session,
 )
-from cayu.budgets.billing import BillingIdentity
+from cayu.budgets.billing import BillingIdentity, PricingContext
 from cayu.budgets.pricing import ModelPrice, PriceBook
 from cayu.budgets.run_limits import RunLimits
 from cayu.configuration import DEFAULT_MAX_STEPS
@@ -1781,6 +1784,74 @@ def test_controller_preserves_partial_model_release_progress_after_later_failure
         for event in events
         if event.type == EventType.BUDGET_RESERVATION_RELEASED
     } == {"reservation failed"}
+
+
+def test_settlement_recovery_allows_narrower_pricing_but_not_retyped_request_evidence():
+    async def scenario():
+        store = InMemorySessionStore()
+        ledger = InMemoryBudgetLedger()
+        controller = _controller(store, ledger=ledger)
+        session = await _running_session(store, "sess_recovery_billing_identity")
+        identity = BillingIdentity(
+            provider_name="fake",
+            resource_id="fake-model",
+            request_evidence={"flag": True},
+            pricing_contexts=(
+                PricingContext(dimensions={"tier": "standard"}),
+                PricingContext(dimensions={"tier": "priority"}),
+            ),
+        )
+        result = await ledger.reserve(
+            limit=_reserved_limit("2"),
+            session_id=session.id,
+            agent_name=session.agent_name,
+            provider_name="fake",
+            model="fake-model",
+            model_attempt_identity=_model_attempt_identity(),
+            billing_identity=identity,
+            requested_amount=Decimal("1"),
+        )
+        record = result.record
+        assert record is not None
+        await store.append_event(
+            session.id,
+            Event(
+                type=EventType.BUDGET_RESERVED,
+                session_id=session.id,
+                payload=budget_reservation_payload(result),
+            ),
+        )
+        context = BudgetReservationRecoveryContext(
+            reservation_id=record.reservation_id,
+            budget_limit_id=record.budget_limit_id,
+            reservation_authority_sha256=budget_reservation_authority_sha256(record),
+        )
+        await ledger.mark_dispatched(
+            reservation_ids=(record.reservation_id,), dispatch_id=record.model_attempt_id
+        )
+        narrowed = identity.model_copy(update={"pricing_contexts": identity.pricing_contexts[:1]})
+        await ledger.reconcile(
+            reservation_id=record.reservation_id,
+            actual_amount=Decimal("0.25"),
+            billing_identity=narrowed,
+        )
+
+        async def check_settlement():
+            await controller.require_model_completion_reservation_settlements(
+                reservation_ids=(record.reservation_id,),
+                recovery_contexts=(context,),
+                dispatch_id=record.model_attempt_id,
+            )
+
+        await check_settlement()
+        changed = narrowed.model_copy(update={"request_evidence": {"flag": 1}})
+        ledger._records[record.reservation_id] = ledger._records[record.reservation_id].model_copy(
+            update={"billing_identity": changed}
+        )
+        with pytest.raises(RuntimeError, match="Budget ledger changed its reservation authority"):
+            await check_settlement()
+
+    asyncio.run(scenario())
 
 
 def test_controller_reconciles_operation_reservations_with_priced_actuals():

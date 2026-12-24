@@ -87,6 +87,7 @@ from cayu.budgets.billing import (
     BillingIdentity,
     BillingIdentityState,
     ResolvedBillingIdentity,
+    completed_billing_identity,
     copy_billing_identity,
     resolved_billing_identity,
 )
@@ -746,9 +747,44 @@ def _released_before_dispatch_under_another_reason(record: BudgetReservationReco
     )
 
 
-def _validate_ledger_reservation_against_recovery_context(
+async def _reserved_billing_identity(
+    session_store: SessionStore,
+    record: BudgetReservationRecord,
+) -> BillingIdentity:
+    """Check the reconciled identity against its pre-dispatch reservation event."""
+
+    after: int | None = None
+    while True:
+        query = EventQuery(
+            session_id=record.session_id,
+            event_type=EventType.BUDGET_RESERVED,
+            model_step_id=record.model_step_id,
+            budget_limit_id=record.budget_limit_id,
+            after_sequence=after,
+        )
+        rows = await session_store.query_events(query)
+        for row in rows:
+            payload = row.event.payload
+            if (
+                payload.get("reservation_id") == record.reservation_id
+                and payload.get("model_attempt_id") == record.model_attempt_id
+                and payload.get("accepted") is True
+            ):
+                try:
+                    reserved = BillingIdentity.model_validate(payload.get("billing_identity"))
+                    completed_billing_identity(reserved, record.billing_identity)
+                except (TypeError, ValueError):
+                    raise RuntimeError("Budget ledger changed its reservation authority.") from None
+                return reserved
+        if len(rows) < query.limit:
+            raise RuntimeError("Budget ledger changed its reservation authority.")
+        after = rows[-1].sequence
+
+
+async def _validate_ledger_reservation_against_recovery_context(
     record: BudgetReservationRecord,
     *,
+    session_store: SessionStore,
     context: BudgetReservationRecoveryContext,
     dispatch_id: str,
 ) -> BudgetReservationRecord:
@@ -762,7 +798,23 @@ def _validate_ledger_reservation_against_recovery_context(
         raise RuntimeError("Budget ledger changed its reservation authority.") from None
     if record.dispatch_id not in {None, dispatch_id}:
         raise RuntimeError("Budget ledger changed its reservation authority.")
-    if budget_reservation_authority_sha256(record) != context.reservation_authority_sha256:
+    if budget_reservation_authority_sha256(record) == context.reservation_authority_sha256:
+        return record
+    if record.status != "reconciled" or record.billing_identity is None:
+        raise RuntimeError("Budget ledger changed its reservation authority.")
+
+    # Reconciliation may add completion evidence and narrow pricing contexts.
+    # Keep the ledger's request fields in the digest: JSON true and 1 compare
+    # equal in Python but are distinct reservation authority.
+    reserved = await _reserved_billing_identity(session_store, record)
+    request_identity = record.billing_identity.model_copy(
+        update={
+            "completion_evidence": reserved.completion_evidence,
+            "pricing_contexts": reserved.pricing_contexts,
+        }
+    )
+    original = record.model_copy(update={"billing_identity": request_identity})
+    if budget_reservation_authority_sha256(original) != context.reservation_authority_sha256:
         raise RuntimeError("Budget ledger changed its reservation authority.")
     return record
 
@@ -2086,8 +2138,9 @@ class RunLimitController:
             raw_record = await self._budget_ledger.load_reservation(reservation_id)
             if raw_record is None:
                 raise KeyError(f"Budget reservation not found: {reservation_id}")
-            record = _validate_ledger_reservation_against_recovery_context(
+            record = await _validate_ledger_reservation_against_recovery_context(
                 raw_record,
+                session_store=self._session_store,
                 context=context,
                 dispatch_id=authority.model_attempt_id,
             )
@@ -2273,8 +2326,9 @@ class RunLimitController:
             raw_record = await self._budget_ledger.load_reservation(reservation_id)
             if raw_record is None:
                 raise KeyError(f"Budget reservation not found: {reservation_id}")
-            record = _validate_ledger_reservation_against_recovery_context(
+            record = await _validate_ledger_reservation_against_recovery_context(
                 raw_record,
+                session_store=self._session_store,
                 context=context,
                 dispatch_id=model_attempt_identity.model_attempt_id,
             )
@@ -3917,8 +3971,9 @@ class RunLimitController:
                 raw_record = await self._budget_ledger.load_reservation(reservation_id)
                 if raw_record is None:
                     raise KeyError(f"Budget reservation not found: {reservation_id}")
-                record = _validate_ledger_reservation_against_recovery_context(
+                record = await _validate_ledger_reservation_against_recovery_context(
                     raw_record,
+                    session_store=self._session_store,
                     context=context,
                     dispatch_id=dispatch_id,
                 )
@@ -4068,8 +4123,9 @@ class RunLimitController:
                     "Model-completion budget reservation has no durable terminal authority: "
                     f"{reservation_id}"
                 )
-            record = _validate_ledger_reservation_against_recovery_context(
+            record = await _validate_ledger_reservation_against_recovery_context(
                 raw_record,
+                session_store=self._session_store,
                 context=context,
                 dispatch_id=dispatch_id,
             )
@@ -4143,8 +4199,9 @@ class RunLimitController:
             raw_record = await self._budget_ledger.load_reservation(reservation_id)
             if raw_record is None:
                 raise KeyError(f"Budget reservation not found: {reservation_id}")
-            record = _validate_ledger_reservation_against_recovery_context(
+            record = await _validate_ledger_reservation_against_recovery_context(
                 raw_record,
+                session_store=self._session_store,
                 context=context,
                 dispatch_id=dispatch_id,
             )
@@ -4567,8 +4624,9 @@ class RunLimitController:
             record = await self._budget_ledger.load_reservation(context.reservation_id)
             if record is None:
                 raise KeyError(f"Budget reservation not found: {context.reservation_id}")
-            record = _validate_ledger_reservation_against_recovery_context(
+            record = await _validate_ledger_reservation_against_recovery_context(
                 record,
+                session_store=self._session_store,
                 context=context,
                 dispatch_id=dispatch_id,
             )
