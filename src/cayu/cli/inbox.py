@@ -1003,9 +1003,14 @@ async def _ask(args: argparse.Namespace, inbox: InboxClient) -> int:
     return 0
 
 
+_RECOVERY_READ_ONLY = "Ask someone with full access to recover this call or end the session."
+
+
 def _recovery_hint(args: argparse.Namespace, item: dict[str, Any]) -> str:
     """What recovering a recovery item takes, and the command that does it."""
 
+    if item.get("decisions") == []:
+        return _RECOVERY_READ_ONLY
     where = _where(args)
     command = f"cayu inbox recover {_plain(item.get('id'))} --reason TEXT"
     recovery = item.get("recovery")
@@ -1162,6 +1167,8 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
 def _check_recovery(args: argparse.Namespace, item: dict[str, Any], state: dict[str, Any]) -> None:
     """Refuse, before sending, evidence the item says it doesn't take."""
 
+    if item.get("decisions") == []:
+        raise InboxClientError("not_recoverable", _RECOVERY_READ_ONLY, item=state)
     recovery = item.get("recovery")
     if "recover" not in (item.get("decisions") or ()) or not isinstance(recovery, dict):
         raise InboxClientError(

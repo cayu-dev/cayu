@@ -18,6 +18,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from fastapi import Request  # noqa: TC002 - FastAPI reads the annotation
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from tests.core.test_abandoned_session_resume import _replay_provider
@@ -54,7 +55,9 @@ from cayu.runtime.tool_effects import (
     operator_attested_reconciler,
 )
 from cayu.server import ServerConfig, ServerLifecycleConfig, create_server
+from cayu.server.auth import AuthContext
 from cayu.server.inbox import InboxSettleRequest
+from cayu.server.proxy_identity import ControlPlaneRoles
 from cayu.sessions import SessionExecutionConfig
 from cayu.storage import SQLiteSessionStore
 from cayu.tools import ToolPolicy, ToolPolicyDecision, ToolPolicyResult
@@ -318,7 +321,12 @@ def _crash(
 
 
 @pytest.fixture
-def crashed(request, tmp_path):
+def recovery_auth():
+    return _authenticate
+
+
+@pytest.fixture
+def crashed(request, tmp_path, recovery_auth):
     """A server over a store whose charge call crashed.
 
     Params: (reconciler, status[, pause[, secret]]); the secret is one the server redacts.
@@ -346,7 +354,7 @@ def crashed(request, tmp_path):
         secret=secret,
     )
     lifecycle = ServerLifecycleConfig(orphaned_session_reconcile_interval_seconds=None)
-    config = ServerConfig.protected(_authenticate, lifecycle=lifecycle)
+    config = ServerConfig.protected(recovery_auth, lifecycle=lifecycle)
     with TestClient(create_server(app, config=config)) as client:
 
         async def recover() -> None:
@@ -382,6 +390,32 @@ def _recorded_evidence(terminal) -> dict[str, str]:
         name: recorded[name]
         for name in ("receipt_id", "receipt_schema", "outcome", "source", "receipt_digest")
     }
+
+
+class _RecoveryRoles:
+    control_plane_roles = ControlPlaneRoles(
+        role_claim="access", full_access=("owner",), read_and_decide=("reader",)
+    )
+
+    def __call__(self, request: Request) -> AuthContext:
+        return AuthContext(subject="reviewer", claims={"access": request.headers["x-access"]})
+
+
+@pytest.mark.parametrize("recovery_auth", [_RecoveryRoles()])
+@pytest.mark.parametrize("crashed", [("lookup", "succeeded"), ("none", "succeeded")], indirect=True)
+def test_recovery_choices_follow_the_callers_access(crashed):
+    client, _, _, _ = crashed
+    for access in ("owner", "reader", "owner"):
+        headers = {"x-access": access}
+        page = client.get("/api/inbox", headers=headers)
+        assert page.status_code == 200, page.text
+        [item] = page.json()["items"]
+        state = client.get(f"/api/inbox/{item['id']}", headers=headers)
+        assert state.status_code == 200, state.text
+        assert state.json()["status"] == "pending"
+        choices = ["dismiss"] if item["recovery"] is None else ["recover", "dismiss"]
+        expected = choices if access == "owner" else []
+        assert item["decisions"] == state.json()["item"]["decisions"] == expected
 
 
 @pytest.mark.parametrize("crashed", [("lookup", "succeeded")], indirect=True)

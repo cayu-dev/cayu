@@ -229,6 +229,20 @@ def _chosen(monkeypatch, organization: str) -> str:
 _RECOVER = ["inbox", "recover", "inbox_r", "--application", "bugs", "--reason", "Checked."]
 
 
+@pytest.mark.parametrize("recovery", [_RECOVERY["recovery"], None])
+def test_recovery_without_choices_explains_who_can_act(monkeypatch, capsys, recovery):
+    state = {**_PENDING, "item": {**_RECOVERY, "decisions": [], "recovery": recovery}}
+    sent = _cloud(monkeypatch, (500, {}), [state, state])
+    assert main(["inbox", "show", "inbox_r", "--application", "bugs"]) == 0
+    hint = " ".join(capsys.readouterr().out.split())
+    assert "someone with full access" in hint
+    assert "cayu inbox recover" not in hint
+    assert "cayu inbox dismiss" not in hint
+    assert main([*_RECOVER, "--json"]) == 1
+    assert "someone with full access" in _json(capsys)["error"]["message"]
+    assert not sent
+
+
 def test_a_cloud_recovery_sends_the_evidence_and_reads_back_a_slow_check(
     monkeypatch, capsys
 ) -> None:

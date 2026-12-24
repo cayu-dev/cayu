@@ -2722,6 +2722,12 @@ def inbox_operations(
                 return state, locator
         raise HTTPException(status_code=404, detail=_NOT_FOUND, headers=_NO_STORE)
 
+    def choices_for(item: InboxItem, person: AuthContext | None) -> InboxItem:
+        """Keep the call visible even when only a full-access reviewer can act."""
+        if item.kind == "recovery" and not has_full_access(person, control_plane_roles):
+            return item.model_copy(update={"decisions": []})
+        return item
+
     async def inbox_page(
         auth_context: AuthContext | None,
         limit: int,
@@ -2799,7 +2805,7 @@ def inbox_operations(
                 tail, auth_context, limit, None, False, filters, q
             )
         return InboxPage(
-            items=items,
+            items=[choices_for(item, auth_context) for item in items],
             next_cursor=_filtered_cursor(next_cursor, filters),
             has_more=next_cursor is not None,
             issues=issues,
@@ -2865,6 +2871,8 @@ def inbox_operations(
 
     async def item_state(item_id: str, auth_context: AuthContext | None) -> InboxItemState:
         state, source = await visible_item(item_id, auth_context)
+        if state.item is not None:
+            state = state.model_copy(update={"item": choices_for(state.item, auth_context)})
         if (
             isinstance(source, _SessionItem)
             and source.kind == "approval"

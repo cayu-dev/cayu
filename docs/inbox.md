@@ -35,6 +35,10 @@ An item has an `id`, a `kind` (`approval`, `question`, `recovery`, `notice` or `
 | `notice` | A notice the application raised (see [Notices](#notices)). `notice` names its `key`, `occurrence` and `severity` (`info`, `warning` or `error`); `title` is the notice's title and `detail` its whole text. | `acknowledge` |
 | `knowledge` | A knowledge entry waiting for review. `knowledge` names its `entry_id`, `revision` and `kind`; `title` is the entry's title, or the start of its text when it has none, and `detail` is the start of its text (up to 500 characters). | `keep`, `drop` |
 
+When a role policy gives you read-and-decide access, recovery items stay visible
+but their `decisions` list is empty. Ask someone with full access to recover the
+call or end the session. This applies both to the list and to an individual item.
+
 Approvals, questions and recovery items also carry `session_id` (the public session
 alias), `agent_name` and `attention_id`, the same human-attention identity that
 `GET /api/pending-actions`, supervision events and the
