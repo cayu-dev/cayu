@@ -4536,6 +4536,11 @@ eligible cases by ID, confirmation date and title. When only one is eligible
 Cloud chooses it. Otherwise add `--case-id CASE_ID` to the start command with
 `--require-confirmed-cases`. Repeat the same selection when retrying a start.
 
+On a Cloud with candidate limits enabled, add `--confirmed-case-candidate-limit 3`
+to `--require-confirmed-cases` to check up to three candidates. The original
+uses a separate submission. Omit the option to use the Cloud default. If the
+Cloud refuses the limit, the CLI shows its reason and keeps the request key.
+
 If the selected Release has no observed suite, run the target separately with
 an explicit whole-run model spend cap, for example
 `cayu cloud eval run --application example-agent --target evals:run --max-run-cost 0.50`.

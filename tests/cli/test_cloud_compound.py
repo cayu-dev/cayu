@@ -100,10 +100,22 @@ def test_help_lists_every_mission_command(capsys: pytest.CaptureFixture[str]) ->
 
 
 @pytest.mark.parametrize(
-    "required,case_id", [(False, None), (True, None), (True, "case-" + "c" * 32)]
+    "required,case_id,limit",
+    [
+        (False, None, None),
+        (True, None, None),
+        (True, "case-" + "c" * 32, None),
+        (True, None, 1),
+        (True, "case-" + "c" * 32, 3),
+    ],
 )
 def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
-    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, required: bool, case_id: str | None
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    required: bool,
+    case_id: str | None,
+    limit: int | None,
 ) -> None:
     brief = tmp_path / "brief.json"
     brief.write_text(json.dumps(_BRIEF))
@@ -131,6 +143,7 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
             str(budget),
             *(["--require-confirmed-cases"] if required else []),
             *(["--case-id", case_id] if case_id else []),
+            *(["--confirmed-case-candidate-limit", str(limit)] if limit is not None else []),
             "--acceptance-dimension",
             "cost",
             "--idempotency-key",
@@ -153,6 +166,7 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
             "acceptance_dimension": "cost",
             **({"require_confirmed_cases": True} if required else {}),
             **({"case_id": case_id} if case_id else {}),
+            **({"confirmed_case_candidate_limit": limit} if limit is not None else {}),
         },
         "start-1",
     )
@@ -190,6 +204,12 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
             "up, so missions can't start yet.",
         ),
         (409, "confirmed_cases_unavailable", "Cloud cannot attach confirmed cases."),
+        (409, "confirmed_cases_expired", "Start a new mission with a new key."),
+        (422, "confirmed_case_limit_unavailable", "This mission can check at most 2 candidates."),
+        (422, "confirmed_case_budget_required", "Set a cost limit for this mission."),
+        (422, "confirmed_cases_required", "Require confirmed cases for this mission."),
+        (503, "confirmed_case_capacity_unknown", "Retry with the same key."),
+        (503, "confirmed_cases_unavailable", "Cloud could not recheck the reader."),
         (409, "portable_allowance_required", "Ask an admin to raise the portable allowance."),
         (503, "portable_allowance_unavailable", "Cloud could not check the portable allowance."),
         (
@@ -265,6 +285,46 @@ def test_a_refused_start_reports_clouds_code_and_message(
     assert output["error"]["code"] == code
     assert output["error"]["message"] == f"Cayu Cloud API returned HTTP {status}: {message}"
     assert output["error"]["idempotency_key"] == "start-1"
+
+
+def test_start_shows_an_older_clouds_refusal_of_the_candidate_limit(cloud, capsys, tmp_path):
+    brief = tmp_path / "brief.json"
+    brief.write_text(json.dumps(_BRIEF))
+    error = {
+        "loc": ["body", "confirmed_case_candidate_limit"],
+        "type": "extra_forbidden",
+        "msg": "Extra inputs are not permitted",
+        "input": "do not echo",
+    }
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", _MISSIONS): httpx.Response(422, json={"detail": [error]}),
+        }
+    )
+    code, output = _run(
+        [
+            "start",
+            "--application",
+            "Month-end close",
+            "--brief",
+            str(brief),
+            "--require-confirmed-cases",
+            "--confirmed-case-candidate-limit",
+            "3",
+            "--idempotency-key",
+            "start-1",
+        ],
+        capsys,
+    )
+    assert code == 2
+    assert "confirmed_case_candidate_limit" in output["error"]["message"]
+    assert error["msg"] in output["error"]["message"]
+    assert error["input"] not in str(output)
+    assert output["error"]["idempotency_key"] == "start-1"
+    assert sum(request.method == "POST" for request in fake.requests) == 1
 
 
 _TOO_FEW_SANDBOXES = (
@@ -749,6 +809,7 @@ def test_the_docs_and_help_give_the_briefs_shape_and_when_a_budget_is_needed(
     assert raised.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
     assert "New work stops at the mission's cost limit. The final cost can be higher." in help_text
+    assert "--confirmed-case-candidate-limit" in help_text and "enabled" in help_text
     assert "fresh baseline" in help_text and "permanently unknown" in help_text
     text = _DOCS.read_text(encoding="utf-8")
     section = text[text.index("\n## Compound missions\n") : text.index("\n## Console projects\n")]
@@ -1453,7 +1514,11 @@ def test_incomplete_control_evidence_never_suggests_approval(cloud, capsys) -> N
 
 @pytest.mark.parametrize(
     "flags",
-    [["--case-id", "case-" + "c" * 32], ["--require-confirmed-cases", "--case-id", "invalid"]],
+    [
+        ["--case-id", "case-" + "c" * 32],
+        ["--require-confirmed-cases", "--case-id", "invalid"],
+        ["--confirmed-case-candidate-limit", "2"],
+    ],
 )
 def test_invalid_case_selection_never_starts(cloud, capsys, tmp_path, flags):
     brief = tmp_path / "brief.json"
@@ -1478,5 +1543,5 @@ def test_invalid_case_selection_never_starts(cloud, capsys, tmp_path, flags):
         ],
         capsys,
     )
-    assert code and "--case-id" in str(out)
+    assert code and flags[-2] in str(out)
     assert all(r.method == "GET" for r in fake.requests)

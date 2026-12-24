@@ -33,6 +33,7 @@ class CloudWriteError(CloudApiError):
             detail=error.detail,
             code=error.code,
             rejected_fields=error.rejected_fields,
+            validation_messages=error.validation_messages,
             body=error.body,
             transport_error=error.transport_error,
             request=error.request,

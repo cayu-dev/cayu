@@ -23,10 +23,12 @@ from typing import Any, cast
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_compass_findings import DIMENSIONS
 from cayu.cli._cloud_compound_pull import pull_change
 from cayu.cli._cloud_mission_cost import MISSION_COST_NOTE
 from cayu.cli._cloud_writes import (
+    CloudWriteError,
     add_idempotency_key_argument,
     add_message_arguments,
     message_text,
@@ -144,6 +146,14 @@ def add_compound_parser(
     start.add_argument(
         "--case-id",
         help="Choose an eligible case ID from compound readiness. Requires --require-confirmed-cases. Omit when exactly one case is eligible.",
+    )
+    start.add_argument(
+        "--confirmed-case-candidate-limit",
+        type=_positive,
+        help=(
+            "Check at most this many candidates against confirmed cases. Requires "
+            "--require-confirmed-cases and a Cloud with this option enabled."
+        ),
     )
     start.add_argument(
         "--require-confirmed-cases",
@@ -435,13 +445,27 @@ def compound_command(
                     "Use --case-id with one ID from compound readiness and --require-confirmed-cases."
                 )
             payload["case_id"] = arguments.case_id
+        if arguments.confirmed_case_candidate_limit is not None:
+            if not arguments.require_confirmed_cases:
+                raise ValueError(
+                    "Use --confirmed-case-candidate-limit with --require-confirmed-cases."
+                )
+            payload["confirmed_case_candidate_limit"] = arguments.confirmed_case_candidate_limit
         if arguments.require_confirmed_cases:
             payload["require_confirmed_cases"] = True
         if arguments.without_pre_spend_approval:
             payload["without_pre_spend_approval"] = True
         if arguments.adopt_mission_id is not None:
             payload["adopt_mission_id"] = arguments.adopt_mission_id
-        started = _write(client, arguments, "start", "POST", "/v1/compound/missions", payload)
+        try:
+            started = _write(client, arguments, "start", "POST", "/v1/compound/missions", payload)
+        except CloudWriteError as exc:
+            # Older installs may reject the field with a validation message and no code.
+            if arguments.confirmed_case_candidate_limit is not None and (
+                invalid := _invalid_here(exc)
+            ):
+                raise CloudWriteError(invalid, idempotency_key=exc.idempotency_key) from None
+            raise
         return {**started, "warnings": warnings} if warnings else started
     if action == "readiness":
         assert application_id is not None
