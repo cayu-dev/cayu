@@ -63,7 +63,6 @@ _ALLOWED: dict[tuple[str, str], int] = {
     ("runners/aws_lambda_microvm.py", "LambdaMicroVMRunner._close_transports"): 2,
     ("runners/aws_lambda_microvm.py", "LambdaMicroVMRunner.create.allocate"): 1,
     ("runners/aws_lambda_microvm.py", "LambdaMicroVMRunner.from_existing.attach"): 1,
-    ("runners/e2b.py", "E2BRunner._exec"): 1,
     ("sandbox_broker/coding.py", "BrokeredSandboxCodingBinding.finalize"): 1,
     ("sandbox_broker/coding.py", "BrokeredSandboxCodingEnvironmentFactory._discard"): 1,
     # Not an environment teardown: egress sidecars, listeners, sockets, files

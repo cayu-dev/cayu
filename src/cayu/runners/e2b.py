@@ -657,6 +657,14 @@ class E2BWorkspaceEntry:
         )
 
 
+class _StdinLostError(Exception):
+    """Sending a command's stdin failed, and the command is known to have ended."""
+
+    def __init__(self, failure: Exception) -> None:
+        super().__init__("command stdin was not sent")
+        self.failure = failure
+
+
 class E2BRunner(Runner):
     """Executes commands in an E2B cloud sandbox.
 
@@ -1500,6 +1508,7 @@ class E2BRunner(Runner):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout if timeout is not None else None
         execution_failure: RunnerExecutionError | None = None
+        command_ended = False
         try:
             run_options: dict[str, Any] = {
                 "background": True,
@@ -1516,10 +1525,12 @@ class E2BRunner(Runner):
             start_task = asyncio.create_task(self._sandbox.commands.run(script, **run_options))
             start_task.add_done_callback(_consume_task_outcome)
             handle = await self._await_started_handle(start_task, deadline=deadline)
+            ended = None
             if standard_input is not None:
-                await handle.send_stdin(standard_input)
-                await handle.close_stdin()
-            if deadline is None:
+                ended = await self._send_stdin(handle, standard_input, deadline=deadline)
+            if ended is not None:
+                result = ended
+            elif deadline is None:
                 result = await handle.wait()
             else:
                 remaining = max(deadline - loop.time(), 0.0)
@@ -1536,6 +1547,16 @@ class E2BRunner(Runner):
             )
             attach_cancellation_artifacts(exc, [cleanup.artifact])
             raise
+        except _StdinLostError as lost:
+            stdout.abort()
+            stderr.abort()
+            command_ended = True
+            execution_failure = runner_execution_error(
+                lost.failure,
+                adapter="e2b",
+                stdout_bytes=stdout.total_bytes,
+                stderr_bytes=stderr.total_bytes,
+            )
         except Exception as exc:
             if _is_timeout_error(exc):
                 stdout.abort()
@@ -1569,19 +1590,62 @@ class E2BRunner(Runner):
             )
 
         if execution_failure is not None:
-            if self.cancellation_cleanup == "none":
-                self._poison_exec("E2B transport failed without command settlement")
-            await self._cleanup_failed_execution(
-                execution_failure,
-                lambda: self._cleanup_interrupted_command(
-                    start_task,
-                    current_handle=handle,
-                    cleanup_policy=self.cancellation_cleanup,
-                    wait_for_handle_before_cancelling=False,
-                ),
-            )
+            # A command seen to end leaves nothing to stop. Killing it would fail, as it
+            # is gone, and that would close the runner for later commands.
+            if not command_ended:
+                if self.cancellation_cleanup == "none":
+                    self._poison_exec("E2B transport failed without command settlement")
+                await self._cleanup_failed_execution(
+                    execution_failure,
+                    lambda: self._cleanup_interrupted_command(
+                        start_task,
+                        current_handle=handle,
+                        cleanup_policy=self.cancellation_cleanup,
+                        wait_for_handle_before_cancelling=False,
+                    ),
+                )
             raise execution_failure
         return _exec_result_from_e2b_result(result, stdout, stderr)
+
+    async def _send_stdin(
+        self,
+        handle: Any,
+        standard_input: str,
+        *,
+        deadline: float | None,
+    ) -> Any | None:
+        """Send a command all its stdin, or return its result when it ended first.
+
+        Sending and closing are separate calls, and a command may exit before either
+        arrives; the SDK then raises for a process that is gone. Its error types don't
+        prove that, so the handle decides whether the command ended within the cancel
+        timeout. If it did not, the stdin call's own failure stands.
+
+        After a complete send, an ended command has a real result. After a failed send it
+        has none: input may be lost, and no exit code shows that this didn't matter. A
+        search that never got the matching line exits 1, as if there were none. That
+        raises ``_StdinLostError``, which says the send failed and the command is gone.
+        """
+
+        sent = False
+        try:
+            await handle.send_stdin(standard_input)
+            sent = True
+            await handle.close_stdin()
+        except Exception as failure:
+            grace = self.cancel_timeout_s
+            if deadline is not None:
+                grace = min(grace, max(deadline - asyncio.get_running_loop().time(), 0.0))
+            try:
+                outcome: Any = await asyncio.wait_for(handle.wait(), timeout=grace)
+            except Exception as raised:
+                outcome = raised
+            if _is_command_exit(outcome):
+                if sent:
+                    return outcome
+                raise _StdinLostError(failure) from None
+            raise
+        return None
 
     async def _await_started_handle(
         self,
@@ -1952,8 +2016,8 @@ def _exec_result_from_e2b_result(
     )
 
 
-def _is_command_exit(exc: Exception) -> bool:
-    return type(getattr(exc, "exit_code", None)) is int
+def _is_command_exit(outcome: object) -> bool:
+    return type(getattr(outcome, "exit_code", None)) is int
 
 
 def _is_timeout_error(exc: Exception) -> bool:
