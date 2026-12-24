@@ -341,8 +341,6 @@ def _execution_identity_payload(
 class _PublishableBudgetReservationAuthority:
     reservation_id: str
     record: BudgetReservationRecord
-    settlement_fallback: BudgetSettlementFallback
-    billing_identity: BillingIdentity | None
 
 
 def _new_publishable_budget_reservation_authority(
@@ -442,16 +440,21 @@ def _new_publishable_budget_reservation_authority(
         expiration is not None and expiration.billing_identity != conservative.billing_identity
     ):
         raise RuntimeError("Budget publication changed fallback billing authority.")
+    settlement_fallback = BudgetSettlementFallback(
+        settled_at=conservative.settled_at,
+        reconciliation_reason=conservative.reason or raw_fallback.reconciliation_reason,
+        release_reason=release.reason or raw_fallback.release_reason,
+        expiration_reason=(None if expiration is None else expiration.reason),
+    )
+    ledger_billing_identity = copy_billing_identity(conservative.billing_identity)
     return _PublishableBudgetReservationAuthority(
         reservation_id=reservation_id,
-        record=record,
-        settlement_fallback=BudgetSettlementFallback(
-            settled_at=conservative.settled_at,
-            reconciliation_reason=conservative.reason or raw_fallback.reconciliation_reason,
-            release_reason=release.reason or raw_fallback.release_reason,
-            expiration_reason=(None if expiration is None else expiration.reason),
+        record=record.model_copy(
+            update={
+                "settlement_fallback": settlement_fallback,
+                "billing_identity": ledger_billing_identity,
+            }
         ),
-        billing_identity=copy_billing_identity(conservative.billing_identity),
     )
 
 
@@ -3309,7 +3312,7 @@ class RunLimitController:
                     reservation_ttl_seconds=self.reservation_ttl_seconds,
                     binding=binding,
                 )
-                ledger_billing_identity = copy_billing_identity(authority.billing_identity)
+                ledger_billing_identity = copy_billing_identity(authority.record.billing_identity)
                 try:
                     if (
                         expected_billing_identity is None
@@ -3329,7 +3332,7 @@ class RunLimitController:
                                 settlement_event_payload,
                                 "settlement_event_payload",
                             ),
-                            settlement_fallback=authority.settlement_fallback,
+                            settlement_fallback=authority.record.settlement_fallback,
                             effective_at=reservation_effective_at,
                         )
                     else:
@@ -3346,7 +3349,7 @@ class RunLimitController:
                                 settlement_event_payload,
                                 "settlement_event_payload",
                             ),
-                            settlement_fallback=authority.settlement_fallback,
+                            settlement_fallback=authority.record.settlement_fallback,
                             requested_amount=expected_requested_amount,
                             billing_identity=ledger_billing_identity,
                             effective_at=reservation_effective_at,
@@ -3367,8 +3370,8 @@ class RunLimitController:
                     model=effective_model,
                     environment_name=environment_name,
                     settlement_event_payload=settlement_event_payload,
-                    settlement_fallback=authority.settlement_fallback,
-                    billing_identity=authority.billing_identity,
+                    settlement_fallback=authority.record.settlement_fallback,
+                    billing_identity=authority.record.billing_identity,
                     expected_requested_amount=expected_requested_amount,
                 )
                 reservation: BudgetStepReservation | None = None
@@ -5866,7 +5869,7 @@ class RunLimitController:
                     reservation_ttl_seconds=self.reservation_ttl_seconds,
                     binding=binding,
                 )
-                ledger_billing_identity = copy_billing_identity(authority.billing_identity)
+                ledger_billing_identity = copy_billing_identity(authority.record.billing_identity)
                 try:
                     if (
                         allowance is None
@@ -5884,7 +5887,7 @@ class RunLimitController:
                             model_attempt_identity=ledger_model_attempt_identity,
                             environment_name=environment_name,
                             settlement_event_payload=ledger_settlement_event_payload,
-                            settlement_fallback=authority.settlement_fallback,
+                            settlement_fallback=authority.record.settlement_fallback,
                             effective_at=reservation_effective_at,
                         )
                     else:
@@ -5898,7 +5901,7 @@ class RunLimitController:
                             model_attempt_identity=ledger_model_attempt_identity,
                             environment_name=environment_name,
                             settlement_event_payload=ledger_settlement_event_payload,
-                            settlement_fallback=authority.settlement_fallback,
+                            settlement_fallback=authority.record.settlement_fallback,
                             requested_amount=expected_requested_amount,
                             billing_identity=ledger_billing_identity,
                             effective_at=reservation_effective_at,
@@ -5919,8 +5922,8 @@ class RunLimitController:
                     model=model,
                     environment_name=environment_name,
                     settlement_event_payload=expected_settlement_event_payload,
-                    settlement_fallback=authority.settlement_fallback,
-                    billing_identity=authority.billing_identity,
+                    settlement_fallback=authority.record.settlement_fallback,
+                    billing_identity=authority.record.billing_identity,
                     expected_requested_amount=expected_requested_amount,
                 )
                 reservation: BudgetStepReservation | None = None

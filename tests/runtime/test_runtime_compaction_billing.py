@@ -29,7 +29,12 @@ from cayu.context.base import CheckpointCompactionContextPolicy, CompactionReque
 from cayu.environments.base import Environment, EnvironmentSpec
 from cayu.events import EventType
 from cayu.messages import Message
-from cayu.providers.base import ModelProviderError, ModelRequest, ModelStreamEvent
+from cayu.providers.base import (
+    ModelContextOverflowError,
+    ModelProviderError,
+    ModelRequest,
+    ModelStreamEvent,
+)
 from cayu.providers.bedrock import bedrock_billing_identity, completed_bedrock_billing_identity
 from cayu.runtime._model_errors import (
     _BillingIdentityResolutionCancelled,
@@ -39,9 +44,12 @@ from cayu.sessions.records import Session
 from cayu.sessions.requests import RunRequest
 
 
-@pytest.mark.parametrize("with_reservation", [False, True])
+@pytest.mark.parametrize(
+    ("with_reservation", "overflow"), [(False, False), (True, False), (True, True)]
+)
 def test_automatic_compaction_uses_its_bedrock_billing_identity(
     with_reservation: bool,
+    overflow: bool,
 ) -> None:
     requested_identity = bedrock_billing_identity(
         invoked_model="global.anthropic.claude-sonnet-4-6",
@@ -96,6 +104,9 @@ def test_automatic_compaction_uses_its_bedrock_billing_identity(
             )
         ]
     )
+    if overflow:
+        error = ModelContextOverflowError("context too large", provider="fake", status_code=400)
+        runtime_provider.event_batches.insert(0, [ModelStreamEvent.error(str(error), cause=error)])
     pricing = PriceBook(
         prices=(
             ModelPrice.fixed(
@@ -150,17 +161,19 @@ def test_automatic_compaction_uses_its_bedrock_billing_identity(
         budget_ledger=ledger,
     )
     app.register_provider(runtime_provider, default=True)
+    policy = CheckpointCompactionContextPolicy(
+        compactor=ModelCompactor(
+            provider=compactor_provider,
+            model=requested_identity.resource_id,
+            options={"bedrock": {"serviceTier": {"type": "reserved"}}},
+        ),
+        max_user_turns=1,
+        compact_after_messages=2,
+    )
     app.register_agent(
         AgentSpec(name="assistant", model="fake-model"),
-        context_policy=CheckpointCompactionContextPolicy(
-            compactor=ModelCompactor(
-                provider=compactor_provider,
-                model=requested_identity.resource_id,
-                options={"bedrock": {"serviceTier": {"type": "reserved"}}},
-            ),
-            max_user_turns=1,
-            compact_after_messages=2,
-        ),
+        context_policy=None if overflow else policy,
+        context_overflow_policy=policy if overflow else None,
     )
 
     events = asyncio.run(
@@ -178,6 +191,8 @@ def test_automatic_compaction_uses_its_bedrock_billing_identity(
         )
     )
 
+    assert len(runtime_provider.requests) == (2 if overflow else 1)
+    assert len(compactor_provider.requests) == 1
     completed = next(
         event
         for event in events
