@@ -2252,6 +2252,35 @@ rejection evidence still apply. Auxiliary inference retains its existing dedicat
 settlement owner. It permits
 terminalization, not continuation or replay under an incompatible application profile.
 
+Recovery publishes a decided stop under the retained profile when the registered Agent
+no longer matches it, for example after a deploy dropped a tool. This applies only when
+all of these hold:
+
+- the session is `interrupting`, and its interruption decision belongs to this session
+  incarnation, invocation and profile;
+- that decision still closes the invocation's open interaction;
+- it retains no approval, user input, scheduled wake or tool round;
+- it has no active model stage, or one that was prepared and never dispatched;
+- it has no pending provider-operation disposition;
+- the caller is not recovering an external wait or handing off a manual tool recovery;
+- the `execution_environment` and `egress_authority` components still match.
+
+Otherwise the mismatch is refused before any claim, with one profile-rejection event. So
+a stop decided while a model call was in flight, or whose completed answer was not yet
+published, still needs the original profile, and so does a stop that recorded only an
+interruption marker. A stop decided after the turn's interaction had closed, for example
+just before a queued on-idle message was delivered, is refused too. Only the run epoch
+that decided it can publish it, and a recovery claim replaces that epoch. Recovery
+refuses this stop with the original profile as well. `execution_environment` includes
+the Agent's own `execution_requirements` even without an environment: changing
+`required_executables` in the same deploy refuses the stop. `effect_authority` may differ. Dropping a tool
+changes it, and it also covers whether the environment has a vault or credential proxy
+and its runner authority, so a change there does not refuse the stop. The session's
+Agent, provider and environment must still be registered. Removing a deferred resource
+or a pending allocation needs no dropped tool: its factory request then carries the
+Agent's own requirements without the per-tool clauses. A later `resume` still compares
+the profile.
+
 The interrupted status alone does not establish a deploy-safe boundary. A settled
 model call with no pending action exposes `resume`; an unknown external tool effect
 retains `continuation` and a `manual_recovery` action. Cloud can therefore still hold
@@ -3699,7 +3728,8 @@ and inactivity at the atomic publication boundary. They inspect at most 17
 records per evidence collection and decline unfamiliar or excess evidence:
 provider/model/tool operation records, approvals, pending user input, queued or
 deferred interaction input, environment/workspace work, child sessions, attached
-tasks, and live recovery ownership require ordinary exact-profile recovery. An expired
+tasks, and live recovery ownership require ordinary recovery, which refuses a
+changed profile unless the conditions for publishing a decided stop hold. An expired
 incomplete-session recovery claim can be consumed by this same atomic boundary.
 The same transaction publishes the matching interaction and session interruption
 events, their terminal decision receipt, and the standard invocation release
@@ -3708,13 +3738,17 @@ A retry reads the same durable terminal evidence; it does not execute providers,
 tools, environments, or application hooks. Execution continuation still requires
 normal execution-profile admission. Custom stores must implement the optional
 `_terminalize_zero_work_interruption` atomic protocol to support this path; the
-base implementation declines it without mutation.
+base implementation declines it without mutation. Ordinary recovery then publishes the
+stop when those same conditions hold, and otherwise refuses a changed profile.
 
 Recovery plans expose this case as `terminalize_zero_work` with registration
 status `terminalization_only`; they do not report the old profile as validated.
 Default execution selects that action when offered, and a changed proof cannot
 fall back to broader recovery. Plan-owned terminalization also requires the exact
-live store-time recovery claim. Unsupported or ambiguous cases retain their
+live store-time recovery claim. A plan reports a decided stop whose profile does not match as
+`terminalization_only` too, with reason
+`recorded_stop_does_not_require_executable_profile` and no validated fingerprint; its
+action is `automatic_repair`. Unsupported or ambiguous cases retain their
 ordinary registration and recovery blockers.
 
 Registered applications expose recovery as a two-step operator workflow. `CayuApp.plan_recovery(RecoveryPlanRequest(...))` performs bounded, read-only inspection of explicitly selected session ids or statuses. Each immutable plan item binds the public session identity, session incarnation, lifecycle and run epoch, the durable execution-profile fingerprint and current registrations, recovery and task claims, pending approval/input/manual-tool actions, active model-stage and provider-reattachment capability, and any pending interruption cascade. The serialized plan includes only safe identifiers and digests: it never includes prompts, messages, tool arguments or results, credentials, reconnect metadata, checkpoint payloads, or raw exception messages. Use `cayu recovery plan --session SESSION_ID --output plan.json` (or a bounded repeated `--status` selection) to create this artifact through the project's canonical application factory.

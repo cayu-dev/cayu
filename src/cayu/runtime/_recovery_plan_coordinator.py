@@ -710,6 +710,7 @@ class RecoveryPlanCoordinator:
 
         preflight: IncompleteSessionRecoveryResult | None = None
         rebuild_kind: str | None = None
+        unvalidated_stop: list[bool] = []
         if registration_status in {
             RecoveryRegistrationStatus.READY,
             RecoveryRegistrationStatus.MISSING_ENVIRONMENT,
@@ -728,6 +729,7 @@ class RecoveryPlanCoordinator:
                     session=session,
                     inactive_for_seconds=request.selection.inactive_for_seconds,
                     participant_context=request.participant_context,
+                    on_unvalidated_recorded_stop=lambda: unvalidated_stop.append(True),
                 )
             except ModelCompletionManualRecoveryRequired:
                 registration_reason = "model_completion_manual_recovery_required"
@@ -756,6 +758,12 @@ class RecoveryPlanCoordinator:
                 registration_status = RecoveryRegistrationStatus.TERMINALIZATION_ONLY
                 registration_reason = "dispatched_model_has_durable_terminalization_authority"
                 preflight = None
+
+        if unvalidated_stop and registration_status is RecoveryRegistrationStatus.READY:
+            # Recovery publishes the decided stop under the saved profile; the
+            # registered one was compared and does not match.
+            registration_status = RecoveryRegistrationStatus.TERMINALIZATION_ONLY
+            registration_reason = "recorded_stop_does_not_require_executable_profile"
 
         if zero_work is None and registration_status not in {
             RecoveryRegistrationStatus.READY,

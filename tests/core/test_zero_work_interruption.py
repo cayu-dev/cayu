@@ -53,11 +53,11 @@ class _DriftedProvider(_FakeProvider):
         return versioned_test_provider_identity(self, behavior_version="2")
 
 
-def _drifted_app(store):
+def _drifted_app(store, **agent):
     app = CayuApp(session_store=store, enable_logging=False)
     app.register_provider(_DriftedProvider(), default=True)
     app.register_agent(
-        AgentSpec(name="assistant", model="fake-model", system_prompt="changed profile")
+        AgentSpec(name="assistant", model="fake-model", system_prompt="changed profile"), **agent
     )
     return app
 
@@ -307,6 +307,41 @@ def test_pending_evidence_never_uses_profile_independent_terminalization(store, 
 
 
 def test_custom_store_without_atomic_protocol_retains_profile_admission(monkeypatch):
+    from cayu.messages import Message
+    from cayu.sessions.requests import ResumeRequest
+    from cayu.sessions.store import SessionStore
+
+    store = InMemorySessionStore()
+
+    async def exercise():
+        await _orphan(store)
+        monkeypatch.setattr(
+            store,
+            "_terminalize_zero_work_interruption",
+            SessionStore._terminalize_zero_work_interruption.__get__(store),
+        )
+        app = _drifted_app(store)
+        # Ordinary recovery publishes the decided stop, once.
+        result = await app.recover_incomplete_session(
+            IncompleteSessionRecoveryRequest(session_id="zero-work", inactive_for_seconds=None)
+        )
+        assert result.actions == (IncompleteSessionRecoveryAction.FINALIZED_INTERRUPT,)
+        events = await store.load_events("zero-work")
+        assert sum(e.type is EventType.SESSION_INTERRUPTED for e in events) == 1
+        # Continuing the session still needs the profile it ran under.
+        with pytest.raises(Exception, match="[Pp]rofile"):
+            async for _ in app.resume(
+                ResumeRequest(session_id="zero-work", messages=[Message.text("user", "continue")])
+            ):
+                pass
+        current = await store.load("zero-work")
+        assert current is not None and current.status is SessionStatus.INTERRUPTED
+
+    _run(store, exercise)
+
+
+def test_custom_store_without_atomic_protocol_refuses_a_changed_environment(monkeypatch):
+    from cayu.environments import ExecutionRequirements
     from cayu.sessions.store import SessionStore
 
     store = InMemorySessionStore()
@@ -314,18 +349,27 @@ def test_custom_store_without_atomic_protocol_retains_profile_admission(monkeypa
     async def exercise():
         await _orphan(store)
         before = await store.load_checkpoint("zero-work")
+        session = await store.load("zero-work")
         monkeypatch.setattr(
             store,
             "_terminalize_zero_work_interruption",
             SessionStore._terminalize_zero_work_interruption.__get__(store),
         )
+        app = _drifted_app(
+            store,
+            execution_requirements=ExecutionRequirements.trusted(required_executables=("git",)),
+        )
         with pytest.raises(Exception, match="[Pp]rofile"):
-            await _drifted_app(store).recover_incomplete_session(
+            await app.recover_incomplete_session(
                 IncompleteSessionRecoveryRequest(session_id="zero-work", inactive_for_seconds=None)
             )
         assert await store.load_checkpoint("zero-work") == before
         current = await store.load("zero-work")
-        assert current is not None and current.status is SessionStatus.INTERRUPTING
+        assert current is not None
+        assert (current.status, current.run_epoch) == (
+            SessionStatus.INTERRUPTING,
+            session.run_epoch,
+        )
 
     _run(store, exercise)
 

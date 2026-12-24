@@ -247,7 +247,10 @@ from cayu.runtime._retained_environment_end import (
 )
 from cayu.runtime._session_control import SessionControl
 from cayu.runtime._shared_environment_allocations import SharedEnvironmentAllocations
-from cayu.runtime._tool_execution_requirements import effective_execution_requirements
+from cayu.runtime._tool_execution_requirements import (
+    cleanup_execution_requirements,
+    effective_execution_requirements,
+)
 from cayu.runtime._workspace_observation_keyring import (
     require_materialized_workspace_observation_keyring,
 )
@@ -2049,7 +2052,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             causal_budget_id=session.causal_budget_id,
             labels=session.labels,
             metadata=session_user_metadata(session.metadata),
-            execution_requirements=effective_execution_requirements(session, registered_agent),
+            execution_requirements=cleanup_execution_requirements(session, registered_agent),
             execution_profile_fingerprint=execution_profile.fingerprint,
             interaction_id=invocation_context.binding.interaction_id,
         )
@@ -2125,7 +2128,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             environment_name=name,
             operation=EnvironmentFactoryOperation.RECONNECT,
             reconnect_metadata=reconnect,
-            execution_requirements=effective_execution_requirements(session, registered_agent),
+            execution_requirements=cleanup_execution_requirements(session, registered_agent),
         )
         try:
             await self._leftover_teardown.await_settled((session.id, name))

@@ -360,6 +360,13 @@ Notes:
   The request also carries the agent's copied `execution_requirements`; those
   requirements come from application-controlled agent registration, not from a
   per-run request. Factories should key per-session resources off `session_id`.
+  They normally also include a clause for each requirement declared by a tool the
+  session may use. When Cayu can't build those clauses, `reap_allocation` and
+  `release_deferred_materialization` receive only the agent's own requirements.
+  That happens when a tool the session used is no longer registered, or when tool
+  declarations conflict with the agent's requirements or exceed the clause bound.
+  The clauses of tools that are still registered are then left out too. A factory
+  must not need per-tool clauses to find or remove what it allocated.
 - `EnvironmentFactoryResult.reconnect_metadata` is checkpointed automatically.
   It must be versioned, JSON-safe, non-secret identity only. A fresh factory must
   either attach the exact resource named by that metadata or return a typed

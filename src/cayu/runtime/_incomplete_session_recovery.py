@@ -272,9 +272,10 @@ from cayu.sessions._invocation_terminal_decision import (
     InvocationTerminalOutcome,
     invocation_terminal_decision_from_checkpoint,
     invocation_terminal_decision_matches_active_profile,
+    invocation_terminal_decision_matches_recovery_profile,
     settled_invocation_terminal_decision_from_checkpoint,
 )
-from cayu.sessions._model_stage import ModelCompletionStage
+from cayu.sessions._model_stage import ActiveModelCompletionStage, ModelCompletionStage
 from cayu.sessions._paired_writes import OUTCOME_SESSION_STATUS, owed_decision_of_status
 from cayu.sessions._run_identity import session_task_id
 from cayu.sessions._runtime_publication import RuntimePublicationReceipt
@@ -562,6 +563,45 @@ def _require_undecided_orphan(
             "environment and provider registered."
         )
     return checkpoint
+
+
+_RECORDED_STOP_ENVIRONMENT_CLASSES = frozenset(
+    {
+        ExecutionProfileComponentClass.EXECUTION_ENVIRONMENT,
+        ExecutionProfileComponentClass.EGRESS_AUTHORITY,
+    }
+)
+
+
+def _records_stop_of_invocation(
+    session: Session,
+    checkpoint: dict[str, Any] | None,
+    active_profile: ActiveInvocationExecutionProfile | None,
+) -> bool:
+    """Whether an interrupting session holds its own invocation's decided stop.
+
+    The stop must still close that invocation's open interaction, which ordinary
+    recovery requires too. Once the interaction has closed, only the run epoch that
+    decided the stop can publish it, and the recovery claim replaces that epoch.
+    """
+
+    decision = invocation_terminal_decision_from_checkpoint(checkpoint)
+    return (
+        session.status is SessionStatus.INTERRUPTING
+        and active_profile is not None
+        and decision is not None
+        and decision.outcome is InvocationTerminalOutcome.INTERRUPTED
+        and decision.interaction_event_id is not None
+        and decision.interaction_id == active_profile.interaction_id
+        and invocation_terminal_decision_matches_recovery_profile(
+            decision,
+            session_id=session.id,
+            session_instance_id=session.instance_id,
+            current_run_epoch=session.run_epoch,
+            interaction_id=active_profile.interaction_id,
+            execution_profile_fingerprint=active_profile.profile.fingerprint,
+        )
+    )
 
 
 def _retain_abandoned_unreplayable_tool_round(
@@ -1416,6 +1456,7 @@ class IncompleteSessionRecovery:
         session: Session,
         inactive_for_seconds: int | None,
         participant_context: CollaborationAccessContext | None = None,
+        on_unvalidated_recorded_stop: Callable[[], None] | None = None,
     ) -> IncompleteSessionRecoveryResult | None:
         """Validate one recovery path without acquiring claims or mutating state.
 
@@ -1427,6 +1468,8 @@ class IncompleteSessionRecovery:
         incompatibilities are reported before an operator plan can authorize a
         write. Historical accounting defers this sentinel until continuation
         preflight; profile rejection diagnostics are not published by planning.
+        ``on_unvalidated_recorded_stop`` reports that recovery would publish a
+        decided stop although the registered profile no longer matches.
         """
 
         if type(session) is not Session:
@@ -1446,6 +1489,7 @@ class IncompleteSessionRecovery:
                 # Planning never calls a rebuilder or creates anything.
                 read_only_environment=True,
                 participant_context=participant_context,
+                on_unvalidated_recorded_stop=on_unvalidated_recorded_stop,
             )
         except _RecoveryPreflightMutationRequired:
             return None
@@ -1681,6 +1725,7 @@ class IncompleteSessionRecovery:
         recover_abandoned_model: AbandonedModelRecoveryHook | None = None,
         abandon_unknown_tool_effects: bool = False,
         read_only_environment: bool = False,
+        on_unvalidated_recorded_stop: Callable[[], None] | None = None,
     ) -> IncompleteSessionRecoveryResult:
         from cayu.runtime._abandoned_session_recovery import require_abandoned_execution_matches
 
@@ -1771,6 +1816,7 @@ class IncompleteSessionRecovery:
                 provider_disposition_after_admission=provider_disposition_after_admission,
                 participant_context=participant_context,
                 interrupt_for_manual_tool_recovery=interrupt_for_manual_tool_recovery,
+                on_unvalidated_recorded_stop=on_unvalidated_recorded_stop,
             )
 
         # All recovery entrances retain the same environment scope and admission
@@ -1883,6 +1929,19 @@ class IncompleteSessionRecovery:
             is not None
         )
 
+    async def _model_call_was_sent(
+        self, session: Session, active: ActiveModelCompletionStage | None
+    ) -> bool:
+        """Whether the active model stage is more than an undispatched preparation."""
+
+        return active is not None and (
+            active.stage.state != "in_flight"
+            or await self._session_store.load_model_completion_stage_dispatch(
+                session.id, active.stage.stage_id
+            )
+            is not None
+        )
+
     async def _recover_incomplete_session_owned(
         self,
         *,
@@ -1906,6 +1965,7 @@ class IncompleteSessionRecovery:
         execution_to_wait: _ExternalExecutionToWait | None = None,
         recover_abandoned_model: AbandonedModelRecoveryHook | None = None,
         abandon_unknown_tool_effects: bool = False,
+        on_unvalidated_recorded_stop: Callable[[], None] | None = None,
     ) -> IncompleteSessionRecoveryResult:
 
         external_recovery_record = None
@@ -2709,10 +2769,23 @@ class IncompleteSessionRecovery:
                     and is_takeover_of(session)
                     and await invocation_runtime_changed(self._session_store, session)
                 )
+                # Publishing a decided stop runs no model or tool of this session. Work
+                # that recovery settles first does need the exact profile: a retained
+                # round or gate, a model call that was sent or has an unpromoted answer,
+                # a provider disposition, or an external wait that may continue the turn.
+                publishes_recorded_stop = (
+                    execution_to_wait is None
+                    and not interrupt_for_manual_tool_recovery
+                    and not any(retained_work)
+                    and pending_provider_disposition is None
+                    and _records_stop_of_invocation(session, checkpoint, active_invocation_profile)
+                    and not await self._model_call_was_sent(session, active_model_completion)
+                )
                 try:
                     execution_profile_snapshot = await validate_continuation(
                         record_rejection=(
                             record_profile_rejection
+                            and not publishes_recorded_stop
                             and not upgrade_takeover
                             and closed_approval is None
                         )
@@ -2739,16 +2812,27 @@ class IncompleteSessionRecovery:
                         session.status is SessionStatus.FAILED
                         and abandoned_session_from_checkpoint(checkpoint) is not None
                     )
+                    # Publishing the stop still finalizes the saved environment binding,
+                    # so a changed environment refuses as before.
+                    finalizes_recorded_stop = (
+                        publishes_recorded_stop
+                        and _RECORDED_STOP_ENVIRONMENT_CLASSES.isdisjoint(
+                            mismatch.changed_component_classes
+                        )
+                    )
                     if (
                         not settles_closed_approval
                         and not finalizes_abandonment
+                        and not finalizes_recorded_stop
                         and (
                             not upgrade_takeover
                             or tuple(mismatch.changed_component_classes)
                             != (ExecutionProfileComponentClass.RUNTIME,)
                         )
                     ):
-                        if upgrade_takeover and record_profile_rejection:
+                        if (
+                            upgrade_takeover or publishes_recorded_stop
+                        ) and record_profile_rejection:
                             await validate_continuation(record_rejection=True)
                         raise
                     if settles_closed_approval:
@@ -2769,13 +2853,15 @@ class IncompleteSessionRecovery:
                     else:
                         # Only Cayu's runtime changed, and a takeover's recovery closes the
                         # lost invocation without dispatching a provider or a tool (replay is
-                        # never elected across builds); or the session is abandoned. Keep the
-                        # invocation's frozen identity, as pending completion finalization
-                        # does, so its evidence stays bound to the profile that started it;
-                        # the next turn adopts the new runtime.
+                        # never elected across builds); or the session is abandoned or holds
+                        # its decided stop. Keep the invocation's frozen identity, as pending
+                        # completion finalization does, so its evidence stays bound to the
+                        # profile that started it; the next turn adopts the new runtime.
                         if active_invocation_profile is None:
                             raise
                         execution_profile_snapshot = active_invocation_profile
+                        if finalizes_recorded_stop and on_unvalidated_recorded_stop is not None:
+                            on_unvalidated_recorded_stop()
                 except RuntimeError:
                     current = await self._session_store.load(session.id)
                     if current is None or (

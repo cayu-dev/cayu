@@ -10,7 +10,12 @@ from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.environments.admission import ExecutionRequirements, ExecutionToolRequirement
 from cayu.environments.factory import EnvironmentFactoryRequest
-from cayu.runtime._tool_execution_requirements import effective_execution_requirements
+from cayu.runtime import _tool_execution_requirements as requirements_module
+from cayu.runtime._tool_execution_requirements import (
+    ToolRequirementsUnavailable,
+    cleanup_execution_requirements,
+    effective_execution_requirements,
+)
 from cayu.tools.base import (
     Tool,
     ToolEffect,
@@ -145,6 +150,61 @@ def test_effective_requirements_admit_every_requirement_of_a_large_tool_set() ->
 
     assert len(requirements.tool_requirements) == 100
     assert requirements.executable_names() == ("rg",)
+
+
+@pytest.mark.parametrize("reason", [None, "unregistered", "conflict", "bound"])
+def test_cleanup_keeps_the_agents_own_requirements_when_tool_clauses_are_unavailable(
+    monkeypatch, reason
+) -> None:
+    owned = ExecutionToolRequirement(
+        tool_name="search_0",
+        requirement=ToolExecutionRequirement(
+            name="workspace_search",
+            alternatives=(ToolExecutableRequirement(executable="grep"),),
+        ),
+    )
+    base = ExecutionRequirements.trusted(
+        required_executables=("git",),
+        tool_requirements=(owned,) if reason == "conflict" else (),
+    )
+    app = CayuApp(enable_logging=False)
+    app.register_agent(
+        AgentSpec(name="agent", model="fake"),
+        tools=[
+            _RequirementTool(
+                ToolSpec(
+                    name=f"search_{index}",
+                    effect=ToolEffect.NONE,
+                    execution_requirements=(_search_requirement(),),
+                )
+            )
+            for index in range(2)
+        ],
+        execution_requirements=base,
+    )
+    registered = app._agents["agent"]
+    names = [*registered.tools, *(["dropped"] if reason == "unregistered" else [])]
+    session = SimpleNamespace(
+        metadata=session_metadata_with_tool_capability_ceiling(
+            {}, ToolCapabilityCeiling(tool_names=tuple(sorted(names)))
+        )
+    )
+    if reason == "bound":
+        monkeypatch.setattr(requirements_module, "EXECUTION_TOOL_REQUIREMENTS_MAX_CLAUSES", 1)
+
+    if reason is None:
+        cleanup = cleanup_execution_requirements(session, registered)
+        assert cleanup == effective_execution_requirements(session, registered)
+        assert len(cleanup.tool_requirements) == 2
+        return
+    message = {
+        "unregistered": "unavailable registration",
+        "conflict": "conflicts with a caller-owned requirement",
+        "bound": "exceeds the execution requirement bound",
+    }[reason]
+    with pytest.raises(ToolRequirementsUnavailable, match=message):
+        effective_execution_requirements(session, registered)
+    assert cleanup_execution_requirements(session, registered) == base
 
 
 def test_duplicate_alternatives_and_requirement_names_are_rejected() -> None:
