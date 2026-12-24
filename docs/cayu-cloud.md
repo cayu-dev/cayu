@@ -87,6 +87,7 @@ top-level commands are:
   on or off;
 - `cases set-sealed-allowance|withdraw-sealed-allowance` to manage the sealed submission floor;
 - `cases allowance|set-portable-allowance|withdraw-portable-allowance` to check submission limits and manage portable approval;
+- `cases mission-policy|set-mission-policy|withdraw-mission-policy` to manage private trials;
 - `cases write` and `cases writes list|show` to have Compass
   [write an Agent's cases](#writing-an-agents-cases-with-compass), `cases retry-writers` to
   [run its case writers again](#retrying-case-writers), and
@@ -1804,6 +1805,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `eval run|baseline`, `eval runs cancel`,
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`,
 `cases set-sealed-allowance|withdraw-sealed-allowance`,
+`cases set-mission-policy|withdraw-mission-policy`,
 `reach grant|end|rotate`, `cases enable|disable|write|retry-writers|confirm|discard|set-portable-allowance|withdraw-portable-allowance`,
 `gateway keys create|rotate|restrict|revoke`,
 `gateway models use|reset|set`, `gateway providers add|replace|sign-in|remove|on|off`,
@@ -4231,6 +4233,20 @@ cayu cloud cases withdraw-portable-allowance --application example-agent
 Changes ask first. Pass `--yes` to skip the prompt. Setting the portable total
 also requires `--accept-full-development-roster` when using `--yes`. If the answer
 is lost, check the allowance before deciding whether to change it again.
+
+On a Cloud with self-service confirmed-case missions enabled, an Organization admin
+can approve a target, Gateway model and USD cap per observation. Read the current
+version and install maximum first. Use the version you read in place of 3 below.
+Both policy changes require `--yes`. Check the version again before withdrawing.
+
+```console
+cayu cloud cases mission-policy --application example-agent
+cayu cloud cases set-mission-policy --application example-agent --eval-target evals:run --model example --cap-usd 0.05 --version 3 --yes
+cayu cloud cases withdraw-mission-policy --application example-agent --version 4 --yes
+```
+
+Saving the policy runs no evaluation and changes neither allowance.
+Portable approval still requires the roster disclosure.
 
 `enable` has Cayu Cloud enroll the Agent's current Release at the case service and bind the
 Agent to it, and, where the Organization's Compass watches the Agent, grant Compass the right to

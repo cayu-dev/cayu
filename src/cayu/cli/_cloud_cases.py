@@ -30,9 +30,11 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import re
 import shlex
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -68,6 +70,7 @@ ALLOWANCE_WRITES = (
     "set-sealed-allowance",
     "withdraw-sealed-allowance",
 )
+POLICY_WRITES = ("set-mission-policy", "withdraw-mission-policy")
 _DISCLOSURE = (
     "The evaluator for this Agent is shown the full development roster. "
     "It may be able to tell which groups are held out. Each admission spends one submission "
@@ -82,7 +85,16 @@ _SEALED_WITHDRAW = "Returns this agent to its derived sealed submission allowanc
 _NO_REFUNDS = "Submissions already used are never refunded."
 #: The `cases` commands that change the Agent's: turning case review on or off, starting
 #: Compass's case writers or marking them to run again, and deciding a proposed case.
-CHANGES = (*WRITES, *ALLOWANCE_WRITES, "write", "retry-writers", "edit", "confirm", "discard")
+CHANGES = (
+    *WRITES,
+    *ALLOWANCE_WRITES,
+    *POLICY_WRITES,
+    "write",
+    "retry-writers",
+    "edit",
+    "confirm",
+    "discard",
+)
 #: The `cases` commands that keep requests on this computer, as the person signed in
 #: (`_cloud_case_state`).
 KEEPING = ("write", "writes", "list", "show", "edit", "confirm", "discard")
@@ -182,6 +194,35 @@ def add_cases_parser(
     add_output_argument(disable, render_cases)
     for name, help_text in (
         (
+            "mission-policy",
+            "Show the approved target, model and per-observation cap for confirmed cases.",
+        ),
+        (
+            "set-mission-policy",
+            "Approve private trials as an Organization admin. Both submission allowances are separate.",
+        ),
+        ("withdraw-mission-policy", "Stop authorizing private trials for this Agent."),
+    ):
+        command = actions.add_parser(name, help=help_text, description=help_text)
+        command.add_argument("--application", required=True, help=APPLICATION_HELP)
+        if name == "set-mission-policy":
+            command.add_argument("--eval-target", required=True)
+            command.add_argument(
+                "--model", required=True, help="Gateway model used for evaluations."
+            )
+            command.add_argument(
+                "--cap-usd",
+                required=True,
+                help="Maximum cost per observation in USD. Each mission reserves two observations.",
+            )
+        if name in POLICY_WRITES:
+            command.add_argument(
+                "--version", type=int, required=True, help="Version shown by mission-policy."
+            )
+            command.add_argument("--yes", action="store_true", help="Confirm the policy change.")
+        add_output_argument(command, _render_policy)
+    for name, help_text in (
+        (
             "set-sealed-allowance",
             "Raise the sealed allowance as a signed-in Organization admin. "
             + _SEALED_RAISE
@@ -277,6 +318,8 @@ def cases_command(
             recovery_arguments=recovery_arguments,
         )
     path = f"/v1/applications/{quote(application_id, safe='')}/case-review"
+    if action in ("mission-policy", *POLICY_WRITES):
+        return _policy(arguments, client, application_id, path, recovery_arguments)
     if action in ("allowance", *ALLOWANCE_WRITES):
         return _allowance(arguments, client, application_id, path, recovery_arguments)
     if action == "disable" and not arguments.yes and not _confirmed(application_id):
@@ -310,6 +353,88 @@ def cases_command(
             else None
         ),
     }
+
+
+def _policy(arguments, client, agent, path, recovery):
+    action = arguments.cases_command
+    payload = None
+    if action in POLICY_WRITES:
+        if not arguments.yes:
+            raise _command_error(
+                "confirmation_required", "Pass --yes to confirm this change. Nothing changed."
+            )
+        policy = None
+        if action == "set-mission-policy":
+            try:
+                if not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,9})?", arguments.cap_usd):
+                    raise ValueError()
+                whole, _, fraction = arguments.cap_usd.partition(".")
+                nano = int(whole + fraction.ljust(9, "0"))
+                if not 0 < nano <= 2**63 - 1:  # Gateway spend is signed BIGINT nano-USD.
+                    raise ValueError()
+            except ValueError:
+                raise _command_error(
+                    "invalid_cap", "Use a positive USD amount with at most nine decimal places."
+                ) from None
+            policy = dict(
+                eval_target=arguments.eval_target, model=arguments.model, cap_nano_usd=nano
+            )
+        payload = dict(policy=policy, version=arguments.version)
+    try:
+        result = client.request(
+            "PUT" if payload else "GET", path + "/mission-policy", payload=payload
+        )
+        current = result.get("policy")
+        if (
+            "policy" not in result
+            or type(result.get("version")) is not int
+            or type(result.get("maximum_nano_usd")) is not int
+            or (
+                current is not None
+                and (
+                    not isinstance(current, dict)
+                    or not isinstance(current.get("eval_target"), str)
+                    or not isinstance(current.get("model"), str)
+                    or type(current.get("cap_nano_usd")) is not int
+                )
+            )
+            or (payload and current != payload["policy"])
+        ):
+            raise CloudApiError("api_response_invalid", "Cloud returned an invalid mission policy.")
+    except CloudApiError as exc:
+        if not exc.structured and _route_missing(exc):
+            raise _reworded(exc, "This Cloud does not support mission policies.") from None
+        if (
+            payload
+            and not exc.structured
+            and (
+                _answer_lost(exc)
+                or (exc.status_code or 0) >= 500
+                or exc.category == "api_response_invalid"
+            )
+        ):
+            read = _command("mission-policy", agent, recovery)
+            raise _reworded(
+                exc, f"The change may have gone through. Check {read} before changing it again."
+            ) from None
+        raise
+    return dict(
+        operation=f"cases.{action}",
+        result=result,
+        _text_only={"allowance": _command("allowance", agent, recovery)},
+    )
+
+
+def _render_policy(output):
+    result = output["result"]
+    policy = result["policy"]
+    maximum = Decimal(result["maximum_nano_usd"]) / 1_000_000_000
+    detail = "Private trials are off."
+    if policy:
+        cap = Decimal(policy["cap_nano_usd"]) / 1_000_000_000
+        detail = f"{_cell(policy['eval_target'])} with {_cell(policy['model'])}, up to ${cap:f} per observation. Check both submission limits with {output['_text_only']['allowance']}."
+    detail += " Changes apply to future missions only. Running missions keep their original cap."
+    return f"{detail} Install maximum ${maximum:f}. Version {result['version']}."
 
 
 def _allowance(

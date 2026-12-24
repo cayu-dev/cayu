@@ -837,3 +837,73 @@ def test_sealed_changes_explain_access_and_uncertain_results_without_retry(cloud
     code, out, err = _text(args, capsys)
     assert code == 2 and "cases allowance" in err and "Admin floor" not in out
     assert fake.changes() == [("PUT", path)] * 3
+
+
+def test_policy_is_versioned_and_never_raises_allowances(cloud, capsys):
+    path = _ROUTE + "/mission-policy"
+    policy = dict(model="example", eval_target="evals:run", cap_nano_usd=123000001)
+    fake = cloud(
+        {
+            ("PUT", path): httpx.Response(
+                200, json=dict(version=4, maximum_nano_usd=500000000, policy=policy)
+            )
+        }
+    )
+    args = [
+        "set-mission-policy",
+        "--application",
+        "Example agent",
+        "--model",
+        "example",
+        "--eval-target",
+        "evals:run",
+        "--version",
+        "3",
+        "--cap-usd",
+        "0.123000001",
+    ]
+    assert _json(args, capsys)[0] == 2
+    for amount in ("0.0000000001", "0", "-1", "NaN"):
+        assert _json([*args[:-1], amount, "--yes"], capsys)[0] == 2
+    assert not fake.changes()
+    code, out, err = _text([*args, "--yes"], capsys)
+    assert code == 0, err
+    assert "0.123000001" in out and "Version 4" in out
+    assert "cases allowance --application example-agent" in out and "future missions" in out
+    assert fake.changes() == [("PUT", path)]
+    assert json.loads(fake.requests[-1].content) == dict(version=3, policy=policy)
+
+
+def test_policy_withdrawal_is_explicit_and_old_cloud_is_clear(cloud, capsys):
+    path = _ROUTE + "/mission-policy"
+    fake = cloud(
+        {
+            ("PUT", path): httpx.Response(
+                200, json=dict(version=5, maximum_nano_usd=500000000, policy=None)
+            )
+        }
+    )
+    agent = ["--application", "Example agent"]
+    code, _, err = _text(["mission-policy", *agent], capsys)
+    assert code and "does not support" in err
+    code, out, err = _text(["withdraw-mission-policy", *agent, "--version", "4", "--yes"], capsys)
+    assert code == 0, err
+    assert "off" in out and json.loads(fake.requests[-1].content) == dict(version=4, policy=None)
+
+
+@pytest.mark.parametrize(
+    "status,reason", [(503, "organization_directory_unavailable"), (404, "new_policy_refusal")]
+)
+def test_policy_preserves_structured_refusals(cloud, capsys, status, reason):
+    cloud(
+        {
+            ("PUT", _ROUTE + "/mission-policy"): httpx.Response(
+                status, json={"detail": {"code": reason, "message": "Refused."}}
+            )
+        }
+    )
+    code, _, err = _text(
+        ["withdraw-mission-policy", "--application", "example-agent", "--version", "2", "--yes"],
+        capsys,
+    )
+    assert code and "may have gone through" not in err and "does not support" not in err
