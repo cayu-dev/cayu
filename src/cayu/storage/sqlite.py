@@ -5474,9 +5474,9 @@ class SQLiteSessionStore(
         return await self._run_read(statement)
 
     async def _load_historical_interaction_settlement_record(
-        self, session_id: str, event_id: str
+        self, session_id: str, event_id: str, *, terminal: bool = False
     ) -> dict[str, Any] | None:
-        key = _interaction_transition_storage_key(event_id)
+        key = self._historical_settlement_key(event_id, terminal=terminal)
 
         def statement(connection: sqlite3.Connection) -> dict[str, Any] | None:
             row = connection.execute(

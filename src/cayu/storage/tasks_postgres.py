@@ -5477,9 +5477,11 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                 *clauses,
             ]
         )
-        # Claiming is always FIFO by creation time, independent of the query's
-        # display ordering, so the oldest pending task is dispatched first.
-        order_sql = pg_support.task_order_sql(TaskOrder.CREATED_AT_ASC)
+        order_sql = (
+            "COALESCE(available_at, created_at) ASC, created_at ASC"
+            if query._claim_by_readiness
+            else pg_support.task_order_sql(TaskOrder.CREATED_AT_ASC)
+        )
         expiration_scope = (
             "status = %s AND session_id IS NULL AND retry_series IS NOT NULL "
             "AND retry_series->>'disposition' = %s "

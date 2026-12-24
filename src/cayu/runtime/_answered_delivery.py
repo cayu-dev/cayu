@@ -6,6 +6,7 @@ import re
 from collections import deque
 from typing import TYPE_CHECKING, Any
 
+from cayu.approvals.actors import expiry_resolution_actor, resolution_actor_payload
 from cayu.approvals.tools import (
     PendingToolApprovalEventView,
     PendingToolCallApprovalEventView,
@@ -68,7 +69,6 @@ if TYPE_CHECKING:
     from cayu.sessions.store import SessionStore
 
 _UNCERTAIN = {
-    E.TOOL_CALL_APPROVAL_EXPIRED,
     E.TOOL_EFFECT_OUTCOME_UNKNOWN,
     E.TOOL_EFFECT_RECONCILIATION_STARTED,
     E.TOOL_EFFECT_RECONCILIATION_OBSERVED,
@@ -81,6 +81,7 @@ _STATUSES: dict[str, str] = {
     E.INTERACTION_PAUSED: "paused",
     E.INTERACTION_RESUMED: "active",
     E.INTERACTION_COMPLETED: "completed",
+    E.INTERACTION_FAILED: "failed",
 }
 _ACTION_IDS = {"approval_id", "input_id", "wake_id"}
 _MARKERS = {"manual_recovery", "manual_recovery_required", "recovered", "recovery_claim_id"}
@@ -175,6 +176,7 @@ async def _history(
             E.TOOL_EXPOSURE_RECORDED,
             E.TOOL_CALL_STARTED,
             E.TOOL_CALL_APPROVAL_REQUESTED,
+            E.TOOL_CALL_APPROVAL_EXPIRED,
             E.TOOL_CALL_APPROVED,
         ),
     )
@@ -480,6 +482,8 @@ async def _outcomes(
     events: list[Event],
     approval: PendingToolApprovalEventView | None = None,
     input_plan: tuple[Event, dict[str, Any]] | None = None,
+    *,
+    expired: bool = False,
 ) -> list[str]:
     intent = close.intent
     calls = intent["tool_call_ids"]
@@ -545,6 +549,7 @@ async def _outcomes(
         _require(approval.tool_call_id in gated if approval is not None else not gated)
     histories: dict[str, list[Event]] = {call: [] for call in calls}
     for event in events:
+        _require(event.type != E.TOOL_CALL_APPROVAL_EXPIRED)
         histories[event.payload["tool_call_id"]].append(event)
     if close.kind == "tool-round":
         # Ordinary publications reference calls in plan order, even for concurrent starts.
@@ -575,7 +580,7 @@ async def _outcomes(
             if terminal.type == E.TOOL_CALL_APPROVAL_DENIED:
                 _require(
                     terminal.payload["approval_required"] is (call in gated)
-                    and terminal.payload["expired"] is False
+                    and terminal.payload["expired"] is expired
                 )
         else:
             _require(terminal.type != E.TOOL_CALL_APPROVAL_DENIED)
@@ -583,6 +588,8 @@ async def _outcomes(
         effect = await effects.resolve_call(
             session, tool_round_id=intent["tool_round_id"], tool_call_id=call
         )
+        if expired:
+            _require(not history and effect is None)
         if call in coded:
             _require(not history and effect is None)
             _check_planned_denial(terminal, coded[call])
@@ -772,6 +779,7 @@ async def _action(
     _require(end[key] == action and opened.transcript_end_cursor == closed.transcript_start_cursor)
     view = None
     input_plan = None
+    expired = False
     if approval:
         view = PendingToolApprovalEventView.from_event(second)
         for item in second.payload["approval"]["tool_calls"]:
@@ -784,11 +792,35 @@ async def _action(
             == "pending_tool_approval"
             and start["approval_digest"] == end["approval_digest"]
             and start["tool_call_ids"] == end["tool_call_ids"]
-            and end["requested_decision"] == end["decision"] == data["decision"]
+            and end["decision"] == data["decision"]
             and data["decision"] in {"approve", "deny"}
-            and data["expired"] is False
             and cleared.payload["cleared"] is True
         )
+        expired = data["expired"]
+        if expired is True:
+            # The close references the denials. The preceding notice records the original request.
+            notice = outcomes.pop(0)
+            pending_tool_call_for_approval_event(event=notice, approval=view)
+            actor = resolution_actor_payload(expiry_resolution_actor())
+            _require(
+                notice.type == E.TOOL_CALL_APPROVAL_EXPIRED
+                and call.items() <= notice.payload.items()
+                and notice.payload[key] == action
+                and notice.payload["execution_profile_fingerprint"] == fingerprint
+                and view.expires_at is not None
+                and notice.payload["expires_at"] == view.expires_at.isoformat()
+                and notice.payload["requested_decision"] == end["requested_decision"]
+                and end["requested_decision"] in {"approve", "deny"}
+                and end["decision"] == "deny"
+                and notice.payload["resolved_by"] == data["resolved_by"] == actor
+                and all(
+                    event.payload["resolved_by"] == actor
+                    for event in outcomes
+                    if event.type == E.TOOL_CALL_APPROVAL_DENIED
+                )
+            )
+        else:
+            _require(expired is False and end["requested_decision"] == end["decision"])
         for field in ("approval_digest", "resolution_request_digest"):
             _require(re.fullmatch("[a-f0-9]{64}", end[field]) is not None)
     else:
@@ -835,7 +867,7 @@ async def _action(
         proof.record_digest,
         opened.publication_digest,
         *(r.publication_digest for r in handover),
-        *await _outcomes(store, session, closed, outcomes, view, input_plan),
+        *await _outcomes(store, session, closed, outcomes, view, input_plan, expired=expired),
     ]
 
 
@@ -876,7 +908,7 @@ async def _answered_chain(
     checkpoint: dict[str, Any] | None,
     original: Profile,
     endpoint: Profile,
-    completion: Event,
+    terminal: Event,
 ) -> tuple[tuple[str, ...], list[str]]:
     """Every hop must release an interrupted epoch, then rebind two epochs later."""
     chain = _answered_lineage(session, checkpoint, original, endpoint)
@@ -886,7 +918,7 @@ async def _answered_chain(
     events = await _history(store, chain[0].result_session, original, commitments)
     started = events.popleft()
     _require(
-        started.type == E.INTERACTION_STARTED and completion.payload["start_event_id"] == started.id
+        started.type == E.INTERACTION_STARTED and terminal.payload["start_event_id"] == started.id
     )
     if chain[0].kind == Command.ADMIT:
         admission = events.popleft()
@@ -907,5 +939,5 @@ async def _answered_chain(
         commitments.extend(await _ordinary_rounds(app, session, entry.active_profile, events))
         commitments.extend(await _action(app, session, entry.active_profile, events, started.id))
     commitments.extend(await _ordinary_rounds(app, session, endpoint, events))
-    _require(list(events) == [completion])
+    _require(list(events) == [terminal])
     return tuple(r.record_sha256 for r in chain), commitments

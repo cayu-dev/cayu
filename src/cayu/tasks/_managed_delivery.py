@@ -8,7 +8,7 @@ completion proof counts as completed.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, astuple, dataclass
 from enum import StrEnum
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, cast
@@ -25,7 +25,7 @@ from cayu.resource_access import (
     current_execution_labels,
     effective_bounds,
 )
-from cayu.runtime._delivery_outcome import _CompletedDeliveryProof
+from cayu.runtime._delivery_outcome import _CompletedDeliveryProof, _FailedDeliveryProof
 from cayu.runtime._first_delivery import (
     _deliver_first_text_run,
     _FirstDeliveryConflict,
@@ -66,6 +66,7 @@ from cayu.tasks.store import TaskStore
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.collaboration.access import CollaborationAccessContext
+    from cayu.standing_deployment import _StandingApproval
 
 _INPUT_SCHEMA = "cayu.managed-text-delivery.v1"
 _STEP_KEY_SCHEMA = "cayu.managed-text-delivery-step.v1"
@@ -96,6 +97,7 @@ class _ManagedDeliveryKind(StrEnum):
 
 class _ManagedDeliveryStatus(StrEnum):
     COMPLETED = "completed"
+    FAILED = "failed"
     ADMITTED = "admitted"
     SUPERSEDED = "superseded"
     UNKNOWN = "unknown"
@@ -129,10 +131,12 @@ class _ManagedDeliveryOutcome:
     admitted_run_epoch: int | None = None
     interaction_id: str | None = None
     completion: _CompletedDeliveryProof | None = None
+    failure: _FailedDeliveryProof | None = None
     step_claim: TaskStepClaim | None = None
 
     def to_result_dict(self) -> dict[str, Any]:
         proof = self.completion
+        terminal = proof or self.failure
         return {
             "status": self.status.value,
             "kind": self.kind.value,
@@ -143,7 +147,7 @@ class _ManagedDeliveryOutcome:
             "interaction_id": self.interaction_id,
             "completed_turn_proved": proof is not None,
             "completion_event_id": None if proof is None else proof.completion_event_id,
-            "released_run_epoch": None if proof is None else proof.released_run_epoch,
+            "released_run_epoch": None if terminal is None else terminal.released_run_epoch,
         }
 
 
@@ -416,7 +420,22 @@ class _TaskStepDeliveryOwner:
         app: CayuApp,
         task_store: TaskStore,
         context: CollaborationAccessContext | None,
+        approval: _StandingApproval | None = None,
+        replay_only: bool = False,
     ) -> None:
+        if approval is not None:
+            if replay_only:
+                raise _ManagedDeliveryInputError("Replay cannot submit a deployment.")
+            if (
+                approval.app is not app
+                or approval.scope != astuple(scope)
+                or approval.event_key != event_key
+                or approval.binding != task.invocation.resource_access
+                or approval.pin != pin
+            ):
+                raise _ManagedDeliveryInputError("Approval does not match the delivery.")
+        self._approval = approval
+        self._replay_only = replay_only
         self._slot = task_steps(step_store, task)
         self._task = copy_task(task)
         self._worker_id = worker_id
@@ -513,18 +532,34 @@ class _TaskStepDeliveryOwner:
         return None
 
     async def _begin(self, nonce: str) -> TaskStepClaim:
+        generation = self._task.claim_generation
+        stage_step = f"{self._step_name}:deployment:g{generation}"
+        metadata = {
+            "schema": 1,
+            "kind": self._kind.value,
+            "intent": self._pin.intent_sha256,
+            "nonce": nonce,
+            "worker": self._worker_id,
+            "generation": generation,
+        }
+        approval = self._approval
+        if approval is not None and approval.stage is not None:
+            await self.check_live(fresh=True)
+            approval.require_current()
+            saved = await self._slot.save(stage_step, approval.stage)
+            if (
+                saved.task_id != self._task.id
+                or saved.step != stage_step
+                or saved.result != approval.stage
+            ):
+                raise _ManagedDeliveryStateError("Pinned deployment changed before election.")
+            metadata["stage"] = approval.stage
+        elif await self._slot.load(stage_step) is not None:
+            raise _ManagedDeliveryStateError("Pinned deployment approval missing.")
         await self.check_live(fresh=True)
-        return await self._slot.begin(
-            self._step_name,
-            {
-                "schema": 1,
-                "kind": self._kind.value,
-                "intent": self._pin.intent_sha256,
-                "nonce": nonce,
-                "worker": self._worker_id,
-                "generation": self._task.claim_generation,
-            },
-        )
+        if approval is not None:
+            approval.require_current()
+        return await self._slot.begin(self._step_name, metadata)
 
     async def lookup_delivery(self, pin: _SettledDeliveryPin) -> _SettledDeliveryElection | None:
         """Observe a settled reservation after predecessor drift without electing."""
@@ -536,6 +571,8 @@ class _TaskStepDeliveryOwner:
         existing = await self._lookup_existing(pin)
         if existing is not None:
             return existing
+        if self._replay_only:
+            raise _ManagedDeliveryStateError("Replay lost its saved delivery claim.")
         if isinstance(self._pin, _SettledDeliveryPin):
             winner = await self._preflight_settled(self._pin)
             if winner is not None:
@@ -571,7 +608,8 @@ class _TaskStepDeliveryOwner:
         data = claim.data
         if (
             type(data) is not dict
-            or data.keys() != {"schema", "kind", "intent", "nonce", "worker", "generation"}
+            or data.keys() - {"stage"}
+            != {"schema", "kind", "intent", "nonce", "worker", "generation"}
             or type(data["schema"]) is not int
             or data["schema"] != 1
             or data["kind"] != self._kind.value
@@ -600,6 +638,25 @@ class _TaskStepDeliveryOwner:
                 else _SettledDeliveryConflict
             )
             raise conflict_cls("Stored delivery claim intent conflicts with caller pin.")
+        # A competing winner may have used a different generation and revision.
+        stage = data.get("stage")
+        if claim.acquired and stage != (self._approval.stage if self._approval else None):
+            raise _ManagedDeliveryStateError("Fresh claim changed the approved deployment.")
+        if "stage" in data:
+            generation = data["generation"]
+            try:
+                _require_raw_sha256_digest(stage)
+            except ValueError as exc:
+                raise _ManagedDeliveryStateError("Invalid deployment stage.") from exc
+            stage_step = f"{self._step_name}:deployment:g{generation}"
+            saved = await self._slot.load(stage_step)
+            if (
+                saved is None
+                or saved.task_id != self._task.id
+                or saved.step != stage_step
+                or saved.result != stage
+            ):
+                raise _ManagedDeliveryStateError("Winning deployment stage is missing or changed.")
         if prior is None:
             # A competing worker may have saved preparation during election.
             prior = await self._slot.load(self._step_name)
@@ -682,33 +739,28 @@ def _outcome_from_probe(
 ) -> _ManagedDeliveryOutcome:
     admitted_epoch: int | None = None
     interaction_id: str | None = None
-    completion: _CompletedDeliveryProof | None = None
+    status = _ManagedDeliveryStatus.UNKNOWN
     if isinstance(probe, _FirstDeliveryProbeResult):
         if probe.status is _FirstDeliveryProbeStatus.ADMITTED:
-            status = (
-                _ManagedDeliveryStatus.COMPLETED
-                if probe.completion is not None
-                else _ManagedDeliveryStatus.ADMITTED
-            )
+            status = _ManagedDeliveryStatus.ADMITTED
             admitted_epoch = 1
             interaction_id = None if probe.proof is None else probe.proof.expectation.interaction_id
-            completion = probe.completion
-        else:
-            status = _ManagedDeliveryStatus.UNKNOWN
     elif probe.status is _SettledDeliveryProbeStatus.ADMITTED:
-        status = (
-            _ManagedDeliveryStatus.COMPLETED
-            if probe.completion is not None
-            else _ManagedDeliveryStatus.ADMITTED
-        )
+        status = _ManagedDeliveryStatus.ADMITTED
         admitted_epoch = probe.admitted_run_epoch
         interaction_id = probe.interaction_id
-        completion = probe.completion
     elif probe.status is _SettledDeliveryProbeStatus.SUPERSEDED:
         status = _ManagedDeliveryStatus.SUPERSEDED
         admitted_epoch = probe.admitted_run_epoch
-    else:
-        status = _ManagedDeliveryStatus.UNKNOWN
+    failure = None
+    completion = None
+    if status is _ManagedDeliveryStatus.ADMITTED:
+        if isinstance(probe.terminal, _FailedDeliveryProof):
+            failure = probe.terminal
+            status = _ManagedDeliveryStatus.FAILED
+        elif probe.completion is not None:
+            completion = probe.completion
+            status = _ManagedDeliveryStatus.COMPLETED
     return _ManagedDeliveryOutcome(
         status=status,
         kind=kind,
@@ -718,6 +770,7 @@ def _outcome_from_probe(
         admitted_run_epoch=admitted_epoch,
         interaction_id=interaction_id,
         completion=completion,
+        failure=failure,
         step_claim=step_claim,
     )
 
@@ -733,6 +786,9 @@ async def _execute_managed_text_delivery(
     event_key: str,
     pin: _FirstDeliveryPin | _SettledDeliveryPin,
     context: CollaborationAccessContext | None = None,
+    approval: _StandingApproval | None = None,
+    replay_only: bool = False,
+    standing_turn: bool = False,
 ) -> _ManagedDeliveryOutcome:
     """Inner sender using an already-validated pin while preserving original task ownership."""
     step_store = app.task_step_store
@@ -753,6 +809,8 @@ async def _execute_managed_text_delivery(
         app=app,
         task_store=task_store,
         context=context,
+        approval=approval,
+        replay_only=replay_only,
     )
     await owner.check_live()
     try:
@@ -764,10 +822,18 @@ async def _execute_managed_text_delivery(
                 owner,
                 pin=cast("_FirstDeliveryPin", pin),
                 task_labels=owner.first_request_labels(),
+                replay_only=replay_only,
+                approval=approval,
             )
         else:
             probe = await _deliver_settled_text_resume(
-                app, owner, pin=cast("_SettledDeliveryPin", pin), context=context
+                app,
+                owner,
+                pin=cast("_SettledDeliveryPin", pin),
+                context=context,
+                deployment=approval.grant if approval else None,
+                approval=approval,
+                standing_turn=standing_turn and not replay_only,
             )
     except (_FirstDeliveryUncertain, _SettledDeliveryUncertain) as exc:
         cause = exc.__cause__
@@ -828,6 +894,9 @@ async def _run_managed_text_delivery(
     scope: _ManagedDeliveryScope,
     delivery_input: dict[str, Any] | None = None,
     context: CollaborationAccessContext | None = None,
+    approval: _StandingApproval | None = None,
+    replay_only: bool = False,
+    standing_turn: bool = False,
 ) -> _ManagedDeliveryOutcome:
     """Run or observe one durable task-owned first/settled text delivery.
 
@@ -853,4 +922,7 @@ async def _run_managed_text_delivery(
         event_key=event_key,
         pin=pin,
         context=context,
+        approval=approval,
+        replay_only=replay_only,
+        standing_turn=standing_turn,
     )

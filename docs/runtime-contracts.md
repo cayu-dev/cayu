@@ -15003,8 +15003,12 @@ and get the replacement before admission, and an adapter that raises
 SQLite, and PostgreSQL stores, an ordinary settled resume commits its deadline change
 atomically inside the `RUNNING` admission transition, checking the locked source state
 and receiving-owner clock in that same transaction so a refused, fenced, or expired
-resume leaves the stored deadline unchanged. Custom adapters without atomic resume
-admission keep the between-runs `replace_execution_deadline` path before admission once
+resume leaves the stored deadline unchanged. Replacing or clearing an existing task
+event binding on a settled `FAILED` or `INTERRUPTED` turn requires atomic resume
+admission. Without it, the Runtime raises `NotImplementedError` before writing the
+deadline or starting work. This restriction does not apply to completed turns or
+to tightening the same event's deadline. For other resumes, custom adapters without
+atomic admission keep the between-runs `replace_execution_deadline` path before admission once
 their invocation lifecycle check (and, for adapters using the inherited
 `SessionStore.admit_session_invocation`, its execution-profile admission prerequisites)
 and the resume's own fences match; because that write is separate, a later admission

@@ -32,7 +32,8 @@ from cayu.resource_access import (
 from cayu.runtime._checkpoint_store import load_runtime_session_checkpoint_snapshot
 from cayu.runtime._delivery_outcome import (
     _CompletedDeliveryProof,
-    _probe_original_interaction_completion,
+    _FailedDeliveryProof,
+    _probe_original_interaction_outcome,
 )
 from cayu.runtime._delivery_support import (
     _DeliveryInstanceMismatch,
@@ -63,6 +64,7 @@ from cayu.tasks.handler_cancellation import refuse_run_after_task_cancellation
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
+    from cayu.standing_deployment import _StandingApproval
 
 
 class _FirstDeliveryConflict(ValueError):
@@ -177,11 +179,15 @@ class _FirstDeliveryElection:
 
 @dataclass(frozen=True, slots=True)
 class _FirstDeliveryProbeResult:
-    """Read-only historical CREATE admission classification and optional completion proof."""
+    """Read-only historical CREATE admission classification and optional terminal proof."""
 
     status: _FirstDeliveryProbeStatus
     proof: InvocationCreationProof | None = None
-    completion: _CompletedDeliveryProof | None = None
+    terminal: _CompletedDeliveryProof | _FailedDeliveryProof | None = None
+
+    @property
+    def completion(self) -> _CompletedDeliveryProof | None:
+        return self.terminal if isinstance(self.terminal, _CompletedDeliveryProof) else None
 
 
 class _FirstDeliveryOwner(Protocol):
@@ -204,6 +210,7 @@ class _FirstDeliveryHandoff:
     caller_binding: ResourceExecutionBinding | None = None
     caller_policy: ResourceAccessPolicy | None = None
     caller_labels: dict[str, str] = field(default_factory=dict)
+    approval: _StandingApproval | None = None
     _prepared: bool = False
 
     def validate_request(self, request: RunRequest) -> None:
@@ -275,6 +282,8 @@ class _FirstDeliveryHandoff:
         labels_before_ack = current_execution_labels()
         cancel_before_ack = current_cancellation_requests()
         await self._require_live_creation_access(command.request)
+        if self.approval is not None:
+            self.approval.require_submission(command.active_profile.profile)
         expectation = invocation_creation_expectation(command)
         prep = _FirstDeliveryPreparation(
             session_id=command.session_id,
@@ -297,6 +306,8 @@ class _FirstDeliveryHandoff:
             ):
                 raise asyncio.CancelledError()
             refuse_run_after_task_cancellation()
+            if self.approval is not None:
+                self.approval.require_submission(command.active_profile.profile)
             command.request.execution_deadline.require_admission("run")
             current_execution_deadline().require_admission("run")
             if (
@@ -414,14 +425,14 @@ async def _probe_first_text_delivery_tracked(
             return None
         return refreshed[0], refreshed[1]
 
-    completion = await _probe_original_interaction_completion(
+    terminal = await _probe_original_interaction_outcome(
         app,
         session=session,
         checkpoint=checkpoint,
         active_profile=active_profile,
         recheck_snapshot=recheck,
     )
-    return _FirstDeliveryProbeResult(_FirstDeliveryProbeStatus.ADMITTED, proof, completion)
+    return _FirstDeliveryProbeResult(_FirstDeliveryProbeStatus.ADMITTED, proof, terminal)
 
 
 async def _probe_first_text_delivery(
@@ -439,13 +450,26 @@ async def _probe_first_text_delivery(
     return await _probe_first_text_delivery_tracked(app, pin=pin, preparation=preparation)
 
 
+def _first_delivery_request(
+    pin: _FirstDeliveryPin, *, labels: dict[str, str] | None = None
+) -> RunRequest:
+    return RunRequest(
+        agent_name=pin.agent_name,
+        session_id=pin.session_id,
+        messages=[Message.text("user", pin.text)],
+        labels=dict(labels or {}),
+    )
+
+
 @_admitted_entrance
 async def _deliver_first_text_run_admitted(
     app: CayuApp,
     owner: _FirstDeliveryOwner,
     *,
     pin: _FirstDeliveryPin,
+    approval: _StandingApproval | None = None,
     task_labels: dict[str, str] | None = None,
+    replay_only: bool = False,
 ) -> _FirstDeliveryProbeResult | None:
     if type(pin) is not _FirstDeliveryPin:
         raise TypeError("pin must be a _FirstDeliveryPin.")
@@ -457,10 +481,13 @@ async def _deliver_first_text_run_admitted(
     resolved_id, _ = await app._resolve_public_session_authority(pin.session_id)
     if resolved_id != pin.session_id:
         raise _FirstDeliveryConflict("Session target resolved to another canonical session.")
-    # Never spend a fresh election on a root run already refused by its handler.
-    new_run_execution_deadline().require_admission("run")
+    # A saved receipt can be delivered during handler grace. Enclosing and
+    # task event deadlines still apply, even when no run can start.
+    deadline = current_execution_deadline() if replay_only else new_run_execution_deadline()
+    deadline.require_admission("run")
     refuse_run_after_task_cancellation()
-    admit_handler_run()
+    if not replay_only:
+        admit_handler_run()
     if current_cancellation_requests():
         raise asyncio.CancelledError()
     try:
@@ -479,6 +506,8 @@ async def _deliver_first_text_run_admitted(
         raise ResourceAccessDenied()
     if not election.elected:
         return await _probe_first_text_delivery(app, pin=pin, preparation=election.preparation)
+    if replay_only:
+        raise _FirstDeliveryUncertain("Replay cannot submit a fresh election.")
     async with _runtime_owned_store_access():
         existing = await app.session_store.load(pin.session_id)
     if existing is not None:
@@ -488,17 +517,16 @@ async def _deliver_first_text_run_admitted(
             "Pinned root session already exists; refusing resume fallback."
         )
 
-    message = Message.text("user", pin.text)
-    request = RunRequest(agent_name=pin.agent_name, session_id=pin.session_id, messages=[message])
-    if caller_binding is None and task_labels:
-        # Inherit the validated invocation labels without attaching this root to a task.
-        request = request.model_copy(update={"labels": task_labels})
+    if approval is not None:
+        approval.require_current()
+    request = _first_delivery_request(pin, labels=task_labels if caller_binding is None else None)
     handoff = _FirstDeliveryHandoff(
         app=app,
         owner=owner,
         pin=pin,
         election=election,
-        message=message,
+        message=request.messages[0],
+        approval=approval,
         caller_binding=caller_binding,
         caller_policy=caller_policy,
         caller_labels=caller_labels,
@@ -513,15 +541,20 @@ async def _deliver_first_text_run(
     owner: _FirstDeliveryOwner,
     *,
     pin: _FirstDeliveryPin,
+    approval: _StandingApproval | None = None,
     task_labels: dict[str, str] | None = None,
+    replay_only: bool = False,
 ) -> _FirstDeliveryProbeResult | None:
     """Elect once and drain the fresh root run under one admitted app operation.
 
     Fresh winners drain the projected stream and return ``None`` (which never
     implies completion, for example after a lost-reply CREATE replay). Non-elected
     duplicates probe read-only and return ``_FirstDeliveryProbeResult``.
+    With ``replay_only``, the owner must only read an existing election.
     Intended for top-level managed workers; nested calls inheriting an active
     run fence for the same ``session_id`` are conservatively refused even across
     stores.
     """
-    return await _deliver_first_text_run_admitted(app, owner, pin=pin, task_labels=task_labels)
+    return await _deliver_first_text_run_admitted(
+        app, owner, pin=pin, approval=approval, task_labels=task_labels, replay_only=replay_only
+    )

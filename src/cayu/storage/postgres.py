@@ -4822,9 +4822,9 @@ class PostgresSessionStore(
             )
 
     async def _load_historical_interaction_settlement_record(
-        self, session_id: str, event_id: str
+        self, session_id: str, event_id: str, *, terminal: bool = False
     ) -> dict[str, Any] | None:
-        key = _interaction_transition_storage_key(event_id)
+        key = self._historical_settlement_key(event_id, terminal=terminal)
         await self._ensure_ready()
         async with self._connection() as conn, conn.cursor() as cur:
             await cur.execute(

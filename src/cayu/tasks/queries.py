@@ -12,6 +12,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     StrictBool,
     StrictInt,
     field_validator,
@@ -71,6 +72,15 @@ class TaskQuery(BaseModel):
     limit: StrictInt = Field(default=100, ge=1, le=1000)
     offset: StrictInt = Field(default=0, ge=0, le=MAX_DURABLE_JSON_INTEGER)
     order_by: TaskOrder = TaskOrder.UPDATED_AT_DESC
+
+    # Only affects claims. A deferred standing event must rejoin behind already-ready work.
+    _claim_by_readiness: bool = PrivateAttr(default=False)
+
+    @classmethod
+    def _standing(cls, task_type: str) -> TaskQuery:
+        query = cls(type=task_type)
+        query._claim_by_readiness = True
+        return query
 
     @field_validator("q", "type", "session_id", "parent_task_id", "assigned_agent_name")
     @classmethod
@@ -265,7 +275,7 @@ def copy_task_query(query: TaskQuery | None) -> TaskQuery:
         return TaskQuery()
     if type(query) is not TaskQuery:
         raise TypeError("Task queries must be TaskQuery instances.")
-    return TaskQuery(
+    copied = TaskQuery(
         q=query.q,
         status=query.status,
         type=query.type,
@@ -280,6 +290,8 @@ def copy_task_query(query: TaskQuery | None) -> TaskQuery:
         offset=query.offset,
         order_by=query.order_by,
     )
+    copied._claim_by_readiness = query._claim_by_readiness
+    return copied
 
 
 def copy_task_aggregate_filter(

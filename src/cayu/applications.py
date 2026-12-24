@@ -7429,11 +7429,22 @@ class CayuApp(
         fork_workspace = await self._fork_workspace_scope(stored)
         request = self._with_application_run_defaults(request, stored)
         request = _validate_resume_request(request)
+        from cayu.runtime._settled_delivery import _SettledDeliveryHandoff
+
         deadline_plan = (
             None
             if stored is None
             else await plan_continuation_deadline(
-                self, stored, request, participant_context=participant_context
+                self,
+                stored,
+                request,
+                participant_context=participant_context,
+                standing_turn=(
+                    type(continuation_handoff) is _SettledDeliveryHandoff
+                    and continuation_handoff.app is self
+                    and continuation_handoff.election.elected
+                    and continuation_handoff.standing_turn
+                ),
             )
         )
         if deadline_plan is not None:

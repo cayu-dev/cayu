@@ -120,6 +120,12 @@ from cayu.sessions._invocation_lifecycle import (
     _historical_completed_release_from_state as _historical_completed_release_from_state,
 )
 from cayu.sessions._invocation_lifecycle import (
+    _historical_terminal_release_from_state as _historical_terminal_release_from_state,
+)
+from cayu.sessions._invocation_lifecycle import (
+    _historical_terminal_release_receipt_from_state as _historical_terminal_release_receipt_from_state,
+)
+from cayu.sessions._invocation_lifecycle import (
     _invocation_lifecycle_command_identity as _invocation_lifecycle_command_identity,
 )
 from cayu.sessions._invocation_lifecycle import (

@@ -297,20 +297,24 @@ def test_explicit_continuation_bound_survives_the_next_event(
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 @pytest.mark.parametrize("terminal", ["failed", "interrupted"])
-@pytest.mark.parametrize("continuation", ["event", "explicit"])
+@pytest.mark.parametrize("continuation", ["event", "explicit", "same"])
 def test_settled_unsuccessful_turn_can_accept_new_work(
     backend, terminal, continuation, tmp_path, request, skip_ahead, monkeypatch
 ):
     from tests.core import test_continuation_deadlines as helpers
 
+    from cayu.deadlines import TASK_EVENT_BINDING_METADATA_KEY, current_execution_deadline
     from cayu.evals.testing import ScriptedModelProvider
+    from cayu.sessions.store import SessionStore
 
     original = helpers._respond
     original_stream = ScriptedModelProvider.stream
+    calls = []
     failing = True
     entered = asyncio.Event()
 
     async def stream(self, model_request):
+        calls.append(current_execution_deadline().expires_at)
         if failing and terminal == "interrupted":
             entered.set()
             await asyncio.Event().wait()
@@ -333,38 +337,71 @@ def test_settled_unsuccessful_turn_can_accept_new_work(
         store = _store(backend, tmp_path, request)
         app = _app(store)
         try:
-            async with task_event_deadline_scope(ExecutionDeadline.after(60), event_id="first"):
+            own = ExecutionDeadline.after(900)
+            first = ExecutionDeadline.after(60)
+            async with task_event_deadline_scope(first, event_id="first"):
                 if terminal == "interrupted":
-                    running = asyncio.create_task(_run(app, "chat", "plain"))
+                    running = asyncio.create_task(
+                        _run(app, "chat", "plain", execution_deadline=own)
+                    )
                     await asyncio.wait_for(entered.wait(), 5)
                     running.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await running
                 else:
                     with suppress(RuntimeError):
-                        await _run(app, "chat", "plain")
-            assert (await store.load("chat")).status.value == terminal
+                        await _run(app, "chat", "plain", execution_deadline=own)
+            before = await store.load("chat")
+            assert before.status.value == terminal
             failing = False
-            skip_ahead(120)
+            initial_calls = list(calls)
 
-            async def resume(**kwargs):
-                return [
-                    event
-                    async for event in app.resume(
-                        ResumeRequest(
-                            session_id="chat", messages=[Message.text("user", "new work")], **kwargs
-                        )
+            async def resume(limit):
+                if continuation == "explicit":
+                    await helpers._run_resume(app, "chat", execution_deadline=limit)
+                else:
+                    async with task_event_deadline_scope(limit, event_id=event_id):
+                        await helpers._run_resume(app, "chat")
+
+            event_id = "first" if continuation == "same" else "second"
+            cap = ExecutionDeadline.after(30).with_origin("explicit")
+            with monkeypatch.context() as patch:
+                writes = helpers._round_trip_deadlines(store, patch)
+                if continuation == "same":
+                    await resume(cap)
+                    assert writes == [(cap.expires_at, "enclosing")]
+                else:
+                    with pytest.raises(NotImplementedError, match="atomic resume admission"):
+                        await resume(cap)
+                    assert writes == []
+                    patch.setattr(
+                        store,
+                        "replace_execution_deadline",
+                        SessionStore.replace_execution_deadline.__get__(store),
                     )
-                ]
+                    with pytest.raises(NotImplementedError, match="atomic resume admission"):
+                        await resume(cap)
+                    assert calls == initial_calls
+                    assert await store.load("chat") == before
 
-            if continuation == "explicit":
-                await resume(execution_deadline=ExecutionDeadline.after(600))
-            else:
-                async with task_event_deadline_scope(
-                    ExecutionDeadline.after(600), event_id="second"
-                ):
-                    await resume()
-            assert (await store.load("chat")).status.value == "completed"
+            if continuation != "same":
+                skip_ahead(120)
+                cap = ExecutionDeadline.after(600)
+                await resume(cap)
+            bound = await store.load("chat")
+            assert bound.status.value == "completed"
+            assert calls == [*initial_calls, cap.expires_at]
+            if continuation != "explicit":
+                binding = bound.metadata[TASK_EVENT_BINDING_METADATA_KEY]
+                assert binding["event_id"] == event_id
+                assert binding["base_deadline"] == own.model_dump(mode="json")
+                skip_ahead(610)
+                with pytest.raises(ExecutionDeadlineExceeded):
+                    await resume(ExecutionDeadline.after(600))
+                assert calls == [*initial_calls, cap.expires_at]
+                async with task_event_deadline_scope(ExecutionDeadline(), event_id="later"):
+                    await helpers._run_resume(app, "chat")
+                assert calls[-1] == own.expires_at
         finally:
             await app.aclose()
 

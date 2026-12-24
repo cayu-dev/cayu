@@ -1761,8 +1761,14 @@ class SessionStore(ABC):
             status_changed=receipt.status_changed,
         )
 
+    @staticmethod
+    def _historical_settlement_key(event_id: str, *, terminal: bool) -> str:
+        if terminal:
+            return interaction_receipts._invocation_terminal_event_storage_key(event_id)
+        return interaction_receipts._interaction_transition_storage_key(event_id)
+
     async def _load_historical_interaction_settlement_record(
-        self, session_id: str, event_id: str
+        self, session_id: str, event_id: str, *, terminal: bool = False
     ) -> dict[str, Any] | None:
         raise NotImplementedError("This store does not support historical settlement lookup.")
 

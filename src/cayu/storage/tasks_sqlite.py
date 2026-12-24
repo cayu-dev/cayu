@@ -7320,9 +7320,11 @@ class SQLiteTaskStore(TaskStore):
                 *clauses,
             ]
         )
-        # Claiming is always FIFO by creation time, independent of the query's
-        # display ordering, so the oldest pending task is dispatched first.
-        order_sql = sqlite_records.task_order_sql(TaskOrder.CREATED_AT_ASC)
+        order_sql = (
+            "COALESCE(available_at, created_at) ASC, created_at ASC"
+            if query._claim_by_readiness
+            else sqlite_records.task_order_sql(TaskOrder.CREATED_AT_ASC)
+        )
         async with self._lock:
             try:
                 self._connection.execute("BEGIN IMMEDIATE")

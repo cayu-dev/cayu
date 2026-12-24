@@ -16,6 +16,7 @@ from cayu.approvals import ToolApprovalDecision, ToolApprovalRequest, UserInputR
 from cayu.deadlines import (
     EXECUTION_DEADLINE_METADATA_KEY,
     EXECUTION_DEADLINE_ORIGIN_METADATA_KEY,
+    TASK_EVENT_BINDING_METADATA_KEY,
     ExecutionDeadline,
     ExecutionDeadlineExceeded,
     ExecutionDeadlineReport,
@@ -23,6 +24,7 @@ from cayu.deadlines import (
     deadline_from_metadata,
     default_run_deadline,
     execution_deadline_scope,
+    task_event_deadline_scope,
     waiting_for_a_person_counts,
 )
 from cayu.evals.testing import ScriptedModelProvider
@@ -747,6 +749,116 @@ async def _run_resume(app: CayuApp, session_id: str, **options) -> list:
             )
         )
     ]
+
+
+def _round_trip_deadlines(store, monkeypatch):
+    writes = []
+    replace = store.replace_execution_deadline
+
+    async def round_trip(session_id, deadline, **fences):
+        copied = ExecutionDeadline.model_validate_json(deadline.model_dump_json())
+        writes.append((copied.expires_at, deadline.origin))
+        return await replace(session_id, copied.with_origin(deadline.origin), **fences)
+
+    monkeypatch.setattr(store, "replaces_execution_deadline_in_admitted_run", False)
+    monkeypatch.setattr(store, "replace_execution_deadline", round_trip)
+    return writes
+
+
+@pytest.mark.parametrize("gate", ["plain", "approval", "user_input"])
+@pytest.mark.parametrize("portable", [False, True])
+def test_an_event_only_continuation_preserves_the_independent_deadline(gate, portable, monkeypatch):
+    async def scenario():
+        store = InMemorySessionStore()
+        if portable:
+            writes = _round_trip_deadlines(store, monkeypatch)
+        async with _app(store) as app:
+            own = ExecutionDeadline.after(600)
+            await _run(app, "chat", gate, execution_deadline=own)
+            # No explicit event ID, origin or special source distinguishes this cap from an edit.
+            cap = ExecutionDeadline.after(60)
+            async with task_event_deadline_scope(cap):
+                if gate == "plain":
+                    await _run_resume(app, "chat")
+                else:
+                    await _settle(app, "chat", gate)
+            capped = await store.load("chat")
+            assert capped.execution_deadline.expires_at == cap.expires_at
+            binding = capped.metadata[TASK_EVENT_BINDING_METADATA_KEY]
+            assert binding["base_deadline"] == own.model_dump(mode="json")
+            assert binding["base_origin"] == "explicit"
+            if portable:
+                assert writes == [(cap.expires_at, "enclosing")]
+            async with task_event_deadline_scope(ExecutionDeadline(), event_id="later"):
+                await _run_resume(app, "chat")
+            restored = await store.load("chat")
+            assert restored.execution_deadline.expires_at == own.expires_at
+            assert restored.execution_deadline.origin == "explicit"
+
+    asyncio.run(scenario())
+
+
+def test_portable_deadline_keeps_an_operator_edit_across_event_caps(monkeypatch):
+    async def scenario():
+        store = InMemorySessionStore()
+        writes = _round_trip_deadlines(store, monkeypatch)
+        async with _app(store) as app:
+            cap = ExecutionDeadline.after(120)
+            async with task_event_deadline_scope(cap, event_id="held"):
+                await _run(app, "chat", "plain", execution_deadline=ExecutionDeadline.after(900))
+            original = await store.load("chat")
+            edit = ExecutionDeadline.after(600, source="operator")
+            await store.replace_execution_deadline(
+                "chat",
+                edit,
+                expected_session_instance_id=original.instance_id,
+                expected_run_epoch=original.run_epoch,
+            )
+            # A later deadline on the same event cannot displace its earlier cap.
+            async with task_event_deadline_scope(ExecutionDeadline.after(300), event_id="held"):
+                await _run_resume(app, "chat")
+            assert (await store.load("chat")).execution_deadline.expires_at == cap.expires_at
+            assert writes == [(edit.expires_at, None)]
+            tighter = ExecutionDeadline.after(60).with_origin("explicit")
+            async with task_event_deadline_scope(tighter, event_id="held"):
+                await _run_resume(app, "chat")
+            assert writes[-1] == (tighter.expires_at, "enclosing")
+            async with task_event_deadline_scope(ExecutionDeadline(), event_id="later"):
+                await _run_resume(app, "chat")
+            restored = await store.load("chat")
+            assert restored.execution_deadline.expires_at == edit.expires_at
+            assert restored.execution_deadline.origin is None
+            assert TASK_EVENT_BINDING_METADATA_KEY not in restored.metadata
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("seconds", [None, 600])
+def test_store_edit_under_an_event_replaces_the_base_before_applying_the_cap(seconds):
+    async def scenario():
+        store = InMemorySessionStore()
+        async with _app(store) as app:
+            await _run(app, "chat", "plain", execution_deadline=ExecutionDeadline.after(300))
+            original = await store.load("chat")
+            edit = ExecutionDeadline.after(seconds)
+            cap = ExecutionDeadline.after(60)
+            async with task_event_deadline_scope(cap):
+                await store.replace_execution_deadline(
+                    "chat",
+                    edit,
+                    expected_session_instance_id=original.instance_id,
+                    expected_run_epoch=original.run_epoch,
+                )
+            capped = await store.load("chat")
+            assert capped.execution_deadline.expires_at == cap.expires_at
+            binding = capped.metadata[TASK_EVENT_BINDING_METADATA_KEY]
+            assert binding["base_deadline"] == edit.model_dump(mode="json")
+            assert binding["base_origin"] is None
+            async with task_event_deadline_scope(ExecutionDeadline(), event_id="later"):
+                await _run_resume(app, "chat")
+            assert (await store.load("chat")).execution_deadline.expires_at == edit.expires_at
+
+    asyncio.run(scenario())
 
 
 def test_send_turn_keeps_an_existing_sessions_deadline() -> None:

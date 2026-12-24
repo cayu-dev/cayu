@@ -5375,9 +5375,9 @@ class InMemorySessionStore(
             return None if record is None else copy_durable_json_object(record, "session_operation")
 
     async def _load_historical_interaction_settlement_record(
-        self, session_id: str, event_id: str
+        self, session_id: str, event_id: str, *, terminal: bool = False
     ) -> dict[str, Any] | None:
-        key = interaction_receipts._interaction_transition_storage_key(event_id)
+        key = self._historical_settlement_key(event_id, terminal=terminal)
         async with self._lock:
             record = self._session_operation_records.get(session_id, {}).get(key)
             return None if record is None else copy_durable_json_object(record, "settlement")

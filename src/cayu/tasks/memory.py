@@ -4617,9 +4617,17 @@ class InMemoryTaskStore(TaskStore):
             ]
             if not candidates:
                 return None
-            # Claiming is always FIFO by creation time, independent of the query's
-            # display ordering, so the oldest pending task is dispatched first.
-            task = _sort_tasks(candidates, TaskOrder.CREATED_AT_ASC)[0]
+            if query._claim_by_readiness:
+                task = min(
+                    candidates,
+                    key=lambda item: (
+                        item.available_at or item.created_at,
+                        item.created_at,
+                        item.id,
+                    ),
+                )
+            else:
+                task = _sort_tasks(candidates, TaskOrder.CREATED_AT_ASC)[0]
             if task.work_contract is not None:
                 validate_work_completion_linked_id(worker_id, "worker_id")
             updated = task.model_copy(

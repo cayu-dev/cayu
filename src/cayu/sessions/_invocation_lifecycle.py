@@ -1895,6 +1895,55 @@ def _historical_completed_release_from_state(
 ) -> InvocationReleaseResult | None:
     """Authenticate one historical COMPLETED RELEASE receipt, including after later turns."""
 
+    return _historical_terminal_release_from_state(
+        session,
+        checkpoint,
+        session_id=session_id,
+        session_instance_id=session_instance_id,
+        active_profile=active_profile,
+        status=SessionStatus.COMPLETED,
+    )
+
+
+def _historical_terminal_release_from_state(
+    session: Session,
+    checkpoint: dict[str, Any] | None,
+    *,
+    session_id: str,
+    session_instance_id: str,
+    active_profile: ActiveInvocationExecutionProfile,
+    status: SessionStatus,
+) -> InvocationReleaseResult | None:
+    receipt = _historical_terminal_release_receipt_from_state(
+        session,
+        checkpoint,
+        session_id=session_id,
+        session_instance_id=session_instance_id,
+        active_profile=active_profile,
+        status=status,
+    )
+    if receipt is None:
+        return None
+    return InvocationReleaseResult(
+        session=receipt.result_session,
+        active_profile=receipt.active_profile,
+        replayed=True,
+    )
+
+
+def _historical_terminal_release_receipt_from_state(
+    session: Session,
+    checkpoint: dict[str, Any] | None,
+    *,
+    session_id: str,
+    session_instance_id: str,
+    active_profile: ActiveInvocationExecutionProfile,
+    status: SessionStatus,
+) -> _InvocationLifecycleCommandReceipt | None:
+    """Authenticate a released endpoint independently of the latest session status."""
+
+    if status not in {SessionStatus.COMPLETED, SessionStatus.FAILED}:
+        raise ValueError("Expected a completed or failed invocation.")
     if type(session) is not Session or type(active_profile) is not ActiveInvocationExecutionProfile:
         raise TypeError("Historical release check requires Session and active profile.")
     if (
@@ -1924,10 +1973,7 @@ def _historical_completed_release_from_state(
         or receipt.result_session.run_epoch != released_run_epoch
     ):
         raise RuntimeError("Durable invocation release receipt conflicts with its session.")
-    if (
-        receipt.active_profile != active_profile
-        or receipt.result_session.status is not SessionStatus.COMPLETED
-    ):
+    if receipt.active_profile != active_profile or receipt.result_session.status is not status:
         return None
     _require_receipt_result_matches_immutable_session_fields(receipt.result_session, session)
     if (
@@ -1939,15 +1985,11 @@ def _historical_completed_release_from_state(
     if session.run_epoch == released_run_epoch:
         _require_receipt_result_matches_live_session(receipt, session)
         if (
-            session.status is not SessionStatus.COMPLETED
+            session.status is not status
             or active_invocation_execution_profile_from_checkpoint(checkpoint) != active_profile
         ):
             return None
-    return InvocationReleaseResult(
-        session=receipt.result_session,
-        active_profile=receipt.active_profile,
-        replayed=True,
-    )
+    return receipt
 
 
 def require_released_invocation_command_authority(

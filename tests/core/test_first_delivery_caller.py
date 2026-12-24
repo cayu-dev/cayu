@@ -195,7 +195,7 @@ def test_first_delivery_distinct_caller_policy_success_inspection_withdrawal_and
             tx_before = await store.load_transcript(sid)
             cp_before = await store.load_checkpoint(sid)
 
-            # 2. Shared policy resolves once per snapshot (initial + completion recheck = 2).
+            # 2. Resolve once initially and once after each of the two terminal evidence reads.
             app_policy.resolves = 0
             async with execution_access(binding, app_policy, {}, store=store, session_id=sid):
                 shared_probe = await _probe_first_text_delivery(
@@ -203,7 +203,7 @@ def test_first_delivery_distinct_caller_policy_success_inspection_withdrawal_and
                 )
             assert shared_probe.status is _FirstDeliveryProbeStatus.ADMITTED
             assert shared_probe.completion is not None
-            assert app_policy.resolves == 2 + 1  # +1 for execution_access.__aenter__
+            assert app_policy.resolves == 3 + 1  # +1 for execution_access.__aenter__
 
             # 3. Inspection does not require create permission.
             caller_policy.grant = replace(_FULL_SCOPE, create=())
@@ -258,7 +258,7 @@ def test_first_delivery_distinct_caller_policy_success_inspection_withdrawal_and
                     )
                     assert data_probe.status is _FirstDeliveryProbeStatus.ADMITTED
                     assert data_probe.completion is not None
-                    assert app_policy.resolves == 2  # initial + completion recheck
+                    assert app_policy.resolves == 3  # initial snapshot and both rechecks
                     assert caller_policy.resolves == 1  # never re-resolved when active_bounds set
 
                     # Narrower active_bounds denies even when both live policies allow full access.
