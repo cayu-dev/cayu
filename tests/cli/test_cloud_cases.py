@@ -768,3 +768,72 @@ def test_uncoded_allowance_error_preserves_explicit_timeout_and_recommends_a_rea
     assert code and "cases allowance" in capsys.readouterr().err
     assert fake.changes() == [("DELETE", route)]
     assert fake.requests[-1].extensions["timeout"]["read"] == 5
+
+
+def test_sealed_floor_requires_a_limit_and_shows_the_effective_allowance(
+    cloud, capsys, monkeypatch
+) -> None:
+    path = _ROUTE + "/sealed-allowance"
+    budget = dict(raised_to=5, derived_allowance=7, allowance=7, count=2, left=5)
+    fake = cloud({("PUT", path): httpx.Response(200, json=budget)})
+    command = ["set-sealed-allowance", "--application", "Example agent"]
+    code, out, err = _text([*command, "--yes"], capsys)
+    assert code == 2 and "--raised-to" in out + err
+    for invalid in (["0"], ["1001"], ["5", "--reason", "a" * 4097]):
+        code, result = _json([*command, "--raised-to", *invalid, "--yes"], capsys)
+        assert code == 2 and result["error"]["category"] == "invalid_allowance"
+
+    answers = io.StringIO("n\ny\n")
+    answers.isatty = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr("sys.stdin", answers)
+    args = [*command, "--raised-to", "5", "--reason", "More trials"]
+    code, _, err = _text(args, capsys)
+    assert code == 2 and not fake.changes()
+    assert "Sets an admin allowance floor for sealed submissions (1 to 1,000)." in err
+    assert "The higher of the derived allowance and this raise applies." in err
+    assert err.index("never refunded") < err.index("[y/N]")
+    code, out, err = _text(args, capsys)
+    assert code == 0, err
+    assert "2 used, 5 left of 7" in out and "Admin floor: 5" in out
+    assert fake.changes() == [("PUT", path)]
+    assert json.loads(fake.requests[-1].content) == {"raised_to": 5, "reason": "More trials"}
+    code, result = _json([*command, "--raised-to", "5", "--yes"], capsys)
+    assert code == 0 and result["result"] == budget
+    assert json.loads(fake.requests[-1].content) == {"raised_to": 5}
+
+
+def test_withdraw_sealed_floor_keeps_used_submissions_and_sends_no_body(
+    cloud, capsys, monkeypatch
+) -> None:
+    path = _ROUTE + "/sealed-allowance"
+    budget = dict(raised_to=None, derived_allowance=2, allowance=2, count=4, left=0)
+    fake = cloud({("DELETE", path): httpx.Response(200, json=budget)})
+    command = ["withdraw-sealed-allowance", "--application", "example-agent"]
+    answer = io.StringIO("no\n")
+    answer.isatty = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr("sys.stdin", answer)
+    code, _, err = _text(command, capsys)
+    assert code == 2 and not fake.changes()
+    assert "Returns this agent to its derived sealed submission allowance." in err
+    assert err.index("never refunded") < err.index("[y/N]")
+    code, out, err = _text([*command, "--yes"], capsys)
+    assert code == 0, err
+    assert "4 used, 0 left of 2" in out and "Admin floor: none" in out
+    assert fake.changes() == [("DELETE", path)] and not fake.requests[-1].content
+
+
+def test_sealed_changes_explain_access_and_uncertain_results_without_retry(cloud, capsys) -> None:
+    path = _ROUTE + "/sealed-allowance"
+    args = ["set-sealed-allowance", "--application", "example-agent", "--raised-to", "8", "--yes"]
+    fake = cloud({("PUT", path): _refusal(403, "person_required", "Sign in.")})
+    code, _, err = _text(args, capsys)
+    assert code == 2 and "cayu cloud login" in err and "Organization admin" in err
+    fake.routes["PUT", path] = _refusal(403, "admin_required", "An admin must approve.")
+    code, _, err = _text(args, capsys)
+    assert code == 2 and "An admin must approve." in err
+    fake.routes["PUT", path] = httpx.Response(
+        200, json=dict(raised_to=8, derived_allowance=9, allowance=8, count=2, left=6)
+    )
+    code, out, err = _text(args, capsys)
+    assert code == 2 and "cases allowance" in err and "Admin floor" not in out
+    assert fake.changes() == [("PUT", path)] * 3

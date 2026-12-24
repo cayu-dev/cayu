@@ -62,13 +62,24 @@ from cayu.cli._cloud_settings import _cell
 
 #: The `cases` commands that turn case review on or off.
 WRITES = ("enable", "disable")
-ALLOWANCE_WRITES = ("set-portable-allowance", "withdraw-portable-allowance")
+ALLOWANCE_WRITES = (
+    "set-portable-allowance",
+    "withdraw-portable-allowance",
+    "set-sealed-allowance",
+    "withdraw-sealed-allowance",
+)
 _DISCLOSURE = (
     "The evaluator for this Agent is shown the full development roster. "
     "It may be able to tell which groups are held out. Each admission spends one submission "
     "and is never refunded. A new confirmed-case mission needs two free submissions, "
     "one for the original and one for a candidate. Both the sealed and portable limits apply."
 )
+_SEALED_RAISE = (
+    "Sets an admin allowance floor for sealed submissions (1 to 1,000). "
+    "The higher of the derived allowance and this raise applies."
+)
+_SEALED_WITHDRAW = "Returns this agent to its derived sealed submission allowance."
+_NO_REFUNDS = "Submissions already used are never refunded."
 #: The `cases` commands that change the Agent's: turning case review on or off, starting
 #: Compass's case writers or marking them to run again, and deciding a proposed case.
 CHANGES = (*WRITES, *ALLOWANCE_WRITES, "write", "retry-writers", "edit", "confirm", "discard")
@@ -171,6 +182,20 @@ def add_cases_parser(
     add_output_argument(disable, render_cases)
     for name, help_text in (
         (
+            "set-sealed-allowance",
+            "Raise the sealed allowance as a signed-in Organization admin. "
+            + _SEALED_RAISE
+            + " "
+            + _NO_REFUNDS,
+        ),
+        (
+            "withdraw-sealed-allowance",
+            "Withdraw the raise as a signed-in Organization admin. "
+            + _SEALED_WITHDRAW
+            + " "
+            + _NO_REFUNDS,
+        ),
+        (
             "allowance",
             "Show the Agent's sealed and portable submission limits and remaining submissions.",
         ),
@@ -185,11 +210,17 @@ def add_cases_parser(
     ):
         command = actions.add_parser(name, help=help_text, description=help_text)
         command.add_argument("--application", required=True, help=APPLICATION_HELP)
-        if name == "set-portable-allowance":
+        if name in ("set-portable-allowance", "set-sealed-allowance"):
             command.add_argument(
-                "--raised-to", type=int, required=True, help="Lifetime total, 1 to 1,000."
+                "--raised-to",
+                type=int,
+                required=True,
+                help="Sealed submission floor, 1 to 1,000."
+                if name == "set-sealed-allowance"
+                else "Lifetime total, 1 to 1,000.",
             )
             command.add_argument("--reason", help="Optional reason, up to 4,096 characters.")
+        if name == "set-portable-allowance":
             command.add_argument(
                 "--accept-full-development-roster",
                 action="store_true",
@@ -295,28 +326,38 @@ def _allowance(
         )
     method = "GET"
     payload: dict[str, object] | None = None
+    endpoint = "/sealed-budget"
+    sealed = action in ("set-sealed-allowance", "withdraw-sealed-allowance")
     if action in ALLOWANCE_WRITES:
-        setting = action == "set-portable-allowance"
+        endpoint = "/sealed-allowance" if sealed else "/portable-allowance"
+        setting = action.startswith("set-")
+        method = "PUT" if setting else "DELETE"
         if setting:
             total = arguments.raised_to
             if not 1 <= total <= 1000 or len(arguments.reason or "") > 4096:
                 raise _command_error(
                     "invalid_allowance",
-                    "Use a lifetime total from 1 to 1,000 and a reason of at most 4,096 characters.",
+                    "Use a submission limit from 1 to 1,000 and a reason of at most 4,096 characters.",
                 )
-            method = "PUT"
-            payload = {"raised_to": total, "disclosure": "full-development-roster-v1"}
+            payload = {"raised_to": total}
             if arguments.reason:
                 payload["reason"] = arguments.reason
-            question = f"Set the portable allowance for Agent {_cell(agent)} to {total}?"
-            print(_DISCLOSURE, file=sys.stderr)
-            if arguments.yes and not arguments.accept_full_development_roster:
-                raise _command_error(
-                    "confirmation_required",
-                    "With --yes, also pass --accept-full-development-roster to agree. Nothing changed.",
-                )
+            if sealed:
+                print(_SEALED_RAISE, _NO_REFUNDS, file=sys.stderr)
+                question = f"Set the sealed allowance floor for Agent {_cell(agent)} to {total}?"
+            else:
+                question = f"Set the portable allowance for Agent {_cell(agent)} to {total}?"
+                payload["disclosure"] = "full-development-roster-v1"
+                print(_DISCLOSURE, file=sys.stderr)
+                if arguments.yes and not arguments.accept_full_development_roster:
+                    raise _command_error(
+                        "confirmation_required",
+                        "With --yes, also pass --accept-full-development-roster to agree. Nothing changed.",
+                    )
+        elif sealed:
+            print(_SEALED_WITHDRAW, _NO_REFUNDS, file=sys.stderr)
+            question = f"Withdraw the sealed allowance raise for Agent {_cell(agent)}?"
         else:
-            method = "DELETE"
             question = f"Withdraw portable approval for Agent {_cell(agent)}? This stops new portable admissions without refunding any submissions."
         if not arguments.yes:
             if not sys.stdin.isatty():
@@ -327,7 +368,6 @@ def _allowance(
             print(question + " [y/N] ", end="", file=sys.stderr, flush=True)
             if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
                 raise _command_error("not_confirmed", "Nothing was changed.")
-    endpoint = "/sealed-budget" if method == "GET" else "/portable-allowance"
     try:
         result = client.request(method, path + endpoint, payload=payload)
         if (
@@ -337,6 +377,16 @@ def _allowance(
             )
             or result["left"] != max(0, result["allowance"] - result["count"])
             or "raised_to" not in result
+            or (
+                sealed
+                and (
+                    type(result.get("derived_allowance")) is not int
+                    or result["derived_allowance"] < 0
+                    or (result["raised_to"] is not None and type(result["raised_to"]) is not int)
+                    or result["allowance"]
+                    != max(result["derived_allowance"], result["raised_to"] or 0)
+                )
+            )
             or (
                 method != "GET"
                 and result["raised_to"] != (payload["raised_to"] if payload else None)
@@ -369,8 +419,14 @@ def _allowance(
 def _render_allowance(output: Mapping[str, Any]) -> str:
     result = output["result"]
     used = _cell(result.get("count"))
-    if output["operation"] == "cases.allowance":
-        sealed = f"Sealed submissions: {used} used, {_cell(result.get('left'))} left of {_cell(result.get('allowance'))}."
+    if output["operation"] == "cases.allowance" or "sealed-allowance" in output["operation"]:
+        floor = result["raised_to"]
+        sealed = (
+            f"Sealed submissions: {used} used, {_cell(result.get('left'))} left of "
+            f"{_cell(result.get('allowance'))}. Admin floor: {_cell(floor) if floor is not None else 'none'}."
+        )
+        if output["operation"] != "cases.allowance":
+            return sealed
         if "portable_left" not in result or "portable_raised_to" not in result:
             return sealed + "\nPortable allowance unavailable on this case service."
         total = result["portable_raised_to"]

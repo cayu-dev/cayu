@@ -85,6 +85,7 @@ top-level commands are:
   [built-in features](#built-in-features), such as continuous improvement and Console;
 - `cases status|enable|disable` to turn [Arena case review for an Agent](#arena-case-review-for-an-agent)
   on or off;
+- `cases set-sealed-allowance|withdraw-sealed-allowance` to manage the sealed submission floor;
 - `cases allowance|set-portable-allowance|withdraw-portable-allowance` to check submission limits and manage portable approval;
 - `cases write` and `cases writes list|show` to have Compass
   [write an Agent's cases](#writing-an-agents-cases-with-compass), `cases retry-writers` to
@@ -1794,6 +1795,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `compass model-runs allow|off`, `compass probe plan|run`,
 `eval run|baseline`, `eval runs cancel`,
 `api-keys create|revoke`, `team invite|revoke|set-role|remove|set-agent-people`,
+`cases set-sealed-allowance|withdraw-sealed-allowance`,
 `reach grant|end|rotate`, `cases enable|disable|write|retry-writers|confirm|discard|set-portable-allowance|withdraw-portable-allowance`,
 `gateway keys create|rotate|restrict|revoke`,
 `gateway models use|reset|set`, `gateway providers add|replace|sign-in|remove|on|off`,
@@ -4187,8 +4189,13 @@ cayu cloud cases enable --application example-agent
 cayu cloud cases disable --application example-agent --yes
 ```
 
-A signed-in developer or admin can check the submission limits. An Organization
-admin can separately approve or withdraw a lifetime portable total. The evaluator
+A signed-in developer or admin can check the submission limits. A signed-in
+Organization admin can set a sealed submission floor from 1 to 1,000 or withdraw
+it. The higher of the floor and the derived allowance applies. Withdrawal restores
+the derived allowance. Neither change refunds used submissions. API keys cannot
+change allowances.
+
+An Organization admin can separately approve or withdraw a lifetime portable total. The evaluator
 for this Agent sees the full development roster and may infer which groups are held out.
 A new confirmed-case mission needs two free submissions under both limits, one for
 the original and one for a candidate. Each admission permanently spends one, even
@@ -4196,12 +4203,14 @@ if the run fails. An exact replay spends nothing extra.
 
 ```console
 cayu cloud cases allowance --application example-agent
+cayu cloud cases set-sealed-allowance --application example-agent --raised-to 6
+cayu cloud cases withdraw-sealed-allowance --application example-agent
 cayu cloud cases set-portable-allowance --application example-agent --raised-to 6
 cayu cloud cases withdraw-portable-allowance --application example-agent
 ```
 
-Both changes ask first. To set the total without a prompt, pass both `--yes` and
-`--accept-full-development-roster`. Withdrawal takes `--yes` alone. If the answer
+Changes ask first. Pass `--yes` to skip the prompt. Setting the portable total
+also requires `--accept-full-development-roster` when using `--yes`. If the answer
 is lost, check the allowance before deciding whether to change it again.
 
 `enable` has Cayu Cloud enroll the Agent's current Release at the case service and bind the
