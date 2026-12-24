@@ -1126,6 +1126,9 @@ def _run_release_artifacts(
         "RUNNER_TEMP": str(temporary_root),
         "TMPDIR": str(temporary_root),
         "PATH": os.environ["PATH"],
+        # Release environments get their own copies, so no step can change uv's cache
+        # through a hardlinked installed file.
+        "UV_LINK_MODE": "copy",
     }
     steps = _load_package_steps(runner.root / "scripts/package_ci_steps.yml")
     preserve_distribution = group == "build" or (
