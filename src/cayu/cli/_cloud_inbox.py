@@ -59,6 +59,7 @@ from cayu.cli._cloud_writes import (
 from cayu.cli._inbox_client import (
     ACTOR_FILTERS_UNSUPPORTED,
     CLOUD_CANT_RECOVER,
+    CLOUD_SESSION_HELP,
     DECISION_FILTERS_UNSUPPORTED,
     DECISION_OUTCOMES,
     DENY_ANSWER_HELP,
@@ -214,7 +215,7 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
             "Recover a recovery item's tool call whose outcome is unknown, from evidence the "
             "Agent checks, continuing its session.",
         ),
-        ("dismiss", "Dismiss a recovery item whose session won't continue, abandoning it."),
+        ("dismiss", "End the session waiting on an approval, question or recovery item."),
         ("keep", "Keep a knowledge proposal."),
         ("drop", "Drop a knowledge proposal."),
         ("acknowledge", "Acknowledge a notice, which takes it out of the inbox."),
@@ -228,6 +229,7 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
                 f"{what} Cayu Cloud carries the decision to the Agent as you, and the Agent "
                 "records you as the person who decided. It needs a signed-in person, not an "
                 "API key, and an Agent on Cayu Cloud sign-in."
+                + (f" {CLOUD_SESSION_HELP}" if name in {"recover", "dismiss"} else "")
                 + (_RECOVER_HELP if name == "recover" else "")
                 + _MAIL_HELP.get(name, "")
             ),

@@ -156,7 +156,9 @@ def test_a_call_no_reconciler_checks_is_refused_before_anything_is_sent(
     _crashed_project(monkeypatch, tmp_path, "none", "succeeded")
     item = _the_item(capsys)
     assert main(["inbox", "show", item["id"]]) == 0
-    assert "It can't be recovered here" in capsys.readouterr().out
+    hint = capsys.readouterr().out
+    assert "It can't be recovered here" in hint
+    assert "Organization admin" not in hint
     assert main(["inbox", "recover", item["id"], "--reason", "It went through.", "--json"]) == 1
     assert _json(capsys)["error"]["code"] == "not_recoverable"
 
@@ -243,6 +245,32 @@ def test_a_cloud_recovery_sends_the_evidence_and_reads_back_a_slow_check(
     assert recovered["item"]["settlement"]["decision"] == "recover"
 
 
+@pytest.mark.parametrize("prefix", [[], ["cloud"]])
+@pytest.mark.parametrize("command", ["recover", "dismiss"])
+def test_cloud_role_in_help(prefix, command, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main([*prefix, "inbox", command, "--help"])
+    assert exit_info.value.code == 0
+    assert "Organization admin or developer" in " ".join(capsys.readouterr().out.split())
+
+
+def test_cloud_dismissal_guidance_names_the_role_before_sending(monkeypatch, capsys):
+    item = {**_RECOVERY, "decisions": ["dismiss"], "recovery": None}
+    state = {**_PENDING, "item": item}
+    sent = _cloud(monkeypatch, (500, {}), [state, state])
+    assert main(["inbox", "show", "inbox_r", "--application", "bugs"]) == 0
+    hint = " ".join(capsys.readouterr().out.split())
+    assert "Organization admin or developer" in hint
+    assert "cayu inbox dismiss inbox_r --reason TEXT --application bugs" in hint
+    assert main([*_RECOVER, "--context", "my ctx.json", "--json"]) == 1
+    message = _json(capsys)["error"]["message"]
+    assert "Organization admin or developer" in message
+    assert "their own login for the same Cloud and Organization" in message
+    assert "replace --context" in message
+    assert "--application bugs --context 'my ctx.json'" in message
+    assert not sent
+
+
 def test_an_older_cloud_says_it_cant_recover(monkeypatch, capsys) -> None:
     refused = {
         "detail": [
@@ -254,6 +282,7 @@ def test_an_older_cloud_says_it_cant_recover(monkeypatch, capsys) -> None:
     error = _json(capsys)["error"]
     assert error["code"] == "recover_unsupported"
     assert "This Cayu Cloud can't recover a tool call yet." in error["message"]
+    assert "Organization admin or developer" in error["message"]
 
 
 def test_an_agent_that_cant_recover_shows_clouds_message(monkeypatch, capsys) -> None:

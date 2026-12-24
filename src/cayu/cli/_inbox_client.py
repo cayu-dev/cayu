@@ -155,10 +155,16 @@ def recovery_evidence(arguments: argparse.Namespace) -> dict[str, Any]:
     return evidence
 
 
+CLOUD_SESSION_HELP = (
+    "On Cayu Cloud, sign in as an Organization admin or developer to recover a call "
+    "or end a session."
+)
+
+
 #: What `recover_unsupported` says when the Cloud itself predates recovering.
 CLOUD_CANT_RECOVER = (
-    "This Cayu Cloud can't recover a tool call yet. Recover it in the Agent's Developer "
-    "dashboard, or dismiss it."
+    "This Cayu Cloud can't recover a tool call yet. Ask an Organization admin or developer "
+    "to check the call in the Agent's Developer dashboard before recovering or dismissing it."
 )
 
 
