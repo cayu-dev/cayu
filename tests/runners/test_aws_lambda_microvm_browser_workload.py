@@ -260,6 +260,8 @@ def test_stdin_beyond_the_sidecar_ceiling_is_refused_before_dispatch(tmp_path: P
 
     assert transport.payloads == []
     runner.preflight_exec(ExecCommand.process("cat"), stdin="x" * LAMBDA_MICROVM_MAX_STDIN_BYTES)
+    # Declared, so workspace writes fit or split what they send instead of being refused.
+    assert runner.max_exec_stdin_bytes == LAMBDA_MICROVM_MAX_STDIN_BYTES
 
 
 def test_sidecar_and_runner_share_transfer_ceilings() -> None:

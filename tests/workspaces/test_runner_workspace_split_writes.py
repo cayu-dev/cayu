@@ -6,7 +6,9 @@ import asyncio
 import json
 import os
 import sys
+from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,6 +19,7 @@ from cayu.sandbox_broker import BrokeredSandboxRunner
 from cayu.sandbox_broker.client import MAX_COMMAND_STDIN_BYTES
 from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.workspaces import RunnerWorkspace
+from cayu.workspaces import _guest_guard as guest_guard
 from cayu.workspaces import runner as runner_workspace_module
 
 _PROGRAM_BYTES = len(runner_workspace_module._RUNNER_WORKSPACE_PROGRAM.encode())
@@ -64,6 +67,26 @@ def guest_tmp(tmp_path: Path) -> Path:
     wrapper.write_text(f'#!/bin/sh\nTMPDIR="{directory}" exec "{sys.executable}" "$@"\n')
     wrapper.chmod(0o755)
     return directory
+
+
+def _deferred(live: Any, root: Path) -> DeferredRunner:
+    """A runner that becomes ``live`` on its first command, and knows no bound before."""
+
+    class State:
+        materialized_runner: Any = None
+
+        async def materialize(self, reason: str) -> Any:
+            del reason
+            self.materialized_runner = live
+            return live
+
+    return DeferredRunner(
+        State(),  # type: ignore[arg-type]
+        default_cwd=str(root),
+        configured_candidate=None,
+        environment_authority=None,
+        isolation="unknown",
+    )
 
 
 def _workspace(runner: Any, guest_tmp: Path) -> RunnerWorkspace:
@@ -397,22 +420,7 @@ def test_wrappers_declare_the_bound_and_a_deferred_runner_learns_it(
     root = _root(tmp_path)
     live = _BoundedRunner(root)
 
-    class State:
-        materialized_runner: Any = None
-
-        async def materialize(self, reason: str) -> Any:
-            del reason
-            self.materialized_runner = live
-            return live
-
-    deferred = DeferredRunner(
-        State(),  # type: ignore[arg-type]
-        default_cwd=str(root),
-        configured_candidate=None,
-        environment_authority=None,
-        isolation="unknown",
-    )
-    wrapped = LaunchedRunner(deferred, lambda command: command)
+    wrapped = LaunchedRunner(_deferred(live, root), lambda command: command)
     assert wrapped.max_exec_stdin_bytes is None
 
     # The first write starts the runner, finds it too large for one command, and splits.
@@ -449,5 +457,122 @@ def test_a_brokered_sandbox_takes_a_file_larger_than_its_stdin_bound(tmp_path: P
         )
         assert first.content + rest.content == content
         await runner.close()
+
+    asyncio.run(run())
+
+
+def _guard_runner(root: Path, *, room: int) -> _BoundedRunner:
+    """A runner whose bound leaves ``room`` bytes beside the guard program."""
+
+    return _BoundedRunner(root, bound=len(guest_guard.GUEST_GUARD_PROGRAM.encode()) + room)
+
+
+def test_create_and_replace_keep_the_whole_stdin_bound(tmp_path: Path, guest_tmp: Path) -> None:
+    root = _root(tmp_path)
+    runner = _guard_runner(root, room=4)
+    workspace = _workspace(runner, guest_tmp)
+    bound = runner.max_exec_stdin_bytes
+    beside = b"abc"  # Four bytes of base64: all the room beside the program.
+    alone = os.urandom(bound // 4 * 3)  # All the bound takes without it.
+
+    async def run() -> None:
+        created = await workspace.create_bytes("a.bin", beside)
+        replaced = await workspace.replace_bytes(
+            "a.bin", alone, expected_revision=str(created.after_revision)
+        )
+        assert (root / "a.bin").read_bytes() == alone
+        await workspace.create_bytes("b.bin", alone)
+        assert (root / "b.bin").read_bytes() == alone
+        with pytest.raises(ValueError, match="stdin exceeds"):
+            await workspace.replace_bytes(
+                "a.bin", alone + b"abc", expected_revision=str(replaced.after_revision)
+            )
+        assert (root / "a.bin").read_bytes() == alone
+
+    asyncio.run(run())
+    assert runner.operations == ["create", "replace", "create"]
+    assert runner.stdin_sizes == [bound, len(alone) // 3 * 4, len(alone) // 3 * 4]
+
+
+def test_a_large_create_is_the_first_command_of_a_deferred_runner(
+    tmp_path: Path, guest_tmp: Path
+) -> None:
+    root = _root(tmp_path)
+    live = _guard_runner(root, room=0)
+    deferred = _deferred(live, root)
+    content = os.urandom(live.max_exec_stdin_bytes // 4 * 3)
+    asyncio.run(_workspace(deferred, guest_tmp).create_bytes("a.bin", content))
+    assert (root / "a.bin").read_bytes() == content
+    assert live.operations == ["create"]
+
+
+def test_a_brokered_sandbox_creates_a_file_that_fills_its_stdin_bound(tmp_path: Path) -> None:
+    content = os.urandom(MAX_COMMAND_STDIN_BYTES // 4 * 3)
+
+    async def run() -> None:
+        broker = FakeBroker(tmp_path / "cloud")
+        runner = await broker.runner(idempotency_key="full-create", lease_seconds=60)
+        workspace = RunnerWorkspace(
+            runner, workspace_id="brokered", python_executable=sys.executable
+        )
+        result = await workspace.create_bytes("full.bin", content)
+        assert result.after_sha256 == sha256(content).hexdigest()
+        with pytest.raises(ValueError, match="stdin exceeds"):
+            await workspace.create_bytes("over.bin", content + b"x")
+        await runner.close()
+
+    asyncio.run(run())
+
+
+def test_the_stdin_bound_counts_bytes_not_characters() -> None:
+    def exceeds(bound: int | None, stdin: str | None) -> bool:
+        runner: Any = SimpleNamespace(max_exec_stdin_bytes=bound)
+        return guest_guard._exceeds_stdin_bound(runner, "ab", stdin)
+
+    assert not exceeds(None, "é" * 100)
+    assert not exceeds(2, None) and exceeds(1, None)
+    assert not exceeds(4, "cd") and exceeds(3, "cd")
+    assert not exceeds(4, "é") and exceeds(3, "é")
+
+
+def test_a_sidecar_runner_takes_a_file_larger_than_its_stdin_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.runners.lambda_microvm_harness import ClientTokenLambdaModel, SupervisorTransport
+
+    from cayu.runners import LambdaMicroVMRunner, aws_lambda_microvm
+
+    monkeypatch.setattr(aws_lambda_microvm, "LAMBDA_MICROVM_MAX_STDIN_BYTES", _BOUND)
+    root = _root(tmp_path)
+    runner = LambdaMicroVMRunner(
+        ClientTokenLambdaModel(),
+        microvm_id="microvm-split-write",
+        endpoint="microvm-split-write.lambda-microvm.invalid",
+        endpoint_transport=SupervisorTransport(root),
+        default_cwd=str(root),
+        poll_interval_s=0,
+    )
+    workspace = RunnerWorkspace(runner, python_executable=sys.executable)
+    content = os.urandom(_BOUND)
+    operations: list[str] = []
+    original_exec = runner._exec
+
+    async def recording_exec(command: ExecCommand, **kwargs: Any) -> ExecResult:
+        assert command.argv is not None
+        operations.append(command.argv[3])
+        return await original_exec(command, **kwargs)
+
+    monkeypatch.setattr(runner, "_exec", recording_exec)
+
+    async def run() -> None:
+        await workspace.write_bytes("a.bin", content)
+        assert (root / "a.bin").read_bytes() == content
+        assert len(operations) > 1 and set(operations) == {"write_part"}
+        # Only write_bytes splits.
+        with pytest.raises(ValueError, match="stdin exceeds"):
+            await workspace.create_bytes("b.bin", content)
+        with pytest.raises(ValueError, match="stdin exceeds"):
+            await workspace.write_tar_bytes(content)
+        assert not (root / "b.bin").exists()
 
     asyncio.run(run())

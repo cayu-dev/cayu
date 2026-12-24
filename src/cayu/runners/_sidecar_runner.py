@@ -194,6 +194,12 @@ class SidecarProtocolRunner(Runner):
     def _sidecar_limits(self) -> SidecarLimits:
         return SidecarLimits()
 
+    @property
+    def max_exec_stdin_bytes(self) -> int | None:  # type: ignore[override]
+        """The stdin bound commands are checked against, so callers can fit or split."""
+
+        return self._sidecar_limits().max_stdin_bytes
+
     def _needs_health_before_claim(self) -> bool:
         """Whether the first claim must wait for a health check that passed."""
 

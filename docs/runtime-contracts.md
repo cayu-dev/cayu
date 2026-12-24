@@ -17252,21 +17252,22 @@ replacement through the compatibility `write_bytes` path is not atomic: an I/O
 failure, cancellation, or guest-process termination after truncation can leave
 partial content, matching ordinary direct-write behavior. A file too large for
 one command is the exception. A runner whose transport bounds command stdin
-declares it as `max_exec_stdin_bytes` (1 MiB for a brokered sandbox), and
-`write_bytes` then sends the file in parts that fill that bound. The parts gather
-in a private file in the guest's temporary directory, and the last one checks the
-whole content's SHA-256, copies it beside the target and publishes it with one
-rename. Until then readers see what was there before, also when the write fails, is
-cancelled, or the process sending it dies; of two writers, the last to finish wins
-whole. A failed or cancelled write removes its parts. When the writing process dies
-they stay in the temporary directory, which must have room for the file, until the
-sandbox ends. The published file keeps the permissions of the one it replaces, and
-its owner and group where the guest process may set them; without the group, the
-group's permissions are dropped. Conditional
-`replace_bytes` writes a same-directory temporary file and atomically publishes
-it only after the revision precondition matches. A link or relocation after the descriptor is
-opened does not revoke that descriptor capability. Deletion only unlinks the
-workspace name. Tar imports validate archive members,
+declares it as `max_exec_stdin_bytes` (1 MiB for a brokered sandbox, 24 MiB for a
+command sidecar), and `write_bytes` then sends the file in parts that fill that
+bound. The parts gather in a private file in the guest's temporary directory, and
+the last one checks the whole content's SHA-256, copies it beside the target and
+publishes it with one rename. Until then readers see what was there before, also
+when the write fails, is cancelled, or the process sending it dies; of two
+writers, the last to finish wins whole. A failed or cancelled write removes its
+parts. When the writing process dies they stay in the temporary directory, which
+must have room for the file, until the sandbox ends. The published file keeps the
+permissions of the one it replaces, and its owner and group where the guest process
+may set them; without the group, the group's permissions are dropped. Only `write_bytes` splits: `create_bytes`,
+`replace_bytes` and `write_tar_bytes` refuse content that does not fit one command.
+Conditional `replace_bytes` writes a same-directory temporary file and atomically
+publishes it only after the revision precondition matches. A link or relocation
+after the descriptor is opened does not revoke that descriptor capability.
+Deletion only unlinks the workspace name. Tar imports validate archive members,
 their complete content streams, and existing destination constraints before the
 first mutation, then reread and write one member at a time with bounded memory.
 The import is not transactional across either a file or the complete archive;

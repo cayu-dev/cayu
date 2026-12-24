@@ -95,7 +95,7 @@ _COMBINED_EDIT_STDIN_LIMIT_BYTES = 64 * 1024
 # "unsupported"; any
 # non-zero exit is an operational error whose detail is on stderr. Read
 # payloads are base64 on stdout after the status line; write payloads are
-# base64 on stdin. Line lookups answer only
+# base64 on stdin, after the program itself (see _exec_guard). Line lookups answer only
 # "ok <size> <start offset> <end offset> <lines>" and return no file content.
 # A line read ("read-lines") and a text edit ("edit-text") answer "ok", then
 # JSON metadata lines, then each read's bytes as one base64 line.
@@ -1142,14 +1142,31 @@ def read_files_main():
 """
 
 
+_MAIN_MODES = frozenset(
+    {
+        "read",
+        "lines",
+        "write",
+        "delete",
+        "create",
+        "replace",
+        "delete-if-revision",
+        "require-absent",
+        "move-if-revision",
+    }
+)
 _COMBINED_MODES = frozenset({"read-lines", "edit-text"})
 _READ_FILES_MODE = "read-files"
+# Every guard operation: ``_guard_program`` has no program for any other.
+GUARD_MODES = _MAIN_MODES | _COMBINED_MODES | {_READ_FILES_MODE}
 
 
 def _guard_program(mode: str) -> str:
     """The guard program, with the combined modes only when ``mode`` is one."""
 
-    if mode not in _COMBINED_MODES and mode != _READ_FILES_MODE:
+    if mode not in GUARD_MODES:
+        raise ValueError(f"Unknown workspace guard mode: {mode}")
+    if mode in _MAIN_MODES:
         return GUEST_GUARD_PROGRAM
     program = GUEST_GUARD_PROGRAM.removesuffix("\nmain()\n")
     if program == GUEST_GUARD_PROGRAM:
@@ -1937,13 +1954,43 @@ async def _exec_guard(
     output_limit_bytes: int | None = None,
     python_executable: str = GUEST_PYTHON,
 ) -> ExecResult:
-    command = ExecCommand.process(
-        python_executable, "-c", _guard_program(mode), mode, root, rel_path, *extra_args
-    )
-    kwargs: dict[str, object] = {"stdin": stdin, "timeout_s": timeout_s}
-    if output_limit_bytes is not None:
-        kwargs["output_limit_bytes"] = output_limit_bytes
-    return await runner.exec(command, **kwargs)  # type: ignore
+    """Run one guard operation, sending its program on stdin ahead of ``stdin``.
+
+    The bootstrap takes exactly the program's length, so the operation reads only
+    what follows. A payload that fits the runner's declared stdin bound alone, but
+    not beside the program, gets the whole bound: the program is then an argument.
+    """
+
+    program = _guard_program(mode)
+
+    async def run(source: str, standard_input: str | None) -> ExecResult:
+        command = ExecCommand.process(
+            python_executable, "-c", source, mode, root, rel_path, *extra_args
+        )
+        kwargs: dict[str, object] = {"stdin": standard_input, "timeout_s": timeout_s}
+        if output_limit_bytes is not None:
+            kwargs["output_limit_bytes"] = output_limit_bytes
+        return await runner.exec(command, **kwargs)  # type: ignore
+
+    if not _exceeds_stdin_bound(runner, program, stdin):
+        try:
+            return await run(guest_program_bootstrap(program), program + (stdin or ""))
+        except ValueError:
+            # A deferred runner knows its bound only once a command has started it. A
+            # command over the bound was refused before it ran, so sending it again is safe.
+            if not _exceeds_stdin_bound(runner, program, stdin):
+                raise
+    return await run(program, stdin)
+
+
+def _exceeds_stdin_bound(runner: Runner, program: str, stdin: str | None) -> bool:
+    bound = runner.max_exec_stdin_bytes
+    return bound is not None and _utf8_bytes(program) + _utf8_bytes(stdin or "") > bound
+
+
+def _utf8_bytes(text: str) -> int:
+    # Programs and base64 payloads are ASCII, which Python knows without a copy.
+    return len(text) if text.isascii() else len(text.encode("utf-8"))
 
 
 def _guard_status(

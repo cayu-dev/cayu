@@ -37,6 +37,7 @@ from cayu.workspaces import (
     WorkspaceManifestLimits,
 )
 from cayu.workspaces._tar import tar_archive_size_bound
+from cayu.workspaces.base import WorkspaceFileReadRequest, WorkspaceTextReplacement
 
 
 def _workspace(root) -> RunnerWorkspace:
@@ -2083,15 +2084,31 @@ io.BytesIO = reject_memory
     assert not (workspace_root / "result.bin").exists()
 
 
+def _require_docker_admits(command: ExecCommand, *, program_padding: str) -> None:
+    """Fail unless both Docker exec paths admit ``command`` and its program is not in it."""
+
+    from cayu.runners.docker import _build_docker_exec_argv, _validate_docker_exec_argv
+
+    for python_supervisor in (True, False):
+        argv = _build_docker_exec_argv(
+            "docker",
+            "c" * 64,
+            command,
+            cwd="/workspace",
+            env_file="/run/cayu/env",
+            has_stdin=True,
+            pid_file="/run/cayu/command.pid",
+            python_supervisor=python_supervisor,
+        )
+        _validate_docker_exec_argv(argv)
+        assert not any(program_padding in argument for argument in argv)
+
+
 def test_runner_workspace_operation_arguments_fit_docker_exec_limits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from cayu.runners.docker import (
-        _DOCKER_EXEC_MAX_ARGV_BYTES,
-        _build_docker_exec_argv,
-        _validate_docker_exec_argv,
-    )
+    from cayu.runners.docker import _DOCKER_EXEC_MAX_ARGV_BYTES
 
     # Pad the program to twice Docker's whole argv budget: every operation
     # still runs and every command it sends is still admitted, so the
@@ -2158,19 +2175,117 @@ def test_runner_workspace_operation_arguments_fit_docker_exec_limits(
         "write_tar_stream",
     }
     for command in commands:
-        for python_supervisor in (True, False):
-            argv = _build_docker_exec_argv(
-                "docker",
-                "c" * 64,
-                command,
-                cwd="/workspace",
-                env_file="/run/cayu/env",
-                has_stdin=True,
-                pid_file="/run/cayu/command.pid",
-                python_supervisor=python_supervisor,
-            )
-            _validate_docker_exec_argv(argv)
-            assert not any(padding in argument for argument in argv)
+        _require_docker_admits(command, program_padding=padding)
+
+
+def test_every_guard_operation_fits_docker_exec_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every mode ``_guard_program`` serves stays within Docker's limits as it grows.
+
+    The modes come from the set that function dispatches on, so one it serves can't be
+    missing here. A command sent without ``_exec_guard`` is not covered.
+    """
+
+    from cayu.runners.docker import _DOCKER_EXEC_MAX_ARGV_BYTES
+
+    guard = guest_guard_module
+    padding = "#" * (2 * _DOCKER_EXEC_MAX_ARGV_BYTES)
+    monkeypatch.setattr(guard, "GUEST_GUARD_PROGRAM", padding + "\n" + guard.GUEST_GUARD_PROGRAM)
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "a.txt").write_bytes(b"one\ntwo\n")
+    runner = LocalRunner(root, inherit_env=False)
+    original_exec = runner._exec
+    sent: set[str] = set()
+
+    async def admitted_exec(command: ExecCommand, **kwargs: Any) -> ExecResult:
+        _require_docker_admits(command, program_padding=padding)
+        assert command.argv is not None
+        sent.add(command.argv[3])
+        return await original_exec(command, **kwargs)
+
+    monkeypatch.setattr(runner, "_exec", admitted_exec)
+
+    async def call(name: str, path: str | None = None, **kwargs: Any) -> Any:
+        if path is not None:
+            kwargs |= {"rel_path": path, "original_path": path}
+        return await getattr(guard, name)(runner, root=str(root), backend="Runner", **kwargs)
+
+    async def scenario() -> None:
+        content, _, revision, _, _ = await call("guard_read", "a.txt", offset=0, limit=100)
+        assert content == b"one\ntwo\n"
+        span = await call("guard_locate_lines", "a.txt", start_line=2, end_line=2)
+        assert span.start_offset == 4
+        lines = await call(
+            "guard_read_lines",
+            "a.txt",
+            start_line=2,
+            end_line=2,
+            before_bytes=0,
+            after_bytes=0,
+            limit=100,
+            head_limit=0,
+        )
+        assert lines.window.content == b"two\n"
+        (batch,) = await call(
+            "guard_read_files", requests=[WorkspaceFileReadRequest(path="a.txt", max_bytes=100)]
+        )
+        assert batch.content == content
+        edited = await call(
+            "guard_edit_text",
+            "a.txt",
+            replacements=[WorkspaceTextReplacement("two", "2", 1)],
+            expected_revision=revision,
+            max_bytes=100,
+        )
+        assert (root / "a.txt").read_bytes() == b"one\n2\n"
+        replaced = await call(
+            "guard_replace",
+            "a.txt",
+            content=b"replaced",
+            expected_revision=edited.mutation.after_revision,
+        )
+        await call("guard_write", "b.txt", content=b"written")
+        assert (root / "b.txt").read_bytes() == b"written"
+        await call("guard_delete", "b.txt")
+        await call("guard_require_absent", "b.txt")
+        # Content is data, also when it is a program that would answer for the guard.
+        program = b"print('ok')\nraise SystemExit(0)\n"
+        await call("guard_create", "c.py", content=program)
+        assert (root / "c.py").read_bytes() == program
+        await call(
+            "guard_move_if_revision",
+            source_rel_path="a.txt",
+            destination_rel_path="d.txt",
+            expected_revision=replaced.after_revision,
+            original_source_path="a.txt",
+            original_destination_path="d.txt",
+        )
+        await call("guard_delete_if_revision", "d.txt", expected_revision=replaced.after_revision)
+        assert sorted(path.name for path in root.iterdir()) == ["c.py"]
+
+    asyncio.run(scenario())
+    # A new mode has to join the scenario above.
+    assert sent == guard.GUARD_MODES
+    with pytest.raises(ValueError, match="Unknown workspace guard mode"):
+        guard._guard_program("unlisted")
+
+
+@pytest.mark.parametrize("mode", sorted(guest_guard_module.GUARD_MODES))
+def test_guard_programs_stay_far_below_the_argument_limit_of_bounded_runners(mode: str) -> None:
+    """A payload that fills a runner's stdin bound still sends its program as an argument.
+
+    Among the runners that declare a bound, the brokered sandbox names the smallest
+    argument limit, which is also Linux's own. A program over half of it fails here, long
+    before a near-full create or replace would be refused.
+    """
+
+    from cayu.sandbox_broker.client import MAX_COMMAND_ARGUMENT_BYTES
+
+    program = guest_guard_module._guard_program(mode).encode("utf-8")
+    assert len(program) <= MAX_COMMAND_ARGUMENT_BYTES // 2
 
 
 def test_the_program_reader_hands_out_the_program_then_the_stream() -> None:

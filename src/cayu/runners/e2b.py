@@ -1625,14 +1625,21 @@ class E2BRunner(Runner):
         has none: input may be lost, and no exit code shows that this didn't matter. A
         search that never got the matching line exits 1, as if there were none. That
         raises ``_StdinLostError``, which says the send failed and the command is gone.
+
+        A call still waiting at the command's deadline is cancelled, and the command has
+        timed out like any other that outlives it.
         """
 
         sent = False
+        limit = asyncio.timeout_at(deadline)
         try:
-            await handle.send_stdin(standard_input)
-            sent = True
-            await handle.close_stdin()
+            async with limit:
+                await handle.send_stdin(standard_input)
+                sent = True
+                await handle.close_stdin()
         except Exception as failure:
+            if limit.expired():
+                raise TimeoutError from None
             grace = self.cancel_timeout_s
             if deadline is not None:
                 grace = min(grace, max(deadline - asyncio.get_running_loop().time(), 0.0))
