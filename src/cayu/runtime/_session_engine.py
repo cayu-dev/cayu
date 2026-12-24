@@ -567,6 +567,7 @@ from cayu.sessions._invocation_scope import (
 from cayu.sessions._model_failover import ModelFailoverPolicy, ModelTarget
 from cayu.sessions._terminal_evidence import (
     _checkpoint_with_session_run_operation,
+    _session_run_operation_from_checkpoint,
 )
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.cleanup import RecoveryCleanupSupervisor
@@ -4213,6 +4214,11 @@ class SessionEngine(BeforeStopPolicies):
             current_session: Session,
             current_checkpoint: dict[str, Any] | None,
         ) -> dict[str, Any] | None:
+            # A competing resume can claim the session between checkpoint reads.
+            # Its run marker is not unfinished terminal evidence for our predecessor.
+            operation = _session_run_operation_from_checkpoint(current_checkpoint)
+            if operation is not None and operation.run_epoch > current_session.run_epoch:
+                raise SessionRunFenced("Another run claimed the session during resume admission.")
             if (
                 request.failover is not None
                 and pending_round_reader.pending_tool_round_from_checkpoint(

@@ -43,6 +43,7 @@ from cayu.approvals.user_input import (
 from cayu.approvals.wakes import (
     PENDING_WAKE_CHECKPOINT_KEY,
     WAKE_SCHEDULED_INTERRUPTION_TYPE,
+    PendingSessionWake,
     pending_session_wake_digest,
     pending_session_wake_from_checkpoint,
     public_pending_wake_payload,
@@ -418,6 +419,14 @@ class _ClosedApprovalAwaitingModel:
 _ClosedApprovalFailure = Callable[..., AsyncGenerator[Event, None]]
 
 
+_RetainedWork = tuple[
+    PendingToolApproval | None,
+    PendingUserInput | None,
+    pending_rounds.PendingToolRound | None,
+    PendingSessionWake | None,
+]
+
+
 @dataclass(frozen=True)
 class _OrphanedModelCall:
     """A model call a lost run left unfinished, which abandoning settles."""
@@ -519,6 +528,24 @@ class _OrphanedDisposition:
 if TYPE_CHECKING:
     from cayu._application_environment_maintenance import SessionEnvironments
     from cayu.runtime._external_execution_to_wait import _ExternalExecutionToWait
+
+
+def _recovered_wake_payload(wake: PendingSessionWake) -> dict[str, Any]:
+    """Restore the scheduled interruption without answering the parked call."""
+
+    continuation = wake.continuation
+    return {
+        "model_step_id": continuation.model_step_id,
+        "model_attempt_id": continuation.model_attempt_id,
+        "tool_round_id": continuation.tool_round_id,
+        "interruption_type": WAKE_SCHEDULED_INTERRUPTION_TYPE,
+        "wake_id": wake.wake_id,
+        "tool_call_id": continuation.tool_call_id,
+        "source_run_epoch": continuation.source_run_epoch,
+        "pause_digest": pending_session_wake_digest(wake),
+        "wake": public_pending_wake_payload(wake),
+        "continuation": public_pending_user_input_event_payload(continuation),
+    }
 
 
 def _require_undecided_orphan(
@@ -2112,24 +2139,8 @@ class IncompleteSessionRecovery:
         )
         if durable_child_guard is not None:
             return durable_child_guard
-        pending_approval = pending_approval_reader.pending_approval_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-        )
-        pending_user_input, _resolution_intent = user_input_lifecycle_authority_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-            current_run_epoch=session.run_epoch,
-            runtime_session=session,
-        )
-        pending_tool_round = pending_round_reader.pending_tool_round_from_checkpoint(
-            checkpoint,
-            redactor=self._secret_redactor,
-            consume_on_rejection=True,
-            runtime_session=session,
-        )
+        retained_work = self._retained_work_from_checkpoint(checkpoint, session=session)
+        pending_approval, pending_user_input, pending_tool_round, pending_wake = retained_work
         from cayu.sessions._foreground_child_checkpoint import (
             FOREGROUND_CHILD_POST_ACTION_CONTINUATION_KEY,
             post_action_continuation_from_checkpoint,
@@ -2429,6 +2440,17 @@ class IncompleteSessionRecovery:
                 if retained is not None and abandoned_execution_takeover(session)
                 else ()
             )
+            # An open wake holds its own round. Validate the continuation, but
+            # leave the sleeping calls untouched for wake delivery.
+            if pending_wake is not None:
+                retained = pending_wake.continuation
+                if (
+                    active_invocation_profile is None
+                    or retained.session_instance_id != session.instance_id
+                    or retained.source_run_epoch > session.run_epoch
+                    or not pause_belongs_to_invocation(retained, active_invocation_profile)
+                ):
+                    raise
             if not (
                 abandoned_execution_takeover(session)
                 and (attached_takeover or await self.execution_owner(session) == "lost")
@@ -2455,6 +2477,7 @@ class IncompleteSessionRecovery:
                         and (
                             pending_approval is not None
                             or pending_user_input is not None
+                            or pending_wake is not None
                             or pending_children
                         )
                         and active_model_completion is None
@@ -2955,6 +2978,7 @@ class IncompleteSessionRecovery:
                     if active_now != active_model_completion:
                         raise SessionStatusConflict("Lost run's selected model boundary changed.")
                     model_events: tuple[Event, ...] = ()
+                    expected_work = retained_work
                     if active_now is not None:
                         if recover_abandoned_model is not None:
                             model_events = await recover_abandoned_model(
@@ -2989,22 +3013,14 @@ class IncompleteSessionRecovery:
                         recovery_session = boundary.session
                         model_events = (*model_events, *boundary.recovery_events)
                         checkpoint_now = await self._session_store.load_checkpoint(session.id)
-                        approval_now, input_now, round_now = self._retained_work_from_checkpoint(
+                        expected_work = self._retained_work_from_checkpoint(
                             checkpoint_now, session=recovery_session
-                        )
-                    else:
-                        approval_now, input_now, round_now = (
-                            pending_approval,
-                            pending_user_input,
-                            pending_tool_round,
                         )
                     interrupted = await self._interrupt_orphaned_work_without_environment(
                         session=recovery_session,
                         previous_status=previous_status,
                         invocation_context=invocation_context,
-                        pending_approval=approval_now,
-                        pending_user_input=input_now,
-                        pending_round=round_now,
+                        expected_work=expected_work,
                         reason=reason,
                         metadata=metadata,
                     )
@@ -5190,19 +5206,8 @@ class IncompleteSessionRecovery:
                     "metadata": metadata,
                 }
             elif pending_wake is not None:
-                # A crash after the sleep opened: settle it asleep, as the run would have.
-                continuation = pending_wake.continuation
                 interrupt_payload = {
-                    "model_step_id": continuation.model_step_id,
-                    "model_attempt_id": continuation.model_attempt_id,
-                    "tool_round_id": continuation.tool_round_id,
-                    "interruption_type": WAKE_SCHEDULED_INTERRUPTION_TYPE,
-                    "wake_id": pending_wake.wake_id,
-                    "tool_call_id": continuation.tool_call_id,
-                    "source_run_epoch": continuation.source_run_epoch,
-                    "pause_digest": pending_session_wake_digest(pending_wake),
-                    "wake": public_pending_wake_payload(pending_wake),
-                    "continuation": public_pending_user_input_event_payload(continuation),
+                    **_recovered_wake_payload(pending_wake),
                     "recovered": True,
                     "reason": reason,
                     "metadata": metadata,
@@ -7348,11 +7353,7 @@ class IncompleteSessionRecovery:
         checkpoint: dict[str, Any] | None,
         *,
         session: Session,
-    ) -> tuple[
-        PendingToolApproval | None,
-        PendingUserInput | None,
-        pending_rounds.PendingToolRound | None,
-    ]:
+    ) -> _RetainedWork:
         approval = pending_approval_reader.pending_approval_from_checkpoint(
             checkpoint, redactor=self._secret_redactor, consume_on_rejection=True
         )
@@ -7369,7 +7370,12 @@ class IncompleteSessionRecovery:
             consume_on_rejection=True,
             runtime_session=session,
         )
-        return approval, user_input, round_now
+        wake = pending_session_wake_from_checkpoint(checkpoint)
+        if wake is not None and (
+            approval is not None or user_input is not None or round_now is not None
+        ):
+            raise SessionStatusConflict("A pending wake conflicts with other retained work.")
+        return approval, user_input, round_now, wake
 
     async def _interrupt_orphaned_work_without_environment(
         self,
@@ -7377,26 +7383,19 @@ class IncompleteSessionRecovery:
         session: Session,
         previous_status: SessionStatus,
         invocation_context: InvocationContext,
-        pending_approval: PendingToolApproval | None,
-        pending_user_input: PendingUserInput | None,
-        pending_round: pending_rounds.PendingToolRound | None,
+        expected_work: _RetainedWork,
         reason: str,
         metadata: dict[str, Any],
     ) -> IncompleteSessionRecoveryResult:
         """Use ordinary gate and interruption owners, retaining unavailable resources."""
 
         checkpoint = await self._session_store.load_checkpoint(session.id)
-        approval, user_input, round_now = self._retained_work_from_checkpoint(
-            checkpoint, session=session
-        )
+        current_work = self._retained_work_from_checkpoint(checkpoint, session=session)
         # Native admission revalidates the selected incarnation and epoch. Its
         # claimed gate must also be the one selected before any effects settle.
-        if (
-            approval != pending_approval
-            or user_input != pending_user_input
-            or round_now != pending_round
-        ):
+        if current_work != expected_work:
             raise SessionStatusConflict("Lost session's retained work changed.")
+        approval, user_input, round_now, wake = current_work
         pending = approval or user_input or round_now
         active = active_invocation_execution_profile_from_checkpoint(checkpoint)
         if (
@@ -7430,6 +7429,7 @@ class IncompleteSessionRecovery:
         if (
             approval is None
             and user_input is None
+            and wake is None
             and not children
             and not abandoned_attached_task_takeover(session)
         ):
@@ -7475,6 +7475,8 @@ class IncompleteSessionRecovery:
                 interruption_type=_INTERRUPTION_TYPE_USER_INPUT_REQUIRED,
                 **pending_user_input_interruption_payload(user_input),
             )
+        elif wake is not None:
+            payload.update(_recovered_wake_payload(wake))
         if unresolved and (approval is not None or user_input is not None):
             assert pending is not None
             unknown_calls = await self._unknown_tool_calls(
