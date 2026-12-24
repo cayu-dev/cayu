@@ -830,6 +830,49 @@ async def launch(context):
 adapter = ClaudeAgentAdapter(model=model, launch=launch)
 ```
 
+### Run the CLI from a tool
+
+A session's own sandbox, such as one made by `VirtualEgressEnvironmentFactory`, is
+created and closed by its environment, so only a tool in that session can use it.
+Pass the tool's `ctx.runner` to the launcher:
+
+```python
+from cayu.external_agents import CodexAgentAdapter, run_external_agent, runner_agent_launch
+from cayu.tools import Tool, ToolResult
+
+class ReviewTool(Tool):
+    spec = review_spec
+
+    async def run(self, ctx, args):
+        def launch(context):
+            return runner_agent_launch(
+                runner=ctx.runner,
+                cli="/usr/local/bin/codex",
+                environment={},
+                timeout_s=guest_timeout_s,  # from the run's deadline, as above
+            )
+
+        adapter = CodexAgentAdapter(model=model, launch=launch)
+        result = await run_external_agent(app, request, adapter, prompt=args["prompt"])
+        return ToolResult(content=str(result.output))
+```
+
+- `ctx.runner.interactive_process_capability()` is `None` when the sandbox can't open
+  interactive processes; the launch then raises `ValueError` before starting anything.
+- Every process ends with the tool call, also when the call is cancelled or times out,
+  and `ctx.runner` starts no more after it. If the runner can't confirm a stop, the
+  call fails; with `ToolSpec(workspace_mutation=True)` the environment also stays
+  unusable until a stop is confirmed.
+- `CayuApp.drain_environment_cleanups()` and shutdown try an unconfirmed stop again, once
+  per call, and don't report the application as settled while a process may still run.
+- Each process is recorded as `runner.exec.started` and `runner.exec.completed`. Its
+  arguments are left out, because they hold the CLI's prompt and per-run tokens.
+- The sandbox's virtual credentials are declared as secrets of the CLI's output, and the
+  adapters scrub them from what they record. A tool that reads a process itself gets the
+  raw bytes and must remove the process's `secret_values` before returning them.
+- Start the session on the app itself. In a run started through `app.access(subject)`,
+  `ctx.runner` refuses commands and processes, and a tool can't call `run_external_agent`.
+
 ### The CLI's own login in a runner
 
 Where the CLI should run on its own login (a Claude subscription token, a Codex

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 from threading import Lock
 from time import monotonic
-from typing import Any, Literal, NoReturn, cast
+from typing import Any, Literal, NoReturn, TypeVar, cast
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -19,10 +20,11 @@ from pydantic import ValidationError
 from cayu._command_summary import summarize_command
 from cayu._exception_groups import (
     exception_group_children,
+    exception_tree_contains,
     rebuild_exception_group,
     set_exception_cause,
 )
-from cayu._task_wait import await_shielded_task_outcome
+from cayu._task_wait import await_shielded_task_outcome, redeliver_task_cancellation
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
     canonical_durable_json_bytes,
@@ -42,6 +44,8 @@ from cayu.runners import (
     Runner,
     RunnerCommandRecord,
     RunnerExecutionError,
+    RunnerInteractiveProcess,
+    RunnerInteractiveProcessCapability,
     RunnerUnavailableError,
     RunnerWorkloadAuthority,
 )
@@ -106,6 +110,7 @@ _RUNNER_COMMAND_EVIDENCE_MAX_BYTES = 4096
 _RUNNER_COMMAND_EVIDENCE_PREVIEW_MAX_BYTES = 1536
 _DURABLE_RUNNER_OPERATION_SCHEMA = "cayu.durable_runner_operation.v1"
 _DURABLE_RUNNER_OPERATION_LOCK = Lock()
+_ResultT = TypeVar("_ResultT")
 RunnerExecutionObserver = Callable[
     [Literal["started", "completed"], dict[str, Any], int],
     Awaitable[None],
@@ -147,6 +152,7 @@ class InvocationRunnerHandle:
         "__durable_command_receipt",
         "__durable_operation_identity",
         "__execution_observer",
+        "__interactive_processes",
         "__mutation_owner",
         "__publish_execution_arguments",
         "__redactor_snapshot_provider",
@@ -162,6 +168,7 @@ class InvocationRunnerHandle:
         mutation_owner: InvocationWorkspaceMutationOwner | None = None,
         execution_observer: RunnerExecutionObserver | None = None,
         publish_execution_arguments: bool = True,
+        unconfirmed_stops: set[_InvocationInteractiveProcesses] | None = None,
     ) -> None:
         if not isinstance(runner, Runner):
             raise TypeError("Invocation runner handle requires a Runner.")
@@ -186,6 +193,12 @@ class InvocationRunnerHandle:
         self.__mutation_owner = mutation_owner
         self.__execution_observer = execution_observer
         self.__publish_execution_arguments = publish_execution_arguments
+        self.__interactive_processes = _InvocationInteractiveProcesses(
+            runner,
+            execution_observer=execution_observer,
+            mutation_owner=mutation_owner,
+            unconfirmed_stops=unconfirmed_stops,
+        )
 
     async def preflight_exec(
         self,
@@ -370,6 +383,25 @@ class InvocationRunnerHandle:
         if type(supported) is not bool:
             raise TypeError("Runner browser_recording_supported() must return bool.")
         return supported
+
+    def interactive_process_capability(self) -> RunnerInteractiveProcessCapability | None:
+        """Return the runner's interactive processes, each ended with this invocation.
+
+        ``None`` when the runner has none. A start is recorded and refused like
+        ``exec``, but its arguments are never published: a CLI's carry its prompt
+        and per-run tokens. The runner's ``secret_values`` stay declared, on the
+        capability and on each process, for whoever publishes the output.
+        """
+
+        inner = self.__runner.interactive_process_capability()
+        if inner is None:
+            return None
+        return _InvocationInteractiveProcessCapability(self.__interactive_processes, inner)
+
+    def _interactive_process_lifetime(self) -> _InvocationInteractiveProcesses:
+        """The runtime enters this around the tool body; leaving it ends every process."""
+
+        return self.__interactive_processes
 
     async def egress_events_settled(self) -> None:
         """Wait until the events of the egress requests completed so far are emitted."""
@@ -985,6 +1017,378 @@ class _BrowserProfileInvocationRunnerHandle(InvocationRunnerHandle):
             del operation
 
     _exec_private_browser_control = _exec_private_browser_profile
+
+
+class _InvocationInteractiveProcesses:
+    """Own the interactive processes one invocation started, and the tasks that stop them.
+
+    Once the tool body ends, the application keeps this owner in ``unconfirmed_stops``
+    while ``unconfirmed`` holds. ``release_if_confirmed`` is the only way out, so
+    drains, shutdown and the workspace fence all ask the same question.
+    """
+
+    def __init__(
+        self,
+        runner: Runner,
+        *,
+        execution_observer: RunnerExecutionObserver | None,
+        mutation_owner: InvocationWorkspaceMutationOwner | None,
+        unconfirmed_stops: set[_InvocationInteractiveProcesses] | None = None,
+    ) -> None:
+        self.runner = runner
+        self.execution_observer = execution_observer
+        self.mutation_owner = mutation_owner
+        self.unconfirmed_stops = unconfirmed_stops
+        self.stopping: asyncio.Task[BaseException | None] | None = None
+        self.starts: set[asyncio.Task[Any]] = set()
+        # The stop and each process's close.
+        self.stop_tasks: set[asyncio.Task[Any]] = set()
+        self.processes: set[_InvocationInteractiveProcess] = set()
+        self.ended = False
+
+    def require_active(self) -> None:
+        if self.ended:
+            raise RuntimeError("Interactive processes are unavailable after the invocation ended.")
+
+    @contextmanager
+    def admit_start(self) -> Iterator[None]:
+        """Track the current task as one start, refused once the invocation has settled."""
+
+        self.require_active()
+        task = cast("asyncio.Task[Any]", asyncio.current_task())
+        owner = self.mutation_owner
+        with nullcontext() if owner is None else owner.track_current_task():
+            self.starts.add(task)
+            try:
+                yield
+            finally:
+                self.starts.discard(task)
+
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(
+        self, _type: object, primary: BaseException | None, _traceback: object
+    ) -> None:
+        self.ended = True
+        if not self.starts and not self.processes:
+            return
+        if primary is not None and exception_tree_contains(
+            primary, (KeyboardInterrupt, SystemExit, GeneratorExit)
+        ):
+            # A supervisory exit must not wait for the guest. Without a running loop
+            # (a coroutine closed after its loop ended) nothing can stop it from here.
+            with suppress(RuntimeError):
+                asyncio.get_running_loop()
+                self._start_stop()
+            self._hand_off_unconfirmed()
+            return
+        try:
+            outcome = await await_shielded_task_outcome(self._start_stop())
+        finally:
+            self._hand_off_unconfirmed()
+        failure = outcome.result if outcome.error is None else outcome.error
+        cancellation = (
+            primary if isinstance(primary, asyncio.CancelledError) else outcome.cancellation
+        )
+        if cancellation is not None:
+            if failure is not None:
+                prior = runner_cancellation_failure(cancellation)
+                cause = (
+                    failure
+                    if prior is None
+                    else BaseExceptionGroup(
+                        "Runner command and interactive process cleanup failed.", [prior, failure]
+                    )
+                )
+                attach_runner_cancellation_failure(cancellation, cause)
+                set_exception_cause(cancellation, cause)
+            if outcome.cancellation is not None:
+                await redeliver_task_cancellation(
+                    outcome.cancellation_requests_consumed, cancellation=outcome.cancellation
+                )
+            if cancellation is primary:
+                return
+            raise cancellation
+        if failure is None:
+            return
+        if primary is None:
+            raise failure
+        raise BaseExceptionGroup(
+            "Tool execution and interactive process cleanup failed.", [primary, failure]
+        )
+
+    @property
+    def running_tasks(self) -> set[asyncio.Task[Any]]:
+        """Every start, stop and close of this invocation still running in this process."""
+
+        return {task for task in (*self.starts, *self.stop_tasks) if not task.done()}
+
+    @property
+    def unconfirmed(self) -> bool:
+        """Whether a task here still runs, or a process may still run in the guest."""
+
+        if self.running_tasks:
+            # They use the runner's clients, whatever became of the guest.
+            return True
+        # A managed runner's finalization can prove the guest side for the whole sandbox.
+        quiescent = getattr(self.runner, "workspace_mutations_quiescent", None) is True
+        return bool(self.processes) and not quiescent
+
+    def retry_stop(self) -> asyncio.Task[BaseException | None] | None:
+        """Join or start one stop; ``None`` while another event loop holds the work."""
+
+        loop = asyncio.get_running_loop()
+        if any(task.get_loop() is not loop for task in self.running_tasks):
+            return None
+        return self._start_stop()
+
+    def own_stop_task(self, task: asyncio.Task[Any]) -> None:
+        self.stop_tasks.add(task)
+        if self.ended and self.unconfirmed_stops is not None:
+            self.unconfirmed_stops.add(self)
+        task.add_done_callback(self._stop_task_finished)
+
+    def _start_stop(self) -> asyncio.Task[BaseException | None]:
+        """Join the stop under way, or start one for what is still open."""
+
+        if self.stopping is None or self.stopping.done():
+            self.stopping = asyncio.create_task(self._stop())
+            self.own_stop_task(self.stopping)
+        return self.stopping
+
+    def _stop_task_finished(self, task: asyncio.Task[Any]) -> None:
+        self.stop_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()  # Retrieved: what is left open says whether it failed.
+        self.release_if_confirmed()
+
+    def release_if_confirmed(self) -> None:
+        if self.unconfirmed_stops is not None and not self.unconfirmed:
+            self.unconfirmed_stops.discard(self)
+
+    async def _stop(self) -> BaseException | None:
+        """Close every process and return the first stop the runner could not confirm."""
+
+        starts = tuple(self.starts)
+        for start in starts:
+            start.cancel()
+        if starts:
+            await asyncio.wait(starts)
+        processes = tuple(self.processes)
+        outcomes = await asyncio.gather(
+            *(process.close() for process in processes), return_exceptions=True
+        )
+        failure: BaseException | None = None
+        for process, error in zip(processes, outcomes, strict=True):
+            if error is None:
+                continue
+            error = sanitize_runner_failure(error, runner=self.runner)
+            await process.execution.completed(error=error)
+            failure = failure or error
+        return failure
+
+    def _hand_off_unconfirmed(self) -> None:
+        """Leave what isn't confirmed stopped to the application, and to the workspace fence."""
+
+        if self.unconfirmed_stops is not None and self.unconfirmed:
+            self.unconfirmed_stops.add(self)
+        if self.mutation_owner is not None and (self.starts or self.processes):
+            self.mutation_owner.fail_closed(self._settled)
+
+    async def _settled(self) -> bool:
+        """Retry the stop for the workspace fence; ``True`` once nothing is left open."""
+
+        if self.unconfirmed and self.retry_stop() is not None:
+            await asyncio.wait(self.running_tasks)
+        return not self.unconfirmed
+
+
+class _InteractiveExecution:
+    """The ``runner.exec`` evidence of one interactive process."""
+
+    def __init__(self, scope: _InvocationInteractiveProcesses, command: ExecCommand) -> None:
+        self._runner = scope.runner
+        self._observer = scope.execution_observer
+        self._started_at = monotonic()
+        self._completed = False
+        self._payload: dict[str, Any] = {
+            "execution_id": str(uuid4()),
+            "adapter": _safe_runner_adapter(scope.runner),
+            "command": {"kind": command.kind, "arguments_state": "unavailable"},
+        }
+
+    async def started(self) -> None:
+        if self._observer is not None:
+            await self._observer("started", dict(self._payload), 0)
+
+    async def completed(
+        self, *, exit_code: int | None = None, error: BaseException | None = None
+    ) -> None:
+        """Record the end once: its exit code, a failure, or a stop before it exited."""
+
+        if self._observer is None or self._completed:
+            return
+        self._completed = True
+        payload = {
+            **self._payload,
+            "duration_ms": max(0, int((monotonic() - self._started_at) * 1000)),
+        }
+        if exit_code is not None:
+            # The process reports only its code, not whether a timeout or a stop ended it.
+            payload["exit_code"] = exit_code
+        elif error is None or isinstance(error, asyncio.CancelledError):
+            payload["cancelled"] = True
+        if error is not None:
+            diagnostic = _safe_runner_execution_error(self._runner, error).diagnostic
+            for field in ("error_type", "errno", "errno_code", "execution_phase"):
+                payload[field] = diagnostic[field]
+        await self._observer("completed", payload, 0)
+
+
+class _InvocationInteractiveProcessCapability(RunnerInteractiveProcessCapability):
+    def __init__(
+        self, scope: _InvocationInteractiveProcesses, inner: RunnerInteractiveProcessCapability
+    ) -> None:
+        self.__scope = scope
+        self.__inner = inner
+
+    @property
+    def secret_values(self) -> tuple[str, ...]:
+        return self.__inner.secret_values
+
+    @property
+    def environment_in_arguments(self) -> bool:
+        return self.__inner.environment_in_arguments
+
+    async def open_interactive_process(
+        self,
+        command: ExecCommand,
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout_s: int | None = None,
+    ) -> RunnerInteractiveProcess:
+        command = copy_exec_command(command)
+        env = None if env is None else copy_runner_env(env, inherit_env=False)
+        outcome = await await_invocation_operation(
+            lambda: self.__start(command, cwd=cwd, env=env, timeout_s=timeout_s)
+        )
+        process = outcome.result
+        error = outcome.error
+        if error is not None:
+            process = self.failed_start_process(error)
+        failure: BaseException
+        if outcome.cancellation is not None:
+            failure = outcome.cancellation
+        elif error is None:
+            return cast("RunnerInteractiveProcess", process)
+        elif isinstance(error, (Exception, asyncio.CancelledError)):
+            failure = sanitize_runner_failure(error, runner=self.__scope.runner)
+        else:
+            failure = error
+        if process is not None:
+            # The caller gets no process, so the error carries what must be closed.
+            self.retain_failed_start(failure, process)
+        raise failure from None
+
+    async def __start(
+        self, command: ExecCommand, *, cwd: str | None, env: dict[str, str] | None, timeout_s: Any
+    ) -> RunnerInteractiveProcess:
+        scope = self.__scope
+        with scope.admit_start():
+            execution = _InteractiveExecution(scope, command)
+            await execution.started()
+            try:
+                inner = await self.__inner.open_interactive_process(
+                    command, cwd=cwd, env=env, timeout_s=timeout_s
+                )
+            except BaseException as error:
+                pending = self.failed_start_process(error)
+                if pending is None:
+                    await execution.completed(error=error)
+                else:
+                    process = _InvocationInteractiveProcess(scope, pending, execution)
+                    self.retain_failed_start(error, process)
+                raise
+            return _InvocationInteractiveProcess(scope, inner, execution)
+
+
+class _InvocationInteractiveProcess(RunnerInteractiveProcess):
+    """One process of the invocation. Only ``close`` still works after it ended."""
+
+    def __init__(
+        self,
+        scope: _InvocationInteractiveProcesses,
+        process: RunnerInteractiveProcess,
+        execution: _InteractiveExecution,
+    ) -> None:
+        self.__scope = scope
+        self.__process = process
+        self.execution = execution
+        self.__exit_code: int | None = None
+        self.__closing: asyncio.Task[None] | None = None
+        scope.processes.add(self)
+
+    @property
+    def secret_values(self) -> tuple[str, ...]:
+        return self.__process.secret_values
+
+    async def write(self, data: bytes) -> None:
+        await self.__use(lambda: self.__process.write(data))
+
+    async def close_stdin(self) -> None:
+        await self.__use(self.__process.close_stdin)
+
+    async def read(self) -> bytes:
+        return await self.__use(self.__process.read)
+
+    async def wait(self) -> int:
+        self.__exit_code = await self.__use(self.__process.wait)
+        return self.__exit_code
+
+    async def __use(self, operation: Callable[[], Awaitable[_ResultT]]) -> _ResultT:
+        try:
+            self.__scope.require_active()
+            return await operation()
+        except (BrokenPipeError, ConnectionResetError):
+            # Callers tell a closed stdin from a failure by these types.
+            raise
+        except Exception as error:
+            failure = sanitize_runner_failure(error, runner=self.__scope.runner)
+        raise failure from None
+
+    async def close(self) -> None:
+        """Stop the process. Concurrent callers join one stop; a failed one is retried."""
+
+        closing = self.__closing
+        if closing is None or (
+            closing.done() and (closing.cancelled() or closing.exception() is not None)
+        ):
+            closing = self.__closing = asyncio.create_task(self.__close())
+            self.__scope.own_stop_task(closing)
+        await asyncio.shield(closing)
+
+    async def __close(self) -> None:
+        try:
+            await self.__process.close()
+        except Exception as error:
+            failure = sanitize_runner_failure(error, runner=self.__scope.runner)
+        else:
+            try:
+                await self.execution.completed(exit_code=self.__exit_code)
+            finally:
+                self.__scope.processes.discard(self)
+            return
+        raise failure from None
+
+
+def invocation_interactive_processes(runner: object) -> AbstractAsyncContextManager[None]:
+    """End the interactive processes a tool body starts through ``runner`` with that body."""
+
+    if isinstance(runner, InvocationRunnerHandle):
+        return runner._interactive_process_lifetime()
+    return nullcontext()
 
 
 def _durable_runner_resource_identity(runner: Runner) -> str | None:
@@ -1894,6 +2298,7 @@ def invocation_runner_handle(
     publish_execution_arguments: bool = True,
     allow_private_browser_profile_io: bool = False,
     allow_private_browser_control_io: bool = False,
+    unconfirmed_stops: set[_InvocationInteractiveProcesses] | None = None,
 ) -> InvocationRunnerHandle | None:
     """Build the narrow runtime runner capability for one tool invocation."""
 
@@ -1913,6 +2318,7 @@ def invocation_runner_handle(
         mutation_owner=mutation_owner,
         execution_observer=execution_observer,
         publish_execution_arguments=publish_execution_arguments,
+        unconfirmed_stops=unconfirmed_stops,
     )
 
 

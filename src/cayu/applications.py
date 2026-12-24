@@ -5756,6 +5756,8 @@ class CayuApp(
             not task.done() for task in self._detached_environment_work()
         ) or retained_isolated_tool_cleanups_unresolved(self._admission):
             late["environment_cleanups"] = "late_work"
+        if self._tool_round_executor.invocation.resources.process_stops_unconfirmed():
+            late["environment_cleanups"] = "late_work"
         provider = self.provider_operation_cancellation_status()
         # A rejection after sealing is a provider operation left without a
         # cancellation owner; report each one in the attempt that saw it.
@@ -5878,6 +5880,8 @@ class CayuApp(
         an environment's artifact store, for abandoned
         secret resolutions, which may still use its vault or credential proxy,
         and for isolated tool process cleanups, retrying failed ones once.
+        So it does for interactive processes a tool left open and whose stop the
+        runner hasn't confirmed: it returns False while one may still run.
 
         This is not a durable allocation census. After restart, use
         ``recover_incomplete_session`` (including for terminal sessions) to
@@ -5919,6 +5923,8 @@ class CayuApp(
             )
             return retained_drained and parked_drained and idle_released and isolated_drained
 
+        process_stops = self._tool_round_executor.invocation.resources
+        process_stops.retry_unconfirmed_process_stops()
         # Hung detached work must not skip environment cleanup; it only has to
         # settle before owned resources close, which this result also gates.
         # Cleanup runs in this task so a caller's cancellation reaches it as is.
@@ -5935,7 +5941,8 @@ class CayuApp(
         finally:
             # The waiter only observes; stopping it cancels no work.
             detached_work.cancel()
-        return combine_drain_results((cleanup, detached_work.result()))
+        stopped = not process_stops.process_stops_unconfirmed()
+        return combine_drain_results((cleanup, detached_work.result(), stopped))
 
     def _detached_session_store_work(self) -> set[asyncio.Future[Any]]:
         """Claim and lease writes that outlived the work that started them."""

@@ -66,6 +66,7 @@ from cayu.tools._resources import (
     invocation_workspace_handle,
 )
 from cayu.tools._runner import (
+    _InvocationInteractiveProcesses,
     invocation_runner_handle,
 )
 from cayu.tools._terminal_bounds import terminal_payload_limit
@@ -154,6 +155,9 @@ class ToolInvocationResources:
         self._browser_control_service = browser_control_service
         self._clock = clock
         self._detached_secret_resolutions: set[asyncio.Task[Any]] = set()
+        # Interactive processes whose stop no caller could confirm. Each removes itself
+        # once it is confirmed, whoever retried it.
+        self._unconfirmed_process_stops: set[_InvocationInteractiveProcesses] = set()
 
     async def _session_store_identity(self) -> str | None:
         try:
@@ -162,7 +166,29 @@ class ToolInvocationResources:
             return None
 
     def detached_environment_work(self) -> set[asyncio.Future[Any]]:
-        return set(self._detached_secret_resolutions)
+        return {
+            *self._detached_secret_resolutions,
+            *(
+                task
+                for owner in self._unconfirmed_process_stops
+                for task in owner.running_tasks
+                if task.get_loop() is asyncio.get_running_loop()
+            ),
+        }
+
+    def retry_unconfirmed_process_stops(self) -> None:
+        """Start one stop for each process left open, or join the one under way."""
+
+        for owner in tuple(self._unconfirmed_process_stops):
+            if owner.unconfirmed:
+                owner.retry_stop()
+
+    def process_stops_unconfirmed(self) -> bool:
+        """Whether a process, or a task stopping it, may still run, without retrying."""
+
+        for owner in tuple(self._unconfirmed_process_stops):
+            owner.release_if_confirmed()
+        return bool(self._unconfirmed_process_stops)
 
     def _retain_detached_secret_resolution(self, task: asyncio.Task[Any]) -> None:
         # The resolver consumes its own outcome; this only keeps it owned.
@@ -264,6 +290,7 @@ class ToolInvocationResources:
                 mutation_owner=workspace_mutation_owner,
                 execution_observer=observe_runner_execution,
                 publish_execution_arguments=registered_tool.publish_arguments,
+                unconfirmed_stops=self._unconfirmed_process_stops,
                 allow_private_browser_profile_io=allow_private_browser_profile_io,
                 allow_private_browser_control_io=(
                     type(registered_tool.tool) is BrowserSessionTool

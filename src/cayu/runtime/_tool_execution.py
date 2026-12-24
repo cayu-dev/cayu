@@ -55,6 +55,7 @@ from cayu.runtime._phase_timing import phase_scope
 from cayu.runtime._tool_identity import tool_idempotency_key as tool_idempotency_key
 from cayu.tools._invocation_lifetime import tool_invocation_lifetime
 from cayu.tools._runner import (
+    invocation_interactive_processes,
     is_current_runner_cancellation_group,
     sanitize_runner_failure_group,
 )
@@ -799,7 +800,10 @@ async def _run_tool(
                     if inference_scope is not None:
                         async with inference_scope.lifetime():
                             with tool_invocation_lifetime(ctx, run_time_stops_at=run_time_stops_at):
-                                async with model_data_access():
+                                async with (
+                                    model_data_access(),
+                                    invocation_interactive_processes(ctx.runner),
+                                ):
                                     with (
                                         session_knowledge_labels(ctx.session_labels),
                                         agent_knowledge_scope(ctx.agent_knowledge_scope),
@@ -808,7 +812,10 @@ async def _run_tool(
                                         result = await tool.run(ctx, arguments)
                     else:
                         with tool_invocation_lifetime(ctx, run_time_stops_at=run_time_stops_at):
-                            async with model_data_access():
+                            async with (
+                                model_data_access(),
+                                invocation_interactive_processes(ctx.runner),
+                            ):
                                 with (
                                     session_knowledge_labels(ctx.session_labels),
                                     agent_knowledge_scope(ctx.agent_knowledge_scope),

@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import ExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
 from cayu._task_wait import await_shielded_task_outcome, restore_task_cancellation_requests
@@ -31,6 +31,9 @@ from cayu.external_agents.base import ExternalAgentLaunch
 from cayu.runners.base import ExecCommand, Runner, RunnerInteractiveProcess, RunnerPortForward
 from cayu.runners.docker import DockerRunner
 from cayu.vaults.base import SecretResolver
+
+if TYPE_CHECKING:
+    from cayu.tools.base import RunnerHandle
 
 _T = TypeVar("_T")
 _LOGGER = logging.getLogger(__name__)
@@ -267,7 +270,7 @@ def _shim_frame(kind: bytes, payload: bytes = b"") -> bytes:
     return kind + struct.pack(">I", len(payload)) + payload
 
 
-def _no_interactive_processes(runner: Runner) -> str:
+def _no_interactive_processes(runner: Runner | RunnerHandle | None) -> str:
     # Imported here: only this refusal names the broker's runner.
     from cayu.sandbox_broker.runner import BrokeredSandboxRunner
 
@@ -287,7 +290,7 @@ def _no_interactive_processes(runner: Runner) -> str:
 @asynccontextmanager
 async def runner_agent_launch(
     *,
-    runner: Runner,
+    runner: Runner | RunnerHandle | None,
     cli: str,
     environment: Mapping[str, str],
     cwd: str | None = None,
@@ -310,6 +313,9 @@ async def runner_agent_launch(
     guest process and returns only after the runner confirmed each whole
     process tree exited. ``timeout_s`` bounds each guest process even if this
     host disappears.
+
+    A tool passes its own ``ctx.runner`` to run the CLI in its session's sandbox;
+    whatever the launch left running then ends with the tool call.
 
     The yielded ``cwd`` is a host directory, because the SDK starts the stand-in
     there; in the guest the same path is a link to the working directory, so a
@@ -337,7 +343,9 @@ async def runner_agent_launch(
     guest_home = guest_environment.pop("HOME", _GUEST_HOME)
     if type(max_processes) is not int or max_processes < 1:
         raise ValueError("max_processes must be a positive integer.")
-    capability = runner.interactive_process_capability()
+    # A tool's runner may be any RunnerHandle, which need not have the method.
+    discover = getattr(runner, "interactive_process_capability", None)
+    capability = None if discover is None else discover()
     if capability is None:
         raise ValueError(_no_interactive_processes(runner))
     if (login_env or login_files) and capability.environment_in_arguments:
