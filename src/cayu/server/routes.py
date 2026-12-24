@@ -23,7 +23,6 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.params import Body
 from fastapi.responses import JSONResponse, Response
-from fastapi.routing import APIRoute
 from fastapi.utils import create_model_field
 from pydantic import (
     BaseModel,
@@ -42,6 +41,7 @@ from sse_starlette.sse import EventSourceResponse
 from cayu.session_metadata import MAX_SESSION_TITLE_LENGTH, validate_title
 
 if TYPE_CHECKING:
+    from fastapi.routing import APIRoute
     from starlette.types import Receive, Scope, Send
 
 from cayu import _application_accounting as accounting
@@ -373,7 +373,7 @@ from cayu.server.evals_registry import (
 from cayu.server.evals_worker import EvalRunCoordinator
 from cayu.server.inbox import InboxAccess, InboxItemKind, KnowledgeSeen
 from cayu.server.project_routes import register_project_routes
-from cayu.server.proxy_identity import ControlPlaneRoles
+from cayu.server.proxy_identity import ControlPlaneRoles, _bind_routes, _ControlPlaneRoute
 from cayu.server.sse import (
     SSE_ERROR_TEXT_MAX_BYTES,
     SSE_OBSERVER_MAX_BYTES,
@@ -562,7 +562,7 @@ def _private_no_store_validation_error_response(detail: str) -> JSONResponse:
     )
 
 
-class _BoundedPrivateJsonBodyRoute(APIRoute):
+class _BoundedPrivateJsonBodyRoute(_ControlPlaneRoute):
     """Bound and sanitize a private JSON body before validation can expose input."""
 
     max_request_bytes: int
@@ -858,7 +858,7 @@ def _task_schedule_route_class(auth: AuthDependency | None) -> type[APIRoute]:
 def _private_tool_discovery_view_route_class(cayu_app: Any) -> type[APIRoute]:
     """Bind redacted diagnostics to an always-private tool-view route."""
 
-    class _PrivateToolDiscoveryViewRoute(APIRoute):
+    class _PrivateToolDiscoveryViewRoute(_ControlPlaneRoute):
         """Keep every tool-view response private and content-minimized."""
 
         def get_route_handler(self):
@@ -4712,7 +4712,7 @@ def create_router(
                 coordinator.start()
             yield
 
-    router = APIRouter(prefix=api_prefix, lifespan=evals_lifespan)
+    router = APIRouter(prefix=api_prefix, lifespan=evals_lifespan, route_class=_ControlPlaneRoute)
     # Artifact lists and overview counts read the session store's artifact index.
     artifact_index = ArtifactIndexReads(session_store)
     bounded_control_plane_router = APIRouter(route_class=_BoundedControlPlaneRequestRoute)
@@ -9996,4 +9996,4 @@ def create_router(
     router.include_router(bounded_captured_evaluation_router)
     router.include_router(bounded_evals_router)
     router.include_router(bounded_memory_report_router)
-    return router
+    return _bind_routes(router)

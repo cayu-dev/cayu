@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import tomllib
+from pathlib import Path
 
 import pytest
 from pydantic import BaseModel, ValidationError
@@ -608,6 +610,32 @@ def test_create_server_accepts_only_a_resolved_server_config() -> None:
         create_server(CayuApp(), config={"access": {"kind": "open"}})
 
 
+def test_supported_fastapi_range_matches_the_extras_and_warning(monkeypatch, caplog):
+    import fastapi
+
+    from cayu.server import _SUPPORTED_FASTAPI_MINORS, _warn_unsupported_fastapi
+
+    project = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text())
+    extras = project["project"]["optional-dependencies"]
+    pins = {
+        name: [item for item in items if item.startswith("fastapi")]
+        for name, items in extras.items()
+    }
+    versions = _SUPPORTED_FASTAPI_MINORS
+    requirement = f"fastapi>=0.{versions.start},<0.{versions.stop}"
+    assert {name for name, items in pins.items() if items} >= {
+        "all",
+        "dev",
+        "oidc",
+        "server",
+        "server-settings",
+    }
+    assert all(items == [requirement] for items in pins.values() if items)
+    monkeypatch.setattr(fastapi, "__version__", f"0.{versions.stop}.0")
+    _warn_unsupported_fastapi()
+    assert requirement in caplog.text
+
+
 @pytest.mark.parametrize("mounted", [False, True])
 @pytest.mark.parametrize(
     ("version", "warn"),
@@ -630,7 +658,7 @@ def test_server_warns_outside_supported_fastapi_range(monkeypatch, caplog, versi
     warnings = [record.message for record in caplog.records if "FastAPI version" in record.message]
     if warn:
         assert len(warnings) == 1
-        assert version in warnings[0] and "fastapi>=0.115,<0.137" in warnings[0]
+        assert version in warnings[0]
     else:
         assert not warnings
 

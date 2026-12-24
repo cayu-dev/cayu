@@ -7,6 +7,8 @@ import re
 import sys
 import time
 import uuid
+from copy import copy
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,7 +19,7 @@ jwt = pytest.importorskip("jwt")
 
 import httpx
 from cryptography.hazmat.primitives.asymmetric import ec
-from fastapi import Depends, FastAPI, HTTPException, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, WebSocket, routing
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from jwt.algorithms import ECAlgorithm
@@ -43,6 +45,8 @@ from cayu.server.proxy_identity import (
     PROXY_IDENTITY_ISSUER_VARIABLE,
     PROXY_IDENTITY_JWKS_URL_VARIABLE,
     PROXY_IDENTITY_TOKEN_TYPE,
+    _bind_routes,
+    _ControlPlaneRoute,
     proxy_identity_configured,
 )
 
@@ -334,19 +338,77 @@ def test_a_member_may_read_and_decide(client, signing_key, method, path) -> None
     assert response.status_code not in {401, 403}, response.text
 
 
+def _api_routes(server: FastAPI) -> dict[tuple[str, str], APIRoute]:
+    # Keep converters such as :path and routes excluded from OpenAPI.
+    return {
+        ("GET" if method == "HEAD" else method, route.path.removeprefix("/api")): original
+        for route in getattr(routing, "iter_route_contexts", iter)(server.routes)
+        if isinstance(original := getattr(route, "original_route", route), APIRoute)
+        and route.path.startswith("/api/")
+        for method in route.methods
+    }
+
+
+def test_included_routes_keep_their_prefix_and_converter_even_outside_the_schema():
+    server = FastAPI()
+    child = APIRouter()
+    child.add_api_route(
+        "/item/{key:path}", lambda: None, methods=["PATCH"], include_in_schema=False
+    )
+    parent = APIRouter()
+    parent.include_router(child, prefix="/nested")
+    server.include_router(parent, prefix="/api")
+    assert set(_api_routes(server)) == {("PATCH", "/nested/item/{key:path}")}
+
+
+def test_control_plane_route_preserves_the_handler_and_schema() -> None:
+    from cayu.server import create_router
+
+    app = CayuApp()
+    router = create_router(cayu_app=app, session_store=app.session_store, task_store=None)
+    [health] = [
+        route
+        for route in router.routes
+        if isinstance(route, APIRoute) and route.path == "/api/health"
+    ]
+    assert type(health) is _ControlPlaneRoute
+    assert type(health).get_route_handler is APIRoute.get_route_handler
+    plain = FastAPI()
+    plain.add_api_route(health.path, health.endpoint, response_model=health.response_model)
+    marked = FastAPI()
+    marked.router.routes.append(health)
+    assert marked.openapi() == plain.openapi()
+    with TestClient(plain) as before, TestClient(marked) as after:
+        assert before.get(health.path).json() == after.get(health.path).json() == {"ok": True}
+
+
 def test_every_member_route_is_a_control_plane_route() -> None:
+    from starlette.requests import Request
+
     server = create_server(
         CayuApp(),
         config=ServerConfig.protected(BasicAuth(username=OPERATOR[0], password=OPERATOR[1])),
     )
-    routes = {
-        ("GET" if method == "HEAD" else method, route.path.removeprefix("/api"))
-        for route in server.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/api/")
-        for method in route.methods
-    }
-
-    assert _READ_AND_DECIDE_ROUTES - routes == set()
+    roles = ControlPlaneRoles()
+    roles.add_api_path("/api")
+    member = AuthContext(subject="person", claims={"role": "member"})
+    routes = _api_routes(server)
+    assert routes.keys() >= _READ_AND_DECIDE_ROUTES
+    for (method, template), route in routes.items():
+        path = "/api" + re.sub(r"\{[^}]+\}", "item", template)
+        request = Request(
+            {
+                "type": "http",
+                "method": method,
+                "path": path,
+                "route": route,
+                "endpoint": route.endpoint,
+            }
+        )
+        assert roles.permits(request, member) == ((method, template) in _READ_AND_DECIDE_ROUTES), (
+            method,
+            template,
+        )
 
 
 #: Control-plane routes that change state and stay with admins and developers, by the
@@ -553,18 +615,13 @@ def feature_servers(jwks, tmp_path, monkeypatch) -> dict[str, FastAPI]:
     }
 
 
-def _mutating_routes(server: FastAPI) -> set[tuple[str, str]]:
-    return {
-        (method, route.path.removeprefix("/api"))
-        for route in server.routes
-        if isinstance(route, APIRoute) and route.path.startswith("/api/")
-        for method in route.methods
-        if method not in {"GET", "HEAD", "OPTIONS"}
-    }
-
-
 def test_every_mutating_route_says_whether_members_may_use_it(feature_servers) -> None:
-    mutating = set().union(*(_mutating_routes(server) for server in feature_servers.values()))
+    mutating = {
+        (method, path)
+        for server in feature_servers.values()
+        for method, path in _api_routes(server)
+        if method not in {"GET", "OPTIONS"}
+    }
     full_access = frozenset().union(*_FULL_ACCESS_MUTATIONS.values())
 
     unnamed = mutating - _READ_AND_DECIDE_ROUTES - full_access - _OWN_CREDENTIAL_MUTATIONS
@@ -640,6 +697,31 @@ def test_the_member_routes_follow_the_api_path_of_a_mounted_control_plane(
     assert auth.control_plane_roles.api_paths == {"/cayu/api"}
     assert client.get("/cayu/api/sessions", headers=member).status_code == 200
     assert client.delete("/cayu/api/sessions/missing", headers=member).status_code == 403
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+def test_member_access_with_path_parameters(jwks, signing_key, mounted) -> None:
+    from cayu.server import AuthenticatedAccess, ServerApiConfig, mount_cayu
+
+    auth = _auth(jwks)
+    prefix = "/groups/{group_id}"
+    if mounted:
+        server = FastAPI()
+        mount_cayu(
+            server,
+            CayuApp(),
+            path=prefix,
+            access=AuthenticatedAccess(dependency=auth),
+            dashboard=False,
+        )
+    else:
+        config = ServerConfig.protected(auth, api=ServerApiConfig(path=prefix + "/api"))
+        server = create_server(CayuApp(), config=config)
+
+    member = _as(_token(signing_key, role="member"))
+    with TestClient(server) as client:
+        assert client.get("/groups/demo/api/sessions", headers=member).status_code == 200
+        assert client.delete("/groups/demo/api/sessions/missing", headers=member).status_code == 403
 
 
 def test_a_role_rule_that_knows_no_api_path_refuses_members(jwks, signing_key) -> None:
@@ -936,7 +1018,6 @@ def test_duplicate_browser_origin_headers_are_refused(client, signing_key, heade
 @pytest.mark.parametrize("prefix", ["/api", ""])
 @pytest.mark.parametrize("role", ["member", "developer", "admin"])
 def test_inbox_roles_with_either_matched_template(jwks, signing_key, monkeypatch, prefix, role):
-    from starlette.routing import Route
     from tests.server.test_server_inbox import _app, _pause, _wait_for_status
 
     from cayu.server._inbox_routes import _session_item_id, _SessionLocator
@@ -948,7 +1029,8 @@ def test_inbox_roles_with_either_matched_template(jwks, signing_key, monkeypatch
         # Simulate both framework representations at the real auth boundary.
         route = request.scope["route"]
         template = prefix + route.path.removeprefix("/api")
-        request.scope["route"] = Route(template, route.endpoint, methods=route.methods)
+        request.scope["route"] = copy(route)
+        request.scope["route"].path = template
         seen.add(template)
         return await original(self, request)
 
@@ -996,17 +1078,18 @@ def test_inbox_roles_with_either_matched_template(jwks, signing_key, monkeypatch
 )
 def test_relative_template_requires_the_configured_api_under_a_mount(path, permitted):
     from starlette.requests import Request
-    from starlette.routing import Route
 
     roles = ControlPlaneRoles()
     roles.add_api_path("/agent/api")
+    route = _ControlPlaneRoute("/inbox/{item_id}/settle", lambda: None, methods=["POST"])
+    _bind_routes(APIRouter(routes=[route]))
     request = Request(
         {
             "type": "http",
             "method": "POST",
             "root_path": "/outer",
             "path": path,
-            "route": Route("/inbox/{item_id}/settle", lambda _: None, methods=["POST"]),
+            "route": route,
         }
     )
     assert (
@@ -1015,22 +1098,181 @@ def test_relative_template_requires_the_configured_api_under_a_mount(path, permi
     )
 
 
+@pytest.mark.parametrize("template", ["/settle", "/other/inbox/{item_id}/settle"])
+def test_member_route_requires_a_consistent_template(template):
+    from starlette.requests import Request
+
+    roles = ControlPlaneRoles()
+    roles.add_api_path("/api")
+    route = _ControlPlaneRoute("/inbox/{item_id}/settle", lambda: None, methods=["POST"])
+    _bind_routes(APIRouter(routes=[route]))
+    route.path = template
+    request = Request(
+        {"type": "http", "method": "POST", "path": "/api/inbox/item/settle", "route": route}
+    )
+    assert not roles.permits(request, AuthContext(subject="person", claims={"role": "member"}))
+
+
+def test_host_route_with_a_member_template_cannot_stand_in_for_an_included_route():
+    from starlette.requests import Request
+
+    from cayu.server import create_router
+
+    roles = ControlPlaneRoles()
+    roles.add_api_path("/environments")
+    app = CayuApp()
+    router = create_router(
+        cayu_app=app, session_store=app.session_store, task_store=None, api_path="/environments"
+    )
+    template = "/environments/{environment_name:path}"
+    [included] = [
+        route
+        for route in router.routes
+        if isinstance(route, APIRoute) and route.path == "/environments" + template
+    ]
+    included.path = template
+    host = APIRoute(template, lambda: None, methods=["GET"])
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/environments/environments/example",
+            "route": host,
+            "endpoint": host.endpoint,
+        }
+    )
+    member = AuthContext(subject="person", claims={"role": "member"})
+    assert not roles.permits(request, member)
+    request.scope.update(route=included, endpoint=included.endpoint)
+    assert roles.permits(request, member)
+
+
+@pytest.mark.parametrize("representation", ["native", "prefixed", "relative"])
+def test_member_route_registration(representation):
+    from cayu.server import create_router
+
+    roles = ControlPlaneRoles()
+    roles.add_api_path("/api")
+    group = "/groups/{group_id:int}"
+    member = AuthContext(subject="person", claims={"role": "member"})
+
+    def authorize(request: HTTPConnection):
+        if representation != "native":
+            route = copy(request.scope["route"])
+            relative = (
+                route.path.removeprefix("/first")
+                .removeprefix("/second")
+                .removeprefix(group)
+                .removeprefix("/api")
+            )
+            route.path = "/api" + relative if representation == "prefixed" else relative
+            request.scope["route"] = route
+        roles.require(request, member)
+        return member
+
+    app = CayuApp()
+    runtime = create_router(
+        cayu_app=app, session_store=app.session_store, task_store=None, auth=authorize
+    )
+    host = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
+    host.add_api_route("/inbox", lambda: None)
+    host.add_api_route("/inbox/{item_id}/settle", lambda: None, methods=["POST"])
+    child = FastAPI()
+    child.include_router(host)
+    server = FastAPI()
+    server.include_router(host, prefix="/first")
+    server.include_router(runtime, prefix="/second")
+    server.include_router(runtime, prefix=group)
+    server.mount("/third", child)
+    server.include_router(runtime)
+    with TestClient(server) as client:
+        assert client.get("/api/inbox").status_code == 200
+        responses = [
+            client.get("/first/api/inbox"),
+            client.post("/first/api/inbox/item/settle"),
+            client.get("/second/api/inbox"),
+            client.get("/third/api/inbox"),
+            client.post("/third/api/inbox/item/settle"),
+        ]
+        assert [response.status_code for response in responses] == [403] * len(responses)
+        roles.add_api_path("/second/api")
+        assert client.get("/second/api/inbox").status_code == 200
+        assert client.get("/groups/7/api/inbox").status_code == 403
+        roles.add_api_path(group + "/api")
+        assert client.get("/groups/7/api/inbox").status_code == 200
+
+
+def test_member_access_tracks_registered_routes():
+    from starlette.requests import Request
+
+    from cayu.server import create_router
+
+    app = CayuApp()
+    router = create_router(cayu_app=app, session_store=app.session_store, task_store=None)
+    roles = ControlPlaneRoles()
+    roles.add_api_path("/api")
+    member = AuthContext(subject="person", claims={"role": "member"})
+    path = "/api/health"
+    [original] = [
+        route for route in router.routes if isinstance(route, APIRoute) and route.path == path
+    ]
+    router.add_api_route("/health", lambda: None)
+    added = router.routes[-1]
+    replacement = APIRoute(path, original.endpoint, methods=["GET"])
+    for route, expected in ((original, True), (added, False), (replacement, False)):
+        request = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": path,
+                "route": route,
+                "endpoint": route.endpoint,
+            }
+        )
+        assert roles.permits(request, member) is expected
+
+
+@pytest.mark.parametrize("missing", ["iterator", "original"])
+def test_member_access_requires_route_information(monkeypatch, caplog, missing):
+    from starlette.requests import Request
+
+    router = APIRouter(prefix="/api", route_class=_ControlPlaneRoute)
+    router.add_api_route("/health", lambda: None)
+    route = router.routes[0]
+    if missing == "iterator":
+        monkeypatch.delattr(routing, "iter_route_contexts", raising=False)
+        router.routes.append(SimpleNamespace(original_router=APIRouter()))
+    else:
+        context = SimpleNamespace(path=route.path)
+        monkeypatch.setattr(
+            routing, "iter_route_contexts", lambda routes: iter([context]), raising=False
+        )
+    _bind_routes(router)
+    roles = ControlPlaneRoles()
+    roles.add_api_path("/api")
+    request = Request({"type": "http", "method": "GET", "path": route.path, "route": route})
+    assert not roles.permits(request, AuthContext(subject="person", claims={"role": "member"}))
+    assert "Cannot identify control-plane routes" in caplog.text
+
+
 def test_shared_role_rule_matches_the_longest_api_prefix() -> None:
     from starlette.requests import Request
-    from starlette.routing import Route
 
     roles = ControlPlaneRoles()
     roles.add_api_path("/api")
     roles.add_api_path("/api/control")
     context = AuthContext(subject="person", claims={"role": "member"})
-    for path in ("/api/sessions", "/api/control/sessions"):
+    for prefix in ("/api", "/api/control"):
+        path = prefix + "/sessions"
+        route = _ControlPlaneRoute(path, lambda: None)
+        _bind_routes(APIRouter(prefix=prefix, routes=[route]))
         request = Request(
             {
                 "type": "http",
                 "method": "GET",
                 "path": path,
                 "headers": [],
-                "route": Route(path, lambda _: None),
+                "route": route,
             }
         )
         assert roles.permits(request, context)

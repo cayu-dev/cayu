@@ -953,17 +953,22 @@ def mount_cayu(
     claim_cayu_routes(server, before=host_routes)
 
 
+_SUPPORTED_FASTAPI_MINORS = range(115, 137)
+
+
 def _warn_unsupported_fastapi() -> None:
     from fastapi import __version__
 
     # Keep the bounds aligned with the server extra. A host can supply its
     # own FastAPI without installing the extra or a version parsing library.
     release = re.fullmatch(r"0\.(\d+)(?:\.\d+)*(?:\.post\d+)?(?:\+[\w.-]+)?", __version__)
-    if release is None or not 115 <= int(release[1]) < 137:
+    if release is None or int(release[1]) not in _SUPPORTED_FASTAPI_MINORS:
         logger.warning(
             "FastAPI version %s is outside the supported range. "
-            "Install 'cayu[server]' to use fastapi>=0.115,<0.137.",
+            "Install 'cayu[server]' to use fastapi>=0.%d,<0.%d.",
             __version__,
+            _SUPPORTED_FASTAPI_MINORS.start,
+            _SUPPORTED_FASTAPI_MINORS.stop,
         )
 
 
