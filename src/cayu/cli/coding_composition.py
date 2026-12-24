@@ -2329,6 +2329,9 @@ class CodingProductApplication:
             source_destination_id=task.source_destination_id,
             source_git_baseline=source_git_baseline,
             runtime=runtime,
+            # Without an explicit settlement, required checks alone decide patch
+            # readiness. CodingSettlementPolicy() itself requires a reviewer, and
+            # this project may have none; set task.settlement to add either gate.
             settlement=(
                 task.settlement
                 if task.settlement is not None

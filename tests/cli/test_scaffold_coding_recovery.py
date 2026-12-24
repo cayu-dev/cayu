@@ -20,6 +20,7 @@ from cayu.coding_products import (
     CodingProductAdmissionError,
     CodingProductArtifactRepository,
     CodingProductState,
+    CodingSettlementPolicy,
 )
 from cayu.environments.base import Environment, EnvironmentSpec
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
@@ -136,6 +137,17 @@ def test_generated_workflow_recovers_settled_publication(tmp_path, monkeypatch):
                     with pytest.raises(RuntimeError, match="publication process lost"):
                         await application.run(task)
                 assert len(provider.requests) == 1
+                # A task without a settlement is gated by checks alone, although
+                # CodingSettlementPolicy() requires a reviewer by default.
+                admitted = await CodingProductArtifactRepository(artifacts).load_request(
+                    task.product_run_id,
+                    session_id=task.session_id,
+                )
+                assert admitted.settlement == CodingSettlementPolicy(
+                    required_checks=("format", "lint", "test"),
+                    reviewer_required=False,
+                    human_approval_required=False,
+                )
             finally:
                 await store.close()
                 await task_store.close()

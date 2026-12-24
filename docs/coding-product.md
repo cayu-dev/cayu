@@ -39,6 +39,17 @@ door. Its async `run(CodingProductTask(...))` method returns a
 `CodingProductPublication` whose candidate contains the terminal product state
 and bounded evidence references.
 
+When `CodingProductTask.settlement` is omitted, the generated workflow requires
+the `format`, `lint` and `test` checks, with no reviewer and no human approval.
+This differs from `CodingSettlementPolicy()`, whose `reviewer_required` defaults to
+`True`: reviewer delegation is optional in a generated project, and a required
+review passes only with explicit `review_settlement` evidence. Without that
+evidence, a run whose checks pass ends as `review_required`. To require a reviewer
+or human approval, pass a `CodingSettlementPolicy` as the task's `settlement`; it
+replaces the fallback as a whole. To change the fallback for every task, edit
+`workflows/coding_product.py`. The policy is part of the admitted request, so use
+new IDs for a run whose policy changes.
+
 The generated `build_app()` and `build_coding_product_application()` accept
 `budget_policy` and `budget_ledger` and pass them to `CayuApp`. The ledger remains
 caller-owned. For shared reservation enforcement, supply the same durable ledger,
