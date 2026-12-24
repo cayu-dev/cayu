@@ -149,6 +149,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
         "cayu.workspaces.branches",
         "WorkspaceBranchStoreDurability",
     ),
+    "WorkspaceContentTransferError": ("cayu.workspaces.base", "WorkspaceContentTransferError"),
     "WorkspaceDirectMutationReconciliation": (
         "cayu.workspaces.revisions",
         "WorkspaceDirectMutationReconciliation",
@@ -299,6 +300,7 @@ PUBLIC_NAMES = [
     "WorkspaceBranchRollbackResult",
     "WorkspaceBranchStore",
     "WorkspaceBranchStoreDurability",
+    "WorkspaceContentTransferError",
     "WorkspaceDirectMutationReconciliation",
     "WorkspaceDirectoryPruner",
     "WorkspaceFileBatchReader",

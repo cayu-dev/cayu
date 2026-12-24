@@ -393,6 +393,13 @@ class WorkspacePreconditionUnsupportedError(RuntimeError):
     """A workspace cannot authoritatively evaluate a required precondition."""
 
 
+class WorkspaceContentTransferError(RuntimeError):
+    """File content did not reach the workspace intact, so nothing was changed.
+
+    This says nothing about the file: the same operation can be retried.
+    """
+
+
 class WorkspaceMoveUnsupportedError(RuntimeError):
     """A workspace cannot provide a conditional same-workspace regular-file move."""
 

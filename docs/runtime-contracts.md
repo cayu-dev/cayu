@@ -17267,6 +17267,19 @@ may set them; without the group, the group's permissions are dropped. Only `writ
 Conditional `replace_bytes` writes a same-directory temporary file and atomically
 publishes it only after the revision precondition matches. A link or relocation
 after the descriptor is opened does not revoke that descriptor capability.
+
+`RunnerWorkspace.create_bytes`, `RunnerWorkspace.replace_bytes` and every
+`E2BWorkspace` write send the content's SHA-256 as a command argument. The guest
+compares it with what arrived on stdin before changing the target, so content that
+was cut or altered on its way in is refused. A mismatch raises
+`WorkspaceContentTransferError`; nothing was changed, and the call can be retried.
+Cayu does not retry it. The `write_file` and `edit_file` tools return it as a refusal
+with reason `content_transfer_failed`.
+`RunnerWorkspace.write_bytes` raises an ordinary `RuntimeError` for cut content: each
+command carries its content inside one JSON document, which does not parse when cut.
+Only a file sent in parts is also checked whole by its SHA-256; a write that fits one
+command cannot detect an alteration that leaves valid JSON and base64.
+
 Deletion only unlinks the workspace name. Tar imports validate archive members,
 their complete content streams, and existing destination constraints before the
 first mutation, then reread and write one member at a time with bounded memory.

@@ -5752,6 +5752,7 @@
           "TarStreamWriter",
           "TarWriter",
           "Workspace",
+          "WorkspaceContentTransferError",
           "WorkspaceDirectoryPruner",
           "WorkspaceFileBatchReader",
           "WorkspaceFileIdentity",

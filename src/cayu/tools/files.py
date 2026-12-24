@@ -67,6 +67,7 @@ from cayu.tools.display import ToolDisplay
 from cayu.vaults import SecretRedactor
 from cayu.workspaces.base import (
     Workspace,
+    WorkspaceContentTransferError,
     WorkspaceFileReadOutcome,
     WorkspaceFileReadRequest,
     WorkspaceLineRead,
@@ -2853,6 +2854,8 @@ class EditFileTool(Tool):
                 return _stale_mutation_result("Edit", path, exc)
             except FileNotFoundError:
                 return _missing_workspace_file_result("Edit", path)
+            except WorkspaceContentTransferError:
+                return _content_transfer_failed_result("Edit", path)
         after_sha256 = mutation.after_sha256
         summary = (
             f"Edited {path}: {len(edits)} edit(s), {replacement_count} replacement(s), "
@@ -3270,6 +3273,8 @@ class WriteFileTool(Tool):
             return _stale_mutation_result("Write", path, exc)
         except FileNotFoundError:
             return _missing_workspace_file_result("Write", path)
+        except WorkspaceContentTransferError:
+            return _content_transfer_failed_result("Write", path)
         return ToolResult(
             content=(f"Wrote {len(encoded)} bytes to {path}.\nRevision: {mutation.after_revision}"),
             structured={
@@ -3857,6 +3862,18 @@ def _missing_workspace_file_result(operation: str, path: str) -> ToolResult:
     return ToolResult(
         content=f"{operation} refused: workspace file not found: {path}.",
         structured={"path": path, "reason": "not_found"},
+        is_error=True,
+    )
+
+
+def _content_transfer_failed_result(operation: str, path: str) -> ToolResult:
+    # The workspace refused before its only mutation, so the outcome is known.
+    return ToolResult(
+        content=(
+            f"{operation} refused: the content for {path} did not reach the workspace intact. "
+            "Nothing was changed; the same call can be retried."
+        ),
+        structured={"path": path, "reason": "content_transfer_failed"},
         is_error=True,
     )
 

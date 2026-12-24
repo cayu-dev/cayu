@@ -11,6 +11,7 @@ from cayu.workspaces.base import TarStreamReadResult as TarStreamReadResult
 from cayu.workspaces.base import TarStreamWriter as TarStreamWriter
 from cayu.workspaces.base import TarWriter as TarWriter
 from cayu.workspaces.base import Workspace as Workspace
+from cayu.workspaces.base import WorkspaceContentTransferError as WorkspaceContentTransferError
 from cayu.workspaces.base import WorkspaceDirectoryPruner as WorkspaceDirectoryPruner
 from cayu.workspaces.base import WorkspaceFileBatchReader as WorkspaceFileBatchReader
 from cayu.workspaces.base import WorkspaceFileIdentity as WorkspaceFileIdentity

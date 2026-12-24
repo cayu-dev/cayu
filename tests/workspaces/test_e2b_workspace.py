@@ -5,15 +5,22 @@ import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from guard_harness import make_local_guard_exec
+from guard_harness import make_local_guard_exec, run_guard_locally
 
-from cayu.runners import E2BRunner, ExecResult
-from cayu.tools.files import MAX_READ_LIMIT_BYTES
-from cayu.workspaces import DEFAULT_E2B_WORKSPACE_LIST_DEPTH, E2BWorkspace
+from cayu.runners import E2BRunner, ExecCommand, ExecResult
+from cayu.tools.base import ToolContext
+from cayu.tools.files import MAX_READ_LIMIT_BYTES, EditFileTool, WriteFileTool
+from cayu.tools.patches import ApplyPatchTool
+from cayu.workspaces import (
+    DEFAULT_E2B_WORKSPACE_LIST_DEPTH,
+    E2BWorkspace,
+    WorkspaceContentTransferError,
+)
 from cayu.workspaces._guest_guard import GUEST_PYTHON
 
 
@@ -205,6 +212,109 @@ def test_e2b_workspace_reads_and_writes_through_guest_guard(tmp_path: Path) -> N
     assert read_result.total_bytes == 6
     assert read_result.truncated is True
     assert all(command.argv[0] == GUEST_PYTHON for command in fake_exec.calls)
+
+
+def test_e2b_workspace_write_refuses_content_that_was_cut_in_transit(tmp_path: Path) -> None:
+    workspace, _ = _workspace(root=str(tmp_path))
+
+    async def cut_exec(command: ExecCommand, *, stdin: str, **kwargs: Any) -> ExecResult:
+        return run_guard_locally(command, stdin[:-400])
+
+    _replace_runner_exec(workspace, cut_exec)
+    (tmp_path / "a.txt").write_bytes(b"before")
+
+    with pytest.raises(WorkspaceContentTransferError):
+        asyncio.run(workspace.write_bytes("a.txt", b"x" * 900))
+
+    assert (tmp_path / "a.txt").read_bytes() == b"before"
+
+
+def _tool_context_cutting_content(root: Path, *cut_paths: str) -> ToolContext:
+    workspace, _ = _workspace(root=str(root))
+
+    async def cut_exec(
+        command: ExecCommand, *, stdin: str | None = None, **kwargs: Any
+    ) -> ExecResult:
+        assert command.argv is not None and stdin is not None
+        mode, _, rel_path = command.argv[3:6]
+        if mode in {"create", "replace"} and rel_path in cut_paths:
+            stdin = stdin[:-4]
+        return run_guard_locally(command, stdin)
+
+    _replace_runner_exec(workspace, cut_exec)
+    return ToolContext(session_id="session", workspace_id=workspace.id, workspace=workspace)
+
+
+def _revision(content: bytes) -> str:
+    return "sha256:" + sha256(content).hexdigest()
+
+
+@pytest.mark.parametrize("operation", ["create", "overwrite", "edit"])
+def test_file_tools_refuse_content_that_was_cut_in_transit(tmp_path: Path, operation: str) -> None:
+    before = b"before\n"
+    if operation != "create":
+        (tmp_path / "a.txt").write_bytes(before)
+    args: dict[str, Any] = {"path": "a.txt"}
+    if operation != "create":
+        args["expected_revision"] = _revision(before)
+    if operation == "edit":
+        args["edits"] = [{"old_text": "before", "new_text": "after"}]
+    else:
+        args |= {"mode": operation, "content": "after\n"}
+    tool = EditFileTool() if operation == "edit" else WriteFileTool()
+
+    result = asyncio.run(tool.run(_tool_context_cutting_content(tmp_path, "a.txt"), args))
+
+    verb = "Edit" if operation == "edit" else "Write"
+    assert result.is_error is True
+    assert result.content == (
+        f"{verb} refused: the content for a.txt did not reach the workspace intact. "
+        "Nothing was changed; the same call can be retried."
+    )
+    assert result.structured == {"path": "a.txt", "reason": "content_transfer_failed"}
+    if operation == "create":
+        assert list(tmp_path.iterdir()) == []
+    else:
+        assert (tmp_path / "a.txt").read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("cut_path", "outcome", "statuses"),
+    [
+        ("a.txt", "failed", ["failed", "not_started"]),
+        ("b.txt", "partial", ["applied", "failed"]),
+    ],
+)
+def test_apply_patch_reports_what_was_applied_when_content_is_cut(
+    tmp_path: Path, cut_path: str, outcome: str, statuses: list[str]
+) -> None:
+    before = b"before\n"
+    for name in ("a.txt", "b.txt"):
+        (tmp_path / name).write_bytes(before)
+
+    result = asyncio.run(
+        ApplyPatchTool().run(
+            _tool_context_cutting_content(tmp_path, cut_path),
+            {
+                "operations": [
+                    {
+                        "type": "update",
+                        "path": name,
+                        "expected_revision": _revision(before),
+                        "edits": [{"old_text": "before", "new_text": "after"}],
+                    }
+                    for name in ("a.txt", "b.txt")
+                ]
+            },
+        )
+    )
+
+    assert result.is_error is True
+    assert result.structured is not None
+    assert result.structured["outcome"] == outcome
+    assert [operation["status"] for operation in result.structured["operations"]] == statuses
+    assert (tmp_path / "a.txt").read_bytes() == (b"after\n" if outcome == "partial" else before)
+    assert (tmp_path / "b.txt").read_bytes() == before
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX umask")

@@ -6,6 +6,8 @@ import json
 import os
 import sys
 import tarfile
+from collections.abc import Callable
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,7 @@ from guard_harness import (
     instrument_write_target_preopen_barrier,
     instrument_write_truncate_barrier,
     require_bounded_tar_member_reads,
+    run_guard_locally,
 )
 
 import cayu.workspaces._guest_guard as guest_guard_module
@@ -37,7 +40,11 @@ from cayu.workspaces import (
     WorkspaceManifestLimits,
 )
 from cayu.workspaces._tar import tar_archive_size_bound
-from cayu.workspaces.base import WorkspaceFileReadRequest, WorkspaceTextReplacement
+from cayu.workspaces.base import (
+    WorkspaceContentTransferError,
+    WorkspaceFileReadRequest,
+    WorkspaceTextReplacement,
+)
 
 
 def _workspace(root) -> RunnerWorkspace:
@@ -2286,6 +2293,87 @@ def test_guard_programs_stay_far_below_the_argument_limit_of_bounded_runners(mod
 
     program = guest_guard_module._guard_program(mode).encode("utf-8")
     assert len(program) <= MAX_COMMAND_ARGUMENT_BYTES // 2
+
+
+class _PayloadRunner(Runner):
+    """Runs the real guard program after passing its content payload through ``change``."""
+
+    default_cwd = "/workspace"
+
+    def __init__(self, change: Callable[[str], str], *, program_on_stdin: bool) -> None:
+        self.change = change
+        self.program_on_stdin = program_on_stdin
+        # Nothing fits beside the program, so it goes as an argument.
+        self.max_exec_stdin_bytes = None if program_on_stdin else 1
+
+    @property
+    def resource_key(self) -> tuple[object, ...]:
+        return ("payload-runner", id(self))
+
+    async def exec(
+        self, command: ExecCommand, *, stdin: str | None = None, **kwargs: Any
+    ) -> ExecResult:
+        assert stdin is not None and command.argv is not None
+        program = guest_guard_module.GUEST_GUARD_PROGRAM
+        assert (command.argv[2] == program) is not self.program_on_stdin
+        ahead = program if self.program_on_stdin else ""
+        assert stdin.startswith(ahead)
+        return run_guard_locally(command, ahead + self.change(stdin.removeprefix(ahead)))
+
+
+async def _guarded_mutation(runner: Runner, root: Path, mode: str, path: str, content: bytes):
+    kwargs: dict[str, Any] = {"rel_path": path, "original_path": path, "content": content}
+    if mode == "replace":
+        kwargs["expected_revision"] = "sha256:" + sha256(b"before").hexdigest()
+    mutate = getattr(guest_guard_module, f"guard_{mode}")
+    return await mutate(runner, root=str(root), backend="Runner", **kwargs)
+
+
+@pytest.mark.parametrize("program_on_stdin", [True, False], ids=["stdin", "argument"])
+@pytest.mark.parametrize("mode", ["write", "create", "replace"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda payload: payload[: len(payload) // 8 * 4], id="cut-valid-base64"),
+        pytest.param(lambda payload: payload[:-3], id="cut-invalid-base64"),
+        pytest.param(lambda payload: "", id="nothing-arrived"),
+        pytest.param(lambda payload: "AAAA" + payload[4:], id="altered"),
+    ],
+)
+def test_guarded_content_that_arrives_damaged_changes_nothing(
+    tmp_path: Path, change: Callable[[str], str], mode: str, program_on_stdin: bool
+) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    runner = _PayloadRunner(change, program_on_stdin=program_on_stdin)
+    content = b"x" * 5760
+
+    if mode != "create":
+        (root / "a.txt").write_bytes(b"before")
+        with pytest.raises(WorkspaceContentTransferError, match="can be retried"):
+            asyncio.run(_guarded_mutation(runner, root, mode, "a.txt", content))
+        assert (root / "a.txt").read_bytes() == b"before"
+        assert [path.name for path in root.iterdir()] == ["a.txt"]
+        (root / "a.txt").unlink()
+    if mode != "replace":
+        for path in ("a.txt", "new/a.txt"):
+            with pytest.raises(WorkspaceContentTransferError, match="can be retried"):
+                asyncio.run(_guarded_mutation(runner, root, mode, path, content))
+            assert list(root.iterdir()) == []
+
+
+@pytest.mark.parametrize("program_on_stdin", [True, False], ids=["stdin", "argument"])
+@pytest.mark.parametrize("mode", ["write", "create", "replace"])
+@pytest.mark.parametrize("content", [b"", b"\x00content\xff" * 500], ids=["empty", "bytes"])
+def test_guarded_content_that_arrives_whole_is_stored(
+    tmp_path: Path, content: bytes, mode: str, program_on_stdin: bool
+) -> None:
+    runner = _PayloadRunner(lambda payload: payload, program_on_stdin=program_on_stdin)
+    if mode != "create":
+        (tmp_path / "a.txt").write_bytes(b"before")
+    asyncio.run(_guarded_mutation(runner, tmp_path, mode, "a.txt", content))
+    assert (tmp_path / "a.txt").read_bytes() == content
+    assert [path.name for path in tmp_path.iterdir()] == ["a.txt"]
 
 
 def test_the_program_reader_hands_out_the_program_then_the_stream() -> None:

@@ -108,7 +108,7 @@ from cayu.tools.files import (
 from cayu.vaults.base import ResolvedSecret, SecretRef
 from cayu.vaults.redaction import REDACTED_SECRET, SecretRedactor
 from cayu.vaults.static import StaticVault
-from cayu.workspaces.base import WorkspaceReadResult
+from cayu.workspaces.base import WorkspaceContentTransferError, WorkspaceReadResult
 from cayu.workspaces.local import LocalWorkspace
 
 TINY_PNG_BYTES = (
@@ -5835,6 +5835,46 @@ class _FailingWriteWorkspace(LocalWorkspace):
     async def create_bytes(self, path: str, content: bytes):
         del path, content
         raise ValueError("workspace backend changed")
+
+
+def test_a_refused_content_transfer_reaches_the_session_with_a_known_outcome(tmp_path):
+    class CutContentWorkspace(LocalWorkspace):
+        async def create_bytes(self, path, content):
+            raise WorkspaceContentTransferError("content did not arrive")
+
+    provider = FakeProvider(
+        [
+            [
+                ModelStreamEvent.tool_call(
+                    id="write",
+                    name="write_file",
+                    arguments={"path": "a.txt", "content": "hello", "mode": "create"},
+                ),
+                ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+            ],
+            [ModelStreamEvent.completed({"finish_reason": "stop"})],
+        ]
+    )
+    app = CayuApp(enable_logging=False)
+    app.register_provider(provider, default=True)
+    app.register_environment(
+        Environment(
+            EnvironmentSpec(name="files"),
+            workspace=CutContentWorkspace(tmp_path, workspace_id="local"),
+        ),
+        default=True,
+    )
+    app.register_agent(AgentSpec(name="assistant", model="fake"), tools=[WriteFileTool()])
+    events = asyncio.run(
+        _collect_events(
+            app, RunRequest(agent_name="assistant", messages=[Message.text("user", "write")])
+        )
+    )
+
+    recorded = repr([event.model_dump() for event in events])
+    assert "content_transfer_failed" in recorded
+    assert "outcome_unknown" not in recorded
+    assert "manual_reconciliation_required" not in recorded
 
 
 def test_write_file_tool_does_not_classify_workspace_value_error_as_invalid_arguments(tmp_path):
