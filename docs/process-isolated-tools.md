@@ -12,7 +12,7 @@ These three claims are intentionally different:
 
 | Claim | Meaning |
 | --- | --- |
-| `cooperative_in_process` | `CayuApp(tool_timeout_seconds=...)` requests cancellation, but the tool shares the worker interpreter. Code holding the GIL can prevent the deadline callback from running. |
+| `cooperative_in_process` | `CayuApp(config=CayuConfig(tool_execution=ToolExecutionConfig(tool_timeout_seconds=...)))` requests cancellation, but the tool shares the worker interpreter. Code holding the GIL can prevent the deadline callback from running. |
 | `hard_process_deadline` | `ProcessIsolatedTool` executes one invocation beneath a Linux subreaper supervisor. The supervisor owns a wall deadline and TERM-to-KILL cleanup of the complete adopted descendant tree without needing the tool interpreter to cooperate. |
 | `sandboxed` | Filesystem, network, credential, privilege, or kernel isolation. The process adapter does not provide this claim and always publishes `sandboxed=false`. |
 
