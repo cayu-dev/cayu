@@ -166,3 +166,71 @@ enrollment stable through commit. Revocation must wait for in-flight commits.
 Changes require the enrolled root's exact last completion, no pending actions or queued input,
 and stable direct tool identities. Additions require the all-registered-tools exposure policy.
 Hosted, discovered, targeted, proposal, environment and MCP tools are unsupported here.
+
+## Monitor an authorized read
+
+The [offline build example](../examples/standing_agent/monitor_status.py) registers
+`monitor(command)` alongside a standing agent. Run each line in a separate process
+with the same new private state directory.
+
+```sh
+PYTHONPATH=src python examples/standing_agent/monitor_status.py ./build-state building
+PYTHONPATH=src python examples/standing_agent/monitor_status.py ./build-state building
+PYTHONPATH=src python examples/standing_agent/monitor_status.py ./build-state ready
+```
+
+The first call captures the baseline before reporting success. The second finds
+the same output without calling the provider. The third queues the first changed
+output and runs a follow-up turn in the original session. The example accepts
+one command name and reads a supplied status. It never invokes a shell.
+
+To use `cayu.tools.monitor.monitor_tool`, supply all limits and callbacks.
+Register the returned `tool` on the agent. Run a separate worker with
+`tool.handle_task` and `query=tool.query` alongside the standing worker.
+This query claims the earliest ready monitor first, so slow delivery retries
+rejoin behind overdue checks. A plain type filter claims in creation order
+and can starve newer monitors.
+
+* Use a stable namespace for the store pair and read policy. Use one policy per
+  separately claimed queue. Every monitor uses the same `MONITOR_TASK_TYPE`, so
+  a namespace alone cannot partition claims. One authorized resolver can serve
+  many threads. Keep sessions, operations, tasks, steps and event receipts
+  together across restarts.
+* Resolve the authorized session to a `ReminderDestination`. On every read,
+  authorize the command for that session, limit capture at the source, enforce
+  isolation and stop and join any work on cancellation. Return publishable UTF-8
+  stdout or `None` on an unsuccessful read. Raise on denial. Commands are
+  durable inputs. Keep secrets out of commands, output and errors.
+* Failed, timed out or oversized reads cannot establish a baseline. Later they
+  consume a check without changing it. Empty stdout counts as success. The host
+  supplies `max_bytes` and `timeout_seconds` per read. Output must also fit a
+  task step. Each of the `max_checks` subsequent attempts is reserved before
+  reading. The first is due after `interval_seconds`. Ordinary deferral waits
+  the full interval from release. An interrupted read consumes its slot and
+  the next check waits until at least one interval after that reservation.
+  Overdue monitors take one sample at a time. A sample lost before storage
+  cannot be replayed.
+* Custom stores must support task scheduling, report their availability clock
+  in `next_task_schedule_wakeup(...).as_of` even for a claimed-status query,
+  and honor the readiness ordering of `tool.query` when claiming tasks.
+* The message includes the registration task ID so the agent can identify the
+  monitor. Treat its output as untrusted data. In `enqueue`, protect the
+  authorization, destination and session instance check through durable acceptance.
+  Forward the exact event ID and text to the standing agent and return that ID.
+  Deduplicate by event ID even when the previous acknowledgement was lost.
+  Sampling ends when a change is saved. Delivery stays pending across connection
+  errors and timeouts, even after the last check. This includes a lost save
+  acknowledgement, a temporary store outage or an explicit connection loss
+  or timeout from the resolver. Each delayed attempt rechecks authorization
+  and sends the same saved event until accepted or cancelled. Denial, execution
+  deadline expiry and invalid receipts do not trigger delivery retries. Keep the
+  monitor task, its steps, session proof and
+  standing event receipt throughout this window. A busy thread receives the
+  event through ordinary standing ordering.
+* To stop the monitor, cancel the returned `task_id` through authorized task
+  cancellation. Cancellation before dispatch prevents enqueue. An enqueue already
+  in flight may still deliver. Cancellation cannot recall an accepted event.
+
+For a continuing issue conversation, register a new monitor after handling each
+update if more notifications are needed. Keep a durable comment cursor in the
+integration if updates between registrations must also be observed.

@@ -49,6 +49,7 @@ from cayu.tools.base import (
     ToolResult,
     ToolSpec,
     _runtime_tool_invocation_authority,
+    _RuntimeToolInvocationAuthority,
 )
 
 if TYPE_CHECKING:
@@ -134,7 +135,73 @@ def _verify(task: Task, request: TaskCreate, session: Session) -> None:
         raise ResourceAccessDenied()
 
 
-class ReminderTool(Tool):
+class _ConversationTool(Tool):
+    """Admission checks shared by tools that schedule work for a conversation."""
+
+    _app: CayuApp
+
+    async def _root(self, session_id: str, *, creating: bool = False) -> Session:
+        session = await self._app.session_store.load(session_id)
+        binding = current_binding()
+        if (
+            session is None
+            or session.id != session_id
+            or session.parent_session_id is not None
+            or session.invocation.root_session_id != session_id
+            or session.invocation.source is not SessionExecutionSource.SDK_RUN
+            or session.invocation.origin.trust is not InvocationOriginTrust.UNATTRIBUTED
+            or session.invocation.resource_access != binding
+        ):
+            raise ResourceAccessDenied()
+        if binding is not None:
+            if current_execution_labels() != session.labels:
+                raise ResourceAccessDenied()
+            bounds = await effective_bounds(binding, self._app.resource_access_policy)
+            bounds.require_action(session, "execute")
+            await self._require_tasks(session, creating=creating)
+        return session
+
+    async def _require_tasks(self, session: Session, *, creating: bool) -> None:
+        binding = current_binding()
+        if binding != session.invocation.resource_access:
+            raise ResourceAccessDenied()
+        if binding is not None:
+            tasks = await effective_bounds(binding, self._app.resource_access_policy, "tasks")
+            tasks.require_action(session, "execute")
+            if creating:
+                tasks.require_action(session, "create")
+
+    async def _authorize_call(
+        self, ctx: ToolContext, args: dict[str, Any]
+    ) -> tuple[Session, _RuntimeToolInvocationAuthority]:
+        authority = _runtime_tool_invocation_authority(ctx)
+        if (
+            not has_live_tool_invocation(ctx)
+            or current_operation_owner() is not self._app._admission
+            or authority is None
+            or authority.tool_name != self.name
+            or authority.parent_task_id is not None
+            or authority.idempotency_key != ctx.idempotency_key
+            or authority.effective_arguments_sha256 != _digest(args)
+        ):
+            raise ResourceAccessDenied()
+        session = await self._root(ctx.session_id, creating=True)
+        lineage = authority.current_session_lineage
+        if (
+            lineage.get("session_id") != session.id
+            or lineage.get("session_instance_id") != session.instance_id
+            or lineage.get("parent_session_id") is not None
+            or lineage.get("invocation") != session.invocation.model_dump(mode="json")
+            or session.agent_name != ctx.agent_name
+            or session.labels != ctx.session_labels
+            or session.run_epoch != authority.parent_run_epoch
+            or session.status is not SessionStatus.RUNNING
+        ):
+            raise ResourceAccessDenied()
+        return session, authority
+
+
+class ReminderTool(_ConversationTool):
     """Register on the agent and route REMINDER_TASK_TYPE to handle_task."""
 
     def __init__(self, app: CayuApp, *, namespace: str, resolve: _Resolve, enqueue: _Enqueue):
@@ -168,37 +235,6 @@ class ReminderTool(Tool):
                 },
             )
         )
-
-    async def _root(self, session_id: str, *, creating: bool = False) -> Session:
-        session = await self._app.session_store.load(session_id)
-        binding = current_binding()
-        if (
-            session is None
-            or session.id != session_id
-            or session.parent_session_id is not None
-            or session.invocation.root_session_id != session_id
-            or session.invocation.source is not SessionExecutionSource.SDK_RUN
-            or session.invocation.origin.trust is not InvocationOriginTrust.UNATTRIBUTED
-            or session.invocation.resource_access != binding
-        ):
-            raise ResourceAccessDenied()
-        if binding is not None:
-            if current_execution_labels() != session.labels:
-                raise ResourceAccessDenied()
-            bounds = await effective_bounds(binding, self._app.resource_access_policy)
-            bounds.require_action(session, "execute")
-            await self._require_tasks(session, creating=creating)
-        return session
-
-    async def _require_tasks(self, session: Session, *, creating: bool) -> None:
-        binding = current_binding()
-        if binding != session.invocation.resource_access:
-            raise ResourceAccessDenied()
-        if binding is not None:
-            tasks = await effective_bounds(binding, self._app.resource_access_policy, "tasks")
-            tasks.require_action(session, "execute")
-            if creating:
-                tasks.require_action(session, "create")
 
     async def _request(
         self, session: Session, execution: str, at: datetime, note: str
@@ -242,30 +278,7 @@ class ReminderTool(Tool):
             return ToolResult(
                 content=f"Provide a nonblank note and a timestamp. {_AT_FORMAT}", is_error=True
             )
-        authority = _runtime_tool_invocation_authority(ctx)
-        if (
-            not has_live_tool_invocation(ctx)
-            or current_operation_owner() is not self._app._admission
-            or authority is None
-            or authority.tool_name != self.name
-            or authority.parent_task_id is not None
-            or authority.idempotency_key != ctx.idempotency_key
-            or authority.effective_arguments_sha256 != _digest(args)
-        ):
-            raise ResourceAccessDenied()
-        session = await self._root(ctx.session_id, creating=True)
-        lineage = authority.current_session_lineage
-        if (
-            lineage.get("session_id") != session.id
-            or lineage.get("session_instance_id") != session.instance_id
-            or lineage.get("parent_session_id") is not None
-            or lineage.get("invocation") != session.invocation.model_dump(mode="json")
-            or session.agent_name != ctx.agent_name
-            or session.labels != ctx.session_labels
-            or session.run_epoch != authority.parent_run_epoch
-            or session.status is not SessionStatus.RUNNING
-        ):
-            raise ResourceAccessDenied()
+        session, authority = await self._authorize_call(ctx, args)
         execution = _digest(require_durable_clean_nonblank(authority.idempotency_key, "execution"))
         request, event = await self._request(session, execution, at, note)
         if authority.seal_durable_output(request.input) != request.input:
