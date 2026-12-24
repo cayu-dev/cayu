@@ -5,6 +5,7 @@ import json
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from hashlib import sha256
 from uuid import uuid4
 
@@ -2450,7 +2451,10 @@ async def test_public_question_uses_real_assistant_export(
                     raise OSError("reply acknowledgement lost after durable election")
 
                 with monkeypatch.context() as patch:
-                    patch.setattr(current._request_coordinator._owners, "observation_timeout", 60.0)
+                    # This injection needs the committed reply and its lost acknowledgement.
+                    # An observer timing out while the commit is pending is a different case.
+                    owners = current._request_coordinator._owners
+                    patch.setattr(owners, "run", partial(owners.run, wait_for_settlement=True))
                     patch.setattr(reply_api, "accept_reply", commit_then_lose_reply_ack)
                     with pytest.raises(CollaborationUnavailable) as reply_ack_lost:
                         await current.reply_to_clarification(reply_request, context=service_context)

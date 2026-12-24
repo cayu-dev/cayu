@@ -386,9 +386,11 @@ _SEMANTIC_DEADLINE_PROCESS_SESSION_ID = "semantic-deadline-process-loss"
 
 class ProcessLossSemanticDeadlineProvider(ModelProvider):
     name = "process-loss-semantic-deadline"
+    semantic_timeout_s = 0.02
 
     def __init__(self, marker: str) -> None:
         self._marker = Path(marker)
+        self.now = 0.0
 
     @property
     def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
@@ -403,7 +405,7 @@ class ProcessLossSemanticDeadlineProvider(ModelProvider):
         return ProviderStreamDeadlines(
             transport_idle_timeout_s=1,
             protocol_idle_timeout_s=1,
-            semantic_progress_timeout_s=0.02,
+            semantic_progress_timeout_s=self.semantic_timeout_s,
             absolute_stream_timeout_s=1,
         )
 
@@ -411,15 +413,19 @@ class ProcessLossSemanticDeadlineProvider(ModelProvider):
         del request
         prior = int(self._marker.read_text(encoding="utf-8")) if self._marker.exists() else 0
         self._marker.write_text(str(prior + 1), encoding="utf-8")
-        while True:
-            yield ModelStreamEvent.text_delta(" \n")
-            await asyncio.sleep(0.001)
+        yield ModelStreamEvent.text_delta(" \n")
+        # The first delta has been observed. Expire only semantic idle on the next read.
+        self.now += self.semantic_timeout_s
+        yield ModelStreamEvent.text_delta(" \n")
 
 
 def _run_until_semantic_deadline_process_exit(database: str, marker: str) -> None:
     async def run() -> None:
         store = SQLiteSessionStore(database)
         provider = ProcessLossSemanticDeadlineProvider(marker)
+        loop = asyncio.get_running_loop()
+        provider.now = loop.time()
+        patch.setattr(loop, "time", lambda: provider.now)
         app = CayuApp(
             session_store=store,
             config=CayuConfig(
@@ -462,7 +468,8 @@ def _run_until_semantic_deadline_process_exit(database: str, marker: str) -> Non
             os._exit(_SEMANTIC_DEADLINE_PROCESS_EXIT_CODE)
         raise AssertionError("the child provider did not reach its semantic deadline")
 
-    asyncio.run(run())
+    with pytest.MonkeyPatch.context() as patch:
+        asyncio.run(run())
 
 
 def test_semantic_deadline_process_loss_cannot_redispatch_before_settlement(

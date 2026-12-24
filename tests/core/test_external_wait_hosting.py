@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import pytest
+from tests.core.test_sleep_until import _Clock
 
 from cayu import AgentSpec, CayuApp, Message, RunRequest
 from cayu.evals.testing import ScriptedModelProvider
@@ -68,7 +69,7 @@ class Renderer(ExternalEventSource):
 
 
 @asynccontextmanager
-async def hosted_app(backend, tmp_path, request, *, dispatches=2, clocks=None):
+async def hosted_app(backend, tmp_path, request, *, dispatches=2, clocks=None, clock=None):
     if backend == "memory" and clocks is not None:
         # The task store's clock runs ahead of the wait store's by clocks["ahead"], and
         # the session store's by clocks.get("sessions_ahead", 0).
@@ -80,10 +81,11 @@ async def hosted_app(backend, tmp_path, request, *, dispatches=2, clocks=None):
             ownership_clock=lambda: datetime.now(UTC) + clocks["ahead"],
         )
     elif backend == "memory":
-        sessions, tasks = InMemorySessionStore(), InMemoryTaskStore()
+        sessions = InMemorySessionStore(ownership_clock=clock)
+        tasks = InMemoryTaskStore(clock=clock, ownership_clock=clock)
     elif backend == "sqlite":
-        sessions = SQLiteSessionStore(tmp_path / "sessions.sqlite")
-        tasks = SQLiteTaskStore(tmp_path / "tasks.sqlite")
+        sessions = SQLiteSessionStore(tmp_path / "sessions.sqlite", ownership_clock=clock)
+        tasks = SQLiteTaskStore(tmp_path / "tasks.sqlite", clock=clock, ownership_clock=clock)
     else:
         dsn = request.getfixturevalue("postgres_dsn")
         sessions = PostgresSessionStore(dsn, schema_mode=SchemaMode.CREATE, min_size=1, max_size=2)
@@ -97,7 +99,7 @@ async def hosted_app(backend, tmp_path, request, *, dispatches=2, clocks=None):
             for _ in range(dispatches)
         ]
     )
-    app = CayuApp(session_store=sessions, task_store=tasks, enable_logging=False)
+    app = CayuApp(session_store=sessions, task_store=tasks, enable_logging=False, clock=clock)
     app.register_provider(provider, default=True)
     app.register_agent(AgentSpec(name="root", model="model"))
     scope = ExternalWaitScope(application_scope="video-" + uuid4().hex, generation=1)
@@ -229,8 +231,14 @@ def test_a_delivered_event_continues_the_session_once(backend, tmp_path, request
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 def test_the_deadline_task_continues_the_session_on_timeout(backend, tmp_path, request):
     async def scenario():
-        async with hosted_app(backend, tmp_path, request) as (app, hosting, scope, provider):
-            deadline = datetime.now(UTC) + timedelta(seconds=2)
+        clock = _Clock(datetime.now(UTC))
+        async with hosted_app(backend, tmp_path, request, clock=clock) as (
+            app,
+            hosting,
+            scope,
+            provider,
+        ):
+            deadline = clock() + timedelta(seconds=2)
             correlation, registration = await _reserve(hosting, scope, deadline=deadline)
             registered = await hosting.register(registration, context=WORKER)
             assert registered.timer_published
@@ -239,9 +247,11 @@ def test_the_deadline_task_continues_the_session_on_timeout(backend, tmp_path, r
             assert await _tasks(app, EXTERNAL_WAIT_SERVICE_TASK_TYPE) == []
 
             early = await _drain(app)
-            assert early.handled == 0 and early.next_available_at == timer.available_at
-            async with running_worker(app):
-                done = await _completed(app, timer.id)
+            assert early.handled == 0 and early.next_available_at == timer.available_at == deadline
+            clock.now = deadline
+            assert (await _drain(app)).handled == 1
+            done = await app.task_store.load_task(timer.id)
+            assert done.status.value == "completed"
             assert len(provider.requests) == 2
             assert done.result == {
                 "outcome_kind": "timeout",
