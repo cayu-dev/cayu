@@ -55,6 +55,7 @@ from cayu.approvals.review import (
     require_current_review,
     require_review_authority,
 )
+from cayu.approvals.revisions import APPROVAL_REVISION_METADATA_KEY
 from cayu.approvals.tools import (
     PendingToolApproval,
     PendingToolCallApproval,
@@ -5106,6 +5107,9 @@ class RecoveryCoordinator:
                 triggered_by = request.resolved_by
                 assert pending_approval.expires_at is not None
                 expired_at_iso = pending_approval.expires_at.isoformat()
+                # The revision belongs to the original request, not the expiry denial.
+                denial_metadata = copy_durable_metadata(request.metadata)
+                denial_metadata.pop(APPROVAL_REVISION_METADATA_KEY, None)
                 request = ToolApprovalRequest(
                     session_id=request.session_id,
                     task_worker_id=request.task_worker_id,
@@ -5115,7 +5119,7 @@ class RecoveryCoordinator:
                     tool_call_id=request.tool_call_id,
                     decision=ToolApprovalDecision.DENY,
                     reason=f"Tool approval expired at {expired_at_iso}.",
-                    metadata=copy_durable_metadata(request.metadata),
+                    metadata=denial_metadata,
                     resolved_by=expiry_resolution_actor(),
                     max_steps=request.max_steps,
                     limits=request.limits,
