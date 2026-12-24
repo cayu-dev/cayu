@@ -30,12 +30,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shlex
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 from urllib.parse import quote
 
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_auth import CloudAuthError
 from cayu.cli._cloud_case_state import CaseReviewState
 from cayu.cli._cloud_case_writes import utc_time
 from cayu.cli._cloud_compass import _invalid_here
@@ -168,7 +171,20 @@ def add_review_parsers(
         "--revision", help="Exact content revision for one case. Required for an edited proposal."
     )
     confirm.add_argument("--note", help="A note kept with the decision.")
+    confirm.add_argument(
+        "--wrong-example-stdin",
+        action="store_true",
+        help="For one case, read an optional incorrect answer privately from redirected standard input. A missing example can be added later by confirmation receipt.",
+    )
     add_output_argument(confirm, render)
+    example = actions.add_parser(
+        "add-wrong-example",
+        description="Redirect an incorrect answer from a file and give the decision ID from cases confirm. Retry with the same receipt if the answer is lost.",
+        help="Add a missing private example using your confirmation receipt and redirected standard input.",
+    )
+    example.add_argument("--application", required=True, help=APPLICATION_HELP)
+    example.add_argument("--decision", required=True, help="Decision ID printed by cases confirm.")
+    add_output_argument(example, render)
 
     discard = actions.add_parser(
         "discard",
@@ -204,6 +220,10 @@ def review_command(
             return _show(arguments, client, application_id, root)
     except CloudApiError as exc:
         raise _explained(exc) from None
+    if action == "add-wrong-example":
+        answer = _private_input()
+        result = _send_example(client, root, arguments.decision, answer)
+        return {"operation": "cases.add-wrong-example", "result": result}
     if action == "edit":
         return _edit(arguments, client, application_id, root, state, recovery_arguments)
     return _decide(arguments, client, application_id, root, state, recovery_arguments)
@@ -453,6 +473,55 @@ def _edit(
     return {"operation": "cases.edit", "result": receipt}
 
 
+def _private_input() -> str:
+    if sys.stdin.isatty():
+        raise ValueError(
+            "Redirect the private answer from a file. Do not type it at a visible prompt."
+        )
+    # The entire review body, including its receipt, must fit in 64 KiB.
+    try:
+        answer = sys.stdin.read(64 * 1024 + 1).removesuffix("\n")
+    except (OSError, UnicodeError):
+        raise ValueError("Could not read the private example as text.") from None
+    if not answer or answer != answer.strip() or len(answer) > 64 * 1024:
+        raise ValueError(
+            "Give a nonblank wrong answer without surrounding whitespace, within the review body limit."
+        )
+    return answer
+
+
+def _send_example(client, root, decision_id, answer):
+    if not isinstance(decision_id, str) or not re.fullmatch("[a-f0-9]{64}", decision_id):
+        raise ValueError("Use the exact decision ID from cases confirm.")
+    body = {"decision_id": decision_id, "wrong_example": answer}
+    if len(json.dumps(body, separators=(",", ":"), sort_keys=True).encode()) > 64 * 1024:
+        raise ValueError("The private example and receipt must fit in a 64 KiB review request.")
+    try:
+        result = client.request(
+            "POST", f"{root}/wrong-example", payload=body, idempotency_key=decision_id
+        )
+    except CloudApiError as exc:
+        # Never reuse a server detail, validation message or response body on this path.
+        if exc.status_code == 403 and exc.code is None:
+            from cayu.cli.cloud import _login_command
+
+            raise CloudApiError(
+                "person_required",
+                f"Only the person who confirmed the case can add an example. Sign in with {_login_command(client.api_url)}.",
+                status_code=403,
+            ) from None
+        raise CloudApiError(
+            exc.category,
+            "The example could not be verified. Check the confirmation receipt, use a distinct incorrect answer and retry the example alone. An existing control stays fixed.",
+            status_code=exc.status_code,
+        ) from None
+    if result.get("decision_id") != decision_id or result.get("status") != "recorded":
+        raise CloudApiError(
+            "api_response_invalid", "Could not verify the example. Retry with the same receipt."
+        )
+    return dict(decision_id=decision_id, status="recorded")
+
+
 def _decide(
     arguments: argparse.Namespace,
     client: CloudApiClient,
@@ -474,6 +543,11 @@ def _decide(
             "Give a reason to discard the cases." if decision == "discard" else "--note is blank."
         )
     case_ids = list(dict.fromkeys(arguments.case_ids))
+    answer = None
+    if decision == "confirm" and arguments.wrong_example_stdin:
+        if len(case_ids) != 1:
+            raise ValueError("Use --wrong-example-stdin with exactly one case.")
+        answer = _private_input()
     revision = arguments.revision
     if revision is not None and (len(case_ids) != 1 or not revision.strip()):
         raise ValueError("Use --revision with one case and its exact content revision.")
@@ -547,7 +621,7 @@ def _decide(
                     exc,
                     f"{exc} The decision on {case_id} may have been recorded. Run the same command "
                     "again: it sends the same decision, and the case service answers the one it "
-                    f"recorded.{_done(decided)}",
+                    f"recorded.{_done(decided, application_id, recovery_arguments)}",
                     category="case_review_outcome_unknown",
                 ) from None
             explained = _explained(exc)
@@ -557,13 +631,57 @@ def _decide(
                     f"{explained} ({case_id}) It was refused before the case service looked for "
                     "the decision sent earlier, which may still have been recorded: that "
                     f"decision stays kept, and `{finish.command(case_id)}` finishes it."
-                    f"{_done(decided)}",
+                    f"{_done(decided, application_id, recovery_arguments)}",
                 ) from None
             state.drop_decision(case_id)
             state.settle_decisions()
-            raise _reworded(explained, f"{explained} ({case_id}){_done(decided)}") from None
+            raise _reworded(
+                explained,
+                f"{explained} ({case_id}){_done(decided, application_id, recovery_arguments)}",
+            ) from None
         state.answer_decision(case_id, receipt)
         decided.append({"case_id": case_id, "receipt": receipt})
+    if decision == "confirm":
+        for item in decided:
+            receipt = item["receipt"]
+            status = receipt.get("mission_control")
+            decision_id = receipt.get("decision_id")
+            if answer is not None and status not in (
+                "ready",
+                "unsupported_case",
+                "inseparable_controls",
+            ):
+                try:
+                    _send_example(client, root, decision_id, answer)
+                    status = "ready"
+                except CloudAuthError:
+                    status = "unknown"
+                    item["sign_in"] = True
+                except (ValueError, CloudApiError):
+                    status = "unknown"
+            if (
+                status in ("missing_wrong", "unknown")
+                and isinstance(decision_id, str)
+                and re.fullmatch("[a-f0-9]{64}", decision_id)
+            ):
+                message = (
+                    "Confirmed, but the case cannot gate a mission without a wrong example."
+                    if status == "missing_wrong"
+                    else "Confirmed. The private example could not be verified."
+                )
+                if item.pop("sign_in", False):
+                    from cayu.cli.cloud import _login_command
+
+                    message += f" Sign in again with {_login_command(client.api_url)}."
+                item["mission_guidance"] = message + _retry_example(
+                    application_id, recovery_arguments, decision_id
+                )
+            elif status in ("unsupported_case", "inseparable_controls"):
+                item["mission_guidance"] = (
+                    "Confirmed, but the case cannot gate a mission. Review a new portable proposal with a distinct first rejected answer."
+                )
+            elif answer is not None and status == "ready":
+                item["mission_guidance"] = "The case has verified controls."
     state.settle_decisions()
     output: dict[str, Any] = {"operation": f"cases.{decision}", "result": {"items": decided}}
     if earlier:
@@ -662,10 +780,42 @@ def _unrecorded(exc: CloudApiError) -> bool:
     return exc.status_code == 409 and exc.code == "case_review_refused"
 
 
-def _done(decided: Sequence[Mapping[str, Any]]) -> str:
+def _retry_example(application_id: str, recovery: Sequence[str], decision_id: str) -> str:
+    command = shlex.join(
+        [
+            "cayu",
+            "cloud",
+            *recovery,
+            "cases",
+            "add-wrong-example",
+            "--application",
+            application_id,
+            "--decision",
+            decision_id,
+        ]
+    )
+    return f" Add a distinct incorrect answer with {command} < answer.txt"
+
+
+def _done(
+    decided: Sequence[Mapping[str, Any]], application_id: str, recovery: Sequence[str]
+) -> str:
     if not decided:
         return ""
-    return " Recorded before it: " + ", ".join(str(item["case_id"]) for item in decided) + "."
+    message = " Recorded before it: " + ", ".join(str(item["case_id"]) for item in decided) + "."
+    for item in decided:
+        receipt = item["receipt"]
+        decision_id = receipt.get("decision_id")
+        if (
+            receipt.get("mission_control") in ("missing_wrong", "unknown")
+            and isinstance(decision_id, str)
+            and re.fullmatch("[a-f0-9]{64}", decision_id)
+        ):
+            message += (
+                f" {_cell(item['case_id'])} needs a verified wrong example to gate a mission."
+            )
+            message += _retry_example(application_id, recovery, decision_id)
+    return message
 
 
 def _answer_lost(exc: CloudApiError) -> bool:
@@ -804,6 +954,8 @@ def render_review(output: Mapping[str, Any]) -> str:
             "If it is still pending, review it with cases show, then use "
             "cases confirm --revision or cases discard --revision."
         )
+    if operation == "cases.add-wrong-example":
+        return "Private wrong example recorded."
     verb = "Confirmed" if operation == "cases.confirm" else "Discarded"
     decided_lines = [
         f"{verb} {_cell(item.get('case_id'))}"
@@ -815,6 +967,11 @@ def render_review(output: Mapping[str, Any]) -> str:
         for item in result["items"]
     ]
     if operation == "cases.confirm":
+        decided_lines.extend(
+            f"{_cell(item.get('case_id'))}  {terminal_safe(item['mission_guidance'])}"
+            for item in result["items"]
+            if "mission_guidance" in item
+        )
         decided_lines.append(_CONFIRMATION_NOTE)
     return "\n".join(decided_lines)
 

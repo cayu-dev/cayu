@@ -4537,6 +4537,20 @@ cayu cloud cases confirm --application example-agent CASE_ID [CASE_ID ...] --not
 cayu cloud cases discard --application example-agent CASE_ID --reason "Duplicate of another case."
 ```
 
+On a Cloud with confirmed-case missions enabled, confirmation can report that
+an incorrect example is missing. The case stays confirmed but cannot gate a
+mission until the wrong answer fails only the answer check and the expected
+answer passes every check. Supply a distinct incorrect answer from a private
+file when confirming one case, or use the decision ID from your receipt later.
+
+```console
+cayu cloud cases confirm --application example-agent CASE_ID --wrong-example-stdin < answer.txt
+cayu cloud cases add-wrong-example --application example-agent --decision DECISION_ID < answer.txt
+```
+
+The example is sent separately after confirmation. It never replaces a fixed
+answer. If that step fails, retry only the example as the original confirmer.
+
 `list` prints the counts waiting for review, stored in development and stored in held-out, mission coverage
 (`A mission uses the Release's own tests. It runs 0 cases from review.` when Cloud reports
 `declared_only`, eligible development and held-out counts when `checked`, or `Coverage not checked`

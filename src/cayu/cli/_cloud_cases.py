@@ -94,10 +94,11 @@ CHANGES = (
     "edit",
     "confirm",
     "discard",
+    "add-wrong-example",
 )
 #: The `cases` commands that keep requests on this computer, as the person signed in
 #: (`_cloud_case_state`).
-KEEPING = ("write", "writes", "list", "show", "edit", "confirm", "discard")
+KEEPING = ("write", "writes", "list", "show", "edit", "confirm", "discard", "add-wrong-example")
 
 #: How long `enable` and `disable` wait for Cloud's answer, from what one change may take there:
 #: the router's wait for a sleeping case service (40 s, Cloud's `WAKE_SECONDS`) and six operator

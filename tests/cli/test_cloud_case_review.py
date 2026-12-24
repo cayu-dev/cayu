@@ -1377,3 +1377,141 @@ def test_only_edit_is_missing_on_an_older_cloud(cloud, capsys: pytest.CaptureFix
         capsys,
     )
     assert code == 2 and result["error"]["category"] == "case_edit_unsupported"
+
+
+def test_private_example_follows_confirmation_only_and_never_enters_recovery(
+    cloud, monkeypatch, capsys, tmp_path
+):
+    import io
+
+    arena = _Arena(_card(_CASE_A, "1"))
+
+    def save(request):
+        assert json.loads(request.content) == dict(
+            decision_id="1" * 64, wrong_example="private-negative"
+        )
+        return httpx.Response(
+            200, json=dict(status="recorded", decision_id="1" * 64, extra="private-negative")
+        )
+
+    fake = cloud({**arena.routes(), ("POST", f"{_ROOT}/wrong-example"): save})
+    monkeypatch.setattr("sys.stdin", io.StringIO("private-negative\n"))
+    code, out, err = _text(
+        ["confirm", "--application", "example-agent", _CASE_A, "--wrong-example-stdin"], capsys
+    )
+    assert code == 0 and "verified controls" in out, err
+    assert "private-negative" not in out + err
+    assert b"private-negative" not in fake.decisions()[0].content
+    assert len(fake.decisions()) == 2
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            assert b"private-negative" not in path.read_bytes()
+    monkeypatch.setattr("sys.stdin", io.StringIO("private-negative\n"))
+    code, result = _json(
+        ["add-wrong-example", "--application", "example-agent", "--decision", "1" * 64], capsys
+    )
+    assert code == 0 and "private-negative" not in str(result)
+    assert arena.calls == 1
+
+
+def test_confirm_keeps_missing_control_receipt_and_explains_recovery(cloud, capsys):
+    arena = _Arena(_card(_CASE_A, "1"))
+    cloud(
+        {
+            **arena.routes(),
+            ("POST", f"{_ROOT}/decisions"): httpx.Response(
+                200, json=dict(_receipt("confirm"), mission_control="missing_wrong")
+            ),
+        }
+    )
+    code, out, err = _text(["confirm", "--application", "example-agent", _CASE_A], capsys)
+    assert code == 0, err
+    assert "cannot gate a mission" in out
+    assert "cases add-wrong-example --application example-agent --decision " + "9" * 64 in out
+
+
+def test_private_example_failure_does_not_retry_confirmation(cloud, monkeypatch, capsys):
+    import io
+
+    arena = _Arena(_card(_CASE_A, "1"))
+    cloud(
+        {
+            **arena.routes(),
+            ("POST", f"{_ROOT}/wrong-example"): httpx.Response(
+                422, json={"detail": "private-negative"}
+            ),
+        }
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO("private-negative"))
+    code, out, err = _text(
+        ["confirm", "--application", "example-agent", _CASE_A, "--wrong-example-stdin"], capsys
+    )
+    assert code == 0 and "Confirmed" in out and "add-wrong-example" in out
+    assert "private-negative" not in out + err
+    assert arena.calls == 1
+    monkeypatch.setattr("sys.stdin", io.StringIO("private-negative"))
+    code, result = _json(
+        ["add-wrong-example", "--application", "example-agent", "--decision", "1" * 64], capsys
+    )
+    assert code != 0 and "private-negative" not in str(result)
+
+
+def test_partial_confirmation_still_shows_missing_example_receipt(cloud, capsys):
+    arena = _Arena(_card(_CASE_A, "1"), _card(_CASE_B, "2"))
+    replies = iter(
+        [
+            httpx.Response(200, json=dict(_receipt("confirm"), mission_control="missing_wrong")),
+            _refusal(409, "case_review_refused", "The review snapshot changed."),
+        ]
+    )
+    cloud({**arena.routes(), ("POST", f"{_ROOT}/decisions"): lambda _: next(replies)})
+    code, output = _json(_batch("confirm", _CASE_A, _CASE_B), capsys)
+    assert code == 2
+    message = output["error"]["message"]
+    assert (
+        _CASE_A in message
+        and "add-wrong-example --application example-agent --decision " + "9" * 64 in message
+    )
+
+
+def test_auth_ends_after_confirming_without_losing_receipt(cloud, capsys, monkeypatch):
+    import io
+
+    from cayu.cli._cloud_auth import CloudAuthError
+
+    def ended(_):
+        raise CloudAuthError("login_required", "Sign in again.")
+
+    arena = _Arena(_card(_CASE_A, "1"))
+    cloud({**arena.routes(), ("POST", f"{_ROOT}/wrong-example"): ended})
+    monkeypatch.setattr("sys.stdin", io.StringIO("private-negative"))
+    code, out, err = _text(
+        ["confirm", "--application", "example-agent", _CASE_A, "--wrong-example-stdin"], capsys
+    )
+    assert (
+        code == 0
+        and "Confirmed" in out
+        and "cayu cloud login --api-url https://cloud.example" in out
+        and "add-wrong-example" in out
+    ), err
+
+
+def test_retry_example_needs_a_person_and_checks_wire_size(cloud, capsys, monkeypatch):
+    import io
+
+    fake = cloud(
+        {
+            ("POST", f"{_ROOT}/wrong-example"): httpx.Response(
+                403, json={"detail": "private-negative"}
+            )
+        }
+    )
+    args = ["add-wrong-example", "--application", "example-agent", "--decision", "2" * 64]
+    monkeypatch.setattr("sys.stdin", io.StringIO("é" * 12000))
+    code, _, err = _text(args, capsys)
+    assert code != 0 and "64 KiB" in err and not fake.decisions()
+    monkeypatch.setattr("sys.stdin", io.StringIO("private-negative"))
+    code, result = _json(args, capsys)
+    assert code == 2 and result["error"]["category"] == "person_required"
+    assert "private-negative" not in str(result)
+    assert "cayu cloud login --api-url https://cloud.example" in result["error"]["message"]
