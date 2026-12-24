@@ -83,6 +83,7 @@ authoritative only where a maintained guide points to the implementation or the
 - [Session-store targets](session-store-targets.md)
 - [Data moves](data-moves.md)
 - [Storage retention](storage-retention.md)
+- [Standing agents](standing-agents.md)
 - [Durable one-shot task scheduling](task-scheduling.md)
 - [Durable external-event waits](external-event-waits.md)
 - [Durable task dependencies](task-graphs.md)
