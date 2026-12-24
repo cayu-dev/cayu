@@ -766,6 +766,17 @@ def test_the_docs_and_help_give_the_briefs_shape_and_when_a_budget_is_needed(
     assert "--requirement" in prose and "--title" in prose
 
 
+def test_at_a_glance_help_distinguishes_development_scores(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        main(["cloud", "compound", "at-a-glance", "--help"])
+    assert raised.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "development scores" in text
+    assert "held-out" in text.replace("- ", "-")
+
+
 def test_readiness_help_explains_the_cost_limit(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as raised:
         main(["cloud", "compound", "readiness", "--help"])

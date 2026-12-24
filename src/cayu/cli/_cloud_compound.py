@@ -231,7 +231,9 @@ def add_compound_parser(
         description=(
             "Each of your Organization's missions, newest first, with the numbers Cayu Cloud's "
             "pages show for it: where it stands, the changes it kept and those waiting for a "
-            "review, what its evaluations cost, and its seed's and current head's eval score."
+            "review, what its evaluations cost, and the development scores for its seed and "
+            "current head. These scores cover development cases only. A held-out result never "
+            "fills in a missing development score."
         ),
     )
     glance.add_argument("--application", help="Only this Agent's missions.")
