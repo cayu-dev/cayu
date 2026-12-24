@@ -118,6 +118,7 @@ from cayu.sessions._invocation_scope import (
     _deactivate_session_run_fence,
 )
 from cayu.sessions._runtime_publication import RuntimePublicationReceipt
+from cayu.sessions._tool_call_proposal_record import session_tool_call_proposal
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.records import (
     Session,
@@ -2524,6 +2525,12 @@ class DeferredInteractionInput:
                     "Deferred initial transcript conflicts with its durable interaction authority."
                 )
             initial = deferred.initial_transcript_messages
+            if initial is None:
+                session = await self._session_store.load(session_id)
+                if session is not None and session_tool_call_proposal(session.metadata) is not None:
+                    # Nothing is missing from a proposal: no model reads its transcript,
+                    # and its provider reads only the call these messages hold.
+                    initial = deferred.source_messages
             if initial is not None:
                 await self._session_store.replace_initial_transcript_messages(
                     session_id,

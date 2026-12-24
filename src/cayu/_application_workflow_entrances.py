@@ -133,6 +133,43 @@ class WorkflowEntrances:
             events = [event async for event in stream]
         return ToolCallProposalOutcome.from_events(events)
 
+    @_admitted_entrance
+    async def run_tool_call_once(
+        self: CayuApp,
+        agent_name: str,
+        tool_name: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        session_id: str,
+        **request_fields: Any,
+    ) -> ToolCallProposalOutcome:
+        """Run one exact tool call without a model turn, however often this is called.
+
+        ``session_id`` names the call: give each distinct effect its own, built from
+        your own records and not from the attempt, and repeat it after a restart.
+
+        - No session has that id: ``propose_tool_call`` runs the call, under the
+          agent's tool policy, with the same ``request_fields``.
+        - The call settled, or waits for a person: its outcome is read back. Nothing
+          runs, so a failed, blocked or denied call stays as it is.
+        - Its process died: this one takes the call over. A ``NONE`` or ``IDEMPOTENT``
+          tool that had started runs again with the same ``ToolContext.idempotency_key``,
+          if current policy allows it. The outcome of any other started call is unknown:
+          it reads ``unsettled``, and is never sent again.
+          An approved call that had started isn't replayed either: record what it did
+          with ``recover_tool_approval``.
+        - Another process is running it: raises ``SessionExecutionInProgress``. Call
+          again later; after a crash that is once the lost process's lease expired.
+
+        A session created for another agent, tool or arguments raises
+        ``RunOnceMismatch``. Attach a call to a task with ``propose_tool_call``.
+        """
+        from cayu.runtime._tool_call_once import run_tool_call_once
+
+        return await run_tool_call_once(
+            self, agent_name, tool_name, arguments, session_id=session_id, fields=request_fields
+        )
+
     @_tracked_entrance
     async def read_tool_call_proposal(
         self: CayuApp, session_id: str

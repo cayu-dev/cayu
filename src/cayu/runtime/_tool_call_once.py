@@ -1,0 +1,190 @@
+"""``CayuApp.run_tool_call_once``: one named tool call, safe to ask for again.
+
+The proposal session is the whole record. It says whether the call was raised, what came
+of it, and which process owns it, so a repeat of the request only has to read it, or to
+continue it when its owner is lost. Continuing goes through ``app.resume``, which fences
+the lost owner and decides whether an interrupted call may run again.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from contextlib import aclosing
+from typing import TYPE_CHECKING, Any
+
+from cayu.approvals.proposals import ToolCallProposalOutcome, ToolCallProposalStatus
+from cayu.events import EventType
+from cayu.messages import Message
+from cayu.runtime._abandoned_session_recovery import (
+    ABANDONED_EXECUTION_RECOVERED,
+    _abandoned_execution,
+)
+from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
+from cayu.runtime._session_checkpoint_admission import _require_released_predecessor
+from cayu.sessions._terminal_evidence import _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED
+from cayu.sessions._tool_call_proposal_record import session_proposes_call
+from cayu.sessions.authority import SessionRunFenced
+from cayu.sessions.idempotent_runs import RunOnceMismatch
+from cayu.sessions.records import (
+    Session,
+    SessionApprovalCheckpointPending,
+    SessionStatus,
+    SessionStatusConflict,
+)
+from cayu.sessions.recovery import (
+    IncompleteSessionRecoveryRequest,
+    SessionExecutionInProgress,
+    _incomplete_recovery_claim_from_checkpoint,
+)
+from cayu.sessions.requests import ResumeRequest
+
+if TYPE_CHECKING:
+    from cayu.applications import CayuApp
+
+_SETTLED_STATUSES = frozenset(
+    {SessionStatus.COMPLETED, SessionStatus.FAILED, SessionStatus.INTERRUPTED}
+)
+# A task's own restart decides who continues a session attached to it.
+_TASK_FIELDS = frozenset({"task_id", "task_worker_id", "task_lease_expires_at"})
+# A resume needs a message. The proposal provider passes over it.
+_TAKEOVER_MESSAGE = "Finish the proposed tool call."
+
+
+async def run_tool_call_once(
+    app: CayuApp,
+    agent_name: str,
+    tool_name: str,
+    arguments: Mapping[str, Any] | None,
+    *,
+    session_id: str,
+    fields: Mapping[str, Any],
+) -> ToolCallProposalOutcome:
+    if type(session_id) is not str or not session_id.strip():
+        raise ValueError("session_id must be a non-blank string.")
+    if attached := sorted(_TASK_FIELDS.intersection(fields)):
+        raise ValueError(
+            f"run_tool_call_once doesn't take {', '.join(attached)}: attach a call to a task "
+            "with propose_tool_call, and let the task's recovery continue it."
+        )
+    session = await app.session_store.load(session_id)
+    if session is None:
+        try:
+            return await app.propose_tool_call(
+                agent_name, tool_name, arguments, session_id=session_id, **fields
+            )
+        except ValueError:
+            # Another caller may have created the session first; it has the call then.
+            session = await app.session_store.load(session_id)
+            if session is None:
+                raise
+    if not session_proposes_call(
+        session, agent_name=agent_name, tool_name=tool_name, arguments=arguments or {}
+    ):
+        raise RunOnceMismatch(
+            session_id,
+            "tool_call",
+            f"Session {session_id!r} doesn't propose this call of {tool_name!r} by "
+            f"{agent_name!r}. Use a different session id for a different call.",
+        )
+    refused = None
+    if await _lost_its_owner(app, session):
+        claimed = await _takeover_claimed(app, session_id)
+        refused = await _take_over(app, session, fields)
+        if refused is not None and claimed and not await _takeover_claimed(app, session_id):
+            # That only fenced a takeover whose process died; now the call can continue.
+            session = await app.session_store.load(session_id)
+            if session is not None and await _lost_its_owner(app, session):
+                refused = await _take_over(app, session, fields)
+    outcome = await app.read_tool_call_proposal(session_id)
+    if outcome is None:
+        raise RuntimeError(f"Session {session_id!r} was deleted while its call was read.")
+    if outcome.status is ToolCallProposalStatus.UNSETTLED:
+        # A call that settled is read back even when its session can't continue, such as
+        # one whose deadline passed. For any other the caller learns why it can't.
+        current = await app.session_store.load(session_id)
+        if current is not None and await _takeover_claimed(app, session_id):
+            raise SessionExecutionInProgress(session_id, current.status) from refused
+        if refused is not None:
+            raise refused
+        if current is not None and current.status not in _SETTLED_STATUSES:
+            raise SessionExecutionInProgress(session_id, current.status)
+    return outcome
+
+
+async def _lost_its_owner(app: CayuApp, session: Session) -> bool:
+    """Whether the call may be left half done; ``resume`` refuses while an owner is alive.
+
+    A session someone stopped is settled and stays as it is. One that recovery stopped,
+    because the process running it died, is not until its call was continued.
+    """
+
+    if session.status in {SessionStatus.PENDING, SessionStatus.RUNNING}:
+        return True
+    if session.status not in {SessionStatus.INTERRUPTING, SessionStatus.INTERRUPTED}:
+        return False
+    # The checkpoint holds the stop until its event is published.
+    checkpoint = await app.session_store.load_checkpoint(session.id) or {}
+    stop = checkpoint.get(_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY)
+    if stop is None and session.status is SessionStatus.INTERRUPTED:
+        latest = await app.session_store.query_latest_events(
+            [session.id], (EventType.SESSION_INTERRUPTED,)
+        )
+        if session.id in latest:
+            stop = latest[session.id].event.payload
+    return (
+        type(stop) is dict
+        and stop.get("recovered") is True
+        and stop.get("interruption_type") == _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED
+    )
+
+
+async def _takeover_claimed(app: CayuApp, session_id: str) -> bool:
+    """Whether a takeover holds the session, or held it when its process died."""
+
+    checkpoint = await app.session_store.load_checkpoint(session_id)
+    return _incomplete_recovery_claim_from_checkpoint(checkpoint) is not None
+
+
+async def _take_over(app: CayuApp, session: Session, fields: Mapping[str, Any]) -> Exception | None:
+    """Continue the call; return why its session refused to, if it did."""
+
+    try:
+        session = await _finish_dead_takeover(app, session)
+        request = ResumeRequest(
+            session_id=session.id,
+            messages=[Message.text("user", _TAKEOVER_MESSAGE)],
+            # Only the run that was read, so a process that lost this race starts no turn.
+            expected_run_epoch=session.run_epoch,
+            expected_session_instance_id=session.instance_id,
+            **{name: value for name, value in fields.items() if name in ResumeRequest.model_fields},
+        )
+        async with aclosing(app.resume(request)) as stream:
+            async for _ in stream:
+                pass
+    except (SessionApprovalCheckpointPending, SessionRunFenced, SessionStatusConflict):
+        # It waits for a person, or another process has it; its session says which.
+        return None
+    except Exception as exc:
+        return exc
+    return None
+
+
+async def _finish_dead_takeover(app: CayuApp, session: Session) -> Session:
+    """Release a session whose takeover died after its stop, still able to replay the call."""
+
+    if session.status is not SessionStatus.INTERRUPTED:
+        return session
+    try:
+        _require_released_predecessor(session, await app.session_store.load_checkpoint(session.id))
+        return session
+    except SessionRunFenced:
+        owner = await app.session_store._inspect_session_execution_owner(session.id)
+        if owner.state != "owner_lost" or owner.run_epoch != session.run_epoch:
+            raise
+    with _abandoned_execution(session, replays_tool_calls=True, finishes_takeover=True):
+        await app.recover_incomplete_session(
+            IncompleteSessionRecoveryRequest(
+                session_id=session.id, reason=ABANDONED_EXECUTION_RECOVERED
+            )
+        )
+    return await app.session_store.load(session.id) or session

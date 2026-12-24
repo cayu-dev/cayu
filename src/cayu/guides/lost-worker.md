@@ -369,12 +369,52 @@ raises `TaskStepUnresolved` carrying the claim, for a person to settle. Hand
 probe can find the effect. Return `TASK_STEP_NOT_DONE` only when no earlier run
 of the task can still be acting; the task's lease keeps one worker on it.
 
-Choose by the step: `run_once` for an agent session, `steps.run` for work that
-is safe to repeat or carries its own idempotency key, and `steps.act_once` for
-an effect that is neither. The claim and the result are kept in the step store,
+Choose by the step: `run_once` for an agent session, `app.run_tool_call_once` for
+one of the agent's tools (below), `steps.run` for work that is safe to repeat or
+carries its own idempotency key, and `steps.act_once` for an effect that is
+neither. The claim and the result are kept in the step store,
 which is the record of whether the effect happened. Do not keep a "sending" or
 "sent" row of your own beside it. See
 [claiming a step before its effect](https://github.com/cayu-dev/cayu/blob/main/docs/triggering-runs.md#claiming-a-step-before-its-effect).
+
+## Send something once from a worker
+
+When the effect is one of your agent's tools, such as an email a person approved or a
+reply your code wrote, don't call the tool's `run` yourself. Nothing records that call,
+so you end up keeping a "sent" column that a crash leaves wrong. Name the call and let
+Cayu run it, without a model turn:
+
+```python
+from cayu.approvals import ToolCallProposalStatus
+
+
+async def send_question(app, item):
+    sent = await app.run_tool_call_once(
+        "reviewer", "send_question", {"to": item["to"], "body": item["body"]},
+        session_id=f"question-{item['id']}")  # Names the effect, not the attempt.
+    if sent.status is ToolCallProposalStatus.COMPLETED:
+        return sent.result.structured["message_id"]
+    return None  # sent.status and sent.reason say why it wasn't sent, or who it waits for.
+```
+
+Call it again after any restart. When the call finished, you get its stored result and
+nothing runs. When its worker died partway, this one finishes it: a `NONE` or
+`IDEMPOTENT` tool runs once more with the same `ctx.idempotency_key`, so pass that key to
+the other system. The status tells the rest:
+
+- `pending_approval`: the agent's tool policy wants a person. The call waits in the Inbox
+  and runs when it is approved; ask again later for its result.
+- `unsettled`: the worker died in the tool, so it may have acted. An `EXTERNAL` tool is
+  never sent again. If it has a reconciler, `app.reconcile_tool_effect(...)` looks the
+  effect up and settles the call (`cayu guide tool-effects#register-a-reconciler`); then
+  ask again. A call that a person approved isn't sent again either, whatever its effect:
+  look the effect up and record it with `app.recover_tool_approval(...)`.
+- `failed`, `blocked` or `denied`: final for this id. A failure can come after the effect,
+  so check before you try under a new id, which also has a new idempotency key.
+
+`SessionExecutionInProgress` means that another process has the call now. Let the task's
+next run ask again. An id stands for one call: asking with other arguments raises
+`RunOnceMismatch`. Your tables need only the id, or whatever it is built from.
 
 ## Putting it together
 

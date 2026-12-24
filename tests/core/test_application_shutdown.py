@@ -63,6 +63,7 @@ GATED_ENTRANCES = frozenset(
         "roll_over_session",
         "run",
         "run_event_watchers",
+        "run_tool_call_once",
         "service_clarification",
         "service_producer_disposition",
         "start_managed_settings",

@@ -70,6 +70,10 @@ call is proposed, so a call of an external-effect tool always asks first, or
 needs `--yes` without a terminal. `app.read_tool_call_proposal(session_id)`
 reads where a proposal stands.
 
+A worker that may restart calls `app.run_tool_call_once(...)` with a `session_id` instead:
+it proposes the call once, reads it back after that, and finishes one whose worker died
+(`cayu guide lost-worker#send-something-once-from-a-worker`).
+
 The outcome names who answered (`decided_by`, `decided_at`). To withdraw a proposal,
 call `app.close_session(session_id, reason=..., closed_by=..., waiting_on=approval_id)`,
 which is refused if a person answered first. It then reads `closed` with that `reason`

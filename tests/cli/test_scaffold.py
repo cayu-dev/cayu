@@ -3447,6 +3447,7 @@ def test_agents_md_maps_user_requests_to_cayu_features(tmp_path: Path, capsys) -
     for method in (
         "propose_tool_call",
         "read_tool_call_proposal",
+        "run_tool_call_once",
         "raise_notice",
         "resolve_notice",
         "register_task_type",

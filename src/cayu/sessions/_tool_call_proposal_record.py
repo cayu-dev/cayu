@@ -13,9 +13,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cayu._validation import canonical_durable_json_bytes
+
+if TYPE_CHECKING:
+    from cayu.sessions.records import Session
 
 TOOL_CALL_PROPOSAL_METADATA_KEY = "cayu:tool_call_proposal"
 _RECORD_VERSION = 1
@@ -83,6 +86,20 @@ def session_tool_call_proposal(metadata: Mapping[str, Any]) -> dict[str, Any] | 
     ):
         return None
     return dict(record)
+
+
+def session_proposes_call(
+    session: Session, *, agent_name: str, tool_name: str, arguments: Mapping[str, Any]
+) -> bool:
+    """Whether a session was created to propose exactly this call."""
+
+    record = session_tool_call_proposal(session.metadata)
+    return (
+        record is not None
+        and session.agent_name == agent_name
+        and record["tool_name"] == tool_name
+        and record["arguments_sha256"] == proposal_arguments_sha256(arguments)
+    )
 
 
 def call_matches_tool_call_proposal(

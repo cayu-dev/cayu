@@ -156,7 +156,10 @@ class ToolCallProposalProvider(ModelProvider):
                     str(exc), provider=self.name, error_type="RedactedProposal", retryable=False
                 ) from None
             if proposal is None:
-                break
+                # Such as the message a takeover resumes with after the proposing
+                # process died before its first step. A call that already settled
+                # has a result after the proposal, which ends the loop above.
+                continue
             tool_name, arguments, tool_call_id = proposal
             yield ModelStreamEvent.tool_call(name=tool_name, arguments=arguments, id=tool_call_id)
             yield ModelStreamEvent.completed({"finish_reason": "tool_calls", **_ZERO_USAGE})

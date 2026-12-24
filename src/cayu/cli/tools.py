@@ -197,22 +197,14 @@ async def _propose_in(app, args, arguments, origin) -> int:
 async def _existing(app, args, arguments):
     """The outcome of the proposal ``--session-id`` names, when it proposes this call."""
 
-    from cayu.sessions._tool_call_proposal_record import (
-        proposal_arguments_sha256,
-        session_tool_call_proposal,
-    )
+    from cayu.sessions._tool_call_proposal_record import session_proposes_call
 
     outcome = await app.read_tool_call_proposal(args.session_id)
     if outcome is None:
         return None
     session = await app.session_store.load(args.session_id)
-    record = None if session is None else session_tool_call_proposal(session.metadata)
-    if (
-        session is None
-        or session.agent_name != args.agent
-        or record is None
-        or record["tool_name"] != args.tool
-        or record["arguments_sha256"] != proposal_arguments_sha256(arguments)
+    if session is None or not session_proposes_call(
+        session, agent_name=args.agent, tool_name=args.tool, arguments=arguments
     ):
         raise ValueError(
             f"Session {args.session_id} already proposes a different call; "

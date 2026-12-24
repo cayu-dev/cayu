@@ -825,10 +825,11 @@ class ManualModelCompletionRecovery:
             raise SessionRunFenced("Model terminalization selected another active stage.")
         source_profile = require_terminalization_checkpoint(session, checkpoint)
         decision: InvocationTerminalDecision | None = None
+        from cayu.runtime._abandoned_session_recovery import ABANDONED_EXECUTION_RECOVERED
         from cayu.runtime._runtime_upgrade import is_takeover_of
 
         terminal_reason = (
-            "continuation_recovered_abandoned_execution"
+            ABANDONED_EXECUTION_RECOVERED
             if is_takeover_of(session)
             else "operator_model_outcome_unknown"
         )

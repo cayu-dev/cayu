@@ -49,12 +49,12 @@ class RunOnceRefused(ValueError):
 
 
 class RunOnceMismatch(RunOnceRefused):
-    """The stored session was started for a different agent or structured output."""
+    """The stored session was started for a different agent, structured output or tool call."""
 
     def __init__(
         self,
         session_id: str,
-        field: Literal["agent_name", "structured_output"],
+        field: Literal["agent_name", "structured_output", "tool_call"],
         message: str,
     ) -> None:
         self.field = field
