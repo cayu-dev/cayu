@@ -15,7 +15,12 @@ from cayu.runtime._task_store_operation_boundary import (
     capture_task_store_operation,
     raise_task_store_operation_failure,
 )
-from cayu.tasks._scheduling import schedule_creation_digest, schedule_mutation_digest
+from cayu.tasks._scheduling import (
+    is_reminder_schedule,
+    schedule_creation_digest,
+    schedule_mutation_digest,
+)
+from cayu.tasks._terminalization import _keep_store_loss_recognizable
 from cayu.tasks._verified_work_authority import invocation_contains_secret_public_identity
 from cayu.tasks.creation import (
     TaskCreate,
@@ -38,10 +43,11 @@ from cayu.vaults.redaction import SecretRedactor
 
 
 async def _load_schedule_invocation(
-    store: TaskStore, task_id: str, *, redactor: SecretRedactor
+    store: TaskStore, task_id: str, *, redactor: SecretRedactor, preserve_store_loss: bool = False
 ) -> TaskInvocationSnapshot:
+    lookup = partial(store.load_invocation_snapshot, task_id)
     outcome = await capture_task_store_operation(
-        partial(store.load_invocation_snapshot, task_id),
+        partial(_keep_store_loss_recognizable, lookup) if preserve_store_loss else lookup,
         operation_name="Scheduled task invocation lookup",
         redactor=redactor,
     )
@@ -95,8 +101,12 @@ async def create_scheduled_task(
         raise TaskScheduleConflict("Scheduled task creation authority is unsafe.")
     digest = schedule_creation_digest(request)
     dispatched = copy_task_create(request)
+    # Only the reminder caller reconciles a lost reply by exact task ID.
+    # Preserve driver connection loss before the boundary detaches diagnostics.
+    reminder = is_reminder_schedule(request.type, expected_id)
+    create = partial(store.create_task, dispatched)
     outcome = await capture_task_store_operation(
-        partial(store.create_task, dispatched),
+        partial(_keep_store_loss_recognizable, create) if reminder else create,
         operation_name="Scheduled task creation",
         redactor=redactor,
         mutation_store=store,
@@ -132,7 +142,9 @@ async def create_scheduled_task(
         or (None if task.retry_series is None else task.retry_series.policy) != request.retry_policy
     ):
         raise TaskScheduleConflict("Task store returned conflicting scheduled task evidence.")
-    durable = await _load_schedule_invocation(store, expected_id, redactor=redactor)
+    durable = await _load_schedule_invocation(
+        store, expected_id, redactor=redactor, preserve_store_loss=reminder
+    )
     # A worker may attach after create_task captured an unattached snapshot.
     # Returning that earlier snapshot grants no session authority. A returned
     # attachment, however, must match the complete durable incarnation pair;

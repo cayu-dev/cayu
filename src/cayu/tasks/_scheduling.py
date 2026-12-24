@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from hashlib import sha256
 from typing import TYPE_CHECKING, Literal
@@ -27,6 +28,19 @@ from cayu.tasks.scheduling import (
 if TYPE_CHECKING:
     from cayu.tasks.creation import TaskCreate
     from cayu.tasks.records import Task
+
+
+# This reserved type and ID pair identifies a schedule whose original instant
+# is part of a session-operation proof. It grants no delivery authority.
+REMINDER_TASK_TYPE = "reminder.v1"
+REMINDER_ID_PREFIX = "reminder-"
+
+
+def is_reminder_schedule(task_type: str, task_id: str) -> bool:
+    return (
+        task_type == REMINDER_TASK_TYPE
+        and re.fullmatch(rf"{REMINDER_ID_PREFIX}[0-9a-f]{{64}}", task_id) is not None
+    )
 
 
 def schedule_creation_digest(request: TaskCreate) -> str:
@@ -96,6 +110,8 @@ def rescheduled_task(task: Task, request: TaskRescheduleRequest, *, now: datetim
     from cayu.tasks.retry import _rescheduled_initial_task_retry_series
 
     state = require_schedule_mutation(task, request.expected_revision)
+    if is_reminder_schedule(task.type, task.id):
+        raise TaskScheduleConflict("A reminder has a fixed delivery time. Cancel it to replace it.")
     if state.admitted_at is not None or task.worker_id is not None or task.session_id is not None:
         raise TaskScheduleConflict("An admitted task cannot be rescheduled.")
     if task.status not in {
