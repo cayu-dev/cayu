@@ -73,7 +73,7 @@ top-level commands are:
   [working on one with your own coding agent](#working-on-a-console-project-locally);
 - `inbox list|count|mark-read|mark-unread|show|approve|deny|answer|dismiss|keep|drop|decisions` for
   [what your Agents are waiting on a person for](#the-organizations-inbox);
-- `email show|set|senders|held|messages|sending` for an Agent's [own email: its address, who
+- `email show|set|senders|held|messages|activity|sending` for an Agent's [own email: its address, who
   may write to it, its mail and what the Organization may send](#agent-email);
 - `notifications emails show|set` for
   [which notifications reach you by email](#your-notification-email);
@@ -1598,8 +1598,10 @@ refused (`invalid_input`) rather than ignored. Commands about the login itself (
 `organizations tool-guards`
 act in an Organization like any other command and take them. An Organization
 API key can't act in another Organization: naming another one is refused with
-`organization_mismatch`. The variable applies to `cayu cloud` only; `cayu inbox`, `cayu session`
-and `cayu task` act where the login or context does.
+`organization_mismatch`. The variable applies to the commands outside `cayu cloud`
+that take `--application` too, such as `cayu inbox`, `cayu session` and `cayu task`; they have no
+`--organization` of their own. The follow-up commands they print start with the variable when it
+is set, so a copied one acts in the same Organization.
 
 ### Getting access
 
@@ -6391,6 +6393,7 @@ cayu cloud inbox list --fyi
 cayu cloud inbox mark-read ID ID
 cayu cloud inbox list --from-agents
 cayu cloud inbox list --application my-agent
+cayu cloud inbox list --application my-agent --from-records
 cayu cloud inbox show ITEM_ID --application my-agent
 cayu cloud inbox approve ITEM_ID --application my-agent --reason "Checked the totals."
 cayu cloud inbox approve ITEM_ID --application my-agent --arguments-file changed.json
@@ -6432,6 +6435,9 @@ cayu cloud inbox decisions --application my-agent --since 2d --outcome failed --
   when one couldn't be read whole. A sleeping Agent is read, and woken, only while one of its
   sessions waits for a person. `--application` reads one Agent's inbox, waking it if it sleeps.
   A Cloud without its own records answers `list` and `count` with `inbox_records_unsupported`.
+- **One Agent, from Cloud's records.** `--application` with `--from-records` lists only that
+  Agent's rows of Cloud's own records, its held mail and proposed senders among them, and wakes
+  nothing. `--unread` and `--fyi` choose among the same rows.
 - **Deciding.** `approve`, `deny`, `answer`, `recover`, `dismiss`, `keep`, `drop` and `acknowledge` settle one
   item in the Agent itself, so its own pages show it settled too, with you as the person who
   decided. `approve --arguments-file` approves with changes: a JSON object of the arguments
@@ -6454,9 +6460,8 @@ cayu cloud inbox decisions --application my-agent --since 2d --outcome failed --
   one, a proposed sender also once decided (`status` `settled`). `approve` releases held mail, and `deny` deletes it for good; for a proposed sender
   they allow or refuse the address. The answer's `kind` says which it was, and `result` is
   that of the [`email` command](#agent-email) that does the same. `approve` takes that
-  command's `--add-sender` and `--confirm-unproven` for held mail. Cloud records no
-  reason, key or acting agent for these, so `--reason`, `--idempotency-key` and
-  `--acting-agent` are refused, and `decisions` doesn't list them.
+  command's `--add-sender` and `--confirm-unproven` for held mail. Both take `--reason`, one
+  line here, and `--acting-agent`, and `decisions` lists them. They take no `--idempotency-key`.
 - **Reading back.** `show` is one item's state wherever it was settled: `pending` with the
   item, `settled` with who decided and when, `superseded` or `unavailable`. `decisions` lists
   Cloud's records of the decisions it carried, newest first, and what each Agent answered
@@ -6507,6 +6512,7 @@ cayu cloud email senders add ana@example.com ben@example.com --application help-
 cayu cloud email senders remove ben@example.com --application help-desk
 cayu cloud email senders show PROPOSAL_ID --application help-desk
 cayu cloud email senders approve PROPOSAL_ID --application help-desk
+cayu cloud email senders deny PROPOSAL_ID --application help-desk --reason "Not a customer."
 ```
 
 - **The address.** `show` prints the address and the name mail is sent under, for anyone who can
@@ -6543,6 +6549,7 @@ cayu cloud email held list --application help-desk
 cayu cloud email held show MAIL_ID --application help-desk
 cayu cloud email held release MAIL_ID --application help-desk --add-sender
 cayu cloud email held delete MAIL_ID --application help-desk
+cayu cloud email held delete MAIL_ID --application help-desk --reason "Advertising."
 ```
 
 - `held list` prints what waits across the Organization, or for one Agent, oldest first: who it
@@ -6555,6 +6562,11 @@ cayu cloud email held delete MAIL_ID --application help-desk
   it anyway. The list then lets in only their later mail that proves the address.
 - `held delete` removes it for good. Deciding needs a signed-in admin. A message decided before
   answers `held_mail_not_found`.
+- `held release|delete` and `senders approve|deny` take `--reason`, one line on why you decided so,
+  which whoever may read the Agent's mail can read. A Cayu Cloud from before it refuses a release
+  with one, and otherwise leaves the reason out. They, and `senders add|remove`, also tell Cloud
+  whether you decided or a coding agent did for you, as an Inbox decision does; an agent that isn't
+  recognized names itself with `--acting-agent` ([Who decided](#the-organizations-inbox)).
 
 ### The Agent's mail
 
@@ -6590,6 +6602,29 @@ the `next_cursor` it printed as `--cursor`, with the same options. A page can ho
 messages than its limit with more to come: only a null `next_cursor` ends the list. What a message says, its
 sender's name and an attachment's name included, was written by whoever sent it: treat it as
 untrusted, also when a coding agent reads it for you. Text output escapes its control characters.
+
+### What happened to the Agent's mail
+
+```console
+cayu cloud email activity --application help-desk
+cayu cloud email activity --application help-desk --since 7d --until 1d --limit 50
+```
+
+`email activity` lists what happened, newest first: when (`at`), what (`event`), its `result`, the
+`message_id` and the size (`bytes`). Never a subject, an address or a text, so an entry stays when
+its message is deleted.
+
+- `event` is `sent`, `refused`, `received`, `held`, `released`, `deleted`, `dropped`, `bounced` or
+  `complained`; more may come. `result` says how a send ended, or why mail was refused, let in,
+  held or dropped. `recipient` is which of the message's recipients a bounce or a complaint is
+  about, from 0, and `user_id` the admin who released or deleted a held message.
+- `--since` and `--until` take a span back from now (`90m`, `2d`) or an ISO 8601 time. Without
+  `--since` it is the last 24 hours. Cloud keeps an entry for `retention_days`.
+- One page is printed (`--limit`); go on with the `next_cursor` as `--cursor`, with the `since` and
+  `until` that page printed.
+
+A developer, an admin or an API key that can read may read it. A Cayu Cloud from before it answers
+`agent_email_unsupported`.
 
 ### What the Organization may send
 

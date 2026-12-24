@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
 
+from cayu.cli._cloud_actor import add_acting_agent_argument
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_compass_probes import _positive_whole_number
@@ -57,22 +58,37 @@ def email_request(
     *,
     payload: dict[str, object] | None = None,
     query: Mapping[str, str] | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """`CloudApiClient.request`, with a Cloud that lacks the route and a value it refuses said in
     words."""
 
     try:
-        return client.request(method, path, payload=payload, query=query or None)
+        return client.request(method, path, payload=payload, query=query or None, headers=headers)
     except CloudApiError as exc:
         raise explained(exc) from None
 
 
-def add_page_arguments(parser: argparse.ArgumentParser) -> None:
+def add_decision_arguments(parser: argparse.ArgumentParser) -> None:
+    """What a decision on held mail or a proposed sender records beside the admin."""
+
+    parser.add_argument(
+        "--reason",
+        metavar="LINE",
+        help=(
+            "Why, in one line. Cayu Cloud keeps it with the decision, for whoever may read the "
+            "Agent's mail."
+        ),
+    )
+    add_acting_agent_argument(parser)
+
+
+def add_page_arguments(parser: argparse.ArgumentParser, *, what: str = "messages") -> None:
     parser.add_argument(
         "--limit",
         type=_positive_whole_number,
         metavar="N",
-        help="At most N messages a page; Cayu Cloud decides when it is left out.",
+        help=f"At most N {what} a page; Cayu Cloud decides when it is left out.",
     )
     parser.add_argument(
         "--cursor", help="Go on from a page: the next_cursor it printed, with the same options."
@@ -101,7 +117,7 @@ def email_page(
         page = email_request(client, method, path, query=query)
     items = page.get("items")
     if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
-        raise CloudApiError("api_response_invalid", "Cayu Cloud's list of messages is invalid.")
+        raise CloudApiError("api_response_invalid", "Cayu Cloud's list is invalid.")
     return page
 
 

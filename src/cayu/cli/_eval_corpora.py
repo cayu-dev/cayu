@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import shlex
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from cayu.cli._agent_commands import agent_command
 from cayu.cli._cloud_agent_api import CayuApi
 from cayu.cli._cloud_evals import MAX_LIST_LIMIT, CloudEvalError, _eval_revision, _list_limit, _text
 from cayu.cli._eval_curation import _page, _query
@@ -129,7 +129,7 @@ def _import(api: CayuApi, corpus: Any, *, target: Sequence[str]) -> dict[str, An
             {
                 "suite_id": suite.id,
                 "id": suite_id,
-                "show": shlex.join(["cayu", "eval", "suites", "show", suite_id, *target]),
+                "show": agent_command(["cayu", "eval", "suites", "show", suite_id, *target]),
             }
         )
     return {"entry": entry, "suites": suites}

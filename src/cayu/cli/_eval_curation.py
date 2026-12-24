@@ -27,7 +27,6 @@ import argparse
 import json
 import os
 import secrets
-import shlex
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -35,6 +34,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from cayu.cli._agent_commands import agent_command
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError
 from cayu.cli._cloud_evals import (
     _REPORT_RECORD_TYPE,
@@ -690,13 +690,13 @@ def _download_report(
     for option, path in (("--json-output", args.json_output), ("--html-output", args.html_output)):
         if path is not None:
             command += [option, str(path)]
-    commands = {"continue": shlex.join([*command, *target])}
+    commands = {"continue": agent_command([*command, *target])}
     try:
         report = api.get(f"{_run_path(run_id)}/report.json", resource="eval report")
     except CayuApiError as exc:
         if exc.detail != _NO_RESULT:
             raise
-        show = shlex.join(["cayu", "eval", "runs", "show", run_id, *target])
+        show = agent_command(["cayu", "eval", "runs", "show", run_id, *target])
         raise CloudEvalError(
             "eval_run_unfinished",
             f"Eval run {run_id} has no completed result, so it has no report yet. `{show}` "
@@ -771,7 +771,7 @@ def _add_session(
         *("--operation-id", operation_id),
         *("--expected-plan-revision", expected[0], "--expected-source-revision", expected[1]),
     ]
-    commands = {"publish": shlex.join(command)}
+    commands = {"publish": agent_command(command)}
     receipt = None
     if not args.preview:
         receipt = _publish_addition(

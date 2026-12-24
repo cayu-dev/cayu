@@ -23,11 +23,11 @@ from __future__ import annotations
 import argparse
 import json
 import secrets
-import shlex
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 
+from cayu.cli._agent_commands import agent_command
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError
 from cayu.cli._cloud_evals import (
     _DEFAULT_CURRENCY,
@@ -376,10 +376,10 @@ def _save(
         "record": record,
         "suite": suite,
         "commands": {
-            "baseline": shlex.join(
+            "baseline": agent_command(
                 ["cayu", "eval", "baseline", "approve", "--result", revision, *target]
             ),
-            "show": shlex.join(["cayu", "eval", "suites", "show", suite, *target]),
+            "show": agent_command(["cayu", "eval", "suites", "show", suite, *target]),
         },
     }
 
@@ -430,7 +430,9 @@ def _run(
     ]
     commands = {
         "continue": _command(args, "run", [*_settings_arguments(args), *pins], target),
-        "list": shlex.join(["cayu", "eval", "runs", "list", "--target-key", target_key, *target]),
+        "list": agent_command(
+            ["cayu", "eval", "runs", "list", "--target-key", target_key, *target]
+        ),
     }
     body: dict[str, Any] = {
         "candidate": candidate,
@@ -480,7 +482,7 @@ def _run(
             "api_response_invalid", "The server did not confirm the captured evaluation run."
         )
     run = _run_summary(launched.get("run"))
-    commands["show"] = shlex.join(["cayu", "eval", "runs", "show", run["id"], *target])
+    commands["show"] = agent_command(["cayu", "eval", "runs", "show", run["id"], *target])
     return {
         "session_id": args.session_id,
         "operation_id": operation_id,
@@ -507,7 +509,7 @@ def _capture_changed(
         "candidate_revision": candidate["revision"],
     }
     if args.eval_capture_command == "run" and args.operation_id is not None:
-        listing = shlex.join(
+        listing = agent_command(
             ["cayu", "eval", "runs", "list", "--target-key", candidate["target_key"], *target]
         )
         return CloudEvalError(
@@ -583,7 +585,7 @@ def _command(
             command += [option, value]
     for assertion in args.assertion or ():
         command += ["--assertion", json.dumps(assertion, ensure_ascii=False, sort_keys=True)]
-    return shlex.join([*command, *extra, *target])
+    return agent_command([*command, *extra, *target])
 
 
 def _settings_arguments(args: argparse.Namespace) -> list[str]:

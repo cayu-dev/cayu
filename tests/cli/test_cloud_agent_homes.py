@@ -833,3 +833,28 @@ def test_a_database_read_is_not_checked(
     )
     assert code == 2  # the fake Cloud's answer isn't a list; the guard let it through
     assert "acting in" not in err
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["session", "list", "--application", _AGENT],
+        ["task", "list", "--application", _AGENT],
+        ["inbox", "list", "--application", _AGENT],
+    ],
+)
+def test_a_key_of_another_organization_is_refused_outside_cayu_cloud_too(
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+) -> None:
+    del config
+    cloud = _use(monkeypatch, _Cloud("org_demo", authentication="api_key"))
+    monkeypatch.setenv("CAYU_CLOUD_ORGANIZATION", "org_acme")
+
+    assert main(command) == 1
+
+    streams = capsys.readouterr()
+    assert "not in Organization org_acme" in streams.out + streams.err
+    assert cloud.requests == [("GET", "/v1/me")]

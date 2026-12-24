@@ -152,6 +152,35 @@ def test_a_proposed_sender_is_decided_by_the_email_routes(
     assert _writes(fake) == [("POST", path, None)]
 
 
+@pytest.mark.parametrize(
+    ("action", "item_id", "method", "path"),
+    [
+        ("approve", "msg_1", "POST", "held/msg_1/release"),
+        ("deny", "msg_1", "DELETE", "held/msg_1"),
+        ("approve", "snd_1", "POST", "sender-proposals/snd_1/approve"),
+        ("deny", "snd_1", "POST", "sender-proposals/snd_1/deny"),
+    ],
+)
+def test_a_decision_on_mail_says_why_and_who_made_it(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    action: str,
+    item_id: str,
+    method: str,
+    path: str,
+) -> None:
+    state = "allowed" if action == "approve" else "denied"
+    answer = httpx.Response(200, json={"id": item_id, "proposal": {"state": state}})
+    fake = cloud({_AGENTS: _LISTED, (method, f"{_EMAIL}/{path}"): answer})
+    said = ["--reason", "Checked it.", "--acting-agent", "helper"]
+
+    code, output = _run(["inbox", action, item_id, *_AGENT, *said], capsys)
+
+    assert code == 0, output
+    assert _writes(fake) == [(method, f"{_EMAIL}/{path}", {"reason": "Checked it."})]
+    assert fake.requests[-1].headers["X-Cayu-Actor"] == "agent:helper"
+
+
 def test_show_reads_mail_that_waits_and_a_decided_proposal(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -184,10 +213,9 @@ def test_show_reads_mail_that_waits_and_a_decided_proposal(
 @pytest.mark.parametrize(
     ("arguments", "said"),
     [
-        (["approve", "msg_1", "--reason", "Fine."], "--reason"),
         (["approve", "msg_1", "--idempotency-key", "once"], "--idempotency-key"),
         (["deny", "msg_1", "--idempotency-key", ""], "--idempotency-key"),
-        (["deny", "snd_1", "--reason", ""], "--reason"),
+        (["deny", "snd_1", "--idempotency-key", "once"], "--idempotency-key"),
         (["approve", "snd_1", "--add-sender"], "--add-sender"),
         (["approve", "inbox_1", "--confirm-unproven"], "--confirm-unproven"),
         (["keep", "msg_1"], "inbox deny"),

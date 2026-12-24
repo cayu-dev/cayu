@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import quote
 
+from cayu.cli._agent_commands import organization_prefix
 from cayu.cli._json_inputs import json_object_argument
 
 if TYPE_CHECKING:
@@ -1029,14 +1030,15 @@ class CloudInbox:
             if state.get("status") == "superseded":
                 break
         again = await self._waiting_again(item_id, session_id)
+        prefix = organization_prefix()
         raise InboxClientError(
             unknown.code,
             (
                 f"{unknown} The recovery left the call unknown; it waits again as {again}."
                 if again is not None
                 else f"{unknown} Couldn't confirm whether the item settled. Read it with "
-                f"`cayu inbox show {item_id}{self._where}`, or look for a replacement with "
-                f"`cayu inbox list --session SESSION_ID{self._where}`."
+                f"`{prefix}cayu inbox show {item_id}{self._where}`, or look for a replacement "
+                f"with `{prefix}cayu inbox list --session SESSION_ID{self._where}`."
             ),
             status_code=unknown.status_code,
             item=state,

@@ -145,6 +145,9 @@ def test_set_sends_only_what_it_names(
         ["held", "release", "msg_1", *_AGENT, "--add"],
         ["messages", "save", "msg_1", "text", *_AGENT, "--forc"],
         ["messages", "delete-all", *_AGENT, "--ye"],
+        ["held", "delete", "msg_1", *_AGENT, "--rea", "Spam."],
+        ["senders", "add", "ana@example.com", *_AGENT, "--acting", "helper"],
+        ["activity", *_AGENT, "--sin", "1h"],
     ],
 )
 def test_a_shortened_option_changes_nothing(
@@ -190,7 +193,12 @@ def test_a_refused_address_keeps_its_code_and_message(
 
 @pytest.mark.parametrize(
     "arguments",
-    [["show", *_AGENT], ["senders", "list", *_AGENT], ["sending", "show"]],
+    [
+        ["show", *_AGENT],
+        ["senders", "list", *_AGENT],
+        ["activity", *_AGENT],
+        ["sending", "show"],
+    ],
 )
 def test_a_cloud_without_agent_email_says_so(
     cloud, capsys: pytest.CaptureFixture[str], arguments: list[str]
@@ -458,3 +466,117 @@ def test_senders_show_finds_a_waiting_proposal_where_cloud_only_lists_them(
 
     code, output = _json(["senders", "show", "snd_2", *_AGENT], capsys)
     assert (code, output["error"]["code"]) == (2, "sender_proposal_not_found")
+
+
+@pytest.mark.parametrize(
+    ("arguments", "method", "path", "body"),
+    [
+        (["held", "release", "msg_1"], "POST", "held/msg_1/release", {}),
+        (["held", "delete", "msg_1"], "DELETE", "held/msg_1", None),
+        (["senders", "approve", "snd_1"], "POST", "sender-proposals/snd_1/approve", None),
+        (["senders", "deny", "snd_1"], "POST", "sender-proposals/snd_1/deny", None),
+    ],
+)
+def test_a_decision_says_why_and_who_made_it(
+    cloud,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    method: str,
+    path: str,
+    body: dict[str, object] | None,
+) -> None:
+    state = "denied" if "deny" in arguments else "allowed"
+    answer = {"id": "msg_1", "proposal": _proposal(state=state)}
+    fake = cloud({_AGENTS: _LISTED, (method, f"{_EMAIL}/{path}"): httpx.Response(200, json=answer)})
+
+    code, output = _json([*arguments, *_AGENT], capsys)
+    assert code == 0, output
+    assert _sent(fake) == (method, body)
+    assert "X-Cayu-Actor" not in fake.requests[-1].headers
+
+    said = ["--reason", "Known vendor.", "--acting-agent", "helper:run-1"]
+    code, output = _json([*arguments, *_AGENT, *said], capsys)
+    assert code == 0, output
+    assert _sent(fake) == (method, {"reason": "Known vendor."})
+    assert fake.requests[-1].headers["X-Cayu-Actor"] == "agent:helper:run-1"
+
+
+def test_an_edit_of_the_senders_says_who_made_it(
+    cloud, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = cloud({_AGENTS: _LISTED, ("POST", _SENDERS): httpx.Response(200, json=_senders())})
+    add = ["senders", "add", "ana@example.com", *_AGENT]
+
+    monkeypatch.setenv("CAYU_ACTING_AGENT", "helper")
+    code, _ = _json(add, capsys)
+    assert (code, fake.requests[-1].headers["X-Cayu-Actor"]) == (0, "agent:helper")
+
+    monkeypatch.setenv("CAYU_ACTING_AGENT", "Not A Name")
+    sent = len([request for request in fake.requests if request.method == "POST"])
+    code, output = _json(add, capsys)
+    assert (code, output["error"]["category"]) == (2, "invalid_input")
+    assert len([request for request in fake.requests if request.method == "POST"]) == sent
+
+
+def test_senders_show_says_why_a_proposal_was_decided(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answer = {"proposal": _proposal(decision_reason="Known\x1b[2J vendor.")}
+    path = f"{_EMAIL}/sender-proposals/snd_1"
+    cloud({_AGENTS: _LISTED, ("GET", path): httpx.Response(200, json=answer)})
+
+    code, out = _text(["senders", "show", "snd_1", *_AGENT], capsys)
+
+    assert (code, out.splitlines()[1]) == (0, "Decided because: Known\\x1b[2J vendor.")
+
+
+def test_activity_shows_what_happened_and_how_to_go_on(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    entry = {
+        "id": "act_1",
+        "at": _AT,
+        "event": "sent",
+        "result": "unknown",
+        "message_id": "msg_1",
+        "bytes": 900,
+        "recipient": None,
+        "user_id": None,
+    }
+    bounce = {**entry, "id": "act_2", "event": "something_new", "bytes": None, "recipient": 1}
+    since, until = "2026-12-03T00:00:00+00:00", "2026-12-04T00:00:00+00:00"
+    page = {
+        "items": [entry, bounce],
+        "next_cursor": "next",
+        "since": since,
+        "until": until,
+        "retention_days": 30,
+    }
+    query = "since=2026-12-03T00%3A00%3A00%2B00%3A00&until=2026-12-04T00%3A00%3A00%2B00%3A00"
+    path = f"{_EMAIL}/activity?{query}&limit=2&cursor=first"
+    cloud({_AGENTS: _LISTED, ("GET", path): httpx.Response(200, json=page)})
+    asked = ["activity", *_AGENT, "--since", since, "--until", "2026-12-04T00:00:00Z"]
+    asked += ["--limit", "2", "--cursor", "first"]
+
+    code, out = _text(asked, capsys)
+    assert code == 0
+    header, first, second, _, count, more = out.splitlines()
+    assert header.split() == ["TIME", "EVENT", "RESULT", "MESSAGE", "BYTES", "RECIPIENT", "BY"]
+    assert first.split() == [_AT, "sent", "unknown", "msg_1", "900", "-", "-"]
+    assert second.split() == [_AT, "something_new", "unknown", "msg_1", "-", "1", "-"]
+    assert count == f"2 entries since {since} until {until}."
+    assert more == f"More follow: pass --cursor next --since {since} --until {until}."
+    code, output = _json(asked, capsys)
+    assert (code, output["operation"], output["result"]) == (0, "email.activity", page)
+
+
+def test_activity_with_nothing_to_show_names_the_window(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    page = {"items": [], "next_cursor": None, "since": _AT, "until": None, "retention_days": 30}
+    cloud({_AGENTS: _LISTED, ("GET", f"{_EMAIL}/activity"): httpx.Response(200, json=page)})
+
+    assert _text(["activity", *_AGENT], capsys) == (
+        0,
+        f"Nothing happened to the Agent's email since {_AT}.\n",
+    )

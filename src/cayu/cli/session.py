@@ -19,6 +19,7 @@ from uuid import uuid4
 import httpx
 
 from cayu._validation import compact_json_utf8_size
+from cayu.cli._agent_commands import organization_prefix
 from cayu.cli._output import add_output_options, output_destination, print_table, terminal_safe
 from cayu.cli.store_targets import (
     SessionStoreBackend,
@@ -1171,7 +1172,7 @@ def _close_cloud_session(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(exc.detail) from None
         if exc.category == "outcome_unknown":
             raise RuntimeError(
-                f"{exc} Repeating the same close is safe: `cayu session show "
+                f"{exc} Repeating the same close is safe: `{organization_prefix()}cayu session show "
                 f"{args.session_id} --application {args.application}` shows whether it closed."
             ) from None
         raise RuntimeError(str(exc)) from None

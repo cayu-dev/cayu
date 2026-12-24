@@ -31,12 +31,12 @@ from __future__ import annotations
 import argparse
 import json
 import secrets
-import shlex
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from cayu.cli._agent_commands import agent_command
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, CayuApiNotFound
 from cayu.cli._cloud_evals import (
     _DEFAULT_CURRENCY,
@@ -511,7 +511,7 @@ def _run(
     run = _run_summary(record)
     # An admitted run proves the server holds the scenario.
     commands = continuation(saved=True)
-    commands["show"] = shlex.join(["cayu", "eval", "runs", "show", run["id"], *target])
+    commands["show"] = agent_command(["cayu", "eval", "runs", "show", run["id"], *target])
     return {
         "scenario_revision": revision,
         "operation_id": operation_id,
@@ -647,7 +647,7 @@ def _decide(api: CayuApi, args: argparse.Namespace, *, target: Sequence[str]) ->
     """
 
     run_id, decision = args.run_id, args.eval_scenario_command
-    show = shlex.join(["cayu", "eval", "runs", "show", run_id, *target])
+    show = agent_command(["cayu", "eval", "runs", "show", run_id, *target])
     trial_number, event, session = args.trial, args.event, args.trial_session
     for _ in range(_DECISION_ATTEMPTS):
         record = api.get(_run_path(run_id), resource="eval run")
@@ -675,7 +675,7 @@ def _decide(api: CayuApi, args: argparse.Namespace, *, target: Sequence[str]) ->
                     pins += ["--trial-session", session]
                 if args.reason is not None:
                     pins += ["--reason", args.reason]
-                continuation = shlex.join(
+                continuation = agent_command(
                     ["cayu", "eval", "scenario", decision, run_id, *pins, *target]
                 )
                 raise CloudEvalError(
@@ -854,7 +854,7 @@ def _run_command(
         source = ["--scenario", revision]
     else:
         source = [*_source_arguments(args), "--expected-scenario-revision", revision]
-    return shlex.join(
+    return agent_command(
         [
             *("cayu", "eval", "scenario", "run", *source),
             *_settings_arguments(settings),

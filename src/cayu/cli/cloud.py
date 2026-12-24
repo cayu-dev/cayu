@@ -6667,7 +6667,9 @@ def _service(
                 warning
                 for warning in (
                     _quarantine_warning(result, arguments, application_id),
-                    fenced_tasks_warning(result, application_id),
+                    fenced_tasks_warning(
+                        result, application_id, organization=arguments._cloud_organization
+                    ),
                 )
                 if warning is not None
             ),
@@ -7187,14 +7189,25 @@ def cloud_client(*, context: Path | None = None, timeout_seconds: float = 30.0) 
 
     ``context`` stands for `cayu cloud --context`; without it the client uses
     ``CAYU_CLOUD_API_KEY``, ``CAYU_CLOUD_CONTEXT``, the selected context or the saved login.
+    It acts in the Organization ``CAYU_CLOUD_ORGANIZATION`` names, when set, as `cayu cloud` does.
     """
 
     arguments = argparse.Namespace(
-        api_key_file=None, context=context, timeout_seconds=timeout_seconds
+        api_key_file=None,
+        context=context,
+        intended_organization=None,
+        timeout_seconds=timeout_seconds,
     )
+    organization = _chosen_organization(arguments)
     selected = _selected_context_path(context)
     selected_context = _read_context(selected) if selected is not None else {}
-    return _cloud_client(arguments, context=selected_context, context_path=selected)
+    client = _cloud_client(
+        arguments, context=selected_context, context_path=selected, organization=organization
+    )
+    if organization is not None:
+        # An Organization API key acts only in its own, whatever the variable names.
+        require_intended_organization(organization, _acting_organization(client))
+    return client
 
 
 def resolve_application_id(client: CloudApiClient, reference: str) -> str:

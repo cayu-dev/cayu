@@ -9,6 +9,7 @@
   `EXIT_DECIDED_OTHERWISE` when that isn't what was asked.
 - `held` (`_cloud_email_held`) and `messages` (`_cloud_email_messages`): the mail that waits
   for an admin, and the mail the Agent sent and received.
+- `activity` (`_cloud_email_activity`): what happened to its mail, without what any of it says.
 - `sending show|set`: what the Organization's Agents sent today, all of them together, against
   its daily cap, and whether sending is paused.
 
@@ -21,12 +22,15 @@ import argparse
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from cayu.cli._cloud_actor import add_acting_agent_argument, deciding_headers
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
+from cayu.cli._cloud_email_activity import activity_command, add_activity_parser
 from cayu.cli._cloud_email_held import add_held_parser, held_command
 from cayu.cli._cloud_email_messages import add_messages_parser, messages_command
 from cayu.cli._cloud_email_routes import (
     MAIL_OFF,
     add_application,
+    add_decision_arguments,
     address_cell,
     email_id,
     email_path,
@@ -101,6 +105,7 @@ def add_email_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
     _add_senders_parser(actions)
     add_held_parser(actions)
     add_messages_parser(actions)
+    add_activity_parser(actions)
     _add_sending_parser(actions)
     _require_whole_options(email)
 
@@ -154,6 +159,7 @@ def _add_senders_parser(actions: argparse._SubParsersAction[argparse.ArgumentPar
         change.add_argument(
             "addresses", nargs="+", metavar="ADDRESS", help="A whole address, as ana@example.com."
         )
+        add_acting_agent_argument(change)
         add_output_argument(change, render_senders)
     show = commands.add_parser(
         "show",
@@ -179,6 +185,7 @@ def _add_senders_parser(actions: argparse._SubParsersAction[argparse.ArgumentPar
             ),
         )
         _add_proposal(decide)
+        add_decision_arguments(decide)
         add_output_argument(decide, render_proposal)
     for command in commands.choices.values():
         add_application(command)
@@ -261,6 +268,8 @@ def email_command(
     assert application_id is not None
     if action == "messages":
         return messages_command(arguments, client=client, application_id=application_id)
+    if action == "activity":
+        return activity_command(arguments, client=client, application_id=application_id)
     if action == "senders":
         return _senders(arguments, client, application_id)
     path = email_path(application_id)
@@ -291,7 +300,14 @@ def _senders(
         result = read_proposal(client, application_id, arguments.proposal_id)
         return {"operation": operation, "result": result}
     if action in _DECIDED:
-        result = decide_sender(client, application_id, arguments.proposal_id, action)
+        result = decide_sender(
+            client,
+            application_id,
+            arguments.proposal_id,
+            action,
+            reason=arguments.reason,
+            headers=deciding_headers(arguments.acting_agent),
+        )
         answer: dict[str, Any] = {"operation": operation, "result": result}
         if not decided_as_asked(result, action):
             answer["_exit_status"] = EXIT_DECIDED_OTHERWISE
@@ -300,17 +316,30 @@ def _senders(
     if action == "list":
         result = email_request(client, "GET", path)
     else:
-        result = email_request(client, "POST", path, payload={action: arguments.addresses})
+        result = email_request(
+            client,
+            "POST",
+            path,
+            payload={action: arguments.addresses},
+            headers=deciding_headers(arguments.acting_agent),
+        )
     return {"operation": operation, "result": result}
 
 
 def decide_sender(
-    client: CloudApiClient, application_id: str, proposal_id: str, action: str
+    client: CloudApiClient,
+    application_id: str,
+    proposal_id: str,
+    action: str,
+    *,
+    reason: str | None,
+    headers: Mapping[str, str],
 ) -> dict[str, Any]:
     """`approve` or `deny` a proposed sender: `{"proposal"}` as it is decided now."""
 
     path = email_path(application_id, "sender-proposals", proposal_id, action)
-    return _proposal(email_request(client, "POST", path))
+    payload: dict[str, object] | None = None if reason is None else {"reason": reason}
+    return _proposal(email_request(client, "POST", path, payload=payload, headers=headers))
 
 
 def read_proposal(client: CloudApiClient, application_id: str, proposal_id: str) -> dict[str, Any]:
@@ -448,6 +477,8 @@ def render_proposal(output: Mapping[str, Any]) -> str:
     else:
         said = f"{address}: {state} by {_cell(proposal.get('decided_by'))}"
         said += f" at {_cell(proposal.get('at'))}."
+        if proposal.get("decision_reason") is not None:
+            said += f"\nDecided because: {terminal_safe(str(proposal['decision_reason']))}"
     action = output["operation"].rpartition(".")[2]
     if action == "show":
         reason = proposal.get("reason")

@@ -4,7 +4,8 @@ Each command calls Cayu Cloud's inbox routes with the `cayu cloud login` (or a s
 context's API key) and prints one JSON document. `list` and `count` read what waits from Cloud's
 own records (`GET /v1/inbox/rows` and `/v1/inbox/count`), which wakes no Agent and says nothing of
 what an Agent's item asks. `list --from-agents` reads the Agents instead (`GET /v1/inbox`), and
-`list --application` one Agent's own inbox. `mark-read` and `mark-unread` keep which rows the
+`list --application` one Agent's own inbox, or with `--from-records` what Cloud holds of it.
+`mark-read` and `mark-unread` keep which rows the
 person has opened (`POST /v1/inbox/seen`), as the portal's Inbox shows them. A decision is carried to the
 Agent as the signed-in person (`POST /v1/applications/{id}/inbox/{item_id}/settle`), and
 `decisions` lists Cloud's records of the decisions it carried and what each Agent answered.
@@ -35,9 +36,9 @@ from typing import Any
 from urllib.parse import quote
 
 from cayu.cli._cloud_actor import (
-    actor_headers,
     add_acting_agent_argument,
     add_actor_filter_arguments,
+    deciding_headers,
 )
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_compass import _invalid_here
@@ -122,12 +123,22 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
             "mail_sender); `mail` says who wrote, or who was proposed."
         ),
     )
-    where = listing.add_mutually_exclusive_group()
-    where.add_argument(
+    listing.add_argument(
         "--application",
         help=(
             f"{_APPLICATION_HELP} Lists that Agent's own inbox, read even while it sleeps "
-            "(which wakes it)."
+            "(which wakes it). With --from-records, --unread or --fyi, only its rows in Cayu "
+            "Cloud's own records, which wakes nothing."
+        ),
+    )
+    listing.set_defaults(_cloud_preflight=_preflight_list)
+    where = listing.add_mutually_exclusive_group()
+    where.add_argument(
+        "--from-records",
+        action="store_true",
+        help=(
+            "Read Cayu Cloud's own records, as a list without --application always does. With "
+            "--application, it lists that Agent's held mail and proposed senders too."
         ),
     )
     where.add_argument(
@@ -315,13 +326,14 @@ def inbox_command(
     if action == "count":
         return _answer(action, _records(client, "count"))
     if action == "list":
-        if application_id is not None:
+        recorded = arguments.from_records or arguments.unread or arguments.fyi
+        if application_id is not None and not recorded:
             return _answer(action, client.request("GET", _agent(application_id)))
         if arguments.from_agents:
             return _answer(action, client.request("GET", "/v1/inbox"))
         if arguments.unread:
             _require_person(client)
-        rows = _records(client, "rows")
+        rows = _records(client, "rows", application_id)
         if arguments.unread:
             rows = _only(rows, "seen", is_=False, missing=_marks_unsupported())
         elif arguments.fyi:
@@ -345,10 +357,7 @@ def inbox_command(
     item = f"{_agent(application_id)}/{quote(arguments.item_id, safe='')}"
     if action == "show":
         return _answer(action, client.request("GET", item))
-    try:
-        actor = actor_headers(arguments.acting_agent)
-    except ValueError as exc:
-        raise CloudApiError("invalid_input", str(exc)) from None
+    actor = deciding_headers(arguments.acting_agent)
     key = write_key(arguments, f"inbox.{action}")
     try:
         result = send_write(
@@ -391,11 +400,24 @@ def inbox_command(
     return {**_answer(action, result), "idempotency_key": key}
 
 
-def _records(client: CloudApiClient, what: str) -> dict[str, Any]:
-    """Cloud's own list of what waits (``rows``), or how many (``count``)."""
+def _preflight_list(arguments: argparse.Namespace) -> None:
+    if arguments.application is not None and arguments.from_agents:
+        raise CloudApiError(
+            "invalid_input",
+            "--from-agents reads every Agent; --application alone reads that one's own inbox.",
+        )
 
+
+def _records(
+    client: CloudApiClient, what: str, application_id: str | None = None
+) -> dict[str, Any]:
+    """Cloud's own list of what waits (``rows``), or how many (``count``); with
+    ``application_id``, only that Agent's rows."""
+
+    query = None if application_id is None else {"application_id": application_id}
     try:
-        return client.request("GET", f"/v1/inbox/{what}")
+        found = client.request("GET", f"/v1/inbox/{what}", query=query)
+        return found if application_id is None else _of_agent(found, application_id)
     except CloudApiError as exc:
         if _no_such_route(exc):
             raise CloudApiError(
@@ -405,6 +427,23 @@ def _records(client: CloudApiClient, what: str) -> dict[str, Any]:
                 status_code=exc.status_code,
             ) from None
         raise
+
+
+def _of_agent(rows: dict[str, Any], application_id: str) -> dict[str, Any]:
+    """The rows of one Agent, also from a Cloud that predates the filter and lists them all."""
+
+    items, unlisted = rows.get("items"), rows.get("unlisted")
+    if isinstance(items, list):
+        kept = [
+            item
+            for item in items
+            if isinstance(item, dict) and item.get("application_id") == application_id
+        ]
+        rows = {**rows, "items": kept}
+    if isinstance(unlisted, dict):
+        only = {application_id: unlisted[application_id]} if application_id in unlisted else {}
+        rows = {**rows, "unlisted": only}
+    return rows
 
 
 def _no_such_route(exc: CloudApiError) -> bool:

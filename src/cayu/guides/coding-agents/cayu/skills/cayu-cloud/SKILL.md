@@ -212,6 +212,7 @@ cayu cloud email held list --application support-bot
 cayu cloud email held show MAIL_ID --application support-bot
 cayu cloud email messages list --application support-bot
 cayu cloud email messages show MAIL_ID --application support-bot
+cayu cloud email activity --application support-bot --since 2d
 cayu cloud email sending show
 ```
 

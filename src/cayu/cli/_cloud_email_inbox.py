@@ -13,6 +13,7 @@ import argparse
 from collections.abc import Sequence
 from typing import Any
 
+from cayu.cli._cloud_actor import deciding_headers
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_email import (
     EXIT_DECIDED_OTHERWISE,
@@ -28,8 +29,8 @@ MAIL_SENDER = "mail_sender"
 _KINDS = {"msg_": HELD_MAIL, "snd_": MAIL_SENDER}
 #: `inbox approve`'s options that only held mail takes.
 _RELEASE_OPTIONS = ("add_sender", "confirm_unproven")
-#: What a decision on an Agent's item takes and one on mail has nowhere to record.
-_AGENT_OPTIONS = ("reason", "arguments_file", "idempotency_key", "acting_agent")
+#: What a decision on an Agent's item takes and one on mail doesn't.
+_AGENT_OPTIONS = ("arguments_file", "idempotency_key")
 
 
 def add_release_arguments(approve: argparse.ArgumentParser) -> None:
@@ -86,10 +87,13 @@ def mail_item_command(
         raise CloudApiError(
             "invalid_input", f"{what} takes `inbox approve` or `inbox deny`, not `{action}`."
         )
-    _refuse(arguments, _AGENT_OPTIONS, "isn't recorded for mail, so leave it out")
+    _refuse(arguments, _AGENT_OPTIONS, "doesn't apply to mail, so leave it out")
+    reason, headers = arguments.reason, deciding_headers(arguments.acting_agent)
     if kind == MAIL_SENDER:
         refuse_release_options(arguments)
-        result = decide_sender(client, application_id, item_id, action)
+        result = decide_sender(
+            client, application_id, item_id, action, reason=reason, headers=headers
+        )
         if not decided_as_asked(result, action):
             answer["_exit_status"] = EXIT_DECIDED_OTHERWISE
     elif action == "approve":
@@ -100,9 +104,11 @@ def mail_item_command(
             add_sender=arguments.add_sender,
             confirm_unproven=arguments.confirm_unproven,
             recovery_arguments=recovery_arguments,
+            reason=reason,
+            headers=headers,
         )
     else:
-        result = delete_held(client, application_id, item_id)
+        result = delete_held(client, application_id, item_id, reason=reason, headers=headers)
     return {**answer, "result": result}
 
 

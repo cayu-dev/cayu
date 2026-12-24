@@ -16,10 +16,12 @@ import shlex
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from cayu.cli._cloud_actor import deciding_headers
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_email_routes import (
     MAIL_WIDTH,
     add_application,
+    add_decision_arguments,
     add_page_arguments,
     attachment_lines,
     checks_line,
@@ -111,6 +113,8 @@ def add_held_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]
     for command in (show, release, delete):
         command.add_argument("mail_id", type=email_id, metavar="MAIL_ID", help=_MAIL_ID_HELP)
         add_application(command)
+    for command in (release, delete):
+        add_decision_arguments(command)
 
 
 def held_command(
@@ -136,10 +140,18 @@ def held_command(
                 arguments.mail_id,
                 add_sender=arguments.add_sender,
                 confirm_unproven=arguments.confirm_unproven,
+                reason=arguments.reason,
+                headers=deciding_headers(arguments.acting_agent),
                 recovery_arguments=recovery_arguments,
             )
         else:
-            result = delete_held(client, application_id, arguments.mail_id)
+            result = delete_held(
+                client,
+                application_id,
+                arguments.mail_id,
+                reason=arguments.reason,
+                headers=deciding_headers(arguments.acting_agent),
+            )
     return {"operation": f"email.held.{action}", "result": result}
 
 
@@ -150,6 +162,8 @@ def release_held(
     *,
     add_sender: bool,
     confirm_unproven: bool,
+    reason: str | None,
+    headers: Mapping[str, str],
     recovery_arguments: Sequence[str],
 ) -> dict[str, Any]:
     """Release a held message: `{"id", "thread_id", "reason", "sender_added"}`, the reason being
@@ -158,9 +172,11 @@ def release_held(
     # Only what was asked for; Cloud takes neither as false.
     asked = {"add_sender": add_sender, "confirm_unproven": confirm_unproven}
     payload: dict[str, object] = {name: True for name, given in asked.items() if given}
+    if reason is not None:
+        payload["reason"] = reason
     path = email_path(application_id, "held", mail_id, "release")
     try:
-        return email_request(client, "POST", path, payload=payload)
+        return email_request(client, "POST", path, payload=payload, headers=headers)
     except CloudApiError as exc:
         if exc.code != "sender_not_proven":
             raise
@@ -174,10 +190,19 @@ def release_held(
         ) from None
 
 
-def delete_held(client: CloudApiClient, application_id: str, mail_id: str) -> dict[str, Any]:
+def delete_held(
+    client: CloudApiClient,
+    application_id: str,
+    mail_id: str,
+    *,
+    reason: str | None,
+    headers: Mapping[str, str],
+) -> dict[str, Any]:
     """Delete a held message for good."""
 
-    email_request(client, "DELETE", email_path(application_id, "held", mail_id))
+    path = email_path(application_id, "held", mail_id)
+    payload: dict[str, object] | None = None if reason is None else {"reason": reason}
+    email_request(client, "DELETE", path, payload=payload, headers=headers)
     return {"application_id": application_id, "id": mail_id, "deleted": True}
 
 

@@ -106,3 +106,14 @@ def actor_headers(
     except (AttributeError, ValueError):
         at_terminal = False
     return {ACTOR_HEADER: "person"} if at_terminal else {}
+
+
+def deciding_headers(given: str | None) -> dict[str, str]:
+    """`actor_headers` for a `cayu cloud` command, which refuses a bad name as invalid input."""
+
+    from cayu.cli._cloud_api import CloudApiError
+
+    try:
+        return actor_headers(given)
+    except ValueError as exc:
+        raise CloudApiError("invalid_input", str(exc)) from None

@@ -27,7 +27,6 @@ import argparse
 import json
 import queue
 import re
-import shlex
 import sys
 import threading
 import time
@@ -37,6 +36,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 from uuid import uuid4
 
+from cayu.cli._agent_commands import agent_command
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, CayuApiNotFound, add_wake_options
 from cayu.cli._output import add_output_options, note, terminal_safe
 from cayu.cli._read_targets import _positive_seconds
@@ -705,7 +705,7 @@ def _follow_up(args: argparse.Namespace, kind: str, session_id: str) -> str:
         command = ["cayu", "session", "transcript", session_id, "--include-content"]
     else:
         command = ["cayu", "session", "show", session_id]
-    return shlex.join([*command, *_target_arguments(args)])
+    return agent_command([*command, *_target_arguments(args)])
 
 
 def _unconfirmed(

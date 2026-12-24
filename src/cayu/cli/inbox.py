@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from cayu.cli._agent_commands import organization_prefix
 from cayu.cli._cloud_actor import (
     actor_headers,
     add_acting_agent_argument,
@@ -1000,12 +1001,13 @@ def _recovery_hint(args: argparse.Namespace, item: dict[str, Any]) -> str:
     """What recovering a recovery item takes, and the command that does it."""
 
     where = _where(args)
-    command = f"cayu inbox recover {_plain(item.get('id'))} --reason TEXT"
+    prefix = _organization(args)
+    command = f"{prefix}cayu inbox recover {_plain(item.get('id'))} --reason TEXT"
     recovery = item.get("recovery")
     if not isinstance(recovery, dict):
         return (
             "It can't be recovered here: nothing can check what the call did. Dismiss it with "
-            f"`cayu inbox dismiss {_plain(item.get('id'))} --reason TEXT{where}`."
+            f"`{prefix}cayu inbox dismiss {_plain(item.get('id'))} --reason TEXT{where}`."
         )
     answer = " --answer TEXT" if recovery.get("answer_required") is True else ""
     if recovery.get("evidence") == "outcome":
@@ -1163,7 +1165,8 @@ def _check_recovery(args: argparse.Namespace, item: dict[str, Any], state: dict[
             "reconciler here, or its session can't continue"
             + ("" if args.application is None else ", or the Agent's Cayu can't recover yet")
             + ". Dismiss it with "
-            f"`cayu inbox dismiss {_plain(item.get('id'))} --reason TEXT{_where(args)}`, or "
+            f"`{_organization(args)}cayu inbox dismiss {_plain(item.get('id'))} --reason "
+            f"TEXT{_where(args)}`, or "
             "register a reconciler for later calls.",
             item=state,
         )
@@ -1188,6 +1191,12 @@ def _check_recovery(args: argparse.Namespace, item: dict[str, Any], state: dict[
             if recovery.get("answer_required") is True
             else "--answer applies to a call in a question's round."
         )
+
+
+def _organization(args: argparse.Namespace) -> str:
+    """What a command for this inbox starts with to act in the Organization this one did."""
+
+    return "" if args.application is None else organization_prefix()
 
 
 def _where(args: argparse.Namespace) -> str:

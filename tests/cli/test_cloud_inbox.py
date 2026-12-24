@@ -224,6 +224,40 @@ def test_list_takes_one_agent_or_all_of_them(capsys: pytest.CaptureFixture[str])
     assert (code, refused["error"]["category"]) == (2, "invalid_input")
 
 
+@pytest.mark.parametrize(
+    ("flag", "ids"),
+    [("--from-records", ["row-1", "row-2"]), ("--unread", ["row-2"]), ("--fyi", ["row-1"])],
+)
+def test_one_agents_rows_come_from_clouds_records_without_waking_it(
+    cloud, capsys: pytest.CaptureFixture[str], flag: str, ids: list[str]
+) -> None:
+    agent = "month-end-close"
+    rows = {
+        "items": [
+            {"id": "row-1", "application_id": agent, "seen": True, "fyi": True},
+            {"id": "row-2", "application_id": agent, "seen": False, "fyi": False},
+            # A Cloud that predates the filter lists every Agent's.
+            {"id": "row-3", "application_id": "other", "seen": False, "fyi": True},
+            {"id": "row-4", "application_id": None, "seen": False, "fyi": True},
+        ],
+        "unlisted": {agent: ["notices"], "other": ["knowledge"]},
+    }
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", f"/v1/inbox/rows?application_id={agent}"): httpx.Response(200, json=rows),
+        }
+    )
+
+    code, listed = _run(["list", "--application", "Month-end close", flag], capsys)
+
+    assert code == 0, listed
+    assert [item["id"] for item in listed["result"]["items"]] == ids
+    assert listed["result"]["unlisted"] == {agent: ["notices"]}
+    assert all(request.url.path != _INBOX for request in fake.requests)
+
+
 def test_each_decision_is_settled_on_the_agent_under_a_key(
     cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

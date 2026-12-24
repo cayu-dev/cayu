@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from cayu.cli import _cloud_eval_isolated as isolated
+from cayu.cli._agent_commands import agent_command
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError, CayuApiNotFound, cloud_agent_api
 from cayu.cli._cloud_api import CloudApiError
 from cayu.cli._cloud_reference import APPLICATION_HELP
@@ -1441,7 +1442,7 @@ def _decide_baseline(
         *command,
         *("--operation-id", operation_id, "--expected-generation", str(generation)),
     ]
-    commands = {"continue": shlex.join(continuation)}
+    commands = {"continue": agent_command(continuation)}
     try:
         answer = api.mutate(
             f"/evals/results/{quote(revision, safe='')}/baseline",

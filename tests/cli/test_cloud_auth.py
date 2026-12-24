@@ -2856,6 +2856,22 @@ def test_the_organization_variable_chooses_and_the_flag_wins(
     assert store.load() == replace(credentials, refresh_token="refresh-org_demo")
 
 
+def test_the_organization_variable_chooses_for_commands_outside_cayu_cloud(
+    per_command, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _store, _credentials, forms = per_command
+
+    assert cloud_cli.cloud_client().request("GET", "/v1/me")["organization_id"] == "org_test"
+    assert forms == []
+
+    monkeypatch.setenv("CAYU_CLOUD_ORGANIZATION", "org_demo")
+    assert cloud_cli.cloud_client().request("GET", "/v1/me")["organization_id"] == "org_demo"
+
+    monkeypatch.setenv("CAYU_CLOUD_ORGANIZATION", "")
+    with pytest.raises(cloud_cli.CloudCommandError, match="CAYU_CLOUD_ORGANIZATION"):
+        cloud_cli.cloud_client()
+
+
 @pytest.mark.parametrize("value", ["", "  ", "org demo"])
 def test_an_organization_variable_that_names_none_is_refused(
     per_command, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], value: str

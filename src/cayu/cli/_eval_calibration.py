@@ -22,7 +22,6 @@ from __future__ import annotations
 import argparse
 import json
 import secrets
-import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -30,6 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from cayu.cli._agent_commands import agent_command
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError
 from cayu.cli._cloud_evals import CloudEvalError, _eval_revision, _positive_count, _text
 from cayu.cli._eval_curation import _diagnosed_refusal, _suite_identity
@@ -224,7 +224,7 @@ def calibrate(
     # A run ID the caller names may already have a stored report, which the server returns
     # whatever the check's readiness now; only a fresh run ID needs a check that can run.
     named = expected is not None or args.run_id is not None
-    commands = {"run": shlex.join(command)} if preview["ready"] or named else {}
+    commands = {"run": agent_command(command)} if preview["ready"] or named else {}
     report = None
     if not args.preview:
         if not preview["ready"] and not named:

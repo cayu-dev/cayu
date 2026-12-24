@@ -26,12 +26,12 @@ from __future__ import annotations
 import argparse
 import json
 import secrets
-import shlex
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from cayu.cli._agent_commands import agent_command
 from cayu.cli._cloud_agent_api import CayuApi, CayuApiError
 from cayu.cli._cloud_evals import (
     _DEFAULT_CURRENCY,
@@ -406,7 +406,7 @@ def _write_draft(
         "file": str(args.file),
         "parent_suite_revision": parent,
         "draft": draft,
-        "commands": {"check": shlex.join([*check, *target])},
+        "commands": {"check": agent_command([*check, *target])},
     }
 
 
@@ -437,14 +437,14 @@ def _check(
                 checked.get("diagnostics"),
             )
         entry = _save(api, suite, parent=args.parent)
-        commands["check_launch"] = shlex.join(
+        commands["check_launch"] = agent_command(
             ["cayu", "eval", "suites", "run", suite_id, "--preview", *target]
         )
     elif checked["ready"]:
         save = ["cayu", "eval", "suites", "check", "--file", str(args.file), "--save"]
         if args.parent is not None:
             save += ["--parent", args.parent]
-        commands["save"] = shlex.join([*save, *target])
+        commands["save"] = agent_command([*save, *target])
     return {
         "suite": suite,
         "suite_id": suite_id,
@@ -741,8 +741,8 @@ def _launch_commands(
         command += ["--currency", args.currency or _DEFAULT_CURRENCY]
     listing = ["cayu", "eval", "runs", "list", "--target-key", identity["target_key"]]
     return {
-        "continue": shlex.join([*command, *pins, *target]),
-        "list": shlex.join([*listing, *target]),
+        "continue": agent_command([*command, *pins, *target]),
+        "list": agent_command([*listing, *target]),
     }
 
 
