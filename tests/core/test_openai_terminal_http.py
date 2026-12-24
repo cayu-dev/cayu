@@ -536,7 +536,7 @@ def test_cancellation_during_terminal_close_remains_authoritative(monkeypatch, a
                     close_settled.set()
 
         body = HeldClose([frame(terminal())], stall=acknowledge)
-        task = asyncio.create_task(consume(body))
+        task = asyncio.create_task(consume(body, deadlines=DRAIN_ONLY_DEADLINES))
         try:
             await asyncio.wait_for(closing.wait(), 1)
             task.cancel()
