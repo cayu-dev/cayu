@@ -6203,9 +6203,24 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
 
 Review mandatory controls before approving a change. `status` warns about
 possible effects on the controls in the plan. Plan approval covers the plan
-only. `changes show` reports verified changes to the Agent's approval policy,
+only. `changes show` compares the tool registrations observed during inspection,
 including the steps before and after and the reason for each change. Warnings
-appear on standard error. The JSON result retains the full evidence and diff.
+appear on standard error. The JSON result retains the evidence Cloud returned.
+
+If Cloud could not verify who must review an action, open the change in the
+portal to inspect the full diff and explicitly approve or reject it. Until
+approval, Cloud withholds the patch from `changes pull`. For repository-built
+Agents, reject an unverified change and request one with verifiable rules.
+For an affected target, `deployment promote`, `rollback` and a `deployment retry`
+that would select it repeat the warning. Sign in as a person and check the target
+change. To accept that risk, repeat the command with `--acknowledge-unverified`.
+The CLI reads the saved fingerprint from the target Release, even when the mission
+is offline. An ordinary rollback target needs no extra acknowledgement.
+
+An authorized key or a person can retry or redeploy an acknowledged selection
+without the flag. If the selected Release has no matching decision, inspect it
+and use `rollback --acknowledge-unverified` on that same Release to record your
+decision before retrying. A change to the selection or fingerprint invalidates it.
 
 If you agree to the control changes too, add `--approve-controls FINGERPRINT`
 to `changes approve`. Use the exact `result.control_review.fingerprint` from

@@ -1457,7 +1457,9 @@ def test_change_review_explains_each_control_and_preserves_evidence(cloud, capsy
     assert main(["cloud", "compound", "changes", "show", "mis_1", "draft"]) == 0
     output = capsys.readouterr()
     assert json.loads(output.out)["result"] == review
-    assert output.err.startswith("Warning: verified mandatory control changes")
+    assert output.err.startswith(
+        "Warning: mandatory control changes observed in the registered tool routes"
+    )
     assert "Before: write asks a person" in output.err
     assert "After: publish allows without asking" in output.err
     assert r"Move the final check.\x0aWatch the output." in output.err
@@ -1545,3 +1547,29 @@ def test_invalid_case_selection_never_starts(cloud, capsys, tmp_path, flags):
     )
     assert code and flags[-2] in str(out)
     assert all(r.method == "GET" for r in fake.requests)
+
+
+@pytest.mark.parametrize(
+    ("state", "refusal", "guidance"),
+    [
+        ("pending", None, "approve or reject this change in the portal"),
+        ("approving", None, "Check the ongoing approval in the portal"),
+        ("pending", "unverified_repository_change", "Reject the change"),
+    ],
+)
+def test_unverified_rules_direct_the_reviewer_to_the_portal(
+    cloud, capsys, state, refusal, guidance
+) -> None:
+    review = {
+        "control_review": {"status": "unverified", "changes": []},
+        "stage_refusal": refusal,
+        "state": state,
+        "diff": {"files": None},
+    }
+    cloud({("GET", f"{_MISSION}/changes/draft"): httpx.Response(200, json=review)})
+    assert main(["cloud", "compound", "changes", "show", "mis_1", "draft"]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["result"] == review
+    assert guidance in output.err
+    assert "incomplete" not in output.err
+    assert "--approve-controls" not in output.err

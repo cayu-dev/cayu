@@ -396,6 +396,27 @@ def _review(client: CloudApiClient, mission_id: str, change_id: str) -> Mapping[
             "doesn't pull; it pulls a change that is pending, approving or approved.",
             details={"state": state},
         )
+    controls = review.get("control_review")
+    if isinstance(controls, Mapping) and controls.get("status") == "unverified":
+        if review.get("stage_refusal") == "unverified_repository_change":
+            raise ChangePullError(
+                "unverified_repository_change",
+                "Cloud cannot approve unverified review rules for a repository-built Agent. "
+                "Reject this change and request verifiable rules.",
+            )
+        if state == "approving":
+            raise ChangePullError(
+                "change_not_pullable",
+                "Check the ongoing approval in the portal. Wait for it to finish before pulling "
+                "this change because the Agent's mandatory review rules could not be verified.",
+                details={"state": state},
+            )
+        if state != "approved" or diff.get("error") == "unverified_controls_consent_required":
+            raise ChangePullError(
+                "unverified_controls_consent_required",
+                "Review the complete diff and approve this change in the portal before pulling it. "
+                "The Agent's mandatory review rules could not be verified.",
+            )
     if diff.get("files") is None:
         error = diff.get("error")
         raise ChangePullError(

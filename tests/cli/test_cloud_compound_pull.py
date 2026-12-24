@@ -980,3 +980,30 @@ def test_an_existing_branch_is_never_moved(
     assert code == 2
     assert output["error"]["category"] == "branch_exists"
     assert _git(repository, "rev-parse", _BRANCH) == where
+
+
+@pytest.mark.parametrize(
+    ("state", "category", "guidance"),
+    [
+        ("pending", "unverified_controls_consent_required", "approve this change in the portal"),
+        ("approving", "change_not_pullable", "Check the ongoing approval in the portal"),
+    ],
+)
+def test_unverified_change_needs_portal_approval_before_pull(
+    fake,
+    capsys: pytest.CaptureFixture[str],
+    repository: Path,
+    state: str,
+    category: str,
+    guidance: str,
+) -> None:
+    head = _git(repository, "rev-parse", "HEAD")
+    review = _review([])
+    review["state"] = state
+    review["diff"] = {"files": None, "error": "unverified_controls_consent_required"}
+    review["control_review"] = {"status": "unverified", "changes": []}
+    code, output, _ = _pull(fake, capsys, repository, httpx.Response(200, json=review))
+    assert code == 2
+    assert output["error"]["category"] == category
+    assert guidance in str(output["error"])
+    _unchanged(repository, head)

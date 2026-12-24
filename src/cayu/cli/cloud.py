@@ -1640,6 +1640,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
             operation.add_argument("--idempotency-key")
             _add_acknowledge_breaking_argument(operation)
         if action in {"promote", "retry"}:
+            _add_control_acknowledgement(operation)
             _add_session_choice_arguments(operation)
             operation.set_defaults(_cloud_preflight=_preflight_acknowledgements)
         if action == "source":
@@ -1703,6 +1704,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
             "publication failure if it refuses it."
         ),
     )
+    _add_control_acknowledgement(rollback)
     _add_session_choice_arguments(rollback)
     rollback.add_argument("--poll-seconds", type=_positive_finite_seconds, default=5.0)
     rollback.add_argument("--wait-seconds", type=_positive_finite_seconds, default=1800.0)
@@ -6140,6 +6142,60 @@ def _diagnostic_limit(value: str) -> int:
     return number
 
 
+def _add_control_acknowledgement(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--acknowledge-unverified",
+        action="store_true",
+        help=(
+            "Accept the risk that this Release could bypass mandatory review. "
+            "Inspect the target change first. Requires a signed-in person."
+        ),
+    )
+
+
+def _control_consent(
+    client: CloudApiClient, path: str, arguments: argparse.Namespace
+) -> dict[str, Any]:
+    """Only acknowledge the saved comparison of the Release being selected."""
+    target = client.request("GET", path)
+    candidate = target.get("candidate")
+    fingerprint = candidate.get("unverified_controls") if isinstance(candidate, dict) else None
+    if fingerprint is None:
+        return {}
+    retry = getattr(arguments, "deployment_command", None) == "retry"
+    # A build retry stages another attempt. A matching selection already
+    # has a decision and can be published again.
+    if retry and (
+        target.get("status") not in _DEPLOYMENT_READY
+        or target.get("selection_acknowledged") is True
+    ):
+        return {}
+    if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise CloudCommandError(
+            "invalid_control_evidence",
+            "Cloud returned an invalid review fingerprint. Reload the Release before proceeding.",
+        )
+    print(
+        "Warning: this Release could change or bypass mandatory review. "
+        "The registration comparison could not establish who must review its actions.",
+        file=sys.stderr,
+    )
+    if retry and target.get("selection_acknowledged") is False:
+        raise CloudCommandError(
+            "unverified_release_consent_required",
+            "The selected Release has no matching decision. Sign in as a person and inspect "
+            "it. If you accept the risk, select it again with rollback --acknowledge-unverified "
+            "before retrying publication.",
+        )
+    if not getattr(arguments, "acknowledge_unverified", False):
+        raise CloudCommandError(
+            "unverified_release_consent_required",
+            "Sign in as a person and inspect the target change. If you accept the risk, "
+            "repeat this command with --acknowledge-unverified.",
+        )
+    return {"acknowledge_unverified": True, "control_approval": fingerprint}
+
+
 def _deployment(
     arguments: argparse.Namespace,
     *,
@@ -6223,6 +6279,7 @@ def _deployment(
         payload = {
             **(_acknowledgement_payload(acknowledged) or {}),
             **(_session_choice_payload(arguments) or {}),
+            **_control_consent(client, base, arguments),
         } or None
         try:
             result = client.request(
@@ -6314,12 +6371,14 @@ def _deployment(
                 "service": service,
             }
     else:
+        consent = _control_consent(client, base, arguments)
         application = client.request("GET", f"/v1/applications/{application_id}")
         result = client.request(
             "POST",
             base + "/promote",
             payload={
                 "expected_application_revision": application["revision"],
+                **consent,
                 # Cloud checks the serving release's sessions before it publishes this one.
                 **(_session_choice_payload(arguments) or {}),
             },
@@ -6549,12 +6608,16 @@ def _rollback(
 ) -> dict[str, Any]:
     application_id = _application_id(client, arguments.application)
     application = client.request("GET", f"/v1/applications/{application_id}")
+    path = f"/v1/applications/{application_id}/deployments/{arguments.deployment_id}"
     selected = _select_release(
         client,
         application_id=application_id,
         deployment_id=arguments.deployment_id,
         revision=application["revision"],
-        session_payload=_session_choice_payload(arguments),
+        session_payload={
+            **(_session_choice_payload(arguments) or {}),
+            **_control_consent(client, path, arguments),
+        },
     )
     service = client.request(
         "PUT",
@@ -7764,7 +7827,7 @@ def _promote_release(
             },
         )
     except CloudApiError as exc:
-        if exc.status_code != 409:
+        if exc.status_code != 409 or exc.code == "unverified_release_consent_required":
             raise
         conflict = exc
     else:

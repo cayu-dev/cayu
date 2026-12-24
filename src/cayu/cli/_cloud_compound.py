@@ -648,6 +648,19 @@ def _warn_control_changes(review: dict[str, Any]) -> None:
     if "control_review" not in review:
         return
     evidence = _object(review.get("control_review"))
+    if evidence.get("status") == "unverified":
+        if review.get("stage_refusal") == "unverified_repository_change":
+            message = "Review rules cannot be verified for this repository-built Agent. Reject the change and request verifiable rules."
+        elif review.get("state") == "approving":
+            message = "Mandatory review rules could not be verified. Check the ongoing approval in the portal."
+        elif review.get("state") == "approved":
+            message = "Mandatory review rules could not be verified. Check the recorded acknowledgement in the portal before promotion."
+        elif review.get("state") == "rejected":
+            message = "Mandatory review rules could not be verified. This change was rejected."
+        else:
+            message = "Mandatory review rules could not be verified. Review the full diff and approve or reject this change in the portal."
+        print(f"Warning: {message}", file=sys.stderr)
+        return
     changes = evidence.get("changes")
     fingerprint = evidence.get("fingerprint")
     if not (
@@ -660,8 +673,8 @@ def _warn_control_changes(review: dict[str, Any]) -> None:
         print("Warning: mandatory control evidence is incomplete. Do not approve.", file=sys.stderr)
         return
     print(
-        "Warning: verified mandatory control changes. The Agent's policy is shown below. "
-        "The host still enforces approvals for each action.",
+        "Warning: mandatory control changes observed in the registered tool routes. "
+        "Compare the code before approving. Registration alone cannot establish runtime behavior.",
         file=sys.stderr,
     )
     for item in changes:

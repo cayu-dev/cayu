@@ -116,6 +116,8 @@ class Client:
                     "phase": "smoke_tested",
                 }
             }
+        if method == "GET" and path.endswith("/deployments/dep_old"):
+            return {"status": "failed"}
         if method == "POST" and path.endswith("/retry"):
             return {
                 "id": "dep_new",
@@ -398,6 +400,8 @@ class _RollbackClient:
             return {"items": [{"id": "session-agent", "name": "Session Agent", "revision": 4}]}
         if path == "/v1/applications/session-agent":
             return {"id": "session-agent", "revision": 4}
+        if method == "GET" and path.endswith("/deployments/" + _DEPLOYMENT):
+            return {"status": "promoted"}
         if path.endswith("/rollback"):
             return {"id": "session-agent", "current_deployment_id": _DEPLOYMENT}
         if path.endswith("/service"):
@@ -2014,6 +2018,8 @@ class _RetryCloud:
         self.requests.append((method, path, kwargs))
         if method == "GET" and path == "/v1/applications":
             return {"items": [{"id": "session-agent", "name": "Session Agent"}]}
+        if method == "GET" and path.endswith("/deployments/dep_old"):
+            return {"status": "promoted"}
         assert (method, path) == (
             "POST",
             "/v1/applications/session-agent/deployments/dep_old/retry",

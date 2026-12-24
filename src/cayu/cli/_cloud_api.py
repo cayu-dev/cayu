@@ -34,6 +34,15 @@ _SAFE_OBJECT_STORE_ERROR_CODES = frozenset(
     }
 )
 _SAFE_API_ERROR_DETAILS = {
+    (403, "unverified_release_consent_required"): (
+        "An API key cannot accept the risk of bypassing mandatory review. Sign in with "
+        "`cayu cloud login`, inspect the target and use --acknowledge-unverified if you agree."
+    ),
+    (409, "unverified_release_consent_required"): (
+        "The target Release could bypass mandatory review. Inspect it, then use "
+        "--acknowledge-unverified on deployment promote, rollback or deployment retry if you agree. "
+        "For an already selected Release, confirm it with rollback before retrying."
+    ),
     (422, "agent_slug_invalid"): (
         "Agent application slugs must be 8-63 lowercase letters, digits, or interior hyphens."
     ),

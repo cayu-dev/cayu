@@ -105,6 +105,8 @@ class Client:
             return {"id": "dep_old", "status": self.status, **staged_candidate(kwargs["payload"])}
         if path.endswith("/timeline"):
             return {"failure": self.failure}
+        if method == "GET" and path.endswith("/deployments/dep_old"):
+            return {"status": "failed"}
         if method == "POST" and path.endswith("/retry"):
             return {"id": "dep_new", "status": "accepted"}
         raise AssertionError((method, path))
@@ -397,6 +399,8 @@ def test_public_retry_command_reports_the_server_conflict_reason():
         def request(self, method, path, **kwargs):
             if path == "/v1/applications":
                 return {"items": [{"id": "retry-agent", "name": "Retry Agent", "revision": 1}]}
+            if method == "GET" and path.endswith("/deployments/dep_old"):
+                return {"status": "promoted"}
             raise CloudApiError(
                 "api_request_rejected",
                 "Cayu Cloud API returned HTTP 409.",
@@ -894,6 +898,8 @@ class _RetriedSwitchClient:
     def request(self, method, path, **kwargs):
         if path == "/v1/applications":
             return {"items": [{"id": "retry-agent", "name": "Retry Agent", "revision": 4}]}
+        if method == "GET" and path.endswith("/deployments/dep_old"):
+            return {"status": "promoted"}
         if method == "POST" and path.endswith("/retry"):
             return self.release
         raise AssertionError((method, path))

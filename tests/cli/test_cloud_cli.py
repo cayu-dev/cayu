@@ -5345,7 +5345,8 @@ def test_cloud_rollback_wait_reports_a_release_older_than_the_database(
         client=quiet,
     )
     assert result["operation"] == "rollback"
-    assert not any(path.endswith(_DEPLOYMENT) for _, path, _ in quiet.requests)
+    # One target read checks the saved review risk. There is no service polling.
+    assert sum(path.endswith(_DEPLOYMENT) for _, path, _ in quiet.requests) == 1
 
 
 @pytest.mark.parametrize("code", sorted(_STORAGE_PUBLICATION_ERRORS))
@@ -5537,3 +5538,80 @@ def test_deployment_list_sends_a_large_limit_to_the_listing(
     assert main([*arguments, "--json"]) == 0
     assert asked == [5000]
     capsys.readouterr()
+
+
+@pytest.mark.parametrize("acknowledged", [True, False])
+def test_retry_of_an_acknowledged_selection_needs_no_new_decision(acknowledged, capsys) -> None:
+    writes = []
+
+    class Client:
+        def request(self, method: str, path: str, **kwargs: object) -> dict[str, object]:
+            if path == "/v1/applications":
+                return {"items": [{"id": "demo", "name": "Research Agent"}]}
+            if method == "GET":
+                return {
+                    "status": "promoted",
+                    "candidate": {"unverified_controls": "a" * 64},
+                    "selection_acknowledged": acknowledged,
+                }
+            writes.append(kwargs.get("payload"))
+            return {"id": "candidate", "status": "promoted"}
+
+    args = ["deployment", "retry", "candidate", "--application", "Research Agent"]
+    parser = cloud_cli._build_parser()
+    if acknowledged:
+        cloud_cli._deployment(parser.parse_args(args), client=Client())
+        assert writes == [None]
+        assert not capsys.readouterr().err
+    else:
+        with pytest.raises(cloud_cli.CloudCommandError, match="rollback --acknowledge-unverified"):
+            cloud_cli._deployment(
+                parser.parse_args([*args, "--acknowledge-unverified"]), client=Client()
+            )
+        assert writes == []
+        assert "bypass mandatory review" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("action", ["promote", "rollback", "retry"])
+@pytest.mark.parametrize("risk", [True, False])
+def test_selection_consent_is_explicit_and_bound_to_the_target(action, risk, capsys) -> None:
+    writes = []
+
+    class Client:
+        def request(self, method: str, path: str, **kwargs: object) -> dict[str, object]:
+            if path == "/v1/applications":
+                return {"items": [{"id": "demo", "name": "Research Agent"}]}
+            if path == "/v1/applications/demo":
+                return {"id": "demo", "revision": 7}
+            if method == "GET":
+                assert path.endswith("/deployments/candidate")
+                return {
+                    "status": "promoted",
+                    "candidate": {"unverified_controls": "a" * 64} if risk else {},
+                }
+            if method == "POST":
+                warning = capsys.readouterr()
+                assert warning.out == ""
+                assert ("bypass mandatory review" in warning.err) == risk
+                assert len(warning.err.splitlines()) == int(risk)
+                writes.append(kwargs.get("payload"))
+            return {"id": "candidate", "status": "promoted", "revision": 8}
+
+    args = (["rollback"] if action == "rollback" else ["deployment", action]) + [
+        "candidate",
+        "--application",
+        "Research Agent",
+    ]
+    run = cloud_cli._rollback if action == "rollback" else cloud_cli._deployment
+    parser = cloud_cli._build_parser()
+    if risk:
+        with pytest.raises(cloud_cli.CloudCommandError, match="--acknowledge-unverified"):
+            run(parser.parse_args(args), client=Client())
+        assert writes == []
+        assert "bypass mandatory review" in capsys.readouterr().err
+        args.append("--acknowledge-unverified")
+    run(parser.parse_args(args), client=Client())
+    expected = {} if action == "retry" else {"expected_application_revision": 7}
+    if risk:
+        expected.update(acknowledge_unverified=True, control_approval="a" * 64)
+    assert writes == [expected or None]

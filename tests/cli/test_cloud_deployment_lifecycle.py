@@ -306,6 +306,7 @@ def test_promote_sends_the_session_choice(cloud, capsys: pytest.CaptureFixture[s
     fake = cloud(
         {
             ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("GET", _RELEASE): _statuses("smoke_tested", candidate=None),
             ("GET", "/v1/applications/my-agent"): httpx.Response(
                 200, json={"id": "my-agent", "revision": 7}
             ),
