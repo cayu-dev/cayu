@@ -99,9 +99,11 @@ def test_help_lists_every_mission_command(capsys: pytest.CaptureFixture[str]) ->
         assert command in help_text
 
 
-@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize(
+    "required,case_id", [(False, None), (True, None), (True, "case-" + "c" * 32)]
+)
 def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
-    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, required: bool
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path, required: bool, case_id: str | None
 ) -> None:
     brief = tmp_path / "brief.json"
     brief.write_text(json.dumps(_BRIEF))
@@ -128,6 +130,7 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
             "--budget",
             str(budget),
             *(["--require-confirmed-cases"] if required else []),
+            *(["--case-id", case_id] if case_id else []),
             "--acceptance-dimension",
             "cost",
             "--idempotency-key",
@@ -149,6 +152,7 @@ def test_start_resolves_the_agent_and_sends_the_brief_and_budget_under_a_key(
             "budget": {"max_cost_microunits": 50_000_000},
             "acceptance_dimension": "cost",
             **({"require_confirmed_cases": True} if required else {}),
+            **({"case_id": case_id} if case_id else {}),
         },
         "start-1",
     )
@@ -1434,3 +1438,34 @@ def test_incomplete_control_evidence_never_suggests_approval(cloud, capsys) -> N
     output = capsys.readouterr()
     assert "incomplete" in output.err
     assert "--approve-controls" not in output.err
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [["--case-id", "case-" + "c" * 32], ["--require-confirmed-cases", "--case-id", "invalid"]],
+)
+def test_invalid_case_selection_never_starts(cloud, capsys, tmp_path, flags):
+    brief = tmp_path / "brief.json"
+    brief.write_text(json.dumps(_BRIEF))
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+        }
+    )
+    code, out = _run(
+        [
+            "start",
+            "--application",
+            "Month-end close",
+            "--brief",
+            str(brief),
+            "--idempotency-key",
+            "start-1",
+            *flags,
+        ],
+        capsys,
+    )
+    assert code and "--case-id" in str(out)
+    assert all(r.method == "GET" for r in fake.requests)

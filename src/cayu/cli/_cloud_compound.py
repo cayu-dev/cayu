@@ -142,6 +142,10 @@ def add_compound_parser(
         ),
     )
     start.add_argument(
+        "--case-id",
+        help="Choose an eligible case ID from compound readiness. Requires --require-confirmed-cases. Omit when exactly one case is eligible.",
+    )
+    start.add_argument(
         "--require-confirmed-cases",
         action="store_true",
         help=(
@@ -169,6 +173,8 @@ def add_compound_parser(
             "Whether a mission can start on the Agent's selected Release: its declared eval "
             "targets, whether the host pauses for plan approval, the install's default spend "
             "limits, mission_coverage, and what would refuse a start. "
+            "When a suite has not been observed, an explicit paid cloud eval run "
+            "with --target and --max-run-cost can establish it. Readiness never runs an evaluation. "
             f"{MISSION_COST_NOTE}"
         ),
     ).add_argument("--application", required=True, help="The Agent's name, slug or id.")
@@ -419,6 +425,14 @@ def compound_command(
             payload["eval_target"] = arguments.eval_target
         if arguments.acceptance_dimension is not None:
             payload["acceptance_dimension"] = arguments.acceptance_dimension
+        if arguments.case_id is not None:
+            if not arguments.require_confirmed_cases or not re.fullmatch(
+                r"case-[a-f0-9]{32}", arguments.case_id
+            ):
+                raise ValueError(
+                    "Use --case-id with one ID from compound readiness and --require-confirmed-cases."
+                )
+            payload["case_id"] = arguments.case_id
         if arguments.require_confirmed_cases:
             payload["require_confirmed_cases"] = True
         if arguments.without_pre_spend_approval:

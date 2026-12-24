@@ -4528,7 +4528,16 @@ development or held-out) or discards it with a reason. Confirmation alone does n
 to a mission or eval. On a Cloud that supports it, a signed-in person can use
 `cayu cloud compound start --require-confirmed-cases` to require confirmed cases alongside
 the Release's own tests. Check `confirmed_cases` in mission readiness for availability.
-If Cloud cannot attach them, it refuses the start.
+If Cloud cannot attach them, it refuses the start. On installs supporting
+selection, `cayu cloud compound readiness --application example-agent` shows
+eligible cases by ID, confirmation date and title. When only one is eligible
+Cloud chooses it. Otherwise add `--case-id CASE_ID` to the start command with
+`--require-confirmed-cases`. Repeat the same selection when retrying a start.
+
+If the selected Release has no observed suite, run the target separately with
+an explicit whole-run model spend cap, for example
+`cayu cloud eval run --application example-agent --target evals:run --max-run-cost 0.50`.
+This is a paid action. Check readiness again after the receipt arrives.
 
 ```console
 cayu cloud cases list --application example-agent
