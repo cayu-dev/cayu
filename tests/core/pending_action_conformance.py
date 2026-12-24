@@ -1307,10 +1307,12 @@ async def assert_pending_action_store_conformance(store: SessionStore) -> None:
         *,
         argument_bytes: int = 0,
         reason: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         approval_id = f"{session_id}_approval"
         call_id = f"{session_id}_call"
-        arguments = {"blob": "x" * argument_bytes} if argument_bytes else {}
+        arguments: dict[str, Any] = {"blob": "x" * argument_bytes} if argument_bytes else {}
+        arguments.update(extra or {})
         checkpoint = _approval_checkpoint(approval_id, call_id, "deploy", arguments=arguments)
         if reason is not None:
             checkpoint["pending_tool_approval"].update(
@@ -1331,6 +1333,14 @@ async def assert_pending_action_store_conformance(store: SessionStore) -> None:
             ],
             checkpoint=checkpoint,
         )
+
+    # An argument that is explicitly null is part of the request, not a missing one.
+    await create_approval("conformance_null_argument", extra={"note": None, "in": {"n": None}})
+    with_null = await store.query_pending_actions(
+        PendingActionQuery(session_id="conformance_null_argument")
+    )
+    assert with_null.issues == []
+    assert [action.kind for action in with_null.actions] == [PendingActionKind.TOOL_APPROVAL]
 
     # A visible issue consumes one page slot and advances the cursor, allowing
     # operators to reach a normal action immediately behind it.

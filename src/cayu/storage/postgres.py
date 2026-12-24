@@ -7614,10 +7614,12 @@ class PostgresSessionStore(
             LIMIT %s
             """,
         )
+        # A root the checkpoint lacks is null here. Never strip nulls: that would drop
+        # them from a call's arguments too, which are compared with its event's.
         selected_candidate_sql = """
             SELECT
                 cayu_checkpoints.session_id AS id,
-                jsonb_strip_nulls(jsonb_build_object(
+                jsonb_build_object(
                     'pending_tool_approval',
                     cayu_checkpoints.state -> 'pending_tool_approval',
                     'pending_user_input',
@@ -7628,7 +7630,7 @@ class PostgresSessionStore(
                     cayu_checkpoints.state -> 'foreground_child_wait',
                     'pending_wake',
                     cayu_checkpoints.state -> 'pending_wake'
-                )) AS pending_state
+                ) AS pending_state
             FROM cayu_checkpoints
             WHERE cayu_checkpoints.session_id = ANY(%s)
         """
