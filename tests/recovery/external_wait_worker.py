@@ -3,11 +3,11 @@
 import asyncio
 import json
 import sys
-from datetime import timedelta
 
 from tests.core.test_external_wait_request_policies import RequestStopPolicy
 from tests.core.test_tool_completion import FinalTool, call
 from tests.external_wait_support import CONTEXT, Policy
+from tests.lost_worker_lease import end_recovery_claim_soon
 
 from cayu import AgentSpec, CayuApp, Message, ResumeRequest, RunRequest
 from cayu.context import StructuredOutputSpec
@@ -15,7 +15,6 @@ from cayu.evals.testing import ScriptedModelProvider, scripted_structured_output
 from cayu.external_waits import ExternalEventWaits
 from cayu.providers.base import ModelStreamEvent
 from cayu.runtime import ToolCompletionPolicy
-from cayu.runtime import _recovery_ownership as recovery_ownership_module
 from cayu.runtime._external_execution_to_wait import _ExternalExecutionToWait
 from cayu.session_external_waits import SessionExternalWaitAdapter
 from cayu.sessions.execution import SessionExecutionConfig
@@ -30,7 +29,6 @@ async def main():
         from cayu.sessions import _invocation_lifecycle
 
         _invocation_lifecycle.INVOCATION_LIFECYCLE_RECEIPT_LEDGER_MAX_ITEMS = setup["receipt_limit"]
-        recovery_ownership_module._INCOMPLETE_RECOVERY_CLAIM_LEASE = timedelta(seconds=2)
     store = (
         SQLiteSessionStore(setup["database"])
         if setup["backend"] == "sqlite"
@@ -86,6 +84,7 @@ async def main():
         async def committed_rebind(native, command):
             result = await original_apply(native, command)
             if command.kind.value == "rebind":
+                await end_recovery_claim_soon(app, setup["session_id"])
                 await pause(None, None)
             return result
 

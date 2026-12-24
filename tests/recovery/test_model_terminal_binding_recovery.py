@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import os
-import subprocess
-import sys
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from tests.lost_worker_lease import (
+    end_recovery_claim_soon,
+    recovery_claim_expired,
+    run_until_it_dies,
+)
 from tests.recovery import test_named_check_durable_recovery as fixture
 from tests.runtime.test_orphaned_session_reconciliation import database_url as database_url
 
@@ -104,20 +106,12 @@ def _crash_model_during_operator_interrupt(root: Path) -> None:
     asyncio.run(run())
 
 
-def _run_crashing_process(root, entry):
-    worker = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            f"from pathlib import Path; from {__name__} import {entry}; import sys; {entry}(Path(sys.argv[1]))",
-            str(root),
-        ],
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(item for item in sys.path if item)},
-        capture_output=True,
-        text=True,
-        timeout=60,
+def _run_crashing_process(root, entry, *, awaiting):
+    run_until_it_dies(
+        f"from pathlib import Path; from {__name__} import {entry}; import sys; {entry}(Path(sys.argv[1]))",
+        str(root),
+        awaiting=awaiting,
     )
-    assert worker.returncode == 137, (worker.stdout, worker.stderr)
 
 
 def _database(root, database_url):
@@ -132,7 +126,7 @@ def test_owed_model_outcome_keeps_registered_binding_cleanup_reachable(
     tmp_path, database_url, lose_ack, runtime_changed
 ):
     _database(tmp_path, database_url)
-    _run_crashing_process(tmp_path, "_crash_model")
+    _run_crashing_process(tmp_path, "_crash_model", awaiting="the model call started")
 
     async def recover():
         with pytest.MonkeyPatch.context() as patch:
@@ -180,14 +174,20 @@ def test_owed_model_outcome_keeps_registered_binding_cleanup_reachable(
 
 def test_recorded_operator_interruption_keeps_binding_cleanup_reachable(tmp_path, database_url):
     _database(tmp_path, database_url)
-    _run_crashing_process(tmp_path, "_crash_model_during_operator_interrupt")
-    _run_crashing_process(tmp_path, "_crash_settlement")
+    _run_crashing_process(
+        tmp_path,
+        "_crash_model_during_operator_interrupt",
+        awaiting="the operator stop reached the model call",
+    )
+    _run_crashing_process(
+        tmp_path, "_crash_settlement", awaiting="recovery committed the model outcome"
+    )
 
     async def recover():
         with pytest.MonkeyPatch.context() as patch:
             app, store, provider = _application(tmp_path, patch)
             try:
-                await _settlement_claim_expired(store)
+                await recovery_claim_expired(store, "lost-model")
                 assert (await store.load("lost-model")).status is SessionStatus.INTERRUPTED
                 assert not (tmp_path / "disposed").exists()
                 checkpoint = await store.load_checkpoint("lost-model")
@@ -205,24 +205,7 @@ def test_recorded_operator_interruption_keeps_binding_cleanup_reachable(tmp_path
     asyncio.run(recover())
 
 
-async def _settlement_claim_expired(store):
-    from cayu.sessions.recovery import _incomplete_recovery_claim_from_checkpoint
-
-    async with asyncio.timeout(10):
-        while True:
-            claim = _incomplete_recovery_claim_from_checkpoint(
-                await store.load_checkpoint("lost-model")
-            )
-            if claim is None or claim[1] <= datetime.now(UTC):
-                break
-            await asyncio.sleep(0.05)
-
-
 def _crash_settlement(root):
-    import cayu.runtime._recovery_ownership as recovery_ownership
-
-    recovery_ownership._INCOMPLETE_RECOVERY_CLAIM_LEASE = timedelta(seconds=1)
-
     async def run():
         with pytest.MonkeyPatch.context() as patch:
             app, _store, _provider = _application(root, patch)
@@ -230,6 +213,7 @@ def _crash_settlement(root):
 
             async def stop_after_commit(events, *args, **kwargs):
                 if any(event.type is EventType.INTERACTION_INTERRUPTED for event in events):
+                    await end_recovery_claim_soon(app, "lost-model")
                     os._exit(137)
                 return await fan_out(events, *args, **kwargs)
 
@@ -244,14 +228,16 @@ def test_retained_binding_can_be_finalized_when_environment_registration_returns
     tmp_path, database_url
 ):
     _database(tmp_path, database_url)
-    _run_crashing_process(tmp_path, "_crash_model")
-    _run_crashing_process(tmp_path, "_crash_settlement")
+    _run_crashing_process(tmp_path, "_crash_model", awaiting="the model call started")
+    _run_crashing_process(
+        tmp_path, "_crash_settlement", awaiting="recovery committed the model outcome"
+    )
 
     async def recover():
         with pytest.MonkeyPatch.context() as patch:
             app, store, provider = _application(tmp_path, patch, register_environment=False)
             try:
-                await _settlement_claim_expired(store)
+                await recovery_claim_expired(store, "lost-model")
                 await app.reconcile_orphaned_sessions()
                 assert (await store.load("lost-model")).status is SessionStatus.INTERRUPTED
                 assert not (tmp_path / "disposed").exists()

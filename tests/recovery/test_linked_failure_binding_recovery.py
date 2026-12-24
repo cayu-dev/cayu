@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import os
-import subprocess
-import sys
-from datetime import UTC, datetime
 
 import pytest
 from tests.lost_worker_lease import (
     LOST_WORKER_LEASE_SECONDS,
     end_recovery_claim_soon,
     expire_lost_worker_lease,
+    recovery_claim_expired,
+    run_until_it_dies,
 )
 from tests.recovery.test_model_terminal_binding_recovery import (
     _application,
@@ -118,24 +117,13 @@ def _crash_linked_failure(root):
 
 def _lost_linked_failure(tmp_path, database_url, *, loss="task", marker="current"):
     _database(tmp_path, database_url)
-    worker = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            f"from pathlib import Path; from {__name__} import _crash_linked_failure; import sys; _crash_linked_failure(Path(sys.argv[1]))",
-            str(tmp_path),
-        ],
-        env={
-            **os.environ,
-            "PYTHONPATH": os.pathsep.join(item for item in sys.path if item),
-            "CAYU_LINKED_FAILURE_LOSS": loss,
-            "CAYU_LINKED_FAILURE_MARKER": marker,
-        },
-        capture_output=True,
-        text=True,
-        timeout=60,
+    run_until_it_dies(
+        f"from pathlib import Path; from {__name__} import _crash_linked_failure; import sys; _crash_linked_failure(Path(sys.argv[1]))",
+        str(tmp_path),
+        awaiting=f"the linked failure recorded its {loss}",
+        CAYU_LINKED_FAILURE_LOSS=loss,
+        CAYU_LINKED_FAILURE_MARKER=marker,
     )
-    assert worker.returncode == 137, (worker.stdout, worker.stderr)
 
 
 def _crash_after_binding_disposal(root):
@@ -162,33 +150,12 @@ def _crash_after_binding_disposal(root):
     asyncio.run(scenario())
 
 
-async def _recovery_claim_expired(store):
-    from cayu.sessions.recovery import _incomplete_recovery_claim_from_checkpoint
-
-    async with asyncio.timeout(10):
-        while True:
-            claim = _incomplete_recovery_claim_from_checkpoint(
-                await store.load_checkpoint("linked-failure")
-            )
-            if claim is None or claim[1] <= datetime.now(UTC):
-                return
-            await asyncio.sleep(0.05)
-
-
 def _lost_binding_cleanup(tmp_path):
-    worker = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            f"from pathlib import Path; from {__name__} import _crash_after_binding_disposal; import sys; _crash_after_binding_disposal(Path(sys.argv[1]))",
-            str(tmp_path),
-        ],
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(item for item in sys.path if item)},
-        capture_output=True,
-        text=True,
-        timeout=60,
+    run_until_it_dies(
+        f"from pathlib import Path; from {__name__} import _crash_after_binding_disposal; import sys; _crash_after_binding_disposal(Path(sys.argv[1]))",
+        str(tmp_path),
+        awaiting="recovery disposed the saved binding",
     )
-    assert worker.returncode == 137, (worker.stdout, worker.stderr)
 
 
 @pytest.mark.parametrize("loss", ["decision", "task"])
@@ -282,7 +249,7 @@ def test_linked_failure_recovery_disposes_saved_binding(tmp_path, database_url, 
             try:
                 if entrance.startswith("sweep"):
                     if entrance == "sweep_after_disposal_crash":
-                        await _recovery_claim_expired(store)
+                        await recovery_claim_expired(store, "linked-failure")
                     await app.reconcile_orphaned_sessions()
                 elif entrance.startswith("public"):
                     from cayu.sessions import IncompleteSessionRecoveryRequest

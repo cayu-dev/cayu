@@ -265,11 +265,19 @@ def test_a_long_running_worker_settles_a_cancelled_task_whose_worker_died(
                     recovered_interrupted_task_handler=_never_continued,
                 )
             )
+            limit = 60
             try:
-                for _ in range(500):
-                    if (await tasks.load_task(task_id)).status is TaskStatus.CANCELLED:
-                        break
-                    await asyncio.sleep(0.01)
+                async with asyncio.timeout(limit):
+                    # A worker that ended early shows its own failure below.
+                    while not worker.done() and (
+                        (await tasks.load_task(task_id)).status is not TaskStatus.CANCELLED
+                    ):
+                        await asyncio.sleep(0.01)
+            except TimeoutError:
+                pytest.fail(
+                    f"The long-running worker did not settle {task_id} as cancelled "
+                    f"within {limit} seconds: {await tasks.load_task(task_id)}"
+                )
             finally:
                 stop.set()
                 await worker

@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
-from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import SecretStr
+from tests.lost_worker_lease import end_recovery_claim_soon, recovery_claim_expired
 from tests.runtime.runtime_provider_support import VersionedFakeProvider
 from tests.runtime.test_orphaned_session_reconciliation import (
     _budget,
@@ -181,10 +181,6 @@ def _redacting_stores(database_url, path):
 
 
 def _crash_after_operator_model_settlement():
-    import cayu.runtime._recovery_ownership as recovery_ownership
-
-    recovery_ownership._INCOMPLETE_RECOVERY_CLAIM_LEASE = timedelta(seconds=1)
-
     async def scenario():
         stores = _redacting_stores(
             os.environ["CAYU_ORPHAN_TEST_DATABASE_URL"], os.environ["CAYU_ORPHAN_TEST_STORE"]
@@ -197,6 +193,7 @@ def _crash_after_operator_model_settlement():
         async def die_after_commit(events, *args, **kwargs):
             if any(event.type is EventType.INTERACTION_INTERRUPTED for event in events):
                 assert (await stores.session_store.load("scan")).status is SessionStatus.INTERRUPTED
+                await end_recovery_claim_soon(app, "scan")
                 os._exit(137)
             return await fanout(events, *args, **kwargs)
 
@@ -228,8 +225,6 @@ def test_owned_operator_identity_survives_redaction_and_durable_reconstruction(
         )
 
     async def scenario():
-        from cayu.sessions.recovery import _incomplete_recovery_claim_from_checkpoint
-
         stores = _redacting_stores(database_url, tmp_path / "cayu.db")
         checkpoint = await stores.session_store.load_checkpoint("scan")
         original = checkpoint["pending_session_interrupt"]
@@ -253,14 +248,7 @@ def test_owned_operator_identity_survives_redaction_and_durable_reconstruction(
             inspect_settlement,
         )
         try:
-            async with asyncio.timeout(10):
-                while True:
-                    claim = _incomplete_recovery_claim_from_checkpoint(
-                        await stores.session_store.load_checkpoint("scan")
-                    )
-                    if claim is None or claim[1] <= datetime.now(UTC):
-                        break
-                    await asyncio.sleep(0.02)
+            await recovery_claim_expired(stores.session_store, "scan")
             # Identical caller-owned text on the real public producer entrance
             # cannot borrow the internal interrupt request's provenance.
             await app.emit_events(

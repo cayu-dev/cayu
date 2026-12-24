@@ -3,30 +3,101 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+import os
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
+
+import pytest
 
 # Longer than any start, however busy the machine: the worker must reach its crash.
 LOST_WORKER_LEASE_SECONDS = 3600
 
 
+def run_until_it_dies(code: str, *arguments: str, awaiting: str, **environment: str) -> None:
+    """Run ``code`` in a process that must kill itself (exit 137) once ``awaiting`` happened."""
+
+    limit = 60
+    try:
+        worker = subprocess.run(
+            [sys.executable, "-c", code, *arguments],
+            env={
+                **os.environ,
+                # The worker imports what this process does.
+                "PYTHONPATH": os.pathsep.join(item for item in sys.path if item),
+                **environment,
+            },
+            capture_output=True,
+            text=True,
+            timeout=limit,
+        )
+    except subprocess.TimeoutExpired as expired:
+        pytest.fail(
+            f"The worker did not die within {limit} seconds; it was to die once {awaiting}. "
+            f"Its output: {(expired.stdout, expired.stderr)}"
+        )
+    assert worker.returncode == 137, (worker.stdout, worker.stderr)
+
+
+async def recovery_claim_expired(store, session_id: str) -> None:
+    """Wait until the claim a dead process left through ``end_recovery_claim_soon`` lapsed."""
+
+    from cayu.sessions.recovery import _incomplete_recovery_claim_from_checkpoint
+
+    limit = 10
+    claim = None
+    try:
+        async with asyncio.timeout(limit):
+            while True:
+                claim = _incomplete_recovery_claim_from_checkpoint(
+                    await store.load_checkpoint(session_id)
+                )
+                if claim is None or claim[1] <= datetime.now(UTC):
+                    return
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        pytest.fail(
+            f"The dead process's recovery claim on {session_id} did not expire within "
+            f"{limit} seconds: {claim}"
+        )
+
+
 async def end_recovery_claim_soon(app, session_id: str) -> None:
-    """Renew the recovery claim this process holds for one last second, just before it dies.
+    """Leave the recovery claim this process holds one last second, just before it dies.
 
     The claim keeps its normal lease while the recovery works, and nothing renews it
-    after the process is gone.
+    after the process is gone. The lease gets short in the same write that shortens the
+    claim: a heartbeat that lands before it renews for the normal lease, so the claim
+    cannot expire under this write, and one that lands after it keeps the claim short.
     """
 
     import cayu.runtime._recovery_ownership as recovery_ownership
-    from cayu.sessions.recovery import _incomplete_recovery_claim_from_checkpoint
+    from cayu.sessions.recovery import (
+        _INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY,
+        _incomplete_recovery_claim_from_checkpoint,
+    )
 
-    claim = _incomplete_recovery_claim_from_checkpoint(
+    held = _incomplete_recovery_claim_from_checkpoint(
         await app.session_store.load_checkpoint(session_id)
     )
-    if claim is None:
+    if held is None:
         return
-    recovery_ownership._INCOMPLETE_RECOVERY_CLAIM_LEASE = timedelta(seconds=1)
-    renewed_until = await app._recovery_ownership.renew_claim(session_id, claim[0])
-    assert renewed_until is not None
+    last_lease = timedelta(seconds=1)
+
+    def shorten(_session, checkpoint, now):
+        claim = _incomplete_recovery_claim_from_checkpoint(checkpoint)
+        assert claim is not None and claim[0] == held[0] and claim[1] > now, (
+            f"The recovery claim on {session_id} was lost before its process died: {claim}"
+        )
+        recovery_ownership._INCOMPLETE_RECOVERY_CLAIM_LEASE = last_lease
+        marker = {
+            **checkpoint[_INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY],
+            "claim_expires_at": (now + last_lease).isoformat(),
+            "renewed_at": now.isoformat(),
+        }
+        return {**checkpoint, _INCOMPLETE_RECOVERY_CLAIM_CHECKPOINT_KEY: marker}
+
+    await app.session_store.transform_checkpoint_with_store_time(session_id, shorten)
 
 
 async def expire_lost_worker_lease(task_store, task_id: str) -> None:
