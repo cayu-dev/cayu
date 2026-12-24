@@ -25,6 +25,7 @@ from cayu.events import EventType
 from cayu.runtime._incomplete_session_recovery import IncompleteSessionRecovery
 from cayu.runtime.execution_profiles import ExecutionProfilePolicyAction
 from cayu.server import ServerConfig, create_server
+from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions.memory import InMemorySessionStore
 
 
@@ -43,6 +44,13 @@ def _upgraded(monkeypatch, config: ServerConfig):
 def _decided(store) -> list[dict]:
     events = asyncio.run(store.load_events("bug-report"))
     return [e.payload for e in events if e.type == EventType.SESSION_EXECUTION_PROFILE_DECIDED]
+
+
+def _pending(client, store) -> bool:
+    """Whether the approval waits, read on the server's loop, which keeps using the store."""
+
+    checkpoint = client.portal.call(store.load_checkpoint, "bug-report")
+    return pending_approval_reader.pending_approval_from_checkpoint(checkpoint) is not None
 
 
 def test_the_inbox_settles_an_approval_with_the_settling_person_as_adopter(monkeypatch) -> None:
@@ -116,7 +124,7 @@ def test_the_approval_route_carries_an_adoption_intent(monkeypatch) -> None:
             headers=_as("signer"),
         )
         assert missing_actor.status_code == 400, missing_actor.text
-        assert _still_pending(store)
+        assert _pending(client, store)
 
         with client.stream(
             "POST",
@@ -249,8 +257,8 @@ def test_a_retried_denial_writes_the_events_a_crash_left_out(monkeypatch) -> Non
             _settle(client, item["id"], "signer", decision="deny", reason="Not a bug.").status_code
             == 409
         )
-        assert not _still_pending(store)
-        events = asyncio.run(store.load_events("bug-report"))
+        assert not _pending(client, store)
+        events = client.portal.call(store.load_events, "bug-report")
         assert EventType.TOOL_CALL_APPROVAL_DENIED not in [e.type for e in events]
 
         monkeypatch.setattr(IncompleteSessionRecovery, "_publish_stranded_approval_denial", publish)

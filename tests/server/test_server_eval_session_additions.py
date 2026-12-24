@@ -1051,6 +1051,8 @@ def test_failed_sqlite_settlement_never_replays_uncommitted_receipt(
         # Run on the server's event loop: its eval run coordinator shares this store's lock.
         client.portal.call(exercise)
         failed_client = TestClient(server, raise_server_exceptions=False)
+        # A client that isn't entered runs each request on a loop of its own.
+        failed_client.portal = client.portal
         assert (
             failed_client.get(
                 f"/api/evals/additions/{operation_id}", headers=_AUTH_HEADERS
@@ -1075,6 +1077,7 @@ def test_failed_sqlite_settlement_never_replays_uncommitted_receipt(
         asyncio.run(inspect_reopened())
         restarted, _, _ = addition_environment(store_override=reopened, app_override=app)
         recovered = TestClient(restarted)
+        recovered.portal = client.portal
         headers = {**_AUTH_HEADERS, "Idempotency-Key": key}
         url = f"/api/evals/sessions/{_SESSION_ID}/additions"
         saved = recovered.post(url, headers=headers, json=body)

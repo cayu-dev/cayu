@@ -228,6 +228,9 @@ cayu = "cayu.cli:main"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
+# Print every thread's stack once a test has run this many seconds, so a hang in CI says
+# where it is. It stops nothing. Slowest recorded test: about 172 s (.test_durations).
+faulthandler_timeout = 600
 markers = [
   "host_journey: full bounded collaboration journeys isolated from unrelated CPU-heavy tests",
   "postgres: tests requiring a disposable Postgres database or sharing its schema",

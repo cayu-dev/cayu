@@ -461,7 +461,8 @@ def test_scenario_selected_environment_is_profiled_and_used_for_execution(tmp_pa
             terminal_body = terminal.json()
             assert terminal_body["status"] == "completed"
             session_id = terminal_body["scenario_progress"]["trials"][0]["session_id"]
-            session = asyncio.run(target.app.session_store.load(session_id))
+            # On the server's loop, whose background work uses the same store.
+            session = client.portal.call(target.app.session_store.load, session_id)
             assert session is not None
             assert session.environment_name == "alternate"
     finally:

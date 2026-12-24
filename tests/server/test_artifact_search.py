@@ -281,14 +281,17 @@ def test_opaque_default_listing_retains_unknown_count(inventory, monkeypatch):
 
 def test_file_bytes_and_custom_metadata_are_not_search_fields(inventory):
     client, _, stores, _ = inventory
-    asyncio.run(
-        stores[0].put_bytes(
+
+    async def save() -> None:
+        await stores[0].put_bytes(
             b"content-needle",
             filename="ordinary.txt",
             session_id="producer",
             metadata={"note": "metadata-needle"},
         )
-    )
+
+    # On the server's loop: saving also writes the artifact index in the app's session store.
+    client.portal.call(save)
     for query in ("content-needle", "metadata-needle"):
         result = client.get("/api/artifacts", params={"q": query})
         assert result.status_code == 200

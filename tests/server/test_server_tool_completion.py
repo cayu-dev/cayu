@@ -97,7 +97,8 @@ def test_http_pending_resume_preserves_completion_controls(policy_state):
                     await store.load_events("s"),
                 ) == before
 
-            asyncio.run(unchanged())
+            # On the server's loop, whose background work uses the same store.
+            client.portal.call(unchanged)
             del body["tool_completion"]
             response = client.post("/api/resume", json=body)
         assert response.status_code == 200, response.text

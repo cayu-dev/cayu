@@ -343,8 +343,9 @@ def test_mount_cayu_recovers_backlog_past_poison_delivery(monkeypatch) -> None:
     )
     mount_cayu(server, cayu_app, path="/cayu", dashboard=False, access=OpenAccess())
 
-    with TestClient(server):
-        deliveries = asyncio.run(store.list_persisted_event_side_effect_deliveries())
+    with TestClient(server) as client:
+        # On the server's loop, whose recovery loop uses the same store.
+        deliveries = client.portal.call(store.list_persisted_event_side_effect_deliveries)
 
     assert [event.id for event in sink.events] == [public_event_id(2)]
     assert [(delivery.event_id, delivery.status.value) for delivery in deliveries] == [
@@ -822,8 +823,9 @@ def test_create_server_defers_transient_sink_retry_to_periodic_loop() -> None:
         enable_logging=False,
     )
 
-    with TestClient(create_server(app, config=_LOCAL_SERVER_CONFIG)):
-        deliveries = asyncio.run(store.list_persisted_event_side_effect_deliveries())
+    with TestClient(create_server(app, config=_LOCAL_SERVER_CONFIG)) as client:
+        # On the server's loop, whose recovery loop uses the same store.
+        deliveries = client.portal.call(store.list_persisted_event_side_effect_deliveries)
 
     assert [(delivery.status.value, delivery.attempts) for delivery in deliveries] == [
         ("failed", 1)

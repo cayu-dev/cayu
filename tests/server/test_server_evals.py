@@ -696,7 +696,8 @@ def test_evals_api_imports_executes_compares_and_exports_deterministically(
             assert conflicting_retry.json() == {
                 "detail": "Idempotency-Key is already bound to another eval run request."
             }
-            sessions = asyncio.run(target.app.session_store.list_sessions()).sessions
+            # On the server's loop, whose background work uses the same store.
+            sessions = client.portal.call(target.app.session_store.list_sessions).sessions
             assert len(sessions) == 2
             assert all(
                 session.invocation.source is SessionExecutionSource.HTTP_RUN

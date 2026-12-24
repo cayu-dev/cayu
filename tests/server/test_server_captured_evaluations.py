@@ -1104,7 +1104,8 @@ def test_reviewed_simple_session_launches_one_fresh_trial_with_http_operator_pro
         assert fresh_json_body["result"]["revision"] == fresh_result_revision
         assert fresh_json_body["presentation"]["result_revision"] == fresh_result_revision
 
-        sessions = asyncio.run(app.session_store.list_sessions()).sessions
+        # On the server's loop, whose background work uses the same store.
+        sessions = client.portal.call(app.session_store.list_sessions).sessions
         fresh = next(session for session in sessions if session.id != _SESSION_ID)
         assert fresh.invocation.source is SessionExecutionSource.HTTP_RUN
         assert fresh.invocation.origin.trust is InvocationOriginTrust.SERVER_VERIFIED
@@ -1235,7 +1236,8 @@ def test_fresh_launch_rejects_incompatible_cost_budget_before_writing(
             )
             assert response.status_code == 200
             assert response.json()["items"] == []
-        sessions = asyncio.run(app.session_store.list_sessions()).sessions
+        # On the server's loop, whose background work uses the same store.
+        sessions = client.portal.call(app.session_store.list_sessions).sessions
         assert [session.id for session in sessions] == [_SESSION_ID]
 
     asyncio.run(context.close())

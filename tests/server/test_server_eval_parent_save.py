@@ -499,6 +499,8 @@ def test_parent_save_failed_rollback_fences_writer_and_restart_recovers_exactly(
         # Run on the server's event loop: its eval run coordinator shares this store's lock.
         client.portal.call(exercise)
         failed = TestClient(server, raise_server_exceptions=False)
+        # A client that isn't entered runs each request on a loop of its own.
+        failed.portal = client.portal
         assert _save(failed, child, parent).status_code == 500
 
     reopened = SQLiteEvalStore(tmp_path / "additions-0.db")

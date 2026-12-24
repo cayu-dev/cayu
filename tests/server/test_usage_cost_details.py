@@ -85,6 +85,9 @@ def usage_store(request, tmp_path):
 
 @pytest.fixture
 def usage_client(usage_store):
+    """The store's server. Its background work uses the store, so a test that changes the
+    store while the client is open does it on the server's loop, through ``portal``."""
+
     with TestClient(
         create_server(
             CayuApp(session_store=usage_store, enable_logging=False), config=_LOCAL_SERVER_CONFIG
@@ -233,7 +236,7 @@ def test_global_candidate_limit_is_truthful_and_wire_rows_stay_bounded(
                 identity=SessionIdentity(provider_name="fake", model="cheap"),
             )
 
-    asyncio.run(add())
+    usage_client.portal.call(add)
     response = usage_client.post(
         "/api/usage/rollup",
         json={**WINDOW, "session_group_limit": 1, "session_order": "cost", "pricing": prices()},
@@ -248,8 +251,8 @@ def test_global_candidate_limit_is_truthful_and_wire_rows_stay_bounded(
 
 
 def test_oversized_nonwinner_candidate_retains_valid_token_fallback(usage_client, usage_store):
-    asyncio.run(
-        usage_store.create(
+    usage_client.portal.call(
+        lambda: usage_store.create(
             RunRequest(
                 session_id="x" * 1025, agent_name="writer", messages=[Message.text("user", "hello")]
             ),
@@ -295,7 +298,7 @@ def test_hosted_only_cost_candidates_and_nonterminal_exclusion(usage_client, usa
             ),
         )
 
-    asyncio.run(add())
+    usage_client.portal.call(add)
     pricing = prices()
     pricing["prices"][1]["schedules"][0]["pricing"]["web_search_per_thousand"] = "100"
     response = usage_client.post(
@@ -638,7 +641,7 @@ def test_replaced_session_uses_current_incarnation_display_and_events(usage_clie
         )
         assert old.instance_id != new.instance_id
 
-    asyncio.run(replace())
+    usage_client.portal.call(replace)
     response = usage_client.post(
         "/api/usage/rollup",
         json={**WINDOW, "session_group_limit": 2, "session_order": "cost", "pricing": prices()},
@@ -704,7 +707,9 @@ async def seed_rejected_pricing(store, *, auxiliary=False, unknown=False, scope=
 def test_rejected_pricing_never_becomes_exact_dimension_zero(
     usage_client, usage_store, auxiliary, unknown, group_limit
 ):
-    asyncio.run(seed_rejected_pricing(usage_store, auxiliary=auxiliary, unknown=unknown))
+    usage_client.portal.call(
+        lambda: seed_rejected_pricing(usage_store, auxiliary=auxiliary, unknown=unknown)
+    )
     response = usage_client.post(
         "/api/usage/rollup",
         json={

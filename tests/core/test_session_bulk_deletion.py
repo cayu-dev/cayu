@@ -396,8 +396,9 @@ def test_the_command_pages_past_refused_sessions(served, capsys, monkeypatch) ->
     from cayu.cli import main
     from cayu.cli import session as session_cli
 
-    app, _client = served
-    asyncio.run(_refused_then_finished(app))
+    app, client = served
+    # On the server's loop, whose background work uses the same store.
+    client.portal.call(_refused_then_finished, app)
     monkeypatch.setattr(session_cli, "_DELETE_BATCH", 2)
     code = main(["session", "delete", "--label", "job=mixed", "--application", "agent", "--json"])
     out = json.loads(capsys.readouterr().out)
@@ -454,7 +455,7 @@ def test_the_route_returns_public_session_ids(served, monkeypatch) -> None:
             identity=SessionIdentity(provider_name="provider", model="model"),
         )
 
-    asyncio.run(seed())
+    client.portal.call(seed)
     answer = client.post("/api/sessions/deletions", json={"labels": {"person": "cara"}})
     assert answer.status_code == 200, answer.text
     assert secret not in answer.text
@@ -471,13 +472,13 @@ def test_the_route_needs_a_filter_and_deletes_what_it_matches(served) -> None:
     )
     assert answer.status_code == 200, answer.text
     assert answer.json()["deleted"] == ["ben-1"]
-    assert asyncio.run(app.session_store.load("ben-1")) is None
+    assert client.portal.call(app.session_store.load, "ben-1") is None
 
 
 def test_the_command_deletes_a_cloud_agents_sessions_by_label(served, capsys) -> None:
     from cayu.cli import main
 
-    app, _client = served
+    app, client = served
     code = main(
         [
             "session",
@@ -494,6 +495,6 @@ def test_the_command_deletes_a_cloud_agents_sessions_by_label(served, capsys) ->
     out = json.loads(capsys.readouterr().out)
     assert code == 0, out
     assert sorted(out["deleted"]) == ["ana-1", "ana-2"] and out["where"] == "cloud"
-    assert asyncio.run(app.session_store.load("ana-2")) is None
+    assert client.portal.call(app.session_store.load, "ana-2") is None
     assert main(["session", "delete", "--application", "agent", "--json"]) == 1
     assert "Give at least one" in capsys.readouterr().out
