@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 
 from cayu.events import Event
 from cayu.sessions._execution_profile_checkpoint import (
@@ -27,10 +28,16 @@ from cayu.tasks.records import Task, TaskStatus
 class _ExpiredAttachedTaskAuthority:
     """Private proof that the worker validated its native expired claim.
 
-    The exact claim remains owned by the task store and is checked again when
-    the worker settles it. This token grants only the typed recovery entrance;
-    the enclosing scope separately binds the session incarnation and epoch.
+    Retain the scanned lease as well as the generation: a heartbeat can move
+    the deadline without changing the generation. The enclosing scope binds
+    the session incarnation and epoch; settlement still checks the store fence.
     """
+
+    task_id: str
+    worker_id: str
+    claim_generation: int
+    lease_expires_at: datetime
+    status_reason: str | None
 
     @classmethod
     def from_claim(cls, task: Task, session: Session) -> _ExpiredAttachedTaskAuthority:
@@ -46,7 +53,13 @@ class _ExpiredAttachedTaskAuthority:
             or task.session_instance_id != session.instance_id
         ):
             raise SessionRunFenced("Expired task recovery lost its exact attached claim.")
-        return cls()
+        return cls(
+            task.id,
+            task.worker_id,
+            task.claim_generation,
+            task.lease_expires_at,
+            task.status_reason,
+        )
 
 
 @dataclass(frozen=True)
@@ -140,6 +153,15 @@ def abandoned_attached_task_takeover(session: Session) -> bool:
         and abandoned_execution_takeover(session)
         and session.run_epoch in {current.run_epoch, current.run_epoch + 1}
     )
+
+
+def expired_attached_task_matches(session: Session, task: Task) -> bool:
+    """Check the worker's store-expiry evidence before reserving the original session run."""
+    current = _ABANDONED_EXECUTION.get()
+    if current is None or current.expired_attached_task is None:
+        return False
+    current.require_matches(session)
+    return current.expired_attached_task == _ExpiredAttachedTaskAuthority.from_claim(task, session)
 
 
 def abandoned_running_execution(session: Session) -> bool:

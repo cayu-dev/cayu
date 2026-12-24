@@ -188,6 +188,9 @@ from cayu.runtime._session_finalization import (
 )
 from cayu.runtime._session_task_lifecycle import SessionTaskLifecycle
 from cayu.runtime._structured_output_tool_round import has_recoverable_structured_output_round
+from cayu.runtime._task_store_operation_boundary import (
+    task_store_interrupted_handoff_capability_is_complete,
+)
 from cayu.runtime._terminal_event_publication import _bind_terminal_event_to_run_operation
 from cayu.runtime._terminal_evidence_finalization import (
     _RECOVERY_RESUMABLE_SESSION_STATUSES,
@@ -2817,24 +2820,16 @@ class IncompleteSessionRecovery:
         approval_task_id = None
         if closed_approval is not None:
             approval_task_id = closed_approval.task_id(session, published_stage)
-            approval_task = await self._closed_approval_task(session, approval_task_id)
-            if (
-                approval_task is not None
-                and approval_task.status is TaskStatus.RUNNING
-                and approval_task.lease_expires_at is not None
-                and approval_task.lease_expires_at > self._clock()
-            ):
-                # The worker that resolved the approval may still be finishing it.
+            blocking_lease = await self._closed_approval_blocking_lease(session, approval_task_id)
+            if blocking_lease is not None:
+                deadline, message = blocking_lease
                 return IncompleteSessionRecoveryResult(
                     session_id=session.id,
                     previous_status=previous_status,
                     status=session.status,
                     actions=(IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,),
-                    execution_lease_expires_at=approval_task.lease_expires_at,
-                    message=(
-                        "The closed approval's task worker holds its lease until "
-                        f"{approval_task.lease_expires_at.isoformat()}."
-                    ),
+                    execution_lease_expires_at=deadline,
+                    message=message,
                 )
         if (
             active_model_completion is not None
@@ -3594,6 +3589,54 @@ class IncompleteSessionRecovery:
         ):
             raise RuntimeError("Cannot verify the closed approval's attached task.")
         return task
+
+    async def _closed_approval_blocking_lease(
+        self, session: Session, task_id: str | None
+    ) -> tuple[datetime, str] | None:
+        """Return the deadline and reason for leaving a closed approval unfenced."""
+        if task_id is None:
+            return None
+        store = self._task_store
+        # Sample first: a heartbeat during the clock read can extend the same claim.
+        now = None
+        if store is not None and store.supports_lease_clock:
+            now = await store.lease_clock()
+        elif store is not None and not store.supports_exact_interrupted_task_handoffs:
+            # Only fall back to application time if no worker can verify expiry either.
+            worker_can_scan = (
+                store.supports_interrupted_task_handoffs
+                and task_store_interrupted_handoff_capability_is_complete(store)
+            )
+            if not worker_can_scan:
+                now = self._clock()
+        task = await self._closed_approval_task(session, task_id)
+        if task is None or task.status is not TaskStatus.RUNNING or task.lease_expires_at is None:
+            return None
+        deadline = task.lease_expires_at
+        if now is not None:
+            if deadline <= now:
+                return None
+            return deadline, (
+                f"The closed approval's task worker holds its lease until {deadline.isoformat()}."
+            )
+
+        # The worker's scan also covers pending cancellations, unlike the optional
+        # exact lookup available to recovery outside the worker.
+        from cayu.runtime._abandoned_session_recovery import expired_attached_task_matches
+
+        if expired_attached_task_matches(session, task):
+            return None
+        assert store is not None
+        if (
+            store.supports_exact_interrupted_task_handoffs
+            and await store.load_expired_interrupted_task_handoff_candidate(task.id) == task
+        ):
+            return None
+        return deadline, (
+            "Cannot verify expiry of the closed approval's task lease "
+            f"(recorded deadline: {deadline.isoformat()}). "
+            "Recovery may require the task worker's expired-owner scan."
+        )
 
     async def _settle_closed_approval_failure(
         self,

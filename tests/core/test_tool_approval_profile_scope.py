@@ -542,6 +542,135 @@ def test_recovery_leaves_a_closed_approval_to_its_live_owner(monkeypatch) -> Non
     }
 
 
+def _closed_approval_worker(monkeypatch, *, cancel, ownership_clock, clock=None):
+    store = InMemorySessionStore()
+    tasks = InMemoryTaskStore(ownership_clock=ownership_clock)
+    tool = _crash_after_close(
+        monkeypatch, store, tasks, "after_rejection", task=True, worker_id="worker"
+    )
+    task = asyncio.run(tasks.cancel_task("file-bug") if cancel else tasks.load_task("file-bug"))
+    app = _app(
+        store,
+        context_policy=_CONTEXT_CHANGES["context_selection"][1],
+        tool=tool,
+        task_store=tasks,
+        clock=clock or (lambda: task.lease_expires_at + timedelta(seconds=1)),
+    )
+    return app, store, tasks, task
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_closed_approval_recovery_observes_heartbeat_during_lease_clock_read(monkeypatch, cancel):
+    now = datetime.now(UTC)
+    app, store, tasks, task = _closed_approval_worker(
+        monkeypatch, cancel=cancel, ownership_clock=lambda: now
+    )
+    now = task.lease_expires_at - timedelta(seconds=1)
+
+    async def renew_before_expiry():
+        nonlocal now
+        await tasks.heartbeat(task.id, task.worker_id, claim_generation=task.claim_generation)
+        now = task.lease_expires_at + timedelta(seconds=1)
+        return now
+
+    monkeypatch.setattr(tasks, "lease_clock", renew_before_expiry)
+
+    async def scenario():
+        try:
+            session = await store.load(task.session_id)
+            result = await app.recover_incomplete_session(
+                IncompleteSessionRecoveryRequest(session_id=session.id)
+            )
+            assert result.actions == (IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,)
+            renewed = await tasks.load_task(task.id)
+            assert result.execution_lease_expires_at == renewed.lease_expires_at > now
+            assert await store.load(session.id) == session
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_closed_approval_recovery_uses_app_clock_without_lease_clock_or_handoffs(monkeypatch):
+    app_now = now = datetime.now(UTC)
+    app, store, tasks, task = _closed_approval_worker(
+        monkeypatch, cancel=False, ownership_clock=lambda: now, clock=lambda: app_now
+    )
+    monkeypatch.setattr(tasks, "supports_lease_clock", False)
+    monkeypatch.setattr(tasks, "supports_exact_interrupted_task_handoffs", False)
+    monkeypatch.setattr(tasks, "supports_interrupted_task_handoffs", False)
+    # The store would allow settlement already, but recovery has only application time.
+    now = task.lease_expires_at
+    app_now = now - timedelta(seconds=1)
+
+    async def scenario():
+        nonlocal app_now
+        try:
+            request = IncompleteSessionRecoveryRequest(session_id=task.session_id)
+            session = await store.load(task.session_id)
+            live = await app.recover_incomplete_session(request)
+            assert live.actions == (IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,)
+            assert live.execution_lease_expires_at == task.lease_expires_at
+            assert await store.load(task.session_id) == session
+
+            app_now = task.lease_expires_at
+            recovered = await app.recover_incomplete_session(request)
+            assert recovered.actions == (IncompleteSessionRecoveryAction.FAILED,)
+            assert (await store.load(task.session_id)).status is SessionStatus.FAILED
+            assert (await tasks.load_task(task.id)).status is TaskStatus.FAILED
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_closed_approval_worker_uses_expired_scan_without_lease_clock(monkeypatch, cancel):
+    from cayu.tasks import run_task_worker_until_idle
+
+    now = datetime.now(UTC)
+    app, store, tasks, task = _closed_approval_worker(
+        monkeypatch, cancel=cancel, ownership_clock=lambda: now
+    )
+    now = task.lease_expires_at + timedelta(seconds=1)
+    monkeypatch.setattr(tasks, "supports_lease_clock", False)
+    if not cancel:
+        monkeypatch.setattr(tasks, "supports_exact_interrupted_task_handoffs", False)
+        monkeypatch.setattr(tasks, "load_expired_interrupted_task_handoff_candidate", None)
+
+    async def no_work(*args):
+        raise AssertionError("The approved call already ran")
+
+    async def scenario():
+        try:
+            assert await tasks.list_expired_interrupted_task_handoff_candidates() == [task]
+            if cancel:
+                assert await tasks.load_expired_interrupted_task_handoff_candidate(task.id) is None
+            # Public recovery has neither a clock nor a positive exact lookup.
+            result = await app.recover_incomplete_session(
+                IncompleteSessionRecoveryRequest(session_id=task.session_id)
+            )
+            assert result.actions == (IncompleteSessionRecoveryAction.SKIPPED_EXECUTION_OWNER,)
+            assert result.execution_lease_expires_at == task.lease_expires_at
+            assert "Cannot verify expiry" in result.message
+            assert task.lease_expires_at.isoformat() in result.message
+            assert "expired-owner scan" in result.message
+            for _ in range(2):
+                await run_task_worker_until_idle(
+                    app, tasks, no_work, worker_id="replacement", reclaim=False
+                )
+            assert (await store.load(task.session_id)).status is SessionStatus.FAILED
+            expected = TaskStatus.CANCELLED if cancel else TaskStatus.FAILED
+            assert (await tasks.load_task(task.id)).status is expected
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+    counts = _counts(store)
+    assert counts[EventType.SESSION_FAILED] == counts[EventType.TOOL_CALL_STARTED] == 1
+    assert counts[EventType.TASK_FAILED] == int(not cancel)
+
+
 def test_closed_approval_recovery_leaves_requested_cancellation_to_the_worker(monkeypatch) -> None:
     from cayu.tasks.worker import _recover_expired_interrupted_task_handoffs
 
