@@ -3695,7 +3695,7 @@ def test_a_real_run_into_an_existing_scaffold_reports_a_non_empty_target(
     assert main(["new", "existing", "--dir", str(tmp_path), "--json"]) == 0
 
 
-@pytest.mark.parametrize("preset", ["agent", "service"])
+@pytest.mark.parametrize("preset", ["agent", "service", "coding", "b2b"])
 def test_presets_with_evals_declare_valid_compass_objectives(tmp_path: Path, preset: str) -> None:
     from cayu.cli.scaffold import project_files
     from cayu.evals import load_project_improvement, validate_project_improvement
@@ -3707,6 +3707,21 @@ def test_presets_with_evals_declare_valid_compass_objectives(tmp_path: Path, pre
 
     declaration = load_project_improvement(tmp_path)
 
+    # A web dependency install creates executable links outside the source.
+    commands = tmp_path / "web/node_modules/.bin"
+    commands.mkdir(parents=True, exist_ok=True)
+    (commands / "builder").symlink_to("../builder/bin.js")
+    surface = declaration.objectives.mutable_surfaces
+    # No preset has a tool that pauses for approval, so none needs a mandatory control.
+    assert declaration.objectives.mandatory_controls == ()
+    assert surface.scope == "whole_agent"
+    assert surface.body_paths == ()
+    assert surface.protected_paths == ()
+    assert not surface.model_per_step and not surface.execution_profile
+    assert not declaration.allows_body_path("web/node_modules/builder/bin.js")
+    assert declaration.allows_body_path("new_module.py")
+    assert declaration.allows_body_path("prompts/new.md")
+    assert not declaration.allows_body_path("evals/agent.py")
     assert declaration.config.objectives == "cayu-objectives.toml"
     assert declaration.config.eval_targets == ("evals.agent:build_eval",)
     assert [entry.suite_id for entry in declaration.objectives.correctness_floor] == [

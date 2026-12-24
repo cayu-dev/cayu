@@ -841,9 +841,11 @@ sampled_review_rate_bps = 500
 [[correctness_floor]]
 suite_id = "__SUITE_ID__"
 
-# What a proposed change may edit. A person approves every change.
+# This requests edits across the whole implementation. The host checks the boundary.
+# If a tool asks a person for approval on every call, add a [[mandatory_controls]]
+# entry with tool_name set to its registered name. You can keep the scope below.
 [mutable_surfaces]
-body_paths = ["prompts"]
+scope = "whole_agent"
 """
 
 _SERVE_AUTH = f"""# `cayu serve` requires {OPERATOR_USERNAME_VARIABLE} and {OPERATOR_PASSWORD_VARIABLE}

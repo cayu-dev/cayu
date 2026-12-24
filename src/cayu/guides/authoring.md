@@ -541,6 +541,12 @@ generated agent module. Cayu deliberately trusts that explicit state instead
 of parsing arbitrary Python, prompts, or test source; clearing it is an author
 claim, not runtime-verified proof of domain correctness.
 
+A tool generated with `--effect external` asks a person for approval on every
+call. The generator leaves `cayu-objectives.toml` unchanged. If the project
+requests whole-Agent editing, add a `[[mandatory_controls]]` entry with
+`tool_name` set to the registered name. You can keep `scope = "whole_agent"`.
+Run `cayu check` to confirm the warning has cleared.
+
 Generated slices define each tool name once in the tool module and reuse that
 constant in the `ToolSpec`, agent instructions, `workflow_tool_names`, runtime
 test, and eval. Preserve that single source when renaming a tool. For

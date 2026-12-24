@@ -663,6 +663,24 @@ given when a file can't be read, when a declared worker isn't a function the pro
 defines, or when any code names one of those functions or runs `cayu knowledge changed`. It is a
 warning because a person can still report a change with that command.
 
+## editing-scope-unstated
+
+`EDITING_SCOPE_UNSTATED` means the objectives file that `[tool.cayu.improvement]`
+names has no `scope` under `[mutable_surfaces]`. Readers then infer it: listed
+`body_paths` mean restricted editing, and no paths, or an empty list, mean a
+request for the whole Agent. State it so the request doesn't depend on that
+inference:
+
+```toml
+[mutable_surfaces]
+scope = "whole_agent"      # the whole implementation
+# scope = "restricted"     # only body_paths; with none, no file edits
+# body_paths = ["prompts"]
+```
+
+Then run `cayu objectives validate`. Read `cayu guide evals-production` for what
+each field means and who decides it.
+
 ## mandatory-control-not-gated
 
 `MANDATORY_CONTROL_NOT_GATED` means the improvement objectives list a tool under

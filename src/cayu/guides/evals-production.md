@@ -371,8 +371,9 @@ suite_id = "agent-output"
 # seconds_per_verified_completion = 90
 # human_attention_requests_per_verified_completion = "0.2"
 
-# What a change may touch. Nothing is mutable unless it is listed here.
+# This example limits changes to prompts.
 [mutable_surfaces]
+scope = "restricted"
 body_paths = ["prompts"]
 # execution_profile = true  # may change the execution profile
 # model_per_step = true     # may change the model each step uses
@@ -386,10 +387,15 @@ body_paths = ["prompts"]
 # autonomy_grant = "person"
 ```
 
-Body paths must exist and must not overlap the protected paths:
-`pyproject.toml`, the objectives file, the declared corpora, benchmark packages
-and evaluator-only paths, and each eval target's module. `cayu new` writes this
-file and table for presets with evals. Check the declaration before deploying:
+For presets with evals, `cayu new` requests `scope = "whole_agent"` without
+`body_paths`. If you add a tool that always asks a person for approval, list it
+under `[[mandatory_controls]]`. You can keep `scope = "whole_agent"`.
+
+Use `scope = "restricted"` to limit edits to selected paths, such as the
+`prompts` directory in the example. In either scope, evaluator inputs, scorer
+dependencies, project configuration and any owner exclusions in
+`protected_paths` stay protected even within editable directories. The host
+must authorize the scope. Check the declaration before deploying.
 
 ```console
 cayu objectives validate

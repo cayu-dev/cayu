@@ -32,7 +32,7 @@ Besides validating the declaration, the command reports whether the project is
 ready for improvement missions, and for each missing item a stable `code`
 (`no_improvement_declaration`, `invalid_improvement_declaration`,
 `no_eval_target`, `no_host_scorer`, `no_held_out_split`,
-`held_out_split_missing`), what is missing and the fix. A missing item never
+`held_out_split_missing`, `host_verification_required`), what is missing and the fix. A missing item never
 changes the exit status: a project that wants no missions is still valid. After
 deploying, Cayu Cloud checks the rest:
 
@@ -46,9 +46,15 @@ The Agent's owner does. Before writing `cayu-objectives.toml`, a coding agent
 asks the owner four questions and writes down the answers:
 
 - What must not get worse? Each answer is a suite in `correctness_floor`.
-- What may a change edit? Those paths are `mutable_surfaces.body_paths`.
-- What always needs a person's approval? Those tools or approval gates are
-  `mandatory_controls`.
+- What may a change edit? New projects request `scope = "whole_agent"`
+  under `[mutable_surfaces]`. To limit edits to selected files or directories,
+  use `scope = "restricted"` with `body_paths`. Either scope accepts additional
+  `protected_paths`. State `scope` in existing projects too. Without it, listed
+  `body_paths` mean restricted editing, and no paths or an empty list request
+  the whole Agent.
+- What always needs a person's approval? List each such tool or approval gate
+  under `[[mandatory_controls]]`. You can keep `scope = "whole_agent"`. A change
+  to a control needs a separate decision from a person.
 - What are the targets, if any (cost, time or attention per verified
   completion)? Those go in `targets`.
 

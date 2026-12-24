@@ -431,7 +431,11 @@ def test_coding_preset_generated_external_tool_keeps_approval_boundary(
     assert json.loads(output.read_text(encoding="utf-8"))["status"] == "passed"
     assert main(["check", "--json"]) == 0
     diagnostics = json.loads(capsys.readouterr().out)["diagnostics"]
-    assert [item["code"] for item in diagnostics] == ["AGENT_GENERATED_TRACER_BULLET_UNFINISHED"]
+    # The project asks for whole-Agent editing, so the paused tool also needs a control.
+    assert [item["code"] for item in diagnostics] == [
+        "AGENT_GENERATED_TRACER_BULLET_UNFINISHED",
+        "MANDATORY_CONTROL_UNDECLARED",
+    ]
 
     assert main(["inspect", "--json"]) == 0
     manifest = json.loads(capsys.readouterr().out)
@@ -847,10 +851,23 @@ def test_generate_slice_applies_once_and_passes_public_verification(
     assert "EventOccurred(EventType.TOOL_CALL_APPROVAL_REQUESTED)" in eval_source
     assert main(["check", "--json"]) == 0
     diagnostics = json.loads(capsys.readouterr().out)["diagnostics"]
-    assert [item["code"] for item in diagnostics] == ["AGENT_GENERATED_TRACER_BULLET_UNFINISHED"]
+    # The project asks for whole-Agent editing, so the paused tool also needs a control.
+    assert [item["code"] for item in diagnostics] == [
+        "AGENT_GENERATED_TRACER_BULLET_UNFINISHED",
+        "MANDATORY_CONTROL_UNDECLARED",
+    ]
     assert diagnostics[0]["path"] == "agents.analyst.authoring_state"
     assert main(["check", "--fail-on", "warning", "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["diagnostics"] == diagnostics
+    # Declaring the tool alone clears the warning and keeps the original editing scope.
+    objectives = project / "cayu-objectives.toml"
+    declared = objectives.read_text(encoding="utf-8")
+    assert 'scope = "whole_agent"' in declared
+    with objectives.open("a", encoding="utf-8") as stream:
+        stream.write('\n[[mandatory_controls]]\ntool_name = "analyze_document"\n')
+    assert main(["check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["diagnostics"] == diagnostics[:1]
+    objectives.write_text(declared, encoding="utf-8")
     eval_output = project / "analyst-eval.json"
     assert (
         main(

@@ -189,7 +189,7 @@
     "tests/test_http_api.py": "e1933d4f6d3510c9a6460293832005d8563450aaf89c9965a50a3b2a3000461b",
     "tests/test_generated_routes.py": "4ec65ac6fb6ad9bfb6a4ea285e4ab0888ca602e0c6dfcd0cc271341d696527fe",
     "tests/test_background_revocation.py": "9dd35a416a7445f045414cb5fe8a1c3175eb7177cb06dc62cbcd919002ca6c3e",
-    "cayu-objectives.toml": "21d1ff3185bebdcb45c4a0986d136357f50147891684b0ccbd7e28a8a59420ca",
+    "cayu-objectives.toml": "949641221628a8c252792420949a9ac02833d790e9b392aa524c9f909ba78256",
     "evals/agent_scorer.py": "d782c1155b0f519c32986cf66a6ed55b7e4199afc7e4f9918f1b11d815054f4c",
     "evals/private/expected-output.json": "28c4fcff723e4dcf2c9eb5ba3969b99ff6b94d54381585ea83508661758fced3",
     "evals/private/held-out.toml": "e15293faf77e167b30371b61d4b498e47fd30742ed571e0f96574e55fcd1a8a1",

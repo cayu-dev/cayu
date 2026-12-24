@@ -40,8 +40,12 @@ def test_generated_starter_accepts_effective_composite_coverage(
     )
     assert proposal["policy_coverage"] == ("approval_required" if approvals else "denied")
     assert proposal["parameter_policy_decision"] is None
-    assert main(["check", "--fail-on", "warning", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["diagnostics"] == []
+    # A new project asks for whole-Agent editing, so a tool the owner makes pause also
+    # needs a mandatory control.
+    expected = ["MANDATORY_CONTROL_UNDECLARED"] if approvals else []
+    assert main(["check", "--fail-on", "warning", "--json"]) == int(approvals)
+    diagnostics = json.loads(capsys.readouterr().out)["diagnostics"]
+    assert [item["code"] for item in diagnostics] == expected
 
 
 def test_inspect_retains_manifest_when_a_capability_drifts(tmp_path, monkeypatch, capsys):
