@@ -37,6 +37,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import (
     HTTPConnection,  # noqa: TC002 - Auth annotations are inspected at runtime.
 )
+from starlette.routing import compile_path
 
 from cayu.connections._asker import remember as remember_asker
 from cayu.server._browser_client import is_browser_client_endpoint
@@ -60,6 +61,7 @@ from cayu.server.oidc import (
 )
 from cayu.server.service import ProductPrincipal
 from cayu.server.static import DashboardStaticFiles
+from cayu.server.web_app import _route_path
 
 if TYPE_CHECKING:
     import httpx
@@ -355,6 +357,17 @@ class ControlPlaneRoles:
             template = endpoint._base_path
         if not isinstance(template, str):
             return False
+        # FastAPI may expose the included router's original template without
+        # its prefix. Accept it only when the actual path inside this mount
+        # matches that exact template under a configured control-plane API.
+        if (
+            not isinstance(endpoint, DashboardStaticFiles)
+            and (check, template) in _READ_AND_DECIDE_ROUTES
+            and isinstance(scope.get("path"), str)
+        ):
+            local = self._api_relative(_route_path(scope))
+            if local is not None and compile_path(template)[0].fullmatch(local):
+                return True
         relative = self._api_relative(template)
         if relative is None:
             if isinstance(endpoint, DashboardStaticFiles):

@@ -21,6 +21,7 @@ from fastapi import Depends, FastAPI, HTTPException, WebSocket
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from jwt.algorithms import ECAlgorithm
+from starlette.requests import HTTPConnection  # noqa: TC002 - FastAPI resolves this at runtime.
 
 from cayu._operator_credentials import OPERATOR_PASSWORD_VARIABLE, OPERATOR_USERNAME_VARIABLE
 from cayu.applications import CayuApp
@@ -930,6 +931,88 @@ def test_duplicate_browser_origin_headers_are_refused(client, signing_key, heade
         headers=[(HEADER, _token(signing_key)), (header, value), (header, value)],
     )
     assert response.status_code == 403
+
+
+@pytest.mark.parametrize("prefix", ["/api", ""])
+@pytest.mark.parametrize("role", ["member", "developer", "admin"])
+def test_inbox_roles_with_either_matched_template(jwks, signing_key, monkeypatch, prefix, role):
+    from starlette.routing import Route
+    from tests.server.test_server_inbox import _app, _pause, _wait_for_status
+
+    from cayu.server._inbox_routes import _session_item_id, _SessionLocator
+
+    original = ProxyIdentityAuth.__call__
+    seen = set()
+
+    async def with_template(self, request: HTTPConnection):
+        # Simulate both framework representations at the real auth boundary.
+        route = request.scope["route"]
+        template = prefix + route.path.removeprefix("/api")
+        request.scope["route"] = Route(template, route.endpoint, methods=route.methods)
+        seen.add(template)
+        return await original(self, request)
+
+    monkeypatch.setattr(ProxyIdentityAuth, "__call__", with_template)
+    app = _app()
+    headers = _as(_token(signing_key, role=role))
+    with TestClient(create_server(app, config=ServerConfig.protected(_auth(jwks)))) as client:
+        for decision in ("approve", "deny", "answer"):
+            _pause(client, app, decision, "asker" if decision == "answer" else "approver")
+            listing = client.get("/api/inbox", headers=headers)
+            assert listing.status_code == 200
+            [item] = listing.json()["items"]
+            path = f"/api/inbox/{item['id']}/settle"
+            if decision == "approve" and role == "member":
+                override = client.post(
+                    path, headers=headers, json={"decision": "approve", "arguments": {}}
+                )
+                assert override.status_code == 403
+            body = {"decision": decision}
+            if decision == "answer":
+                body["answer"] = "test"
+            response = client.post(path, headers=headers, json=body)
+            assert response.status_code == 200, response.text
+            _wait_for_status(client, app, decision)
+        for action in ("dismiss", "recover"):
+            item_id = _session_item_id(_SessionLocator("recovery", "missing", 1, "attention"))
+            response = client.post(
+                f"/api/inbox/{item_id}/settle",
+                headers=headers,
+                json={"decision": action, "reason": "Run ended."},
+            )
+            assert response.status_code == (403 if role == "member" else 404)
+        assert prefix + "/inbox/{item_id}/settle" in seen
+
+
+@pytest.mark.parametrize(
+    ("path", "permitted"),
+    [
+        ("/outer/agent/api/inbox/item/settle", True),
+        ("/outer/agent/api/other/item/settle", False),
+        ("/outer/agent/api/private/inbox/item/settle", False),
+        ("/outer/agent/api-v2/inbox/item/settle", False),
+        ("/outer/inbox/item/settle", False),
+    ],
+)
+def test_relative_template_requires_the_configured_api_under_a_mount(path, permitted):
+    from starlette.requests import Request
+    from starlette.routing import Route
+
+    roles = ControlPlaneRoles()
+    roles.add_api_path("/agent/api")
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "root_path": "/outer",
+            "path": path,
+            "route": Route("/inbox/{item_id}/settle", lambda _: None, methods=["POST"]),
+        }
+    )
+    assert (
+        roles.permits(request, AuthContext(subject="person", claims={"role": "member"}))
+        is permitted
+    )
 
 
 def test_shared_role_rule_matches_the_longest_api_prefix() -> None:

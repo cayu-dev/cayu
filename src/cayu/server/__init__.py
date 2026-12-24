@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext, suppress
@@ -373,6 +374,7 @@ def create_server(
         else None
     )
     dashboard_auth = auth_dependency_for(resolved_config.dashboard.access or resolved_config.access)
+    _warn_unsupported_fastapi()
     _bind_control_plane_roles(resolved_config.api.path, api_auth, dashboard_auth)
     lifecycle = resolved_config.lifecycle
     resolved_fastapi_options = _validate_fastapi_options(FastAPI, fastapi_options)
@@ -932,6 +934,7 @@ def mount_cayu(
     server.state.cayu_project_control_plane_summary = (
         None if resolved_project_context is None else resolved_project_context.safe_summary()
     )
+    _warn_unsupported_fastapi()
     _bind_control_plane_roles(api_path, auth)
     server.include_router(router)
     server.include_router(client_router)
@@ -948,6 +951,20 @@ def mount_cayu(
             name=name,
         )
     claim_cayu_routes(server, before=host_routes)
+
+
+def _warn_unsupported_fastapi() -> None:
+    from fastapi import __version__
+
+    # Keep the bounds aligned with the server extra. A host can supply its
+    # own FastAPI without installing the extra or a version parsing library.
+    release = re.fullmatch(r"0\.(\d+)(?:\.\d+)*(?:\.post\d+)?(?:\+[\w.-]+)?", __version__)
+    if release is None or not 115 <= int(release[1]) < 137:
+        logger.warning(
+            "FastAPI version %s is outside the supported range. "
+            "Install 'cayu[server]' to use fastapi>=0.115,<0.137.",
+            __version__,
+        )
 
 
 def _bind_control_plane_roles(api_path: str, *dependencies: Any) -> None:

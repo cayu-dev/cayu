@@ -608,6 +608,33 @@ def test_create_server_accepts_only_a_resolved_server_config() -> None:
         create_server(CayuApp(), config={"access": {"kind": "open"}})
 
 
+@pytest.mark.parametrize("mounted", [False, True])
+@pytest.mark.parametrize(
+    ("version", "warn"),
+    [
+        ("0.114.9", True),
+        ("0.115.0", False),
+        ("0.136.3", False),
+        ("0.137.0", True),
+        ("0.139.2", True),
+    ],
+)
+def test_server_warns_outside_supported_fastapi_range(monkeypatch, caplog, version, warn, mounted):
+    import fastapi
+
+    monkeypatch.setattr(fastapi, "__version__", version)
+    if mounted:
+        mount_cayu(fastapi.FastAPI(), CayuApp(), access=OpenAccess(), dashboard=False)
+    else:
+        create_server(CayuApp(), config=ServerConfig.protected(_auth))
+    warnings = [record.message for record in caplog.records if "FastAPI version" in record.message]
+    if warn:
+        assert len(warnings) == 1
+        assert version in warnings[0] and "fastapi>=0.115,<0.137" in warnings[0]
+    else:
+        assert not warnings
+
+
 def test_create_server_rejects_removed_or_unknown_fastapi_options() -> None:
     config = ServerConfig(access=OpenAccess())
 
