@@ -3530,11 +3530,22 @@ read; it refuses a path that already exists. Cloud receives only the key's SHA-2
 neither the key nor the digest is printed. `--purpose` gives the key the narrowest scopes for
 its use: `verifier` (read and report, for Compass and evaluation runners), `ci` (read and
 deploy candidates), `release` (also promote, roll back and operate the service) or `developer`
-(a developer's whole access). `--scope read|report|deploy|operate|developer`, repeatable, names
+(a developer's whole access). `--scope read|report|deploy|operate|sandboxes|developer`, repeatable, names
 the scopes instead. If Cloud answers that it refused the key, the file is removed. If the
 answer is lost, unreadable or a server error, Cloud may have kept the key, so the file stays:
 run the same command with `--retry`, which sends the key in `--key-file` again and gets the key
 Cloud kept (or keeps it now), or check with `cayu cloud api-keys list`.
+
+No purpose includes `sandboxes`, which lets a key run an Agent's child sandboxes as the Agent does:
+create and destroy them, run commands in them and copy files. Name it with `read`, which waiting
+for a sandbox to be ready needs:
+
+```console
+cayu cloud api-keys create --name sandbox-check --scope read --scope sandboxes --key-file <file>
+```
+
+The CLI sends the scopes as you name them. Cloud refuses one it doesn't know with
+`api_key_invalid`, whose message names the scopes it has, and creates no key.
 
 `--expires-at` sets when the key stops working: a date, such as `2027-01-31`, means through that
 day UTC, and a date-time needs its offset, such as `2027-01-31T18:00:00Z`. It must be in the

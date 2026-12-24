@@ -28,9 +28,8 @@ from cayu.cli._cloud_settings import _cell, _table
 if TYPE_CHECKING:
     from cayu.cli._cloud_api import CloudApiClient
 
-#: The purposes and scopes Cayu Cloud accepts; Cloud maps each purpose to its scopes.
+#: The purposes Cayu Cloud accepts; Cloud maps each purpose to its scopes.
 PURPOSES = ("verifier", "ci", "release", "developer")
-SCOPES = ("read", "report", "deploy", "operate", "developer")
 _PATH = "/v1/organization/api-keys"
 #: How every Organization API key begins; a login's token never does.
 API_KEY_PREFIX = "cayu_"
@@ -88,8 +87,16 @@ def add_api_keys_parser(commands: argparse._SubParsersAction[argparse.ArgumentPa
     use.add_argument(
         "--scope",
         action="append",
-        choices=SCOPES,
-        help="A scope to give the key instead of a purpose; repeat for more.",
+        # Sent as given: Cloud knows its scopes, and its refusal of another one names them.
+        metavar="SCOPE",
+        help=(
+            "A scope to give the key instead of a purpose; repeat for more. read: read Agents, "
+            "their events and logs. report: record what a verifier found. deploy: deploy "
+            "Releases and stage candidates. operate: promote, roll back and change the live "
+            "service. sandboxes: run an Agent's child sandboxes as the Agent does (name it with "
+            "read, which waiting for a sandbox needs). developer: all of a developer's access, "
+            "named alone. Cloud refuses a scope it doesn't know and names the ones it does."
+        ),
     )
     create.add_argument(
         "--key-file",

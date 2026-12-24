@@ -251,6 +251,41 @@ def test_a_refused_retry_keeps_the_key_file_and_a_bad_one_is_refused(
     assert len(fake.requests) == 1
 
 
+def test_create_sends_the_sandboxes_scope(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    fake = cloud({("POST", _KEYS): httpx.Response(201, json=_key(scopes=["read", "sandboxes"]))})
+    key_file = ["--key-file", str(tmp_path / "key")]
+
+    code, output = _run(
+        ["create", "--name", "check", "--scope", "sandboxes", "--scope", "read", *key_file],
+        capsys,
+    )
+
+    assert code == 0
+    assert json.loads(fake.requests[0].content)["scopes"] == ["read", "sandboxes"]
+    assert output["result"]["scopes"] == ["read", "sandboxes"]
+
+
+def test_create_shows_clouds_refusal_of_a_scope_it_does_not_know(
+    cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    message = "Unknown API key scope raed; choose from deploy, read."
+    refusal = {"detail": {"code": "api_key_invalid", "message": message}}
+    fake = cloud({("POST", _KEYS): httpx.Response(422, json=refusal)})
+    key_file = tmp_path / "key"
+
+    code, output = _run(
+        ["create", "--name", "check", "--scope", "raed", "--key-file", str(key_file)], capsys
+    )
+
+    assert code != 0
+    assert json.loads(fake.requests[0].content)["scopes"] == ["raed"]
+    assert message in output["error"]["message"]
+    # Cloud created no key, so its file goes.
+    assert not key_file.exists()
+
+
 def test_create_needs_a_purpose_or_scopes_not_both(
     cloud, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
