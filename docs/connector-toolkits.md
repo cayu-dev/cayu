@@ -105,7 +105,8 @@ loop and works at import or in a factory a command builds inside its own loop. E
    bind command; an Agent Cloud doesn't know answers `agent_not_found`, and a name several
    Agents answer to `agent_ambiguous`. Each read refreshes
    a copy in your cache directory, never in the project. When Cloud is unreachable, times out or
-   answers 5xx or 429, or the saved login can't be refreshed or the API key file read, the tools
+   answers 5xx or 429, also as it is asked about the Organization `CAYU_CLOUD_ORGANIZATION`
+   names, or the saved login can't be refreshed or the API key file read, the tools
    come from the saved snapshot, else the cached copy, with a warning naming it, and still run
    through Cloud once it answers and you are signed in again.
 4. Offline, with no credential: the saved snapshot (`cayu cloud connectors tools TOOLSET --save`

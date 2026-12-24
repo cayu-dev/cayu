@@ -160,20 +160,32 @@ def _example_lines(text: str) -> list[str]:
     ]
 
 
+# What changes a Cloud Agent among the commands outside `cayu cloud`, whose reads take it too.
+_OUTSIDE_CHANGE = re.compile(
+    r"cayu (session (start|send)|inbox (approve|deny|answer)|grants revoke) "
+)
+
+
 def test_every_example_change_that_can_name_its_organization_does() -> None:
     # The `cayu cloud` commands that change something are the ones that take
     # `--organization`; the skill tells the agent to pass it on each of them.
     examples = _example_lines(_skill_text())
-    changes = [line for line in examples if "--organization" in _check(line)._option_string_actions]
+    changes = [
+        line
+        for line in examples
+        if "--organization" in _check(line)._option_string_actions
+        and (line.startswith("cayu cloud ") or _OUTSIDE_CHANGE.match(line))
+    ]
 
+    assert any(line.startswith("cayu session send") for line in changes)
     assert any(line.startswith("cayu cloud --context PATH rollback") for line in changes)
     for line in changes:
         assert "--organization ORG_ID" in line, line
 
 
-def test_commands_without_an_organization_option_are_not_told_to_take_one() -> None:
+def test_commands_for_a_cloud_agent_take_an_organization() -> None:
     for command in ("cayu inbox approve ITEM_ID", "cayu session close SESSION_ID"):
-        assert "--organization" not in _check(command)._option_string_actions
+        assert "--organization" in _check(command)._option_string_actions
     assert "It also works on reads" not in _skill_text()
 
 
@@ -191,7 +203,7 @@ def test_every_command_the_skill_names_exists_in_the_cli() -> None:
     [
         "cayu cloud deploy . --context PATH",
         "cayu cloud deployment rewind DEPLOYMENT_ID",
-        "cayu inbox approve ITEM_ID --organization ORG_ID",
+        "cayu inbox approve ITEM_ID --org ORG_ID",
     ],
 )
 def test_the_command_check_catches_a_wrong_command(command: str) -> None:

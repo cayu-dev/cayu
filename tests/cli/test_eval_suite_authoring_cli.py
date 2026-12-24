@@ -229,14 +229,14 @@ def test_a_printed_save_keeps_the_organization_the_check_acted_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     on_cloud = _on_cloud(tmp_path, monkeypatch)
-    monkeypatch.setenv("CAYU_CLOUD_ORGANIZATION", "org_test")
+    on_cloud = (*on_cloud, "--organization", "org_test")
     path = tmp_path / "suite.json"
     with _authoring_server(tmp_path, monkeypatch, answers=0):
         drafted = _ok(capsys, "suites", "draft", "--new", "refunds", "--file", str(path), *on_cloud)
         checked = _ok(capsys, "suites", "check", "--file", str(path), *on_cloud)
 
     for command in (drafted["commands"]["check"], checked["commands"]["save"]):
-        assert command.startswith("CAYU_CLOUD_ORGANIZATION=org_test cayu eval suites check ")
+        assert _command(command)[-4:] == on_cloud
 
 
 def test_a_saved_suite_is_edited_from_its_draft_and_run_on_a_cloud_agent(

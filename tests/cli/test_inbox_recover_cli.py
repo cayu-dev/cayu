@@ -214,11 +214,14 @@ def _cloud(monkeypatch, settle, states):
     return sent
 
 
-def _chosen(monkeypatch, prefix: str) -> None:
-    """Choose the Organization that ``prefix`` names, as a shell that sets the variable does."""
+def _chosen(monkeypatch, organization: str) -> str:
+    """Choose ``organization`` by the variable; the options that name the inbox again."""
 
-    if prefix:
-        monkeypatch.setenv(*prefix.strip().split("="))
+    where = "--application 'Month-end close' --context 'my ctx.json'"
+    if not organization:
+        return where
+    monkeypatch.setenv("CAYU_CLOUD_ORGANIZATION", organization)
+    return f"{where} --organization {organization}"
 
 
 _RECOVER = ["inbox", "recover", "inbox_r", "--application", "bugs", "--reason", "Checked."]
@@ -330,9 +333,9 @@ def test_a_superseded_item_stops_the_read_back_and_names_its_replacement(
     assert "it waits again as inbox_r2." in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("prefix", ["", "CAYU_CLOUD_ORGANIZATION=org_demo "])
+@pytest.mark.parametrize("organization", ["", "org_demo"])
 def test_an_unconfirmed_recovery_points_back_to_the_same_cloud_inbox(
-    monkeypatch, capsys, prefix: str
+    monkeypatch, capsys, organization: str
 ) -> None:
     import itertools
 
@@ -344,20 +347,21 @@ def test_an_unconfirmed_recovery_points_back_to_the_same_cloud_inbox(
         (502, unknown),
         itertools.chain([_PENDING], itertools.repeat(httpx.Response(503))),
     )
-    _chosen(monkeypatch, prefix)
+    where = _chosen(monkeypatch, organization)
     monkeypatch.setattr(inbox_client, "_RECOVER_WAIT_SECONDS", 0.05)
-    where = "--application 'Month-end close' --context 'my ctx.json'"
     recover = ["inbox", "recover", "inbox_r", "--reason", "Checked."]
     assert main([*recover, "--application", "Month-end close", "--context", "my ctx.json"]) == 1
     error = capsys.readouterr().err
     assert "isn't settled" not in error
     assert "Couldn't confirm whether the item settled." in error
-    assert f"`{prefix}cayu inbox show inbox_r {where}`" in error
-    assert f"`{prefix}cayu inbox list --session SESSION_ID {where}`" in error
+    assert f"`cayu inbox show inbox_r {where}`" in error
+    assert f"`cayu inbox list --session SESSION_ID {where}`" in error
 
 
-@pytest.mark.parametrize("prefix", ["", "CAYU_CLOUD_ORGANIZATION=org_demo "])
-def test_recovery_hints_keep_the_quoted_inbox_options(monkeypatch, capsys, prefix: str) -> None:
+@pytest.mark.parametrize("organization", ["", "org_demo"])
+def test_recovery_hints_keep_the_quoted_inbox_options(
+    monkeypatch, capsys, organization: str
+) -> None:
     structured = {
         **_PENDING,
         "item": {
@@ -370,13 +374,12 @@ def test_recovery_hints_keep_the_quoted_inbox_options(monkeypatch, capsys, prefi
         },
     }
     _cloud(monkeypatch, (500, {}), [structured])
-    _chosen(monkeypatch, prefix)
-    where = "--application 'Month-end close' --context 'my ctx.json'"
+    where = _chosen(monkeypatch, organization)
     show = ["inbox", "show", "inbox_r", "--application", "Month-end close"]
     assert main([*show, "--context", "my ctx.json"]) == 0
     assert (
         "The tool's reconciler checks the effect you name with --structured JSON naming the "
-        f"effect (charge_id): `{prefix}cayu inbox recover inbox_r --reason TEXT --structured JSON "
+        f"effect (charge_id): `cayu inbox recover inbox_r --reason TEXT --structured JSON "
         f"{where}`."
     ) in " ".join(capsys.readouterr().out.split())
 

@@ -9,6 +9,7 @@ import json
 import logging
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -936,6 +937,71 @@ def test_an_unusable_sign_in_without_a_saved_catalog_fails(cloud, unusable_key: 
     cloud({})
 
     with pytest.raises(CloudApiError):
+        tools("sample")
+
+
+@pytest.mark.parametrize("named", [None, "org_demo"])
+def test_the_member_client_acts_where_the_organization_variable_says(
+    monkeypatch: pytest.MonkeyPatch, named: str | None
+) -> None:
+    if named is None:
+        monkeypatch.delenv("CAYU_CLOUD_ORGANIZATION", raising=False)
+    else:
+        monkeypatch.setenv("CAYU_CLOUD_ORGANIZATION", named)
+    client = CloudApiClient(api_url=MEMBER_URL, api_key="login-token")
+    asked: list[str | None] = []
+
+    def signed_in(*_: Any, organization: str | None = None, **__: Any) -> CloudApiClient:
+        asked.append(organization)
+        return client
+
+    acting = SimpleNamespace(id=named)
+    monkeypatch.setattr(cloud_cli, "_cloud_client", signed_in)
+    monkeypatch.setattr(cloud_cli, "_acting_organization", lambda _client: acting)
+
+    assert _REAL_MEMBER_CLIENT(timeout_seconds=1) is client
+    assert asked == [named]
+
+
+@pytest.mark.parametrize("status", [None, 429, 503])
+def test_a_cloud_out_of_reach_at_sign_in_serves_the_saved_catalog(
+    cloud, monkeypatch: pytest.MonkeyPatch, status: int | None
+) -> None:
+    category = "api_unavailable" if status is None else "api_request_rejected"
+
+    def out_of_reach(**_: Any) -> CloudApiClient:
+        raise CloudApiError(category, "Cayu Cloud didn't answer.", status_code=status)
+
+    monkeypatch.setattr(cloud_cli, "member_client", out_of_reach)
+    Path("cayu-cloud.toml").write_text('application = "sample-agent"\n')
+    snapshot = Path(".cayu/connector-tools/sample.json")
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text(json.dumps(catalog()))
+    cloud({})
+
+    listing = _by_name(tools("sample"))["sample_list_items"]
+
+    # The sign-in is usable, so a run while Cloud stays out of reach doesn't ask for another.
+    error = _run(listing).structured["error"]  # type: ignore[index]
+    assert error == "connection_failed"
+
+
+@pytest.mark.parametrize(
+    ("category", "status"), [("api_request_rejected", 403), ("organization_mismatch", None)]
+)
+def test_an_organization_cloud_refuses_is_not_covered_by_the_saved_catalog(
+    cloud, monkeypatch: pytest.MonkeyPatch, category: str, status: int | None
+) -> None:
+    def refused(**_: Any) -> CloudApiClient:
+        raise CloudApiError(category, "Not there.", status_code=status)
+
+    monkeypatch.setattr(cloud_cli, "member_client", refused)
+    snapshot = Path(".cayu/connector-tools/sample.json")
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text(json.dumps(catalog()))
+    cloud({})
+
+    with pytest.raises(CloudApiError, match="Not there"):
         tools("sample")
 
 

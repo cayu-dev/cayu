@@ -1600,10 +1600,16 @@ refused (`invalid_input`) rather than ignored. Commands about the login itself (
 `organizations tool-guards`
 act in an Organization like any other command and take them. An Organization
 API key can't act in another Organization: naming another one is refused with
-`organization_mismatch`. The variable applies to the commands outside `cayu cloud`
-that take `--application` too, such as `cayu inbox`, `cayu session` and `cayu task`; they have no
-`--organization` of their own. The follow-up commands they print start with the variable when it
-is set, so a copied one acts in the same Organization.
+`organization_mismatch`. The commands outside `cayu cloud` that take `--application`,
+such as `cayu inbox`, `cayu session`, `cayu task`, `cayu knowledge` and `cayu eval`, take both too:
+
+```console
+cayu session list --application my-agent --organization org_01...
+```
+
+The follow-up commands they print name the Organization you named, by the flag or the variable, so
+a copied one acts there too. `--organization` without `--application` is refused. The connector
+tools of a process on your computer also act where the variable says.
 
 ### Getting access
 

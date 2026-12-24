@@ -745,8 +745,7 @@
   ],
   "cayu.cli.cloud:_cloud_client": [
     "_execute",
-    "cloud_client",
-    "member_client"
+    "cloud_client"
   ],
   "cayu.cli.cloud:_deploy": [
     "_client_command"

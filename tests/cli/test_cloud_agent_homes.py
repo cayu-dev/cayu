@@ -835,6 +835,7 @@ def test_a_database_read_is_not_checked(
     assert "acting in" not in err
 
 
+@pytest.mark.parametrize("by_flag", [True, False])
 @pytest.mark.parametrize(
     "command",
     [
@@ -848,10 +849,14 @@ def test_a_key_of_another_organization_is_refused_outside_cayu_cloud_too(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     command: list[str],
+    by_flag: bool,
 ) -> None:
     del config
     cloud = _use(monkeypatch, _Cloud("org_demo", authentication="api_key"))
-    monkeypatch.setenv("CAYU_CLOUD_ORGANIZATION", "org_acme")
+    if by_flag:
+        command = [*command, "--organization", "org_acme"]
+    else:
+        monkeypatch.setenv("CAYU_CLOUD_ORGANIZATION", "org_acme")
 
     assert main(command) == 1
 

@@ -305,6 +305,8 @@ def _build_parser(commands: Iterable[str] | None = None) -> argparse.ArgumentPar
     that names it would find no options, so pass every command a line can name.
     """
 
+    from cayu.cli._agent_commands import add_organization_options
+
     loaded = set(_COMMANDS) if commands is None else set(commands) & set(_COMMANDS)
     parser = argparse.ArgumentParser(
         prog="cayu",
@@ -332,6 +334,9 @@ def _build_parser(commands: Iterable[str] | None = None) -> argparse.ArgumentPar
         add_parser, runner = _load_command(name)
         add_parser(subparsers)
         subparsers.choices[name].set_defaults(_runner=runner)
+        if name != "cloud":
+            # `cayu cloud` has its own, for the commands that name no Agent too.
+            add_organization_options(subparsers.choices[name])
 
     return parser
 
@@ -387,7 +392,12 @@ def _run_command(arguments: list[str]) -> int:
     note_output_kind(parsed_output_kind(args))
     runner = getattr(args, "_runner", None)
     if runner is not None:
-        return runner(args)
+        from cayu.cli._agent_commands import acting_as_named, names_organization_alone
+
+        if names_organization_alone(args):
+            parser.error("--organization applies only with --application")
+        with acting_as_named(args):
+            return runner(args)
 
     parser.print_help()
     return 0

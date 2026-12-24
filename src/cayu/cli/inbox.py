@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from cayu.cli._agent_commands import organization_prefix
+from cayu.cli._agent_commands import organization_words
 from cayu.cli._cloud_actor import (
     actor_headers,
     add_acting_agent_argument,
@@ -1003,13 +1003,12 @@ def _recovery_hint(args: argparse.Namespace, item: dict[str, Any]) -> str:
     """What recovering a recovery item takes, and the command that does it."""
 
     where = _where(args)
-    prefix = _organization(args)
-    command = f"{prefix}cayu inbox recover {_plain(item.get('id'))} --reason TEXT"
+    command = f"cayu inbox recover {_plain(item.get('id'))} --reason TEXT"
     recovery = item.get("recovery")
     if not isinstance(recovery, dict):
         return (
             "It can't be recovered here: nothing can check what the call did. Dismiss it with "
-            f"`{prefix}cayu inbox dismiss {_plain(item.get('id'))} --reason TEXT{where}`."
+            f"`cayu inbox dismiss {_plain(item.get('id'))} --reason TEXT{where}`."
         )
     answer = " --answer TEXT" if recovery.get("answer_required") is True else ""
     if recovery.get("evidence") == "outcome":
@@ -1167,8 +1166,7 @@ def _check_recovery(args: argparse.Namespace, item: dict[str, Any], state: dict[
             "reconciler here, or its session can't continue"
             + ("" if args.application is None else ", or the Agent's Cayu can't recover yet")
             + ". Dismiss it with "
-            f"`{_organization(args)}cayu inbox dismiss {_plain(item.get('id'))} --reason "
-            f"TEXT{_where(args)}`, or "
+            f"`cayu inbox dismiss {_plain(item.get('id'))} --reason TEXT{_where(args)}`, or "
             "register a reconciler for later calls.",
             item=state,
         )
@@ -1195,12 +1193,6 @@ def _check_recovery(args: argparse.Namespace, item: dict[str, Any], state: dict[
         )
 
 
-def _organization(args: argparse.Namespace) -> str:
-    """What a command for this inbox starts with to act in the Organization this one did."""
-
-    return "" if args.application is None else organization_prefix()
-
-
 def _where(args: argparse.Namespace) -> str:
     """The options that select this inbox again, quoted for a shell."""
 
@@ -1209,9 +1201,12 @@ def _where(args: argparse.Namespace) -> str:
         if args.application is not None
         else (("--target", args.target), ("--reviewer", args.reviewer))
     )
-    return "".join(
+    where = "".join(
         f" {flag} {shlex.quote(_plain(value))}" for flag, value in options if value is not None
     )
+    if args.application is None:
+        return where
+    return where + "".join(f" {shlex.quote(word)}" for word in organization_words())
 
 
 async def _decision_reference(

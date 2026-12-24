@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from tests.server.test_server_inbox import _app, _respond
 
 from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest, SessionStatus
 from cayu.cli import main
+from cayu.cli._cloud_agent_api import CayuApi, CayuApiError
 from cayu.evals import ScriptedModelProvider
 from cayu.server import ServerConfig, create_server
 from cayu.server.auth import BasicAuth
@@ -114,6 +116,22 @@ def test_close_on_a_cloud_agent_fails_the_waiting_session(cloud_agent, capsys) -
     refused = json.loads(capsys.readouterr().out)
     assert refused["error"]["code"] == "SESSION_CLOSE_FAILED"
     assert "not found" in refused["error"]["message"].lower()
+
+
+def test_a_close_with_no_answer_points_back_to_the_same_agent(
+    cloud_agent, monkeypatch, capsys
+) -> None:
+    def lost(*_args, **_kwargs):
+        raise CayuApiError("outcome_unknown", "The server did not confirm the mutation.")
+
+    monkeypatch.setattr(CayuApi, "mutate", lost)
+    named = ["--application", "bug-hunter-agent", "--context", "my ctx.json"]
+    named += ["--organization", "org_named"]
+
+    assert main(["session", "close", "waiting", *named, "--reason", "Stranded.", "--json"]) == 1
+
+    message = json.loads(capsys.readouterr().out)["error"]["message"]
+    assert f"`{shlex.join(['cayu', 'session', 'show', 'waiting', *named])}`" in message
 
 
 def test_close_in_the_project_application_records_the_local_user(

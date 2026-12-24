@@ -64,8 +64,9 @@ cayu cloud --context PATH deploy . --organization ORG_ID
 
 - A plain `cayu cloud login` to the default Cloud leaves no context file, so there step 3
   doesn't apply: rely on step 1 and `--organization`.
-- `cayu inbox`, `cayu session` and `cayu task` take no `--organization`. Pin them with
-  `--context` when there is one, and repeat step 1 right before a change.
+- The commands outside `cayu cloud` that take `--application`, such as `cayu inbox`,
+  `cayu session` and `cayu task`, take `--organization ORG_ID` after the command. Pass it on
+  their changes too.
 - Take the context path and the Organization from the person, or from `context show` and
   `whoami` once the person has confirmed that is where they mean. Don't make a context file
   yourself.
@@ -168,8 +169,8 @@ cayu session show SESSION_ID --application support-bot --context PATH
 cayu session transcript SESSION_ID --application support-bot --context PATH
 cayu task list --application support-bot --context PATH
 cayu task show TASK_ID --application support-bot --context PATH
-cayu session start --application support-bot --context PATH --agent assistant --message "TEXT"
-cayu session send SESSION_ID --application support-bot --context PATH --message "TEXT"
+cayu session start --application support-bot --context PATH --organization ORG_ID --agent assistant --message "TEXT"
+cayu session send SESSION_ID --application support-bot --context PATH --organization ORG_ID --message "TEXT"
 ```
 
 These read the Agent's own Cayu API with your login and wake a sleeping Agent first
@@ -187,12 +188,12 @@ like any other change.
 ```console
 cayu inbox list --application support-bot --context PATH
 cayu inbox show ITEM_ID --application support-bot --context PATH
-cayu inbox approve ITEM_ID --application support-bot --context PATH --reason "..."
-cayu inbox deny ITEM_ID --application support-bot --context PATH --reason "..."
-cayu inbox answer ITEM_ID "TEXT" --application support-bot --context PATH
-cayu inbox approve ITEM_ID --remember --application support-bot --context PATH
+cayu inbox approve ITEM_ID --application support-bot --context PATH --organization ORG_ID --reason "..."
+cayu inbox deny ITEM_ID --application support-bot --context PATH --organization ORG_ID --reason "..."
+cayu inbox answer ITEM_ID "TEXT" --application support-bot --context PATH --organization ORG_ID
+cayu inbox approve ITEM_ID --remember --application support-bot --context PATH --organization ORG_ID
 cayu grants list --application support-bot --context PATH
-cayu grants revoke GRANT_ID --application support-bot --context PATH --reason "..."
+cayu grants revoke GRANT_ID --application support-bot --context PATH --organization ORG_ID --reason "..."
 ```
 
 The inbox holds what the Agent waits on a person for: tool approvals, questions, recovery

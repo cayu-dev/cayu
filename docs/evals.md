@@ -5514,7 +5514,7 @@ They reach the project's running server, `cayu serve`'s `http://127.0.0.1:8000`,
 Authorization header in `CAYU_API_AUTHORIZATION`, or name another variable with
 `--authorization-env`; HTTPS is required outside loopback. With `--application NAME` they
 reach a Cayu Cloud Agent instead, signed in as `cayu cloud` is (`--context` selects its
-context). Each prints a JSON envelope: `{"ok": true, "operation": ..., "result": ...}`, whose
+context, and `--organization` the Organization to act in). Each prints a JSON envelope: `{"ok": true, "operation": ..., "result": ...}`, whose
 result names the server (`server_url`) or the Agent (`application_id`), or `{"ok": false,
 "error": {"category": ..., "message": ...}}` with exit code `2`. `--table` prints text.
 

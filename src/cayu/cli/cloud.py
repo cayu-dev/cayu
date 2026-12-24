@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Never
 from urllib.parse import quote, urlsplit
 
+from cayu.cli._agent_commands import named_organization
 from cayu.cli._cloud_activity import activity_command, add_activity_parser
 from cayu.cli._cloud_activity_reader import READER_CHANGES
 from cayu.cli._cloud_agent_call import add_agent_parser, agent_address, agent_command
@@ -6735,7 +6736,10 @@ def _service(
                 for warning in (
                     _quarantine_warning(result, arguments, application_id),
                     fenced_tasks_warning(
-                        result, application_id, organization=arguments._cloud_organization
+                        result,
+                        application_id,
+                        organization=arguments._cloud_organization,
+                        context=arguments.context,
                     ),
                 )
                 if warning is not None
@@ -7256,13 +7260,14 @@ def cloud_client(*, context: Path | None = None, timeout_seconds: float = 30.0) 
 
     ``context`` stands for `cayu cloud --context`; without it the client uses
     ``CAYU_CLOUD_API_KEY``, ``CAYU_CLOUD_CONTEXT``, the selected context or the saved login.
-    It acts in the Organization ``CAYU_CLOUD_ORGANIZATION`` names, when set, as `cayu cloud` does.
+    It acts in the Organization the running command's ``--organization`` names, else
+    ``CAYU_CLOUD_ORGANIZATION``, as `cayu cloud` does.
     """
 
     arguments = argparse.Namespace(
         api_key_file=None,
         context=context,
-        intended_organization=None,
+        intended_organization=named_organization(),
         timeout_seconds=timeout_seconds,
     )
     organization = _chosen_organization(arguments)
@@ -8738,14 +8743,12 @@ def _signed_in_as(sign_in: _SignIn, *, organization: str | None) -> SignedIn:
 
 def member_client(*, timeout_seconds: float) -> CloudApiClient | None:
     """The client a `cayu cloud` command given no options acts with: `CAYU_CLOUD_API_KEY`, the
-    selected context or the saved login; None when none of them signs in. A local process's
-    connector tools read their catalog and run with it (`cayu.connections.tools`)."""
+    selected context or the saved login, in the Organization `CAYU_CLOUD_ORGANIZATION` names; None
+    when none of them signs in. A local process's connector tools read their catalog and run with
+    it (`cayu.connections.tools`)."""
 
-    arguments = argparse.Namespace(context=None, api_key_file=None, timeout_seconds=timeout_seconds)
-    context_path = _selected_context_path(None)
-    context = _read_context(context_path) if context_path is not None else {}
     try:
-        return _cloud_client(arguments, context=context, context_path=context_path)
+        return cloud_client(timeout_seconds=timeout_seconds)
     except CloudAuthError as exc:
         if exc.category == "login_required":
             return None

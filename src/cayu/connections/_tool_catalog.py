@@ -37,7 +37,7 @@ from cayu.connections.client import (
 from cayu.connectors import _common
 
 if TYPE_CHECKING:
-    from cayu.cli._cloud_api import CloudApiClient
+    from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 
 #: The wire contract this Runtime reads and calls.
 CONNECTOR_TOOLS_API = "cayu.connector-tools/v1"
@@ -243,9 +243,14 @@ def _loaded(toolset: str, environ: Mapping[str, str]) -> Loaded:
     try:
         member = _Member.signed_in()
     except (CloudAuthError, CloudApiError) as unusable:
-        # A saved login that can't be refreshed, or an API key that can't be read: the saved
+        # A saved login that can't be refreshed, an API key that can't be read, or a Cloud out of
+        # reach as it is asked about the Organization CAYU_CLOUD_ORGANIZATION names: the saved
         # catalog serves, and its tools sign in again when they run.
-        if isinstance(unusable, CloudApiError) and unusable.category != "api_key_unavailable":
+        if (
+            isinstance(unusable, CloudApiError)
+            and unusable.category != "api_key_unavailable"
+            and not _out_of_reach(unusable)
+        ):
             raise
         offline = _offline(toolset)
         if offline is None or offline.catalog is None:
@@ -336,6 +341,12 @@ class _Member:
             try:
                 signed_in = _Member.signed_in()
             except (CloudAuthError, CloudApiError) as exc:
+                if isinstance(exc, CloudApiError) and _out_of_reach(exc):
+                    # Signing in again wouldn't help: the sign-in is usable, Cloud isn't.
+                    raise RunTargetUnavailable(
+                        "connection_failed",
+                        f"Cayu Cloud couldn't check this sign-in just now: {exc}",
+                    ) from exc
                 raise CredentialUnavailable(str(exc)) from exc
             if signed_in is None:
                 raise CredentialUnavailable("Nothing signs in to Cayu Cloud here.")
@@ -454,7 +465,20 @@ def _fetched(url: str, origin: Origin, *, patient: bool) -> Catalog | None:
 
 
 def _transient(error: ConnectionCallError) -> bool:
-    return error.status is None or error.status >= 500 or error.status in _TRANSIENT_STATUSES
+    return error.status is None or _transient_status(error.status)
+
+
+def _transient_status(status: int) -> bool:
+    return status >= 500 or status in _TRANSIENT_STATUSES
+
+
+def _out_of_reach(error: CloudApiError) -> bool:
+    """Whether Cloud gave no answer as it was asked about a sign-in, or one that says to ask
+    again; any other refusal of its own is an answer."""
+
+    if error.status_code is None:
+        return error.category == "api_unavailable"
+    return _transient_status(error.status_code)
 
 
 def _headers(token: str) -> dict[str, str]:

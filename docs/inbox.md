@@ -1102,7 +1102,8 @@ has finished, or after `--wait-seconds` (default an hour), when what is left is
 stopped and can be resumed later.
 
 With `--application NAME`, they read a Cayu Cloud Agent through Cloud's inbox routes
-with your `cayu cloud login` (or `--context`). Cloud carries a decision to the Agent
+with your `cayu cloud login` (or `--context`), in the login's Organization or the one
+`--organization ORG_ID` names. Cloud carries a decision to the Agent
 as you, so it needs Cloud sign-in on the Agent, and the Agent continues on its own.
 `list` shows items asked before the Agent's current Release in their own section
 (`asked_before_release: true` in `--json`): they may well resume, so show and settle
