@@ -746,7 +746,9 @@ def _approval_event_matches_checkpoint(
 
     if checkpoint_pending is None:
         return False
-    if arguments_quarantined != (checkpoint_pending.publish_arguments is False):
+    # A request event leaves its arguments out whether or not the tool lets them be
+    # published later. One that carries them can't belong to a call that withholds them.
+    if checkpoint_pending.publish_arguments is False and not arguments_quarantined:
         return False
 
     def authority_view(
@@ -761,6 +763,7 @@ def _approval_event_matches_checkpoint(
         payload.pop("publish_arguments", None)
         payload.pop("secret_resolution_scope", None)
         payload.pop("run_limit_accounting", None)
+        payload.pop("max_steps_unbounded", None)
         payload.pop("execution_profile_fingerprint", None)
         if omit_arguments:
             payload.pop("arguments", None)
