@@ -1158,6 +1158,14 @@ status. `worker_drains` lists the replaced workers still finishing their tasks
 ([draining](#draining-the-worker-a-deploy-replaces)), each also as a `warnings` line with
 its deadline and the time left.
 
+Where Cayu Cloud serves [agent email](#agent-email), `result.email` has the Agent's address,
+what waits for it and is held (`received`, with what was dropped by reason), and what the
+Organization sent today against its cap (`sending`, null while the Agent can't send). `in_force`
+says whether the Release it runs declares email. Its `message` says the same in words,
+also that mail is off on this Cayu Cloud or that the Agent has no email. Paused sending is a
+`warnings` line too. `email` is null, with a warning, when it couldn't be read just then, and
+absent from an older Cayu Cloud.
+
 By default, `deploy` returns only once the Agent's service runs the new release: `service
 status` reports the release's `deployment_id` and `running`. Promotion comes first and
 selects the release, so `applications list` shows it as current before that: Cloud then
@@ -6397,6 +6405,16 @@ cayu cloud inbox decisions --application my-agent --since 2d --outcome failed --
   Agent's Cayu, that can't recover yet is refused with `recover_unsupported`. Deciding needs a signed-in person, since the Agent records who
   decided: an Organization API key can list and read but not decide (`person_required`).
   Cloud decides only for an Agent on Cayu Cloud sign-in (`agent_sign_in_required` otherwise).
+- **Mail.** Mail held for an Agent and a sender it proposed wait in `list` too, for an admin:
+  `source` `cloud`, `kind` `held_mail` or `mail_sender`, and `mail` with the address that
+  wrote (`from`, `sender_proven`) and why it is held (`reason`), or the one proposed
+  (`address`). The sender's name and the Agent's reason for proposing are in `show`. `show` reads
+  one, a proposed sender also once decided (`status` `settled`). `approve` releases held mail, and `deny` deletes it for good; for a proposed sender
+  they allow or refuse the address. The answer's `kind` says which it was, and `result` is
+  that of the [`email` command](#agent-email) that does the same. `approve` takes that
+  command's `--add-sender` and `--confirm-unproven` for held mail. Cloud records no
+  reason, key or acting agent for these, so `--reason`, `--idempotency-key` and
+  `--acting-agent` are refused, and `decisions` doesn't list them.
 - **Reading back.** `show` is one item's state wherever it was settled: `pending` with the
   item, `settled` with who decided and when, `superseded` or `unavailable`. `decisions` lists
   Cloud's records of the decisions it carried, newest first, and what each Agent answered

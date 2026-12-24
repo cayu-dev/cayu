@@ -1791,7 +1791,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
         ),
         "resume": "Start the paused Agent worker again and let its schedules run.",
         "sleep": "Scale only the Agent web service to zero.",
-        "status": "Show the Agent web, worker, schedule, and endpoint state.",
+        "status": "Show the Agent web, worker, schedule, endpoint and email state.",
         "wake": "Start only the Agent web service.",
     }
     for action, description in service_descriptions.items():
@@ -3306,6 +3306,7 @@ def _client_command(
                 if getattr(arguments, "application", None) is not None
                 else None
             ),
+            recovery_arguments=_cloud_recovery_arguments(arguments),
         )
     if arguments.command == "email":
         return email_command(
@@ -6633,6 +6634,7 @@ def _service(
             _raise_paused_without_service(exc, arguments, application_id)
             raise
         _service_status(result)
+        from cayu.cli._cloud_email_status import email_warnings, with_email_message
         from cayu.cli._cloud_gateway_agent_models import unapproved_model_warnings
         from cayu.cli._cloud_worker_handoff import (
             drain_warnings,
@@ -6641,7 +6643,7 @@ def _service(
         )
 
         result = {
-            **with_last_request_at(result),
+            **with_last_request_at(with_email_message(result)),
             "worker_exits": worker_exits_report(
                 lambda: client.request("GET", f"/v1/applications/{application_id}/worker-exits")
             ),
@@ -6650,6 +6652,7 @@ def _service(
         warnings = [
             *drain_warnings(result),
             *worker_run_warnings(result),
+            *email_warnings(result),
             *(
                 warning
                 for warning in (

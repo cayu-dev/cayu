@@ -13,6 +13,9 @@ Agent as the signed-in person (`POST /v1/applications/{id}/inbox/{item_id}/settl
 waits 15 seconds for the Agent's check; when it stops waiting first it answers
 `decision_outcome_unknown`, and `show` reads whether the check settled the item.
 
+Held mail and a sender an Agent proposed are rows of Cloud's own, which `show`, `approve` and
+`deny` read and decide by the Agent's email routes (`_cloud_email_inbox`).
+
 Deciding needs a person: an Organization API key can list but not decide. Decisions take
 `--idempotency-key` (`_cloud_writes`), and a refused one carries the item's current state when
 the Agent gave it.
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -38,6 +42,12 @@ from cayu.cli._cloud_actor import (
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_compass_probes import _positive_whole_number
+from cayu.cli._cloud_email_inbox import (
+    add_release_arguments,
+    mail_item_command,
+    mail_kind,
+    refuse_release_options,
+)
 from cayu.cli._cloud_service_logs import log_time
 from cayu.cli._cloud_writes import (
     CloudWriteError,
@@ -69,6 +79,17 @@ _RECOVER_HELP = (
     "decision_outcome_unknown; read the item with `show` to see how it settled."
 )
 
+_MAIL_HELP = {
+    "approve": (
+        " Approving held mail releases it to the Agent, and approving a proposed sender lets "
+        "them write to it; Cayu Cloud does both itself, for a signed-in Organization admin."
+    ),
+    "deny": (
+        " Denying held mail deletes it for good, and denying a proposed sender refuses them; "
+        "Cayu Cloud does both itself, for a signed-in Organization admin."
+    ),
+}
+
 
 def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Add `inbox` to `cayu cloud`."""
@@ -96,7 +117,9 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
             "so no Agent is woken. An Agent's row says that it waits and since when; `show` its "
             "`item_id` for what it asks. A row with `fyi` true only informs you and has nothing "
             "to decide. `unlisted` names the Agents whose knowledge proposals or notices Cloud "
-            "doesn't hold whole: --from-agents or --application lists those."
+            "doesn't hold whole: --from-agents or --application lists those. Mail held for an "
+            "admin and senders an Agent proposed are listed here only (kinds held_mail and "
+            "mail_sender); `mail` says who wrote, or who was proposed."
         ),
     )
     where = listing.add_mutually_exclusive_group()
@@ -163,7 +186,8 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         help="One item's state, wherever it was settled.",
         description=(
             "One item's state: pending with the item, settled with who decided and when, "
-            "superseded, or unavailable."
+            "superseded, or unavailable. For held mail, what it says, and for a proposed "
+            "sender, the proposal, also once decided."
         ),
     )
     show.add_argument("item_id")
@@ -185,12 +209,15 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
     ):
         decide = actions.add_parser(
             name,
+            # A shortened --confirm must never stand for --confirm-unproven.
+            allow_abbrev=name != "approve",
             help=what,
             description=(
                 f"{what} Cayu Cloud carries the decision to the Agent as you, and the Agent "
                 "records you as the person who decided. It needs a signed-in person, not an "
                 "API key, and an Agent on Cayu Cloud sign-in."
                 + (_RECOVER_HELP if name == "recover" else "")
+                + _MAIL_HELP.get(name, "")
             ),
         )
         decide.add_argument("item_id")
@@ -216,6 +243,7 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
                     "tool runs with instead."
                 ),
             )
+            add_release_arguments(decide)
         if name == "answer":
             text = decide.add_mutually_exclusive_group(required=True)
             text.add_argument("--answer", help="The answer.")
@@ -271,11 +299,16 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
 
 
 def inbox_command(
-    arguments: argparse.Namespace, *, client: CloudApiClient, application_id: str | None
+    arguments: argparse.Namespace,
+    *,
+    client: CloudApiClient,
+    application_id: str | None,
+    recovery_arguments: Sequence[str],
 ) -> dict[str, Any]:
     """Run one `cayu cloud inbox` command and return its JSON answer.
 
     ``application_id`` is the Agent `--application` names, already resolved, or None.
+    ``recovery_arguments`` make a command it suggests act where this one did.
     """
 
     action = arguments.inbox_command
@@ -299,6 +332,16 @@ def inbox_command(
     if action == "decisions":
         return _answer(action, _decisions(arguments, client, application_id))
     assert application_id is not None
+    kind = mail_kind(arguments.item_id)
+    if kind is not None:
+        return mail_item_command(
+            arguments,
+            client=client,
+            application_id=application_id,
+            kind=kind,
+            recovery_arguments=recovery_arguments,
+        )
+    refuse_release_options(arguments)
     item = f"{_agent(application_id)}/{quote(arguments.item_id, safe='')}"
     if action == "show":
         return _answer(action, client.request("GET", item))
