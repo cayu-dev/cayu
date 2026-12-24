@@ -957,7 +957,7 @@ def add_budget_failure_note(
     authoritative_failure: BaseException,
     *,
     operation: str,
-    accounting_failure: Exception,
+    accounting_failure: BaseException,
 ) -> None:
     note = (
         f"Budget {operation} also failed: {type(accounting_failure).__name__}: {accounting_failure}"
@@ -4956,7 +4956,7 @@ class RunLimitController:
                 raise failure
             result = operation_task.result()
             if (heartbeat_failure := await cancel_and_join(heartbeat_task)) is not None:
-                raise heartbeat_failure
+                return result, heartbeat_failure
             try:
                 await self.renew_reservations(reservations)
             except BudgetReservationLeaseLost as exc:
@@ -5248,6 +5248,13 @@ class RunLimitController:
             agent_name=agent_name,
             environment_name=environment_name,
         )
+
+        if settlement_failure is not None and lease_failure is not None:
+            add_budget_failure_note(
+                settlement_failure,
+                operation="reservation renewal",
+                accounting_failure=lease_failure,
+            )
 
         if settlement_cancellation is not None:
             propagated_cancellation = (

@@ -2706,6 +2706,12 @@ class SessionCompaction:
                             settlement_failure,
                             operation="Completed compaction provider dispatch settlement",
                         )
+                    if lease_failure is not None:
+                        add_budget_failure_note(
+                            settlement_failure,
+                            operation="reservation renewal",
+                            accounting_failure=lease_failure,
+                        )
                     if settlement_cancellation is not None:
                         settlement_cancellation.__dict__["completed_metadata"] = copy_json_value(
                             dispatch_result[1],
