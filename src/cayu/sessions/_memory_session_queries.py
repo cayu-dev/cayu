@@ -65,6 +65,7 @@ from cayu.sessions.pending_action_contracts import (
     MAX_PENDING_ACTION_TOOL_CALLS,
     PendingActionIssue,
     PendingActionListResult,
+    PendingActionPageBudget,
     PendingActionQuery,
     PendingActionRecord,
     enforce_pending_action_result_size,
@@ -527,11 +528,14 @@ async def query_pending_actions(
         inspected_candidates = candidate_window[: candidate_limit - 1]
         actions: list[PendingActionRecord] = []
         issues: list[PendingActionIssue] = []
-        materialized_source_bytes = 0
+        budget = PendingActionPageBudget(query.max_result_bytes)
         inspected = 0
         more_matching = False
         last_inspected_session: PendingActionSession | None = None
         for session in inspected_candidates:
+            if budget.spent:
+                more_matching = True
+                break
             previous_last_inspected_session = last_inspected_session
             projected_session = PendingActionSession.from_session(session)
             checkpoint = state.checkpoints.get(session.id)
@@ -556,12 +560,18 @@ async def query_pending_actions(
                 pending_action_checkpoint_tool_call_count(pending_checkpoint_source)
                 > MAX_PENDING_ACTION_TOOL_CALLS
             )
-            candidate_size = JsonUtf8SizeCounter(query.max_result_bytes)
+            candidate_size = JsonUtf8SizeCounter(budget.max_source_bytes)
             source_fits = (
                 not source_too_complex
                 and candidate_size.value(projected_session)
                 and candidate_size.value(pending_checkpoint_source)
             )
+            if source_fits and not budget.fits(
+                budget.max_source_bytes - candidate_size.remaining, first=inspected == 0
+            ):
+                # Its checkpoint alone waits for the next page: don't copy it now.
+                more_matching = True
+                break
             projected_checkpoint = None
             records: list[EventRecord] = []
             if source_fits:
@@ -575,17 +585,15 @@ async def query_pending_actions(
                     not ledger_too_complex
                     and all(
                         (projection_bytes := pending_action_event_projection_bytes(record)) is None
-                        or projection_bytes <= query.max_result_bytes
+                        or projection_bytes <= budget.max_source_bytes
                         for record in records
                     )
                     and all(candidate_size.value(record) for record in records)
                 )
             else:
                 ledger_too_complex = False
-            candidate_source_bytes = query.max_result_bytes - candidate_size.remaining
-            if source_fits and (
-                materialized_source_bytes + candidate_source_bytes > query.max_result_bytes
-            ):
+            candidate_source_bytes = budget.max_source_bytes - candidate_size.remaining
+            if source_fits and not budget.admits(candidate_source_bytes, first=inspected == 0):
                 more_matching = True
                 break
 
@@ -610,12 +618,11 @@ async def query_pending_actions(
                     if source_too_complex
                     else PendingActionIssue.source_too_large(
                         projected_session,
-                        max_bytes=query.max_result_bytes,
+                        max_bytes=budget.max_source_bytes,
                     )
                 )
                 continue
 
-            materialized_source_bytes += candidate_source_bytes
             action = pending_action_from_records(
                 projected_session,
                 records,

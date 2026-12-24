@@ -174,6 +174,11 @@ priority or update time changes can move before the position; refresh to see it.
 `issues` names sessions too large or invalid to list and reports an incomplete
 source scan when the source cannot supply a continuation.
 
+An item's arguments are never part of the list, so long ones don't hide it: a session
+whose stored arguments take more than a page reads for several sessions together gets
+a page to itself. Follow `next_cursor` until it is `null`, since such a page can hold
+one item. Only a session with more than 16 MiB of them is named in `issues` instead.
+
 Paging needs no configuration: `cayu serve`, `create_server`, `mount_cayu` and
 `create_router` page every inbox to its end. A caller no
 [inbox access rule](#who-decides-and-who-may) limits may see every item, so its

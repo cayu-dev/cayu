@@ -47,6 +47,10 @@ class PendingActionIssueCode(StrEnum):
 
 DEFAULT_PENDING_ACTION_RESULT_MAX_BYTES = 2 * 1024 * 1024
 MAX_PENDING_ACTION_RESULT_BYTES = 16 * 1024 * 1024
+# What reading one session may take. Its checkpoint and events each hold a pending
+# call's arguments, several copies in all, while the action read from them holds none.
+# Stores keep no projection of an event larger than this.
+MAX_PENDING_ACTION_SOURCE_BYTES = MAX_PENDING_ACTION_RESULT_BYTES
 # A model/runtime should never produce hundreds of calls in one tool round. This
 # cap is also a storage-safety boundary: SQL stores inspect the count before
 # expanding checkpoint call identifiers into rows.
@@ -66,6 +70,39 @@ class PendingActionResultTooLarge(RuntimeError):
             f"Pending-action response exceeds the {max_bytes}-byte result limit. "
             "Request a smaller page or inspect the session directly."
         )
+
+
+class PendingActionPageBudget:
+    """How much source data one page of a pending-action query reads.
+
+    Sessions share ``max_result_bytes``. One whose source alone exceeds that is read
+    as a page of its own, up to ``MAX_PENDING_ACTION_SOURCE_BYTES``, so that long
+    arguments never hide what a session waits for.
+    """
+
+    def __init__(self, max_result_bytes: int) -> None:
+        self._shared = max_result_bytes
+        self.max_source_bytes = MAX_PENDING_ACTION_SOURCE_BYTES
+        self._read = 0
+
+    @property
+    def spent(self) -> bool:
+        """Whether the page holds one session that takes all of it."""
+        return self._read > self._shared
+
+    def fits(self, source_bytes: int, *, first: bool) -> bool:
+        """Whether a session with at least this much source may be on the page.
+
+        ``first``: nothing is on the page yet, not even an issue.
+        """
+        return first or self._read + source_bytes <= self._shared
+
+    def admits(self, source_bytes: int, *, first: bool) -> bool:
+        """Count one session's source, or say it waits for the next page."""
+        if not self.fits(source_bytes, first=first):
+            return False
+        self._read += source_bytes
+        return True
 
 
 PENDING_ACTION_EVENT_TYPE_VALUES = frozenset(
@@ -113,6 +150,8 @@ class PendingActionQuery(BaseModel):
     q: str | None = None
     cursor: str | None = None
     limit: StrictInt = Field(default=50, ge=1, le=200)
+    # Bounds the result, and the source data a page reads for several sessions
+    # together (``PendingActionPageBudget``).
     max_result_bytes: StrictInt = Field(
         default=DEFAULT_PENDING_ACTION_RESULT_MAX_BYTES,
         ge=1024,
@@ -434,6 +473,21 @@ class PendingActionIssue(BaseModel):
         )
 
     @classmethod
+    def result_too_large(cls, action: PendingActionRecord, *, max_bytes: int) -> PendingActionIssue:
+        return cls(
+            code=PendingActionIssueCode.SOURCE_TOO_LARGE,
+            session_id=action.session.id,
+            agent_name=action.session.agent_name,
+            status=action.session.status,
+            updated_at=action.session.updated_at,
+            detail=(
+                "The pending action of this session exceeds the "
+                f"{max_bytes}-byte result limit. Open the session directly "
+                "to inspect or resolve it."
+            ),
+        )
+
+    @classmethod
     def source_too_complex(
         cls,
         session: PendingActionSession,
@@ -501,12 +555,30 @@ class PendingActionListResult(BaseModel):
     inspected_candidate_count: StrictInt = Field(default=0, ge=0, le=MAX_DURABLE_JSON_INTEGER)
 
 
+# ``attention_id`` is computed, so the size counter, which walks stored fields, misses it.
+_ATTENTION_ID_JSON_BYTES = len(f',"attention_id":"attention_{hashlib.sha256().hexdigest()}"')
+
+
+def _result_fits(result: PendingActionListResult, max_bytes: int) -> bool:
+    remaining = max_bytes - _ATTENTION_ID_JSON_BYTES * len(result.actions)
+    return remaining >= 0 and json_utf8_size_within_limit(result, remaining)
+
+
 def enforce_pending_action_result_size(
     result: PendingActionListResult,
     *,
     max_bytes: int,
 ) -> PendingActionListResult:
-    """Return ``result`` or fail before an oversized API body is serialized."""
-    if not json_utf8_size_within_limit(result, max_bytes):
+    """Return ``result`` or fail before an oversized API body is serialized.
+
+    A page that is one action too large to return names its session in an issue
+    instead, so the sessions behind it stay reachable.
+    """
+    if _result_fits(result, max_bytes):
+        return result
+    if len(result.actions) == 1 and not result.issues:
+        issue = PendingActionIssue.result_too_large(result.actions[0], max_bytes=max_bytes)
+        result = result.model_copy(update={"actions": [], "issues": [issue]})
+    if not _result_fits(result, max_bytes):
         raise PendingActionResultTooLarge(max_bytes)
     return result

@@ -147,6 +147,20 @@ def test_a_local_approval_shows_the_reviewed_arguments_and_settles(
     assert refused["item"]["settlement"]["decision"] == "approve"
 
 
+def test_an_argument_past_the_shared_page_budget_is_listed_and_settles(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    # Stored four times over, this passes the 2 MiB a page reads for several sessions.
+    value = "x" * 600_000
+    opened = _local(monkeypatch, tmp_path, policy=None, value=value)
+    item = _only_item(capsys)
+    assert item["kind"] == "approval" and item["tool_name"] == "side_effect"
+
+    assert main(["inbox", "approve", item["id"], "--json"]) == 0
+    assert _json(capsys)["session_status"] == "completed"
+    assert opened["tool"].calls == [{"value": value}]
+
+
 def test_a_long_argument_is_read_whole_only_with_full(monkeypatch, tmp_path, capsys) -> None:
     # A view this argument outgrows, without a megabyte of it.
     for module in ("review", "tool_argument_review"):

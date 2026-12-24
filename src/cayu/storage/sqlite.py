@@ -352,6 +352,7 @@ from cayu.sessions.pending_action_contracts import (
     MAX_PENDING_ACTION_TOOL_CALLS,
     PendingActionIssue,
     PendingActionListResult,
+    PendingActionPageBudget,
     PendingActionQuery,
     enforce_pending_action_result_size,
 )
@@ -8706,16 +8707,19 @@ class SQLiteSessionStore(
                 overcomplex_ids: set[str] = set()
                 preflight_eligible_ids: list[str] = []
                 preflight_processable_ids: list[str] = []
-                preflight_source_bytes = 0
+                preflight_budget = PendingActionPageBudget(query.max_result_bytes)
                 preflight_stopped_for_bytes = False
                 for session_id in inspected_ids:
+                    if preflight_budget.spent:
+                        preflight_stopped_for_bytes = True
+                        break
                     checkpoint_preflight = checkpoint_preflight_by_session_id.get(session_id)
                     if checkpoint_preflight is None:
                         oversized_ids.add(session_id)
                         preflight_processable_ids.append(session_id)
                         continue
                     pending_state_bytes, pending_tool_call_count = checkpoint_preflight
-                    if pending_state_bytes > query.max_result_bytes:
+                    if pending_state_bytes > preflight_budget.max_source_bytes:
                         oversized_ids.add(session_id)
                         preflight_processable_ids.append(session_id)
                         continue
@@ -8723,10 +8727,11 @@ class SQLiteSessionStore(
                         overcomplex_ids.add(session_id)
                         preflight_processable_ids.append(session_id)
                         continue
-                    if preflight_source_bytes + pending_state_bytes > query.max_result_bytes:
+                    if not preflight_budget.admits(
+                        pending_state_bytes, first=not preflight_processable_ids
+                    ):
                         preflight_stopped_for_bytes = True
                         break
-                    preflight_source_bytes += pending_state_bytes
                     preflight_eligible_ids.append(session_id)
                     preflight_processable_ids.append(session_id)
 
@@ -8756,9 +8761,12 @@ class SQLiteSessionStore(
 
                 processable_ids: list[str] = []
                 materializable_ids: list[str] = []
-                materialized_source_bytes = 0
+                budget = PendingActionPageBudget(query.max_result_bytes)
                 stopped_for_bytes = preflight_stopped_for_bytes
                 for session_id in preflight_processable_ids:
+                    if budget.spent:
+                        stopped_for_bytes = True
+                        break
                     session = candidate_sessions[session_id]
                     if (
                         session_id in oversized_ids
@@ -8768,7 +8776,7 @@ class SQLiteSessionStore(
                     ):
                         processable_ids.append(session_id)
                         continue
-                    session_size = JsonUtf8SizeCounter(query.max_result_bytes)
+                    session_size = JsonUtf8SizeCounter(budget.max_source_bytes)
                     session_fits = session_size.value(session)
                     source_metadata = source_metadata_by_session_id.get(session_id)
                     if not session_fits or source_metadata is None:
@@ -8777,16 +8785,15 @@ class SQLiteSessionStore(
                         continue
                     stored_source_bytes = source_metadata[0]
                     candidate_bytes = (
-                        query.max_result_bytes - session_size.remaining + stored_source_bytes
+                        budget.max_source_bytes - session_size.remaining + stored_source_bytes
                     )
-                    if candidate_bytes > query.max_result_bytes:
+                    if candidate_bytes > budget.max_source_bytes:
                         oversized_ids.add(session_id)
                         processable_ids.append(session_id)
                         continue
-                    if materialized_source_bytes + candidate_bytes > query.max_result_bytes:
+                    if not budget.admits(candidate_bytes, first=not processable_ids):
                         stopped_for_bytes = True
                         break
-                    materialized_source_bytes += candidate_bytes
                     materializable_ids.append(session_id)
                     processable_ids.append(session_id)
 
@@ -8853,7 +8860,7 @@ class SQLiteSessionStore(
                         issues.append(
                             PendingActionIssue.source_too_large(
                                 session,
-                                max_bytes=query.max_result_bytes,
+                                max_bytes=budget.max_source_bytes,
                             )
                         )
                         inspected_count += 1

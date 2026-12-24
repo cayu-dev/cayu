@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import patch
 
 from cayu.events import Event, EventType
 from cayu.messages import Message
+from cayu.sessions import pending_action_contracts as contracts
 from cayu.sessions._tool_call_evidence import TOOL_EVIDENCE_CONFLICT_PAYLOAD_KEY
 from cayu.sessions.pending_action_contracts import (
     MAX_PENDING_ACTION_LEDGER_EVENTS_PER_CALL,
@@ -1122,12 +1124,10 @@ async def assert_pending_action_store_conformance(store: SessionStore) -> None:
             "conformance_oversized_call",
         ),
     )
-    oversized_resolved = await store.query_pending_actions(
-        PendingActionQuery(
-            session_id="conformance_oversized_resolved",
-            max_result_bytes=1024,
+    with patch.object(contracts, "MAX_PENDING_ACTION_SOURCE_BYTES", 1024):
+        oversized_resolved = await store.query_pending_actions(
+            PendingActionQuery(session_id="conformance_oversized_resolved")
         )
-    )
     assert oversized_resolved.actions == []
     assert [issue.session_id for issue in oversized_resolved.issues] == [
         "conformance_oversized_resolved"
@@ -1306,10 +1306,16 @@ async def assert_pending_action_store_conformance(store: SessionStore) -> None:
         session_id: str,
         *,
         argument_bytes: int = 0,
+        reason: str | None = None,
     ) -> None:
         approval_id = f"{session_id}_approval"
         call_id = f"{session_id}_call"
         arguments = {"blob": "x" * argument_bytes} if argument_bytes else {}
+        checkpoint = _approval_checkpoint(approval_id, call_id, "deploy", arguments=arguments)
+        if reason is not None:
+            checkpoint["pending_tool_approval"].update(
+                reason=reason, secret_resolution_scope="static"
+            )
         await create(
             session_id,
             status=SessionStatus.INTERRUPTED,
@@ -1323,19 +1329,17 @@ async def assert_pending_action_store_conformance(store: SessionStore) -> None:
                     arguments=arguments,
                 )
             ],
-            checkpoint=_approval_checkpoint(
-                approval_id,
-                call_id,
-                "deploy",
-                arguments=arguments,
-            ),
+            checkpoint=checkpoint,
         )
 
     # A visible issue consumes one page slot and advances the cursor, allowing
     # operators to reach a normal action immediately behind it.
     await create_approval("conformance_small_behind")
     await create_approval("conformance_oversized_head", argument_bytes=16 * 1024)
-    first = await store.query_pending_actions(PendingActionQuery(limit=1, max_result_bytes=4096))
+    with patch.object(contracts, "MAX_PENDING_ACTION_SOURCE_BYTES", 8192):
+        first = await store.query_pending_actions(
+            PendingActionQuery(limit=1, max_result_bytes=4096)
+        )
     assert first.actions == []
     assert [issue.session_id for issue in first.issues] == ["conformance_oversized_head"]
     assert first.has_more is True
@@ -1363,3 +1367,50 @@ async def assert_pending_action_store_conformance(store: SessionStore) -> None:
     assert lookahead.issues == []
     assert lookahead.has_more is True
     assert lookahead.next_cursor is not None
+
+    # Long arguments are stored several times over but never listed, so a session
+    # that takes more than a page's shared budget is still listed, on its own page.
+    prefix = "conformance_long_arguments"
+    await create_approval(f"{prefix}_behind")
+    await create_approval(f"{prefix}_waiting", argument_bytes=700 * 1024)
+    await create_approval(f"{prefix}_ahead")
+    names = [f"{prefix}_{name}" for name in ("ahead", "waiting", "behind")]
+    pages: list[list[str]] = []
+    cursor = None
+    while True:
+        page = await store.query_pending_actions_for_sessions(
+            names, PendingActionQuery(cursor=cursor)
+        )
+        assert page.issues == []
+        pages.append([action.session.id for action in page.actions])
+        assert all(action.arguments is None for action in page.actions)
+        if not page.has_more:
+            break
+        cursor = page.next_cursor
+    assert pages == [[name] for name in names]
+
+    # Why a call was held is listed, so a reason longer than the result may be is an
+    # issue, and the session behind it is still reached.
+    await create_approval("conformance_long_reason", reason="x" * 8192)
+    names = ["conformance_long_reason", f"{prefix}_ahead"]
+    unlisted = await store.query_pending_actions_for_sessions(
+        names, PendingActionQuery(max_result_bytes=8192)
+    )
+    assert unlisted.actions == []
+    assert [issue.session_id for issue in unlisted.issues] == names[:1]
+    assert unlisted.issues[0].code == "source_too_large"
+    assert "8192-byte result limit" in unlisted.issues[0].detail
+    behind = await store.query_pending_actions_for_sessions(
+        names, PendingActionQuery(max_result_bytes=8192, cursor=unlisted.next_cursor)
+    )
+    assert [action.session.id for action in behind.actions] == names[1:]
+
+    # The reply never passes its limit, its computed fields included.
+    whole = await store.query_pending_actions(PendingActionQuery(session_id=names[1]))
+    size = len(whole.model_dump_json().encode())
+    for max_bytes in (size - 1, size + 512):
+        page = await store.query_pending_actions(
+            PendingActionQuery(session_id=names[1], max_result_bytes=max_bytes)
+        )
+        assert len(page.model_dump_json().encode()) <= max_bytes
+        assert len(page.actions) == (1 if max_bytes > size else 0)
