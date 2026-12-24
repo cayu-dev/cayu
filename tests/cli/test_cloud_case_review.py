@@ -1430,6 +1430,76 @@ def test_confirm_keeps_missing_control_receipt_and_explains_recovery(cloud, caps
     assert "cases add-wrong-example --application example-agent --decision " + "9" * 64 in out
 
 
+@pytest.mark.parametrize(
+    ("reply", "control", "guidance"),
+    [
+        (200, "ready", "verified controls"),
+        (422, "missing_wrong", "was not attached"),
+        (503, "unknown", "could not be verified"),
+        ("unavailable", "missing_wrong", "was not attached"),
+        ("connect", "missing_wrong", "was not attached"),
+        ("lost", "unknown", "could not be verified"),
+        ("unmatched", "unknown", "could not be verified"),
+    ],
+)
+def test_confirm_reports_the_result_of_attaching_the_example(
+    cloud, monkeypatch, capsys, reply, control, guidance
+):
+    import io
+
+    receipt = dict(_receipt("confirm"), mission_control="missing_wrong")
+    decision = receipt["decision_id"]
+
+    def upload(request):
+        if reply == "connect":
+            raise httpx.ConnectTimeout("private-negative")
+        if reply == "lost":
+            raise httpx.ReadTimeout("private-negative")
+        if reply == "unavailable":
+            return _refusal(503, "case_review_unavailable", "private-negative")
+        if reply == "unmatched":
+            return httpx.Response(200, json=dict(status="recorded", decision_id="0" * 64))
+        if reply == 200:
+            return httpx.Response(200, json=dict(status="recorded", decision_id=decision))
+        return httpx.Response(reply, json={"detail": "private-negative"})
+
+    fake = cloud(
+        {
+            ("GET", f"{_ROOT}/proposals/{_CASE_A}/{_revision('1')}"): httpx.Response(
+                200, json=_card(_CASE_A, "1")
+            ),
+            ("POST", f"{_ROOT}/decisions"): httpx.Response(200, json=receipt),
+            ("POST", f"{_ROOT}/wrong-example"): upload,
+        }
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO("private-negative"))
+    code, output = _json(
+        [
+            "confirm",
+            "--application",
+            "example-agent",
+            _CASE_A,
+            "--revision",
+            _revision("1"),
+            "--wrong-example-stdin",
+        ],
+        capsys,
+    )
+    assert code == 0 and "private-negative" not in str(output)
+    (item,) = output["result"]["items"]
+    assert item["receipt"] == dict(receipt, mission_control=control)
+    assert guidance in item["mission_guidance"]
+    if control == "unknown":
+        assert "same wrong example" in item["mission_guidance"]
+    if reply != 200:
+        assert "confirmation was recorded" in item["mission_guidance"]
+        assert (
+            f"cases add-wrong-example --application example-agent --decision {decision} < answer.txt"
+            in item["mission_guidance"]
+        )
+    assert len(fake.decisions()) == 2
+
+
 def test_private_example_failure_does_not_retry_confirmation(cloud, monkeypatch, capsys):
     import io
 

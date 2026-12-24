@@ -514,6 +514,8 @@ def _send_example(client, root, decision_id, answer):
             exc.category,
             "The example could not be verified. Check the confirmation receipt, use a distinct incorrect answer and retry the example alone. An existing control stays fixed.",
             status_code=exc.status_code,
+            code=exc.code,
+            transport_error=exc.transport_error,
         ) from None
     if result.get("decision_id") != decision_id or result.get("status") != "recorded":
         raise CloudApiError(
@@ -646,6 +648,7 @@ def _decide(
             receipt = item["receipt"]
             status = receipt.get("mission_control")
             decision_id = receipt.get("decision_id")
+            attachment_failed = False
             if answer is not None and status not in (
                 "ready",
                 "unsupported_case",
@@ -655,26 +658,46 @@ def _decide(
                     _send_example(client, root, decision_id, answer)
                     status = "ready"
                 except CloudAuthError:
-                    status = "unknown"
+                    attachment_failed = True
                     item["sign_in"] = True
-                except (ValueError, CloudApiError):
+                except ValueError:
+                    attachment_failed = True
+                except CloudApiError as exc:
+                    # A lost or malformed reply can follow a successful attachment.
+                    attachment_failed = exc.transport_error in _NEVER_SENT or (
+                        exc.status_code is not None and not _answer_lost(exc)
+                    )
+                    if not attachment_failed:
+                        status = "unknown"
+                if attachment_failed and status != "missing_wrong":
                     status = "unknown"
+                item["receipt"] = {**receipt, "mission_control": status}
             if (
                 status in ("missing_wrong", "unknown")
                 and isinstance(decision_id, str)
                 and re.fullmatch("[a-f0-9]{64}", decision_id)
             ):
-                message = (
-                    "Confirmed, but the case cannot gate a mission without a wrong example."
-                    if status == "missing_wrong"
-                    else "Confirmed. The private example could not be verified."
-                )
+                if attachment_failed:
+                    message = (
+                        "The confirmation was recorded, but the wrong example was not attached."
+                    )
+                elif answer is not None:
+                    message = "The confirmation was recorded, but the wrong example could not be verified."
+                elif status == "missing_wrong":
+                    message = (
+                        "Confirmed, but the case cannot gate a mission without a wrong example."
+                    )
+                else:
+                    message = "Confirmed. The private example could not be verified."
                 if item.pop("sign_in", False):
                     from cayu.cli.cloud import _login_command
 
                     message += f" Sign in again with {_login_command(client.api_url)}."
                 item["mission_guidance"] = message + _retry_example(
-                    application_id, recovery_arguments, decision_id
+                    application_id,
+                    recovery_arguments,
+                    decision_id,
+                    same_example=answer is not None and not attachment_failed,
                 )
             elif status in ("unsupported_case", "inseparable_controls"):
                 item["mission_guidance"] = (
@@ -780,7 +803,9 @@ def _unrecorded(exc: CloudApiError) -> bool:
     return exc.status_code == 409 and exc.code == "case_review_refused"
 
 
-def _retry_example(application_id: str, recovery: Sequence[str], decision_id: str) -> str:
+def _retry_example(
+    application_id: str, recovery: Sequence[str], decision_id: str, *, same_example: bool = False
+) -> str:
     command = shlex.join(
         [
             "cayu",
@@ -794,6 +819,8 @@ def _retry_example(application_id: str, recovery: Sequence[str], decision_id: st
             decision_id,
         ]
     )
+    if same_example:
+        return f" Retry the same wrong example with {command} < answer.txt"
     return f" Add a distinct incorrect answer with {command} < answer.txt"
 
 
