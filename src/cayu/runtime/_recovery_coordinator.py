@@ -1345,6 +1345,7 @@ class RecoveryCoordinator:
         after_admission: RecoveryAdmissionHook | None = None,
         on_admitted: Callable[[Session], None] | None = None,
         effect_reconciliation: ToolEffectReconciliationRequest | None = None,
+        selected_effect_terminal: ToolEffectTerminal | None = None,
         participant_context: CollaborationAccessContext | None = None,
         wake_delivery: bool = False,
     ) -> AsyncGenerator[Event, None]:
@@ -1360,6 +1361,7 @@ class RecoveryCoordinator:
                 after_admission=after_admission,
                 on_admitted=on_admitted,
                 effect_reconciliation=effect_reconciliation,
+                selected_effect_terminal=selected_effect_terminal,
             )
             execution = (
                 settled_continuation_deadline_outcome(owned, self._session_store)
@@ -1382,6 +1384,7 @@ class RecoveryCoordinator:
         after_admission: RecoveryAdmissionHook | None = None,
         on_admitted: Callable[[Session], None] | None = None,
         effect_reconciliation: ToolEffectReconciliationRequest | None = None,
+        selected_effect_terminal: ToolEffectTerminal | None = None,
         foreground_gate: GateReplay | None = None,
         participant_context: CollaborationAccessContext | None = None,
         wake_delivery: bool = False,
@@ -1616,7 +1619,11 @@ class RecoveryCoordinator:
                     current_session,
                     current_checkpoint,
                     denying=True,
-                    accepted_request=False,
+                    accepted_request=(
+                        selected_effect_terminal is not None
+                        and selected_effect_terminal.reconciliation_request_digest
+                        == reconciliation_request_digest(effect_reconciliation)
+                    ),
                 )
             # A due timer, not a person, answers a sleep; its authority was
             # proven above and no human decision exists to review.
@@ -3483,6 +3490,11 @@ class RecoveryCoordinator:
                         before_mutation=before_mutation,
                         after_admission=after_admission,
                         effect_reconciliation=request,
+                        selected_effect_terminal=(
+                            replay.record.terminal
+                            if isinstance(replay, _ReconciledToolEffectReplay)
+                            else None
+                        ),
                     )
                 ) as input_stream:
                     async for event in input_stream:
