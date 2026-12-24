@@ -140,8 +140,8 @@ from cayu.cli._cloud_kept_changes import (
     raise_acknowledgement_unsupported,
     raise_kept_change_refusal,
 )
-from cayu.cli._cloud_notification_emails import WRITES as NOTIFICATION_EMAIL_WRITES
-from cayu.cli._cloud_notification_emails import (
+from cayu.cli._cloud_notifications import CHANGES as NOTIFICATION_CHANGES
+from cayu.cli._cloud_notifications import (
     add_notifications_parser,
     notifications_command,
 )
@@ -308,8 +308,8 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     **{("inbox", action): "agent" for action in INBOX_DECISIONS},
     # An Agent's address, senders and mail, and the Organization's daily cap.
     **{("email", *action): change for action, change in EMAIL_CHANGES.items()},
-    # The person's own notification email, in the Organization acted in.
-    **{("notifications", "emails", action): "organization" for action in NOTIFICATION_EMAIL_WRITES},
+    # The Organization's notifications, and the person's own notification email there.
+    **{("notifications", *action): "organization" for action in NOTIFICATION_CHANGES},
     # The person's own marks, in the Inbox of the Organization acted in.
     **{("inbox", action): "organization" for action in INBOX_MARKS},
     ("eval", "run"): "agent",
@@ -3319,7 +3319,11 @@ def _client_command(
             recovery_arguments=_cloud_recovery_arguments(arguments),
         )
     if arguments.command == "notifications":
-        return notifications_command(arguments, client=client)
+        return notifications_command(
+            arguments,
+            client=client,
+            agent_ids=lambda references: _application_ids(client, references),
+        )
     if arguments.command == "email":
         return email_command(
             arguments,

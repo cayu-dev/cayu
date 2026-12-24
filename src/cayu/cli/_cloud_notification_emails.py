@@ -28,17 +28,11 @@ UNSUPPORTED = "This Cayu Cloud doesn't let people choose their notification emai
 _TITLE_WIDTH = 200
 
 
-def add_notifications_parser(
-    commands: argparse._SubParsersAction[argparse.ArgumentParser],
+def add_emails_parser(
+    groups: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
-    """Add `notifications` to `cayu cloud`."""
+    """Add `emails` to `cayu cloud notifications`."""
 
-    notifications = commands.add_parser(
-        "notifications",
-        help="Choose which notifications reach you by email.",
-        description="Your own notifications from Cayu Cloud, in the Organization acted in.",
-    )
-    groups = notifications.add_subparsers(dest="notifications_command", required=True)
     emails = groups.add_parser(
         "emails",
         help="The kinds of notification you get by email.",
@@ -81,7 +75,7 @@ def add_notifications_parser(
     add_output_argument(change, render_notification_emails)
 
 
-def notifications_command(
+def notification_emails_command(
     arguments: argparse.Namespace, *, client: CloudApiClient
 ) -> dict[str, Any]:
     """Run one `cayu cloud notifications emails` command and return its JSON answer."""

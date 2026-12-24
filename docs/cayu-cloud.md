@@ -77,6 +77,8 @@ top-level commands are:
   may write to it, its mail and what the Organization may send](#agent-email);
 - `notifications emails show|set` for
   [which notifications reach you by email](#your-notification-email);
+- `notifications show|groups|destinations|agent-people|administrators` for
+  [whom the Organization notifies, by email and in Slack](#the-organizations-notifications);
 - `eval run|runs|compare|baseline` to [run an Agent's evals](#running-an-agents-evals) and
   read its eval runs;
 - `api-keys create|list|revoke` for the Organization's
@@ -1818,6 +1820,8 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `email set`, `email senders add|remove|approve|deny`, `email sending set`,
 `email held release|delete`, `email messages delete|delete-all`,
 `notifications emails set`,
+`notifications groups|destinations create|set|delete|test`,
+`notifications agent-people|administrators`,
 `organizations tool-guards set|exempt|unexempt` and
 `connections add|connect|authorize|agents|binding|rotate|remove|bind|unbind|approve|decline` and
 `connectors personal`. Commands that
@@ -6682,6 +6686,47 @@ Where there is nothing to choose, `email_choice` is false and `kinds` is empty:
 refused with `notification_email_choice_unavailable` or `notification_email_not_configured`. Both
 need a signed-in person, not an API key (`person_required`), and take `--json`. A Cayu Cloud from
 before the choice answers `notification_emails_unsupported`.
+
+## The Organization's notifications
+
+An Organization's admins choose whom Cayu Cloud notifies about its Agents. A group hears some
+kinds of notification, of every Agent or of the ones it names, and each destination, an email
+address or a Slack channel, is in one or more groups.
+
+```console
+cayu cloud notifications show
+cayu cloud notifications groups create --name "On call" --kind approval problem --agent help-desk
+cayu cloud notifications groups set GROUP_ID --kind approval question problem --all-agents
+cayu cloud notifications destinations create --email oncall@example.com --group GROUP_ID
+cayu cloud notifications destinations create --slack-connection team --slack-channel "#alerts" --group GROUP_ID
+cayu cloud notifications groups test GROUP_ID
+cayu cloud notifications destinations test DESTINATION_ID
+cayu cloud notifications destinations set DESTINATION_ID --group GROUP_ID GROUP_ID
+cayu cloud notifications destinations delete DESTINATION_ID
+cayu cloud notifications groups delete GROUP_ID
+cayu cloud notifications agent-people --on
+cayu cloud notifications administrators --off
+```
+
+- `show` prints the `kinds` a group can hear, the groups and destinations with their ids, and the
+  latest notifications with how each went. A destination is `confirmed` when it is sent to and
+  `lapsed` when it no longer is, with why (`lapsed_reason`) where Cloud knows.
+- `groups set` changes what it names and leaves the rest; `--kind` and `--agent` replace the whole
+  list. `groups delete` is refused with `notification_group_has_destinations` while a destination
+  is in that group alone.
+- `destinations create` takes `--email`, or `--slack-channel` with the name of one of the
+  Organization's Slack [connections](#connections) as `--slack-connection`. The channel is a public
+  one with the connection's app in it. An address that lapsed is used again by deleting and
+  creating it, except one that bounced or complained (`notification_address_suppressed`).
+- `groups test` sends a test to everything in the group: it is queued, and `show` says how it went.
+  `destinations test` posts to one Slack channel at once.
+- `agent-people` and `administrators` take `--on` or `--off`: whether Cloud emails each Agent's
+  people about its approvals and questions, and the admins what only they may decide, without a
+  group. Each person still chooses [their own kinds](#your-notification-email).
+
+They need a signed-in admin of the Organization, take option names spelled in full, and take
+`--json`, whose `result` is Cloud's answer. A Cayu Cloud that doesn't have them yet answers
+`notifications_unsupported`.
 
 ## Tools and knowledge registration
 
