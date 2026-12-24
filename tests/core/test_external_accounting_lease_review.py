@@ -15,6 +15,7 @@ from cayu.sessions import InterruptSessionRequest
 from cayu.sessions.records import SessionStatus
 from cayu.storage import SQLiteTaskStore
 from cayu.tasks import InMemoryTaskStore, TaskCreate, TaskStatus, run_task_worker
+from cayu.tasks import worker as task_worker
 
 
 def test_empty_claude_output_schema_uses_structured_result(monkeypatch):
@@ -55,19 +56,28 @@ def test_external_settlement_keeps_original_managed_lease(monkeypatch, tmp_path,
         generations = []
         attached = asyncio.Event()
         first_renewal = asyncio.Event()
+        intermediate_checked = asyncio.Event()
         second_renewal = asyncio.Event()
         heartbeat = app.task_store.heartbeat
+        wait = task_worker._wait_or_stop
 
         async def renew(*args, **kwargs):
             current = await heartbeat(*args, **kwargs)
             generations.append(current.lease_expires_at)
-            if len(generations) == 2:
-                first_renewal.set()
-            if len(generations) == 3:
-                second_renewal.set()
             return current
 
+        async def wait_for_renewal(seconds, stop):
+            # The next wait starts after acknowledgement, outside the lease lock.
+            # Keep the first renewal stable until we inspect the attached task.
+            if len(generations) == 2:
+                first_renewal.set()
+                await intermediate_checked.wait()
+            elif len(generations) == 3:
+                second_renewal.set()
+            return await wait(seconds, stop)
+
         monkeypatch.setattr(app.task_store, "heartbeat", renew)
+        monkeypatch.setattr(task_worker, "_wait_or_stop", wait_for_renewal)
         sessions = []
         failures = []
 
@@ -106,7 +116,6 @@ def test_external_settlement_keeps_original_managed_lease(monkeypatch, tmp_path,
                 app.task_store,
                 handle,
                 worker_id="worker",
-                lease_seconds=3,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
@@ -115,6 +124,7 @@ def test_external_settlement_keeps_original_managed_lease(monkeypatch, tmp_path,
             await asyncio.wait_for(attached.wait(), 10)
             intermediate = await app.task_store.load_task(task.id)
             assert intermediate.lease_expires_at == generations[1]
+            intermediate_checked.set()
             await asyncio.wait_for(second_renewal.wait(), 10)
             if outcome == "interrupt":
                 async for _ in app.interrupt_session(
@@ -146,6 +156,7 @@ def test_external_settlement_keeps_original_managed_lease(monkeypatch, tmp_path,
                 }[outcome]
             )
         finally:
+            intermediate_checked.set()
             if not worker.done():
                 worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
