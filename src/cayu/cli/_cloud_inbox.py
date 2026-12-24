@@ -61,6 +61,7 @@ from cayu.cli._inbox_client import (
     CLOUD_CANT_RECOVER,
     DECISION_FILTERS_UNSUPPORTED,
     DECISION_OUTCOMES,
+    DENY_ANSWER_HELP,
     add_recovery_evidence_arguments,
     check_reason,
     cloud_predates_recover,
@@ -234,7 +235,11 @@ def add_inbox_parser(commands: argparse._SubParsersAction[argparse.ArgumentParse
         decide.add_argument("item_id")
         decide.add_argument("--application", required=True, help=_APPLICATION_HELP)
         if name in {"approve", "deny"}:
-            decide.add_argument("--reason", help="Why, recorded on the approval.")
+            decide.add_argument(
+                "--reason",
+                help="Why, recorded on the approval."
+                + (f" {DENY_ANSWER_HELP}" if name == "deny" else ""),
+            )
         if name == "acknowledge":
             decide.add_argument("--reason", help="Why, recorded with the acknowledgement.")
         if name == "dismiss":

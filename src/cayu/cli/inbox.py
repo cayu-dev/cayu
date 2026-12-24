@@ -33,6 +33,7 @@ from cayu.cli._cloud_actor import (
 from cayu.cli._inbox_client import (
     _KINDS,
     DECISION_OUTCOMES,
+    DENY_ANSWER_HELP,
     REASON_MAX_CHARS,
     CloudInbox,
     InboxClient,
@@ -163,7 +164,8 @@ def add_inbox_parser(subparsers: Any) -> None:
         _add_item_options(command)
         command.add_argument(
             "--reason",
-            help=f"Why, recorded with the decision (at most {REASON_MAX_CHARS} characters).",
+            help=f"Why, recorded with the decision (at most {REASON_MAX_CHARS} characters)."
+            + (f" {DENY_ANSWER_HELP}" if decision == "deny" else ""),
         )
         command.add_argument(
             "--adopt-profile",

@@ -4404,8 +4404,9 @@ finished, what came of it: the cases proposed for review, or waiting to be propo
 case came of it, with Cloud's sentence and code for why (`agent_refused`, `case_writers_failed`,
 `suite_not_chosen`, `reach_not_granted`, `fork_budget_used` and the like), or why the job failed.
 It also prints, where the job carries them, the writers run and failed and the sources left
-unwritten. The job doesn't say why each failed writer failed; each writer is a Compass probe, which
-keeps its error (`cayu cloud compass probe show`). Cayu Cloud has no route
+unwritten. When the job includes individual writer results, the CLI shows each source session,
+the case count and any error or dropped case reason. For missing details, check the writer's
+Compass probe with `cayu cloud compass probe show`. Cayu Cloud has no route
 that lists an Agent's jobs, so `writes list` reads again each job this computer started or was
 answered (the newest 20); a job started in the portal or on another computer is read by its id.
 A job that failed, or finished with no case proposed or waiting, exits 1, as a job that achieved

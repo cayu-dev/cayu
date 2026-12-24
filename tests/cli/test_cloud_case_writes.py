@@ -4587,8 +4587,64 @@ def test_some_writers_failing_still_proposes_and_says_where_their_errors_are(
     assert code == 0
     assert "  Writers:           5 run, 1 failed" in out
     assert "`cayu cloud compass probe show`" in out
-    # Cloud's job carries no cost or per-writer error today, and nothing is said of them.
+    # This job carries no cost or per-writer error.
     assert "USD" not in out
+
+
+def test_writer_rows_show_the_session_and_reason_without_terminal_controls() -> None:
+    proposals = {
+        **_SUCCEEDED["case_proposals"],
+        "writer_outcomes": [
+            {"session_id": "first", "state": "wrote", "cases": 1},
+            {
+                "session_id": "second\nline",
+                "state": "failed",
+                "cases": 0,
+                "error_code": "source_awaiting_approval",
+                "error": "Review the pending answer.\x1b",
+            },
+        ],
+        "writer_outcomes_omitted": 3,
+    }
+    out = "\n".join(_cloud_case_writes.render_job({**_SUCCEEDED, "case_proposals": proposals}))
+    assert "Session first" in out and "1 case" in out
+    assert "Session second?line" in out and "0 cases" in out
+    assert "source_awaiting_approval" in out and "Review the pending answer.?" in out
+    assert "3 more" in out
+    assert "doesn't say why" not in out
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        None,
+        [],
+        [None, {}],
+        "unreadable",
+        [{"state": "wrote", "cases": 2}],
+        [{"error": {}}],
+        [{"state": "failed", "error": "   ", "error_code": "\t"}],
+        [{"state": "wrote", "error": "Other result"}, {"state": "failed"}],
+    ],
+)
+def test_missing_writer_rows_keep_the_probe_hint(rows) -> None:
+    proposals = {**_SUCCEEDED["case_proposals"], "writer_outcomes": rows}
+    out = "\n".join(_cloud_case_writes.render_job({**_SUCCEEDED, "case_proposals": proposals}))
+    assert "cayu cloud compass probe show" in out
+
+
+def test_writer_rows_distinguish_long_session_and_source_ids() -> None:
+    prefix = "same-" * 40
+    rows = [
+        {"session_id": prefix + suffix, "state": "failed", "error": "No answer"}
+        for suffix in ("first", "second")
+    ]
+    rows.append({"source_id": prefix + "third", "state": "skipped", "error_code": "skipped"})
+    proposals = {"writers_failed": 3, "writer_outcomes": rows}
+    out = "\n".join(_cloud_case_writes.render_job(_job(case_proposals=proposals)))
+    for suffix in ("first", "second", "third"):
+        assert prefix + suffix in out
+    assert "probe show" not in out
 
 
 def test_cases_waiting_to_be_proposed_are_not_nothing(

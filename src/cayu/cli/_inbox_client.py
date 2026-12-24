@@ -88,6 +88,11 @@ _RECOVER_REFUSALS = frozenset(
 
 #: The longest `--reason` the inbox takes.
 REASON_MAX_CHARS = 4096
+
+DENY_ANSWER_HELP = (
+    "Denying an answer lets the Agent try again. If case review is on, you can help "
+    "Compass write a case. Give the correct answer in the requested format and explain why."
+)
 #: The longest `--message` and `--answer` a recovery takes (the inbox's own bound).
 RECOVERY_TEXT_MAX_CHARS = 16_384
 

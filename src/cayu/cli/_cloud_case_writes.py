@@ -58,6 +58,7 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote
 
+from cayu._validation import MAX_SESSION_ID_BYTES
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_case_retry import (
     action_command,
@@ -1917,6 +1918,58 @@ def _headline(job: Mapping[str, Any]) -> str:
     return _cell(job.get("status"))
 
 
+def _writer_rows(proposals: Mapping[str, Any]) -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    outcomes = proposals.get("writer_outcomes")
+    explained = 0
+    for item in outcomes if isinstance(outcomes, list) else ():
+        outcome = _mapping(item)
+        writer = {
+            key: value for key, value in outcome.items() if isinstance(value, str) and value.strip()
+        }
+        session, source = writer.get("session_id"), writer.get("source_id")
+        parts = [f"Session {_cell(session, limit=MAX_SESSION_ID_BYTES)}"] if session else []
+        if not parts and source:
+            parts.append(f"Source {_cell(source, limit=MAX_SESSION_ID_BYTES)}")
+        if writer.get("state"):
+            parts.append(_cell(writer["state"]))
+        count = outcome.get("cases")
+        if type(count) is int and count >= 0:
+            parts.append("1 case" if count == 1 else f"{count} cases")
+        if outcome.get("read_back") is True:
+            parts.append("from an earlier job")
+        # A previously failed writer can be skipped and still count as a failure.
+        if writer.get("state") in {"failed", "skipped"} and (
+            writer.get("error") or writer.get("error_code")
+        ):
+            explained += 1
+        for key in ("error_code", "error"):
+            if writer.get(key):
+                parts.append(_cell(writer[key], limit=1000))
+        if parts:
+            rows.append(("Writer", " · ".join(parts)))
+        dropped = outcome.get("dropped")
+        if isinstance(dropped, list):
+            for drop in dropped:
+                reason = _mapping(drop).get("reason")
+                if isinstance(reason, str) and reason:
+                    rows.append(("Dropped case", _cell(reason, limit=1000)))
+    omitted = _count(proposals.get("writer_outcomes_omitted"))
+    if omitted > 0:
+        rows.append(
+            ("Writers omitted", f"{omitted} more " + ("result" if omitted == 1 else "results"))
+        )
+    if _count(proposals.get("writers_failed")) > explained:
+        rows.append(
+            (
+                "Failed writers",
+                "the job doesn't say why each failed; each writer is a Compass probe, "
+                "which keeps its error (`cayu cloud compass probe show`)",
+            )
+        )
+    return rows
+
+
 def render_job(
     job: Mapping[str, Any],
     retry_command: object = None,
@@ -1968,16 +2021,7 @@ def render_job(
         writers, failed = proposals.get("writers"), proposals.get("writers_failed")
         if writers is not None or failed is not None:
             fields.append(("Writers", f"{_cell(writers)} run, {_cell(failed)} failed"))
-        if _count(failed) > 0:
-            # The job counts the writers that failed but doesn't say why each did; each writer
-            # is a fork Compass keeps as a probe, with its error.
-            fields.append(
-                (
-                    "Failed writers",
-                    "the job doesn't say why each failed; each writer is a Compass probe, "
-                    "which keeps its error (`cayu cloud compass probe show`)",
-                )
-            )
+        fields.extend(_writer_rows(proposals))
         if proposals.get("unwritten") is not None:
             fields.append(("Sources unwritten", _cell(proposals.get("unwritten"))))
         cases = _mapping(proposals.get("cases"))

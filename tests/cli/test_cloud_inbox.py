@@ -54,6 +54,19 @@ class _AnyQuery(dict):
         return self.by_path[(method, raw_path.partition("?")[0])]
 
 
+@pytest.mark.parametrize("prefix", [[], ["cloud"]])
+def test_only_deny_help_suggests_an_optional_correction(prefix, capsys) -> None:
+    for decision in ("deny", "approve"):
+        with pytest.raises(SystemExit) as raised:
+            main([*prefix, "inbox", decision, "--help"])
+        assert raised.value.code == 0
+        help_text = " ".join(capsys.readouterr().out.split())
+        assert ("If case review is on" in help_text) == (decision == "deny")
+        if decision == "deny":
+            assert "correct answer in the requested format" in help_text
+            assert "explain why" in help_text
+
+
 def test_help_lists_every_inbox_command(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as raised:
         main(["cloud", "inbox", "--help"])
