@@ -75,6 +75,8 @@ top-level commands are:
   [what your Agents are waiting on a person for](#the-organizations-inbox);
 - `email show|set|senders|held|messages|sending` for an Agent's [own email: its address, who
   may write to it, its mail and what the Organization may send](#agent-email);
+- `notifications emails show|set` for
+  [which notifications reach you by email](#your-notification-email);
 - `eval run|runs|compare|baseline` to [run an Agent's evals](#running-an-agents-evals) and
   read its eval runs;
 - `api-keys create|list|revoke` for the Organization's
@@ -1813,6 +1815,7 @@ are `deploy`, `applications archive`, `deployment promote|discard|retry|cancel|r
 `organizations telemetry enable|disable`,
 `email set`, `email senders add|remove|approve|deny`, `email sending set`,
 `email held release|delete`, `email messages delete|delete-all`,
+`notifications emails set`,
 `organizations tool-guards set|exempt|unexempt` and
 `connections add|connect|authorize|agents|binding|rotate|remove|bind|unbind|approve|decline` and
 `connectors personal`. Commands that
@@ -6580,6 +6583,26 @@ starts again (`resets_at`), and why sending is paused when it is (`paused`: `bou
 `complaints` or `operator`). A developer, an admin or an API key that can read may read it. An
 admin sets the cap, from 0; one over the ceiling is refused with `daily_cap_over_ceiling`, and
 only the install's operator raises that.
+
+## Your notification email
+
+Cayu Cloud can email you about what happens in your Organization, such as an approval that waits.
+Which kinds you get is your own choice, in each Organization:
+
+```console
+cayu cloud notifications emails show
+cayu cloud notifications emails set --on approval question --off budget_alert
+```
+
+`show` lists each `kind` with its title and whether you get it by email (`email`), where your
+Organization sends it to you. `set` turns the kinds it names on or off and leaves the others.
+The choice is about your own notification email: an address you share with other people still
+gets a kind until each of them has turned it off.
+Where there is nothing to choose, `email_choice` is false and `kinds` is empty:
+`email_available` says whether this Cayu Cloud sends notification email at all, and `set` is
+refused with `notification_email_choice_unavailable` or `notification_email_not_configured`. Both
+need a signed-in person, not an API key (`person_required`), and take `--json`. A Cayu Cloud from
+before the choice answers `notification_emails_unsupported`.
 
 ## Tools and knowledge registration
 

@@ -140,6 +140,11 @@ from cayu.cli._cloud_kept_changes import (
     raise_acknowledgement_unsupported,
     raise_kept_change_refusal,
 )
+from cayu.cli._cloud_notification_emails import WRITES as NOTIFICATION_EMAIL_WRITES
+from cayu.cli._cloud_notification_emails import (
+    add_notifications_parser,
+    notifications_command,
+)
 from cayu.cli._cloud_organization_limits import WRITES as ORGANIZATION_LIMIT_WRITES
 from cayu.cli._cloud_organization_limits import (
     add_organization_limits_parser,
@@ -303,6 +308,8 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     **{("inbox", action): "agent" for action in INBOX_DECISIONS},
     # An Agent's address, senders and mail, and the Organization's daily cap.
     **{("email", *action): change for action, change in EMAIL_CHANGES.items()},
+    # The person's own notification email, in the Organization acted in.
+    **{("notifications", "emails", action): "organization" for action in NOTIFICATION_EMAIL_WRITES},
     # The person's own marks, in the Inbox of the Organization acted in.
     **{("inbox", action): "organization" for action in INBOX_MARKS},
     ("eval", "run"): "agent",
@@ -1949,6 +1956,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     add_console_parser(commands, application=_application_slug, seconds=_positive_finite_seconds)
     add_inbox_parser(commands)
     add_email_parser(commands)
+    add_notifications_parser(commands)
 
     add_eval_parser(commands, seconds=_positive_finite_seconds)
 
@@ -3308,6 +3316,8 @@ def _client_command(
             ),
             recovery_arguments=_cloud_recovery_arguments(arguments),
         )
+    if arguments.command == "notifications":
+        return notifications_command(arguments, client=client)
     if arguments.command == "email":
         return email_command(
             arguments,

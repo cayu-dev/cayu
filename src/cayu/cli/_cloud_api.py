@@ -566,6 +566,12 @@ _REPORTED_API_REFUSALS = frozenset(
         (422, "display_name_invalid"),
         (422, "invalid_daily_cap"),
         (503, "agent_service_unavailable"),
+        # `cayu cloud notifications emails`: a person no longer in the Organization, or an
+        # install that sends no notification email or can't leave one person out of it.
+        (403, "organization_membership_required"),
+        (409, "notification_email_choice_unavailable"),
+        (409, "notification_email_not_configured"),
+        (503, "notifications_not_configured"),
         # A settings change's (`cayu cloud settings`): an archived Agent, or settings that
         # changed since they were read; and a source download's (`cayu cloud deployment source`).
         (409, "agent_archived"),
