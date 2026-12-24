@@ -1144,6 +1144,48 @@ def _reconciliation_pricing_evidence(
     )
 
 
+def _publication_safe_model_completion_reconciliation(
+    event: Event,
+    reservation: BudgetStepReservation,
+    *,
+    prepare_event: Callable[[Event], Event],
+    settled_at: datetime,
+) -> BudgetReconciliation:
+    exact = _model_completion_reconciliation(
+        event,
+        reservation,
+        settled_at=settled_at,
+    )
+    try:
+        return _publication_safe_reconciliation(
+            prepare_event,
+            reservation=reservation,
+            reconciliation=exact,
+        )
+    except ValueError as exact_error:
+        fallback = budget_reconciliation_preview(
+            _accounting_reservation_record(reservation),
+            actual_amount=reservation.record.reserved_amount,
+            settlement_kind="conservative",
+            reason=reservation.record.settlement_fallback.reconciliation_reason,
+            occurred_at=settled_at,
+            billing_identity=exact.billing_identity,
+        )
+        try:
+            return _publication_safe_reconciliation(
+                prepare_event,
+                reservation=reservation,
+                reconciliation=fallback,
+            )
+        except Exception as fallback_error:
+            add_exception_note_safely(
+                exact_error,
+                "The prevalidated conservative model-budget publication fallback "
+                f"also failed: {type(fallback_error).__name__}.",
+            )
+            raise exact_error from fallback_error
+
+
 def _model_completion_with_budget_settlement_evidence(
     event: Event,
     reservations: tuple[BudgetStepReservation, ...],
@@ -1164,46 +1206,19 @@ def _model_completion_with_budget_settlement_evidence(
     if not reservations and event.type == EventType.MODEL_COMPLETED:
         return prepared_event
 
-    reconciliations: list[BudgetReconciliation] = []
-    for reservation in reservations:
-        exact = _model_completion_reconciliation(
+    reconciliations = tuple(
+        _publication_safe_model_completion_reconciliation(
             event,
             reservation,
+            prepare_event=prepare_event,
             settled_at=settled_at,
         )
-        try:
-            reconciliation = _publication_safe_reconciliation(
-                prepare_event,
-                reservation=reservation,
-                reconciliation=exact,
-            )
-        except ValueError as exact_error:
-            fallback = budget_reconciliation_preview(
-                _accounting_reservation_record(reservation),
-                actual_amount=reservation.record.reserved_amount,
-                settlement_kind="conservative",
-                reason=reservation.record.settlement_fallback.reconciliation_reason,
-                occurred_at=settled_at,
-                billing_identity=exact.billing_identity,
-            )
-            try:
-                reconciliation = _publication_safe_reconciliation(
-                    prepare_event,
-                    reservation=reservation,
-                    reconciliation=fallback,
-                )
-            except Exception as fallback_error:
-                add_exception_note_safely(
-                    exact_error,
-                    "The prevalidated conservative model-budget publication fallback "
-                    f"also failed: {type(fallback_error).__name__}.",
-                )
-                raise exact_error from fallback_error
-        reconciliations.append(reconciliation)
+        for reservation in reservations
+    )
 
     return _model_completion_with_reconciliation_evidence(
         prepared_event,
-        reconciliations=tuple(reconciliations),
+        reconciliations=reconciliations,
         reservation_ids=tuple(reservation.record.reservation_id for reservation in reservations),
         prepare_event=prepare_event,
     )
@@ -4428,16 +4443,12 @@ class RunLimitController:
         for reservation in reservations:
             record = reservation.record
             if record.status == "active":
-                expected = _model_completion_reconciliation(
-                    prepared_event,
-                    reservation,
-                    settled_at=settled_at,
-                )
                 reconciliations.append(
-                    _publication_safe_reconciliation(
-                        self._event_writer.prepare,
-                        reservation=reservation,
-                        reconciliation=expected,
+                    _publication_safe_model_completion_reconciliation(
+                        prepared_event,
+                        reservation,
+                        prepare_event=self._event_writer.prepare,
+                        settled_at=settled_at,
                     )
                 )
                 continue
