@@ -1012,8 +1012,21 @@ class ToolRoundExecutor:
         tool_calls: list[runtime_records.ToolCallRequest],
     ) -> None:
         expected_ids = {tool_call.id for tool_call in tool_calls}
-        if not expected_ids:
-            return
+        if expected_ids:
+            await self._clear_interrupted_approval(session_id, expected_ids)
+
+    async def clear_interrupted_approval(self, session_id: str) -> None:
+        """Clear the approval an interrupted run was pausing for, if it opened one.
+
+        Only for the run that still owns the session: any pending approval is
+        then its own. Closing the tool round settles the call that asked.
+        """
+
+        await self._clear_interrupted_approval(session_id, None)
+
+    async def _clear_interrupted_approval(
+        self, session_id: str, expected_ids: set[str] | None
+    ) -> None:
         checkpoint = await self._session_store.load_checkpoint(session_id)
         if checkpoint is None:
             return
@@ -1023,7 +1036,9 @@ class ToolRoundExecutor:
             redactor=self._secret_redactor,
             consume_on_rejection=True,
         )
-        if pending_approval is None or pending_approval.tool_call_id not in expected_ids:
+        if pending_approval is None or (
+            expected_ids is not None and pending_approval.tool_call_id not in expected_ids
+        ):
             return
         await self._session_store.transform_checkpoint(
             session_id,

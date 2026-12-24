@@ -194,6 +194,7 @@ class RecoveryAbandonedTurnRequest:
     active_run: ActiveSessionRun[SessionUsageTracker] | None
     execution_profile: ExecutionProfileIdentity | None = None
     invocation_context: InvocationContext | None = None
+    run_publishes_stop: bool = False
 
 
 @dataclass(frozen=True)
@@ -218,3 +219,6 @@ class RecoveryAbandonedSessionRequest:
     # therefore cannot rely on the outer cancellation handler to retry. Keep a
     # durable repair marker if terminal-event publication fails.
     retain_terminal_publication_repair: bool = False
+    # The cancelled run is still there to publish a stop that interrupts it. The
+    # store refuses this finalization once that stop has moved the session on.
+    run_publishes_stop: bool = False

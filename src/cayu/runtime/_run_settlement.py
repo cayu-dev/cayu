@@ -30,6 +30,7 @@ from cayu.sessions._invocation_scope import (
     _activate_session_interaction,
     _current_session_interaction_id,
     _deactivate_session_interaction,
+    _latest_session_invocation_interaction_is_settled,
 )
 from cayu.sessions._invocation_terminal_decision import (
     InvocationTerminalDecision,
@@ -75,7 +76,11 @@ class _Owed(Enum):
 
 
 class OutcomeStage(IntEnum):
-    """Monotonic settlement progress. ``settle`` resumes from the recorded stage."""
+    """Settlement progress. ``settle`` resumes from the recorded stage.
+
+    It only advances, except that ``withdraw_uncommitted`` takes back a decision
+    that was recorded before its write and never committed.
+    """
 
     ADMITTED = 0
     DECIDED = 1
@@ -131,6 +136,23 @@ class RunLedger:
         if stage > self.stage:
             self.stage = stage
         if stage >= OutcomeStage.TERMINAL_PUBLISHED:
+            self.remainder = None
+
+    def withdraw_uncommitted(self) -> None:
+        """Take back a decision recorded before its write, which a stop beat.
+
+        An approval pause is recorded before it commits. When a stop moves the
+        session on first, settlement must find the stop, as for a run that
+        decided nothing. The check here is only this process's note that a pause
+        committed, and a lost acknowledgement leaves none. What protects a
+        committed pause is that settlement then reads durable state, and
+        publishes the decision it finds before it asks who owns a failure.
+        """
+
+        if self.stage is OutcomeStage.DECIDED and not (
+            _latest_session_invocation_interaction_is_settled(self.session_id)
+        ):
+            self.stage = OutcomeStage.ADMITTED
             self.remainder = None
 
     def settlement_finishes_remainder(self, error: BaseException | None) -> bool:

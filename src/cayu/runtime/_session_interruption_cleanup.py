@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
 
 from cayu._exception_groups import (
     _failure_without_existing_exception_identities,
     exception_group_children,
+    exception_tree_contains,
     iter_exception_tree,
     set_exception_cause,
 )
@@ -30,14 +32,16 @@ from cayu.runtime._model_errors import detach_billing_identity_cancellation
 from cayu.runtime._pending_tool_round_recovery import PendingToolRoundRecovery
 from cayu.runtime._recovery_ownership import RecoveryOwnership
 from cayu.runtime._run_limits import SessionUsageTracker
+from cayu.runtime._run_settlement import RunLedger
 from cayu.runtime._session_control import ActiveSessionRun
 from cayu.runtime._session_finalization import SessionFinalization
+from cayu.runtime._session_steering import has_promoted_safe_stop
 from cayu.runtime._tool_effect_state import ToolEffectReconciliationRequired
 from cayu.runtime._tool_round_executor import InterruptedToolRoundRequest
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions._invocation_scope import _mark_session_invocation_terminal_event
-from cayu.sessions.records import Session, SessionStatus
+from cayu.sessions.records import Session, SessionStatus, SessionStatusConflict
 from cayu.sessions.store import SessionStore
 from cayu.workspaces.observation_recovery import (
     retain_workspace_observation_pending_cancellation_requests,
@@ -552,6 +556,58 @@ class SessionInterruptionCleanup:
                     historical_cancellation_requests=(historical_cancellation_requests),
                 )
         return propagated_failure
+
+    async def stop_that_ended_pause(
+        self,
+        ended: BaseException,
+        *,
+        session: Session,
+        ledger: RunLedger | None,
+    ) -> tuple[bool, bool]:
+        """Whether a stop ended a pause's write, and whether it is a safe stop.
+
+        The durable status decides: a session ``INTERRUPTING`` under this run's
+        epoch owes that stop its publication, whether the stop cancelled the
+        write or the store refused the write or one of its replays. A failure
+        that is neither is the pause's own. The status is read here again after a
+        failed read, because the run's caller acts on ``ended`` before settlement
+        does. One that stays unreadable is not taken for a stop.
+        """
+
+        if not isinstance(ended, asyncio.CancelledError) and not exception_tree_contains(
+            ended, SessionStatusConflict
+        ):
+            return False, False
+        found: list[tuple[bool, bool]] = []
+
+        async def read() -> None:
+            current = await self.session_store.load(session.id)
+            stopped = (
+                current is not None
+                and current.status is SessionStatus.INTERRUPTING
+                and current.instance_id == session.instance_id
+                and current.run_epoch == session.run_epoch
+            )
+            found.append(
+                (stopped, stopped and await has_promoted_safe_stop(self.session_store, session))
+            )
+
+        async def classify() -> None:
+            for _ in range(2):
+                with contextlib.suppress(Exception):
+                    return await read()
+            await read()
+
+        failures = await self._recovery_ownership.run_cleanup_steps(
+            authoritative_failure=ended,
+            steps=(("cancelled pause interruption classification", classify),),
+        )
+        if failures or not found:
+            return False, False
+        if ledger is not None and found[0][0]:
+            # Settlement publishes the stop if the run can't.
+            ledger.withdraw_uncommitted()
+        return found[0]
 
     async def close_durable_pending_tool_round_after_interrupt(
         self,

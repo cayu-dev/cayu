@@ -1303,6 +1303,18 @@ async def _provider_operation_owns_model_completion(
 _ABANDONED_RUN_REASON = "event_stream_closed"
 
 
+def _abandonable_statuses(run_publishes_stop: bool) -> set[SessionStatus]:
+    """Statuses a cancelled run may be finalized as abandoned from.
+
+    A stop can move the session to ``INTERRUPTING`` without a terminal decision
+    while a tool round is open. When the run itself publishes that stop, the
+    status check of the store's own write is what keeps cleanup from replacing it.
+    """
+
+    statuses = {SessionStatus.PENDING, SessionStatus.RUNNING}
+    return statuses if run_publishes_stop else {*statuses, SessionStatus.INTERRUPTING}
+
+
 class SessionFinalization:
     """Own session terminal transitions, interruption settlement and run-limit closure."""
 
@@ -2822,6 +2834,7 @@ class SessionFinalization:
         execution_profile: ExecutionProfileIdentity | None,
         invocation_context: InvocationContext | None,
         finalize_unsettled: bool,
+        run_publishes_stop: bool,
         expected_recovery_claim_id: str | None,
     ) -> None:
         """Consume transition handoff evidence outside the main run loop."""
@@ -2868,6 +2881,7 @@ class SessionFinalization:
             interaction_transition_recovery_claim_id=expected_recovery_claim_id,
             execution_profile=execution_profile,
             invocation_context=invocation_context,
+            run_publishes_stop=run_publishes_stop,
         )
         if interaction_transition_failures and interaction_transition is not None:
             committed_transition_recorded = False
@@ -2946,13 +2960,18 @@ class SessionFinalization:
         execution_profile: ExecutionProfileIdentity | None = None,
         model_completion_failure: BaseException | None = None,
         finalize_unsettled_cancellation: bool = True,
+        run_publishes_stop: bool = False,
         expected_recovery_claim_id: str | None = None,
         terminal_event: Event | None = None,
         terminal_decision: InvocationTerminalDecision | None = None,
         allow_released_invocation_authority: bool = False,
         owed_outcome: OwedOutcome | None = None,
     ) -> tuple[Session, Event | None, bool]:
-        """Publish from a caller not enclosed by ``_run_session`` cleanup."""
+        """Publish from a caller not enclosed by ``_run_session`` cleanup.
+
+        ``run_publishes_stop`` says the caller settles a stop that cancels this
+        publication, so abandoned-run cleanup must leave that stop to it.
+        """
 
         if invocation_context is not None and (
             registered_agent is not invocation_context.registered_agent
@@ -2989,6 +3008,7 @@ class SessionFinalization:
                 execution_profile=execution_profile,
                 invocation_context=invocation_context,
                 finalize_unsettled=finalize_unsettled_cancellation,
+                run_publishes_stop=run_publishes_stop,
                 expected_recovery_claim_id=expected_recovery_claim_id,
             )
             raise
@@ -5395,6 +5415,7 @@ class SessionFinalization:
                     active_run=request.active_run,
                     execution_profile=request.execution_profile,
                     invocation_context=request.invocation_context,
+                    run_publishes_stop=request.run_publishes_stop,
                 )
             )
         except InteractionLifecyclePublicationRejected:
@@ -5433,11 +5454,7 @@ class SessionFinalization:
                 with _invocation_lifecycle_authority_read_scope():
                     finalized = await self.session_store.transition_status_and_checkpoint(
                         request.session.id,
-                        from_statuses={
-                            SessionStatus.PENDING,
-                            SessionStatus.RUNNING,
-                            SessionStatus.INTERRUPTING,
-                        },
+                        from_statuses=_abandonable_statuses(request.run_publishes_stop),
                         to_status=SessionStatus.INTERRUPTED,
                         checkpoint_transform=refuse_recorded_terminal_decision,
                     )
@@ -5869,7 +5886,13 @@ class SessionFinalization:
             registered_environment=request.registered_environment,
             environment_name=request.environment_name,
             to_status=SessionStatus.INTERRUPTED,
+            from_statuses=(
+                _abandonable_statuses(run_publishes_stop=True)
+                if request.run_publishes_stop
+                else None
+            ),
             execution_profile=request.execution_profile,
+            run_publishes_stop=request.run_publishes_stop,
         )
         if request.run_started_at is not None and request.usage_tracker is not None:
             await self.emit_turn_completed_once(

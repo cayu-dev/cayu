@@ -623,11 +623,14 @@ class SessionOutcomePublication:
         *,
         enclosed: bool = False,
         foreground_child: bool = False,
+        run_publishes_stop: bool = False,
     ) -> AsyncGenerator[Event, None]:
         """Commit an interruption with the decision of what it owes, then publish that.
 
         ``enclosed`` publishes from inside the run's own cleanup; every pause is
-        published from its sibling handlers instead.
+        published from its sibling handlers instead. ``run_publishes_stop`` lets a
+        stop that lands first win: the pause then commits only while the session
+        runs, and the run publishes the stop.
         """
 
         state = context.state
@@ -660,9 +663,12 @@ class SessionOutcomePublication:
                     registered_environment=context.registered_environment,
                     environment_name=context.environment_name,
                     to_status=SessionStatus.INTERRUPTED,
-                    from_statuses={SessionStatus.RUNNING} if foreground_child else None,
+                    from_statuses=(
+                        {SessionStatus.RUNNING} if foreground_child or run_publishes_stop else None
+                    ),
                     # The engine settles a stop that cancels the child pause's write.
                     finalize_unsettled_cancellation=not foreground_child,
+                    run_publishes_stop=run_publishes_stop,
                     execution_profile=context.execution_profile,
                     owed_outcome=await prepared_outcome(
                         context, terminal_event, self._session_finalization
@@ -812,7 +818,7 @@ class SessionOutcomePublication:
             exc.approval,
         )
         async with contextlib.aclosing(
-            self.publish_interrupted_outcome(context, terminal_event)
+            self.publish_interrupted_outcome(context, terminal_event, run_publishes_stop=True)
         ) as outcome_events:
             async for event in outcome_events:
                 yield event

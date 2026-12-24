@@ -6354,6 +6354,8 @@ class SessionEngine(BeforeStopPolicies):
                     session_id=outcome_state.session.id,
                     run_epoch=invocation_context.binding.run_epoch,
                     invocation_context=invocation_context,
+                    # Without a decision, the caller that owns this run settles it.
+                    failure_owned_by_body=True,
                 )
                 local_outcome_ledger.local_release.append(
                     lambda: _clear_session_interaction_settlement(outcome_state.session.id)
@@ -6865,53 +6867,32 @@ class SessionEngine(BeforeStopPolicies):
                 _mark_session_invocation_terminal_event(terminal_event)
             return failures
 
-        async def settle_stop_that_cancelled_pause(
-            cancellation: asyncio.CancelledError,
-        ) -> list[Event] | None:
-            """Publish a stop that cancelled a pause's write, as an ordinary await would.
+        async def close_round_of_stopped_pause() -> list[Event]:
+            await materialize_deferred_messages_after_failure()
+            if not close_new_pending_round_on_interrupt:
+                return []
+            await self._tool_round_executor.clear_interrupted_approval(outcome_state.session.id)
+            closing = self._interruption_cleanup.close_durable_pending_tool_round_after_interrupt(
+                session=outcome_state.session,
+                registered_agent=registered_agent,
+                registered_environment=registered_environment,
+                execution_profile=execution_profile,
+                invocation_context=invocation_context,
+            )
+            return [event async for event in closing]
+
+        async def settle_stop_that_ended_pause(ended: BaseException, settled: list[Event]) -> None:
+            """Publish a stop that ended a pause's write, as an ordinary await would.
 
             Pause handlers sit beside this run's cancellation handler, not inside
             it. A stop recorded under this run's epoch still owes its publication
-            here, before cleanup gives up the fence. ``None`` means the
-            cancellation propagates.
+            here, before cleanup gives up the fence. ``settled`` receives the events
+            to yield, also when publication fails after the round was closed.
+            ``ended`` propagates when no stop is owed.
             """
-            session_id = outcome_state.session.id
-            owed: tuple[bool, bool] | None = None
-
-            async def classify() -> None:
-                nonlocal owed
-                current = await self.session_store.load(session_id)
-                requested = (
-                    current is not None
-                    and current.status is SessionStatus.INTERRUPTING
-                    and current.run_epoch == outcome_state.session.run_epoch
-                )
-                owed = (
-                    requested,
-                    requested and await self._has_promoted_safe_stop(outcome_state.session),
-                )
-
-            failures = await self._recovery_ownership.run_cleanup_steps(
-                authoritative_failure=cancellation,
-                steps=(("cancelled pause interruption classification", classify),),
-            )
-            if failures or owed is None or not owed[0]:
-                return None
             stop_events: list[Event] = []
 
-            async def finish_requested_interruption() -> None:
-                await materialize_deferred_messages_after_failure()
-                if close_new_pending_round_on_interrupt:
-                    async for event in (
-                        self._interruption_cleanup.close_durable_pending_tool_round_after_interrupt(
-                            session=outcome_state.session,
-                            registered_agent=registered_agent,
-                            registered_environment=registered_environment,
-                            execution_profile=execution_profile,
-                            invocation_context=invocation_context,
-                        )
-                    ):
-                        stop_events.append(event)
+            async def publish_stop() -> None:
                 async for event in self._session_finalization.handle_session_interrupted(
                     session=outcome_state.session,
                     registered_agent=registered_agent,
@@ -6925,33 +6906,51 @@ class SessionEngine(BeforeStopPolicies):
                 ):
                     stop_events.append(event)
 
-            if owed[1]:
+            async def finish_stop() -> None:
+                await close_round_of_stopped_pause()
+                await publish_stop()
+
+            stopped, promoted = await self._interruption_cleanup.stop_that_ended_pause(
+                ended, session=outcome_state.session, ledger=run_ledger
+            )
+            if not stopped:
+                raise ended
+            if promoted and isinstance(ended, asyncio.CancelledError):
                 # A safe stop never cancels the run: the cancellation is the
                 # caller's own, so settle the stop and still propagate it.
                 await _run_interaction_transition_cancellation_cleanup_steps(
-                    cancellation,
+                    ended,
                     supervisor=self._recovery_cleanup_supervisor,
-                    steps=(("cooperative interruption settlement", finish_requested_interruption),),
+                    steps=(("cooperative interruption settlement", finish_stop),),
                 )
-                return None
+                raise ended
             clear_current_task_cancellation()
-            await finish_requested_interruption()
-            return stop_events
+            settled.extend(await close_round_of_stopped_pause())
+            await publish_stop()
+            settled.extend(stop_events)
 
         async def publish_pause(pause: AsyncGenerator[Event, None]) -> AsyncGenerator[Event, None]:
-            """Publish a pause, or the stop that cancelled its write."""
+            """Publish a pause, or the stop that cancelled its write or beat it to the store."""
+            settled: list[Event] = []
             try:
                 async for event in pause:
                     yield event
                 decided_outcome_published()
-            except asyncio.CancelledError as cancellation:
-                stop_events = await settle_stop_that_cancelled_pause(cancellation)
-                if stop_events is None:
-                    raise
-                for event in stop_events:
-                    yield event
+            except (asyncio.CancelledError, SessionStatusConflict, ExceptionGroup) as ended:
+                # A stop that won the write may be about to cancel its own publication.
+                self._session_control.begin_emitting_interrupted(outcome_state.session.id)
+                try:
+                    await settle_stop_that_ended_pause(ended, settled)
+                finally:
+                    self._session_control.end_emitting_interrupted(outcome_state.session.id)
             finally:
-                await close_undecided_outcome(pause)
+                try:
+                    # Nothing a stop owes waits for the consumer, who may stop reading at
+                    # any event, or close the stream there from another task.
+                    for event in settled:
+                        yield event
+                finally:
+                    await close_undecided_outcome(pause)
 
         try:
             work_attempt = invocation_context.work_attempt
@@ -9301,14 +9300,12 @@ class SessionEngine(BeforeStopPolicies):
                 materialize_deferred_messages_after_failure=materialize_deferred_messages_after_failure,
             )
             # An approval pause has always been settled by its own publication,
-            # even when the run ends before its transition commits.
+            # even when the run ends before its transition commits. Only a stop that
+            # lands first withdraws this.
             retain_decided_outcome()
-            try:
-                async for event in decided_outcome:
+            async with contextlib.aclosing(publish_pause(decided_outcome)) as pause_events:
+                async for event in pause_events:
                     yield event
-                decided_outcome_published()
-            finally:
-                await close_undecided_outcome(decided_outcome)
         except SessionWakeScheduled as exc:
             decided_outcome = self._session_outcomes.pause_for_wake(
                 outcome_context(),
