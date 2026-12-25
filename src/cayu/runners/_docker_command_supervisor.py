@@ -34,6 +34,8 @@ if __package__:
 
 MAX_LAUNCH_BYTES = 128 * 1024
 CLEANUP_SECONDS = 2.0
+# How long a supervisor that stopped its command at the deadline waits to be verified.
+VERIFICATION_HOLD_SECONDS = 30.0
 RECEIPT_OVERHEAD_BYTES = 4096  # Identity, digests, counts and JSON around the output.
 
 
@@ -160,6 +162,7 @@ def main() -> int:
         "directory",
         "fallback_directory",
         "timeout_seconds",
+        "hold_after_timeout",
         "output_limit",
         "request_sha256",
     }:
@@ -172,6 +175,7 @@ def main() -> int:
     fallback = launch["fallback_directory"]
     timeout, limit = launch["timeout_seconds"], launch["output_limit"]
     request_sha256 = launch["request_sha256"]
+    hold_after_timeout = launch["hold_after_timeout"]
     if (
         type(argv) is not list
         or not argv
@@ -182,6 +186,7 @@ def main() -> int:
         or not os.path.isabs(fallback)
         or type(timeout) is not int
         or not 1 <= timeout <= 86_400
+        or type(hold_after_timeout) is not bool
         or type(limit) is not int
         or not 0 <= limit <= MAX_OUTPUT_BYTES
         or type(request_sha256) is not str
@@ -258,7 +263,8 @@ def main() -> int:
                     break
                 if cleanup_deadline is not None and time.monotonic() >= cleanup_deadline:
                     return 125  # No positive settlement; never publish terminal evidence.
-        if direct_status is None or interrupted:
+        # A stop request that arrives after the deadline does not change the outcome.
+        if direct_status is None or (interrupted and not timed_out):
             return 125
         payload = {
             "schema": SCHEMA,
@@ -275,6 +281,13 @@ def main() -> int:
         if reservation is not None:
             os.close(reservation)  # Frees the space that the receipt needs now.
         _publish(directory_fd, document)
+        if timed_out and hold_after_timeout:
+            # The host keeps the container only if it can find this process,
+            # stop it and then see nothing left behind. The receipt is already
+            # durable, so a host that is gone loses nothing.
+            hold_until = time.monotonic() + VERIFICATION_HOLD_SECONDS
+            while not interrupted and time.monotonic() < hold_until:
+                time.sleep(0.01)
         return 0
     finally:
         if not settled:

@@ -25,6 +25,7 @@ from cayu.environments import (
     EnvironmentFactoryRequest,
 )
 from cayu.runners import DockerImageIdentity, ExecCommand
+from cayu.runners.docker import DOCKER_COMMAND_STATE_DIR
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.tools import (
     CommandPolicy,
@@ -370,30 +371,45 @@ async def _exercise_timeout_cleanup(
             environment_name="coding",
         )
         assert bound.workspace is not None
-        detached = await RunCommandTool(toolchain_profile=profile).run(
-            ToolContext(
+        # The second call runs in the container that the first one's timeout kept.
+        for app_tool_call in (False, True):
+            arguments = {"selector": "detached-timeout", "args": []}
+            ctx = ToolContext(
                 session_id=f"live-{label}-timeout",
                 agent_name="agent",
                 environment_name="coding",
                 workspace_id=bound.workspace.id,
+                idempotency_key="invocation",
                 workspace=bound.workspace,
-                runner=runner,
-            ),
-            {"selector": "detached-timeout", "args": []},
-        )
-        assert detached.is_error is True
-        assert detached.structured["status"] == "timed_out"
-        # Cayu verified that the detached descendant exited, so the container
-        # and its workspace stay usable.
-        assert detached.structured["workspace_mutation_settlement"] == "complete"
-        detached_pid = int(detached.structured["stdout"].strip())
-        assert detached_pid > 1
-        assert runner.lifecycle_state == "reusable"
-        settled = await runner.exec(
-            ExecCommand.process("sh", "-c", f"test ! -e /proc/{detached_pid}"),
-            timeout_s=10,
-        )
-        assert settled.exit_code == 0
+                runner=invocation_runner_handle(
+                    runner,
+                    redactor_snapshot_provider=lambda: InvocationRedactorSnapshot(
+                        revision=0, redactor=SecretRedactor()
+                    ),
+                ),
+            )
+            if app_tool_call:
+                # As in an app: the command gets a durable receipt.
+                _bind_app_tool_call(ctx, tool_name="run_command", arguments=arguments)
+            detached = await RunCommandTool(toolchain_profile=profile).run(ctx, arguments)
+            assert detached.is_error is True
+            assert detached.structured["status"] == "timed_out"
+            # Cayu verified that the detached descendant exited, so the container
+            # and its workspace stay usable.
+            assert detached.structured["workspace_mutation_settlement"] == "complete"
+            detached_pid = int(detached.structured["stdout"].strip())
+            assert detached_pid > 1
+            assert runner.lifecycle_state == "reusable"
+            settled = await runner.exec(
+                ExecCommand.process("sh", "-c", f"test ! -e /proc/{detached_pid}"),
+                timeout_s=10,
+            )
+            assert settled.exit_code == 0
+            receipt = await runner.exec(
+                ExecCommand.bash(f"ls {DOCKER_COMMAND_STATE_DIR}/receipt-*/receipt.json"),
+                timeout_s=10,
+            )
+            assert (receipt.exit_code == 0) is app_tool_call
     finally:
         if created.release is not None:
             await created.release(EnvironmentFactoryReleaseAction.DISCARD)

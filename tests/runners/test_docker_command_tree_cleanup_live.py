@@ -10,10 +10,12 @@ import subprocess
 from uuid import uuid4
 
 import pytest
+from tests.runners.test_docker_durable_commands import prepare
 
 from cayu.runners.base import ExecCommand
 from cayu.runners.docker import DOCKER_COMMAND_STATE_DIR, DockerRunner
 from cayu.runners.docker_workload import DockerImageIdentity, DockerWorkloadRestrictions
+from cayu.vaults import SecretRedactor
 
 pytestmark = pytest.mark.process
 
@@ -151,13 +153,90 @@ def test_timed_out_command_tree_is_stopped_and_container_is_kept(kind: str) -> N
             assert {detail.name: detail.value for detail in claim.adapter_details} == {
                 "container_cleanup": True,
                 "command_tree_cleanup": True,
-                "receipt_command_tree_cleanup": False,
+                "receipt_command_tree_cleanup": True,
                 "exact_container_owner": True,
             }
         finally:
             await runner.close()
         assert runner.container_id is not None
         assert not _container_exists(docker, runner.container_id)
+
+    asyncio.run(run())
+
+
+async def _exec_with_receipt(runner: DockerRunner, script: str, *, timeout_s: int):
+    command = ExecCommand.process("sh", "-c", script)
+    _, receipt = prepare(runner, command, timeout_s=timeout_s)
+    return await runner.exec_with_receipt(
+        command,
+        receipt=receipt,
+        redactor=SecretRedactor(),
+        cwd=None,
+        env=None,
+        timeout_s=timeout_s,
+        stdin=None,
+        output_limit_bytes=1024,
+    )
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_interrupted_receipt_command_tree_is_stopped_and_container_is_kept(cancel: bool) -> None:
+    docker, image_identity = _docker_and_image()
+
+    async def run() -> None:
+        runner = await _strict_runner(docker, image_identity)
+        try:
+            script = f"echo partial; {_TREE_SCRIPT}"
+            if cancel:
+                task = asyncio.create_task(_exec_with_receipt(runner, script, timeout_s=60))
+                started = ExecCommand.bash(
+                    f'while test "$(cat {_PIDS} 2>/dev/null | wc -l)" -lt 3; do sleep 0.05; done'
+                )
+                assert (await runner.exec(started, timeout_s=20)).exit_code == 0
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError) as cancelled:
+                    await task
+                artifacts = cancelled.value.artifacts  # type: ignore[attr-defined]
+            else:
+                timed_out = await _exec_with_receipt(runner, script, timeout_s=2)
+                assert timed_out.timed_out is True
+                assert timed_out.stdout == "partial\n"
+                artifacts = timed_out.artifacts
+
+            assert {(item["action"], item["status"]) for item in artifacts} == {
+                ("kill_command", "completed")
+            }
+            assert "evidence" not in artifacts[-1]  # The host's own check, not the receipt's.
+            assert runner.lifecycle_state == "reusable"
+            assert runner.container_id is not None
+            assert _container_exists(docker, runner.container_id)
+            await _recorded_pids_are_gone(runner)
+        finally:
+            await runner.close()
+
+    asyncio.run(run())
+
+
+def test_receipt_command_that_kills_its_supervisor_loses_the_container() -> None:
+    docker, image_identity = _docker_and_image()
+
+    async def run() -> None:
+        runner = await _strict_runner(docker, image_identity)
+        try:
+            with pytest.raises(RuntimeError, match="terminal evidence is unavailable") as failed:
+                await _exec_with_receipt(
+                    runner, "setsid sleep 300 & kill -KILL $PPID; sleep 300", timeout_s=20
+                )
+            artifacts = failed.value.artifacts  # type: ignore[attr-defined]
+            assert [(item["action"], item["status"]) for item in artifacts] == [
+                ("kill_command", "failed"),
+                ("kill_sandbox", "completed"),
+            ]
+            assert runner.lifecycle_state == "closed"
+            assert runner.container_id is not None
+            assert not _container_exists(docker, runner.container_id)
+        finally:
+            await runner.close()
 
     asyncio.run(run())
 

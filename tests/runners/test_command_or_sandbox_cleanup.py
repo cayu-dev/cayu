@@ -405,38 +405,6 @@ def test_docker_without_a_trusted_observer_always_removes_container(
     assert len(docker.issued) == 2
 
 
-def test_docker_durable_receipt_cleanup_uses_container_removal(monkeypatch) -> None:
-    issued: list[list[str]] = []
-
-    async def fake_run_subprocess(command, **kwargs):
-        del kwargs
-        issued.append(command.argv)
-        return ExecResult()
-
-    monkeypatch.setattr("cayu.runners.docker.run_subprocess", fake_run_subprocess)
-    runner = _docker_runner()
-
-    async def cleanup():
-        from cayu.runners.docker import _DockerCommandHandle
-
-        handle = _DockerCommandHandle(
-            docker_path="/usr/bin/docker",
-            name="a1",
-            pid_file="/tmp/cayu-docker-commands/unused.pid",
-            docker_cli_env_allowlist=(),
-        )
-        return await runner._cleanup_command(
-            handle=handle, policy="command_or_sandbox", durable=True
-        )
-
-    result = asyncio.run(cleanup())
-
-    assert [(item["action"], item["status"]) for item in result.artifacts] == [
-        ("kill_sandbox", "completed")
-    ]
-    assert issued == [["/usr/bin/docker", "rm", "-f", "a1"]]
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell process groups")
 def test_shell_supervisor_cleanup_signals_its_process_group(tmp_path) -> None:
     process = subprocess.Popen(["sleep", "30"], start_new_session=True)
@@ -828,13 +796,13 @@ def _bind_app_tool_call(ctx: ToolContext, *, tool_name: str, arguments: dict[str
 
 @pytest.mark.parametrize("tool_name", ["run_command", "run_check"])
 @pytest.mark.parametrize("app_tool_call", [False, True])
-def test_receipt_backed_coding_commands_remove_the_container_on_timeout(
-    monkeypatch, tmp_path, tool_name: str, app_tool_call: bool
+@pytest.mark.parametrize("verified", [False, True])
+def test_coding_command_timeout_keeps_the_container_only_after_a_verified_stop(
+    monkeypatch, tmp_path, tool_name: str, app_tool_call: bool, verified: bool
 ) -> None:
     # Inside an app's tool call, run_command and run_check get a durable
-    # receipt, and a receipt-backed command's timeout always removes the
-    # container, even under command_or_sandbox. Only a call without that
-    # authority (a bare ToolContext) gets the verified command-level stop.
+    # receipt. Its guest program is found and verified by the same observer
+    # as the supervisor of a call without that authority (a bare ToolContext).
     import cayu.tools.named_checks as named_checks
     import cayu.tools.structured_commands as structured_commands
 
@@ -843,7 +811,7 @@ def test_receipt_backed_coding_commands_remove_the_container_on_timeout(
 
     monkeypatch.setattr(structured_commands, "ensure_coding_toolchain_runner_admission", admitted)
     monkeypatch.setattr(named_checks, "ensure_coding_toolchain_runner_admission", admitted)
-    docker = _GuestDocker()
+    docker = _GuestDocker(verified=ExecResult(exit_code=0 if verified else 1))
     monkeypatch.setattr("cayu.runners.docker.run_subprocess", docker)
     authority = DockerCodingCommandAuthority(
         selector="tests",
@@ -887,13 +855,11 @@ def test_receipt_backed_coding_commands_remove_the_container_on_timeout(
         tool = RunCommandTool(toolchain_profile=profile)
         arguments = {"selector": "tests", "args": []}
     runner = _evidence_runner()
-    # The capability says so: the command-level stop is reported for commands
-    # without a receipt only.
     claim = runner.execution_capability_evidence().claim_for("confirmed_cancellation")
     assert claim is not None
     details = {detail.name: detail.value for detail in claim.adapter_details}
     assert details["command_tree_cleanup"] is True
-    assert details["receipt_command_tree_cleanup"] is False
+    assert details["receipt_command_tree_cleanup"] is True
     ctx = ToolContext(
         session_id="session",
         agent_name="agent",
@@ -915,15 +881,21 @@ def test_receipt_backed_coding_commands_remove_the_container_on_timeout(
 
     assert result.is_error is True
     assert result.structured["timed_out"] is True
-    receipt_launched = any(guest_program() in argv for argv in docker.issued)
+    receipt_launches = [argv for argv in docker.issued if guest_program() in argv]
+    assert len(receipt_launches) == int(app_tool_call)
     if app_tool_call:
-        assert receipt_launched
-        assert _cleanup_steps(result.structured["artifacts"]) == [("kill_sandbox", "completed")]
-        assert runner.lifecycle_state == "closed"
-        assert docker.removed
-        assert not any(_is_observer(argv, "find") for argv in docker.issued)
-    else:
-        assert not receipt_launched
+        (find,) = (argv for argv in docker.issued if _is_observer(argv, "find"))
+        # An unpredictable argument that the host chose before dispatch.
+        assert _observer_args(find) == ["find", receipt_launches[0][-1], "1.0"]
+        assert receipt_launches[0][-1].startswith("/tmp/cayu-docker-commands/")
+    if verified:
         assert _cleanup_steps(result.structured["artifacts"]) == [("kill_command", "completed")]
         assert runner.lifecycle_state == "reusable"
         assert not docker.removed
+    else:
+        assert _cleanup_steps(result.structured["artifacts"]) == [
+            ("kill_command", "failed"),
+            ("kill_sandbox", "completed"),
+        ]
+        assert runner.lifecycle_state == "closed"
+        assert docker.removed

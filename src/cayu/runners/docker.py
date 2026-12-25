@@ -1299,6 +1299,11 @@ _COMMAND_TREE_OBSERVER_SYSTEM_TREES = (
 _COMMAND_TREE_OBSERVER_USER = "0:0"
 _COMMAND_TREE_START_SECONDS = 1.0
 _COMMAND_TREE_SETTLE_SECONDS = 2.0
+# How much longer than the guest's own deadline the host waits for a receipt
+# command. The longer one covers a guest that must still stop its tree and exit;
+# the shorter one a guest that publishes its receipt and then waits to be verified.
+_RECEIPT_TIMEOUT_GRACE_SECONDS = 5
+_RECEIPT_VERIFICATION_GRACE_SECONDS = 2
 # Bounds the one container lookup made after a failed command, before cleanup.
 _CONTAINER_LOSS_PROBE_TIMEOUT_SECONDS = 5
 _DOCKER_CONTAINER_MISSING_MARKERS = ("no such container", "no such object")
@@ -3283,6 +3288,11 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
         )
 
         evidence = self._runtime_evidence
+        command_tree_cleanup = (
+            self.timeout_cleanup == "command_or_sandbox"
+            and self.cancellation_cleanup == "command_or_sandbox"
+            and _command_tree_is_verifiable(evidence)
+        )
         if evidence is None:
             unsupported = {
                 "untrusted_code_isolation": "docker_untrusted_isolation_unsupported",
@@ -3443,19 +3453,12 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                     details=(
                         # Container removal is the policy or its fallback.
                         CapabilityDetail(name="container_cleanup", value=True),
+                        CapabilityDetail(name="command_tree_cleanup", value=command_tree_cleanup),
+                        # The same stop for a command with a durable receipt
+                        # (run_command and run_check in an app's tool call).
                         CapabilityDetail(
-                            name="command_tree_cleanup",
-                            value=(
-                                self.timeout_cleanup == "command_or_sandbox"
-                                and self.cancellation_cleanup == "command_or_sandbox"
-                                and _command_tree_is_verifiable(evidence)
-                            ),
+                            name="receipt_command_tree_cleanup", value=command_tree_cleanup
                         ),
-                        # A command with a durable receipt (run_command and
-                        # run_check inside an app's tool call) has no
-                        # command-level stop: its timeout or cancellation
-                        # always removes the container.
-                        CapabilityDetail(name="receipt_command_tree_cleanup", value=False),
                         CapabilityDetail(name="exact_container_owner", value=True),
                     ),
                 ),
@@ -4011,6 +4014,11 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
             handle.tree_observer_writable_paths = _guest_writable_paths(
                 self._runtime_evidence.restrictions
             )
+        verify_timeout = (
+            receipt is not None
+            and self.timeout_cleanup == "command_or_sandbox"
+            and handle.tree_observer_writable_paths is not None
+        )
         with runner_env_file(environment) as env_file:
             environment = {}
             argv = _build_docker_exec_argv(
@@ -4036,6 +4044,9 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                     "-S",
                     "-c",
                     command_receipt.guest_program(),
+                    # Unused by the program: the tree observer finds the
+                    # supervisor by this argument.
+                    pid_file,
                 ]
                 _validate_docker_exec_argv(argv)
                 directory, fallback_directory = _receipt_directories(
@@ -4051,6 +4062,7 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                             "directory": directory,
                             "fallback_directory": fallback_directory,
                             "timeout_seconds": receipt["timeout_seconds"],
+                            "hold_after_timeout": verify_timeout,
                             "output_limit": receipt["output_limit"],
                         }
                     )
@@ -4059,16 +4071,22 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                 invocation_redactor = invocation_redactor.merged_with(
                     SecretRedactor((receipt["key"],))
                 )
+                timeout = receipt["timeout_seconds"] + (
+                    _RECEIPT_VERIFICATION_GRACE_SECONDS
+                    if verify_timeout
+                    else _RECEIPT_TIMEOUT_GRACE_SECONDS
+                )
             # The trusted host docker process receives only the bounded operational
             # allowlist. Container env values ride in --env-file,
             # never in the CLI's own environment, so a model-controlled env cannot hijack
             # the host CLI (e.g. by setting DOCKER_HOST to an attacker daemon).
             host_env = docker_cli_env(self.docker_cli_env_allowlist)
+            observed: ExecResult | None = None
             try:
                 result = await run_subprocess(
                     SubprocessCommand(argv=argv),
                     env=host_env,
-                    timeout_s=timeout if receipt is None else receipt["timeout_seconds"] + 5,
+                    timeout_s=timeout,
                     stdin=standard_input,
                     stdin_stream=binary_input,
                     stdout_stream=binary_output,
@@ -4076,9 +4094,22 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                     output_limit_bytes=output_limit,
                     output_redactor=invocation_redactor,
                 )
-                if receipt is not None and not result.timed_out:
-                    observed = await self.observe_command_receipt(receipt["identity"], receipt)
-                    if observed is None:
+                # A receipt gives the command's outcome. It cannot clear the client's
+                # own timeout, which still requires a verified stop.
+                client_timed_out = result.timed_out
+                if receipt is not None and (verify_timeout or not result.timed_out):
+                    # No new command starts between the client's timeout and its cleanup,
+                    # which takes this fence over without yielding.
+                    self._command_cleanups_pending += client_timed_out
+                    try:
+                        observed = await self.observe_command_receipt(receipt["identity"], receipt)
+                    finally:
+                        self._command_cleanups_pending -= client_timed_out
+                    if observed is not None:
+                        result = redact_command_receipt_result(
+                            observed, invocation_redactor, receipt["output_limit"]
+                        )
+                    elif not result.timed_out:
                         if result.exit_code == command_receipt.DISK_FULL_EXIT_CODE:
                             self._record_loss("sandbox_disk_full")
                             raise OSError(
@@ -4086,9 +4117,6 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                                 "The sandbox's disk was full, so the command's result could not be saved.",
                             )
                         raise RuntimeError("Durable command terminal evidence is unavailable.")
-                    result = redact_command_receipt_result(
-                        observed, invocation_redactor, receipt["output_limit"]
-                    )
             except SubprocessLaunchRefused:
                 # The local exec syscall refused the CLI before guest dispatch.
                 raise
@@ -4096,7 +4124,6 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                 cleanup = await self._cleanup_command(
                     handle=handle,
                     policy=self.cancellation_cleanup,
-                    durable=receipt is not None,
                     cancellation=exc,
                 )
                 self._apply_cleanup_result(cleanup)
@@ -4118,7 +4145,6 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                         cleanup = await self._cleanup_command(
                             handle=handle,
                             policy=self.cancellation_cleanup,
-                            durable=receipt is not None,
                             cancellation=cancellation,
                         )
                         self._apply_cleanup_result(cleanup)
@@ -4129,7 +4155,6 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                     cleanup = await self._cleanup_command(
                         handle=handle,
                         policy=self.cancellation_cleanup,
-                        durable=receipt is not None,
                     )
                 finally:
                     self._command_cleanups_pending -= 1
@@ -4137,13 +4162,38 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                 self._apply_cleanup_result(cleanup)
                 attach_cancellation_artifacts(exc, cleanup.artifacts)
                 raise
-        if result.timed_out:
+        if client_timed_out or result.timed_out:
             cleanup = await self._cleanup_command(
                 handle=handle,
                 policy=self.timeout_cleanup,
-                durable=receipt is not None,
             )
             self._apply_cleanup_result(cleanup)
+            if receipt is not None and observed is None:
+                if not cleanup.close_runner:
+                    # The guest can publish after the first read, up to its stop.
+                    try:
+                        observed = await self.observe_command_receipt(receipt["identity"], receipt)
+                    except asyncio.CancelledError as exc:
+                        attach_cancellation_artifacts(exc, cleanup.artifacts)
+                        raise
+                    except Exception:
+                        observed = None  # The stop is settled; only the output is lost.
+                if observed is not None:
+                    result = redact_command_receipt_result(
+                        observed, invocation_redactor, receipt["output_limit"]
+                    )
+                else:
+                    # These are the Docker client's streams, not the command's.
+                    result = result.model_copy(
+                        update={
+                            "stdout": "",
+                            "stderr": "",
+                            "stdout_truncated": True,
+                            "stderr_truncated": True,
+                            "stdout_bytes": None,
+                            "stderr_bytes": None,
+                        }
+                    )
             result = result.model_copy(
                 update={"artifacts": [*result.artifacts, *cleanup.artifacts]}
             )
@@ -4154,13 +4204,8 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
         *,
         handle: _DockerCommandHandle,
         policy: RunnerCleanupPolicy,
-        durable: bool = False,
         cancellation: asyncio.CancelledError | None = None,
     ) -> RunnerCleanupResult:
-        if durable and policy == "command_or_sandbox":
-            # A durable receipt command has its own guest owner and no PID
-            # file; its tree cannot be stopped at command level from here.
-            policy = "sandbox"
         preserving_sandbox = preserve_sandbox_on_command_cleanup.get() and policy in {
             "sandbox",
             "command_or_sandbox",

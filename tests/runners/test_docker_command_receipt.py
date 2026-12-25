@@ -112,6 +112,7 @@ def _launch(tmp_path, code, *, timeout=5, limit=1024):
         "fallback_directory": str(tmp_path / "fallback"),
         "argv": [sys.executable, "-c", code],
         "timeout_seconds": timeout,
+        "hold_after_timeout": False,
         "output_limit": limit,
     }
 
@@ -247,6 +248,34 @@ def test_publication_failure_after_command_does_not_authorize_redispatch(
         assert _verify(receipt.read_bytes())["exit_code"] == 0
     assert _run(launch).returncode == 125
     assert marker.read_text() == "once\n"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux guest supervision requires prctl")
+def test_timed_out_supervisor_stays_to_be_verified_after_it_saved_its_receipt(tmp_path):
+    launch = {
+        **_launch(tmp_path, "import time; print('partial', flush=True); time.sleep(30)", timeout=1),
+        "hold_after_timeout": True,
+    }
+    owner = subprocess.Popen(
+        [sys.executable, "-I", "-S", "-c", guest_program()], stdin=subprocess.PIPE
+    )
+    assert owner.stdin is not None
+    try:
+        owner.stdin.write((json.dumps(launch) + "\n").encode())
+        owner.stdin.close()
+        path = tmp_path / "operation/receipt.json"
+        _wait_file(path)
+        receipt = _verify(path.read_bytes(), timeout_seconds=1)
+        assert receipt["timed_out"] is True
+        assert base64.b64decode(receipt["stdout"]) == b"partial\n"
+        with pytest.raises(subprocess.TimeoutExpired):
+            owner.wait(timeout=0.5)
+        owner.send_signal(signal.SIGTERM)
+        assert owner.wait(timeout=5) == 0
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+        owner.wait(timeout=8)
 
 
 def _on_full_disks(*directories: Path) -> str:

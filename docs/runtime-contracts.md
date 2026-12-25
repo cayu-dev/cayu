@@ -16294,8 +16294,8 @@ evidence. An ambiguous delayed start permanently poisons execution, including
 Evidence-bearing Docker creation and `DockerRunner.reconnect_strict()` accept
 `"sandbox"` or `"command_or_sandbox"` for both cleanup fields.
 `DockerCodingEnvironmentFactory` uses `"sandbox"` by default;
-`command_cleanup="command_or_sandbox"` opts in to keeping the container for
-commands without a durable receipt (see below), and the choice is part of the
+`command_cleanup="command_or_sandbox"` opts in to keeping the container after
+a verified stop (see below), and the choice is part of the
 factory's configuration fingerprint, so a preserved session resumes only under
 the cleanup rules it was created with. `cancel_timeout_s` (default 30 seconds;
 a standalone `DockerRunner` keeps five) is passed to every runner the factory
@@ -16377,22 +16377,25 @@ false. The command's user can still ptrace processes that run as that same
 user, including the supervisor and Docker's init, so this verification assumes
 trusted code; Docker does not claim `untrusted_code_isolation`.
 
-A command with a durable receipt always removes the container on timeout or
-cancellation, under either policy. The receipt's guest program owns the process
-and leaves no supervisor state file for the observer to start from, so Cayu does
-not attempt a command-level stop.
-Inside a `CayuApp` tool call the runtime binds a durable invocation authority, and
-`RunCommandTool` and a toolchain-profile `RunCheckTool` then ask the runner for a
-receipt. The runner prepares one whenever it has runtime evidence with an admitted
-`python3`, both cleanup policies are strict, it resolves no runner-owned secret
-environment values, and the command is a process. A runner from
-`DockerCodingEnvironmentFactory` always meets these, so in an app every
-`run_command` and `run_check` timeout or cancellation removes its container.
-`"command_or_sandbox"` keeps the container only for commands without a receipt:
-those tools called with a bare `ToolContext`, `ExecCommandTool`, and direct
-`DockerRunner.exec` calls. `command_tree_cleanup` describes only those
-commands; `confirmed_cancellation` also reports `receipt_command_tree_cleanup`,
-which is always false.
+The same three steps verify a command with a durable receipt. Inside a `CayuApp`
+tool call the runtime binds a durable invocation authority, and `RunCommandTool`
+and a toolchain-profile `RunCheckTool` then ask the runner for a receipt. The
+runner prepares one whenever it has runtime evidence with an admitted `python3`,
+both cleanup policies are strict, it resolves no runner-owned secret environment
+values, and the command is a process. The receipt's guest program is then the
+supervisor, and the host adds an unpredictable launch argument to it for the
+observer to find. It enforces the timeout itself: at the deadline it stops the
+command's tree and saves a signed receipt that says the command timed out. Under
+`"command_or_sandbox"` it then waits, for at most 30 seconds, until the host has
+found it and sends `SIGTERM`. The host starts that check two seconds after the
+deadline, so such a timeout is reported about two seconds late. The signed receipt
+supplies the outcome and output, also to a worker that recovers the command after
+a restart, which never dispatches it again. The host reads it again after the verified
+stop if the first read was too early. Without an authenticated receipt, a timed-out
+result has empty streams marked truncated. The receipt does not by itself keep the container
+on the live path: any failed step still removes it. A cancelled command leaves no
+receipt. `confirmed_cancellation` reports `receipt_command_tree_cleanup`
+under the same conditions as `command_tree_cleanup`.
 
 After Docker or E2B allocation is acknowledged, failed or cancelled initial
 workspace setup rolls back under a retained owner. Docker and E2B bound observation by
