@@ -234,8 +234,8 @@ def _explained(
         if action == "show":
             return _reworded(exc, LIMITS_UNSUPPORTED, category="organization_limits_unsupported")
         return _reworded(exc, CEILINGS_UNSUPPORTED, category="organization_ceilings_unsupported")
-    if action == "set" and exc.status_code == 403 and exc.code in {None, "admin_required"}:
-        reason = "" if exc.code is None else f"{exc} "
+    if action == "set" and exc.status_code == 403 and (exc.uncoded or exc.code == "admin_required"):
+        reason = "" if exc.uncoded else f"{exc} "
         return _reworded(
             exc,
             f"{reason}`cayu cloud organizations limits set` needs a signed-in Organization "

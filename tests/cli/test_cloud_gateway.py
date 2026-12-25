@@ -12,6 +12,7 @@ import pytest
 from tests.cli.test_cloud_api_keys import cloud as _cloud
 
 from cayu.cli import main
+from cayu.cli._cloud_gateway import ADMIN_REQUIRED
 
 cloud = _cloud
 
@@ -403,6 +404,54 @@ def test_a_refusal_without_a_gateway_code_says_who_manages_the_gateway(
     assert code == 2
     assert output["error"]["code"] == "forbidden"
     assert "Only an Organization admin manages the Gateway" in output["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        httpx.Response(403, json={"detail": "A signed-in Cayu Cloud user is required."}),
+        httpx.Response(403, text="Forbidden"),
+        httpx.Response(403, json={"error": {"code": "Not Allowed"}}),
+    ],
+    ids=["sign-in-check", "no-body", "malformed-code"],
+)
+def test_a_refusal_naming_no_code_says_who_manages_the_gateway(
+    cloud, capsys: pytest.CaptureFixture[str], refusal: httpx.Response
+) -> None:
+    # Cloud's sign-in check refuses an API key with a sentence alone, as an older Cloud may.
+    cloud({("GET", _KEYS): refusal})
+
+    code, output = _run(["keys", "list", "--json"], capsys)
+
+    assert code == 2
+    assert output["error"]["message"] == ADMIN_REQUIRED
+
+
+def test_a_refusal_with_a_code_this_cli_does_not_know_keeps_clouds_words(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    said = "The key's Organization is suspended, so its keys are refused."
+    cloud({("GET", _KEYS): _refusal(403, "organization_suspended", said)})
+
+    code, output = _run(["keys", "list", "--json"], capsys)
+
+    assert code == 2
+    message = output["error"]["message"]
+    assert message.endswith(f"(organization_suspended): {said}")
+    assert "Only an Organization admin manages" not in message
+
+
+def test_a_not_found_with_a_code_this_cli_does_not_know_is_not_a_missing_route(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    said = "That key belongs to an Organization being deleted."
+    fake = cloud({("GET", f"{_KEYS}/key9"): _refusal(404, "organization_deleting", said)})
+
+    code, output = _run(["keys", "show", "key9"], capsys)
+
+    assert code == 2
+    assert output["error"]["message"].endswith(f"(organization_deleting): {said}")
+    assert all(request.url.path != _ME for request in fake.requests)
 
 
 def test_a_refused_key_by_id_is_reported_as_not_found_or_not_allowed(
@@ -4089,6 +4138,35 @@ def test_a_pin_refusal_cloud_explains_or_that_names_no_provider_keeps_its_messag
     if code != "forbidden":
         # The CLI words a bare `forbidden` itself; every other message is Cloud's own.
         assert output["error"]["message"].endswith(message)
+
+
+def test_a_pin_to_cayu_the_plan_leaves_out_names_the_plan_not_admin_rights(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    said = (
+        "This Organization's plan doesn't include Cayu's models; add the Organization's own "
+        "model provider, or ask the install's operator to change its plan."
+    )
+    cloud(
+        {
+            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
+            ("POST", _PROVIDERS_READ): httpx.Response(
+                200, json={"revision": 3, "rules": [], "pins": []}
+            ),
+            ("POST", "/v1/gateway/policies/set-pin"): _refusal(
+                403, "cayu_models_not_in_plan", said, request_id="policy-management"
+            ),
+        }
+    )
+
+    exit_code, output = _run(["models", *_PIN, "cayu", "--json"], capsys)
+
+    assert exit_code == 2
+    assert output["error"]["code"] == "cayu_models_not_in_plan"
+    message = output["error"]["message"]
+    assert said in message
+    assert "`cayu cloud gateway providers add KIND` and pin the Agent to it." in message
+    assert "Only an Organization admin manages" not in message
 
 
 @pytest.mark.parametrize("provider", ["cayu", "auto"])

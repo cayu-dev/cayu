@@ -437,6 +437,26 @@ def test_clouds_admin_refusal_keeps_its_code(cloud, capsys: pytest.CaptureFixtur
     assert "can't act as an administrator" in output["error"]["message"]
 
 
+def test_a_refusal_with_a_code_this_cli_does_not_know_keeps_clouds_words(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A newer Cloud's own reason, not the sign-in or admin check, which names no code.
+    cloud(
+        {
+            ("PUT", f"{_FEATURES}/console"): _refusal(
+                403, "console_not_in_plan", "This Organization's plan doesn't include Console."
+            )
+        }
+    )
+
+    code, output = _json(["enable", "console"], capsys)
+
+    assert code == 2
+    message = output["error"]["message"]
+    assert "(console_not_in_plan): This Organization's plan doesn't include Console." in message
+    assert "needs a signed-in Organization admin" not in message
+
+
 def test_an_invalid_listing_is_refused(cloud, capsys: pytest.CaptureFixture[str]) -> None:
     cloud({("GET", _FEATURES): httpx.Response(200, json={"items": "nope"})})
 

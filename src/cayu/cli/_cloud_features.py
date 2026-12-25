@@ -192,7 +192,7 @@ def _explained(exc: CloudApiError, arguments: argparse.Namespace) -> CloudApiErr
     may change a feature. Cloud's other refusals keep its own code and message."""
 
     if exc.status_code == 405 or (
-        exc.status_code == 404 and exc.code is None and exc.detail in {None, "Not Found"}
+        exc.status_code == 404 and exc.uncoded and exc.detail in {None, "Not Found"}
     ):
         return _reworded(exc, UNSUPPORTED, category="builtin_features_unsupported")
     action = arguments.features_command
@@ -206,7 +206,7 @@ def _explained(exc: CloudApiError, arguments: argparse.Namespace) -> CloudApiErr
             else " Check it with `cayu cloud features show` and run the command again."
         )
         return _reworded(exc, f"{exc}{now}")
-    if exc.status_code == 403 and exc.code is None and action in WRITES:
+    if exc.status_code == 403 and exc.uncoded and action in WRITES:
         # A bare 403 is Cloud's sign-in or admin check.
         return _reworded(
             exc,
@@ -230,6 +230,8 @@ def _reworded(exc: CloudApiError, message: str, *, category: str | None = None) 
         request=exc.request,
         retry_after=exc.retry_after,
         validation_messages=exc.validation_messages,
+        structured=exc.structured,
+        reported_code=exc.reported_code,
     )
 
 

@@ -158,7 +158,7 @@ def team_command(
         result = _team_request(arguments, client=client, application_id=application_id)
     except CloudApiError as exc:
         # Cloud's own refusals carry a code; a bare 403 is its sign-in or admin check.
-        if exc.status_code == 403 and exc.code is None and action not in _AGENT_PEOPLE:
+        if exc.status_code == 403 and exc.uncoded and action not in _AGENT_PEOPLE:
             needed = (
                 "a signed-in Organization admin"
                 if action in _ADMIN_ACTIONS

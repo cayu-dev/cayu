@@ -687,6 +687,7 @@ _REPORTED_API_REFUSALS = frozenset(
         (400, "unsupported_request"),
         (401, "invalid_key"),
         (401, "unauthenticated"),
+        (403, "cayu_models_not_in_plan"),
         (403, "forbidden"),
         (403, "model_not_allowed"),
         (403, "personal_key_limit"),
@@ -791,6 +792,7 @@ class CloudApiError(RuntimeError):
         validation_messages: tuple[str, ...] = (),
         starting: bool = False,
         structured: bool = False,
+        reported_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.category = category
@@ -822,6 +824,17 @@ class CloudApiError(RuntimeError):
         # Cloud's answer was a structured refusal with a code of its own, registered or not:
         # a route Cloud serves refused the request, so it never reads as a missing route.
         self.structured = structured
+        # The well-formed code Cloud's refusal named when this CLI doesn't register it, which
+        # its text shows (`_unregistered_code`); never a stable contract like `code`.
+        self.reported_code = reported_code
+
+    @property
+    def uncoded(self) -> bool:
+        """Whether Cloud's refusal named no code of its own, registered or not: an older
+        Cloud's, or a sentence alone such as its sign-in check's. A refusal whose code this CLI
+        doesn't register still names one, so it never reads as such a bare refusal."""
+
+        return self.code is None and self.reported_code is None
 
 
 # Most specific first: httpx's timeouts are transport errors too.
@@ -1416,6 +1429,7 @@ def _rejection(response: httpx.Response) -> CloudApiError:
         retry_after=_retry_after(response),
         validation_messages=_validation_messages(response),
         structured=structured is not None,
+        reported_code=unregistered,
     )
 
 
@@ -1435,6 +1449,7 @@ def _still_starting(response: httpx.Response, product: str, waited: float) -> Cl
         retry_after=rejection.retry_after,
         starting=True,
         structured=rejection.structured,
+        reported_code=rejection.reported_code,
     )
 
 

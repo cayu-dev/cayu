@@ -502,7 +502,7 @@ def _send_example(client, root, decision_id, answer):
         )
     except CloudApiError as exc:
         # Never reuse a server detail, validation message or response body on this path.
-        if exc.status_code == 403 and exc.code is None:
+        if exc.status_code == 403 and exc.uncoded:
             from cayu.cli.cloud import _login_command
 
             raise CloudApiError(
@@ -868,7 +868,7 @@ def _explained(exc: CloudApiError) -> CloudApiError:
     invalid = _invalid_here(exc)
     if invalid is not None:
         return invalid
-    if exc.status_code == 403 and exc.code is None:
+    if exc.status_code == 403 and exc.uncoded:
         # Cloud's review routes refuse an API key with a sentence and no code.
         return _reworded(
             exc,

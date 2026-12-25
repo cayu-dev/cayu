@@ -145,7 +145,7 @@ class DelegationError(CloudApiError):
 def bare_forbidden(exc: CloudApiError) -> bool:
     """Cloud's 403 naming no reason of its own (no code, or `forbidden`)."""
 
-    return exc.status_code == 403 and exc.code in {None, "forbidden"}
+    return exc.status_code == 403 and (exc.uncoded or exc.code == "forbidden")
 
 
 def add_delegations_parser(areas: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:

@@ -123,6 +123,26 @@ def test_a_change_needs_a_signed_in_admin(cloud, capsys: pytest.CaptureFixture[s
     assert "signed-in Organization admin" in output["error"]["message"]
 
 
+def test_a_refusal_with_a_code_this_cli_does_not_know_keeps_clouds_words(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    said = "This Organization's plan doesn't include telemetry export."
+    cloud(
+        {
+            ("PUT", _PATH): httpx.Response(
+                403, json={"detail": {"code": "telemetry_not_in_plan", "message": said}}
+            )
+        }
+    )
+
+    code, output, _ = _run(["enable"], capsys, as_json=True)
+
+    assert code != 0
+    message = output["error"]["message"]
+    assert message.endswith(f"(telemetry_not_in_plan): {said}")
+    assert "signed-in Organization admin" not in message
+
+
 @pytest.mark.parametrize("action", ["show", "enable"])
 def test_an_older_cloud_says_it_has_no_telemetry_setting(
     cloud, capsys: pytest.CaptureFixture[str], action: str

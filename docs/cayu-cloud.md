@@ -4175,6 +4175,13 @@ couldn't read it; run it again later.
   your allowance, or the key is one Cloud keeps. For a key named by id, Cloud refuses a key that
   doesn't exist and one you may not manage alike, so the message says it wasn't found or isn't
   yours to manage.
+- `cayu_models_not_in_plan` (HTTP 403): the Organization's plan doesn't include Cayu's models,
+  so pinning an Agent to `cayu` (`gateway models pin`) is refused and nothing was changed; an
+  existing pin stays so it can be removed. Add the Organization's own model provider with
+  `gateway providers add`, or ask the install's operator to change the plan.
+- Other refusals keep Cloud's own code and message. A 403 that names no code, such as Cloud's
+  sign-in check refusing an Organization API key, is reported like the admin check's
+  `forbidden`: as needing a signed-in Organization admin.
 
 ## Built-in features
 

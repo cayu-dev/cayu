@@ -216,12 +216,7 @@ def _explained(exc: CloudApiError, action: str) -> CloudApiError:
     if (
         action != "show"
         and exc.status_code == 403
-        and exc.code
-        in {
-            None,
-            "admin_required",
-            "organization_admin_required",
-        }
+        and (exc.uncoded or exc.code in {"admin_required", "organization_admin_required"})
     ):
         return _reworded(
             exc,

@@ -199,6 +199,10 @@ _NEXT_STEPS = {
         "Give the key --lifetime-cap USD, which Cloud sets as it issues the key; nothing was "
         "created."
     ),
+    "cayu_models_not_in_plan": (
+        "Nothing was changed; add one with `cayu cloud gateway providers add KIND` and pin "
+        "the Agent to it."
+    ),
 }
 
 
@@ -889,7 +893,7 @@ def _publication_unknown(detail: Mapping[str, Any], key_id: str | None) -> str:
 
 def _route_missing(exc: CloudApiError) -> bool:
     return exc.status_code == 405 or (
-        exc.status_code == 404 and exc.code is None and exc.detail in {None, "Not Found"}
+        exc.status_code == 404 and exc.uncoded and exc.detail in {None, "Not Found"}
     )
 
 
@@ -903,6 +907,8 @@ def _with_message(exc: CloudApiError, message: str) -> CloudApiError:
         transport_error=exc.transport_error,
         request=exc.request,
         retry_after=exc.retry_after,
+        structured=exc.structured,
+        reported_code=exc.reported_code,
     )
 
 
