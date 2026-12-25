@@ -501,6 +501,129 @@ def test_a_mission_write_refused_for_an_ended_grant_shows_clouds_own_message(
     )
 
 
+@pytest.mark.parametrize(
+    "capacity,expected",
+    [
+        (
+            {"candidate_limit": 5, "candidates_remaining": 3, "pending_approval": True},
+            "Requested limit: 5. Candidates remaining: 3. Pending approval: yes.",
+        ),
+        (
+            {"candidate_limit": 5, "candidates_remaining": 0, "pending_approval": True},
+            "Requested limit: 5. Candidates remaining: 0. Pending approval: yes.",
+        ),
+        (
+            {"candidate_limit": 5, "candidates_remaining": None, "pending_approval": True},
+            "Requested limit: 5. Candidates remaining: unknown. Pending approval: yes.",
+        ),
+        (
+            {"candidate_limit": 3, "candidates_remaining": 0},
+            "Candidate limit: 3. Candidates remaining: 0. Pending approval: no.",
+        ),
+    ],
+)
+def test_status_shows_confirmed_case_capacity(cloud, capsys, capacity, expected):
+    detail = {**_detail("running"), "confirmed_case_capacity": capacity}
+    cloud({("GET", _MISSION): httpx.Response(200, json=detail)})
+
+    assert main(["cloud", "compound", "status", "mis_1"]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["result"] == detail
+    assert expected in output.err
+    if capacity.get("pending_approval") and capacity["candidates_remaining"] == 3:
+        assert "--confirmed-case-candidate-limit 3" in output.err
+    else:
+        assert "--confirmed-case-candidate-limit" not in output.err
+
+
+@pytest.mark.parametrize("shown", [None, 3])
+def test_approve_plan_reports_the_bound_limit_and_sends_only_the_count_given(cloud, capsys, shown):
+    receipt = {"confirmed_case_capacity": {"candidate_limit": 3, "candidates_remaining": 1}}
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("POST", f"{_MISSION}/approve-plan"): httpx.Response(200, json=receipt),
+        }
+    )
+    args = ["approve-plan", "mis_1", "--plan", _FINGERPRINT, "--idempotency-key", "plan"]
+    body: dict[str, object] = {"plan_fingerprint": _FINGERPRINT}
+    if shown is not None:
+        args.extend(["--confirmed-case-candidate-limit", str(shown)])
+        body["confirmed_case_candidates_shown"] = shown
+
+    assert main(["cloud", "compound", *args]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["result"] == receipt
+    assert "Approved confirmed-case candidate limit: 3." in output.err
+    assert _bodies(fake)[-1] == ("POST", f"{_MISSION}/approve-plan", body, "plan")
+
+
+@pytest.mark.parametrize(("shown", "prefix"), [(3, "Only "), (0, "")])
+def test_approve_plan_refuses_a_changed_count_without_retrying(cloud, capsys, shown, prefix):
+    reason = f"{prefix}1 candidate can be checked now. Review the new count and approve again to continue."
+    error = {"code": "confirmed_case_count_changed", "message": reason}
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("POST", f"{_MISSION}/approve-plan"): httpx.Response(409, json={"detail": error}),
+        }
+    )
+    code, output = _run(
+        [
+            "approve-plan",
+            "mis_1",
+            "--plan",
+            _FINGERPRINT,
+            "--confirmed-case-candidate-limit",
+            str(shown),
+            "--idempotency-key",
+            "plan",
+        ],
+        capsys,
+    )
+
+    assert code == 2
+    assert output["error"]["code"] == error["code"]
+    assert output["error"]["idempotency_key"] == "plan"
+    message = output["error"]["message"]
+    assert f"preview showed {shown}" in message
+    assert reason in message
+    assert "compound status mis_1" in message
+    assert [item for item in _bodies(fake) if item[0] == "POST"] == [
+        (
+            "POST",
+            f"{_MISSION}/approve-plan",
+            {"plan_fingerprint": _FINGERPRINT, "confirmed_case_candidates_shown": shown},
+            "plan",
+        )
+    ]
+
+
+def test_approve_plan_does_not_drop_the_count_on_an_older_cloud(cloud, capsys):
+    field = "confirmed_case_candidates_shown"
+    refusal = {
+        "loc": ["body", field],
+        "type": "extra_forbidden",
+        "msg": "Extra inputs are not permitted",
+    }
+    fake = cloud(
+        {
+            ("GET", _ME): _IDENTITY,
+            ("GET", _ORGANIZATIONS): _NAMED,
+            ("POST", f"{_MISSION}/approve-plan"): httpx.Response(422, json={"detail": [refusal]}),
+        }
+    )
+    code, output = _run(
+        ["approve-plan", "mis_1", "--plan", _FINGERPRINT, "--confirmed-case-candidate-limit", "2"],
+        capsys,
+    )
+    assert code == 2
+    assert field in output["error"]["message"]
+    assert sum(request.method == "POST" for request in fake.requests) == 1
+
+
 def test_a_plan_approval_refused_beside_an_open_mission_shows_clouds_own_message(
     cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:

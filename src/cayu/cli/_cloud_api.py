@@ -513,6 +513,7 @@ _REPORTED_API_REFUSALS = frozenset(
         (409, "sealed_cohort_spent"),
         (409, "confirmed_cases_unavailable"),
         (409, "confirmed_cases_expired"),
+        (409, "confirmed_case_count_changed"),
         (422, "confirmed_cases_required"),
         (422, "confirmed_case_budget_required"),
         (422, "confirmed_case_limit_unavailable"),

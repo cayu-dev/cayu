@@ -6142,6 +6142,15 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
   directive, `pause` and `resume` take an optional `--reason`, and `stop` ends the mission
   for good. `requests list` and `requests answer` read and answer what it asks; `--message`
   or `--message-file` gives the text.
+- **Confirming a candidate count.** When Cloud reports confirmed-case capacity, `status`
+  shows the candidate limit, candidates remaining and whether approval is pending on
+  standard error. While approval is pending, the limit is the requested maximum.
+  If you requested five and three remain, add `--confirmed-case-candidate-limit 3` to
+  `approve-plan` to confirm the three you saw. If fewer fit, Cloud refuses with
+  `confirmed_case_count_changed`. Check `status` again and approve only if you accept
+  the new count. If no count is available, check again before approving. Omitting the
+  option lets Cloud approve a lower count. After approval the CLI prints the approved
+  limit on standard error when Cloud reports it.
 - **Every mission at a glance.** `at-a-glance` lists the Organization's missions, newest
   first, or with `--application` one Agent's, each with the numbers Cayu Cloud's pages show
   for it: where it stands, the changes it kept and those waiting for a review, what its

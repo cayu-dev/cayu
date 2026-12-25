@@ -26,6 +26,7 @@ from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_compass_findings import DIMENSIONS
 from cayu.cli._cloud_compound_pull import pull_change
+from cayu.cli._cloud_features import _reworded
 from cayu.cli._cloud_mission_cost import MISSION_COST_NOTE
 from cayu.cli._cloud_writes import (
     CloudWriteError,
@@ -229,6 +230,15 @@ def add_compound_parser(
         metavar="FINGERPRINT",
         help="The fingerprint of the plan being approved; a changed plan is refused.",
     )
+    approve_plan.add_argument(
+        "--confirmed-case-candidate-limit",
+        type=_non_negative,
+        metavar="COUNT",
+        help=(
+            "Confirm the number of candidates remaining shown by status while approval is "
+            "pending. Cloud refuses approval if fewer candidates fit now."
+        ),
+    )
     add_idempotency_key_argument(approve_plan)
 
     listing = actions.add_parser(
@@ -251,7 +261,8 @@ def add_compound_parser(
         "status",
         help="One mission.",
         description=(
-            "One mission: Cloud's record of it and Compound's status. A mission whose root "
+            "One mission: Cloud's record of it and Compound's status. Confirmed-case limits "
+            "and remaining candidates are shown on standard error. A mission whose root "
             "turns are failing (hosted.root_failure) is also named on standard error."
             " commands.evaluations lists the Cloud evaluations of the Release it improves, "
             "where its own evaluations are. Includes mission_coverage when Cloud reports it."
@@ -485,6 +496,7 @@ def compound_command(
     mission = _mission(arguments.mission_id)
     if action == "status":
         detail = client.request("GET", mission)
+        _show_case_capacity(detail)
         _warn_plan_controls(detail)
         failure = root_failure(detail)
         if failure is not None:
@@ -507,8 +519,39 @@ def compound_command(
         )
     if action == "approve-plan":
         path = f"{mission}/approve-plan"
-        fingerprint: dict[str, object] = {"plan_fingerprint": arguments.plan_fingerprint}
-        return _write(client, arguments, action, "POST", path, fingerprint)
+        shown = arguments.confirmed_case_candidate_limit
+        approval: dict[str, object] = {"plan_fingerprint": arguments.plan_fingerprint}
+        if shown is not None:
+            approval["confirmed_case_candidates_shown"] = shown
+        try:
+            approved = _write(client, arguments, action, "POST", path, approval)
+        except CloudWriteError as exc:
+            if shown is None:
+                raise
+            if exc.code == "confirmed_case_count_changed":
+                # Cloud gives the new count in its filtered refusal message.
+                status = shlex.join(
+                    [
+                        "cayu",
+                        "cloud",
+                        *recovery_arguments,
+                        "compound",
+                        "status",
+                        arguments.mission_id,
+                    ]
+                )
+                message = (
+                    f"The confirmed-case preview showed {shown}. {exc} "
+                    f"Check the current count with `{status}`."
+                )
+                raise CloudWriteError(
+                    _reworded(exc, message), idempotency_key=exc.idempotency_key
+                ) from None
+            if invalid := _invalid_here(exc):
+                raise CloudWriteError(invalid, idempotency_key=exc.idempotency_key) from None
+            raise
+        _show_case_capacity(approved["result"], approved=True)
+        return approved
     if action == "steer":
         directive: dict[str, object] = {"message": message_text(arguments)}
         return _write(client, arguments, action, "POST", f"{mission}/steer", directive)
@@ -576,6 +619,29 @@ def _control_fingerprint(value: str) -> str:
 def _control_name(control: dict[str, Any]) -> str:
     gate = control.get("approval_gate")
     return f"{control.get('tool_name', '?')} ({gate if gate is not None else 'every gate'})"
+
+
+def _show_case_capacity(detail: dict[str, Any], *, approved: bool = False) -> None:
+    capacity = _object(detail.get("confirmed_case_capacity"))
+    limit = _count(capacity.get("candidate_limit"))
+    if limit < 1:
+        return
+    pending = capacity.get("pending_approval") is True
+    if approved and not pending:
+        print(f"Approved confirmed-case candidate limit: {limit}.", file=sys.stderr)
+        return
+    remaining = capacity.get("candidates_remaining")
+    if type(remaining) is not int or remaining < 0:
+        remaining = None
+    label = "Requested limit" if pending else "Candidate limit"
+    line = (
+        f"Confirmed cases. {label}: {limit}. "
+        f"Candidates remaining: {remaining if remaining is not None else 'unknown'}. "
+        f"Pending approval: {'yes' if pending else 'no'}."
+    )
+    if pending and remaining:
+        line += f" To confirm this count, use approve-plan --confirmed-case-candidate-limit {remaining}."
+    print(line, file=sys.stderr)
 
 
 def _warn_plan_controls(detail: dict[str, Any]) -> None:
