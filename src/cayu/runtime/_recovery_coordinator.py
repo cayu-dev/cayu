@@ -331,6 +331,7 @@ from cayu.runtime._terminal_evidence_reader import TerminalEvidenceReader
 from cayu.runtime._terminal_finalization_lifetime import _terminal_finalization_process_control
 from cayu.runtime._tool_effect_reconciliation import (
     ToolEffectReconciliationOwner,
+    ToolEffectReconciliationTimeout,
     project_accepted_reconciliation,
     reconciliation_attribution,
     reconciliation_request_digest,
@@ -466,6 +467,24 @@ def _optional_exception_type_name(
     return (
         "Exception" if error is None else exception_diagnostic(error, redactor=redactor).error_type
     )
+
+
+def _woken_tool_recovery_payload(
+    pending: PendingUserInput, *, tool_call_id: str, tool_name: str
+) -> dict[str, Any]:
+    """Keep the fired wake in manual recovery for the unresolved call."""
+    pause = pending_user_input_interruption_payload(pending)
+    # Keep the wake identity and timer, but only the unresolved call can supply
+    # the interruption's public tool_call_id alias.
+    pause["user_input"].pop("tool_call_id")
+    pause["user_input"].pop("tool_calls")
+    return {
+        "interruption_type": _INTERRUPTION_TYPE_USER_INPUT_REQUIRED,
+        **pause,
+        "manual_recovery_required": True,
+        "tool_call_id": tool_call_id,
+        "tool_name": tool_name,
+    }
 
 
 def _environment_factory_resolution_error_payload(
@@ -4181,6 +4200,7 @@ class RecoveryCoordinator:
                     yield copy_event(effect_settlement.event)
                     async for event in self._interrupt_unresolved_tool_effect(
                         record=effect_settlement.record,
+                        pending_input=pending,
                         session=session,
                         registered_agent=registered_agent,
                         registered_environment=environment.registered_environment,
@@ -4901,6 +4921,22 @@ class RecoveryCoordinator:
                         "pending_session_interrupt",
                     )
                 else:
+                    if (
+                        pending.wake is not None
+                        and effect_reconciliation is not None
+                        and effect_settlement is None
+                        and isinstance(exc, ToolEffectReconciliationTimeout)
+                    ):
+                        interruption = _woken_tool_recovery_payload(
+                            pending,
+                            tool_call_id=effect_reconciliation.tool_call_id,
+                            tool_name=effect_reconciliation.tool_name,
+                        )
+                    else:
+                        interruption = {
+                            "interruption_type": _INTERRUPTION_TYPE_USER_INPUT_REQUIRED,
+                            **pending_user_input_interruption_payload(pending),
+                        }
                     payload = {
                         **_continuation_failure_payload(
                             exc,
@@ -4908,8 +4944,7 @@ class RecoveryCoordinator:
                             redactor=self._secret_redactor,
                         ),
                         **tool_round_identity.payload(),
-                        "interruption_type": _INTERRUPTION_TYPE_USER_INPUT_REQUIRED,
-                        **pending_user_input_interruption_payload(pending),
+                        **interruption,
                     }
                     if isinstance(exc, approval_support.RoundToolManualRecoveryRequired):
                         payload["manual_recovery_required"] = True
@@ -9330,10 +9365,22 @@ class RecoveryCoordinator:
         registered_environment: runtime_records.RegisteredEnvironment | None,
         execution_profile: ExecutionProfileIdentity,
         invocation_context: InvocationContext,
+        pending_input: PendingUserInput | None = None,
     ) -> AsyncGenerator[Event, None]:
         """Finish an accepted unresolved decision through the existing interruption owner."""
         assert record.observation is not None
         result = record.observation.result
+        if pending_input is not None and pending_input.wake is not None:
+            interruption = _woken_tool_recovery_payload(
+                pending_input,
+                tool_call_id=record.intent.tool_call_id,
+                tool_name=record.intent.tool_name,
+            )
+        else:
+            interruption = {
+                "interruption_type": _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
+                "tool_call_id": record.intent.tool_call_id,
+            }
         async for event in self._interrupt_for_resumable_manual_recovery(
             session=session,
             registered_agent=registered_agent,
@@ -9341,16 +9388,10 @@ class RecoveryCoordinator:
             execution_profile=execution_profile,
             invocation_context=invocation_context,
             payload={
-                "interruption_type": _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
-                **{
-                    name: getattr(record.intent, name)
-                    for name in (
-                        "model_step_id",
-                        "model_attempt_id",
-                        "tool_round_id",
-                        "tool_call_id",
-                    )
-                },
+                **interruption,
+                "model_step_id": record.intent.model_step_id,
+                "model_attempt_id": record.intent.model_attempt_id,
+                "tool_round_id": record.intent.tool_round_id,
                 "tool_effect_reconciliation": {
                     "schema_version": 1,
                     "outcome": result.outcome,
