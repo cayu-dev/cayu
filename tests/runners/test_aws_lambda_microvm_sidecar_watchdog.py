@@ -313,6 +313,28 @@ def test_memory_above_the_limit_ends_the_command_using_the_most(
     assert any(message.startswith("ending command hog:") for message in messages)
 
 
+def test_the_largest_command_is_ended_and_never_said_to_use_more_than_the_sandbox(
+    tmp_path: Path,
+) -> None:
+    # As under gVisor: no smaps_rollup, and a statm that gives 0 shared pages, so the memory
+    # forked workers share is counted once for each. Both commands add up to more than is in use.
+    proc = _FakeProc(tmp_path)
+    for root, rss_mib in ((100, 250), (200, 600)):
+        pages = rss_mib * _MIB // os.sysconf("SC_PAGE_SIZE")
+        for pid in range(root, root + 4):
+            proc.add(pid, 1 if pid == root else root, root, rss_mib=rss_mib)
+            _write(tmp_path / str(pid) / "statm", f"{pages * 2} {pages} 0 0 0 0 0\n")
+    memory = _Memory(used_mib=950, limit_mib=1000)
+    commands = [_command("smaller", 100), _command("larger", 200)]
+    watchdog, _messages = _watchdog(proc, commands, memory)
+
+    [ended_by] = watchdog.check()
+
+    assert "which used the most (950 MiB)" in ended_by["reason"]
+    assert sorted(proc.killed) == [200, 201, 202, 203]
+    assert commands[0][0].ended_by is None
+
+
 def test_memory_at_or_below_the_limit_ends_nothing(
     tmp_path: Path,
 ) -> None:

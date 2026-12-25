@@ -1,7 +1,7 @@
 {
   "artifact_version": 1,
   "cayu_version": "0.34.0",
-  "content_digest": "sha256:1f067617d25e7a400c550dbe5f161cb08f60d82d2b41a587db37c8ec9639b16e",
+  "content_digest": "sha256:21a3e7698e1dbae9718fdea66a76a67f899cb1f2fb8977621bb8da82ce1c4652",
   "files": [
     {
       "path": "Dockerfile",
@@ -10,8 +10,8 @@
     },
     {
       "path": "README.md",
-      "sha256": "sha256:865ee96e540016d17cf18584f3588c92eeecc4aab52ad13471e412a7b26d18f4",
-      "size": 42966
+      "sha256": "sha256:c6e98fe858a0cdeb3e4bcb2faeaf692ed8b7505a3ff26b958f99825aa7bb32a1",
+      "size": 43245
     },
     {
       "path": "__init__.py",
@@ -75,8 +75,8 @@
     },
     {
       "path": "watchdog.py",
-      "sha256": "sha256:b7d7936a759a01b07689f02324eccc0418abec903ebee80a6499981998ece4b4",
-      "size": 37611
+      "sha256": "sha256:ddc656112068c32aaa7f9632a4793e05d9f572f4f2bb7ec0b33ee32b197455ba",
+      "size": 38047
     }
   ],
   "protocol_version": "8",

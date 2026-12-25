@@ -353,9 +353,11 @@ In a Lambda MicroVM meminfo is the VM's; under gVisor it is the sandbox's, its i
 filesystem included. A meminfo total above the cgroup's limit is the node's, as under runc, and
 is left out. When no limit can be read, the memory watchdog is off and says so on stderr; the
 task limit still applies. What a command holds is counted with shared pages in proportion: PSS
-from `/proc/PID/smaps_rollup`, or resident less shared pages from `statm` where that is missing
-(gVisor), read only while memory is over its limit, so forked workers aren't counted once per
-worker. Tasks are counted as the kernel's process limit counts them, threads and unreaped
+from `/proc/PID/smaps_rollup`, or resident less shared pages from `statm` where that is missing,
+read only while memory is over its limit, so forked workers aren't counted once per worker. gVisor
+gives neither figure (its `statm` always says 0 shared pages), so there a page several processes
+share counts once for each of them, and a command that forks many workers can look larger than it
+is. What `reason` says a command used is never more than what the whole sandbox uses. Tasks are counted as the kernel's process limit counts them, threads and unreaped
 zombies included (`pids.current` between full reads), and the limit is lowered to the cgroup's own
 `pids.max` less a margin (an eighth of it, and at least the tasks the sidecar runs before any
 command plus 16) when that is lower, so the watchdog acts while the sidecar can still start

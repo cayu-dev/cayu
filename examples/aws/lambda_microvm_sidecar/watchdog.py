@@ -35,7 +35,9 @@ recorded when it is spawned, so a command whose own process exits at once still 
 what it left running) or whose process it descends from, and keeps that command until
 it exits, so a descendant reparented to an init, one that started a session of its
 own, or a daemon that outlives its command is still ended with it. A command's memory
-counts shared pages in proportion (PSS), and its tasks include unreaped zombies. A command is ended only when it
+counts shared pages in proportion (PSS), or once for each process under gVisor, which
+doesn't say which are shared; it is never reported as more than the sandbox uses.
+Its tasks include unreaped zombies. A command is ended only when it
 holds a real share of what is over the limit; when no one command does but several
 together do, the largest are ended until what they hold covers it. Otherwise the
 watchdog reports the breach and ends nothing. Processes are signalled through a pidfd, or after checking
@@ -411,9 +413,9 @@ def memory_held(pid: int, *, proc_root: str = "/proc") -> int | None:
     RSS counts a shared or copy-on-write page once in every process that maps it, so
     forked workers look several times larger than they are. PSS from ``smaps_rollup``
     (Linux 4.14) divides each page among the processes sharing it; where that is
-    missing (gVisor implements ``statm`` but not ``smaps_rollup``), resident less
-    shared pages from ``statm`` leaves the shared pages out instead. None when neither
-    can be read.
+    missing, resident less shared pages from ``statm`` leaves the shared pages out
+    instead. gVisor has no ``smaps_rollup`` and always gives 0 shared pages in
+    ``statm``, so there this is RSS. None when neither can be read.
     """
     try:
         rollup = Path(proc_root, str(pid), "smaps_rollup").read_text(encoding="ascii")
@@ -667,7 +669,10 @@ class Watchdog:
                         f"using {_mib(memory.used)} MiB of its {_mib(memory.limit)} MiB"
                         " memory limit"
                     ),
-                    unit=lambda amount: f"{_mib(amount)} MiB",
+                    # No command holds more than the sandbox uses: a larger sum counted pages its
+                    # processes share once for each, as gVisor's figures do. It still ranks the
+                    # commands, so the largest is ended.
+                    unit=lambda amount: f"{_mib(min(amount, memory.used))} MiB",
                 ),
             )
             if ended:
