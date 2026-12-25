@@ -1,4 +1,5 @@
 from decimal import Decimal
+from typing import Literal
 
 import pytest
 
@@ -22,6 +23,7 @@ from cayu.evals.testing import ScriptedModelProvider
 from cayu.events import EventType
 from cayu.messages import Message
 from cayu.providers import ModelProvider, ModelRequest, ModelStreamEvent
+from cayu.providers.hosted import HostedTool
 from cayu.sessions import RunRequest
 from cayu.sessions.outcomes import run_to_completion
 from cayu.storage.budget_ledger import SQLiteBudgetLedger
@@ -974,3 +976,64 @@ def test_public_bound_runs_share_one_atomic_ceiling() -> None:
     import asyncio
 
     assert asyncio.run(scenario()) == 1
+
+
+@pytest.mark.parametrize("ceiling", [3, None])
+def test_a_binding_holds_the_searches_its_agents_hosted_tool_can_bill(ceiling) -> None:
+    import asyncio
+
+    class Search(HostedTool):
+        type: Literal["example_search"] = "example_search"
+
+        @property
+        def billed_search_ceiling(self) -> int | None:
+            return ceiling
+
+    class Provider(ScriptedModelProvider):
+        def preflight_hosted_tools(self, *, model, hosted_tools, options) -> None:
+            pass
+
+    provider = Provider(
+        [
+            [
+                ModelStreamEvent.text_delta("found"),
+                ModelStreamEvent.completed(
+                    {"finish_reason": "stop", "usage": {"input_tokens": 1, "output_tokens": 1}}
+                ),
+            ]
+        ],
+        name="provider",
+    )
+    price = ModelPrice.fixed(
+        provider_name="provider",
+        model="model",
+        input_per_million=1,
+        output_per_million=1,
+        web_search_per_thousand=10,
+    )
+    limit = _limit().model_copy(update={"pricing": PriceBook(prices=(price,))})
+
+    class Receiver:
+        async def resolve_budget_binding(self, *, request):
+            return _binding(limits=(limit,))
+
+    async def scenario():
+        app = CayuApp(
+            budget_binding_receiver=Receiver(),
+            enable_common_root_budget_binding=True,
+            enable_logging=False,
+        )
+        app.register_provider(provider, default=True)
+        app.register_agent(AgentSpec(name="assistant", model="model"), hosted_tools=[Search()])
+        request = RunRequest(agent_name="assistant", messages=[Message.text("user", "go")])
+        return [event async for event in app.run(request)]
+
+    events = asyncio.run(scenario())
+    reserved = [event for event in events if event.type is EventType.BUDGET_RESERVED]
+    if ceiling is None:
+        assert (reserved, provider.requests) == ([], [])
+        assert events[-1].type is EventType.SESSION_FAILED
+        assert "no bound" in events[-1].payload["error"]
+    else:
+        assert [event.payload["requested"] for event in reserved] == ["0.030002"]
+        assert events[-1].type is EventType.SESSION_COMPLETED

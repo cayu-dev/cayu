@@ -315,6 +315,10 @@ def test_subscription_provider_hosted_web_search_preflight_uses_model_catalog() 
     bundled.preflight_hosted_tools(
         model="gpt-6-app-catalog-test", hosted_tools=(OpenAIWebSearch(),), options={}
     )
+    with pytest.raises(HostedToolCapabilityError, match="no established limit"):
+        bundled.preflight_hosted_tools(
+            model="gpt-5.6-luna", hosted_tools=(OpenAIWebSearch(max_uses=2),), options={}
+        )
     declared_false = OpenAISubscriptionProvider(
         auth=StaticSubscriptionAuth(), model_catalog=catalog("gpt-6-app-catalog-test", False)
     )

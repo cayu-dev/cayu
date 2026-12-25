@@ -47,6 +47,16 @@ class HostedTool(BaseModel):
             raise ValueError("A hosted tool's type must be a lowercase name.")
         return value
 
+    @property
+    def billed_search_ceiling(self) -> int | None:
+        """The most searches one model call can bill, or ``None`` when nothing bounds them.
+
+        A cost budget holds this many before the call. Return a number only when the
+        provider enforces it.
+        """
+
+        return None
+
 
 _HostedToolT = TypeVar("_HostedToolT", bound=HostedTool)
 
@@ -71,7 +81,11 @@ def copy_hosted_tools(value: object) -> tuple[HostedTool, ...]:
 
 
 class OpenAIWebSearch(HostedTool):
-    """Registration-time authority for OpenAI's hosted Responses web search."""
+    """Registration-time authority for OpenAI's hosted Responses web search.
+
+    ``max_uses`` is sent as the response's ``max_tool_calls``, which OpenAI applies to
+    its built-in tools: past it, further calls are ignored. Without it the model decides.
+    """
 
     type: Literal["openai_web_search"] = "openai_web_search"
     search_context_size: Literal["low", "medium", "high"] = "medium"
@@ -80,6 +94,12 @@ class OpenAIWebSearch(HostedTool):
     blocked_domains: tuple[str, ...] = Field(default=(), max_length=100)
     return_token_budget: Literal["default", "unlimited"] = "default"
     include_sources: StrictBool = True
+    # Left out when unset, so an agent without a cap keeps its manifest and profile.
+    max_uses: StrictInt | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
+
+    @property
+    def billed_search_ceiling(self) -> int | None:
+        return self.max_uses
 
     @field_validator("allowed_domains", "blocked_domains", mode="before")
     @classmethod
@@ -149,6 +169,10 @@ class AnthropicWebSearch(HostedTool):
     allowed_domains: tuple[str, ...] = ()
     blocked_domains: tuple[str, ...] = ()
     user_location: AnthropicWebSearchLocation | None = None
+
+    @property
+    def billed_search_ceiling(self) -> int | None:
+        return self.max_uses
 
     @field_validator("allowed_domains", "blocked_domains", mode="before")
     @classmethod

@@ -13549,9 +13549,12 @@ number; without it a terminal call is one search. A call with an unknown outcome
 never counted as billed. `hosted_tool` names the hosted tool's `type`, under which tool
 usage lists the call. An adapter may leave it out: the event then names the agent's
 registered hosted tool. An event with no name counts as `openai_web_search`.
-Transport loss after start is an unknown outcome. A retry may repeat the search and cost. Because OpenAI does
-not expose a hard per-response search-call ceiling, strict cost budgets reject
-hosted search before provider dispatch. See [`web-fetch.md`](web-fetch.md).
+Transport loss after start is an unknown outcome. A retry may repeat the search and cost.
+A strict cost budget rejects a hosted tool before provider dispatch when the tool states
+no `billed_search_ceiling`, the most searches one model call can bill. When it states one,
+which `max_uses` does for OpenAI and Anthropic, each step reserves that many at the
+book's search price, and a book without that price rejects the step.
+See [`web-fetch.md`](web-fetch.md).
 
 `OpenAIProvider(background=True)` is the explicit exception to that synchronous,
 non-stored default. It is available only on the official OpenAI API route and

@@ -138,6 +138,7 @@ from cayu.execution_units import (
 )
 from cayu.providers import ModelProviderError
 from cayu.providers._credential_boundary import provider_cancellation_failures
+from cayu.providers.hosted import HostedTool
 from cayu.runtime._cost_accounting import CostAccountingSnapshot
 from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.runtime._usage_accounting import UsageAccountingSnapshot
@@ -1497,6 +1498,15 @@ def _require_priced_allowance(
             price(limit, provider_name, model)
         except ValueError as exc:
             raise OperationAllowanceRefused(str(exc)) from exc
+
+
+def _with_web_searches(limit: BudgetLimit, calls: int) -> BudgetReservation | None:
+    """The limit's own reservation, holding at least ``calls`` provider searches."""
+
+    reservation = limit.reservation
+    if reservation is None or calls <= reservation.max_web_search_calls:
+        return reservation
+    return reservation.model_copy(update={"max_web_search_calls": calls})
 
 
 @dataclass(frozen=True)
@@ -3267,12 +3277,17 @@ class RunLimitController:
         _binding_provenance: object | None = None,
         admitted_pricing: Mapping[str, PriceBook] | None = None,
         runtime_tool_step: bool = False,
+        hosted_tools: tuple[HostedTool, ...] = (),
     ) -> BudgetReservationSetup:
         """Reserve one model step against every limit that applies to it.
 
         ``runtime_tool_step`` marks a step of the runtime's own, which raises a tool
         call without a model. A binding's provider and model say which model may spend
         from its budget, so they don't apply to it; the environment still does.
+
+        ``hosted_tools`` are the request's own. The searches they can bill are held on
+        top of each limit's reservation, and every limit that stops work must be able
+        to price them, whether or not it reserves.
         """
 
         effective_model = require_clean_nonblank(session.model if model is None else model, "model")
@@ -3313,6 +3328,44 @@ class RunLimitController:
                     if limit.reservation is not None
                 ),
             )
+        web_search_calls = 0
+        if hosted_tools:
+            ceilings = [tool.billed_search_ceiling for tool in hosted_tools]
+            web_search_calls = sum(ceiling or 0 for ceiling in ceilings)
+            checked_at = self._clock()
+            searches = BudgetReservation(
+                max_input_tokens=0,
+                max_output_tokens=0,
+                max_web_search_calls=max(web_search_calls, 1),
+            )
+            _require_priced_allowance(
+                OperationAllowance(searches, unbounded_web_search=None in ceilings),
+                (
+                    *budget_limits_for_session(
+                        policy=budget_policy,
+                        agent_name=agent_name,
+                        causal_budget_id=session.causal_budget_id,
+                    ),
+                    *_effective_budget_limits(
+                        request_budget_limits,
+                        identity_namespace="request",
+                        preserve_effective=True,
+                    ),
+                    *limits,
+                ),
+                provider_name=provider_name,
+                model=effective_model,
+                price=lambda limit, provider, model: self._reservation_amount(
+                    limit,
+                    provider_name=provider,
+                    model=model,
+                    effective_at=checked_at,
+                    billing_identity=billing_identity,
+                    admitted_pricing=admitted_pricing,
+                    seen=seen_prices,
+                    allowance=searches,
+                ),
+            )
         if not limits:
             return BudgetReservationSetup((), None, (), None)
         if binding is not None:
@@ -3334,6 +3387,7 @@ class RunLimitController:
                 _binding_provenance=_DISPATCH_RESOLVED_BINDING_PROVENANCE,
                 admitted_pricing=admitted_pricing,
                 runtime_tool_step=runtime_tool_step,
+                web_search_calls=web_search_calls,
             )
             try:
                 emitted_events = tuple(
@@ -3444,6 +3498,7 @@ class RunLimitController:
                     billing_identity=expected_billing_identity,
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
+                    allowance=_with_web_searches(expected_limit, web_search_calls),
                 )
                 authority = _new_publishable_budget_reservation_authority(
                     self._event_writer,
@@ -3464,7 +3519,8 @@ class RunLimitController:
                 ledger_billing_identity = copy_billing_identity(authority.record.billing_identity)
                 try:
                     if (
-                        expected_billing_identity is None
+                        web_search_calls == 0
+                        and expected_billing_identity is None
                         and ledger_billing_identity is None
                         and reservation_pricing is None
                     ):
@@ -5830,13 +5886,15 @@ class RunLimitController:
         _binding_provenance: object | None = None,
         admitted_pricing: Mapping[str, PriceBook] | None = None,
         runtime_tool_step: bool = False,
+        web_search_calls: int = 0,
     ) -> OperationReservationSetup:
         """Reserve one operation against its limits, or release what it took and say why.
 
         ``allowance`` is the operation's own worst case, reserved in place of each
         limit's configured one. Every limit that stops work must then be able to price
         it, whether or not it reserves; ``OperationAllowanceRefused`` says which can't,
-        before anything is reserved.
+        before anything is reserved. ``web_search_calls`` are the provider's searches a
+        model step can bill, held on top of each limit's configured reservation.
         """
 
         model_attempt_identity = copy_model_attempt_identity(model_attempt_identity)
@@ -5964,7 +6022,8 @@ class RunLimitController:
                     billing_identity=expected_billing_identity,
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
-                    allowance=reserved_allowance,
+                    allowance=reserved_allowance
+                    or _with_web_searches(expected_limit, web_search_calls),
                 )
                 authority = _new_publishable_budget_reservation_authority(
                     self._event_writer,
@@ -6145,7 +6204,8 @@ class RunLimitController:
                     billing_identity=expected_billing_identity,
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
-                    allowance=reserved_allowance,
+                    allowance=reserved_allowance
+                    or _with_web_searches(expected_limit, web_search_calls),
                 )
                 authority = _new_publishable_budget_reservation_authority(
                     self._event_writer,
@@ -6167,6 +6227,7 @@ class RunLimitController:
                 try:
                     if (
                         allowance is None
+                        and web_search_calls == 0
                         and expected_billing_identity is None
                         and ledger_billing_identity is None
                         and reservation_pricing is None

@@ -483,9 +483,11 @@ count successful searches.
 
 `external_web_access=False` is sent exactly and means cache-only provider
 access. Domain filters use bare domain names. `include_sources=True` retains the
-complete source list independently of the subset cited inline. Strict cost
-budgets reject this capability because the Responses API provides no hard
-per-response search-call ceiling. Non-strict accounting reports completed calls
+complete source list independently of the subset cited inline. `max_uses` caps the
+searches of one response, sent as OpenAI's `max_tool_calls`; leave it out and the
+model decides. The subscription provider refuses it. A cost budget needs it, as
+[Hosted search under a cost budget](#hosted-search-under-a-cost-budget) says.
+Non-strict accounting reports completed calls
 at the configured price-book rate, or explicitly unpriced/unknown evidence.
 Preflight admits a model only when the provider's model catalog records
 `hosted_web_search=True` for it under the `openai` provider key (bundled:
@@ -539,7 +541,22 @@ for beside one of the agent's own tools runs once that tool's result is sent, an
 in progress until then. If other input arrives in between, that search is dropped and
 the model can ask again.
 
-Strict cost budgets refuse it, as they refuse OpenAI's.
+## Hosted search under a cost budget
+
+A limit without `allow_unpriced=True` admits a hosted search only when `max_uses` is
+set, since nothing else says what a model call can spend on searches. Without it the
+run is refused before its first request.
+
+- The limit's price book needs a search price for the model
+  (`web_search_per_thousand`). Without one the step fails before the request.
+- A limit with a `reservation` holds `max_uses` searches for each model step, beside
+  its tokens. A larger `max_web_search_calls` on the reservation wins. What the step
+  didn't use is given back when it settles.
+- Search results count as input tokens, so size the reservation's `max_input_tokens`
+  for them.
+- A cap that a fork controller sets still refuses every hosted tool.
+
+`allow_unpriced=True` admits a search without a cap, and also a model without a price.
 
 ## Provider-neutral Cayu-executed search and fetch
 

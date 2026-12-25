@@ -451,6 +451,9 @@ A call whose reservation would pass the cap is refused before dispatch with
 that uses more than it reserved is still charged in full.
 `max_web_search_calls` also holds that many of the provider's own hosted searches, at
 the book's search price; a model the book gives no search price is then refused.
+An agent with a hosted search needs `max_uses` on it to run under a cap:
+`hosted_tools=[AnthropicWebSearch(max_uses=3)]`, or `OpenAIWebSearch(max_uses=3)`. Each
+call then holds that many searches without `max_web_search_calls`.
 
 Resume: resuming with the same cap stops again without a provider call. The cap
 and its prices are part of the session's execution profile, so a raised cap

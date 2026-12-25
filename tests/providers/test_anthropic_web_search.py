@@ -5,13 +5,21 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import Any, Literal
 
 import pytest
 from pydantic import ValidationError
 
 from cayu import AgentSpec, CayuApp, Message, RunRequest, Tool, ToolResult, ToolSpec
-from cayu.budgets import BudgetLimit, BudgetPolicy, default_price_book
+from cayu.budgets import (
+    BudgetLimit,
+    BudgetPolicy,
+    BudgetReservation,
+    ModelPrice,
+    PriceBook,
+    default_price_book,
+)
 from cayu.evals import ScriptedModelProvider
 from cayu.events import EventType
 from cayu.messages import CitationPart, HostedToolCallPart, ProviderStatePart, TextPart
@@ -184,11 +192,19 @@ class Lookup(Tool):
         return ToolResult(content="found")
 
 
-def _app(transport: FakeAnthropic, *, tools: tuple[Tool, ...] = (), **options: Any) -> CayuApp:
+def _app(
+    transport: FakeAnthropic,
+    *,
+    tools: tuple[Tool, ...] = (),
+    max_uses: int | None = None,
+    **options: Any,
+) -> CayuApp:
     app = CayuApp(enable_logging=False, **options)
     app.register_provider(AnthropicProvider(api_key="unused", transport=transport), default=True)
     app.register_agent(
-        AgentSpec(name="researcher", model=MODEL), tools=tools, hosted_tools=[AnthropicWebSearch()]
+        AgentSpec(name="researcher", model=MODEL),
+        tools=tools,
+        hosted_tools=[AnthropicWebSearch(max_uses=max_uses)],
     )
     return app
 
@@ -661,6 +677,65 @@ def test_a_strict_budget_refuses_the_search_before_any_request() -> None:
     with pytest.raises(HostedToolCapabilityError, match="Strict cost budgets"):
         _run(app)
     assert transport.sent == []
+
+
+def _priced(maximum: str, *, search: str | None = "10", held: int | None = 0) -> BudgetPolicy:
+    """Tokens cost nothing, so every amount is searches: a cent each."""
+
+    price = ModelPrice.fixed(
+        provider_name="anthropic",
+        model=MODEL,
+        input_per_million=0,
+        output_per_million=0,
+        web_search_per_thousand=search,
+    )
+    reservation = (
+        None
+        if held is None
+        else BudgetReservation(
+            max_input_tokens=1000, max_output_tokens=100, max_web_search_calls=held
+        )
+    )
+    limit = BudgetLimit.usd(
+        maximum, scope="app", pricing=PriceBook(prices=(price,)), reservation=reservation
+    )
+    return BudgetPolicy(limits=[limit])
+
+
+@pytest.mark.parametrize(("configured", "held"), [(0, "0.03"), (2, "0.03"), (5, "0.05")])
+def test_a_budget_holds_the_searches_a_capped_tool_can_bill(configured: int, held: str) -> None:
+    transport = FakeAnthropic(_response(_call(), _result(), CITED, searches=1))
+    events = _run(_app(transport, max_uses=3, budget_policy=_priced("0.05", held=configured)))
+
+    assert events[-1].type == EventType.SESSION_COMPLETED
+    assert [tool["max_uses"] for tool in transport.sent[0]["tools"]] == [3]
+    [reserved] = [event for event in events if event.type == EventType.BUDGET_RESERVED]
+    assert Decimal(reserved.payload["requested"]) == Decimal(held)
+    [settled] = [event for event in events if event.type == EventType.BUDGET_RECONCILED]
+    assert Decimal(settled.payload["actual_amount"]) == Decimal("0.01")
+
+
+def test_a_budget_without_room_for_the_capped_searches_sends_nothing() -> None:
+    transport = FakeAnthropic()
+    events = _run(_app(transport, max_uses=3, budget_policy=_priced("0.02")))
+    assert transport.sent == []
+    assert EventType.BUDGET_RESERVATION_FAILED in [event.type for event in events]
+
+
+def test_a_budget_that_reserves_nothing_counts_a_capped_search() -> None:
+    answer = _response(_call(), _result(), CITED, searches=1)
+    app = _app(FakeAnthropic(answer, answer), max_uses=3, budget_policy=_priced("0.015", held=None))
+    assert _run(app)[-1].type == EventType.SESSION_COMPLETED
+    assert _run(app, "next")[-1].type != EventType.SESSION_COMPLETED
+
+
+@pytest.mark.parametrize("held", [None, 0])
+def test_a_capped_search_without_a_price_is_refused_before_any_request(held) -> None:
+    transport = FakeAnthropic()
+    events = _run(_app(transport, max_uses=3, budget_policy=_priced("5", search=None, held=held)))
+    assert transport.sent == []
+    assert events[-1].type == EventType.SESSION_FAILED
+    assert "hosted web searches" in events[-1].payload["error"]
 
 
 def test_a_call_its_adapter_does_not_name_counts_under_the_agents_tool() -> None:

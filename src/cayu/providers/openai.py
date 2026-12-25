@@ -2053,6 +2053,15 @@ def build_openai_payload(
     if stream:
         payload["stream"] = True
     payload.update(options)
+    # Only the agent's own hosted search uses this limit, which covers all of OpenAI's
+    # built-in tools.
+    for tool in request.hosted_tools:
+        if type(tool) is OpenAIWebSearch and tool.max_uses is not None:
+            if "max_tool_calls" in options:
+                raise HostedToolCapabilityError(
+                    "Set OpenAIWebSearch max_uses or the max_tool_calls option, not both."
+                )
+            payload["max_tool_calls"] = tool.max_uses
     # The runtime's per-lineage cache affinity becomes prompt_cache_key; an
     # explicit caller prompt_cache_key option always wins.
     if request.cache_affinity_key is not None and "prompt_cache_key" not in payload:
@@ -4052,6 +4061,7 @@ async def _openai_stream_events_impl(
                     "OpenAI streaming response completed with unfinished tool search calls.",
                     reason_code="streaming_response_completed_with_unfinished_tool_search_calls",
                 )
+            unfinished_web_searches = len(pending_web_search_calls)
             if event_type == "response.incomplete":
                 for call_id, _status in pending_web_search_calls.values():
                     yield _web_search_outcome_unknown_event(call_id)
@@ -4078,6 +4088,12 @@ async def _openai_stream_events_impl(
             )
             completion = terminal_events[-1].completion
             assert completion is not None
+            if unfinished_web_searches:
+                # Billed or not, so the attempt can't be priced from its usage alone.
+                usage = terminal_events[-1].payload.setdefault(
+                    "hosted_tool_usage", {"web_search_calls": 0, "web_search_outcome_unknown": 0}
+                )
+                usage["web_search_outcome_unknown"] += unfinished_web_searches
             lifecycle.accept(
                 StreamTransition(
                     StreamTransitionKind.TERMINAL,
@@ -7753,6 +7769,10 @@ def _preflight_openai_hosted_tools(
             f"OpenAI hosted web search support is not established for model {model!r}."
         )
     effective = _effective_openai_request_options(options, model=model)
+    if "max_tool_calls" in effective and any(tool.max_uses is not None for tool in searches):
+        raise HostedToolCapabilityError(
+            "Set OpenAIWebSearch max_uses or the max_tool_calls option, not both."
+        )
     reasoning = effective.get("reasoning")
     if isinstance(reasoning, Mapping) and reasoning.get("effort") == "minimal":
         raise HostedToolCapabilityError(

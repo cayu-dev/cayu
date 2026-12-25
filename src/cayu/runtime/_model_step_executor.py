@@ -3913,6 +3913,7 @@ class ModelStepRun:
             _binding_provenance=_DISPATCH_RESOLVED_BINDING_PROVENANCE,
             admitted_pricing=self._limit_gate.admitted_pricing,
             runtime_tool_step=runtime_tool_step,
+            hosted_tools=model_request.hosted_tools,
         )
         budget_reservations = list(reservation_setup.reservations)
         try:
@@ -4032,6 +4033,7 @@ class ModelStepRun:
                 _binding_provenance=_TRUSTED_BINDING_PROVENANCE,
                 admitted_pricing=self._limit_gate.admitted_pricing,
                 runtime_tool_step=runtime_tool_step,
+                hosted_tools=model_request.hosted_tools,
             )
             if retry_setup.error is not None:
                 return settlement_events + list(retry_setup.events), None, retry_setup.error

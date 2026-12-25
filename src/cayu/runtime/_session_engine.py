@@ -6677,13 +6677,13 @@ class SessionEngine(BeforeStopPolicies):
                 causal_budget_id=outcome_state.session.causal_budget_id,
             ),
         )
-        if registered_agent.hosted_tools and any(
-            not limit.allow_unpriced for limit in hosted_search_budget_limits
-        ):
+        if any(
+            tool.billed_search_ceiling is None for tool in registered_agent.hosted_tools
+        ) and any(not limit.allow_unpriced for limit in hosted_search_budget_limits):
             raise HostedToolCapabilityError(
-                "Strict cost budgets cannot admit provider-hosted web search, which has "
-                "no hard per-response search-call ceiling. "
-                "Use an explicitly allow_unpriced budget or disable hosted search."
+                "Strict cost budgets cannot admit provider-hosted web search without a limit "
+                "on its searches. Set max_uses on the hosted tool, use an explicitly "
+                "allow_unpriced budget or disable hosted search."
             )
         retry_policy = copy_retry_policy(retry_policy)
         structured_output = copy_structured_output_spec(structured_output)

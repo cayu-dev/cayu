@@ -717,6 +717,11 @@ class OpenAISubscriptionProvider(ModelProvider):
             endpoint_supported=self.hosted_web_search_supported,
             model_catalog=self.model_catalog,
         )
+        if any(tool.billed_search_ceiling is not None for tool in hosted_tools):
+            raise HostedToolCapabilityError(
+                "The OpenAI subscription backend has no established limit on web searches; "
+                "leave out OpenAIWebSearch max_uses."
+            )
 
     def request_footprint_options(self, request: ModelRequest) -> dict[str, Any]:
         # The request-aware options include the tool_choice the payload sends,

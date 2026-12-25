@@ -20,7 +20,7 @@ from cayu.artifacts.attachments import (
     FileAttachmentKind,
     file_attachment,
 )
-from cayu.budgets.base import BudgetLimit
+from cayu.budgets.base import BudgetLimit, BudgetReservation
 from cayu.budgets.pricing import ModelCatalog, ModelInfo, ModelPrice, PriceBook, Provenance
 from cayu.configuration import CayuConfig, RunDefaults
 from cayu.context.base import RecentTurnsContextPolicy
@@ -347,6 +347,35 @@ def test_openai_hosted_web_search_custom_endpoint_requires_explicit_capability()
         hosted_tools=(OpenAIWebSearch(),),
         options={},
     )
+
+
+def test_openai_hosted_web_search_cap_is_sent_as_the_response_limit() -> None:
+    from cayu.providers.hosted import HostedToolCapabilityError, OpenAIWebSearch
+
+    def payload(tool: OpenAIWebSearch, **openai: Any) -> dict[str, Any]:
+        return build_openai_payload(
+            ModelRequest(
+                model="gpt-5.6-luna",
+                messages=[Message.text("user", "Search.")],
+                hosted_tools=(tool,),
+                options={"openai": openai},
+            )
+        )
+
+    assert payload(OpenAIWebSearch(max_uses=4))["max_tool_calls"] == 4
+    assert "max_tool_calls" not in payload(OpenAIWebSearch())
+    # An agent without a cap keeps its manifest and execution profile.
+    assert "max_uses" not in OpenAIWebSearch().model_dump(mode="json")
+    with pytest.raises(HostedToolCapabilityError, match="not both"):
+        payload(OpenAIWebSearch(max_uses=4), max_tool_calls=1)
+    with pytest.raises(ValidationError):
+        OpenAIWebSearch(max_uses=0)
+    with pytest.raises(HostedToolCapabilityError, match="not both"):
+        OpenAIProvider(api_key="unused").preflight_hosted_tools(
+            model="gpt-5.6-luna",
+            hosted_tools=(OpenAIWebSearch(max_uses=4),),
+            options={"openai": {"max_tool_calls": 9}},
+        )
 
 
 def test_openai_hosted_web_search_unlimited_budget_requires_gpt5_reasoning() -> None:
@@ -725,7 +754,7 @@ async def test_agent_hosted_web_search_rejects_strict_budget_without_call_ceilin
         hosted_tools=[OpenAIWebSearch()],
     )
 
-    with pytest.raises(HostedToolCapabilityError, match="no hard per-response"):
+    with pytest.raises(HostedToolCapabilityError, match="Set max_uses"):
         await _collect_events(
             app,
             RunRequest(
@@ -5149,6 +5178,67 @@ async def test_openai_stream_events_marks_unfinished_search_unknown_on_incomplet
     ]
     assert events[1].payload["status"] == "outcome_unknown"
     assert events[-1].payload["provider_state"] == []
+    assert events[-1].payload["hosted_tool_usage"] == {
+        "web_search_calls": 0,
+        "web_search_outcome_unknown": 1,
+    }
+
+
+@pytest.mark.anyio
+async def test_a_budget_keeps_its_hold_for_a_search_that_may_have_been_billed() -> None:
+    from cayu.providers.hosted import OpenAIWebSearch
+
+    transport = RecordingTransport(
+        stream_events=[
+            [
+                {
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": {"type": "web_search_call", "id": "ws_1", "status": "in_progress"},
+                },
+                {
+                    "type": "response.incomplete",
+                    "response": {
+                        "id": "resp_1",
+                        "model": "gpt-5.6",
+                        "status": "incomplete",
+                        "incomplete_details": {"reason": "max_output_tokens"},
+                        "usage": {"input_tokens": 1, "output_tokens": 0, "total_tokens": 1},
+                    },
+                },
+            ]
+        ]
+    )
+    app = CayuApp(enable_logging=False)
+    app.register_provider(OpenAIProvider(api_key="test-key", transport=transport), default=True)
+    app.register_agent(
+        AgentSpec(name="assistant", model="gpt-5.6"), hosted_tools=[OpenAIWebSearch(max_uses=2)]
+    )
+    price = ModelPrice.fixed(
+        provider_name="openai",
+        model="gpt-5.6",
+        input_per_million=0,
+        output_per_million=0,
+        web_search_per_thousand=10,
+    )
+    limit = BudgetLimit.usd(
+        1,
+        scope="app",
+        pricing=PriceBook(prices=(price,)),
+        reservation=BudgetReservation(max_input_tokens=1, max_output_tokens=1),
+    )
+    events = await _collect_events(
+        app,
+        RunRequest(
+            agent_name="assistant",
+            messages=[Message.text("user", "Search the web.")],
+            max_steps=1,
+            budget_limits=(limit,),
+        ),
+    )
+    assert transport.calls[0]["payload"]["max_tool_calls"] == 2
+    [settled] = [event for event in events if event.type == EventType.BUDGET_RECONCILED]
+    assert Decimal(settled.payload["actual_amount"]) == Decimal("0.02")
 
 
 @pytest.mark.anyio
