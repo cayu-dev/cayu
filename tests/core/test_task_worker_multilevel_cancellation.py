@@ -26,7 +26,7 @@ from cayu.tasks import (
     ("restartable", "interrupt_on_cancel"), [(False, True), (True, True), (False, False)]
 )
 async def test_multilevel_worker_cancellation_preserves_cleanup(
-    backend, operator_cancel, restartable, interrupt_on_cancel, tmp_path
+    backend, operator_cancel, restartable, interrupt_on_cancel, tmp_path, monkeypatch
 ):
     store = (
         InMemoryTaskStore() if backend == "memory" else SQLiteTaskStore(tmp_path / "tasks.sqlite")
@@ -34,10 +34,25 @@ async def test_multilevel_worker_cancellation_preserves_cleanup(
     app = CayuApp(task_store=store, enable_logging=False)
     root = await store.create_task(TaskCreate(type="root"))
     await store.create_task(TaskCreate(type="middle"))
-    await store.create_task(TaskCreate(type="leaf", restartable=restartable))
+    leaf_task = await store.create_task(TaskCreate(type="leaf", restartable=restartable))
     entered, interrupted, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     cleanup_started, release_cleanup = asyncio.Event(), asyncio.Event()
     cleanup_completed, cleanup_interrupted = asyncio.Event(), asyncio.Event()
+
+    progress = cleanup_started
+    if operator_cancel and not interrupt_on_cancel:
+        # A non-interruptible leaf stays in its handler while the worker drains it.
+        # Observe the durable cancellation request instead of waiting for cleanup.
+        progress = asyncio.Event()
+        request_cancellation = type(store).request_claimed_task_cancellation
+
+        async def observe_cancellation(self, *args, **kwargs):
+            result = await request_cancellation(self, *args, **kwargs)
+            if self is store and result.id == leaf_task.id:
+                progress.set()
+            return result
+
+        monkeypatch.setattr(type(store), "request_claimed_task_cancellation", observe_cancellation)
 
     async def work(kind, handler):
         return await run_task_worker(
@@ -85,10 +100,11 @@ async def test_multilevel_worker_cancellation_preserves_cleanup(
             await store.cancel_task(root.id, {"code": "operator_cancelled"})
             # Only root's signal is requested. Middle's unrequested binding
             # must not hide that provenance from the leaf supervisor.
-            done, _ = await asyncio.wait({worker}, timeout=2)
+            # The worker cannot finish until we release cleanup.
+            await asyncio.wait_for(progress.wait(), 5)
             assert interrupted.is_set() is interrupt_on_cancel
             assert cleanup_started.is_set() is interrupt_on_cancel
-            assert not done
+            assert not worker.done()
             worker.cancel("shutdown during cleanup")
         else:
             worker.cancel("worker shutdown")
