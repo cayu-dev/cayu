@@ -14,6 +14,7 @@ Import capabilities from their owning modules, for example::
     from cayu.knowledge.scopes import KnowledgeAccessScope
     from cayu.knowledge.curator import KnowledgeCurator
     from cayu.knowledge.governance import KnowledgeActivationPolicy
+    from cayu.knowledge.upkeep import KNOWLEDGE_UPKEEP_PROMPT, knowledge_upkeep
 
 This package intentionally performs no eager capability re-exports.
 """

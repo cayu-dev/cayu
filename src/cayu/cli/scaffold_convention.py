@@ -6,6 +6,11 @@ import json
 from collections.abc import Callable
 
 from cayu.cli.scaffold_app_database import APP_DATABASE, APP_DATABASE_TABLES
+from cayu.cli.scaffold_knowledge_upkeep import (
+    MAINTENANCE_PY,
+    REGISTRATION_CALL,
+    REGISTRATION_IMPORT,
+)
 from cayu.cli.scaffold_plan import (
     CAPABILITIES,
     ApplicationPlan,
@@ -2559,6 +2564,8 @@ def convention_files(
 ) -> dict[str, str]:
     """Return the complete architecture overlay for one normalized plan."""
 
+    from cayu.knowledge.upkeep import KNOWLEDGE_UPKEEP_PROMPT
+
     selected = set(plan.capabilities)
     removed = removed_capability_files(plan)
     agent_sandbox = plan.preset == "agent" and plan.execution == "docker"
@@ -2580,6 +2587,8 @@ def convention_files(
                 "Use the knowledge tools for durable project context. New knowledge "
                 "is only a pending proposal until reviewed."
             )
+            # Written out: `cayu check` proves only literal prompt parts free of side effects.
+            capability_prompts.append(KNOWLEDGE_UPKEEP_PROMPT)
         if "human-input" in selected:
             capability_prompts.append(
                 "Use ask_user only when the task genuinely needs information from the user."
@@ -2677,6 +2686,12 @@ def convention_files(
             "    knowledge_scope = build_knowledge_scope()\n",
             "    knowledge_scope = None\n",
         )
+    # The coding preset builds its app in operations/coding.py, which registers them there.
+    if "knowledge" in selected and plan.preset != "coding":
+        knowledge_import = "from knowledge.retrieval import build_knowledge_scope\n"
+        app = _replace_once(app, knowledge_import, REGISTRATION_IMPORT + knowledge_import)
+        provider = "        selected_provider = provider if provider is not None else"
+        app = _replace_once(app, provider, f"        {REGISTRATION_CALL}{provider}")
     # The coding preset builds its app in operations/coding.py and keeps the empty seams.
     verified_work = "tasks" in selected and plan.preset != "coding"
     if verified_work:
@@ -2734,6 +2749,8 @@ def convention_files(
             "CLAUDE.md": _CLAUDE_MD,
         }
     )
+    if "knowledge" in selected:
+        files["knowledge/maintenance.py"] = MAINTENANCE_PY
     if verified_work:
         files["operations/completion.py"] = configured(_OPERATIONS_COMPLETION_PY)
         files["operations/tasks.py"] = configured(_OPERATIONS_TASKS_PY)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import json
 import re
@@ -13,8 +14,9 @@ from cayu import CayuApp
 from cayu.cli import main
 from cayu.cli.scaffold import project_files
 from cayu.knowledge.agent_checks import agent_knowledge_check
-from cayu.knowledge.checks import KnowledgeChecks
+from cayu.knowledge.checks import MAX_KNOWLEDGE_CHECKS_PER_USE, KnowledgeChecks
 from cayu.knowledge.records import KnowledgeEntry
+from cayu.knowledge.upkeep import KnowledgeUpkeepCounts
 
 _DOCS = "../../../docs/memory-foundation.md"
 
@@ -116,8 +118,47 @@ def test_the_guide_states_the_defaults_the_code_has(capsys) -> None:
         assert f"({_DOCS}#{section})" in guide
 
 
-def test_a_generated_project_points_to_the_guide_and_turns_nothing_on() -> None:
-    files = project_files("acme-desk")
+def test_the_guide_says_what_the_ready_made_upkeep_does(capsys) -> None:
+    guide = " ".join(_guide(capsys).split())
+
+    assert "Nothing changes for an app that adds neither." in guide
+    assert "Sessions already running keep the prompt they started with" in guide
+    assert "What it costs: no model run." in guide
+    assert "One result has at most 100 entries checked" in guide
+    assert MAX_KNOWLEDGE_CHECKS_PER_USE == 100
+    assert "longer than two seconds for a result" in guide
+    assert KnowledgeChecks().deadline_seconds == 2.0
+    # tests/core/test_knowledge_upkeep.py runs what these say.
+    for sentence in (
+        "an entry confirmed before it is flagged is still flagged the next time it is read",
+        "`cayu knowledge edit`, then have the agent read the entry, then confirm the new revision",
+        "An edit keeps the old `valid_until`",
+        "no command changes the date of an entry you have",
+        "First add a replacement with changed text and the new date",
+        "Adding the same text with only another date is refused, also after the old entry is "
+        "archived.",
+        "is counted only when the scope admits expired entries (`include_expired=True`)",
+        "it leaves expired entries out",
+    ):
+        assert sentence in guide
+    assert "eight reads at a time" in guide
+    assert KnowledgeChecks().max_concurrency == 8
+    for field in dataclasses.fields(KnowledgeUpkeepCounts):
+        assert f"`{field.name}`" in guide
+
+
+def test_a_project_with_knowledge_points_to_the_guide_and_registers_the_upkeep() -> None:
+    maintenance = project_files("acme-desk")["knowledge/maintenance.py"]
+    assert "`uv run --no-sync cayu guide knowledge-upkeep`" in maintenance
+    namespace: dict[str, object] = {}
+    exec(compile(maintenance, "knowledge/maintenance.py", "exec"), namespace)
+    app = CayuApp()
+    namespace["register_knowledge_checks"](app)  # type: ignore[operator]
+    assert app.knowledge_checks.check_for_reason("valid_until_passed") is not None
+
+
+def test_a_project_without_knowledge_points_to_the_guide_and_turns_nothing_on() -> None:
+    files = project_files("acme-desk", preset="service")
     agents = files["AGENTS.md"]
     row = next(line for line in agents.splitlines() if "notes that go stale" in line)
     assert "`cayu guide knowledge-upkeep#register-a-check`" in row

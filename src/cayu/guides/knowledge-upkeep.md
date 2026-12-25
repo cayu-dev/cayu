@@ -6,10 +6,98 @@ Your application says what each entry rests on, registers checks that look at th
 sources again, and Cayu runs them and shows the model, and the people who answer for the
 agent, which entries may be out of date.
 
-Everything here is off until you turn it on. With no check registered and no outcome
-reported, knowledge is used exactly as it was written. Take the steps in order; each one
-works without the ones after it. The examples use a project made by `cayu new`; run every
-command as `uv run --no-sync cayu ...` there.
+In an app you write yourself, everything here is off until you turn it on. With no check
+registered and no outcome reported, knowledge is used exactly as it was written. A project
+`cayu new` makes with the `knowledge` capability starts with one part on, the
+[ready-made upkeep](#start-with-the-ready-made-upkeep); everything else is off there too.
+A project made before Cayu had it stays as it is when you upgrade. Take the steps in order;
+each one works without the ones after it. The examples use a project made by `cayu new`;
+run every command as `uv run --no-sync cayu ...` there.
+
+## Start with the ready-made upkeep
+
+`knowledge_upkeep(app)` registers one check: that an entry's `valid_until` date hasn't
+passed. A new project with the `knowledge` capability already has it, in
+`knowledge/maintenance.py` and in its agent's prompt. An existing or hand-written app adds
+two lines, the call and the text in the agent's system prompt:
+
+```python
+from cayu.knowledge.upkeep import KNOWLEDGE_UPKEEP_PROMPT, knowledge_upkeep
+
+knowledge_upkeep(app)
+AgentSpec(..., system_prompt=f"{MY_PROMPT}\n{KNOWLEDGE_UPKEEP_PROMPT}")
+```
+
+In a project `cayu new` made earlier, put the call in `build_app()` (for the coding preset,
+where `operations/coding.py` builds the `CayuApp`), and in `agents/agent.py` import the text
+and add `_SYSTEM_PROMPT_PARTS.append(KNOWLEDGE_UPKEEP_PROMPT)` below the line that sets
+`_AUTHORING_STATE`. In a Docker coding project also advance the `behavior_version` of
+`PRIMARY_EXECUTION_PROFILE_IDENTITY` in that file, as the project's README asks after any
+change to the primary prompt.
+
+Nothing changes for an app that adds neither. The text asks the agent to say what each note
+rests on and until when it holds. It is a request, which the model may not follow, and an
+entry with no date is never flagged by this check. Sessions already running keep the prompt
+they started with; new sessions get the new one. Call `knowledge_upkeep` once: a second
+call, or registering `valid_until_check()` as well, is refused with an error. Apps that
+share one `KnowledgeChecks` object share its checks, so make the call for one of them only.
+
+Once an entry's date has passed:
+
+- the agent still sees its text, marked "May be out of date: Its valid-until date has
+  passed", and is told to check it before relying on it;
+- a person finds it with `cayu knowledge flags list`, when the app has a
+  [notice store](#keep-flags-where-people-can-find-them), until someone confirms or
+  archives it. Without a notice store only the agent is told.
+
+What to do about a flagged entry:
+
+- **It still holds as written:** `cayu knowledge confirm`. The flag doesn't come back for
+  that revision. Confirm only once the flag is in the list: an entry confirmed before it is
+  flagged is still flagged the next time it is read.
+- **Its text needs a change:** `cayu knowledge edit`, then have the agent read the entry, then
+  confirm the new revision. An edit keeps the old `valid_until`, so the flag leaves the list
+  and comes back on the new revision at that read. Confirming before the read doesn't stop it.
+- **It needs a new date:** no command changes the date of an entry you have. First add a
+  replacement with changed text and the new date (`cayu knowledge add "..." --valid-until
+  TIME`), then archive the old entry. Adding the same text with only another date is refused,
+  also after the old entry is archived.
+
+What it costs: no model run. Before the agent sees an active entry, Cayu reads that entry
+again from the store, in three small reads, whether or not it has a date; a pending or
+archived entry takes one. An active entry past its date takes one read more. The first time
+it is flagged, Cayu also reads the store's identity, looks for an earlier flag in the notice
+store, and writes the flag there.
+
+If those reads take longer than two seconds for a result
+(`KnowledgeChecks(deadline_seconds=...)`), the entries whose reads haven't finished are
+marked "Not checked", those without a date too. Entries are read side by side, eight reads
+at a time, so on a slow store that can be every entry in the result, not only the last ones.
+For example, with 100 entries shown, a store that took 0.05 seconds per read left a few not
+checked, and one that took 0.1 seconds left all 100. One result has at most 100 entries
+checked; any beyond that are marked "Not checked" as well.
+
+To see how often entries record a basis and a date, count them:
+
+```python
+from cayu.knowledge.upkeep import count_knowledge_upkeep
+
+report = await count_knowledge_upkeep(
+    app.knowledge_store, access_scope=app.knowledge_access_scope
+)
+print(report.pending)  # the agent's notes waiting for review
+print(report.active)  # the entries in use
+```
+
+Each has `total`, `with_basis`, `with_valid_until`, `with_both`, `with_neither` and
+`past_valid_until`. It only reads, and it counts every entry that scope admits, whoever
+wrote it. An entry past its `expires_at` that hasn't been pruned is counted only when the
+scope admits expired entries (`include_expired=True`). From the command line,
+`cayu knowledge export --status pending`, and the same with `--status active`, prints one
+JSON document per entry with its `basis` and `valid_until`; it leaves expired entries out.
+
+Check it worked: `cayu knowledge add "A test." --valid-until 2020-01-01T00:00:00Z`, ask the
+agent about it, then `cayu knowledge flags list` shows it.
 
 ## Say what an entry rests on
 
@@ -21,9 +109,10 @@ no fingerprint tells a check to look at the source again rather than compare ver
 `valid_until` doesn't hide the entry after it passes; it is something a check reads.
 
 The model gives both through `remember_knowledge`, whose `basis` and `valid_until`
-arguments are described in the tool itself, so tell it in the agent's prompt what its
-notes rest on. A person adds an entry with them from the command line, through the running
-agent (`cayu serve --dev`, or `--application NAME` for a Cloud Agent):
+arguments are described in the tool itself. `KNOWLEDGE_UPKEEP_PROMPT` asks for them in the
+agent's prompt; add there what your agent's notes usually rest on. A person adds an entry
+with them from the command line, through the running agent (`cayu serve --dev`, or
+`--application NAME` for a Cloud Agent):
 
 ```bash
 cayu knowledge add "Orders over 500 ship free on the standard plan." \
@@ -140,7 +229,6 @@ applied it.
 from cayu.knowledge.checks import (
     KnowledgeCheck,
     KnowledgeCheckVerdict,
-    valid_until_check,
 )
 from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
 
@@ -169,7 +257,6 @@ app.knowledge_checks.register(
         basis_kinds={"reference_row"},
     )
 )
-app.knowledge_checks.register(valid_until_check())
 ```
 
 Register checks where the app is built; a generated project's `knowledge/maintenance.py`
@@ -180,7 +267,8 @@ and skips entries with no basis unless it sets `without_basis=True`. Treat each
 `reference` as untrusted input: the model may have written it.
 
 `valid_until_check()` is the check Cayu ships. It needs no code of yours: it flags an entry
-once its `valid_until` has passed, with the reason `valid_until_passed`.
+once its `valid_until` has passed, with the reason `valid_until_passed`. `knowledge_upkeep(app)`
+registers it, so register it yourself only in an app that doesn't make that call.
 
 Check it worked: ask the agent something that finds an entry with a past `valid_until`,
 then `cayu knowledge flags list` shows it flagged.
@@ -560,7 +648,7 @@ it when an approved call runs.
 
 | What | Default | Change it with |
 | --- | --- | --- |
-| Rechecking | Off: nothing runs until a check is registered | `app.knowledge_checks.register(...)`, or `CayuApp(knowledge_checks=KnowledgeChecks([...]))` |
+| Rechecking | Off: nothing runs until a check is registered. A new project with the `knowledge` capability registers one, for `valid_until` dates | `knowledge_upkeep(app)`, `app.knowledge_checks.register(...)`, or `CayuApp(knowledge_checks=KnowledgeChecks([...]))` |
 | Checks at use | On once a check is registered | `KnowledgeChecks(at_use=False)`; a tool's `checks=False`; `AutomaticRecallContextPolicy(check_knowledge=False)` |
 | Exemptions | None: every check runs on every entry it applies to | `KnowledgeChecks(exempt_kinds=[...])` and `exempt=` (a rule over the entry) on every trigger; `exempt_at_use=` at use only. Flags already raised still show |
 | A recheck that can't finish | The entry is shown marked "Not checked" | `KnowledgeChecks(unchecked="silent")` says nothing; `unchecked="withhold"` hides its text |

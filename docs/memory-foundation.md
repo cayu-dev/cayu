@@ -2572,9 +2572,11 @@ keep no session memory.
 `valid_until_passed`, the title "Its valid-until date has passed" and the date as evidence.
 It needs no basis and no application code, and applies only to entries whose
 `valid_until` is at or before the runner's time, so it says nothing about the rest. It runs
-on every use. Like any check it is registered by the application; nothing runs it by
-default. The router's `expiry` finding is about `expires_at`, retention, so this check's
-findings are contradictions.
+on every use. Like any check it is registered by the application, itself or with
+`knowledge_upkeep(app)` (`cayu.knowledge.upkeep`), which a project `cayu new` makes with the
+`knowledge` capability calls where its app is built; nothing else runs it by default. The
+router's `expiry` finding is about `expires_at`, retention, so this check's findings are
+contradictions.
 
 ### A worked example
 
