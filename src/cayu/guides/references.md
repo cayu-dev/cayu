@@ -467,7 +467,9 @@ Deployment-wide: `scope="app"` with a reservation, on a `PostgresBudgetLedger`
 or a single-host `SQLiteBudgetLedger` that every process shares, is a
 deployment-wide cap; reservations are atomic in the ledger. Every process must
 configure the identical limit, price book included, because the ledger counts
-spend per limit definition. Without a reservation, or with the default
+spend per limit definition. Only a `BudgetPolicy` limit's amount can change without
+starting a new count: what it has reserved and spent in its window counts against
+the new amount. Without a reservation, or with the default
 in-memory ledger, an app-scope limit is not a hard cap across processes.
 
 A call your code makes through a provider's own SDK spends the same money. Charge

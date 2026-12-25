@@ -66,9 +66,9 @@ def test_effective_limit_ids_are_stable_distinct_and_semantic() -> None:
         BudgetPolicy.model_validate(duplicate_policy.model_dump(mode="json"))
     )
     with_unrelated_entry = _resolve_policy(
-        BudgetPolicy(limits=(_limit(maximum="9"), *duplicate_policy.limits))
+        BudgetPolicy(limits=(_limit(rate="9000000"), *duplicate_policy.limits))
     )
-    changed = _resolve_policy(BudgetPolicy(limits=(_limit(maximum="2"),)))
+    changed = _resolve_policy(BudgetPolicy(limits=(_limit(rate="2000000"),)))
 
     assert first[0].budget_limit_id != first[1].budget_limit_id
     assert [limit.budget_limit_id for limit in reconstructed] == [
@@ -82,13 +82,116 @@ def test_effective_limit_ids_are_stable_distinct_and_semantic() -> None:
     assert all("fake-model" not in limit.budget_limit_id for limit in first)
 
 
-def test_duplicate_membership_change_does_not_reuse_a_sibling_identity() -> None:
-    duplicated = _resolve_policy(BudgetPolicy(limits=(_limit(), _limit())))
-    one_survivor = _resolve_policy(BudgetPolicy(limits=(_limit(),)))
+def test_request_duplicate_membership_change_does_not_reuse_a_sibling_identity() -> None:
+    def resolve(*limits: BudgetLimit) -> list[str]:
+        return [
+            limit.budget_limit_id
+            for limit in request_budget_limits_for_session(
+                limits=limits, agent_name="assistant", causal_budget_id="job_1"
+            )
+        ]
 
-    duplicated_ids = {limit.budget_limit_id for limit in duplicated}
+    assert resolve(_limit())[0] not in resolve(_limit(), _limit())
 
-    assert one_survivor[0].budget_limit_id not in duplicated_ids
+
+def test_the_lowest_of_a_policys_amounts_keeps_the_budgets_history() -> None:
+    def ids(*amounts: str) -> dict[str, str]:
+        policy = BudgetPolicy(limits=tuple(_limit(maximum=amount) for amount in amounts))
+        return {
+            str(limit.max_estimated_cost): limit.budget_limit_id
+            for limit in _resolve_policy(policy)
+        }
+
+    alone = ids("5")["5"]
+    assert ids("3")["3"] == alone
+    assert ids("5", "9")["5"] == ids("9", "5")["5"] == alone
+    assert ids("5", "3")["3"] == ids("3", "5")["3"] == alone
+    assert ids("5", "3")["5"] != alone
+
+
+def test_a_request_with_the_same_limit_does_not_decide_the_policys_identity() -> None:
+    from cayu.budgets import base
+
+    def policy_id(*, resolve_request_first: bool) -> str:
+        base._DEFINITION_DIGESTS.clear()
+        if resolve_request_first:
+            request_budget_limits_for_session(
+                limits=(_limit(),), agent_name="assistant", causal_budget_id="job_1"
+            )
+        return _resolve_policy(BudgetPolicy(limits=(_limit(),)))[0].budget_limit_id
+
+    alone = policy_id(resolve_request_first=False)
+    assert policy_id(resolve_request_first=True) == alone
+
+
+def test_a_changed_policy_amount_changes_the_definition_and_not_the_ledger() -> None:
+    def definitions(*limits: BudgetLimit) -> list[str]:
+        return [limit.definition_id for limit in _resolve_policy(BudgetPolicy(limits=limits))]
+
+    assert definitions(_limit(maximum="2")) != definitions(_limit())
+    assert len(set(definitions(_limit(), _limit()))) == 2
+    assert definitions(_limit()) != definitions(_limit(), _limit())[:1]
+    other_agent = _limit().model_copy(update={"scope": "agent", "key": "other"})
+    assert definitions(other_agent, _limit()) == definitions(_limit())
+
+
+@pytest.mark.parametrize("action", ["interrupt", "notify"])
+def test_a_limit_that_reserves_nothing_keeps_its_amount_in_its_identity(action) -> None:
+    # An alert already sent for one amount must not silence the next one.
+    def resolve(maximum: str):
+        limit = _limit(maximum=maximum).model_copy(update={"reservation": None, "action": action})
+        return _resolve_policy(BudgetPolicy(limits=(limit,)))[0]
+
+    assert resolve("5").budget_limit_id != resolve("10").budget_limit_id
+    assert resolve("5").budget_limit_id == resolve("5").definition_id
+
+
+@pytest.mark.parametrize("store_kind", ["memory", "sqlite", "postgres"])
+def test_a_lowered_cap_counts_what_the_budget_already_holds(
+    tmp_path, request, store_kind: str
+) -> None:
+    async def scenario() -> None:
+        if store_kind == "memory":
+            ledger = InMemoryBudgetLedger()
+        elif store_kind == "sqlite":
+            ledger = SQLiteBudgetLedger(tmp_path / "lowered.sqlite")
+        else:
+            from cayu.storage import PostgresBudgetLedger
+            from cayu.storage.migrations import SchemaMode
+
+            ledger = PostgresBudgetLedger(
+                request.getfixturevalue("postgres_dsn"), schema_mode=SchemaMode.CREATE
+            )
+
+        async def reserve(maximum: str, session_id: str):
+            return await ledger.reserve(
+                limit=_resolve_policy(BudgetPolicy(limits=(_limit(maximum=maximum),)))[0],
+                session_id=session_id,
+                agent_name="assistant",
+                provider_name="fake",
+                model="fake-model",
+                model_attempt_identity=model_attempt_identity(),
+            )
+
+        try:
+            for state in ("settled", "in-flight"):
+                held = await reserve("3", state)
+                assert held.accepted and held.record is not None
+                if state == "settled":
+                    await ledger.reconcile(
+                        reservation_id=held.record.reservation_id,
+                        actual_amount=Decimal("1"),
+                        reason="model completed",
+                    )
+            lowered = await reserve("2.5", "lowered")
+            assert not lowered.accepted
+            assert lowered.actual == Decimal("3")
+            assert (await reserve("3", "raised")).accepted
+        finally:
+            if not isinstance(ledger, InMemoryBudgetLedger):
+                await ledger.close()
+
+    asyncio.run(scenario())
 
 
 def test_app_and_request_limit_namespaces_do_not_alias() -> None:
@@ -218,7 +321,7 @@ def test_sqlite_ledger_reconstructs_exact_limit_and_separates_semantic_change(
         reconstructed = _resolve_policy(
             BudgetPolicy.model_validate(policy.model_dump(mode="json"))
         )[0]
-        changed = _resolve_policy(BudgetPolicy(limits=(_limit(maximum="2"),)))[0]
+        changed = _resolve_policy(BudgetPolicy(limits=(_limit(maximum="2", rate="2000000"),)))[0]
         second_ledger = SQLiteBudgetLedger(path)
         try:
             rejected = await second_ledger.reserve(

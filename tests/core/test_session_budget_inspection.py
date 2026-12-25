@@ -1411,6 +1411,34 @@ def test_budget_inspection_rejects_one_limit_id_with_two_definitions() -> None:
                 "budget_limit_id": budget_limit_id,
                 "scope": "session",
                 "key": None,
+                "window": window,
+                "currency": "USD",
+                "maximum": "1",
+                "actual": "0.25",
+                "action": "interrupt",
+                "unpriced_model_steps": 0,
+                "cost_summary": {},
+            },
+        )
+        for window in ("all_time", "calendar:month:UTC")
+    ]
+
+    inspection = session_budget_inspection(events)
+
+    assert inspection.cost_state == "partial"
+    assert inspection.amount is None
+
+
+def test_budget_inspection_accepts_a_limit_whose_amount_changed() -> None:
+    budget_limit_id = _budget_limit_id(1)
+    events = [
+        Event(
+            type=EventType.BUDGET_CHECKED,
+            session_id="sess_changed_amount",
+            payload={
+                "budget_limit_id": budget_limit_id,
+                "scope": "session",
+                "key": None,
                 "window": "all_time",
                 "currency": "USD",
                 "maximum": maximum,
@@ -1425,8 +1453,8 @@ def test_budget_inspection_rejects_one_limit_id_with_two_definitions() -> None:
 
     inspection = session_budget_inspection(events)
 
-    assert inspection.cost_state == "partial"
-    assert inspection.amount is None
+    assert inspection.cost_state == "priced"
+    assert inspection.amount == "0.25"
 
 
 def test_budget_inspection_rejects_invalid_limit_descriptor_contracts() -> None:

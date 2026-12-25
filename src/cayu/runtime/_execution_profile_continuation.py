@@ -655,7 +655,7 @@ class ExecutionProfileContinuation:
         )
         effective_thinking = thinking if thinking is not None else registered_agent.spec.thinking
         app_limit_ids = tuple(
-            limit.budget_limit_id
+            limit.definition_id
             for limit in budget_limits_for_session(
                 policy=budget_policy,
                 agent_name=registered_agent.spec.name,

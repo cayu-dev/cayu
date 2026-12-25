@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from cayu import AgentSpec, CayuApp, EventType, Message, RunRequest
 from cayu.budgets import BudgetLimit, BudgetPolicy, BudgetReservation, ModelPrice, PriceBook
-from cayu.budgets.base import _budget_limit_definition_digest, _budget_reservation_amount
+from cayu.budgets.base import _budget_limit_digests, _budget_reservation_amount
 from cayu.evals import ScriptedModelProvider
 from cayu.providers import ModelStreamEvent
 
@@ -110,13 +110,8 @@ def test_a_reservation_without_searches_keeps_its_stored_form() -> None:
     explicit = BudgetReservation(max_input_tokens=1, max_output_tokens=1, max_web_search_calls=0)
     searching = BudgetReservation(max_input_tokens=1, max_output_tokens=1, max_web_search_calls=1)
     digests = [
-        _budget_limit_definition_digest(_limit(item), namespace="request")
-        for item in (plain, explicit)
+        _budget_limit_digests(_limit(item), namespace="request") for item in (plain, explicit)
     ]
-    assert (
-        digests[0]
-        == digests[1]
-        != _budget_limit_definition_digest(_limit(searching), namespace="request")
-    )
+    assert digests[0] == digests[1] != _budget_limit_digests(_limit(searching), namespace="request")
     with pytest.raises(ValidationError, match="at least one token or search"):
         BudgetReservation(max_input_tokens=0, max_output_tokens=0)

@@ -4,7 +4,7 @@ import asyncio
 import json
 from abc import ABC, abstractmethod
 from bisect import bisect_right, insort
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, DecimalException, Inexact, localcontext
@@ -274,7 +274,7 @@ def session_budget_inspection(
     failures = [
         event for event in budget_events if event.type == EventType.BUDGET_RESERVATION_FAILED
     ]
-    limit_descriptors: dict[str, tuple[str, str | None, str, Decimal, str, str]] = {}
+    limit_descriptors: dict[str, tuple[str, str | None, str, str, str]] = {}
     contradictory_limit_identity = False
     for event in chain(checks, reservations, failures):
         budget_limit_id = _inspection_budget_limit_id(event.payload.get("budget_limit_id"))
@@ -577,7 +577,7 @@ def session_budget_inspection(
         currency = check_currency
     elif not reservation_ids and failures:
         failure_currencies = {
-            descriptor[5]
+            descriptor[4]
             for event in failures
             if (descriptor := _inspection_budget_limit_descriptor(event.payload)) is not None
         }
@@ -674,7 +674,7 @@ def _inspection_latest_check_cost(
             continue
         latest_checks[budget_limit_id] = (
             actual,
-            descriptor[5],
+            descriptor[4],
             unpriced_steps + unpriced_auxiliary,
         )
 
@@ -864,7 +864,9 @@ def _inspection_execution_unit_id(value: Any, field_name: str) -> str | None:
 
 def _inspection_budget_limit_descriptor(
     payload: Mapping[str, Any],
-) -> tuple[str, str | None, str, Decimal, str, str] | None:
+) -> tuple[str, str | None, str, str, str] | None:
+    """What one limit's events must agree on. Its amount can change while it is in use."""
+
     scope = payload.get("scope")
     key = payload.get("key")
     window = payload.get("window")
@@ -897,7 +899,7 @@ def _inspection_budget_limit_descriptor(
         return None
     if parsed_window.storage_key != window:
         return None
-    return scope, key, window, maximum, action, currency
+    return scope, key, window, action, currency
 
 
 def is_budget_inspection_event(event: Event) -> bool:
@@ -1281,9 +1283,20 @@ class BudgetLimit(BaseModel):
 _BUDGET_LIMIT_FIELDS = set(BudgetLimit.model_fields)
 #: The identity namespace of an application's ``BudgetPolicy`` limits.
 _APP_POLICY_NAMESPACE = "app_policy"
-# Validated budget limits and their definition digests, by a hash of the limit's
-# JSON form and how its book counts; see _budget_limit_definition_digest.
-_DEFINITION_DIGESTS: OrderedDict[tuple[str, int | None], tuple[str, BudgetLimit]] = OrderedDict()
+
+
+class _BudgetLimitDigests(NamedTuple):
+    """Hashes of a limit: the whole definition, and what its ledger entry counts by."""
+
+    definition: str
+    ledger: str
+
+
+# Validated budget limits and their digests, by a hash of the limit's JSON form
+# and how its book counts; see _budget_limit_digests.
+_DEFINITION_DIGESTS: OrderedDict[
+    tuple[str, bool, int | None], tuple[_BudgetLimitDigests, BudgetLimit]
+] = OrderedDict()
 _DEFINITION_DIGESTS_LOCK = Lock()
 _DEFINITION_DIGESTS_MAX = 64
 # Validated price books by a hash of their JSON form; see _detached_price_book.
@@ -1352,12 +1365,15 @@ class _EffectiveBudgetLimit(BudgetLimit):
     )
 
     budget_limit_id: str
+    # The identity of the exact definition, amount included, which execution profiles
+    # record: a changed cap is a changed authority for a paused session.
+    definition_id: str = Field(exclude=True, repr=False)
     identity_namespace: str = Field(exclude=True, repr=False)
     identity_definition_sha256: str = Field(exclude=True, repr=False)
     identity_occurrences: StrictInt = Field(ge=1, exclude=True, repr=False)
     identity_occurrence: StrictInt = Field(ge=0, exclude=True, repr=False)
 
-    @field_validator("budget_limit_id")
+    @field_validator("budget_limit_id", "definition_id")
     @classmethod
     def validate_budget_limit_id(cls, value: str) -> str:
         return BudgetLimitIdentity(budget_limit_id=value).budget_limit_id
@@ -1382,13 +1398,13 @@ class _EffectiveBudgetLimit(BudgetLimit):
     def validate_runtime_identity(self) -> _EffectiveBudgetLimit:
         if self.identity_occurrence >= self.identity_occurrences:
             raise ValueError("Budget limit identity occurrence is outside its duplicate set.")
-        definition_digest = _budget_limit_definition_digest(self, namespace=self.identity_namespace)
-        if definition_digest != self.identity_definition_sha256:
+        digests = _budget_limit_digests(self, namespace=self.identity_namespace)
+        if digests.definition != self.identity_definition_sha256:
             raise ValueError("Budget limit identity does not match its configured definition.")
-        expected_id = _budget_limit_id_from_material(
+        expected_id = _budget_limit_ledger_id(
             namespace=self.identity_namespace,
-            definition_digest=definition_digest,
-            definition_occurrences=self.identity_occurrences,
+            digests=digests,
+            occurrences=self.identity_occurrences,
             occurrence=self.identity_occurrence,
         )
         if self.budget_limit_id != expected_id:
@@ -3452,11 +3468,11 @@ def budget_limits_for_session(
         return ()
     agent_name = require_clean_nonblank(agent_name, "agent_name")
     causal_budget_id = require_clean_nonblank(causal_budget_id, "causal_budget_id")
-    matched: list[_EffectiveBudgetLimit] = []
     effective_limits = _effective_budget_limits(
         policy.limits,
-        identity_namespace="app_policy",
+        identity_namespace=_APP_POLICY_NAMESPACE,
     )
+    matched: list[_EffectiveBudgetLimit] = []
     from cayu.sessions.fork_overlays import FORK_CONTROLLER_AGENT_SEPARATOR
 
     host_agent_name = agent_name.split(FORK_CONTROLLER_AGENT_SEPARATOR, 1)[0]
@@ -3815,6 +3831,7 @@ def _copy_effective_budget_limit(limit: _EffectiveBudgetLimit) -> _EffectiveBudg
     return _EffectiveBudgetLimit(
         **copied,
         budget_limit_id=limit.budget_limit_id,
+        definition_id=limit.definition_id,
         identity_namespace=limit.identity_namespace,
         identity_definition_sha256=limit.identity_definition_sha256,
         identity_occurrences=limit.identity_occurrences,
@@ -3856,8 +3873,8 @@ def _effective_budget_limits(
     """Assign stable opaque identities while keeping identical entries distinct."""
 
     namespace = require_clean_nonblank(identity_namespace, "identity_namespace")
-    prepared: list[tuple[BudgetLimit, str | None]] = []
-    definition_counts: dict[str, int] = {}
+    prepared: list[tuple[BudgetLimit, _BudgetLimitDigests | None]] = []
+    siblings: dict[str, list[int]] = {}
     for limit in limits:
         if type(limit) is _EffectiveBudgetLimit and preserve_effective:
             prepared.append((_copy_effective_budget_limit(limit), None))
@@ -3867,36 +3884,46 @@ def _effective_budget_limits(
             if type(limit) is _EffectiveBudgetLimit
             else _copy_budget_limit(limit)
         )
-        definition_digest = _budget_limit_definition_digest(copied_limit, namespace=namespace)
-        definition_counts[definition_digest] = definition_counts.get(definition_digest, 0) + 1
-        prepared.append((copied_limit, definition_digest))
+        digests = _budget_limit_digests(copied_limit, namespace=namespace)
+        siblings.setdefault(digests.ledger, []).append(len(prepared))
+        prepared.append((copied_limit, digests))
+    for indexes in siblings.values():
+        # Siblings can differ in amount alone. The lowest comes first, so it keeps the
+        # entry with the longest history when another is added or removed.
+        indexes.sort(key=lambda index: prepared[index][0].max_estimated_cost)
 
-    occurrences: dict[str, int] = {}
+    definitions = Counter(digests.definition for _, digests in prepared if digests is not None)
+    definitions_seen: Counter[str] = Counter()
     effective: list[_EffectiveBudgetLimit] = []
     seen_ids: set[str] = set()
-    for limit, definition_digest in prepared:
+    for index, (limit, digests) in enumerate(prepared):
         if type(limit) is _EffectiveBudgetLimit:
             copied = _copy_effective_budget_limit(limit)
         else:
-            if definition_digest is None:  # pragma: no cover - prepared above
-                raise AssertionError("Configured budget limit is missing its definition digest.")
-            occurrence = occurrences.get(definition_digest, 0)
-            occurrences[definition_digest] = occurrence + 1
-            definition_occurrences = definition_counts[definition_digest]
-            budget_limit_id = _budget_limit_id_from_material(
-                namespace=namespace,
-                definition_digest=definition_digest,
-                definition_occurrences=definition_occurrences,
-                occurrence=occurrence,
-            )
+            if digests is None:  # pragma: no cover - prepared above
+                raise AssertionError("Configured budget limit is missing its digests.")
+            indexes = siblings[digests.ledger]
+            occurrence = indexes.index(index)
             copied = _EffectiveBudgetLimit(
                 **_copy_budget_limit_fields(limit),
-                budget_limit_id=budget_limit_id,
+                budget_limit_id=_budget_limit_ledger_id(
+                    namespace=namespace,
+                    digests=digests,
+                    occurrences=len(indexes),
+                    occurrence=occurrence,
+                ),
+                definition_id=_budget_limit_id_from_material(
+                    namespace=namespace,
+                    digest=digests.definition,
+                    occurrences=definitions[digests.definition],
+                    occurrence=definitions_seen[digests.definition],
+                ),
                 identity_namespace=namespace,
-                identity_definition_sha256=definition_digest,
-                identity_occurrences=definition_occurrences,
+                identity_definition_sha256=digests.definition,
+                identity_occurrences=len(indexes),
                 identity_occurrence=occurrence,
             )
+            definitions_seen[digests.definition] += 1
         if copied.budget_limit_id in seen_ids:
             raise ValueError("Effective budget limits must have distinct identities.")
         seen_ids.add(copied.budget_limit_id)
@@ -3904,15 +3931,17 @@ def _effective_budget_limits(
     return tuple(effective)
 
 
-def _budget_limit_definition_digest(limit: BudgetLimit, *, namespace: str) -> str:
+def _budget_limit_digests(limit: BudgetLimit, *, namespace: str) -> _BudgetLimitDigests:
     """Hash budget semantics independently of Decimal input spelling.
 
     An application's policy is built again from code by every release, so the bundled
     price book counts there as that book, not as the prices in it. Any other limit
-    keeps the exact book its run or operation recorded.
+    keeps the exact book its run or operation recorded. The amount of a policy's cap
+    that reserves stays out of its ledger digest: whoever changes it still means the
+    same budget, and what that budget has used counts against the new amount.
     """
 
-    bundled_by_name = namespace == _APP_POLICY_NAMESPACE
+    app_policy = namespace == _APP_POLICY_NAMESPACE
     # Recomputing the digest revalidates and walks the whole price book, and a
     # model step copies its limits many times. A limit equal to one validated
     # earlier has that one's digest.
@@ -3921,9 +3950,10 @@ def _budget_limit_definition_digest(limit: BudgetLimit, *, namespace: str) -> st
             limit.model_dump_json(include=_BUDGET_LIMIT_FIELDS, warnings=False).encode()
         ).hexdigest()
     except Exception:
-        return _computed_budget_limit_definition_digest(limit, bundled_by_name=bundled_by_name)[0]
-    # The same prices count differently in a book built on the bundled one.
-    key = (content, limit.pricing._own_prices if bundled_by_name else None)
+        return _computed_budget_limit_digests(limit, app_policy=app_policy)[0]
+    # The same limit counts differently in a policy, and there the same prices do in
+    # a book built on the bundled one.
+    key = (content, app_policy, limit.pricing._own_prices if app_policy else None)
     with _DEFINITION_DIGESTS_LOCK:
         cached = _DEFINITION_DIGESTS.get(key)
         if cached is not None:
@@ -3933,30 +3963,36 @@ def _budget_limit_definition_digest(limit: BudgetLimit, *, namespace: str) -> st
         for name in _BUDGET_LIMIT_FIELDS
     ):
         return cached[0]
-    digest, configured = _computed_budget_limit_definition_digest(
-        limit, bundled_by_name=bundled_by_name
-    )
+    digests, configured = _computed_budget_limit_digests(limit, app_policy=app_policy)
     with _DEFINITION_DIGESTS_LOCK:
-        _DEFINITION_DIGESTS[key] = (digest, configured)
+        _DEFINITION_DIGESTS[key] = (digests, configured)
         while len(_DEFINITION_DIGESTS) > _DEFINITION_DIGESTS_MAX:
             _DEFINITION_DIGESTS.popitem(last=False)
-    return digest
+    return digests
 
 
-def _computed_budget_limit_definition_digest(
-    limit: BudgetLimit, *, bundled_by_name: bool
-) -> tuple[str, BudgetLimit]:
+def _computed_budget_limit_digests(
+    limit: BudgetLimit, *, app_policy: bool
+) -> tuple[_BudgetLimitDigests, BudgetLimit]:
     configured = BudgetLimit(**_copy_budget_limit_fields(limit))
     identified = (
         configured.model_copy(update={"pricing": price_book_for_identity(configured.pricing)})
-        if bundled_by_name
+        if app_policy
         else configured
     )
     python_value = identified.model_dump(mode="python")
     json_value = identified.model_dump(mode="json")
     semantic_value = _semantic_budget_identity_value(python_value, json_value)
-    digest = sha256(canonical_durable_json_bytes(semantic_value, "budget_limit")).hexdigest()
-    return digest, configured
+    definition = _budget_limit_digest(semantic_value)
+    ledger = definition
+    if app_policy and configured.reservation is not None:
+        del semantic_value["max_estimated_cost"]
+        ledger = _budget_limit_digest(semantic_value)
+    return _BudgetLimitDigests(definition=definition, ledger=ledger), configured
+
+
+def _budget_limit_digest(semantic_value: Any) -> str:
+    return sha256(canonical_durable_json_bytes(semantic_value, "budget_limit")).hexdigest()
 
 
 def _semantic_budget_identity_value(python_value: Any, json_value: Any) -> Any:
@@ -3996,13 +4032,16 @@ def _canonical_decimal_identity(value: Decimal) -> str:
     return f"{'-' if sign else ''}{coefficient}e{exponent}"
 
 
-def _budget_limit_id_from_material(
+def _budget_limit_ledger_id(
     *,
     namespace: str,
-    definition_digest: str,
-    definition_occurrences: int,
+    digests: _BudgetLimitDigests,
+    occurrences: int,
     occurrence: int,
 ) -> str:
+    """The identity a limit's reservations are recorded and counted under."""
+
+    ledger_digest = digests.ledger
     if _is_reserved_session_cap_namespace(namespace) or namespace.startswith(
         _FORK_CONTROLLER_TOTAL_NAMESPACE_PREFIX
     ):
@@ -4010,19 +4049,35 @@ def _budget_limit_id_from_material(
         # while the host changes the amount, price book or reservation, so
         # charges for unfinished requests still count against the new limit.
         # A knowledge recheck's cap is built the same way.
-        definition_digest = "fork-controller-cap"
-    identity_material = canonical_durable_json_bytes(
-        {
-            "namespace": namespace,
-            "definition_sha256": definition_digest,
-            # Membership is part of an indistinguishable duplicate set's
-            # identity. Adding or removing one duplicate therefore creates a
-            # new set instead of letting a survivor inherit a sibling's ledger.
-            "definition_occurrences": definition_occurrences,
-            "occurrence": occurrence,
-        },
-        "budget_limit_identity",
+        ledger_digest = "fork-controller-cap"
+    return _budget_limit_id_from_material(
+        namespace=namespace,
+        digest=ledger_digest,
+        # Policy limits that differ in amount alone reserve the same for the same calls,
+        # so a survivor's entry holds its own history, whoever joins or leaves.
+        occurrences=None if digests.ledger != digests.definition else occurrences,
+        occurrence=occurrence,
     )
+
+
+def _budget_limit_id_from_material(
+    *,
+    namespace: str,
+    digest: str,
+    occurrences: int | None,
+    occurrence: int,
+) -> str:
+    material: dict[str, Any] = {
+        "namespace": namespace,
+        "definition_sha256": digest,
+        "occurrence": occurrence,
+    }
+    if occurrences is not None:
+        # Membership is part of an indistinguishable duplicate set's
+        # identity. Adding or removing one duplicate therefore creates a
+        # new set instead of letting a survivor inherit a sibling's ledger.
+        material["definition_occurrences"] = occurrences
+    identity_material = canonical_durable_json_bytes(material, "budget_limit_identity")
     return f"blim_{sha256(identity_material).hexdigest()}"
 
 

@@ -601,7 +601,8 @@ def test_postgres_budget_ledger_reconstructs_and_partitions_exact_limit_ids(
     assert first.accepted is True
     assert parallel.accepted is True
     assert repeated.accepted is False
-    assert changed_result.accepted is True
+    # Only the amount and a duplicate changed, so what the first run reserved counts.
+    assert changed_result.accepted is False
 
 
 def test_postgres_budget_ledger_does_not_infer_identity_for_existing_rows(

@@ -132,7 +132,7 @@ def _execution_profile_identity(
     request_limit_ids: tuple[str, ...] = ()
     if causal_budget_id is not None:
         app_limit_ids = tuple(
-            limit.budget_limit_id
+            limit.definition_id
             for limit in budget_limits_for_session(
                 policy=budget_policy,
                 agent_name=registered_agent.spec.name,

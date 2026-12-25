@@ -805,7 +805,7 @@ async def assert_crash_safe_dispatch_and_settlement_outbox(
     assert pending_releases[0].reconciliation.settled_at <= replacement.record.created_at
 
     audit_limit = limit.model_copy(
-        update={"max_estimated_cost": Decimal("2")},
+        update={"max_estimated_cost": Decimal("2"), "scope": "agent", "key": "assistant"},
         deep=True,
     )
     conservative = await ledger.reserve(
@@ -997,7 +997,7 @@ async def assert_crash_safe_dispatch_and_settlement_outbox(
     assert paged_pending == expected_pending
 
     atomic_limit = limit.model_copy(
-        update={"max_estimated_cost": Decimal("1")},
+        update={"max_estimated_cost": Decimal("1"), "scope": "agent", "key": "atomic-dispatch"},
         deep=True,
     )
     first = await ledger.reserve(
@@ -1071,7 +1071,7 @@ async def assert_budget_reservation_store_time_conformance(
     assert expiring.record is not None
 
     replay_limit = limit.model_copy(
-        update={"max_estimated_cost": Decimal("1")},
+        update={"max_estimated_cost": Decimal("1"), "scope": "agent", "key": "assistant"},
         deep=True,
     )
     replayable = await ledger.reserve(

@@ -107,9 +107,9 @@ def test_the_edition_gives_the_identities_a_full_digest_gave() -> None:
         edition.with_prices(edition.prices[5], edition.prices[-1]),
     ):
         full, named = (
-            budget_base._computed_budget_limit_definition_digest(
-                _limit(book), bundled_by_name=by_name
-            )[0]
+            budget_base._computed_budget_limit_digests(_limit(book), app_policy=by_name)[
+                0
+            ].definition
             for by_name in (False, True)
         )
         assert named == full
