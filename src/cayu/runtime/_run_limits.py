@@ -153,6 +153,25 @@ _TRUSTED_BINDING_PROVENANCE = object()
 _DISPATCH_RESOLVED_BINDING_PROVENANCE = object()
 
 
+def _binding_refuses_dispatch(
+    binding: BudgetBinding,
+    *,
+    provider_name: str | None,
+    model: str | None,
+    environment_name: str | None,
+    runtime_tool_step: bool,
+) -> bool:
+    """Whether a dispatch falls outside what ``binding`` is pinned to."""
+
+    if binding.environment_name is not None and binding.environment_name != environment_name:
+        return True
+    if runtime_tool_step:
+        return False
+    return (binding.provider_name is not None and binding.provider_name != provider_name) or (
+        binding.model is not None and binding.model != model
+    )
+
+
 def _event_with_budget_authority(
     event: Event,
     *,
@@ -3125,7 +3144,15 @@ class RunLimitController:
         binding: BudgetBinding | None = None,
         _binding_provenance: object | None = None,
         admitted_pricing: Mapping[str, PriceBook] | None = None,
+        runtime_tool_step: bool = False,
     ) -> BudgetReservationSetup:
+        """Reserve one model step against every limit that applies to it.
+
+        ``runtime_tool_step`` marks a step of the runtime's own, which raises a tool
+        call without a model. A binding's provider and model say which model may spend
+        from its budget, so they don't apply to it; the environment still does.
+        """
+
         effective_model = require_clean_nonblank(session.model if model is None else model, "model")
         # One book of the prices read so far for every limit this step reserves.
         seen_prices = self._seen_prices()
@@ -3136,13 +3163,12 @@ class RunLimitController:
             or _binding_provenance is _DISPATCH_RESOLVED_BINDING_PROVENANCE,
             constraint_checked=_binding_provenance is _DISPATCH_RESOLVED_BINDING_PROVENANCE,
         )
-        if binding is not None and (
-            (binding.provider_name is not None and binding.provider_name != provider_name)
-            or (binding.model is not None and binding.model != effective_model)
-            or (
-                binding.environment_name is not None
-                and binding.environment_name != environment_name
-            )
+        if binding is not None and _binding_refuses_dispatch(
+            binding,
+            provider_name=provider_name,
+            model=effective_model,
+            environment_name=environment_name,
+            runtime_tool_step=runtime_tool_step,
         ):
             raise ValueError("Budget binding conflicts with the model dispatch identity.")
         model_attempt_identity = copy_model_attempt_identity(model_attempt_identity)
@@ -3185,6 +3211,7 @@ class RunLimitController:
                 binding=binding,
                 _binding_provenance=_DISPATCH_RESOLVED_BINDING_PROVENANCE,
                 admitted_pricing=admitted_pricing,
+                runtime_tool_step=runtime_tool_step,
             )
             try:
                 emitted_events = tuple(
@@ -5535,6 +5562,7 @@ class RunLimitController:
         allowance: OperationAllowance | None = None,
         _binding_provenance: object | None = None,
         admitted_pricing: Mapping[str, PriceBook] | None = None,
+        runtime_tool_step: bool = False,
     ) -> OperationReservationSetup:
         """Reserve one operation against its limits, or release what it took and say why.
 
@@ -5554,13 +5582,12 @@ class RunLimitController:
             or _binding_provenance is _DISPATCH_RESOLVED_BINDING_PROVENANCE,
             constraint_checked=_binding_provenance is _DISPATCH_RESOLVED_BINDING_PROVENANCE,
         )
-        if binding is not None and (
-            (binding.provider_name is not None and binding.provider_name != provider_name)
-            or (binding.model is not None and binding.model != model)
-            or (
-                binding.environment_name is not None
-                and binding.environment_name != environment_name
-            )
+        if binding is not None and _binding_refuses_dispatch(
+            binding,
+            provider_name=provider_name,
+            model=model,
+            environment_name=environment_name,
+            runtime_tool_step=runtime_tool_step,
         ):
             raise ValueError("Budget binding conflicts with the operation identity.")
         effective_limits = _effective_budget_limits(

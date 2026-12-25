@@ -27,6 +27,7 @@ from cayu.approvals import (
 )
 from cayu.artifacts import DEFAULT_MAX_FILE_ATTACHMENT_BYTES, file_attachment
 from cayu.budgets import (
+    BudgetBinding,
     BudgetLimit,
     BudgetPolicy,
     BudgetReservation,
@@ -1354,3 +1355,143 @@ def test_proposal_steps_resolve_no_files() -> None:
         "art_result"
     ]
     assert [p.attachment["artifact_id"] for p in parts if isinstance(p, FilePart)] == ["art_prompt"]
+
+
+class RecordNote(FileIssue):
+    """A tool with no external effect, which common-root admission lets run."""
+
+    spec = FileIssue.spec.model_copy(update={"effect": ToolEffect.NONE})
+
+
+def _pinned_app(path: Path, *, provider: ScriptedModelProvider | None = None, **pins) -> CayuApp:
+    """An app whose every dispatch is bound to one root budget with ``pins``."""
+
+    limit = BudgetLimit(
+        scope="causal",
+        key="root",
+        max_estimated_cost=100,
+        pricing=default_price_book(),
+        reservation=BudgetReservation(max_input_tokens=1000, max_output_tokens=1000),
+    )
+    binding = BudgetBinding(
+        binding_id="binding",
+        application_scope="app",
+        initiator="person",
+        sponsor="team",
+        purpose="proposals",
+        root_budget_id="root",
+        limits=(limit,),
+        ledger_owner="ledger",
+        receiver_id="receiver",
+        receiver_generation=1,
+        allowance=2,
+        retention_policy="conservative",
+        settlement_policy="exact-or-conservative",
+        **pins,
+    )
+
+    class Receiver:
+        async def resolve_budget_binding(self, *, request):
+            return binding
+
+    app = CayuApp(
+        session_store=SQLiteSessionStore(path),
+        budget_ledger=SQLiteBudgetLedger(path.with_name("budgets.sqlite")),
+        budget_binding_receiver=Receiver(),
+        enable_common_root_budget_binding=True,
+        enable_logging=False,
+    )
+    app.register_provider(provider or ScriptedModelProvider([], name="openai"), default=True)
+    app.register_agent(
+        AgentSpec(name="researcher", model="gpt-6-astra"),
+        tools=[RecordNote()],
+        tool_policy=AlwaysRequireApprovalToolPolicy(tools=["file_issue"]),
+    )
+    return app
+
+
+@pytest.mark.parametrize("restart", [False, True], ids=["same-app", "restarted"])
+@pytest.mark.parametrize(
+    "pins",
+    [
+        {"provider_name": "openai", "model": "gpt-6-astra"},
+        {"provider_name": "openai"},
+        {"model": "gpt-6-astra"},
+    ],
+    ids=["provider-and-model", "provider", "model"],
+)
+def test_proposal_runs_under_a_budget_binding_pinned_to_a_model(
+    tmp_path: Path, pins, restart: bool
+) -> None:
+    async def scenario():
+        path = tmp_path / "sessions.sqlite"
+        app = _pinned_app(path, **pins)
+        pending = await app.propose_tool_call(
+            "researcher", "file_issue", {"title": "Issue"}, causal_budget_id="root"
+        )
+        assert pending.status is ToolCallProposalStatus.PENDING_APPROVAL, pending.reason
+        assert FILED == []
+        if restart:
+            await app.aclose()
+            app = _pinned_app(path, **pins)
+        events = await _drain(
+            app.resolve_tool_approval(_resolution(pending, ToolApprovalDecision.APPROVE))
+        )
+        stored = await app.session_store.load_events(pending.session_id)
+        records = [
+            await app.budget_ledger.load_reservation(event.payload["reservation_id"])
+            for event in stored
+            if event.type is EventType.BUDGET_RESERVED
+        ]
+        await app.aclose()
+        return events, records
+
+    events, records = asyncio.run(scenario())
+    assert events[-1].type is EventType.SESSION_COMPLETED, events[-1].payload
+    assert FILED == [{"title": "Issue"}]
+    # Both steps stay bound to the root and settle there at zero.
+    assert [(r.status, r.reserved_amount, r.actual_amount) for r in records] == [
+        ("reconciled", 0, 0),
+        ("reconciled", 0, 0),
+    ]
+    assert {r.settlement_event_payload["budget_binding_id"] for r in records} == {"binding"}
+
+
+def test_a_pinned_environment_still_applies_to_a_proposal(tmp_path: Path) -> None:
+    async def scenario():
+        app = _pinned_app(tmp_path / "sessions.sqlite", environment_name="elsewhere")
+        outcome = await app.propose_tool_call("researcher", "file_issue", {"title": "Issue"})
+        await app.aclose()
+        return outcome
+
+    outcome = asyncio.run(scenario())
+    assert outcome.status is not ToolCallProposalStatus.PENDING_APPROVAL
+    assert outcome.reason == "Budget binding conflicts with the model dispatch identity."
+
+
+def test_only_the_runtime_provider_is_exempt_from_a_pinned_model(tmp_path: Path) -> None:
+    """A provider that bills as the runtime's own, or extends it, is still a model provider."""
+
+    class Lookalike(ToolCallProposalProvider):
+        name = "lookalike"
+
+    async def scenario():
+        app = _pinned_app(
+            tmp_path / "sessions.sqlite",
+            provider=Lookalike(),
+            provider_name="openai",
+            model="gpt-6-astra",
+        )
+        events = await _drain(
+            app.run(
+                cayu.RunRequest(agent_name="researcher", messages=[Message.text("user", "Go.")])
+            )
+        )
+        await app.aclose()
+        return events
+
+    events = asyncio.run(scenario())
+    assert events[-1].type is EventType.SESSION_FAILED
+    assert (
+        events[-1].payload["error"] == "Budget binding conflicts with the model dispatch identity."
+    )

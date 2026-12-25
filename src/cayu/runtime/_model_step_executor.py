@@ -536,6 +536,21 @@ def _model_step_logical_id(
     return f"model-step:v1:{sha256(identity).hexdigest()}"
 
 
+def _is_runtime_tool_step(provider: ModelProvider) -> bool:
+    """Whether the runtime's own provider serves the step: it raises a tool call, runs no
+    model and is priced at zero.
+
+    The exact class decides. Names, billing identities and subclasses are open to
+    applications.
+    """
+
+    if type(provider) is ToolCallProposalProvider:
+        return True
+    from cayu.external_agents.tools import _ToolDispatchProvider
+
+    return type(provider) is _ToolDispatchProvider
+
+
 def _model_completion_stage_intent(
     *,
     model_attempt_identity: ModelAttemptIdentity,
@@ -3857,6 +3872,9 @@ class ModelStepRun:
             },
             binding=None,
         )
+        runtime_tool_step = resolved_budget_binding is not None and _is_runtime_tool_step(
+            self._request_provider
+        )
         # Every reservation this step and its retries take comes from these
         # limits, so hold the request to their output figure before reserving:
         # a request that can't be held fails here, with nothing reserved.
@@ -3892,6 +3910,7 @@ class ModelStepRun:
             binding=resolved_budget_binding,
             _binding_provenance=_DISPATCH_RESOLVED_BINDING_PROVENANCE,
             admitted_pricing=self._limit_gate.admitted_pricing,
+            runtime_tool_step=runtime_tool_step,
         )
         budget_reservations = list(reservation_setup.reservations)
         try:
@@ -4010,6 +4029,7 @@ class ModelStepRun:
                 binding=resolved_budget_binding,
                 _binding_provenance=_TRUSTED_BINDING_PROVENANCE,
                 admitted_pricing=self._limit_gate.admitted_pricing,
+                runtime_tool_step=runtime_tool_step,
             )
             if retry_setup.error is not None:
                 return settlement_events + list(retry_setup.events), None, retry_setup.error

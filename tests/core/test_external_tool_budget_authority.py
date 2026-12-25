@@ -9,7 +9,13 @@ from tests.core.test_external_agents import ScriptedAdapter, pricing, request
 from cayu import CayuApp, RunRequest
 from cayu.approvals import PendingToolApprovalEventView
 from cayu.approvals.tools import ToolApprovalDecision, ToolApprovalRequest
-from cayu.budgets import BudgetLimit, BudgetPolicy, default_price_book
+from cayu.budgets import (
+    BudgetBinding,
+    BudgetLimit,
+    BudgetPolicy,
+    BudgetReservation,
+    default_price_book,
+)
 from cayu.deadlines import ExecutionDeadline
 from cayu.events import EventType
 from cayu.external_agents import ExternalAgentEvent, run_external_agent
@@ -275,5 +281,69 @@ def test_approval_cannot_dispatch_after_caller_exits_during_budget_check(monkeyp
                 with suppress(asyncio.CancelledError):
                     await task
             await app.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_native_bridge_runs_under_a_binding_pinned_to_a_model():
+    async def scenario():
+        limit = BudgetLimit.usd(
+            "10",
+            pricing=pricing(),
+            scope="causal",
+            key="root",
+            reservation=BudgetReservation(max_input_tokens=1, max_output_tokens=1),
+        )
+        binding = BudgetBinding(
+            binding_id="binding",
+            application_scope="app",
+            initiator="person",
+            sponsor="team",
+            purpose="external",
+            root_budget_id="root",
+            limits=(limit,),
+            ledger_owner="ledger",
+            receiver_id="receiver",
+            receiver_generation=1,
+            allowance=8,
+            retention_policy="conservative",
+            settlement_policy="exact-or-conservative",
+            provider_name="scripted-external",
+            model="test",
+        )
+
+        class Receiver:
+            async def resolve_budget_binding(self, *, request):
+                return binding
+
+        app = CayuApp(
+            task_store=InMemoryTaskStore(),
+            enable_logging=False,
+            budget_binding_receiver=Receiver(),
+            enable_common_root_budget_binding=True,
+        )
+        bridge = CayuToolBridge(
+            app,
+            name="bridge",
+            tools=[ExternalPermissionTool("Read")],
+            policy=AllowAllToolPolicy(),
+        )
+        results = []
+
+        class Adapter(ScriptedAdapter):
+            async def stream(self, context):
+                results.append(
+                    await bridge.call(
+                        "Read",
+                        {},
+                        parent_session_id=context.session_id,
+                        execution_deadline=context.execution_deadline,
+                        call_id="read",
+                    )
+                )
+                yield ExternalAgentEvent("result", {"output": "done"}, "final")
+
+        await run_external_agent(app, request(), Adapter([]), prompt="test")
+        assert [result.structured for result in results] == [{"authorized": True}], results
 
     asyncio.run(scenario())

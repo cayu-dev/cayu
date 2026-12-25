@@ -18,6 +18,14 @@ multi-ceiling reservation. Replay of the same operation identity is
 idempotent; a new operation is refused once the allowance is exhausted.
 Values are bounded by Cayu's durable signed-integer limit.
 
+A binding may name a `provider_name`, `model` and `environment_name`; a dispatch
+with any other is refused. The provider and model don't apply to the steps with
+which the runtime itself raises a tool call: the two steps of
+`CayuApp.propose_tool_call` and those of `CayuToolBridge`. They run no model and
+reserve and settle at zero, but each still takes one allowance unit, and a
+pinned environment still applies to them. The runtime recognizes them by its own
+provider classes, never by a name or billing identity an application can set.
+
 The binding's root and ancestor causal ceilings must each have reservations.
 All ceilings are admitted atomically. Opaque external tool adapters are
 refused before dispatch while strict common-root admission is enabled because
