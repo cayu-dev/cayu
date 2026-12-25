@@ -213,9 +213,7 @@ def test_an_agent_reads_its_catalog_and_runs_each_tool_on_its_binding(cloud, in_
     assert len(fake.requests) == 2
     assert _tool_catalog.cache_path("sample") is not None
     assert not _tool_catalog.cache_path("sample").exists()  # type: ignore[union-attr]
-    assert _tool_catalog.summary() == (
-        f"Connector tools: sample 0.1.0 from {AGENT_URL}, Agent app-1"
-    )
+    assert _tool_catalog.summary() == (f"Toolkits: sample 0.1.0 from {AGENT_URL}, Agent app-1")
 
 
 def test_a_start_retries_an_unreachable_cloud_then_serves(cloud, in_cloud) -> None:
@@ -295,7 +293,7 @@ def test_a_toolset_cloud_no_longer_offers_starts_without_tools_and_declares_noth
     app.register_agent(AgentSpec(name="assistant", model="fake"), tools=loaded)
     assert app.connection_slots() == ()
     assert _tool_catalog.summary() == (
-        f"Connector tools: sample (unavailable) from {AGENT_URL}, Agent app-1"
+        f"Toolkits: sample (unavailable) from {AGENT_URL}, Agent app-1"
     )
 
 
@@ -708,7 +706,7 @@ def test_a_signed_in_developer_runs_the_linked_agents_tools_as_a_member(
     assert json.loads(cached.read_text()) == catalog()
     assert not Path(".cayu").exists()
     assert _tool_catalog.summary() == (
-        f"Connector tools: sample 0.1.0 from {MEMBER_URL}, Agent sample-agent"
+        f"Toolkits: sample 0.1.0 from {MEMBER_URL}, Agent sample-agent"
     )
 
 

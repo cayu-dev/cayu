@@ -549,7 +549,7 @@ class CloudWebhookReceiver:
             raise ValueError(
                 f"on_connection_event names the connection slot {undeclared[0]}, which the "
                 "application doesn't declare: declare it with "
-                f"app.require_connection({undeclared[0]!r}, ...) or an agent's connector tools."
+                f"app.require_connection({undeclared[0]!r}, ...) or an agent's toolkit."
             )
         missing = [name for name in _VARIABLES if not os.environ.get(name, "").strip()]
         if missing:

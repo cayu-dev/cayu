@@ -809,7 +809,7 @@ def test_a_comment_answered_too_large_after_it_landed_is_looked_up_not_resent(
     def landed_then_too_large(call: Call, groups: Any) -> ConnectionResponse:
         fake.add_comment(REPO, int(groups[0]), call.json()["body"], author=fake.login)
         raise ConnectionCallError(
-            "The connector's answer is over 5242880 bytes.", code="upstream_response_too_large"
+            "The app's answer is over 5242880 bytes.", code="upstream_response_too_large"
         )
 
     fake.route("POST", r"issues/(\d+)/comments", landed_then_too_large)

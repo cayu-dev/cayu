@@ -206,8 +206,7 @@ def summary() -> str | None:
     if not groups:
         return None
     return "\n".join(
-        f"Connector tools: {', '.join(names)} {where}"
-        + (f", Agent {agent}" if agent is not None else "")
+        f"Toolkits: {', '.join(names)} {where}" + (f", Agent {agent}" if agent is not None else "")
         for (where, agent), names in groups.items()
     )
 
@@ -220,7 +219,7 @@ def _loaded(toolset: str, environ: Mapping[str, str]) -> Loaded:
         offline = _offline(toolset)
         if offline is None:
             raise ValueError(
-                f"{MODE_ENVIRONMENT}=snapshot, and the connector tools {toolset} have no saved "
+                f"{MODE_ENVIRONMENT}=snapshot, and the {toolset} toolkit has no saved "
                 f"catalog: save one with `cayu cloud connectors tools {toolset} --save`."
             )
         return offline
@@ -256,7 +255,7 @@ def _loaded(toolset: str, environ: Mapping[str, str]) -> Loaded:
         if offline is None or offline.catalog is None:
             raise
         logger.warning(
-            "The Cayu Cloud sign-in can't be used (%s); the connector tools %s come from the "
+            "The Cayu Cloud sign-in can't be used (%s); the %s toolkit comes from the "
             "saved catalog %s.",
             unusable.category,
             toolset,
@@ -291,7 +290,7 @@ def _loaded(toolset: str, environ: Mapping[str, str]) -> Loaded:
             if offline is None or offline.catalog is None:
                 raise
             logger.warning(
-                "Cayu Cloud at %s can't be read (%s); the connector tools %s come from the "
+                "Cayu Cloud at %s can't be read (%s); the %s toolkit comes from the "
                 "saved catalog %s.",
                 client.api_url,
                 unreachable,
@@ -310,7 +309,7 @@ def _loaded(toolset: str, environ: Mapping[str, str]) -> Loaded:
     if offline is not None:
         return offline
     raise ValueError(
-        f"The connector tools {toolset} have no catalog: run in Cayu Cloud "
+        f"The {toolset} toolkit has no catalog: run in Cayu Cloud "
         f"({URL_ENVIRONMENT} and {TOKEN_ENVIRONMENT}), sign in with `cayu cloud login` (or set "
         "CAYU_CLOUD_API_KEY or select a context), or save a snapshot with `cayu cloud "
         f"connectors tools {toolset} --save`."
@@ -439,7 +438,7 @@ def _fetched(url: str, origin: Origin, *, patient: bool) -> Catalog | None:
         except ConnectionCallError as error:
             if error.code == "connector_unavailable":
                 logger.warning(
-                    "connector_tools_unavailable: Cayu Cloud at %s offers no toolset %s; "
+                    "connector_tools_unavailable: Cayu Cloud at %s offers no toolkit %s; "
                     "starting without its tools.",
                     origin.cloud_url,
                     toolset,
@@ -726,6 +725,6 @@ def save(path: Path | None, document: Mapping[str, Any]) -> bool:
         partial.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", "utf-8")
         partial.replace(path)
     except OSError:
-        logger.warning("The connector tools catalog couldn't be kept at %s.", path)
+        logger.warning("The toolkit catalog couldn't be kept at %s.", path)
         return False
     return True

@@ -685,7 +685,7 @@ def _unsent_events(slots: list[dict[str, Any]] | None) -> str:
     handled = _handled_slots(slots)
     if not handled:
         return ""
-    return f" or send connector events for {', '.join(handled)} (on_connection_event)"
+    return f" or send connection events for {', '.join(handled)} (on_connection_event)"
 
 
 def _fit_registration(registration: CloudRegistration) -> CloudRegistration:

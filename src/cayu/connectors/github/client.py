@@ -818,7 +818,7 @@ def _account_login(listed: Mapping[str, Any], slot: str) -> str:
     if not isinstance(name, str) or not name.strip():
         raise ValueError(
             f"Cayu Cloud lists no account for the connection of slot {slot}, so the login it "
-            "writes as isn't known: its connector names none, or this Cayu Cloud predates "
+            "writes as isn't known: the connection names none, or this Cayu Cloud predates "
             "listing it."
         )
     return name.strip()

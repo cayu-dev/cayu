@@ -119,7 +119,7 @@ def test_slots_left_out_for_size_say_which_events_cloud_wont_send(monkeypatch, c
             with caplog.at_level(logging.WARNING, logger="cayu.cloud_inventory"):
                 await CloudInventoryPublisher(app, _config(), client=client).publish_once()
         assert _slots(cloud) == [None]
-        assert "or send connector events for code (on_connection_event)" in caplog.text
+        assert "or send connection events for code (on_connection_event)" in caplog.text
         await app.aclose()
 
     asyncio.run(scenario())

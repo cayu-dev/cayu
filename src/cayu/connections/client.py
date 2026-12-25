@@ -455,7 +455,7 @@ async def _bounded_body(response: httpx.Response) -> bytes:
     async for chunk in response.aiter_bytes():
         if len(received) + len(chunk) > MAX_BODY_BYTES:
             raise ConnectionCallError(
-                f"The connector's answer is over {MAX_BODY_BYTES} bytes.",
+                f"The app's answer is over {MAX_BODY_BYTES} bytes.",
                 code="upstream_response_too_large",
             )
         received.extend(chunk)

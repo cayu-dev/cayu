@@ -78,12 +78,12 @@ _ADVICE = {
     ),
     "own_connection_missing": (
         "The asking person hasn't connected their own account for the slot {slot}: they connect "
-        "it in the Cayu Cloud portal or with `cayu cloud connections connect --own CONNECTOR`, "
+        "it in the Cayu Cloud portal or with `cayu cloud connections connect --own APP`, "
         "then ask again."
     ),
     "connector_personal_off": (
-        "An admin turned people's own connections to this connector off. An admin turns them "
-        "on with `cayu cloud connectors personal CONNECTOR --on`, or binds the slot {slot} to "
+        "An admin turned people's own connections to this app off. An admin turns them "
+        "on with `cayu cloud connectors personal APP --on`, or binds the slot {slot} to "
         "an Organization connection. Don't retry."
     ),
 }

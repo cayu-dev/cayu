@@ -4043,7 +4043,7 @@ model, its backup and an Agent's pins are [`gateway models providers`, `fallback
 
 An Organization's own model accounts are no longer added with `connections add`, which refuses a
 model kind and names the `gateway providers add` command to use. On a Cayu Cloud from before the
-provider routes, `gateway providers` reads and changes the same accounts as model connections
+provider routes, `gateway providers` reads and changes the same accounts, kept there as connections
 (`/v1/connections`), one account of each kind as above: `add` refuses a kind the Organization
 already has. Where older data holds more than one connection of a kind, `list` shows them all
 and names them in a warning, and the other commands refuse and name them, to manage with
@@ -4137,7 +4137,7 @@ current month by default), counted by the time the Gateway received each request
 per model and price, and per evaluation for an evaluation's own key, each with its requests,
 input, output and cache tokens, the price it was admitted at, and its cost; then the
 Organization's totals, the part made with evaluations' own keys, and, apart from the total,
-what the Organization's own model connections cost, which it pays its provider for itself. A
+what the Organization's own provider accounts cost, which it pays its provider for itself. A
 request that reached the model without measured usage is counted in `unmetered_requests`. Every
 number comes from the request's own record, so a past month's report doesn't change. It is
 measured usage, not an invoice (`reconciliation: "not_verified"`). Unlike the rest of `gateway`
@@ -5161,7 +5161,7 @@ cayu cloud connectors personal snowflake --asker-binding approval
 `connections binding NAME free|approval` (admins) changes it later; bindings already waiting
 keep waiting. `connectors personal APP --asker-binding free|approval` sets the same rule
 for slots bound to people's own connections (`bind --asker`), alone or with `--on` or `--off`.
-A model connection has no rule (`binding_not_applicable`).
+A provider account has no rule (`binding_not_applicable`).
 
 A binding that waits binds nothing yet. Cloud answers it 202 with the request, and `bind`
 prints that the slot isn't bound, the request id and how an admin decides it, then exits 3,
@@ -5286,7 +5286,7 @@ use, and runs each tool on the binding of the Agent the project's `cayu-cloud.to
 Agent its tools come from:
 
 ```console
-Connector tools: ramp 0.1.0 from https://cloud.example.com, Agent example-agent
+Toolkits: ramp 0.1.0 from https://cloud.example.com, Agent example-agent
 ```
 
 ```console
@@ -6881,7 +6881,7 @@ app.on_webhook_endpoint(
 `events` are the sender's: `app_mention` is the Slack event Cloud delivers. A slot may send
 different events to different tasks, each event to one; an event may name an action
 (`pull_request.opened`), and an event without one takes every action. The slot must be declared,
-with `require_connection` or an agent's connector tools, by the time the service is built: one
+with `require_connection` or an agent's toolkit, by the time the service is built: one
 that isn't stops `cayu serve` and `create_agent_service` with an error naming it. Subscribe
 before `create_agent_service(...)`, which mounts the route.
 

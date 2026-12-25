@@ -148,7 +148,9 @@ class ConnectionSlot(BaseModel):
     @model_validator(mode="after")
     def _settings_belong_to_one_connector(self) -> ConnectionSlot:
         if self.settings is not None and len(self.connectors) != 1:
-            raise ValueError("A connection slot with settings names exactly one connector.")
+            raise ValueError(
+                "A connection slot with settings names exactly one app in `connectors`."
+            )
         return self
 
     def declaration(self) -> dict[str, Any]:
@@ -206,7 +208,7 @@ def merged_slot(first: ConnectionSlot, second: ConnectionSlot) -> ConnectionSlot
         connectors = tuple(item for item in first.connectors if item in second.connectors)
         if not connectors:
             raise ValueError(
-                f"The connection slot {first.name} is declared for the connectors "
+                f"The connection slot {first.name} is declared for the apps "
                 f"{', '.join(first.connectors)} and for {', '.join(second.connectors)}, which "
                 "share none; give the toolkits different slots."
             )

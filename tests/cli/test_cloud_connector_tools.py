@@ -182,7 +182,7 @@ def test_serve_says_once_which_cloud_and_agent_the_tools_come_from(
     serve._print_connector_tools()
 
     assert capsys.readouterr().out == (
-        "Connector tools: sample 0.1.0, other 0.1.0 from https://cloud.example, Agent sample\n"
+        "Toolkits: sample 0.1.0, other 0.1.0 from https://cloud.example, Agent sample\n"
     )
     monkeypatch.setattr(_tool_catalog, "_read", {})
     serve._print_connector_tools()

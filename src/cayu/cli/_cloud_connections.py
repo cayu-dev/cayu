@@ -285,7 +285,7 @@ def add_connections_parsers(
 ) -> None:
     connectors = commands.add_parser(
         "connectors",
-        help="List the apps this Cayu Cloud offers, or a connector package's tools.",
+        help="List the apps this Cayu Cloud offers, or a toolkit's tools.",
         description="List the apps this install offers: what a connection can be made to.",
     )
     connector_actions = add_connector_tools_parser(connectors)
@@ -674,7 +674,10 @@ def add_connections_parsers(
     bind.add_argument(
         "--asker",
         action="store_true",
-        help="Bind SLOT to the asking person's own connection to --connector, not a connection.",
+        help=(
+            "Bind SLOT to the asking person's own connection to the --connector app, not a "
+            "connection."
+        ),
     )
     bind.add_argument(
         "--connector",
@@ -2280,7 +2283,7 @@ def _bind_asker(arguments: argparse.Namespace, client: CloudApiClient, slot: str
 
     if not arguments.asker or not arguments.connector:
         raise ValueError(
-            "Bind SLOT to the asking person's own connection with --asker --connector."
+            "Bind SLOT to the asking person's own connection with --asker --connector APP."
         )
     if (
         arguments.connection is not None
@@ -2288,8 +2291,8 @@ def _bind_asker(arguments: argparse.Namespace, client: CloudApiClient, slot: str
         or arguments.resource is not None
     ):
         raise ValueError(
-            "A slot bound to the asking person's own connection names its --connector alone: "
-            "no CONNECTION, --repository or --resource."
+            "A slot bound to the asking person's own connection names its app (--connector) "
+            "alone: no CONNECTION, --repository or --resource."
         )
     payload: dict[str, object] = {"owner": "asker", "connector": arguments.connector}
     if arguments.scope is not None:

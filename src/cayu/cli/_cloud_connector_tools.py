@@ -34,14 +34,14 @@ def add_connector_tools_parser(
     actions = connectors.add_subparsers(dest="connectors_command")
     tools = actions.add_parser(
         "tools",
-        help="Show a connector package's Agent tools.",
+        help="Show a toolkit's Agent tools.",
         description=(
             "Show the tools of TOOLSET as this Cayu Cloud offers them: each tool's effect, the "
             "scopes it needs and the approval it asks for. Refreshes the copy in your cache; "
             "--save also keeps it in the project for offline CI."
         ),
     )
-    tools.add_argument("toolset", help="The toolset, such as ramp.")
+    tools.add_argument("toolset", help="The toolkit, such as ramp.")
     tools.add_argument(
         "--save",
         action="store_true",
@@ -57,14 +57,14 @@ def add_connector_tools_parser(
 def add_run_tool_parser(actions: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     run = actions.add_parser(
         "run-tool",
-        help="Run a connector package's tool on an Agent's slot.",
+        help="Run a toolkit's tool on an Agent's slot.",
         description=(
-            "Run TOOL of a connector package on the Agent's binding of SLOT, as you: the same "
+            "Run TOOL of a toolkit on the Agent's binding of SLOT, as you: the same "
             "binding, scopes and rules the Agent's own calls get, recorded as a local run."
         ),
     )
     run.add_argument("slot")
-    run.add_argument("tool", help="The tool's name in its package, such as ramp_list_bills.")
+    run.add_argument("tool", help="The tool's name in its toolkit, such as ramp_list_bills.")
     run.add_argument("--application", required=True, help=APPLICATION_HELP)
     run.add_argument(
         "--arguments-file",
@@ -98,7 +98,7 @@ def run_tool_command(
     catalog = _catalog(client, toolset)
     descriptor = next((tool for tool in catalog.tools if tool.name == arguments.tool), None)
     if descriptor is None:
-        raise ValueError(f"The toolset {toolset} has no tool {arguments.tool}.")
+        raise ValueError(f"The {toolset} toolkit has no tool {arguments.tool}.")
     answer = client.request(
         "POST",
         f"/v1/applications/{quote(application_id, safe='')}/connections/"
@@ -113,7 +113,7 @@ def _catalog(client: CloudApiClient, toolset: str) -> Catalog:
     from cayu.connections._tool_catalog import ConnectorToolsError
 
     if not _tool_catalog.TOOLSET_PATTERN.fullmatch(toolset):
-        raise ValueError(f"{toolset!r} isn't a toolset id.")
+        raise ValueError(f"{toolset!r} isn't a toolkit id.")
     document = client.request("GET", f"/v1/connector-tools/{toolset}")
     try:
         return _tool_catalog.catalog_from(document, toolset)

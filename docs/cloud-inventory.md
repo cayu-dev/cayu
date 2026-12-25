@@ -106,7 +106,7 @@ answers 422 `connection_slots_invalid` for slots it refuses (or names that refus
 another part's `detail.also`) and keeps the rest. A Cayu Cloud from before slot events
 refuses slots that carry them for that unknown field; the reporter then declares the
 slots without their events for the rest of the process's life and logs a warning naming
-the slots whose connector events that Cloud won't send. A Cayu Cloud from before connection slots (or model slots) refuses the whole
+the slots whose connection events that Cloud won't send. A Cayu Cloud from before connection slots (or model slots) refuses the whole
 registration for the unknown field, `registration_invalid` on `registration` with a
 message naming it; the reporter then registers again without the field it names, and
 raises such a refusal that names none it sent. Either way it
