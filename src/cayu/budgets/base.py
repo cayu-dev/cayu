@@ -2253,7 +2253,10 @@ class BudgetLedger(ABC):
         reason: str,
         occurred_at: datetime | None = None,
     ) -> tuple[BudgetReconciliation, ...]:
-        """Atomically release one attempt proven not to have reached provider code.
+        """Atomically release one attempt proven to have cost nothing.
+
+        Either it never reached provider code, or the provider's HTTP answer refused
+        it before any model work.
 
         Every reservation must either have no dispatch fence or carry the exact
         supplied dispatch identity. An identical retry is idempotent, while a

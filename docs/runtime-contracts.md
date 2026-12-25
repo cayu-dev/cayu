@@ -12560,7 +12560,10 @@ fence committed but the runtime-owned model-stage dispatch receipt did not, the
 receipt absence proves that provider-controlled code was not entered. Cayu then
 atomically releases the stage's complete reservation batch only when every
 record is unfenced or carries that exact stage dispatch identity. Once both the
-budget fence and model-stage dispatch receipt commit, a
+budget fence and model-stage dispatch receipt commit, an
+HTTP answer that refuses a streamed request (400, 401, 402, 403, 404 or 429)
+before any provider output releases the reservation, because no model work was
+done; a background operation is left out. Any other
 failure without usable completed usage instead reconciles the full reserved
 amount and emits `budget.reconciled` with the constrained reason
 `provider usage unknown after dispatch; charged reserved amount`. This budget

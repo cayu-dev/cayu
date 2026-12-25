@@ -587,6 +587,7 @@ def test_model_step_executor_retries_synchronous_stream_construction_failure() -
             retry_policy=RetryPolicy(max_attempts=2, initial_delay_s=0.0),
             transcript_cursor_before_request=1,
             record_model_completion=record_model_completion,
+            record_refused_attempt=lambda identity: None,
             prepare_provider_dispatch=prepare_provider_dispatch,
             before_provider_dispatch=before_provider_dispatch,
             validate_live_model_semantics=lambda: None,

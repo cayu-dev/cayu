@@ -82,6 +82,7 @@ from cayu.messages import (
     copy_message,
     copy_message_part,
 )
+from cayu.providers._api_error_diagnostics import PRE_OUTPUT_REFUSAL_STATUS_CODES, is_http_refusal
 from cayu.providers.base import (
     ModelCompletion,
     ModelContextOverflowError,
@@ -5440,38 +5441,6 @@ async def _run_compaction_model(
             _COMPACTION_COMPLETION_LEDGER.reset(completion_ledger_token)
 
 
-# HTTP statuses with which a server refuses a streamed request before opening
-# its stream: malformed (400), unauthenticated or forbidden (401, 403), unknown
-# route or model (404), unpaid, over quota or rate limited (402, 429). Left
-# out: 409, which a gateway can return for a generation that ran and is billed
-# or whose outcome it does not know; 413 and 422, which a buffering proxy can
-# return after forwarding; timeouts (408), upstream failures (424),
-# client-closed (499) and every 5xx, since work may have started before them.
-_PRE_OUTPUT_REFUSAL_STATUS_CODES = frozenset({400, 401, 402, 403, 404, 429})
-
-
-def _is_pre_output_http_refusal(event: ModelStreamEvent) -> bool:
-    """Whether a provider's first event proves it refused before any model work.
-
-    Only an error that the adapter built from the HTTP response itself qualifies,
-    which it states as ``provider_api_classification_origin="http"``. The same
-    status can arrive inside a stream after work was done (an OpenAI
-    ``response.failed`` is mapped to 429 or 400 by its code), and adapters that
-    do not report the origin cannot tell the two apart, so both stay unknown.
-    The caller also requires a streamed request: a gateway can answer a
-    non-streaming request's error status after the model ran.
-    """
-
-    if event.type != ModelStreamEventType.ERROR:
-        return False
-    status_code = event.payload.get("status_code")
-    return (
-        event.payload.get("provider_api_classification_origin") == "http"
-        and type(status_code) is int
-        and status_code in _PRE_OUTPUT_REFUSAL_STATUS_CODES
-    )
-
-
 _COMPACTION_OUTPUT_TRUNCATED_ERROR_CODE = "compaction_output_truncated"
 _TRUNCATED_COMPACTION_FINISH_REASONS = frozenset(
     {ModelFinishReason.LENGTH, ModelFinishReason.CONTENT_FILTER}
@@ -5553,7 +5522,10 @@ async def _stream_compaction_model(
         async for raw_event in provider.runtime_stream(model_request):
             event = _copy_compaction_stream_event_for_accounting(raw_event)
             refused_before_output = (
-                first_event and request_streamed and _is_pre_output_http_refusal(event)
+                first_event
+                and request_streamed
+                and event.type == ModelStreamEventType.ERROR
+                and is_http_refusal(event.payload)
             )
             first_event = False
             if completed_payload is not None:
@@ -6068,7 +6040,7 @@ def _failed_compaction_provider_attempt_payload(
         refused_before_output
         and isinstance(error, ModelProviderError)
         and not isinstance(error, (ModelStreamDeadlineError, ModelContextOverflowError))
-        and error.status_code in _PRE_OUTPUT_REFUSAL_STATUS_CODES
+        and error.status_code in PRE_OUTPUT_REFUSAL_STATUS_CODES
     ):
         payload.update(
             {

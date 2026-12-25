@@ -601,6 +601,7 @@ def test_candidate_retry_exhaustion_retains_prior_output_through_real_provider(
                 retry_policy=RetryPolicy(max_attempts=2, initial_delay_s=0.0),
                 transcript_cursor_before_request=initial.successor.source_transcript_cursor,
                 record_model_completion=lambda event: event,
+                record_refused_attempt=lambda identity: None,
                 prepare_provider_dispatch=reserve,
                 before_provider_dispatch=before_dispatch,
                 validate_live_model_semantics=lambda: None,

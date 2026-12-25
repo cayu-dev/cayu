@@ -33,8 +33,11 @@ from cayu.build_provenance import (
     RuntimeBuildProvenanceOrigin,
     current_runtime_build_provenance,
 )
-from cayu.providers import ModelStreamEvent
-from cayu.runtime._run_limits import UNKNOWN_POST_DISPATCH_BUDGET_REASON
+from cayu.providers import ModelProviderError, ModelStreamEvent
+from cayu.runtime._run_limits import (
+    REFUSED_REQUEST_BUDGET_RELEASE_REASON,
+    UNKNOWN_POST_DISPATCH_BUDGET_REASON,
+)
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.sessions import SessionExecutionConfig
 from cayu.storage import (
@@ -71,6 +74,12 @@ class _LostProvider(VersionedFakeProvider):
         if os.environ.get("CAYU_MODEL_CRASH_TEST_CRASH") == "block":
             print("dispatched", flush=True)
             await asyncio.Event().wait()
+        if os.environ.get("CAYU_MODEL_CRASH_TEST_CRASH") == "refused":
+            refusal = ModelProviderError("Too many requests.", provider="fake", status_code=429)
+            refusal._api_transport_origin = "http"
+            refusal._api_request_mode = "streaming"
+            yield ModelStreamEvent.error(str(refusal), cause=refusal)
+            return
         async for event in super().stream(request):
             yield event
 
@@ -98,9 +107,10 @@ def _app(store, ledger, provider):
         enable_logging=False,
         session_execution=SessionExecutionConfig(heartbeat_interval_seconds=0.05, lease_seconds=60),
         budget_policy=BudgetPolicy(
-            limits=(
+            limits=tuple(
                 BudgetLimit(
-                    scope="app",
+                    scope=scope,
+                    key=key,
                     max_estimated_cost=Decimal("1"),
                     pricing=PriceBook(
                         prices=(
@@ -113,7 +123,8 @@ def _app(store, ledger, provider):
                         )
                     ),
                     reservation=BudgetReservation(max_input_tokens=1000, max_output_tokens=1000),
-                ),
+                )
+                for scope, key in (("app", None), ("agent", "assistant"))
             )
         ),
     )
@@ -145,6 +156,14 @@ def _run_child():
         store, ledger = _open(
             os.environ["CAYU_MODEL_CRASH_TEST_BACKEND"], os.environ["CAYU_MODEL_CRASH_TEST_STORE"]
         )
+        if os.environ["CAYU_MODEL_CRASH_TEST_CRASH"] == "refused":
+            release = ledger.release_pre_provider_dispatch
+
+            async def release_and_die(**kwargs):
+                await release(**kwargs)
+                os._exit(137)
+
+            ledger.release_pre_provider_dispatch = release_and_die
         app = _app(store, ledger, _LostProvider([]))
         await _consume(
             app.run(
@@ -279,6 +298,80 @@ def test_resume_recovers_process_death_during_model_call(
             ]
             # The lost call is settled from its record; the next turn adopts the build.
             assert len(adoptions) == (1 if upgraded else 0)
+        finally:
+            await store.close()
+            await ledger.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        current_runtime_build_provenance.cache_clear()
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+def test_resume_keeps_the_release_of_a_refused_call_whose_process_died(
+    backend, request, tmp_path, monkeypatch
+):
+    """The process dies after the ledger released the call, before its stage closed."""
+
+    monkeypatch.setenv(RUNTIME_BUILD_PROVENANCE_ENV, _build("a"))
+    current_runtime_build_provenance.cache_clear()
+    location = (
+        str(tmp_path / "refused")
+        if backend == "sqlite"
+        else request.getfixturevalue("postgres_dsn")
+    )
+    sid = "refused-crash-" + uuid4().hex
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tests.core.test_abandoned_model_call_resume import _run_child; _run_child()",
+        ],
+        env={
+            **os.environ,
+            "CAYU_MODEL_CRASH_TEST_BACKEND": backend,
+            "CAYU_MODEL_CRASH_TEST_STORE": location,
+            "CAYU_MODEL_CRASH_TEST_SESSION": sid,
+            "CAYU_MODEL_CRASH_TEST_CRASH": "refused",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert child.returncode == 137, (child.stdout, child.stderr)
+
+    async def scenario():
+        store, ledger = _open(backend, location)
+        try:
+            active = await store.load_active_model_completion_stage(sid)
+            assert active is not None and active.stage.state == "in_flight"
+            answer = [
+                ModelStreamEvent.text_delta("A replacement is on its way."),
+                ModelStreamEvent.completed(
+                    {"finish_reason": "stop", "usage": {"input_tokens": 1, "output_tokens": 1}}
+                ),
+            ]
+            await _consume(
+                _app(store, ledger, _LostProvider(answer)).resume(
+                    ResumeRequest(session_id=sid, messages=[Message.text("user", "Any update?")])
+                )
+            )
+            assert (await store.load(sid)).status is SessionStatus.COMPLETED
+            # Both limits keep the release: neither is charged for the refused call.
+            refused = [await ledger.load_reservation(rid) for rid in active.stage.reservation_ids]
+            assert len(refused) == 2
+            assert {(record.status, record.actual_amount, record.reason) for record in refused} == {
+                ("released", None, REFUSED_REQUEST_BUDGET_RELEASE_REASON)
+            }
+            released = [
+                event
+                for event in await store.load_events(sid)
+                if event.type is EventType.BUDGET_RESERVATION_RELEASED
+            ]
+            assert [event.payload["reservation_id"] for event in released] == [
+                record.reservation_id for record in refused
+            ]
         finally:
             await store.close()
             await ledger.close()

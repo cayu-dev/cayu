@@ -379,6 +379,7 @@ class LiveModelAttempt:
         model_attempt_identity: ModelAttemptIdentity,
         transcript_cursor_before_request: int,
         record_model_completion: Callable[[Event], Event],
+        record_refused_attempt: Callable[[ModelAttemptIdentity], None],
         before_provider_dispatch: Callable[[ModelAttemptIdentity], Awaitable[None]],
         validate_live_model_semantics: Callable[[], None],
         refresh_live_model_semantics: Callable[[], Awaitable[None]],
@@ -1488,14 +1489,7 @@ class LiveModelAttempt:
                 if stream_event.type == ModelStreamEventType.ERROR:
                     if stream_retry_decision is None:  # pragma: no cover - set above
                         raise AssertionError("Model error lost its retry decision.")
-                    yield emitted_event, None
-                    if provider_operation_state is not None and isinstance(
-                        provider_error, ModelContextOverflowError
-                    ):
-                        provider_control_failure = provider_error
-                        provider_control_error_emitted = True
-                        break
-                    raise ModelAttemptFailed(
+                    failure = ModelAttemptFailed(
                         message=message,
                         payload=copy_json_value(stream_event.payload, "payload"),
                         emitted_error_event=True,
@@ -1503,6 +1497,17 @@ class LiveModelAttempt:
                         retry_decision=stream_retry_decision,
                         provider_effect_observed=provider_effect_observed,
                     )
+                    if failure.refused_before_model_work and not background_dispatch_invoked:
+                        # Before the yield: a caller may close the stream at this event.
+                        record_refused_attempt(model_attempt_identity)
+                    yield emitted_event, None
+                    if provider_operation_state is not None and isinstance(
+                        provider_error, ModelContextOverflowError
+                    ):
+                        provider_control_failure = provider_error
+                        provider_control_error_emitted = True
+                        break
+                    raise failure
                 yield emitted_event, None
             else:
                 provider_exhausted = True

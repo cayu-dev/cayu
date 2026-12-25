@@ -20,6 +20,7 @@ from cayu._validation import (
     require_nonblank,
 )
 from cayu.events import Event, copy_event
+from cayu.providers._api_error_diagnostics import is_http_refusal
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _transcript as transcript_helpers
 from cayu.runtime._model_completion_contracts import (
@@ -83,6 +84,22 @@ class ModelAttemptFailed(Exception):
         self.retry_suppression = retry_suppression
         self.retry_decision = retry_decision
         super().__init__(self.message)
+
+    @property
+    def refused_before_model_work(self) -> bool:
+        """Whether the provider's HTTP answer to a streamed request refused it.
+
+        A background operation may still run after a later request about it is refused,
+        so an attempt that may not be sent again stays unknown.
+        """
+
+        return (
+            is_http_refusal(self.payload)
+            and self.payload.get("provider_api_request_mode") == "streaming"
+            and not self.provider_effect_observed
+            and not self.completion_observed
+            and not self.automatic_retry_disabled
+        )
 
 
 def _durable_assistant_step_result(

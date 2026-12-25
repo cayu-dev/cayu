@@ -221,6 +221,7 @@ UNKNOWN_POST_DISPATCH_BUDGET_REASON = (
 AUTOMATIC_CONTEXT_COMPACTION_UNCERTAIN_USAGE_BUDGET_REASON = (
     "automatic context compaction dispatch has uncertain usage; charged reserved amount"
 )
+REFUSED_REQUEST_BUDGET_RELEASE_REASON = "provider refused the request before any model work"
 PRE_PROVIDER_DISPATCH_BUDGET_RELEASE_REASON = "model completion abandoned before provider dispatch"
 _BORROWED_AUTOMATIC_COMPACTION_BUDGET_OPERATION_PREFIX = (
     "cayu:borrowed-automatic-compaction-budget:v1:"
@@ -1149,6 +1150,8 @@ class BudgetProviderDispatch:
     model_attempt_identity: ModelAttemptIdentity
     reservations: tuple[BudgetStepReservation, ...]
     completion: Event | None = None
+    # The provider answered the request with an HTTP refusal, so it cost nothing.
+    refused: bool = False
     settled_reservation_ids: set[str] = field(default_factory=set)
 
     @property
@@ -1212,6 +1215,19 @@ class BudgetModelStepLifecycle:
         )
         self.pending_reservations = None
         self.pending_model_attempt_identity = None
+
+    def record_refusal(self, model_attempt_identity: ModelAttemptIdentity) -> None:
+        """Note that the provider refused an attempt before any model work.
+
+        An attempt can also fail before its dispatch, on a token count for example.
+        """
+
+        for dispatch in self.dispatches:
+            if (
+                dispatch.model_attempt_identity == model_attempt_identity
+                and dispatch.completion is None
+            ):
+                dispatch.refused = True
 
     def record_model_completion(
         self,
@@ -3843,31 +3859,35 @@ class RunLimitController:
             emitted_events: list[Event] = []
             settlement_failure: Exception | None = None
             async with lifecycle.reservation_transition_lock:
+                refused = await self._release_refused_dispatch(dispatch) if dispatch.refused else {}
                 for reservation in dispatch.reservations:
                     reservation_id = reservation.record.reservation_id
                     if reservation_id in dispatch.settled_reservation_ids:
                         continue
                     try:
-                        expected = (
-                            budget_reconciliation_preview(
-                                reservation.record,
-                                actual_amount=reservation.record.reserved_amount,
-                                settlement_kind="conservative",
-                                reason=unknown_reason,
-                                occurred_at=self._clock(),
+                        if dispatch.refused:
+                            reconciliation = refused[reservation_id]
+                        else:
+                            expected = (
+                                budget_reconciliation_preview(
+                                    reservation.record,
+                                    actual_amount=reservation.record.reserved_amount,
+                                    settlement_kind="conservative",
+                                    reason=unknown_reason,
+                                    occurred_at=self._clock(),
+                                )
+                                if completed_settlements is None
+                                else completed_settlements[reservation_id]
                             )
-                            if completed_settlements is None
-                            else completed_settlements[reservation_id]
-                        )
-                        assert expected.actual_amount is not None
-                        if expected.settlement_kind == "released":
-                            raise RuntimeError(
-                                "Model completion cannot release a dispatched reservation."
+                            assert expected.actual_amount is not None
+                            if expected.settlement_kind == "released":
+                                raise RuntimeError(
+                                    "Model completion cannot release a dispatched reservation."
+                                )
+                            reconciliation = await self._commit_expected_reconciliation(
+                                reservation,
+                                expected,
                             )
-                        reconciliation = await self._commit_expected_reconciliation(
-                            reservation,
-                            expected,
-                        )
                         settlement = await self._load_committed_settlement(reconciliation)
                         if (
                             settlement.session_id != session.id
@@ -3892,6 +3912,41 @@ class RunLimitController:
                 yield event
             if settlement_failure is not None:
                 raise settlement_failure
+
+    async def _release_refused_dispatch(
+        self, dispatch: BudgetProviderDispatch
+    ) -> dict[str, BudgetReconciliation]:
+        """Release everything reserved for a request that its provider refused.
+
+        All of it goes in one ledger transaction, so a process that dies here never
+        leaves the request free under one limit and charged under another. Repeating it
+        returns the first release.
+        """
+
+        reservation_ids = tuple(item.record.reservation_id for item in dispatch.reservations)
+        if not reservation_ids:
+            return {}
+        record = await self._budget_ledger.load_reservation(reservation_ids[0])
+        if record is None or record.dispatch_id is None:
+            raise RuntimeError("A refused model request lost its budget dispatch.")
+        released = await self._budget_ledger.release_pre_provider_dispatch(
+            reservation_ids=reservation_ids,
+            dispatch_id=record.dispatch_id,
+            reason=REFUSED_REQUEST_BUDGET_RELEASE_REASON,
+            occurred_at=self._clock(),
+        )
+        return {
+            reservation.record.reservation_id: _validate_ledger_reconciliation(
+                reconciliation,
+                reservation=reservation,
+                expected_status="released",
+                expected_settlement_kind="released",
+                expected_actual_amount=None,
+                expected_reason=REFUSED_REQUEST_BUDGET_RELEASE_REASON,
+                expected_billing_identity=reservation.record.billing_identity,
+            )
+            for reservation, reconciliation in zip(dispatch.reservations, released, strict=True)
+        }
 
     async def settle_after_model_failure(
         self,
@@ -4442,7 +4497,8 @@ class RunLimitController:
                 or record.provider_name != provider_name
                 or record.model != model
                 or record.dispatch_id != dispatch_id
-                or record.status not in {"active", "reconciled"}
+                # Released here means that the provider refused the request.
+                or record.status not in {"active", "reconciled", "released"}
             ):
                 raise RuntimeError(
                     "Manual model recovery found conflicting budget reservation authority."
@@ -4478,15 +4534,23 @@ class RunLimitController:
                 )
                 if settlement is None:
                     raise RuntimeError(
-                        "Manual model recovery found a reconciled reservation without settlement."
+                        "Manual model recovery found a settled reservation without settlement."
                     )
 
             reconciliation = settlement.reconciliation
-            accepted_reasons = {
-                UNKNOWN_POST_DISPATCH_BUDGET_REASON,
-                record.settlement_fallback.reconciliation_reason,
-            }
-            if is_automatic_context_compaction:
+            released = record.status == "released"
+            accepted_reasons = (
+                {
+                    REFUSED_REQUEST_BUDGET_RELEASE_REASON,
+                    record.settlement_fallback.release_reason,
+                }
+                if released
+                else {
+                    UNKNOWN_POST_DISPATCH_BUDGET_REASON,
+                    record.settlement_fallback.reconciliation_reason,
+                }
+            )
+            if not released and is_automatic_context_compaction:
                 accepted_reasons.add(AUTOMATIC_CONTEXT_COMPACTION_UNCERTAIN_USAGE_BUDGET_REASON)
             if reconciliation.reason not in accepted_reasons:
                 raise RuntimeError(
@@ -4495,9 +4559,9 @@ class RunLimitController:
             _validate_ledger_reconciliation_against_reservation_record(
                 reconciliation,
                 record=record,
-                expected_status="reconciled",
-                expected_settlement_kind="conservative",
-                expected_actual_amount=record.reserved_amount,
+                expected_status="released" if released else "reconciled",
+                expected_settlement_kind="released" if released else "conservative",
+                expected_actual_amount=None if released else record.reserved_amount,
                 expected_reason=reconciliation.reason,
                 expected_billing_identity=record.billing_identity,
             )

@@ -1642,6 +1642,7 @@ class ModelStepExecutor:
         retry_policy: RetryPolicy,
         transcript_cursor_before_request: int,
         record_model_completion: Callable[[Event], Event],
+        record_refused_attempt: Callable[[ModelAttemptIdentity], None],
         prepare_provider_dispatch: Callable[
             [ModelAttemptIdentity],
             Awaitable[tuple[list[Event], BudgetReservationResult | None, BaseException | None]],
@@ -2133,6 +2134,7 @@ class ModelStepExecutor:
                     bound_retry_decision=bound_retry_decision,
                     model_attempt_identity=model_attempt_identity,
                     transcript_cursor_before_request=transcript_cursor_before_request,
+                    record_refused_attempt=record_refused_attempt,
                     record_model_completion=record_model_completion,
                     before_provider_dispatch=before_provider_dispatch,
                     validate_live_model_semantics=validate_live_model_semantics,
@@ -2215,6 +2217,8 @@ class ModelStepExecutor:
                 return
             except ModelAttemptFailed as exc:
                 provider_effect_observed = provider_effect_observed or exc.provider_effect_observed
+                if exc.refused_before_model_work:
+                    record_refused_attempt(model_attempt_identity)
                 if isinstance(exc.cause, ModelContextOverflowError):
                     if model_execution_selection is None or selected_dispatch is None:
                         _raise_terminal_model_attempt_failure(exc)
@@ -4462,6 +4466,7 @@ class ModelStepRun:
             initial_model_attempt_identity=initial_model_attempt_identity,
             transcript_cursor_before_request=source_transcript_cursor,
             record_model_completion=record_model_completion,
+            record_refused_attempt=lifecycle.record_refusal,
             settle_provider_dispatch=settle_provider_dispatch,
             prepare_provider_dispatch=prepare_provider_dispatch,
             before_provider_dispatch=before_provider_dispatch,
@@ -4680,6 +4685,7 @@ class ModelStepRun:
         initial_model_attempt_identity: ModelAttemptIdentity,
         transcript_cursor_before_request: int,
         record_model_completion: Callable[[Event], Event],
+        record_refused_attempt: Callable[[ModelAttemptIdentity], None],
         settle_provider_dispatch: Callable[[], Awaitable[tuple[list[Event], Exception | None]]],
         prepare_provider_dispatch: Callable[
             [ModelAttemptIdentity],
@@ -4762,6 +4768,7 @@ class ModelStepRun:
                 retry_window_started_at=retry_window_started_at,
                 transcript_cursor_before_request=transcript_cursor_before_request,
                 record_model_completion=record_model_completion,
+                record_refused_attempt=record_refused_attempt,
                 prepare_provider_dispatch=prepare_provider_dispatch,
                 before_provider_dispatch=before_provider_dispatch,
                 validate_live_model_semantics=self._validate_live_model_semantics,

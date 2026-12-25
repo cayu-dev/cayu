@@ -21,7 +21,9 @@ _MODE = "provider_api_request_mode"
 _PRIVATE = "private provider detail"
 
 
-def _sdk_error(*, event=False, status=429, operation="ConverseStream", overflow=False):
+def _sdk_error(
+    *, event=False, status=429, operation="ConverseStream", overflow=False, sdk_retries=0
+):
     sdk = pytest.importorskip("botocore.exceptions")
     error = sdk.EventStreamError if event else sdk.ClientError
     return error(
@@ -30,7 +32,11 @@ def _sdk_error(*, event=False, status=429, operation="ConverseStream", overflow=
                 "Code": "ValidationException" if overflow else "ThrottlingException",
                 "Message": "maximum context window exceeded" if overflow else _PRIVATE,
             },
-            "ResponseMetadata": {"HTTPStatusCode": status, "RequestId": _PRIVATE},
+            "ResponseMetadata": {
+                "HTTPStatusCode": status,
+                "RequestId": _PRIVATE,
+                "RetryAttempts": sdk_retries,
+            },
             "body": "unpublished response body",
         },
         operation,
@@ -128,6 +134,14 @@ async def test_bedrock_stream_retry_does_not_relabel_the_first_attempt(tmp_path)
         ("stream", True),
         ("http", False),
     ]
+
+
+@pytest.mark.anyio
+async def test_an_answer_after_the_sdks_own_retries_proves_no_refusal(tmp_path):
+    # An earlier send of the same call may have run.
+    [error] = await _stored(tmp_path, _sdk_error(sdk_retries=2))
+    assert error["status_code"] == 429
+    assert _ORIGIN not in error
 
 
 @pytest.mark.anyio

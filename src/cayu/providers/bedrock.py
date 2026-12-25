@@ -418,6 +418,8 @@ class _ConverseAttempt:
             self.sdk_failure == "open"
             and type(safe.status_code) is int
             and 400 <= safe.status_code <= 599
+            # The answer to a retry inside the SDK says nothing about the earlier sends.
+            and not exc.response.get("ResponseMetadata", {}).get("RetryAttempts")
         ):
             return "http"
         return None
