@@ -996,6 +996,10 @@ _TABLES = (
     "cayu_knowledge_activation_retirements",
     "cayu_knowledge_activation_receipts",
     "cayu_knowledge_publication_receipts",
+    "cayu_knowledge_revision_validity",
+    "cayu_knowledge_confirmations",
+    "cayu_knowledge_check_renewals",
+    "cayu_knowledge_semantic_watch_receipts",
     "cayu_knowledge_labels",
     "cayu_knowledge_aspects",
     "cayu_knowledge_impact_targets",
@@ -6912,6 +6916,7 @@ def test_postgres_revision_43_preserves_migrated_expiration_cleanup_audiences(
         import psycopg
 
         from cayu.storage import knowledge_postgres
+        from cayu.storage._knowledge_validity_schema import POSTGRES_KNOWLEDGE_VALIDITY_DDL
         from cayu.storage.knowledge_postgres import PostgresKnowledgeStore
 
         await _drop_all(postgres_dsn)
@@ -6976,6 +6981,11 @@ def test_postgres_revision_43_preserves_migrated_expiration_cleanup_audiences(
             await connection.commit()
 
         await _initialize_historical_schema(postgres_dsn, through_revision=43)
+        # Today's store also reads the validity tables, and a populated database this old
+        # can't migrate as far as the revision that adds them.
+        async with await psycopg.AsyncConnection.connect(postgres_dsn) as connection:
+            for statement in POSTGRES_KNOWLEDGE_VALIDITY_DDL:
+                await connection.execute(statement)
         store = PostgresKnowledgeStore(
             postgres_dsn,
             min_size=1,
