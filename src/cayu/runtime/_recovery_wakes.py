@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from cayu.approvals.user_input import (
     PendingUserInput,
     UserInputRecoveryRequest,
     UserInputResponse,
+    pending_user_input_interruption_payload,
     session_wake_tool_result,
 )
 from cayu.approvals.wakes import WAKE_SCHEDULED_INTERRUPTION_TYPE
@@ -81,3 +83,21 @@ def _require_wake_authority(
         raise SessionRuntimePublicationConflict("Session wake result conflicts with its pause.")
     if now < pending.wake.deadline and not early:
         raise SessionRuntimePublicationConflict("Session wake is not due yet.")
+
+
+def _woken_tool_recovery_payload(
+    pending: PendingUserInput, *, tool_call_id: str, tool_name: str
+) -> dict[str, Any]:
+    """Keep the fired wake in manual recovery for the unresolved call."""
+    pause = pending_user_input_interruption_payload(pending)
+    # Keep the wake identity and timer, but only the unresolved call can supply
+    # the interruption's public tool_call_id alias.
+    pause["user_input"].pop("tool_call_id")
+    pause["user_input"].pop("tool_calls")
+    return {
+        "interruption_type": _INTERRUPTION_TYPE_USER_INPUT_REQUIRED,
+        **pause,
+        "manual_recovery_required": True,
+        "tool_call_id": tool_call_id,
+        "tool_name": tool_name,
+    }

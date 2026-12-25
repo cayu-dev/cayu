@@ -15,7 +15,7 @@ from cayu.collaboration._request_coordinator import _initiator, _safe_request_fa
 from cayu.collaboration.access import CollaborationAccessDenied
 from cayu.collaboration.mandates import MandateAccessContext
 from cayu.collaboration.participants import CollaborationUnavailable
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget
+from cayu.collaboration.prepared_admission import producer_admission_target
 from cayu.collaboration.request_access import RequestReceivingAuthorization
 from cayu.runtime._producer_output_store import preflight_native_output
 
@@ -36,14 +36,9 @@ async def prepare_producer_output(app, proposal, execution, *, context, wait_for
             "Request-only production requires a stop disposition; independent work is not qualified."
         )
     prepared = admission.prepared
-    if (
-        prepared is None
-        or admission.decision != "fresh"
-        or not isinstance(prepared.target, FreshRecipientAdmissionTarget)
-        or prepared.target.resources
-    ):
+    if prepared is None or producer_admission_target(admission) is None:
         raise CollaborationAccessDenied(
-            "Producer preparation requires resource-free FRESH admission."
+            "Producer preparation requires resource-free FRESH or FORK admission."
         )
     require_exact_contract(admission.initiator, _initiator(context), redactor=redactor)
     if context.participant != prepared.recipient:

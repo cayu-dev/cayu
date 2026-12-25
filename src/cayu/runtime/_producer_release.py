@@ -6,7 +6,7 @@ from cayu._validation import canonical_durable_json_bytes
 from cayu.collaboration._contracts import ContractValue, Generation, Identifier
 from cayu.collaboration._preparation import prepare_contract, require_exact_contract
 from cayu.collaboration._producer_contracts import ProducerOutputRegistration
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget, NativeCommitment
+from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget, NativeCommitment
 from cayu.sessions._producer_checkpoint import (
     ROOT_KEY,
     NativeProducerAttachment,
@@ -78,7 +78,7 @@ def only_workspace_save_remains(index, session, checkpoint, active):
 def release_read_target(command):
     command = prepare_contract(ProducerOutputRegistration, command, redactor=SecretRedactor())
     prepared = command.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     key = attachment_operation_key(command)
     return command, prepared.target.session_id, key
 
@@ -123,7 +123,7 @@ def release_from_snapshot(command, session, checkpoint, raw_attachment):
     if invocation is None or session.instance_id != index.session_instance_id:
         raise ValueError("Producer release lacks exact native admission.")
     prepared = command.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     profile = ExecutionProfileIdentity.model_validate_json(prepared.execution_profile_json)
     if invocation.profile_commitment != "sha256:" + profile.fingerprint:
         raise ValueError("Producer release profile conflicts.")

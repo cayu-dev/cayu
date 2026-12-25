@@ -10,7 +10,7 @@ from cayu.collaboration._producer_contracts import ProducerOutputRegistration
 from cayu.collaboration._producer_registration import producer_launch_guard
 from cayu.collaboration._request_coordinator import _safe_request_failure
 from cayu.collaboration.mandates import MandateAccessContext
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget
+from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget
 from cayu.sessions._checkpoint_preservation import _invocation_lifecycle_authority_read_scope
 from cayu.sessions._producer_checkpoint import (
     ROOT_KEY,
@@ -45,7 +45,7 @@ class _ProducerExecution:
 
     async def checkpoint(self, store, session_id):
         prepared = self.command.admission.prepared
-        assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+        assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
         if store is not self.app._runtime_session_store or session_id != prepared.target.session_id:
             raise PermissionError("Producer handoff targets another native owner.")
         store = self.app.session_store

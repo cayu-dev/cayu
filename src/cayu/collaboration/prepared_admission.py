@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from cayu.execution_profiles import (
         ExecutionProfileIdentity,
     )
+    from cayu.sessions.context_views import ContextViewSelectionReceipt
     from cayu.vaults.redaction import SecretRedactor
 
 MAX_PREPARED_PROFILE_BYTES = 16 * 1024
@@ -167,7 +168,7 @@ def prepared_budget_snapshot(binding: BudgetBinding) -> str:
     return encoded
 
 
-class _CreatedRecipientAdmissionTarget(ContractValue):
+class CreatedRecipientAdmissionTarget(ContractValue):
     """Exact native creation identity and its resolved inert child."""
 
     creation: SessionCreationTarget
@@ -193,11 +194,11 @@ class _CreatedRecipientAdmissionTarget(ContractValue):
         return self
 
 
-class FreshRecipientAdmissionTarget(_CreatedRecipientAdmissionTarget):
+class FreshRecipientAdmissionTarget(CreatedRecipientAdmissionTarget):
     kind: Literal["fresh"] = "fresh"
 
 
-class ForkRecipientAdmissionTarget(_CreatedRecipientAdmissionTarget):
+class ForkRecipientAdmissionTarget(CreatedRecipientAdmissionTarget):
     """Exact native child and historical selection; never current disclosure rights."""
 
     kind: Literal["fork"] = "fork"
@@ -206,6 +207,25 @@ class ForkRecipientAdmissionTarget(_CreatedRecipientAdmissionTarget):
     view_id: Identifier
     source_session_id: Identifier
     source_session_instance_id: Identifier
+
+
+def producer_admission_target(command) -> CreatedRecipientAdmissionTarget | None:
+    """The new session one admission may produce output from, or None.
+
+    A FORK starts pending with no run, checkpoint or model completion of its own,
+    exactly like a FRESH child, so one native owner serves both. CONTINUE has an
+    earlier run. Adopted resources need their owner held through execution, which
+    no producer entrance does.
+    """
+    prepared = command.prepared
+    if (
+        prepared is None
+        or not isinstance(prepared.target, CreatedRecipientAdmissionTarget)
+        or command.decision != prepared.target.kind
+        or prepared.target.resources
+    ):
+        return None
+    return prepared.target
 
 
 def selected_view_commitment(selected):
@@ -220,6 +240,18 @@ def selected_view_commitment(selected):
             max_nesting=MAX_DEPTH,
         ).decode()
     )
+
+
+def created_recipient_selection(receipt) -> ContextViewSelectionReceipt | None:
+    """The history a recipient was created with, or None when it inherited none."""
+    from cayu.sessions.context_views import ContextViewSelectionReceipt
+
+    if receipt.recipient_metadata_json is None:
+        return None
+    metadata = _snapshot_document(receipt.recipient_metadata_json, max_bytes=512 * 1024)
+    if metadata.get("mode") != "fork":
+        return None
+    return ContextViewSelectionReceipt.model_validate(metadata.get("selected_view"))
 
 
 def created_admission_target(creation, receipt):
@@ -335,7 +367,7 @@ class PreparedRecipientAdmission(ContractValue):
             or self.recipient.owner.application_scope != binding.application_scope
         ):
             raise CollaborationContractError("Prepared recipient evidence conflicts.")
-        if isinstance(self.target, _CreatedRecipientAdmissionTarget):
+        if isinstance(self.target, CreatedRecipientAdmissionTarget):
             registration = self.target.creation.permit.intent.request
             if (
                 registration.participant != self.recipient

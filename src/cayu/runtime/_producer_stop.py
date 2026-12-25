@@ -12,7 +12,7 @@ from cayu._validation import canonical_durable_json_bytes
 from cayu.collaboration._contracts import ContractValue, Generation, Identifier, OperationRef
 from cayu.collaboration._preparation import contract_bytes, prepare_contract, require_exact_contract
 from cayu.collaboration._producer_contracts import ProducerOutputRecord
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget, NativeCommitment
+from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget, NativeCommitment
 from cayu.collaboration.requests import RequestControlReceipt
 from cayu.runtime._session_steering import accept_session_steering
 from cayu.runtime.session_steering import StopAfterCurrentToolRoundRequest
@@ -97,7 +97,7 @@ async def accept_native_producer_stop(store, registration, closure, *, authority
     ):
         raise PermissionError("Producer stop scope is not qualified.")
     prepared = command.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     target = prepared.target
     key = attachment_operation_key(command)
     with _invocation_lifecycle_authority_read_scope():

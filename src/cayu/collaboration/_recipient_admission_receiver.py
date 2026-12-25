@@ -27,6 +27,7 @@ from cayu.collaboration.prepared_admission import (
     created_admission_target,
     prepared_budget,
     prepared_budget_request,
+    producer_admission_target,
     require_prepared_budget_target,
     require_secret_free_prepared,
 )
@@ -267,13 +268,9 @@ class RecipientAdmissionReceivingOwner(RequestReceivingOwner):
     async def _acquire_producer_execution(self, command, *, context):
         """Private live guard; historical admission and preparation are not execution grants."""
         command = prepare_contract(RequestAdmissionCommand, command, redactor=self._redactor)
-        if (
-            command.prepared is None
-            or type(command.prepared.target) is not FreshRecipientAdmissionTarget
-            or command.prepared.target.resources
-        ):
+        if producer_admission_target(command) is None:
             raise CollaborationUnavailable(
-                "Producer execution requires resource-free FRESH admission."
+                "Producer execution requires resource-free FRESH or FORK admission."
             )
         async with self._acquire_prepared(
             command, context=context, actions=("readback", "execute")

@@ -300,6 +300,7 @@ from cayu.runtime._recovery_wakes import (
     _require_wake_authority,
     _resumed_pause_type,
     _user_input_recovery_answer_request,
+    _woken_tool_recovery_payload,
 )
 from cayu.runtime._run_limit_accounting import restore_run_limit_accounting_context
 from cayu.runtime._run_limit_stream import (
@@ -467,24 +468,6 @@ def _optional_exception_type_name(
     return (
         "Exception" if error is None else exception_diagnostic(error, redactor=redactor).error_type
     )
-
-
-def _woken_tool_recovery_payload(
-    pending: PendingUserInput, *, tool_call_id: str, tool_name: str
-) -> dict[str, Any]:
-    """Keep the fired wake in manual recovery for the unresolved call."""
-    pause = pending_user_input_interruption_payload(pending)
-    # Keep the wake identity and timer, but only the unresolved call can supply
-    # the interruption's public tool_call_id alias.
-    pause["user_input"].pop("tool_call_id")
-    pause["user_input"].pop("tool_calls")
-    return {
-        "interruption_type": _INTERRUPTION_TYPE_USER_INPUT_REQUIRED,
-        **pause,
-        "manual_recovery_required": True,
-        "tool_call_id": tool_call_id,
-        "tool_name": tool_name,
-    }
 
 
 def _environment_factory_resolution_error_payload(

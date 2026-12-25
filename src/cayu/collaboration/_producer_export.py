@@ -28,7 +28,7 @@ from cayu.collaboration.exports import (
     SessionExportRequest,
 )
 from cayu.collaboration.participants import CollaborationUnavailable
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget
+from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget
 
 
 async def export_producer_output(
@@ -44,7 +44,7 @@ async def export_producer_output(
         (item for item in command.destinations if item.operation == destination_operation), None
     )
     prepared = command.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     target = prepared.target
     if (
         destination is None

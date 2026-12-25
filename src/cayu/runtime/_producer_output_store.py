@@ -19,7 +19,7 @@ from cayu.collaboration._producer_contracts import (
     ProducerOutputRegistration,
 )
 from cayu.collaboration._producer_contracts import ProducerNativeOutput as NativeProducerOutput
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget
+from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget
 from cayu.collaboration.requests import RequestControlReceipt
 from cayu.sessions._producer_checkpoint import _PUBLICATION as _PUBLICATION
 from cayu.sessions._producer_checkpoint import OPERATION_PREFIX as OPERATION_PREFIX
@@ -242,7 +242,7 @@ async def admit_native_producer(store, registration: ProducerOutputRecord, comma
     attachment = NativeProducerAttachment.from_registration(registration)
     index = attachment_index(attachment)
     prepared = registration.command.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     from cayu.execution_profiles import (
         ExecutionProfileIdentity,
     )
@@ -323,7 +323,7 @@ def attachment_from_snapshot(command, session, checkpoint, raw_attachment):
     """
     command = prepare_contract(ProducerOutputRegistration, command, redactor=SecretRedactor())
     prepared = command.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     if session is None or (session.id, session.instance_id) != (
         prepared.target.session_id,
         prepared.target.session_instance_id,
@@ -753,7 +753,7 @@ async def read_retained_native_output(store, command):
     redactor = SecretRedactor()
     command = prepare_contract(ProducerOutputRegistration, command, redactor=redactor)
     prepared = command.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     session_id = prepared.target.session_id
     with _invocation_lifecycle_authority_read_scope():
         checkpoint = await store.load_checkpoint(session_id)

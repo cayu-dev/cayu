@@ -148,6 +148,7 @@ from cayu.runtime._environment_lifecycle import (
 from cayu.runtime._event_writer import RuntimeEventWriter
 from cayu.runtime._foreground_gate_continuation import ForegroundGatePolicyOwner
 from cayu.runtime._foreground_subagent_recovery import ForegroundSubagentRecoveryRequired
+from cayu.runtime._interaction_transcript_range import interaction_transcript_range
 from cayu.runtime._interruption_coordinator import (
     _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY,
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
@@ -346,8 +347,9 @@ from cayu.sessions.records import (
 )
 from cayu.sessions.recovery import _incomplete_recovery_claim_from_checkpoint
 from cayu.sessions.store import SessionStore
-from cayu.sessions.transcript_queries import (
-    TranscriptQuery,
+from cayu.sessions.transcript_input import (
+    SESSION_STARTED_INPUT_CONTRACT_PAYLOAD_KEY,
+    parse_session_input_contract_evidence,
 )
 from cayu.tasks._terminalization import _terminalize_claimed_task_or_requested_cancellation
 from cayu.tasks.handler_cancellation import _enclosing_task_cancelled
@@ -1318,6 +1320,15 @@ def _abandonable_statuses(run_publishes_stop: bool) -> set[SessionStatus]:
     return statuses if run_publishes_stop else {*statuses, SessionStatus.INTERRUPTING}
 
 
+def _first_input_end(session_started: Event) -> int:
+    """The transcript index just after a session's first input, or 0 if not recorded."""
+    contract = session_started.payload.get(SESSION_STARTED_INPUT_CONTRACT_PAYLOAD_KEY)
+    if contract is None:
+        return 0
+    evidence = parse_session_input_contract_evidence(contract)
+    return evidence.message_start_index + evidence.message_count
+
+
 class SessionFinalization:
     """Own session terminal transitions, interruption settlement and run-limit closure."""
 
@@ -1544,58 +1555,56 @@ class SessionFinalization:
             # Recovery may retain the same round while changing FAILED to
             # INTERRUPTED; publish new exact evidence before releasing it.
         usage_pages: list[SessionUsageSummary] = []
+        session_started: Event | None = None
+        model_started = False
         after_sequence: int | None = None
         while True:
             usage_records = await self.session_store.query_events(
                 EventQuery(
                     session_id=session.id,
                     interaction_id=interaction_id,
-                    event_types=INTERACTION_SUMMARY_EVENT_TYPES,
+                    event_types=(EventType.SESSION_STARTED, *INTERACTION_SUMMARY_EVENT_TYPES),
                     after_sequence=after_sequence,
                     order_by=EventOrder.SEQUENCE_ASC,
                     limit=5000,
                 )
             )
-            usage_pages.append(
-                interaction_usage_summary(
-                    session.id,
-                    [record.event for record in usage_records],
-                )
-            )
+            usage_events: list[Event] = []
+            for record in usage_records:
+                if record.event.type == EventType.SESSION_STARTED:
+                    session_started = session_started or record.event
+                    continue
+                model_started = model_started or record.event.type == EventType.MODEL_STARTED
+                usage_events.append(record.event)
+            usage_pages.append(interaction_usage_summary(session.id, usage_events))
             if len(usage_records) < 5000:
                 break
             after_sequence = usage_records[-1].sequence
         usage_summary = combine_session_usage_summaries(session.id, usage_pages)
 
-        async def transcript_range(role: MessageRole) -> tuple[int | None, int | None]:
-            first_page = await self.session_store.query_transcript(
-                TranscriptQuery(
-                    session_id=session.id,
-                    interaction_id=interaction_id,
-                    role=role,
-                    limit=1,
+        source_start, source_end = await interaction_transcript_range(
+            self.session_store, session.id, interaction_id, MessageRole.USER
+        )
+        result_start, result_end = await interaction_transcript_range(
+            self.session_store, session.id, interaction_id, MessageRole.ASSISTANT
+        )
+        if result_start is not None:
+            # The first input can hold answers: a recipient fork's inherited ones, or
+            # history that the caller supplied. They are not this interaction's result.
+            input_end = 0
+            if session_started is not None:
+                input_end = _first_input_end(session_started)
+            elif not model_started and not await self._session_has_started(session.id):
+                # The run ended before its first input was final. Every answer is input.
+                result_start = result_end = None
+            if result_start is not None and result_start < input_end:
+                result_start, result_end = await interaction_transcript_range(
+                    self.session_store,
+                    session.id,
+                    interaction_id,
+                    MessageRole.ASSISTANT,
+                    from_index=input_end,
                 )
-            )
-            if not first_page.records:
-                return None, None
-            first = first_page.records[0].index
-            if first_page.total_records == 1:
-                return first, first
-            last_page = await self.session_store.query_transcript(
-                TranscriptQuery(
-                    session_id=session.id,
-                    interaction_id=interaction_id,
-                    role=role,
-                    offset=first_page.total_records - 1,
-                    limit=1,
-                )
-            )
-            if not last_page.records:
-                raise RuntimeError("Interaction transcript changed during summary projection.")
-            return first, last_page.records[0].index
-
-        source_start, source_end = await transcript_range(MessageRole.USER)
-        result_start, result_end = await transcript_range(MessageRole.ASSISTANT)
         segment_started_at = _current_session_interaction_started_at(session.id)
         observed_at = self._clock() if observed_at is None else observed_at
         if recovered_active_through is None:
@@ -1691,6 +1700,17 @@ class SessionFinalization:
         if event_type == EventType.INTERACTION_RESUMED:
             _clear_session_interaction_recovered_active_through(session.id)
         return event
+
+    async def _session_has_started(self, session_id: str) -> bool:
+        return bool(
+            await self.session_store.query_events(
+                EventQuery(
+                    session_id=session_id,
+                    event_type=EventType.SESSION_STARTED,
+                    limit=1,
+                )
+            )
+        )
 
     async def failure_interaction_observed_at(
         self,

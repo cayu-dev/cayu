@@ -370,7 +370,8 @@ async def qualify_host_output(application, resolver, command, token, session, pr
             kind="session_transcript_row",
             object_id=session.id,
             incarnation=session.instance_id,
-            revision=3,
+            # The answer is the last row; a fork's inherited rows come before it.
+            revision=len(await application.session_store.load_transcript(session.id)),
         )
     )
     resolution = resolver.recipient.resolution

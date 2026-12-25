@@ -7,7 +7,7 @@ from cayu.collaboration._contracts import CollaborationConflict
 from cayu.collaboration._preparation import contract_bytes, require_exact_contract
 from cayu.collaboration._producer_store import read_request_output
 from cayu.collaboration.participants import CollaborationUnavailable
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget
+from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget
 from cayu.execution_profiles import (
     ExecutionProfileIdentity,
 )
@@ -43,7 +43,7 @@ async def require_producer_progress(tx, prior, command, *, redactor):
         raise CollaborationUnavailable("Producer progress registration is unavailable.")
     registration = record.command
     prepared = registration.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     evidence = command.evidence
     require_exact_contract(registration.initiator, command.publisher, redactor=redactor)
     input_commitment = (

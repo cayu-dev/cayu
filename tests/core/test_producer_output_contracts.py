@@ -1,5 +1,7 @@
 """Registration proposals are bounded data, even with genuine admission evidence."""
 
+import json
+
 import pytest
 from tests.core.test_prepared_admission_public import native_stores as native_stores
 from tests.core.test_prepared_admission_public import prepared_scenario
@@ -11,6 +13,7 @@ from cayu.collaboration._producer_contracts import (
     ProducerOutputRegistration,
 )
 from cayu.collaboration.peer_content import PeerAppendKey, PeerDeliveryAttemptKey
+from cayu.collaboration.prepared_admission import created_recipient_selection
 from cayu.messages import Message
 from cayu.runtime.execution_profiles import ExecutionProfileIdentity
 from cayu.sessions import RunRequest
@@ -140,6 +143,7 @@ async def output_scenario(
     unchecked_registration=False,
     requested_session_id=None,
     structured_output=None,
+    fork=False,
     environment=None,
 ):
     from tests.core.test_peer_content import QualifiedPeerProvider
@@ -184,6 +188,7 @@ async def output_scenario(
         else 300_000
         if planned
         else None,
+        fork=fork,
     )
     found = await application.collaboration_admission_reader().lookup(
         admission, context=resolver.recipient.context
@@ -244,11 +249,22 @@ async def output_scenario(
         disclosure_policy=original.disclosure_policy,
         mandate=resolver.recipient.context.mandate,
     )
+    selected = created_recipient_selection(
+        await native_stores[1].load_participant_session_creation_receipt(session.id)
+    )
     execution = ParticipantSessionExecutionRequest(
         request=RunRequest(
             agent_name="reviewer",
             session_id=session.id,
-            messages=[Message.text("user", "input")],
+            messages=[
+                *(
+                    Message.model_validate(item)
+                    for item in (
+                        [] if selected is None else json.loads(selected.view.messages_json)
+                    )
+                ),
+                Message.text("user", "input"),
+            ],
             structured_output=structured_output,
         ),
         session_instance_id=session.instance_id,

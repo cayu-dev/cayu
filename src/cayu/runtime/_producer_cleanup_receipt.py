@@ -16,7 +16,7 @@ from cayu.collaboration._producer_contracts import (
     ProducerCleanupRecord,
     ProducerOutputRecord,
 )
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget
+from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget
 from cayu.runtime._producer_release import release_from_snapshot, require_accepted_release
 from cayu.sessions._producer_checkpoint import (
     ROOT_KEY,
@@ -71,7 +71,7 @@ def cleanup_target(registration):
         raise ValueError("Producer has no accepted cleanup responsibility.")
     command = registration.command
     prepared = command.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     if cleanup.registration != command.operation or (
         isinstance(cleanup, ProducerAdmittedCleanup)
         and (

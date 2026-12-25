@@ -24,7 +24,7 @@ from cayu.collaboration.access import CollaborationAccessDenied
 from cayu.collaboration.base import REQUEST_FAMILY
 from cayu.collaboration.mandates import MandateAccessContext
 from cayu.collaboration.participants import CollaborationUnavailable
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget
+from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget
 from cayu.collaboration.request_access import RequestReceivingAuthorization
 from cayu.collaboration.requests import RequestControlCommand, RequestControlReceipt
 from cayu.execution_profiles import (
@@ -146,7 +146,7 @@ async def register_producer_output(
     if not app._run_limit_controller._supports_producer_budget_readback():
         raise CollaborationUnavailable("Producer accounting readback is not qualified.")
     prepared = command.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     if (
         context.participant != prepared.recipient
         or execution.execution_key != command.execution_key

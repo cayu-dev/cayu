@@ -21,7 +21,7 @@ from cayu.collaboration.peer_content import (
     PeerContentOccurrence,
     PeerContentPayload,
 )
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget
+from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget
 
 
 async def deliver_producer_output(
@@ -39,7 +39,7 @@ async def deliver_producer_output(
         (item for item in command.destinations if item.operation == destination_operation), None
     )
     prepared = command.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     target = prepared.target
     if (
         destination is None

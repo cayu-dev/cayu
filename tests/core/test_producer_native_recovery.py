@@ -24,7 +24,7 @@ import pytest
     ],
 )
 async def test_sigkill_producer_native_recovery_settles_original_invocation(
-    backend, before_output, recovery_mode, human_gate, tmp_path, request
+    backend, before_output, recovery_mode, human_gate, tmp_path, request, fork=False
 ):
     address = (
         str(tmp_path / "collaboration.sqlite")
@@ -38,6 +38,7 @@ async def test_sigkill_producer_native_recovery_settles_original_invocation(
         "before_output": before_output,
         "recovery_mode": recovery_mode,
         "human_gate": human_gate,
+        "fork": fork,
     }
     producer = await asyncio.create_subprocess_exec(
         sys.executable,

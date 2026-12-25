@@ -1,6 +1,6 @@
 """Explicit host steps for one registered producer and one retained answer.
 
-The host first obtains genuine request-only FRESH admission with a stop
+The host first obtains genuine request-only FRESH or FORK admission with a stop
 cancellation disposition, builds ProducerOutputProposal,
 and calls app.prepare_producer_output(proposal, execution, context=...). Retain
 that exact returned command before registration. No function here creates a

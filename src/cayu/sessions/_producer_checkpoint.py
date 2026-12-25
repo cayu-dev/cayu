@@ -22,7 +22,7 @@ from cayu.collaboration._producer_contracts import (
     ProducerOutputRegistration,
     ProducerRegistrationEvent,
 )
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget, NativeCommitment
+from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget, NativeCommitment
 from cayu.sessions._producer_cleanup_contract import NativeProducerCleanupReceipt
 from cayu.vaults.redaction import SecretRedactor
 
@@ -140,7 +140,7 @@ def attachment_operation_key(command: ProducerOutputRegistration) -> str:
 def attachment_index(attachment: NativeProducerAttachment) -> NativeProducerIndex:
     command = attachment.command
     prepared = command.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     redactor = SecretRedactor()
     return NativeProducerIndex(
         session_id=prepared.target.session_id,

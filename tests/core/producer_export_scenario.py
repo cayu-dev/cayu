@@ -23,6 +23,7 @@ async def completed_export_scenario(
     planned=False,
     requested_session_id=None,
     budget_binding_factory=None,
+    fork=False,
 ):
     values = await output_scenario(
         native_stores,
@@ -33,6 +34,7 @@ async def completed_export_scenario(
         planned=planned,
         requested_session_id=requested_session_id,
         budget_binding_factory=budget_binding_factory,
+        fork=fork,
     )
     app, resolver, _admission, provider, session, initialized, proposal, execution = values
     proposal = proposal.model_copy(
@@ -74,7 +76,8 @@ async def completed_export_scenario(
             kind="session_transcript_row",
             object_id=session.id,
             incarnation=session.instance_id,
-            revision=3,
+            # Only the child's own answer row, which follows its system prompt and input.
+            revision=len(execution.request.messages) + 2,
         )
     )
     resolver.recipient.resolution = original.model_copy(

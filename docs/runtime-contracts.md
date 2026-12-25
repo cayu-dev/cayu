@@ -22083,7 +22083,7 @@ admission gates. Native producer interruption recovery is opt-in through
 `HostPlannedProducer` field). It uses the exact native recovery plan and store-time
 inactivity check, not a new producer invocation. Missing current authority,
 human gates or ambiguous native evidence do not authorize a replacement launch.
-Producer selection remains limited to qualified resource-free FRESH admission;
+Producer selection remains limited to qualified resource-free FRESH or FORK admission;
 the host does not extend the producer owner's supported target/resource families.
 
 Producer result delivery to an ordinary parked execution wait is inert. The

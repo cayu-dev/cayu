@@ -32,7 +32,7 @@ from cayu.collaboration.peer_content import (
     PeerContentReceipt,
     PeerDeliveryAttemptKey,
 )
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget, NativeCommitment
+from cayu.collaboration.prepared_admission import NativeCommitment, producer_admission_target
 from cayu.collaboration.requests import Counter, Millis, RequestAdmissionCommand
 
 
@@ -141,14 +141,9 @@ class ProducerOutputRegistration(ContractValue):
     def exact_admitted_binding(self) -> ProducerOutputRegistration:
         admitted = self.admission
         prepared = admitted.prepared
-        if (
-            prepared is None
-            or admitted.decision != "fresh"
-            or not isinstance(prepared.target, FreshRecipientAdmissionTarget)
-            or prepared.target.resources
-        ):
+        if prepared is None or producer_admission_target(admitted) is None:
             raise CollaborationContractError(
-                "Output requires resource-free prepared FRESH admission."
+                "Output requires resource-free prepared FRESH or FORK admission."
             )
         request = admitted.expected.intent.request
         namespace = (

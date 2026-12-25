@@ -539,6 +539,7 @@ async def prepared_scenario(
     request_cancellation=None,
     requested_session_id=None,
     structured_output=None,
+    fork=False,
     environment=None,
 ):
     collaboration, sessions, *_ = native_stores
@@ -636,16 +637,42 @@ async def prepared_scenario(
         creation_key="prepared-child:" + operation_prefix + initialized.owner.application_scope,
         recipient=recipient.reference,
     )
+    source = selection = None
+    deadline_at_ms = accepted.expected.intent.selection.expires_at_ms
+    if fork:
+        from tests.core import producer_fork_scenario as forks
+
+        source_app = build_application()
+        source_provider = ScriptedModelProvider([], name="provider")
+        source_app.register_provider(source_provider, default=True)
+        source_app.register_agent(AgentSpec(name="reviewer", model="model"))
+        await source_app.initialize_collaboration()
+        source, selection = await forks.publish_fork_source(
+            native_stores,
+            source_app,
+            initialized,
+            source_provider,
+            key=operation_prefix + "fork-source",
+        )
     if planned:
-        from examples.collaboration.planning import fresh_policy
+        from examples.collaboration.planning import fork_policy, fresh_policy
         from tests.core.test_request_planning_contracts import _policy
         from tests.core.test_request_planning_public import complete_plan
 
         from cayu.collaboration._planning_store import admission_command
         from cayu.collaboration.planning import RequestPlanningRequest, planning_policy_commitment
 
-        preparation = await application.prepare_recipient_creation(creation, context=CONTEXT)
-        policy = fresh_policy(
+        if fork:
+            preparation = await application.prepare_recipient_fork(
+                creation,
+                selection,
+                source_participant=source,
+                context=CONTEXT,
+                deadline_at_ms=deadline_at_ms,
+            )
+        else:
+            preparation = await application.prepare_recipient_creation(creation, context=CONTEXT)
+        policy = (fork_policy if fork else fresh_policy)(
             _policy().reference.model_copy(update={"owner": initialized.owner}),
             _policy().limits,
             preparation,
@@ -674,6 +701,10 @@ async def prepared_scenario(
         )
         assert retained.state == "admitted" and retained.pending_stages == 0
         assert provider.requests == []
+        if fork:
+            creation = await forks.planned_fork_creation(
+                collaboration, sessions, initialized, creation, planning.operation
+            )
         child = await application.lookup_recipient_session(creation, context=CONTEXT)
         assert child is not None
         session, _ = child
@@ -686,7 +717,12 @@ async def prepared_scenario(
         assert await complete_plan(application, planning, resolver.recipient.context) == retained
         return application, resolver, command, provider, session, initialized
 
-    session, _ = await application.create_recipient_session(creation, context=CONTEXT)
+    if fork:
+        creation, session = await forks.create_fork_child(
+            application, sessions, creation, source, selection, deadline_at_ms=deadline_at_ms
+        )
+    else:
+        session, _ = await application.create_recipient_session(creation, context=CONTEXT)
     evidence = await application.prepare_recipient_admission(creation, context=CONTEXT)
     command = RequestAdmissionCommand(
         operation=initialized.operation(operation_prefix + "prepared-admission"),
@@ -695,7 +731,7 @@ async def prepared_scenario(
         expected_input_revision=0,
         expected_input_sha256=clarification_commitment(accepted.expected, SecretRedactor()),
         generation=1,
-        decision="fresh",
+        decision="fork" if fork else "fresh",
         prepared=evidence,
         evidence=(),
         initiator=_initiator(resolver.recipient.context),

@@ -21,6 +21,8 @@ from cayu.storage.sqlite import SQLiteSessionStore
 
 class _PauseAfterOutput:
     _producer_attachment_version = 1
+    # A fork's source session completes before the producer is known.
+    before_output = False
 
     async def _retain_native_producer_output(self, session_id, *, stage_id, **arguments):
         if self.before_output:
@@ -93,10 +95,12 @@ class _PauseAfterOutput:
 
 class CrashSQLite(_PauseAfterOutput, SQLiteSessionStore):
     invocation_lifecycle_command_version = 1
+    context_view_selection_fence_version = 1
 
 
 class CrashPostgres(_PauseAfterOutput, PostgresSessionStore):
     invocation_lifecycle_command_version = 1
+    context_view_selection_fence_version = 1
 
 
 def binding(scope):
@@ -166,6 +170,7 @@ async def main():
             config=config,
             tools=(UserInputTool(),) if human_gate else (),
             planned=material.get("planned", False),
+            fork=material.get("fork", False),
         )
         # Process-loss qualification uses an explicit durable barrier, not
         # the default short foreground observation bound during fixture setup.

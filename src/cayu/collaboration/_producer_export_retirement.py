@@ -31,7 +31,7 @@ from cayu.collaboration.exports import (
     SessionExportUnavailable,
 )
 from cayu.collaboration.peer_content import PeerContentReceipt
-from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget
+from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget
 from cayu.collaboration.requests import RequestControlReceipt
 from cayu.events import EventType
 
@@ -56,7 +56,7 @@ async def read_retired_export_native(
     )
     intent = prepare_contract(ProducerExportRecord, intent, redactor=redactor)
     prepared = command.admission.prepared
-    assert prepared is not None and isinstance(prepared.target, FreshRecipientAdmissionTarget)
+    assert prepared is not None and isinstance(prepared.target, CreatedRecipientAdmissionTarget)
     request = intent.request
     if intent.registration != command.operation or (
         request.ref.session_id,

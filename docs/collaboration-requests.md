@@ -829,8 +829,21 @@ silently reporting a complete page.
 ## Retained producer output
 
 Producer output is a separate responsibility from request admission. Start with
-a genuine resource-free FRESH admission from the configured prepared-admission
-receiver. Historical admission readback is not permission to execute.
+a genuine resource-free FRESH or FORK admission from the configured
+prepared-admission receiver. A recipient with adopted resources and a CONTINUE
+target are refused. Historical admission readback is not permission to execute.
+
+A FORK answers through the same calls as a FRESH recipient. Its execution request
+must carry the child's complete first input, inherited messages included: use
+`creation.participant_request.request` with the child's `session_id`. After a
+planned FORK the planner has already released the source view, so attach and run
+the producer through `CollaborationHost`, which rebuilds that input from the
+child's own creation receipt. The inherited messages are input, never output.
+Output is selected from the child's own model completion, so the source's last
+answer is not retained, exported or published, also when the fork fails or ends
+without an answer. The interaction summary's result range covers only messages the
+fork produced. Releases that support only FRESH producers refuse a retained
+registration that names a FORK.
 
 This request-only producer capability requires the request's `stop` cancellation
 disposition. `detach` is refused before producer registration or dispatch: an
@@ -983,7 +996,7 @@ Successful native output still requires original reservation evidence. Accountin
 readback rejects an empty inventory contradicted by retained reservation or model
 dispatch events, and does not replace the separate external-work quiescence checks.
 
-If a resource-free FRESH producer loses its process after final model publication
+If a producer loses its process after final model publication
 but before output retention, use `recover_incomplete_session(request, context=...)`
 with current participant execution access and the original registered execution
 profile. The native owner authenticates the committed publication and every
