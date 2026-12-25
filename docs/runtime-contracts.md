@@ -15889,7 +15889,9 @@ environment, exit semantics, limits, idempotency, and approval classification.
 Shell syntax, response files, glob expansion, arbitrary executable paths,
 environment input, stdin, TTY/background controls, and protected or escaping
 paths are rejected before dispatch. Arguments are quarantined from event
-publication; durable results retain a working-directory digest rather than the
+publication; the model alone sees the redacted arguments of its own earlier calls
+([private argument continuity](private-argument-continuity.md#run_command)).
+Durable results retain a working-directory digest rather than the
 repository-relative path. A runner-truncated stream, a requested/required output
 artifact that cannot be retained, or deferred/uncertain cleanup produces an
 explicit non-success result even when the admitted process exits zero.

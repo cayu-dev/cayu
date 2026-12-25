@@ -2,8 +2,9 @@
 
 Tools can retain redacted **original model-authored inputs** for subsequent model
 requests independently of whether those inputs may appear in terminal events and
-the transcript. `RememberKnowledgeTool` enables this behavior. Other tools opt in
-by overriding `Tool.retain_arguments_for_model` to return `True`.
+the transcript. `RememberKnowledgeTool`, `FindKnowledgeTool`, `FlagKnowledgeTool`
+and `RunCommandTool` enable this behavior. Other tools opt in by overriding
+`Tool.retain_arguments_for_model` to return `True`.
 
 The existing `_publish_arguments` policy still controls audit/transcript
 publication. Enabling retention does not enable publication. Tools which already
@@ -19,6 +20,32 @@ class PrivateInputTool(Tool):
     def retain_arguments_for_model(self) -> bool:
         return True
 ```
+
+## `run_command`
+
+`RunCommandTool` keeps its arguments out of events and the transcript, and its
+result names only the selector. By default the model sees the redacted arguments
+of its own earlier `run_command` calls, within the bounds below, so it can tell
+which result belongs to which command. Audit readers still see empty arguments.
+For calls outside the bounds, before a fork or under another execution profile,
+the built-in providers send the `__cayu_arguments_unavailable__` marker and a
+no-replay instruction instead of the original arguments.
+
+This default differs from an application's own opt-in in two ways:
+
+- It is not part of the execution profile, so a session that an earlier Cayu
+  release started or paused resumes under the usual rules for a runtime upgrade.
+  Calls that release recorded stay omitted; later ones are retained.
+- On a custom store without private argument continuity the arguments are left
+  out and the command still runs.
+
+A subclass inherits the default and can override `retain_arguments_for_model` to
+return `False`. As with any subclass of a built-in tool, Cayu can't identify its
+behavior: give it an `execution_profile_identity`, or `cayu check` reports it as
+process-local and its sessions can't resume in another process.
+
+`run_check` and `exec_command` publish their arguments, so the model already sees
+them.
 
 ## What is retained
 
@@ -44,7 +71,11 @@ Retention is explicitly **bounded best effort**:
 ## Durability and privacy boundaries
 
 The sealed argument batch is committed in the same native transaction as the
-assistant/result transcript pair and pending-round deletion. Private state uses a
+assistant/result transcript pair and pending-round deletion. A round that paused
+for approval or user input commits it when its approval or question closes, under
+the same profile. A call that a person approved with changed arguments is left
+out, because the model's own arguments name a call that never ran; after adopting
+another profile, the whole batch is. Private state uses a
 reserved session-operation key; ordinary operation reads, writes and initialization
 cannot access that namespace. There is no second transcript or historical backfill.
 
@@ -60,8 +91,8 @@ Same-profile resume can reconstruct eligible arguments after reopening the store
 A changed profile or knowledge-access scope withholds them. Forks do not inherit
 private operation records. Session deletion removes them with the other operation
 records. Unsupported custom stores fail closed before tool dispatch when a call
-has a retained candidate; calls excluded from retention do not require this
-capability. A custom store must implement this atomic contract before declaring
+has a retained candidate, except for `run_command`'s default (see above); calls
+excluded from retention do not require this capability. A custom store must implement this atomic contract before declaring
 `supports_private_argument_continuity = True`.
 
 `sessions/_argument_continuity.py` owns the retained batch model, size limits,

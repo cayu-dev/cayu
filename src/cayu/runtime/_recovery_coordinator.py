@@ -4793,6 +4793,9 @@ class RecoveryCoordinator:
                 expected_statuses={SessionStatus.RUNNING},
                 expected_run_epoch=session.run_epoch,
                 expected_transcript_cursor=user_input_transcript_cursor,
+                argument_continuity=tool_round_recovery.paused_round_argument_continuity(
+                    durable_round, source_checkpoint
+                ),
             )
             prepared_events = prepared_close.request.events
             if len(prepared_events) != 1:
@@ -5920,6 +5923,18 @@ class RecoveryCoordinator:
                 expected_statuses={SessionStatus.RUNNING},
                 expected_run_epoch=session.run_epoch,
                 expected_transcript_cursor=approval_transcript_cursor,
+                argument_continuity=tool_round_recovery.paused_round_argument_continuity(
+                    durable_round,
+                    source_checkpoint,
+                    edited_call_id=(
+                        None
+                        if approval_support.approved_arguments_for_call(
+                            claimed_resolution_intent, pending_approval.tool_call_id
+                        )
+                        is None
+                        else pending_approval.tool_call_id
+                    ),
+                ),
             )
             prepared_events = prepared_close.request.events
             if len(prepared_events) != 1:

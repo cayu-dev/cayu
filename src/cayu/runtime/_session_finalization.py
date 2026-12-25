@@ -4504,6 +4504,9 @@ class SessionFinalization:
             expected_transcript_cursor=(
                 await self.session_store.load_transcript_cursor(session.id)
             ),
+            argument_continuity=tool_round_recovery.paused_round_argument_continuity(
+                pending_round, source_checkpoint, edited_call_id=edited_call_id
+            ),
         )
         prepared_events = prepared_close.request.events
         if len(prepared_events) != 1:

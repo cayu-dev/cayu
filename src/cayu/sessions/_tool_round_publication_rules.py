@@ -934,10 +934,60 @@ def _validate_structured_output_tool_round_marker(
                 )
 
 
+def _validate_action_close_argument_continuity(
+    request: RuntimePublicationRequest,
+    checkpoint: dict[str, Any] | None,
+) -> None:
+    """Check a paused round's private arguments against its sealed ones.
+
+    The close may leave arguments out: a person can have changed a call's
+    arguments or adopted another profile while the round was paused.
+    """
+
+    continuity = request.argument_continuity
+    if continuity is None:
+        return
+    from cayu.sessions.pending_actions import pending_action_evidence_round_from_checkpoint
+
+    pending_round = pending_action_evidence_round_from_checkpoint(checkpoint)
+    publication = None if pending_round is None else pending_round.assistant_publication
+    sealed = (
+        publication.argument_continuity
+        if publication is not None and publication.state == "ready"
+        else None
+    )
+    if (
+        pending_round is None
+        or sealed is None
+        or pending_round.tool_round_id != request.intent.get("tool_round_id")
+        or (continuity.nonce, continuity.profile, continuity.scope)
+        != (sealed.nonce, sealed.profile, sealed.scope)
+        or any(
+            call_id not in sealed.arguments or sealed.arguments[call_id] != arguments
+            for call_id, arguments in continuity.arguments.items()
+        )
+    ):
+        raise SessionRuntimePublicationConflict(
+            "Private argument continuity conflicts with sealed evidence."
+        )
+    active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
+    if (
+        active_profile is None
+        or active_profile.profile.fingerprint != continuity.profile
+        or pending_round.execution_profile_fingerprint != continuity.profile
+    ):
+        raise SessionRuntimePublicationConflict(
+            "Private argument continuity lost its profile authority."
+        )
+
+
 def _validate_tool_round_checkpoint_mutation(
     request: RuntimePublicationRequest,
     checkpoint: dict[str, Any] | None,
 ) -> None:
+    if request.kind in {"approval-close", "user-input-close"}:
+        _validate_action_close_argument_continuity(request, checkpoint)
+        return
     if request.kind != "tool-round":
         return
     publication_identity = _tool_round_publication_identity(request)

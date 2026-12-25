@@ -35,6 +35,7 @@ from cayu.runtime._argument_continuity import capture_arguments, redact_continui
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions import _staged_tool_terminal_reader as staged_terminal_reader
+from cayu.sessions._argument_continuity import ArgumentContinuity
 from cayu.sessions._assistant_tool_round_publication import (
     AssistantToolRoundPublication,
     StagedToolCallTerminal,
@@ -91,6 +92,42 @@ def ready_assistant_publication_message(
     if publication.state != "ready" or publication.message is None:
         raise RuntimeError("Quarantined tool round assistant publication is incomplete.")
     return detach_message(publication.message)
+
+
+def paused_round_argument_continuity(
+    pending_round: pending_rounds.PendingToolRound,
+    checkpoint: dict[str, Any] | None,
+    *,
+    edited_call_id: str | None = None,
+) -> ArgumentContinuity | None:
+    """Private arguments that the publication closing a paused round keeps for the model.
+
+    Leaves out a call that ran with arguments a person changed, since the model's
+    own would name a command that never ran, and everything once the paused
+    invocation has adopted another profile.
+    """
+
+    publication = pending_round.assistant_publication
+    if (
+        publication is None
+        or publication.state != "ready"
+        or publication.argument_continuity is None
+    ):
+        return None
+    continuity = publication.argument_continuity
+    active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+    if (
+        active is None
+        or active.profile.fingerprint != continuity.profile
+        or pending_round.execution_profile_fingerprint != continuity.profile
+    ):
+        return None
+    arguments = {
+        call_id: value
+        for call_id, value in continuity.arguments.items()
+        if call_id != edited_call_id
+    }
+    return continuity.model_copy(update={"arguments": arguments}) if arguments else None
 
 
 def checkpoint_with_assistant_publication_snapshot(

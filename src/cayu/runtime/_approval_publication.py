@@ -21,6 +21,7 @@ from cayu._validation import MAX_DURABLE_JSON_INTEGER, copy_durable_json_object
 from cayu.events import Event
 from cayu.messages import Message
 from cayu.runtime._event_writer import RuntimeEventWriter
+from cayu.sessions._argument_continuity import ArgumentContinuity
 from cayu.sessions._checkpoint_mutations import (
     runtime_publication_checkpoint_mutation,
     runtime_publication_checkpoint_value_digest,
@@ -74,6 +75,7 @@ def prepare_pending_action_publication(
     expected_statuses: set[SessionStatus] | frozenset[SessionStatus],
     expected_run_epoch: int,
     expected_transcript_cursor: int,
+    argument_continuity: ArgumentContinuity | None = None,
 ) -> PreparedPendingActionPublication:
     """Build and retain one exact pending-action boundary request."""
 
@@ -122,6 +124,7 @@ def prepare_pending_action_publication(
         referenced_events=tuple(
             runtime_publication_event_reference(event) for event in referenced_events
         ),
+        argument_continuity=argument_continuity,
     )
     digest = runtime_publication_checkpoint_value_digest(
         {"session_id": session_id, "request": request.model_dump(mode="json")}

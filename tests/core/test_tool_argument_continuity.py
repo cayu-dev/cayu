@@ -6,16 +6,23 @@ import asyncio
 import json
 from copy import deepcopy
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from tests.core.session_store_conformance.support import _SimulatedProcessLoss
+from tests.core.test_structured_commands import _AdmittedRunner, _profile
 from tests.core.test_tool_execution import _collect, _ScriptedProvider, _TestKnowledgeStore
 
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
+from cayu.approvals.tools import ToolApprovalDecision, ToolApprovalRequest
+from cayu.approvals.user_input import UserInputResponse
+from cayu.budgets.run_limits import RunLimits
 from cayu.environments.base import Environment, EnvironmentSpec
 from cayu.events import EventType
 from cayu.messages import Message, ToolCallPart
+from cayu.runners.base import Runner
 from cayu.runtime._argument_continuity import capture_arguments, materialize, redact_continuity
 from cayu.runtime._runtime_records import ToolCallRequest
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
@@ -32,8 +39,13 @@ from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.requests import ForkSessionRequest, ResumeRequest, RunRequest
 from cayu.storage.migrations import SchemaMode
 from cayu.storage.sqlite import SQLiteSessionStore
+from cayu.tools.base import Tool
 from cayu.tools.knowledge import RememberKnowledgeTool
+from cayu.tools.policy import AlwaysRequireApprovalToolPolicy
+from cayu.tools.structured_commands import RunCommandTool, StructuredCommandToolPolicy
+from cayu.tools.user_input import UserInputTool
 from cayu.vaults.redaction import REDACTED_SECRET, SecretRedactor
+from cayu.workspaces.local import LocalWorkspace
 
 
 @pytest.fixture(params=["memory", "sqlite", "postgres"])
@@ -893,5 +905,403 @@ def test_generic_tool_continuity_is_materialized_after_context_selection(compact
                     public, provider=provider
                 ).estimated_context_input_tokens
             )
+
+    asyncio.run(run())
+
+
+class _CommandRunner(_AdmittedRunner, Runner):
+    execution_profile_identity = ExecutionProfileBehaviorIdentity(
+        name="command-continuity:runner", behavior_version="1", implementation_version="1"
+    )
+
+
+_COMMAND_CALLS = [
+    ("first", {"selector": "focused-test", "args": ["tests/test_first.py"]}),
+    ("second", {"selector": "focused-test", "args": ["tests/test_second.py"]}),
+]
+
+
+class _CommandProvider(_ScriptedProvider):
+    execution_profile_identity = ExecutionProfileBehaviorIdentity(
+        name="command-continuity:provider", behavior_version="1", implementation_version="1"
+    )
+
+
+def _command_app(
+    store, workspace, provider, *, tool_type=RunCommandTool, approval=None, clock=None
+):
+    profile = _profile()
+    if approval == "selector":
+        authority = profile.structured_command_authorities[0].model_copy(
+            update={"approval": "required"}
+        )
+        profile = profile.model_copy(update={"command_authorities": (authority,)})
+    runner = _CommandRunner(profile)
+    app = CayuApp(session_store=store, enable_logging=False, clock=clock)
+    app.register_provider(provider, default=True)
+    app.register_environment(
+        Environment(
+            EnvironmentSpec(
+                name="coding",
+                execution_profile_identity=ExecutionProfileBehaviorIdentity(
+                    name="command-continuity:environment",
+                    behavior_version="1",
+                    implementation_version="1",
+                ),
+            ),
+            workspace=LocalWorkspace(workspace, workspace_id="workspace"),
+            runner=runner,
+        ),
+        default=True,
+    )
+    app.register_agent(
+        AgentSpec(name="assistant", model="fake-model"),
+        tools=[tool_type(toolchain_profile=profile), UserInputTool()],
+        tool_policy=(
+            # The selector's own approval binds the exact argv, so it refuses an edit.
+            AlwaysRequireApprovalToolPolicy(tools=["run_command"])
+            if approval == "tool"
+            else StructuredCommandToolPolicy(toolchain_profile=profile)
+        ),
+    )
+    return app, runner
+
+
+def _command_arguments(request):
+    return {
+        part.tool_call_id: part.arguments
+        for message in request.messages
+        for part in message.content
+        if isinstance(part, ToolCallPart)
+    }
+
+
+@pytest.fixture
+def command_workspace(tmp_path):
+    workspace = tmp_path / "workspace"
+    (workspace / "tests").mkdir(parents=True)
+    (workspace / "uv.lock").write_bytes(b"locked\n")
+    return workspace
+
+
+def _run_commands(app, **settings):
+    return _collect(
+        app,
+        RunRequest(
+            agent_name="assistant",
+            session_id="commands",
+            messages=[Message.text("user", "Run both tests.")],
+            **settings,
+        ),
+    )
+
+
+def _command_provider():
+    return _CommandProvider([(call_id, "run_command", args) for call_id, args in _COMMAND_CALLS])
+
+
+def test_run_command_shows_the_model_its_own_calls_and_nobody_else(command_workspace):
+    async def run():
+        store = InMemorySessionStore()
+        provider = _command_provider()
+        app, runner = _command_app(store, command_workspace, provider)
+        events = await _run_commands(app)
+
+        assert events[-1].type == EventType.SESSION_COMPLETED
+        assert len(runner.commands) == 2
+        assert _command_arguments(provider.requests[1]) == dict(_COMMAND_CALLS)
+        public = repr([event.model_dump(mode="json") for event in events])
+        public += repr(await store.load_events("commands"))
+        public += repr(await store.load_transcript("commands"))
+        assert "run_command" in public
+        assert "test_first" not in public
+        assert "test_second" not in public
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("opted_in", [False, True])
+def test_run_command_default_needs_no_private_argument_store(command_workspace, opted_in):
+    class UnsupportedStore(InMemorySessionStore):
+        invocation_lifecycle_command_version = 1
+        supports_private_argument_continuity = False
+
+    class OptedIn(RunCommandTool):
+        @property
+        def retain_arguments_for_model(self):
+            return True
+
+    async def run():
+        provider = _command_provider()
+        app, runner = _command_app(
+            UnsupportedStore(),
+            command_workspace,
+            provider,
+            tool_type=OptedIn if opted_in else RunCommandTool,
+        )
+        events = await _run_commands(app)
+
+        if opted_in:
+            assert events[-1].type == EventType.SESSION_FAILED
+            assert runner.commands == []
+            return
+        assert events[-1].type == EventType.SESSION_COMPLETED
+        assert len(runner.commands) == 2
+        assert _command_arguments(provider.requests[1]) == {"first": {}, "second": {}}
+
+    asyncio.run(run())
+
+
+def test_run_command_default_resumes_a_session_from_before_it(
+    command_workspace, tmp_path, monkeypatch
+):
+    async def run():
+        path = tmp_path / "sessions.sqlite"
+        with monkeypatch.context() as earlier:
+            # A release whose run_command had only the base class's False.
+            earlier.setattr(
+                RunCommandTool, "retain_arguments_for_model", Tool.retain_arguments_for_model
+            )
+            store = SQLiteSessionStore(path)
+            app, _ = _command_app(store, command_workspace, provider := _command_provider())
+            assert (await _run_commands(app))[-1].type == EventType.SESSION_COMPLETED
+            assert _command_arguments(provider.requests[1]) == {"first": {}, "second": {}}
+            await store.close()
+
+        store = SQLiteSessionStore(path)
+        try:
+            later = _CommandProvider(
+                [("third", "run_command", {"selector": "focused-test", "args": []})]
+            )
+            app, runner = _command_app(store, command_workspace, later)
+            events = [
+                event
+                async for event in app.resume(
+                    ResumeRequest(
+                        session_id="commands", messages=[Message.text("user", "Run them all.")]
+                    )
+                )
+            ]
+            assert events[-1].type == EventType.SESSION_COMPLETED
+            assert len(runner.commands) == 1
+            # What the earlier release did not keep stays omitted.
+            assert _command_arguments(later.requests[1]) == {
+                "first": {},
+                "second": {},
+                "third": {"selector": "focused-test", "args": []},
+            }
+        finally:
+            await store.close()
+
+    asyncio.run(run())
+
+
+def _continuity_store(backend, path, dsn):
+    if backend == "memory":
+        return InMemorySessionStore()
+    if backend == "sqlite":
+        return SQLiteSessionStore(path)
+    from cayu.storage.postgres import PostgresSessionStore
+
+    return PostgresSessionStore(dsn, schema_mode=SchemaMode.CREATE, min_size=1, max_size=2)
+
+
+async def _approve_commands(app, store, *, decision=ToolApprovalDecision.APPROVE, arguments=None):
+    requested = next(
+        event
+        for event in await store.load_events("commands")
+        if event.type == EventType.TOOL_CALL_APPROVAL_REQUESTED
+    )
+    return [
+        event
+        async for event in app.resolve_tool_approval(
+            ToolApprovalRequest(
+                session_id="commands",
+                approval_id=requested.payload["approval_id"],
+                tool_round_id=requested.payload["tool_round_id"],
+                tool_call_id=requested.payload["tool_call_id"],
+                decision=decision,
+                arguments=arguments,
+            )
+        )
+    ]
+
+
+@pytest.mark.parametrize("resolution", ["approve", "reopened", "deny", "edit", "answer"])
+def test_paused_command_keeps_its_arguments_for_the_model(
+    continuity_backend, command_workspace, resolution
+):
+    backend, path, dsn = continuity_backend
+    if resolution == "reopened" and backend == "memory":
+        pytest.skip("An in-memory store cannot be reopened.")
+
+    async def run():
+        store = _continuity_store(backend, path, dsn)
+        try:
+            calls = [(call_id, "run_command", args) for call_id, args in _COMMAND_CALLS]
+            if resolution == "answer":
+                calls.append(("question", "ask_user", {"question": "Which one?"}))
+            provider = _CommandProvider(calls)
+            approval = {"answer": None, "edit": "tool"}.get(resolution, "selector")
+            app, runner = _command_app(store, command_workspace, provider, approval=approval)
+            events = await _run_commands(app)
+            assert events[-1].type == EventType.SESSION_INTERRUPTED
+            assert len(provider.requests) == 1
+
+            if resolution == "reopened" and backend != "memory":
+                await store.close()
+                store = _continuity_store(backend, path, dsn)
+                app, runner = _command_app(store, command_workspace, provider, approval=approval)
+            if resolution == "answer":
+                pending = (await store.load_checkpoint("commands"))["pending_user_input"]
+                events += [
+                    event
+                    async for event in app.resolve_user_input(
+                        UserInputResponse(
+                            session_id="commands", input_id=pending["input_id"], answer="Both."
+                        )
+                    )
+                ]
+            else:
+                events += await _approve_commands(
+                    app,
+                    store,
+                    decision=(
+                        ToolApprovalDecision.DENY
+                        if resolution == "deny"
+                        else ToolApprovalDecision.APPROVE
+                    ),
+                    arguments=(
+                        {"selector": "focused-test", "args": ["tests/test_edited.py"]}
+                        if resolution == "edit"
+                        else None
+                    ),
+                )
+
+            assert events[-1].type == EventType.SESSION_COMPLETED, events[-1].payload
+            assert len(runner.commands) == (0 if resolution == "deny" else 2)
+            expected = dict(_COMMAND_CALLS)
+            if resolution == "edit":
+                # The model's own arguments name a command that never ran.
+                expected["first"] = {}
+            shown = _command_arguments(provider.requests[1])
+            shown.pop("question", None)
+            assert shown == expected
+            public = repr([event.model_dump(mode="json") for event in events])
+            public += repr(await store.load_events("commands"))
+            public += repr(await store.load_transcript("commands"))
+            for name in ("test_first", "test_second", "test_edited"):
+                assert name not in public
+        finally:
+            # PostgreSQL tests share one database.
+            await store.delete_session("commands")
+            if backend != "memory":
+                await store.close()
+
+    asyncio.run(run())
+
+
+def test_paused_round_closed_by_a_run_limit_keeps_its_arguments(
+    continuity_backend, command_workspace, monkeypatch
+):
+    backend, path, dsn = continuity_backend
+    now = datetime.now(UTC)
+
+    async def run():
+        nonlocal now
+        store = _continuity_store(backend, path, dsn)
+        try:
+            app, runner = _command_app(
+                store,
+                command_workspace,
+                _command_provider(),
+                approval="selector",
+                clock=lambda: now,
+            )
+            await _run_commands(app, limits=RunLimits(max_elapsed_seconds=600, scope="session"))
+            append = store.append_event
+
+            async def lose_first_result(session_id, event):
+                if (
+                    event.type == EventType.TOOL_CALL_COMPLETED
+                    and event.payload.get("tool_call_id") == "first"
+                ):
+                    raise _SimulatedProcessLoss("worker died before publishing a result")
+                return await append(session_id, event)
+
+            with monkeypatch.context() as crash:
+                crash.setattr(store, "append_event", lose_first_result)
+                with pytest.raises(_SimulatedProcessLoss):
+                    await _approve_commands(app, store)
+            now = (await store.load("commands")).created_at + timedelta(seconds=601)
+            events = await _approve_commands(app, store)
+
+            assert events[-1].type == EventType.SESSION_INTERRUPTED
+            assert len(runner.commands) == 2
+            receipt = next(
+                event
+                for event in await store.load_events("commands")
+                if event.type == EventType.SESSION_CHECKPOINTED and event.payload.get("cleared")
+            )
+            closed = await store.load_runtime_publication_receipt(
+                "commands", f"approval-close:{receipt.payload['approval_id']}"
+            )
+            assert closed.intent["decision"] == "limit_reached"
+            with private_read_scope():
+                private = await store.load_session_operation("commands", STORAGE_KEY)
+            assert [record["continuity"]["arguments"] for record in private["records"]] == [
+                dict(_COMMAND_CALLS)
+            ]
+        finally:
+            # PostgreSQL tests share one database.
+            await store.delete_session("commands")
+            if backend != "memory":
+                await store.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("tamper", ["arguments", "call", "profile", "round"])
+def test_store_refuses_a_close_whose_private_arguments_are_not_the_sealed_ones(
+    continuity_backend, command_workspace, monkeypatch, tamper
+):
+    from cayu.runtime import _approval_publication as approval_publication
+
+    backend, path, dsn = continuity_backend
+    prepare = approval_publication.prepare_approval_publication
+
+    def tampered(**kwargs):
+        continuity = kwargs["argument_continuity"]
+        assert continuity is not None
+        if tamper == "arguments":
+            update = {"arguments": {"first": {"selector": "other"}}}
+        elif tamper == "call":
+            update = {"arguments": {"unknown": continuity.arguments["first"]}}
+        else:
+            update = {"profile": "f" * 64} if tamper == "profile" else {}
+        if tamper == "round":
+            kwargs["intent"] = {**kwargs["intent"], "tool_round_id": f"tround_{0:032x}"}
+        kwargs["argument_continuity"] = continuity.model_copy(update=update)
+        return prepare(**kwargs)
+
+    async def run():
+        store = _continuity_store(backend, path, dsn)
+        try:
+            app, _ = _command_app(
+                store, command_workspace, _command_provider(), approval="selector"
+            )
+            await _run_commands(app)
+            monkeypatch.setattr(approval_publication, "prepare_approval_publication", tampered)
+            events = await _approve_commands(app, store)
+            assert events[-1].type != EventType.SESSION_COMPLETED
+            assert "Private argument" in repr(events[-1].payload)
+            with private_read_scope():
+                assert await store.load_session_operation("commands", STORAGE_KEY) is None
+            assert "pending_tool_approval" in await store.load_checkpoint("commands")
+        finally:
+            # PostgreSQL tests share one database.
+            await store.delete_session("commands")
+            if backend != "memory":
+                await store.close()
 
     asyncio.run(run())

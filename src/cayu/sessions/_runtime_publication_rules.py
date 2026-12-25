@@ -173,8 +173,12 @@ def _prepare_runtime_publication(
                 raise ValueError("Gate parent continuation conflicts with its close receipt.")
         elif expected_parent is not None:
             raise ValueError("Gate close receipt requires its parent continuation mutation.")
-    if copied_request.argument_continuity is not None and copied_request.kind != "tool-round":
-        raise ValueError("Private argument continuity requires a tool-round publication.")
+    if copied_request.argument_continuity is not None and copied_request.kind not in {
+        "tool-round",
+        "approval-close",
+        "user-input-close",
+    }:
+        raise ValueError("Private argument continuity requires a publication that ends a round.")
     operation_record_rules._validate_session_operation_record_keys(
         {mutation.key: mutation.value for mutation in copied_request.operation_record_mutations}
     )

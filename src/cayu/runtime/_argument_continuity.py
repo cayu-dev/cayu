@@ -47,13 +47,32 @@ from cayu.sessions._argument_continuity import (
 from cayu.sessions._argument_continuity import (
     validate_records as validate_records,
 )
+from cayu.tools.structured_commands import retains_command_arguments_by_default
 from cayu.vaults.redaction import SecretRedactor
 
 if TYPE_CHECKING:
     from cayu.knowledge.scopes import KnowledgeAccessScope
-    from cayu.runtime._runtime_records import ToolCallRequest
+    from cayu.runtime._runtime_records import RegisteredTool, ToolCallRequest
     from cayu.sessions.records import Session
     from cayu.sessions.store import SessionStore
+
+
+def retained_tool_names(tools: Iterable[RegisteredTool], store: SessionStore) -> frozenset[str]:
+    """Tools whose omitted arguments the model may see again.
+
+    An application's own opt-in fails closed on a store that cannot keep them;
+    a built-in default is left out there instead.
+    """
+    return frozenset(
+        tool.name
+        for tool in tools
+        if tool.retain_arguments_for_model
+        and not tool.publish_arguments
+        and (
+            store.supports_private_argument_continuity
+            or not retains_command_arguments_by_default(tool.tool)
+        )
+    )
 
 
 def scope_digest(scope: KnowledgeAccessScope | None) -> str:

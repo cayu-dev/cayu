@@ -651,6 +651,12 @@ class RunCommandTool(Tool):
     def _publish_arguments(self) -> bool:
         return False
 
+    @property
+    def retain_arguments_for_model(self) -> bool:
+        """Show the model which command each of its earlier calls ran; the result doesn't say."""
+
+        return True
+
     def _execution_profile_material(self) -> dict[str, object]:
         return {
             "result_schema": RUN_COMMAND_RESULT_SCHEMA,
@@ -1351,6 +1357,16 @@ class RunCommandTool(Tool):
             authority,
             maximum=self._result_publication_ceiling,
         )
+
+
+def retains_command_arguments_by_default(tool: Tool) -> bool:
+    """Whether a tool has ``RunCommandTool``'s own retention, not one its application chose.
+
+    Applications that never asked for retention have it too, so it must neither change
+    their execution profile nor require a store that can keep private arguments.
+    """
+
+    return type(tool).retain_arguments_for_model is RunCommandTool.retain_arguments_for_model
 
 
 def _admission_refusal_content(profile: CodingToolchainProfile) -> str:

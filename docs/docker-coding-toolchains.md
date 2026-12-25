@@ -67,8 +67,9 @@ tool_policy = StructuredCommandToolPolicy(toolchain_profile=profile)
 Register `run_command` on the agent and use `tool_policy` as that agent's ordinary
 runtime policy, or pass an existing policy as `base_policy`. Authorities marked
 `approval="required"` create durable runtime approval checkpoints. Full arguments
-remain quarantined; policy evidence publishes digests and bounded selector/profile
-metadata.
+remain quarantined from events and the transcript, though the model sees those of
+its own earlier calls ([private argument continuity](private-argument-continuity.md#run_command));
+policy evidence publishes digests and bounded selector/profile metadata.
 
 The factory verifies source dependency hashes before allocating Docker, builds
 the restricted container, and reports exact image, no-network, executable,

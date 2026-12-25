@@ -69,6 +69,7 @@ from cayu.tools.discovery import (
 )
 from cayu.tools.exposure import ToolExposureMode
 from cayu.tools.gateway import call_tool_gateway_execution_profile_material
+from cayu.tools.structured_commands import retains_command_arguments_by_default
 from cayu.tools.targeted_projection import (
     TargetedToolProjectionKind,
     resolve_targeted_tool_projection,
@@ -696,7 +697,12 @@ def resolve_execution_profile_identity(
                     "effect": tool.effect.value,
                     "workspace_mutation": tool.workspace_mutation,
                     "publishes_arguments": tool.publish_arguments,
-                    "retains_arguments_for_model": tool.retain_arguments_for_model,
+                    # A release that lacked run_command's default recorded False. The
+                    # runtime component covers the default, so sessions stay resumable.
+                    "retains_arguments_for_model": (
+                        tool.retain_arguments_for_model
+                        and not retains_command_arguments_by_default(tool.tool)
+                    ),
                 }
                 for tool in registered_agent.tools.values()
             ],

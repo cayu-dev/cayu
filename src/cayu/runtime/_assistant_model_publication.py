@@ -18,6 +18,7 @@ from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime import _invocation_secrets as invocation_secrets
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
+from cayu.runtime._argument_continuity import retained_tool_names
 from cayu.runtime._committed_save import save_reconciling_cancellation
 from cayu.runtime._durable_tool_round import _environment_name as _environment_name
 from cayu.runtime._event_writer import RuntimeEventWriter
@@ -147,10 +148,8 @@ class AssistantModelPublication:
                     secret_resolution_scope=invocation_secrets.registered_environment_secret_resolution_scope(
                         registered_environment
                     ),
-                    continuity_tool_names=frozenset(
-                        tool.name
-                        for tool in registered_agent.tools.values()
-                        if tool.retain_arguments_for_model and not tool.publish_arguments
+                    continuity_tool_names=retained_tool_names(
+                        registered_agent.tools.values(), self._session_store
                     ),
                     continuity_knowledge_scope=(
                         None

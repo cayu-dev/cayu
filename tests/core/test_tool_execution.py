@@ -1601,12 +1601,18 @@ def test_private_tool_policy_output_stays_quarantined_across_approval_resume(
             "public": [event.model_dump(mode="json") for event in events],
             "private": [event.model_dump(mode="json") for event in private_events],
             "transcript": [message.model_dump(mode="json") for message in transcript],
-            "followup_requests": [
-                request.model_dump(mode="json") for request in provider_requests[1:]
-            ],
         }
     )
     captured = capsys.readouterr()
+    followup_requests = [request.model_dump(mode="json") for request in provider_requests[1:]]
+    assert policy_canary not in repr(followup_requests)
+    # Only the model sees its own input again, as after a round that never paused.
+    assert [
+        part.arguments
+        for message in provider_requests[1].messages
+        for part in message.content
+        if isinstance(part, ToolCallPart) and part.tool_name == "remember_knowledge"
+    ] == [{"text": knowledge_canary}]
     for canary in (knowledge_canary, policy_canary):
         assert canary not in rendered
         assert canary not in repr([str(warning.message) for warning in caught_warnings])
