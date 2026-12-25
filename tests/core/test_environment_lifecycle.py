@@ -1592,6 +1592,7 @@ def test_lazy_environment_cleanup_sweep_rotates_failed_prefix(
         cleanup_ready_for_retry = (
             environment_lifecycle_module._ActiveEnvironmentSetup.cleanup_ready_for_retry
         )
+        finalize_retry_failures = 0
         execution_profile = None
         invocation_context = None
         cleanup_started = True
@@ -1649,6 +1650,7 @@ def test_lazy_environment_cleanup_does_not_await_unresolved_owner(
         cleanup_ready_for_retry = (
             environment_lifecycle_module._ActiveEnvironmentSetup.cleanup_ready_for_retry
         )
+        finalize_retry_failures = 0
         execution_profile = None
         invocation_context = None
         cleanup_started = True
@@ -1714,6 +1716,7 @@ def test_lazy_environment_cleanup_bounds_unresolved_settlement_tasks(
         cleanup_ready_for_retry = (
             environment_lifecycle_module._ActiveEnvironmentSetup.cleanup_ready_for_retry
         )
+        finalize_retry_failures = 0
         execution_profile = None
         invocation_context = None
         cleanup_started = True
@@ -1771,6 +1774,7 @@ def test_lazy_cleanup_retries_internal_cancellation_from_prior_event_loop() -> N
         cleanup_ready_for_retry = (
             environment_lifecycle_module._ActiveEnvironmentSetup.cleanup_ready_for_retry
         )
+        finalize_retry_failures = 0
         execution_profile = None
         invocation_context = None
         cleanup_started = True
@@ -1821,6 +1825,7 @@ def test_lazy_cleanup_child_cancellation_does_not_cancel_unrelated_admission(
         cleanup_ready_for_retry = (
             environment_lifecycle_module._ActiveEnvironmentSetup.cleanup_ready_for_retry
         )
+        finalize_retry_failures = 0
         execution_profile = None
         invocation_context = None
         cleanup_started = True
@@ -1941,6 +1946,7 @@ def test_unresolved_lazy_cleanup_does_not_block_unrelated_environment_setup(
         cleanup_ready_for_retry = (
             environment_lifecycle_module._ActiveEnvironmentSetup.cleanup_ready_for_retry
         )
+        finalize_retry_failures = 0
         execution_profile = None
         invocation_context = None
         cleanup_started = True
@@ -2021,6 +2027,7 @@ def test_environment_owner_capacity_fails_before_binding_mutation() -> None:
         cleanup_ready_for_retry = (
             environment_lifecycle_module._ActiveEnvironmentSetup.cleanup_ready_for_retry
         )
+        finalize_retry_failures = 0
         cleanup_started = False
         cleanup_settlement_task = None
 
@@ -2078,6 +2085,7 @@ def test_environment_owner_capacity_deduplicates_one_transferred_session() -> No
         cleanup_ready_for_retry = (
             environment_lifecycle_module._ActiveEnvironmentSetup.cleanup_ready_for_retry
         )
+        finalize_retry_failures = 0
         cleanup_started = True
         cleanup_settlement_task = None
 
@@ -3426,6 +3434,7 @@ def test_environment_cleanup_drain_timeout_keeps_mutation_task_owned(
         cleanup_ready_for_retry = (
             environment_lifecycle_module._ActiveEnvironmentSetup.cleanup_ready_for_retry
         )
+        finalize_retry_failures = 0
         execution_profile = None
         invocation_context = None
         cleanup_started = True
@@ -3491,6 +3500,7 @@ def test_environment_cleanup_drain_cancellation_keeps_mutation_task_owned(
         cleanup_ready_for_retry = (
             environment_lifecycle_module._ActiveEnvironmentSetup.cleanup_ready_for_retry
         )
+        finalize_retry_failures = 0
         execution_profile = None
         invocation_context = None
         cleanup_started = True

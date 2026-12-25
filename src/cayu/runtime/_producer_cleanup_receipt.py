@@ -17,7 +17,7 @@ from cayu.collaboration._producer_contracts import (
     ProducerOutputRecord,
 )
 from cayu.collaboration.prepared_admission import FreshRecipientAdmissionTarget
-from cayu.runtime._producer_release import release_from_snapshot
+from cayu.runtime._producer_release import release_from_snapshot, require_accepted_release
 from cayu.sessions._producer_checkpoint import (
     ROOT_KEY,
     NativeProducerAttachment,
@@ -157,12 +157,14 @@ def prepare_cleanup_publication(
             raise ValueError("Producer exclusion belongs to another native attachment.")
     else:
         assert isinstance(cleanup, ProducerAdmittedCleanup)
-        release = release_from_snapshot(registration.command, session, checkpoint, attachment)
-        if (
-            release.release_commitment != cleanup.evidence.native_release_commitment
-            or release.run_epoch != cleanup.evidence.native_release_run_epoch
-        ):
-            raise ValueError("Producer native release changed after source acceptance.")
+        require_accepted_release(
+            registration.command,
+            session,
+            checkpoint,
+            attachment,
+            run_epoch=cleanup.evidence.native_release_run_epoch,
+            commitment=cleanup.evidence.native_release_commitment,
+        )
     mode, interaction, epoch, commitment = _release_identity(
         registration.command, cleanup, session_id
     )

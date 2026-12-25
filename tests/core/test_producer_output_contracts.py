@@ -140,6 +140,7 @@ async def output_scenario(
     unchecked_registration=False,
     requested_session_id=None,
     structured_output=None,
+    environment=None,
 ):
     from tests.core.test_peer_content import QualifiedPeerProvider
 
@@ -177,6 +178,7 @@ async def output_scenario(
         planning_driver=planning_driver,
         request_cancellation=cancellation,
         requested_session_id=requested_session_id,
+        environment=environment,
         request_ttl_ms=request_ttl_ms
         if request_ttl_ms is not None
         else 300_000

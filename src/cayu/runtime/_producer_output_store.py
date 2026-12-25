@@ -535,16 +535,20 @@ async def read_native_exclusion(
     return receipt
 
 
-async def retain_native_output(store, session_id, *, invocation, stage_id):
+async def retain_native_output(store, session_id, *, invocation, stage_id, workspace_owed=False):
     """Runtime-selected terminal output, retained before terminal publication.
 
     Native completion/publication records and the transcript remain retained by
     the existing publication prune fence and this producer's session-erasure pin.
     This record contains only exact references/commitments, never private parts.
+
+    ``workspace_owed`` is recorded beside the output when its workspace must still be
+    saved. Nothing else shows that before the interaction settles.
     """
     from cayu.collaboration._native_output import read_native_output
     from cayu.sessions._checkpoint_preservation import _invocation_lifecycle_authority_read_scope
     from cayu.sessions._operation_records import SessionOperationPublication
+    from cayu.sessions._producer_checkpoint import workspace_owed_key
 
     with _invocation_lifecycle_authority_read_scope():
         checkpoint = await store.load_checkpoint(session_id)
@@ -712,7 +716,18 @@ async def retain_native_output(store, session_id, *, invocation, stage_id):
             )
         return SessionOperationPublication(
             checkpoint={**(checkpoint or {}), ROOT_KEY: updated.model_dump(mode="json")},
-            operation_records={index.operation_key + ":output": output.model_dump(mode="json")},
+            operation_records={
+                index.operation_key + ":output": output.model_dump(mode="json"),
+                **(
+                    {
+                        workspace_owed_key(index.operation_key): {
+                            "output_commitment": updated.output_commitment
+                        }
+                    }
+                    if workspace_owed
+                    else {}
+                ),
+            },
         )
 
     with _publication_scope(updated):
@@ -848,7 +863,9 @@ async def read_retained_native_output(store, command):
             or "sha256:" + evidence.source_commitment != output.source_commitment
         ):
             raise ValueError("Retained producer source conflicts.")
-    return output
+    from cayu.runtime._producer_failure import read_output_after_workspace
+
+    return await read_output_after_workspace(store, session, output, profile, attachment, index)
 
 
 async def acknowledge_native_cleanup(store, registration, control, cleanup):

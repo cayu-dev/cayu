@@ -1499,8 +1499,14 @@ async def apply_invocation_lifecycle_command(
                 producer = NativeProducerIndex.model_validate(checkpoint[ROOT_KEY])
                 if producer.cleanup_receipt is not None:
                     from cayu.runtime._producer_output_store import require_successor_invocation
+                    from cayu.runtime._producer_release import only_workspace_save_remains
 
-                    require_successor_invocation(producer, copied.target_active_profile)
+                    # A settled producer can still owe its workspace save, which
+                    # recovery retries under the producer's own interaction.
+                    if not only_workspace_save_remains(
+                        producer, session, checkpoint, copied.expected_active_profile
+                    ):
+                        require_successor_invocation(producer, copied.target_active_profile)
                 elif producer.paused_stop is not None:
                     raise SessionRunFenced("The exact paused producer was durably stopped.")
             require_invocation_command_authority(

@@ -31,6 +31,8 @@ class _SourceTooLarge(SessionExportCapacityExceeded):
 def validation_error(reason):
     if reason == "source_too_large":
         return _SourceTooLarge()
+    if reason == "record_too_large":
+        return SessionExportCapacityExceeded(reason)
     return (
         _ProjectionTooLarge() if reason == "projection_too_large" else _ProjectionRejected(reason)
     )

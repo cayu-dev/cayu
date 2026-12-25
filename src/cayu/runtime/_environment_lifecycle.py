@@ -254,6 +254,7 @@ from cayu.runtime._tool_execution_requirements import (
 from cayu.runtime._workspace_observation_keyring import (
     require_materialized_workspace_observation_keyring,
 )
+from cayu.runtime._workspace_save_retries import WorkspaceSaveRetries
 from cayu.runtime.public_authority import PublicAuthorityAliasCodec
 from cayu.sessions import _completion_finalization as completion_finalization
 from cayu.sessions._checkpoint_mutations import (
@@ -639,6 +640,7 @@ class _ActiveEnvironmentSetup:
     cleanup_settlement_started: bool = False
     cleanup_settlement_deferred: bool = False
     cleanup_requires_finalize_retry: bool = False
+    finalize_retry_failures: int = 0
     pending_disposal_retirement: Callable[[], Awaitable[WorkspaceSnapshot | None]] | None = field(
         default=None, repr=False
     )
@@ -2896,14 +2898,17 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         await registered_environment.workspace_mutation_fence.wait_until_available()
         return await load_workspace_instructions(registered_environment.environment)
 
-    async def _settle_retained_environment_cleanups(self) -> None:
+    async def _settle_retained_environment_cleanups(
+        self, saves: WorkspaceSaveRetries | None = None
+    ) -> None:
         """Start and poll a bounded batch of process-local cleanup owners.
 
         Normal runtime activity is the delivery mechanism for cleanup retained
         after an ambiguous durable write or incomplete managed teardown. A
         cleanup task remains owned by its exact setup until it reaches a
         terminal outcome; admission never cancels or waits indefinitely for
-        dispatched mutation-capable work.
+        dispatched mutation-capable work. A drain passes its ``saves`` so that a
+        save that failed during the drain is harvested but not started again.
         """
 
         self._harvest_deferred_factory_cleanups()
@@ -3009,6 +3014,8 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 polled.append((session_id, setup_owner))
                 continue
             if available_slots == 0 or self._retained_environment_ends.attempting(session_id):
+                continue
+            if saves is not None and saves.failed(setup_owner):
                 continue
             setup_owner.cleanup_settlement_task = asyncio.create_task(
                 settle_one(session_id, setup_owner),
@@ -6718,6 +6725,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         # provider failure. Retry each authenticated owner once; a later drain
         # call may request another attempt without creating a busy loop.
         attempted_factory_recoveries: set[str] = set()
+        saves = WorkspaceSaveRetries(self._active_environment_setups.values())
         while True:
             self._harvest_deferred_factory_cleanups()
             self._retry_failed_deferred_factory_cleanups(
@@ -6779,7 +6787,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 if remaining <= 0:
                     return False
                 async with asyncio.timeout(remaining):
-                    await self._settle_retained_environment_cleanups()
+                    await self._settle_retained_environment_cleanups(saves)
             except TimeoutError:
                 # The timeout callback can win the scheduling race after the
                 # exact owners have retired but before this coroutine returns.
@@ -6833,6 +6841,16 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 # Cleanup is quiescent, but the durable fence could not be
                 # advanced. Worker-startup recovery remains the safe retry
                 # boundary; an explicit drain must not report success.
+                return False
+            owners = self._active_environment_setups
+            if (
+                saves.only_failed_remain(owners.values())
+                and not self._deferred_factory_cleanup_tasks
+                and all(key[0] in owners for key in self._deferred_run_fence_release_tasks)
+                and not self._settling_retained_work()
+            ):
+                # Only workspaces this drain already failed to save again remain.
+                # A later drain or startup recovery retries; shutdown need not wait.
                 return False
             # Retry unavailable cleanup without turning the explicit drain path
             # into a busy loop. In-flight mutation tasks remain singly owned.
@@ -8024,6 +8042,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                         setup_owner.pending_completion_marker_clear = None
                 except BaseException as retry_error:
                     setup_owner.cleanup_error = retry_error
+                    setup_owner.finalize_retry_failures += 1
                     return retry_error
                 setup_owner.cleanup_requires_finalize_retry = False
                 return None

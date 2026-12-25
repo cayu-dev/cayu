@@ -148,7 +148,9 @@ class ExportValidationFailure(ContractValue):
 
     request: SessionExportRequest
     source_commitment: ExportDigest
-    reason: Literal["validator_rejected", "projection_too_large", "source_too_large"]
+    reason: Literal[
+        "validator_rejected", "projection_too_large", "source_too_large", "record_too_large"
+    ]
 
 
 class ExportPreparation(ContractValue):

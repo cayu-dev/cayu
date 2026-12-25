@@ -19,6 +19,38 @@ from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.events import EventType
 from cayu.sessions.event_queries import EventQuery
 
+# Small enough as an answer, but its export record escapes every quote repeatedly.
+QUOTED_ANSWER = ('"a": "bcd", ' * 417)[:5000]
+
+
+EXPORT_OVERFLOWS = ("record_overflow", "encoder_overflow")
+
+
+def lengthen_authorization(resolver, count=16):
+    resolution = resolver.recipient.resolution
+
+    def lengthen(entry):
+        resource = entry.resources[0]
+        extra = tuple(
+            resource.model_copy(
+                update={
+                    "resource": resource.resource.model_copy(
+                        update={"object_id": f"{index:02}" + "r" * 200}
+                    )
+                }
+            )
+            for index in range(count)
+        )
+        return entry.model_copy(update={"resources": (*entry.resources, *extra)})
+
+    resolver.recipient.resolution = resolution.model_copy(
+        update={
+            "chain": resolution.chain.model_copy(
+                update={"entries": tuple(lengthen(entry) for entry in resolution.chain.entries)}
+            )
+        }
+    )
+
 
 async def process_readback(backend, address, command, *, failure_resolution=None):
     child = await asyncio.create_subprocess_exec(
@@ -58,10 +90,13 @@ async def process_readback(backend, address, command, *, failure_resolution=None
 
 
 @pytest.mark.anyio
-# One projection-site and one source-site rejection;
+# One rejection each from the projection, the source and the finished export record;
 # test_export_rejection_trigger_retains_exact_reason below classifies every
-# rejection trigger without a producer lifecycle.
-@pytest.mark.parametrize("rejection", ["validator_rejected", "source_private_overflow"])
+# projection and source trigger without a producer lifecycle.
+@pytest.mark.parametrize(
+    "rejection",
+    ["validator_rejected", "source_private_overflow", "record_overflow", "encoder_overflow"],
+)
 async def test_output_validation_failure_elects_failed_and_cleans_up(
     native_stores, monkeypatch, rejection
 ):
@@ -70,14 +105,25 @@ async def test_output_validation_failure_elects_failed_and_cleans_up(
         monkeypatch,
         private_text="private-canary" * 6000 if rejection == "source_private_overflow" else None,
         output_bytes=65536,
+        visible_text=(QUOTED_ANSWER if rejection in EXPORT_OVERFLOWS else "retained answer"),
     )
     app, resolver, _, provider, _, _, command, _ = values
+    if rejection == "encoder_overflow":
+        # The settlement repeats the authorization. A long one passes the record
+        # limit so far that the bounded encoder refuses the settlement itself.
+        lengthen_authorization(resolver)
     destination = command.destinations[0]
     projector = app._session_export_coordinator.projectors[destination.projector]
     if rejection == "validator_rejected":
         monkeypatch.setattr(projector, "validate", lambda *args: False)
-    with pytest.raises(CollaborationUnavailable):
+    with pytest.raises(CollaborationUnavailable) as raised:
         await app.export_producer_output(command, destination.operation, context=context)
+    reason = {
+        "source_private_overflow": "source_too_large",
+        "record_overflow": "record_too_large",
+        "encoder_overflow": "record_too_large",
+    }.get(rejection)
+    assert getattr(raised.value, "reason", None) == reason
 
     from cayu.collaboration._contracts import ExactUnavailable
     from cayu.collaboration._producer_export_store import read_export
@@ -94,8 +140,10 @@ async def test_output_validation_failure_elects_failed_and_cleans_up(
         raise AssertionError("Retained rejection must not reproject")
 
     monkeypatch.setattr(projector, "project", no_projection)
-    with pytest.raises(CollaborationUnavailable):
+    with pytest.raises(CollaborationUnavailable) as replayed:
         await app.export_producer_output(command, destination.operation, context=context)
+    assert type(replayed.value) is type(raised.value)
+    assert getattr(replayed.value, "reason", None) == reason
     backend, address = native_stores[3]
     elected = (
         await app.publish_producer_outcome(command, context=context)
@@ -124,6 +172,19 @@ async def test_output_validation_failure_elects_failed_and_cleans_up(
     assert not (
         await app.pending_producer_outputs(command.admission.prepared.recipient, context=CONTEXT)
     ).items
+
+
+# Both export preflights measure their record here. Quotes, control characters and
+# non-ASCII text grow when they are encoded.
+@pytest.mark.parametrize("text", ['"', "\x01", "é", "x"])
+def test_record_past_the_encoder_limit_names_the_record_limit(text):
+    from cayu.collaboration._session_export_coordinator import _future_publication
+    from cayu.collaboration.exports import SessionExportCapacityExceeded
+
+    assert _future_publication({"record": {"text": text * 100}})
+    with pytest.raises(SessionExportCapacityExceeded) as raised:
+        _future_publication({"record": {"text": text * 70_000}})
+    assert raised.value.reason == "record_too_large"
 
 
 @pytest.mark.anyio

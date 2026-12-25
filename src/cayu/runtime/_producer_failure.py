@@ -8,11 +8,14 @@ from cayu.events import EventType
 from cayu.execution_profiles import (
     ExecutionProfileIdentity,
 )
+from cayu.runtime._producer_lineage import require_producer_epoch
 from cayu.sessions._checkpoint_preservation import _invocation_lifecycle_authority_read_scope
 from cayu.sessions._execution_profile_checkpoint import (
     ActiveInvocationExecutionProfile,
     active_invocation_execution_profile_from_checkpoint,
 )
+from cayu.sessions._interaction_receipts import _load_interaction_transition_receipt
+from cayu.sessions._producer_checkpoint import workspace_owed_key
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.records import SessionStatus
 
@@ -63,20 +66,9 @@ async def read_native_failure(store, attachment, index):
     session = await store.load(index.session_id)
     if session is None or session.instance_id != index.session_instance_id:
         raise ValueError("Producer failure session is unavailable.")
-    if session.run_epoch == invocation.run_epoch:
-        receipt = await store._load_interaction_transition_receipt_by_event_id(
-            index.session_id,
-            event_id=event.id,
-            expected_session_instance_id=index.session_instance_id,
-            expected_active_invocation_profile=active,
-        )
-    else:
-        receipt = await store.load_historical_interaction_settlement(
-            index.session_id,
-            expected_session_instance_id=index.session_instance_id,
-            expected_event=event,
-            expected_profile=profile,
-        )
+    with _invocation_lifecycle_authority_read_scope():
+        checkpoint = await store.load_checkpoint(index.session_id)
+    receipt = await _settlement_receipt(store, index, profile, checkpoint, session, event)
     if receipt is None or (
         not receipt.status_changed
         or receipt.transition.event != event
@@ -87,8 +79,6 @@ async def read_native_failure(store, attachment, index):
         require_invocation_rebind_lineage,
     )
 
-    with _invocation_lifecycle_authority_read_scope():
-        checkpoint = await store.load_checkpoint(index.session_id)
     current = active_invocation_execution_profile_from_checkpoint(checkpoint)
     if index.cleanup_receipt is not None:
         assert index.cleanup_receipt.run_epoch is not None
@@ -174,6 +164,104 @@ async def read_native_failure(store, attachment, index):
     )
 
 
+async def _settlement_receipt(store, index, profile, checkpoint, session, event):
+    """Load an interaction settlement by the epoch that recorded it.
+
+    A resumed or recovered producer settles in a later epoch than the one that
+    admitted it. That epoch can still be the current one, because the run fence
+    stays held while a workspace is unsaved.
+    """
+    raw = await store._load_historical_interaction_settlement_record(index.session_id, event.id)
+    if raw is None:
+        return None
+    settled = _load_interaction_transition_receipt(raw).invocation_active_profile
+    if settled is None:
+        return None
+    active = require_producer_epoch(index, checkpoint, profile, settled.run_epoch)
+    if session.run_epoch == active.run_epoch:
+        return await store._load_interaction_transition_receipt_by_event_id(
+            index.session_id,
+            event_id=event.id,
+            expected_session_instance_id=index.session_instance_id,
+            expected_active_invocation_profile=active,
+        )
+    return await store.load_historical_interaction_settlement(
+        index.session_id,
+        expected_session_instance_id=index.session_instance_id,
+        expected_event=event,
+        expected_profile=profile,
+    )
+
+
+async def read_output_after_workspace(store, session, output, profile, attachment, index):
+    """Resolve an answer whose session still had to save its workspace.
+
+    Output is retained first, then its interaction settles, and then a
+    completion-critical workspace is saved. Until all three happened the answer is
+    unresolved (``None``), and a session that failed or was stopped on the way has
+    no answer to deliver. Without such a workspace the retained output is final, so
+    it stays readable when the worker is lost before the interaction settles.
+    """
+    if session.status is SessionStatus.COMPLETED or index.cleanup_receipt is not None:
+        # Cleanup already fixed the completion it settled. The status can belong
+        # to a later invocation.
+        return output
+    rows = await store.query_events(
+        EventQuery(
+            session_id=index.session_id,
+            interaction_id=output.interaction_id,
+            event_types=(EventType.INTERACTION_COMPLETED,),
+            order_by=EventOrder.SEQUENCE_DESC,
+            limit=1,
+        )
+    )
+    if not rows:
+        if await store.load_session_operation(
+            index.session_id, workspace_owed_key(index.operation_key)
+        ):
+            return await read_native_failure(store, attachment, index)
+        return output
+    event = rows[0].event
+    with _invocation_lifecycle_authority_read_scope():
+        checkpoint = await store.load_checkpoint(index.session_id)
+    receipt = await _settlement_receipt(store, index, profile, checkpoint, session, event)
+    if (
+        receipt is None
+        or receipt.transition.event != event
+        or event.interaction_id != output.interaction_id
+    ):
+        raise ValueError("Producer output lacks its exact native settlement.")
+    if receipt.transition.to_status is not SessionStatus.RUNNING:
+        return output
+    if await store.query_events(
+        EventQuery(
+            session_id=index.session_id,
+            event_types=(EventType.SESSION_COMPLETED,),
+            after_sequence=rows[0].sequence,
+            limit=1,
+        )
+    ):
+        # The workspace was saved. The status can belong to later work.
+        return output
+    if session.status not in (SessionStatus.FAILED, SessionStatus.INTERRUPTED):
+        return None
+    settlement = {
+        "transition": receipt.transition.model_dump(mode="json"),
+        "session_status": session.status.value,
+    }
+    return ProducerNativeFailure(
+        registration=output.registration,
+        interaction_id=output.interaction_id,
+        run_epoch=receipt.session.run_epoch,
+        event_id=event.id,
+        settlement_commitment="sha256:"
+        + sha256(
+            canonical_durable_json_bytes(settlement, "producer_failure_settlement")
+        ).hexdigest(),
+        disposition="failed" if session.status is SessionStatus.FAILED else "stopped",
+    )
+
+
 async def _stopped_invocation_evidence(store, attachment, index, event):
     """A paused status or a requested stop is not proof that steering completed."""
     from cayu.collaboration._preparation import contract_bytes
@@ -224,8 +312,6 @@ async def _stopped_invocation_evidence(store, attachment, index, event):
         or steering.execution_profile_fingerprint != decision.execution_profile_fingerprint
     ):
         raise ValueError("Producer stop terminal evidence conflicts with its invocation.")
-    from cayu.runtime._producer_lineage import require_producer_epoch
-
     prepared = attachment.command.admission.prepared
     assert prepared is not None
     profile = ExecutionProfileIdentity.model_validate_json(prepared.execution_profile_json)

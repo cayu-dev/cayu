@@ -163,6 +163,20 @@ class _Output(ContractValue):
     payload_json: str
 
 
+def _future_publication(records: dict[str, object]) -> bytes:
+    """Encode a record's largest later form before validating it as a contract.
+
+    Both the encoder and contract validation stop at the envelope limit. Validation
+    doesn't say why it refused, so the size has to be measured first.
+    """
+    try:
+        return encoded(snapshot_input(records))
+    except DurableValueError as error:
+        if error.code != "json_value_too_large":
+            raise
+        raise SessionExportCapacityExceeded("record_too_large") from None
+
+
 class SessionExportCoordinator:
     def __init__(
         self,
@@ -1097,7 +1111,14 @@ class SessionExportCoordinator:
                         "admission": None if preparation is None else preparation.admission,
                     },
                 )
-                self.preflight_settlement(record)
+                try:
+                    self.preflight_settlement(record)
+                except SessionExportCapacityExceeded as error:
+                    if request.mode != "reviewed_prose":
+                        await retain_validation_failure(
+                            self, session, preparation, error.reason, authorization, source_tuple
+                        )
+                    raise
                 conflict = SessionExportConflict()
                 for _ in range(4):
                     root = await self.root(session)
@@ -1245,18 +1266,15 @@ class SessionExportCoordinator:
             acceptance=acceptance,
             event_id="f" * 36,
         )
-        # Synthetic bound probes are not business identity and do not use workload secrets.
-        future = prepare_contract(
-            ExportRecord,
-            {**snapshot_input(record), "state": "released", "settlement": settlement},
-            redactor=SecretRedactor(),
-        )
-        publication = encoded(
+        future = {**snapshot_input(record), "state": "released", "settlement": settlement}
+        publication = _future_publication(
             {
-                operation_key(request.ref.operation): snapshot_input(future),
-                operation_key(operation): snapshot_input(SettlementRecord(settlement=settlement)),
+                operation_key(request.ref.operation): future,
+                operation_key(operation): SettlementRecord(settlement=settlement),
             }
         )
+        # Synthetic bound probes are not business identity and do not use workload secrets.
+        prepare_contract(ExportRecord, future, redactor=SecretRedactor())
         allowance = MAX_INITIATOR_BYTES - len(initiator_bytes(settlement.initiator))
         # A publication carries the same settlement in its source snapshot and
         # exact settlement record. Both copies need their full byte allowance.
@@ -1266,26 +1284,21 @@ class SessionExportCoordinator:
     def preflight_preparation(self, preparation: ExportPreparation) -> None:
         from cayu.collaboration._session_export_store import ExportValidationFailure
 
-        future = prepare_contract(
-            ExportPreparation,
-            {
-                **snapshot_input(preparation),
-                "state": "excluded",
-                "excluded_by": probe_initiator(),
-                "exclusion_mandate_commitment": "f" * 64,
-                "validation_failure": snapshot_input(
-                    ExportValidationFailure(
-                        request=preparation.admission.request,
-                        source_commitment=preparation.admission.source_commitment,
-                        reason="projection_too_large",
-                    )
-                ),
-            },
-            redactor=SecretRedactor(),
+        future = {
+            **snapshot_input(preparation),
+            "state": "excluded",
+            "excluded_by": probe_initiator(),
+            "exclusion_mandate_commitment": "f" * 64,
+            "validation_failure": ExportValidationFailure(
+                request=preparation.admission.request,
+                source_commitment=preparation.admission.source_commitment,
+                reason="projection_too_large",
+            ),
+        }
+        publication = _future_publication(
+            {operation_key(preparation.admission.request.ref.operation): future}
         )
-        publication = encoded(
-            {operation_key(preparation.admission.request.ref.operation): snapshot_input(future)}
-        )
+        prepare_contract(ExportPreparation, future, redactor=SecretRedactor())
         allowance = MAX_INITIATOR_BYTES - len(initiator_bytes(probe_initiator()))
         if len(publication) + allowance > 64 * 1024:
             raise SessionExportCapacityExceeded("record_too_large")

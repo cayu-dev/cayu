@@ -22,7 +22,7 @@ from cayu.storage.sqlite import SQLiteSessionStore
 class _PauseAfterOutput:
     _producer_attachment_version = 1
 
-    async def _retain_native_producer_output(self, session_id, *, invocation, stage_id):
+    async def _retain_native_producer_output(self, session_id, *, stage_id, **arguments):
         if self.before_output:
             observer = self.observer()
             try:
@@ -58,7 +58,7 @@ class _PauseAfterOutput:
             await asyncio.Event().wait()
             raise AssertionError("The pre-retention process-loss barrier must not resume")
         output = await super()._retain_native_producer_output(
-            session_id, invocation=invocation, stage_id=stage_id
+            session_id, stage_id=stage_id, **arguments
         )
         if output is None:
             return output

@@ -539,6 +539,7 @@ async def prepared_scenario(
     request_cancellation=None,
     requested_session_id=None,
     structured_output=None,
+    environment=None,
 ):
     collaboration, sessions, *_ = native_stores
     original, initialized, _, recipient, request, _initiating = await setup(collaboration)
@@ -611,6 +612,8 @@ async def prepared_scenario(
 
     def register_execution(application):
         application.register_provider(provider, default=True)
+        if environment is not None:
+            application.register_environment(environment, default=True)
         application.register_agent(
             AgentSpec(name="reviewer", model="model", system_prompt="system"),
             tools=tools,

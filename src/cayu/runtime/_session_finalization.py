@@ -2462,6 +2462,7 @@ class SessionFinalization:
                     session.id,
                     invocation=invocation_context,
                     stage_id=producer_publication.stage_id,
+                    workspace_owed=completion_pending_finalization,
                 )
         if to_status is SessionStatus.COMPLETED or completion_pending_finalization:
             event_type = EventType.INTERACTION_COMPLETED

@@ -887,11 +887,15 @@ These states are distinct:
 
 - Native completion retains an immutable output reference or bounded failure
   evidence, not a new successful answer synthesized from an exception.
+  When completion requires saving a workspace, the answer stays unresolved until
+  that save ends. If the session then fails or is interrupted instead of
+  completing, retention records `failed` or `stopped` and the answer is not
+  delivered.
 - `export_producer_output()` authorizes one registered destination's projection.
   Private reasoning and provider state are not answer content.
-  A deterministic validator rejection, oversized source envelope, or oversized
-  serialized projection retains bounded native contract-failure evidence.
-  Publishing without a destination then
+  A deterministic validator rejection, oversized source envelope, oversized
+  serialized projection, or oversized export record retains bounded native
+  contract-failure evidence. Publishing without a destination then
   elects `failed` from that exact evidence, without rerunning production or the
   projector. Authorization denial and transient export failures do not qualify.
   Authorized export-receipt lookup reports unavailable for retained rejection;
@@ -905,6 +909,10 @@ These states are distinct:
   Reservation evidence binds the native session incarnation. Settled history for
   another incarnation of the same public ID does not belong to the replacement
   producer; missing identity or conflicting settlement evidence remains a refusal.
+  A completed producer interaction whose workspace could not be saved counts as
+  released: its work is over, and only the save is still owed. The session keeps
+  its run fence and retained workspace, and `recover_incomplete_session()` can
+  still finish the save before or after settlement.
 
 For optional content-free progress, pass a `ProducerProgressOccurrence` to
 `record_producer_progress()`. Preserve its operation, expected request revision,

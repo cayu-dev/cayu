@@ -2598,11 +2598,17 @@ class SessionStore(ABC):
             raise NotImplementedError("This store does not qualify native producer exclusion.")
         return await read_native_exclusion(self, registration, control)
 
-    async def _retain_native_producer_output(self, session_id, *, invocation, stage_id):
+    async def _retain_native_producer_output(
+        self, session_id, *, invocation, stage_id, workspace_owed=False
+    ):
         from cayu.runtime._producer_output_store import retain_native_output
 
         return await retain_native_output(
-            self, session_id, invocation=invocation, stage_id=stage_id
+            self,
+            session_id,
+            invocation=invocation,
+            stage_id=stage_id,
+            workspace_owed=workspace_owed,
         )
 
     async def _read_retained_native_producer_output(self, command):
