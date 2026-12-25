@@ -872,7 +872,9 @@ def copy_model_provider_error_control(error: ModelProviderError) -> ModelProvide
         if isinstance(error, ModelContextOverflowError):
             if payload.get("retryable") is not False:
                 raise ValueError("Context-overflow errors must not be retryable.")
-            return ModelContextOverflowError(message, **error_kwargs)
+            return ModelContextOverflowError(message, **error_kwargs)._with_transport_fields(
+                payload
+            )
         return ModelProviderError(
             message,
             **error_kwargs,
@@ -881,7 +883,7 @@ def copy_model_provider_error_control(error: ModelProviderError) -> ModelProvide
             provider_refusal=refusal_fields(payload),
             retryable=payload.get("retryable"),
             retry_after_s=payload.get("retry_after_s"),
-        )
+        )._with_transport_fields(payload)
     except DurableValueError:
         raise
     except Exception:
@@ -1048,7 +1050,7 @@ def model_provider_error_from_payload(
             error_type=_clean_payload_string(payload.get("provider_error_type")),
             error_code=_clean_payload_string(payload.get("provider_error_code")),
             request_id=_clean_payload_string(payload.get("request_id")),
-        )
+        )._with_transport_fields(payload)
     return ModelProviderError(
         message,
         provider=provider,
@@ -1061,7 +1063,7 @@ def model_provider_error_from_payload(
         provider_refusal=refusal_fields(payload),
         retryable=_payload_retryable(payload.get("retryable")),
         retry_after_s=_payload_retry_after_s(payload.get("retry_after_s")),
-    )
+    )._with_transport_fields(payload)
 
 
 def runtime_owned_model_stream_error_event(

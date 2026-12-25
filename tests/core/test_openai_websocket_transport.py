@@ -22,6 +22,7 @@ from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.messages import Message, MessageRole, ProviderStatePart
 from cayu.providers import OpenAIProvider, WebSocketOpenAITransport
+from cayu.providers._api_error_diagnostics import api_error_diagnostic_fields
 from cayu.providers.base import ModelRequest, ModelStreamEventType
 from cayu.providers.openai import (
     OpenAIAPIError,
@@ -647,6 +648,8 @@ async def test_refused_handshake_is_classified_like_the_http_response() -> None:
     error = events[-1]
     assert error.type is ModelStreamEventType.ERROR
     assert error.payload["status_code"] == 401
+    assert error.payload["provider_api_classification_origin"] == "http"
+    assert error.payload["provider_api_request_mode"] == "streaming"
     assert error.payload["retryable"] is False
     assert "sk-test-websocket-key" not in json.dumps(error.payload)
 
@@ -706,6 +709,7 @@ async def test_connection_lost_before_any_event_is_retryable() -> None:
 
     assert failure.value.error_type == "RemoteProtocolError"
     assert failure.value.retryable is True
+    assert api_error_diagnostic_fields(failure.value) == {"provider_api_request_mode": "streaming"}
 
 
 def test_websocket_transport_has_its_own_execution_profile_material() -> None:

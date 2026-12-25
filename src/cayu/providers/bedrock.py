@@ -41,6 +41,7 @@ from cayu.messages import (
     ToolCallPart,
     ToolResultPart,
 )
+from cayu.providers._api_error_diagnostics import transport_fields
 from cayu.providers._config import positive_finite_seconds
 from cayu.providers._credential_boundary import (
     aclosing_provider_stream,
@@ -383,6 +384,46 @@ class BedrockProtocolError(BedrockError):
 
 
 @dataclass
+class _ConverseAttempt:
+    """The SDK call and its iterator can raise errors with identical metadata."""
+
+    sdk_failure: Literal["open", "read"] | None = None
+
+    def labels(self, exc: Exception, safe: Exception) -> dict[str, str]:
+        if self.sdk_failure is None:
+            # A recognized union member was decoded by the stream parser.
+            if isinstance(exc, BedrockAPIError) and exc._api_transport_origin == "stream":
+                return transport_fields("stream", "streaming")
+            return {}
+        return transport_fields(self._sdk_origin(exc, safe), "streaming")
+
+    def _sdk_origin(self, exc: Exception, safe: Exception) -> str | None:
+        if not isinstance(safe, ModelProviderError):
+            return None
+        try:
+            sdk = importlib.import_module("botocore.exceptions")
+        except ImportError:
+            # Injected clients can run without the optional SDK.
+            return None
+        if (
+            not isinstance(exc, sdk.ClientError)
+            or getattr(exc, "operation_name", None) != "ConverseStream"
+        ):
+            return None
+        # EventStreamError subclasses ClientError. A status on a stream event
+        # cannot establish an initial HTTP refusal.
+        if isinstance(exc, sdk.EventStreamError):
+            return "stream" if self.sdk_failure == "read" else None
+        if (
+            self.sdk_failure == "open"
+            and type(safe.status_code) is int
+            and 400 <= safe.status_code <= 599
+        ):
+            return "http"
+        return None
+
+
+@dataclass
 class _PendingToolUse:
     id: str
     name: str
@@ -678,6 +719,7 @@ class BedrockProvider(ModelProvider):
     @detach_provider_stream_traceback
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
         validate_thinking_effort(request.options, protocol="bedrock", model=request.model)
+        attempt = _ConverseAttempt()
         client: Any = None
         cancellation: asyncio.CancelledError | None = None
         overflow_failure: BedrockContextOverflowError | None = None
@@ -705,6 +747,7 @@ class BedrockProvider(ModelProvider):
             raw_events = _boto3_stream_events(
                 client,
                 payload,
+                attempt=attempt,
                 deadline_controller=deadline_controller,
                 close_timeout_s=self.stream_close_timeout_s,
             )
@@ -737,6 +780,7 @@ class BedrockProvider(ModelProvider):
                 error_event = ModelStreamEvent.error(str(deadline_error), cause=deadline_error)
         except Exception as exc:
             safe = _credential_safe_bedrock_error(_bedrock_error_from_exception(exc))
+            labels = attempt.labels(exc, safe)
             if completion_emitted:
                 post_completion_failure = credential_safe_post_completion_failure(
                     safe,
@@ -745,9 +789,10 @@ class BedrockProvider(ModelProvider):
                     credential_values=(),
                 )
             elif isinstance(safe, BedrockContextOverflowError):
-                overflow_failure = safe
+                overflow_failure = safe._with_transport_fields(labels)
             else:
                 error_event = ModelStreamEvent.error(str(safe), cause=safe)
+                error_event.payload.update(labels)
         finally:
             if owns_deadline_controller and deadline_controller is not None:
                 deadline_controller.close()
@@ -1604,6 +1649,7 @@ async def _boto3_stream_events(
     client: Any,
     payload: Mapping[str, Any],
     *,
+    attempt: _ConverseAttempt,
     deadline_controller: ProviderStreamDeadlineController,
     close_timeout_s: float,
 ) -> AsyncIterator[Mapping[str, Any]]:
@@ -1626,8 +1672,10 @@ async def _boto3_stream_events(
         return False
 
     def consume() -> None:
+        stage: Literal["open", "read"] | None = "open"
         try:
             response = client.converse_stream(**dict(payload))
+            stage = None
             if not isinstance(response, Mapping):
                 raise BedrockProtocolError("Bedrock converse_stream returned a non-object.")
             stream = response.get("stream")
@@ -1635,11 +1683,12 @@ async def _boto3_stream_events(
                 raise BedrockProtocolError("Bedrock converse_stream response omitted stream.")
             stream_holder.append(stream)
             put("transport", None)
+            stage = "read"
             for raw in stream:
                 if stop.is_set() or not put("event", raw):
                     break
         except BaseException as exc:
-            put("error", exc)
+            put("error", (stage, exc))
         finally:
             put("done", None)
 
@@ -1673,7 +1722,8 @@ async def _boto3_stream_events(
                         ),
                     )
                 elif kind == "error":
-                    raise value
+                    attempt.sdk_failure, failure = value
+                    raise failure
                 elif kind == "done":
                     break
         except ProviderStreamDeadlineExceeded as exc:
@@ -2006,12 +2056,16 @@ def _raise_stream_error(raw: Mapping[str, Any]) -> None:
             "response_body": json.dumps(details, default=str),
         }
         if overflow:
-            raise BedrockContextOverflowError(message, **error_options)
-        raise BedrockAPIError(
-            message,
-            retryable=key == "modelStreamErrorException" or status in {429, 500, 503},
-            **error_options,
-        )
+            failure = BedrockContextOverflowError(message, **error_options)
+        else:
+            failure = BedrockAPIError(
+                message,
+                retryable=key == "modelStreamErrorException" or status in {429, 500, 503},
+                **error_options,
+            )
+        if isinstance(details, Mapping):
+            failure._api_transport_origin = "stream"
+        raise failure
 
 
 def _bedrock_error_from_exception(exc: Exception) -> Exception:

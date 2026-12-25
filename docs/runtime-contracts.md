@@ -21634,10 +21634,35 @@ reattaches a replacement by name. See
 platform requirements, typed outcomes and browser fidelity.
 
 
+### Provider error origin and request mode
+
+On the `model.error` for a given `model_attempt_id`, the built-in Responses,
+subscription, Anthropic, Vertex, Chat Completions and Gateway transports can
+record two optional labels:
+
+- `provider_api_classification_origin` is `http` for an initial HTTP refusal
+  or `stream` for an error event inside an accepted stream. Even the first
+  event can be a stream error. A reset alone establishes neither origin.
+- `provider_api_request_mode` is `streaming` or `non_streaming` for the
+  request that failed. This includes the buffered Messages fallback. An
+  error in a successful buffered Responses document has no origin. Older
+  events retain their original labels, including `stream` for that case.
+
+Bedrock records `http` only for an SDK error with a 4xx or 5xx response when
+opening `ConverseStream`. An SDK event-stream exception during iteration or a
+recognized error event in the stream records `stream`, even before the first
+content block. Other SDK failures such as connection resets can carry the
+streaming request mode alone. The SDK response, message and request ID stay
+out of the event.
+
+Missing evidence stays unknown. A status code or the absence of stored tool
+output cannot establish the origin. The request mode is diagnostic only.
+Compaction still requires the adapter's separate `streams_requests` declaration
+to price an initial refusal at zero.
+
 ### OpenAI API-error classification diagnostics
 
-Sanitized API and subscription `model.error` events retain
-`provider_api_classification_origin` (`http` or `stream`) and the bounded
+Sanitized API and subscription `model.error` events can also retain the bounded
 `provider_api_classification_reason` produced by the API-error classifier:
 
 | Reason | Established evidence |

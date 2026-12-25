@@ -27,7 +27,11 @@ from cayu.events import Event, EventType
 from cayu.messages import Message
 from cayu.providers import ModelProvider, ModelRequest, ModelStreamEvent, OpenAIAPIError
 from cayu.providers._http import credential_safe_error_event, retry_after_seconds
-from cayu.providers.openai import OpenAIProvider, _openai_api_error_from_response
+from cayu.providers.openai import (
+    OpenAIProvider,
+    _openai_api_error_from_response,
+    openai_response_events,
+)
 from cayu.providers.openai_subscription import OpenAISubscriptionProvider
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.runtime._model_completion_contracts import ModelCompletionManualRecoveryRequired
@@ -91,7 +95,7 @@ def _rate_limit() -> OpenAIAPIError:
 
 
 def _app(
-    provider: RejectingCompactionProvider,
+    provider: ModelProvider,
     *,
     max_attempts: int,
     budget_policy: BudgetPolicy | None = None,
@@ -874,6 +878,67 @@ class UndeclaredRefusingProvider(ModelProvider):
             provider_name=self.name,
             credential_values=(),
         )
+
+
+@pytest.mark.parametrize(
+    "streaming,prior,current",
+    [
+        (None, None, "http"),
+        (None, None, "stream"),
+        (False, "stream", None),
+        (True, "http", "http"),
+    ],
+)
+def test_transport_diagnostics_do_not_change_retry_or_compaction_billing(
+    streaming, prior, current
+) -> None:
+    def decisions(origin, mode):
+        class Refusing(UndeclaredRefusingProvider):
+            streams_requests = streaming
+
+            async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
+                if streaming is False:
+                    with pytest.raises(OpenAIAPIError) as raised:
+                        openai_response_events({"error": {"code": "rate_limit_exceeded"}})
+                    event = credential_safe_error_event(
+                        raised.value,
+                        provider_label="OpenAI",
+                        provider_name=self.name,
+                        credential_values=(),
+                    )
+                else:
+                    [event] = [item async for item in super().stream(request)]
+                payload = dict(event.payload)
+                payload.pop("provider_api_classification_origin", None)
+                if origin:
+                    payload["provider_api_classification_origin"] = origin
+                if mode:
+                    payload["provider_api_request_mode"] = mode
+                yield event.model_copy(update={"payload": payload})
+
+        app = _responses_compaction_app(
+            ScriptedResponsesTransport(), max_attempts=2, provider=Refusing()
+        )
+        events = _run(app, "compaction")
+        errors = _compaction_events(events, EventType.MODEL_ERROR)
+        completions = _compaction_events(events, EventType.MODEL_COMPLETED)
+        assert errors and completions
+        assert [e.payload["model_attempt_id"] for e in errors] == [
+            e.payload["model_attempt_id"] for e in completions
+        ]
+        for error in errors:
+            assert error.payload.get("provider_api_classification_origin") == origin
+            assert error.payload.get("provider_api_request_mode") == mode
+        return (
+            [(e.payload["retry"], e.payload["retry_disposition"]) for e in errors],
+            [e.payload["compaction_outcome"] for e in completions],
+            _unpriced_steps(app, "compaction"),
+        )
+
+    before = decisions(prior, None)
+    after = decisions(current, "non_streaming" if streaming is False else "streaming")
+    assert before == after
+    assert after[2] == ((0, 0) if streaming else (1, 1))
 
 
 def test_adapter_that_does_not_declare_streaming_keeps_unknown_usage() -> None:

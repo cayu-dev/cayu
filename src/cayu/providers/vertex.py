@@ -574,7 +574,7 @@ class VertexProvider(ModelProvider):
                         response_body=None,
                     ),
                     safe.rejection_diagnostic,
-                )
+                )._with_transport_fields(safe.error_payload_fields())
         except Exception as exc:
             credential_values = (token,) if token is not None else ()
             if completion_emitted:

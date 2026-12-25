@@ -704,7 +704,7 @@ class AnthropicProvider(ModelProvider):
                         response_body=None,
                     ),
                     safe.rejection_diagnostic,
-                )
+                )._with_transport_fields(safe.error_payload_fields())
         except Exception as exc:
             credential_values = credential_sanitization_values(
                 resolved_api_key,

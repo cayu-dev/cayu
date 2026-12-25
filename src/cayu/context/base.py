@@ -1082,6 +1082,8 @@ def automatic_compaction_failure_disposition_payload(
 _COMPACTION_PROVIDER_FAILURE_KEY = "_cayu_compaction_provider_failure"
 # Provider messages and request identifiers stay out of compaction events.
 _COMPACTION_PROVIDER_ERROR_FIELDS = (
+    "provider_api_classification_origin",
+    "provider_api_request_mode",
     "status_code",
     "provider_error_type",
     "provider_error_code",

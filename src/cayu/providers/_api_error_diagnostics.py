@@ -14,6 +14,23 @@ API_CLASSIFICATION_REASONS = frozenset(
     }
 )
 API_CLASSIFICATION_ORIGINS = frozenset({"http", "stream"})
+API_REQUEST_MODES = frozenset({"streaming", "non_streaming"})
+
+
+def transport_fields(
+    origin: object, mode: object, *, credential_values: tuple[str, ...] = ()
+) -> dict[str, str]:
+    """Revalidate both transport labels at every exception and event boundary."""
+    return {
+        key: value
+        for key, value, vocabulary in (
+            ("provider_api_classification_origin", origin, API_CLASSIFICATION_ORIGINS),
+            ("provider_api_request_mode", mode, API_REQUEST_MODES),
+        )
+        if type(value) is str
+        and value in vocabulary
+        and not any(secret and secret in value for secret in credential_values)
+    }
 
 
 def api_error_diagnostic_fields(
@@ -25,15 +42,19 @@ def api_error_diagnostic_fields(
     status = getattr(exc, "status_code", None)
     if not fields and type(status) is int and status >= 400:
         fields = unavailable("body_unavailable")
-    for attribute, vocabulary in (
-        ("classification_reason", API_CLASSIFICATION_REASONS),
-        ("classification_origin", API_CLASSIFICATION_ORIGINS),
+    # Responses already classifies its errors and uses that classification
+    # for compaction. Preserve even its explicit None on status-only errors.
+    origin = getattr(exc, "classification_origin", getattr(exc, "_api_transport_origin", None))
+    fields.update(
+        transport_fields(
+            origin, getattr(exc, "_api_request_mode", None), credential_values=credential_values
+        )
+    )
+    reason = getattr(exc, "classification_reason", None)
+    if (
+        type(reason) is str
+        and reason in API_CLASSIFICATION_REASONS
+        and not any(secret and secret in reason for secret in credential_values)
     ):
-        value = getattr(exc, attribute, None)
-        if (
-            type(value) is str
-            and value in vocabulary
-            and not any(secret and secret in value for secret in credential_values)
-        ):
-            fields["provider_api_" + attribute] = value
+        fields["provider_api_classification_reason"] = reason
     return fields

@@ -6,7 +6,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 from pydantic import (
     BaseModel,
@@ -48,6 +48,7 @@ from cayu.messages import (
     ToolResultPart,
     _without_structured_output_parts,
 )
+from cayu.providers._api_error_diagnostics import transport_fields
 from cayu.providers._limit_refusals import limit_fields
 from cayu.providers._policy_refusals import refusal_fields
 from cayu.providers._rejection_diagnostics import rejection_fields
@@ -409,6 +410,10 @@ class ModelProviderError(RuntimeError):
     ordinary-model failover may move past it.
     """
 
+    # Only a transport that observed the request can supply this diagnostic.
+    _api_request_mode: str | None = None
+    _api_transport_origin: str | None = None
+
     def __init__(
         self,
         message: str,
@@ -456,6 +461,15 @@ class ModelProviderError(RuntimeError):
             # A policy refusal is final on the model that gave it.
             self.retryable = False
 
+    def _with_transport_fields(self, payload: Mapping[str, object]) -> Self:
+        labels = transport_fields(
+            payload.get("provider_api_classification_origin"),
+            payload.get("provider_api_request_mode"),
+        )
+        self._api_transport_origin = labels.get("provider_api_classification_origin")
+        self._api_request_mode = labels.get("provider_api_request_mode")
+        return self
+
     def error_payload_fields(self) -> dict[str, Any]:
         """JSON-safe structured fields for model stream error payloads.
 
@@ -464,6 +478,7 @@ class ModelProviderError(RuntimeError):
         it cannot collide with the Python-exception ``error_type`` key.
         """
         payload: dict[str, Any] = {"provider": self.provider}
+        payload.update(transport_fields(self._api_transport_origin, self._api_request_mode))
         payload.update(rejection_fields(self.rejection_diagnostic))
         payload.update(limit_fields(self.limit_refusal))
         payload.update(refusal_fields(self.provider_refusal))

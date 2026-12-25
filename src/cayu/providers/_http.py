@@ -29,7 +29,7 @@ import httpx
 
 from cayu._exception_state import exception_state_contains
 from cayu._validation import require_clean_nonblank, require_nonblank
-from cayu.providers._api_error_diagnostics import api_error_diagnostic_fields
+from cayu.providers._api_error_diagnostics import api_error_diagnostic_fields, transport_fields
 from cayu.providers._config import positive_finite_seconds
 from cayu.providers._credential_boundary import (
     ProviderStreamCleanupError,
@@ -157,6 +157,12 @@ def retain_provider_error_metadata(failure: Exception, event: Mapping[str, Any])
         not isinstance(failure, ModelProviderError)
     ):
         return
+    if type(event) is _TrustedSseJsonEvent:
+        failure._api_request_mode = "streaming"
+        failure._api_transport_origin = "stream"
+    else:
+        # An error in a successful JSON document is not an HTTP refusal.
+        failure._api_request_mode = "non_streaming"
     if event._error_redactor is not None:
         _PROVIDER_ERROR_REQUEST_REDACTORS[failure] = event._error_redactor
     if (
@@ -630,6 +636,8 @@ async def request_json(
             try:
                 raise_context_overflow(exc.response)
             except ModelContextOverflowError as overflow:
+                overflow._api_request_mode = "non_streaming"
+                overflow._api_transport_origin = "http"
                 _PROVIDER_ERROR_REQUEST_REDACTORS[overflow] = request_credential_redactor(
                     exc.response
                 )
@@ -642,13 +650,14 @@ async def request_json(
         raise _response_api_error(
             exc.response,
             message,
+            streaming=False,
             api_error=api_error,
             api_error_from_response=api_error_from_response,
         ) from exc
     except httpx.RequestError as exc:
         _record_transport_error(_trusted_httpx_request_error_type(exc), headers=headers)
         raise _request_api_error(
-            api_error, request_label=request_label, url=url, cause=exc
+            api_error, request_label=request_label, url=url, cause=exc, streaming=False
         ) from exc
 
     try:
@@ -830,20 +839,20 @@ async def stream_sse_json_events(
                     headers=headers,
                     body_response=error_response,
                 )
-                if error_response is not None and raise_context_overflow is not None:
-                    try:
+                try:
+                    if error_response is not None and raise_context_overflow is not None:
                         raise_context_overflow(error_response)
-                    except ModelContextOverflowError as overflow:
-                        _PROVIDER_ERROR_REQUEST_REDACTORS[overflow] = request_credential_redactor(
-                            response
-                        )
-                        raise
-                if error_response is None and raise_context_overflow_from_status is not None:
-                    # Only classifiers explicitly wired for status-only
-                    # evidence may run here. Unsupported, oversized, or stalled
-                    # bodies remain undecoded, so body-dependent identities fail
-                    # closed.
-                    raise_context_overflow_from_status(response.status_code)
+                    elif error_response is None and raise_context_overflow_from_status is not None:
+                        # Only classifiers explicitly wired for status-only evidence
+                        # may run when the body could not be safely decoded.
+                        raise_context_overflow_from_status(response.status_code)
+                except ModelContextOverflowError as overflow:
+                    overflow._api_request_mode = "streaming"
+                    overflow._api_transport_origin = "http"
+                    _PROVIDER_ERROR_REQUEST_REDACTORS[overflow] = request_credential_redactor(
+                        response
+                    )
+                    raise
                 message = (
                     f"{request_label} request failed with HTTP "
                     f"{response.status_code}: "
@@ -856,6 +865,7 @@ async def stream_sse_json_events(
                     raise _response_api_error(
                         httpx.Response(response.status_code, headers=response.headers),
                         message,
+                        streaming=True,
                         api_error=api_error,
                         api_error_from_response=None,
                         request_redactor=request_credential_redactor(response),
@@ -863,6 +873,7 @@ async def stream_sse_json_events(
                 raise _response_api_error(
                     error_response,
                     message,
+                    streaming=True,
                     api_error=api_error,
                     api_error_from_response=api_error_from_response,
                     request_redactor=request_credential_redactor(response),
@@ -911,26 +922,28 @@ async def stream_sse_json_events(
             evidence=exc.evidence,
             stream_cleanup_failed=exc.stream_cleanup_failed,
         ) from None
-    except SseEventTimeoutError as exc:
-        _record_transport_error("SseEventTimeoutError", headers=headers, response=response)
-        raise api_error(
+    except (SseEventTimeoutError, SseEventLimitError) as exc:
+        timeout = isinstance(exc, SseEventTimeoutError)
+        _record_transport_error(
+            "SseEventTimeoutError" if timeout else "SseEventLimitError",
+            headers=headers,
+            response=response,
+        )
+        error = api_error(
             str(exc),
             error_type=type(exc).__name__,
-            retryable=True,
-        ) from exc
-    except SseEventLimitError as exc:
-        _record_transport_error("SseEventLimitError", headers=headers, response=response)
-        raise api_error(
-            str(exc),
-            error_type=type(exc).__name__,
-            retryable=False,
-        ) from exc
+            retryable=timeout,
+        )
+        if isinstance(error, ModelProviderError):
+            error._api_request_mode = "streaming"
+        raise error from exc
     except httpx.RequestError as exc:
         _record_transport_error(
             _trusted_httpx_request_error_type(exc), headers=headers, response=response
         )
         raise _request_api_error(
             api_error,
+            streaming=True,
             request_label=request_label,
             url=url,
             cause=exc,
@@ -944,6 +957,7 @@ async def stream_sse_json_events(
 def _request_api_error(
     api_error: Callable[..., Exception],
     *,
+    streaming: bool,
     request_label: str,
     url: str,
     cause: httpx.RequestError,
@@ -956,11 +970,14 @@ def _request_api_error(
             "every connection in the HTTP client's pool stayed in use by other "
             "requests for the whole pool timeout, so this request was never sent"
         )
-    return api_error(
+    error = api_error(
         f"{request_label} request failed for {url}: {detail}",
         error_type=_trusted_httpx_request_error_type(cause),
         retryable=(_is_retryable_transport_error(cause) if retryable is None else retryable),
     )
+    if isinstance(error, ModelProviderError):
+        error._api_request_mode = "streaming" if streaming else "non_streaming"
+    return error
 
 
 def _trusted_httpx_request_error_type(error: httpx.RequestError) -> str:
@@ -973,6 +990,7 @@ def _response_api_error(
     response: httpx.Response,
     message: str,
     *,
+    streaming: bool,
     api_error: Callable[..., Exception],
     api_error_from_response: _ApiErrorFromResponse | None,
     request_redactor: SecretRedactor | None = None,
@@ -989,6 +1007,8 @@ def _response_api_error(
             retry_after_s=retry_after_s,
         )
     if isinstance(error, ModelProviderError):
+        error._api_request_mode = "streaming" if streaming else "non_streaming"
+        error._api_transport_origin = "http"
         _PROVIDER_ERROR_REQUEST_REDACTORS[error] = (
             request_credential_redactor(response) if request_redactor is None else request_redactor
         )
@@ -1506,6 +1526,16 @@ def credential_safe_post_completion_failure(
     )
 
 
+def safe_overflow_transport_fields(
+    exc: ModelContextOverflowError, credential_values: Sequence[str]
+) -> dict[str, str]:
+    redactor = _public_error_redactor(credential_values, failure=exc)
+    labels = transport_fields(
+        exc._api_transport_origin, exc._api_request_mode, credential_values=tuple(credential_values)
+    )
+    return {key: value for key, value in labels.items() if redactor.redact_text(value) == value}
+
+
 def credential_safe_provider_exception(
     exc: Exception,
     *,
@@ -1561,7 +1591,9 @@ def credential_safe_provider_exception(
         "response_body": None,
     }
     if isinstance(exc, ModelContextOverflowError):
-        return ModelContextOverflowError(message, **common)
+        return ModelContextOverflowError(message, **common)._with_transport_fields(
+            safe_overflow_transport_fields(exc, credential_values)
+        )
     if type(exc) is ModelStreamDeadlineError:
         return ModelStreamDeadlineError(
             provider=provider_name,

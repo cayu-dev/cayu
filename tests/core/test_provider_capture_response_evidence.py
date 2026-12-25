@@ -13,6 +13,7 @@ from cayu.providers import (
     OpenAIAPIError,
     capture_provider_errors,
 )
+from cayu.providers._api_error_diagnostics import api_error_diagnostic_fields
 from cayu.providers._sse import SseEventLimitError, SseEventTimeoutError
 from cayu.providers.deadlines import (
     ProviderDeadlineKind,
@@ -111,6 +112,10 @@ def test_transport_failure_retains_only_received_response_metadata(kind, after_h
             if after_headers:
                 assert body.closed
             failure = caught.value
+            if kind in {"timeout", "limit"}:
+                assert api_error_diagnostic_fields(failure) == {
+                    "provider_api_request_mode": "streaming"
+                }
             return (
                 type(failure),
                 getattr(failure, "status_code", None),

@@ -1680,7 +1680,7 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
                         response_body=None,
                     ),
                     safe.rejection_diagnostic,
-                )
+                )._with_transport_fields(safe.error_payload_fields())
         except OpenAIProtocolError as exc:
             credential_values = credential_sanitization_values(
                 self.api_key,
@@ -2250,6 +2250,7 @@ def openai_response_events(
     if error is not None:
         failure = _openai_error_value_exception(
             error,
+            classification_origin=None,
             safe_message=f"OpenAI response error: {OMITTED_PROVIDER_ERROR_BODY}",
             request_id=optional_error_string(response.get("request_id")),
         )
@@ -5841,6 +5842,7 @@ def _openai_error_value_exception(
     *,
     safe_message: str,
     request_id: str | None,
+    classification_origin: str | None = "stream",
     retry_after_s: float | None = None,
     transport_status_code: int | None = None,
     status_conflict: bool = False,
@@ -5875,7 +5877,7 @@ def _openai_error_value_exception(
         retryable = False
     failure = OpenAIAPIError(
         safe_message,
-        classification_origin="stream",
+        classification_origin=classification_origin,
         classification_reason=_openai_classification_reason(
             transport_status_code, error_type, error_code, status_conflict=status_conflict
         ),

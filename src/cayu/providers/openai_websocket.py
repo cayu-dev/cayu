@@ -373,6 +373,12 @@ def _is_missing_previous_response(event: Mapping[str, Any]) -> bool:
     )
 
 
+def _websocket_error(message: str, *, error_type: str, retryable: bool) -> OpenAIAPIError:
+    error = OpenAIAPIError(message, error_type=error_type, retryable=retryable)
+    error._api_request_mode = "streaming"
+    return error
+
+
 def _handshake_status_error(
     exc: InvalidStatus, *, url: str, headers: Mapping[str, str]
 ) -> Exception:
@@ -400,6 +406,7 @@ def _handshake_status_error(
     return _response_api_error(
         response,
         message,
+        streaming=True,
         api_error=OpenAIAPIError,
         api_error_from_response=_openai_api_error_from_response,
     )
@@ -601,7 +608,7 @@ class WebSocketOpenAITransport:
             sent = exc.sent
             if exc.rcvd is None and sent is not None and sent.code == _MESSAGE_TOO_BIG_CLOSE_CODE:
                 _record_transport_error("SseEventLimitError", headers=headers)
-                raise OpenAIAPIError(
+                raise _websocket_error(
                     "OpenAI WebSocket message exceeded the "
                     f"{DEFAULT_SSE_MAX_EVENT_BYTES}-byte limit.",
                     error_type="SseEventLimitError",
@@ -610,7 +617,7 @@ class WebSocketOpenAITransport:
             _record_transport_error("RemoteProtocolError", headers=headers)
             # As over HTTP: a connection lost before the response started can be
             # retried; one lost after output arrived is not retried blindly.
-            raise OpenAIAPIError(
+            raise _websocket_error(
                 f"OpenAI API WebSocket connection closed for {url}.",
                 error_type="RemoteProtocolError",
                 retryable=not received,
@@ -619,21 +626,21 @@ class WebSocketOpenAITransport:
             raise _handshake_status_error(exc, url=url, headers=websocket_headers) from None
         except InvalidHandshake:
             _record_transport_error("ProtocolError", headers=headers)
-            raise OpenAIAPIError(
+            raise _websocket_error(
                 f"OpenAI API WebSocket handshake failed for {url}.",
                 error_type="ProtocolError",
                 retryable=False,
             ) from None
         except TimeoutError:
             _record_transport_error("ConnectTimeout", headers=headers)
-            raise OpenAIAPIError(
+            raise _websocket_error(
                 f"OpenAI API WebSocket connection timed out for {url}.",
                 error_type="ConnectTimeout",
                 retryable=True,
             ) from None
         except OSError:
             _record_transport_error("ConnectError", headers=headers)
-            raise OpenAIAPIError(
+            raise _websocket_error(
                 f"OpenAI API WebSocket connection failed for {url}.",
                 error_type="ConnectError",
                 retryable=True,

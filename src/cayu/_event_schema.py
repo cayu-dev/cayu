@@ -1589,6 +1589,7 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         "provider_refusal_code",
         "provider_api_classification_reason",
         "provider_api_classification_origin",
+        "provider_api_request_mode",
         "provider_protocol_reason",
         "provider_protocol_stage",
         "provider_protocol_field",
