@@ -3,7 +3,7 @@
 from contextlib import asynccontextmanager
 from hashlib import sha256
 
-from cayu.collaboration._clarification_export import acquire_clarification_source
+from cayu.collaboration._clarification_export import acquire_exported_text
 from cayu.collaboration._contracts import CollaborationConflict, OperationRef
 from cayu.collaboration._mandate_validation import (
     MandateInput,
@@ -133,7 +133,7 @@ async def publish_producer_outcome(
                 raise CollaborationAccessDenied("Producer publication resolver conflicts.")
             # This existing source-owner guard is also used by clarification,
             # but no question, service or caller-produced receipt is invented.
-            async with acquire_clarification_source(
+            async with acquire_exported_text(
                 exports,
                 exported.request,
                 context=context,

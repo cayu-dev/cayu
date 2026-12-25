@@ -222,6 +222,7 @@ def closure_size_statement(
                 "events" if postgres else "events_json",
             ),
         ),
+        ("cayu_external_contents", "session_id", ("owner_kind", "owner_key", "body")),
     )
     selects = []
     for index, (table, identity, columns) in enumerate(sources):

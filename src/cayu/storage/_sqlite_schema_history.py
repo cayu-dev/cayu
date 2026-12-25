@@ -34,6 +34,10 @@ from cayu.storage._event_chain_schema import (
     SQLITE_EVENT_CHAIN_ADDED_COLUMNS,
     SQLITE_EVENT_CHAIN_DDL,
 )
+from cayu.storage._external_content_schema import (
+    EXTERNAL_CONTENT_REVISION,
+    SQLITE_EXTERNAL_CONTENT_DDL,
+)
 from cayu.storage._external_wait_schema import SQLITE_EXTERNAL_WAIT_DDL
 from cayu.storage._knowledge_lookup_schema import (
     KNOWLEDGE_LOOKUP_TOTALS_REVISION,
@@ -917,6 +921,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     # What a running task is on; its column is added by _MIGRATION_ADD_COLUMNS.
     TASK_PROGRESS_NOTE_REVISION: "",
     TASK_FIRST_START_REVISION: "",
+    # Text too large for the record that names it.
+    EXTERNAL_CONTENT_REVISION: SQLITE_EXTERNAL_CONTENT_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL

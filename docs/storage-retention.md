@@ -132,6 +132,7 @@ Transcript retention by message count remains the separate
 | `cayu_events` | Every event of every session. A tool's terminal event carries its result body. | `compact` removes text and thinking deltas and replaces large tool-result bodies (see above); `delete`. |
 | `cayu_transcript_messages` | The messages the model sees. A tool result stored once in its event is a reference here. | `compact` at the `transcript` level replaces large tool-result bodies; `delete`. |
 | `cayu_session_operations` | Exactly-once records, described below. | `delete` only. |
+| `cayu_external_contents` | Text too long for the record it belongs to: exported answers, and peer text that waits for delivery. | `delete`; peer text also goes when it is delivered or excluded. |
 | `cayu_checkpoints` | One row per session: the latest runtime checkpoint. | `delete`. |
 | `cayu_sessions`, `cayu_session_labels` | The session record, metadata and labels. | `delete`. |
 
@@ -418,7 +419,8 @@ storage revision 118, an additive migration. Dry runs work on older databases;
 an apply asks you to run `cayu storage migrate` first.
 
 Counts and bytes are logical stored sizes (the JSON text or content Cayu
-stored), not file sizes.
+stored), not file sizes. A deleted session's bytes include the text stored beside its
+records in `cayu_external_contents`, and `max_bytes` counts them too.
 
 ## Reclaiming disk space
 

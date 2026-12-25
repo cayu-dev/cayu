@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from cayu._validation import require_durable_clean_nonblank
@@ -15,9 +16,11 @@ from cayu.collaboration.peer_content import (
     PeerContentExposureReceipt,
     PeerContentExposureRequest,
     PeerContentReceipt,
+    PeerContentReference,
     PeerContentUnavailable,
 )
 from cayu.runtime.application_lifecycle import _tracked_entrance
+from cayu.sessions._external_content import ExternalContentUnavailable
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -30,15 +33,19 @@ class PeerContentEntrances:
         request: PeerContentAppendRequest,
         *,
         context: CollaborationAccessContext,
+        text: str | None = None,
     ) -> PeerContentReceipt:
         """Append one authenticated peer occurrence to a participant session.
+
+        ``text`` is the exact text that a ``PeerContentReference`` payload names. It is
+        kept while the append is pending, so a retry or replay can leave it out.
 
         The application facade intentionally remains thin: durable append-key
         replay/conflict and target-incarnation fencing belong to SessionStore.
         A collaboration access context is mandatory so ordinary unauthenticated
         callers cannot turn a matching payload into peer authority.
         """
-        return await self._append_peer_content(request, context=context)
+        return await self._append_peer_content(request, context=context, text=text)
 
     async def _append_peer_content(
         self: CayuApp,
@@ -46,6 +53,7 @@ class PeerContentEntrances:
         *,
         context: CollaborationAccessContext,
         pending_transcript_cursor: int | None = None,
+        text: str | None = None,
     ) -> PeerContentReceipt:
         if type(request) is not PeerContentAppendRequest:
             raise TypeError("Peer content append requires a PeerContentAppendRequest.")
@@ -97,8 +105,26 @@ class PeerContentEntrances:
                     )
             if self.session_store.peer_content_version != 1:
                 raise RuntimeError("The configured SessionStore cannot append peer content safely.")
+            payload = request.occurrence.payload
+            if isinstance(payload, PeerContentReference):
+                if self.session_store.external_content_version != 1:
+                    raise PeerContentUnavailable("The SessionStore cannot store long peer text.")
+                if text is None:
+                    # Kept text is read only now, under the authority to append it. Without
+                    # it the store can still replay or exclude, but not deliver.
+                    try:
+                        body = await self.session_store.load_external_content(
+                            "peer_content", request.operation_key, payload.content
+                        )
+                        text = json.loads(payload.content.require(body))["text"]
+                    except ExternalContentUnavailable:
+                        text = None
+            if text is not None:
+                text = request.occurrence.require_text(text)
             return await self._session_engine.append_peer_content(
-                request, pending_transcript_cursor=pending_transcript_cursor
+                request,
+                pending_transcript_cursor=pending_transcript_cursor,
+                text=text if isinstance(payload, PeerContentReference) else None,
             )
 
     @_tracked_entrance

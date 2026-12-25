@@ -10,6 +10,8 @@ from pydantic import Field, StrictInt, StrictStr, model_validator
 
 from cayu._validation import MAX_PORTABLE_JSON_INTEGER
 from cayu.collaboration._contracts import (
+    MAX_ENVELOPE_BYTES,
+    MAX_EXCHANGED_TEXT_BYTES,
     ContractValue,
     Generation,
     Identifier,
@@ -95,8 +97,13 @@ class ContentReleaseReceipt(ContractValue):
 
 
 class ReleasedContent(ContractValue):
+    """Exact approved text, handed to the export owner and never stored in this form."""
+
+    max_input_bytes = MAX_ENVELOPE_BYTES + 6 * MAX_EXCHANGED_TEXT_BYTES
+
     receipt: ContentReleaseReceipt
-    text: Annotated[StrictStr, Field(max_length=8192)]
+    # The export owner refuses longer text by name, like any other output.
+    text: StrictStr
 
 
 class ContentReleaseReader(ABC):

@@ -36,6 +36,7 @@ SESSION_CLOSURE_NATIVE_CLASSES = (
     "recall_receipts",
     "context_exposures",
     "recall_item_exposures",
+    "external_contents",
 )
 
 

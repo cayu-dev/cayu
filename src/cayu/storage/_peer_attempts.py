@@ -4,7 +4,35 @@ from cayu.collaboration.peer_content import (
     PeerContentAppendRequest,
     PeerContentConflict,
     PeerContentReceipt,
+    PeerContentReference,
+    peer_text_body,
 )
+from cayu.sessions._external_content import ExternalContent
+
+
+def stores_text(request: PeerContentAppendRequest) -> bool:
+    return isinstance(request.occurrence.payload, PeerContentReference)
+
+
+def pending_text(
+    request: PeerContentAppendRequest, receipt: PeerContentReceipt, text: str | None
+) -> tuple[ExternalContent, ...]:
+    """The text to keep with this outcome: only undelivered text that is not inline.
+
+    Until delivery it belongs to the sender's session, which every pending append has
+    and which the text comes from, so deleting that session erases it. Once appended,
+    the text is in the target's own queue and transcript; an excluded append keeps none.
+    """
+    if not stores_text(request) or receipt.status != "pending":
+        return ()
+    return (
+        ExternalContent(
+            owner_kind="peer_content",
+            owner_key=request.operation_key,
+            session_id=request.occurrence.sender_session_id,
+            body=peer_text_body(request.occurrence.require_text(text)),
+        ),
+    )
 
 
 def parked_delivery_key(checkpoint, *, session_id: str, instance_id: str):

@@ -12,21 +12,22 @@ from tests.core.test_participant_identity import app as make_app
 from tests.core.test_prepared_admission_public import native_stores as native_stores
 
 from cayu.collaboration import ProducerDeliveryRecovery
+from cayu.collaboration._contracts import MAX_EXCHANGED_TEXT_BYTES
 from cayu.collaboration._producer_export_cleanup import ProducerExportCleanupStatus
+from cayu.collaboration._session_export_output import MAX_ENCODED_OUTPUT_BYTES
 from cayu.collaboration._session_export_store import digest
 from cayu.collaboration.access import CollaborationAccessDenied
 from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.events import EventType
 from cayu.sessions.event_queries import EventQuery
 
-# Small enough as an answer, but its export record escapes every quote repeatedly.
-QUOTED_ANSWER = ('"a": "bcd", ' * 417)[:5000]
+# The record repeats the authorization, so a long one leaves no room for the settlement
+# even when the answer itself is stored beside the record. The first is refused by the
+# settlement check; the second is so long that the bounded encoder refuses it earlier.
+EXTRA_RESOURCES = {"record_overflow": 8, "encoder_overflow": 16}
 
 
-EXPORT_OVERFLOWS = ("record_overflow", "encoder_overflow")
-
-
-def lengthen_authorization(resolver, count=16):
+def lengthen_authorization(resolver, count):
     resolution = resolver.recipient.resolution
 
     def lengthen(entry):
@@ -90,12 +91,13 @@ async def process_readback(backend, address, command, *, failure_resolution=None
 
 
 @pytest.mark.anyio
-# One rejection each from the projection, the source and the finished export record;
+# Two rejections of what storing the output would take, by the settlement check and by
+# the bounded encoder, one of the session's capacity and one of the output itself;
 # test_export_rejection_trigger_retains_exact_reason below classifies every
-# projection and source trigger without a producer lifecycle.
+# rejection trigger without a producer lifecycle.
 @pytest.mark.parametrize(
     "rejection",
-    ["validator_rejected", "source_private_overflow", "record_overflow", "encoder_overflow"],
+    ["validator_rejected", "retained_capacity", "record_overflow", "encoder_overflow"],
 )
 async def test_output_validation_failure_elects_failed_and_cleans_up(
     native_stores, monkeypatch, rejection
@@ -103,23 +105,24 @@ async def test_output_validation_failure_elects_failed_and_cleans_up(
     values, context = await completed_export_scenario(
         native_stores,
         monkeypatch,
-        private_text="private-canary" * 6000 if rejection == "source_private_overflow" else None,
+        visible_text="retained answer" if rejection == "validator_rejected" else "x" * 20_000,
         output_bytes=65536,
-        visible_text=(QUOTED_ANSWER if rejection in EXPORT_OVERFLOWS else "retained answer"),
     )
     app, resolver, _, provider, _, _, command, _ = values
-    if rejection == "encoder_overflow":
-        # The settlement repeats the authorization. A long one passes the record
-        # limit so far that the bounded encoder refuses the settlement itself.
-        lengthen_authorization(resolver)
+    if rejection in EXTRA_RESOURCES:
+        lengthen_authorization(resolver, EXTRA_RESOURCES[rejection])
     destination = command.destinations[0]
     projector = app._session_export_coordinator.projectors[destination.projector]
     if rejection == "validator_rejected":
         monkeypatch.setattr(projector, "validate", lambda *args: False)
+    if rejection == "retained_capacity":
+        exports = app._session_export_coordinator
+        limits = exports.limits.model_copy(update={"max_retained_bytes": 70_000})
+        monkeypatch.setattr(exports, "limits", limits)
     with pytest.raises(CollaborationUnavailable) as raised:
         await app.export_producer_output(command, destination.operation, context=context)
     reason = {
-        "source_private_overflow": "source_too_large",
+        "retained_capacity": "retained_capacity",
         "record_overflow": "record_too_large",
         "encoder_overflow": "record_too_large",
     }.get(rejection)
@@ -193,10 +196,9 @@ def test_record_past_the_encoder_limit_names_the_record_limit(text):
     [
         ("validator_rejected", "validator_rejected"),
         ("projection_too_large", "projection_too_large"),
-        ("projection_wrapped_envelope_overflow", "projection_too_large"),
         ("projection_envelope_overflow", "projection_too_large"),
         ("source_visible_overflow", "source_too_large"),
-        ("source_private_overflow", "source_too_large"),
+        ("record_overflow", "record_too_large"),
     ],
 )
 async def test_export_rejection_trigger_retains_exact_reason(monkeypatch, rejection, reason):
@@ -210,9 +212,9 @@ async def test_export_rejection_trigger_retains_exact_reason(monkeypatch, reject
     from cayu.sessions.memory import InMemorySessionStore
 
     size = {
-        "projection_too_large": 8192,
-        "projection_wrapped_envelope_overflow": 65520,
-        "projection_envelope_overflow": 65536,
+        "projection_too_large": MAX_EXCHANGED_TEXT_BYTES + 1,
+        "projection_envelope_overflow": MAX_ENCODED_OUTPUT_BYTES,
+        "record_overflow": 9_000,
     }.get(rejection)
 
     class RejectingProjector(Projector):
@@ -221,6 +223,8 @@ async def test_export_rejection_trigger_retains_exact_reason(monkeypatch, reject
             return output if size is None else {"text": "x" * size}
 
         def validate(self, source, output, audience):
+            if rejection == "record_overflow":
+                return True
             return rejection != "validator_rejected" and super().validate(source, output, audience)
 
     store = InMemorySessionStore(public_authority_alias_codec=_codec())
@@ -236,10 +240,13 @@ async def test_export_rejection_trigger_retains_exact_reason(monkeypatch, reject
     async with harness(("memory", lambda store_type=None: store)) as case:
         export_app, _, _, _ = case.app(projectors=(projector,))
         await case.create(store)
-        visible = "x" * (40 * 1024) if rejection == "source_visible_overflow" else "answer"
-        content = [TextPart(text=visible)]
-        if rejection == "source_private_overflow":
-            content.append(ThinkingPart(text="private-canary" * 6000))
+        overflow = rejection == "source_visible_overflow"
+        visible = "x" * (MAX_EXCHANGED_TEXT_BYTES + 1) if overflow else "answer"
+        # Private parts are never selected, so they count against no export limit.
+        content = [TextPart(text=visible), ThinkingPart(text="private-canary" * 10_000)]
+        if rejection == "record_overflow":
+            # A store that keeps no text beside its records has only the record itself.
+            monkeypatch.setattr(InMemorySessionStore, "external_content_version", None)
         await store.append_transcript_messages(
             case.session_id, [Message(role="assistant", content=tuple(content))]
         )
@@ -275,7 +282,7 @@ async def test_unprepared_delivery_is_excluded_without_disclosure(
 
         from cayu.collaboration import _producer_delivery as delivery_module
 
-        acquire = delivery_module.acquire_clarification_source
+        acquire = delivery_module.acquire_exported_text
 
         @asynccontextmanager
         async def paused_source(*args, **kwargs):
@@ -284,7 +291,7 @@ async def test_unprepared_delivery_is_excluded_without_disclosure(
                 await release.wait()
                 yield source
 
-        monkeypatch.setattr(delivery_module, "acquire_clarification_source", paused_source)
+        monkeypatch.setattr(delivery_module, "acquire_exported_text", paused_source)
         task = asyncio.create_task(
             original.deliver_producer_output(
                 command, destination.operation, context=context, prepare_only=True

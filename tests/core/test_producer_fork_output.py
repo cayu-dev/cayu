@@ -12,6 +12,7 @@ from tests.core.test_prepared_admission_public import native_stores as native_st
 from tests.core.test_producer_budget_refusal import authorize_execution
 
 from cayu.collaboration import ProducerOutputProposal, ProducerOutputRegistration
+from cayu.collaboration._contracts import MAX_EXCHANGED_TEXT_BYTES
 from cayu.collaboration._host_producer_recovery import recover_planned_execution
 from cayu.collaboration._session_export_store import source_digest
 from cayu.collaboration.access import CollaborationAccessDenied
@@ -113,14 +114,19 @@ async def test_fork_answer_names_only_the_forks_own_row(native_stores, monkeypat
         assert recovered.request.session_id == session.id
 
 
-async def test_fork_answer_is_delivered_to_the_requesting_session(native_stores, monkeypatch):
+@pytest.mark.parametrize(
+    "answer", [OWN_ANSWER, "x" * MAX_EXCHANGED_TEXT_BYTES], ids=["short", "long"]
+)
+async def test_fork_answer_is_delivered_to_the_requesting_session(
+    native_stores, monkeypatch, answer
+):
     from tests.core import test_producer_public_flow as public_flow
 
     monkeypatch.setattr(
         public_flow, "completed_export_scenario", partial(completed_export_scenario, fork=True)
     )
     await public_flow.test_public_producer_output_reaches_recipient_provider_without_private_parts(
-        native_stores, monkeypatch, False
+        native_stores, monkeypatch, False, answer
     )
 
 

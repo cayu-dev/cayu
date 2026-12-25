@@ -14,6 +14,16 @@ from cayu.vaults.redaction import SecretRedactor
 pytestmark = pytest.mark.anyio
 
 
+@pytest.fixture(autouse=True)
+def no_destination_to_close(monkeypatch):
+    """Only the readback decides here; closing a refused destination has its own tests."""
+
+    async def missing(*args, **kwargs):
+        return ExactNotFound()
+
+    monkeypatch.setattr(reconciliation, "lookup_producer_registration", missing)
+
+
 @pytest.mark.parametrize(
     "action,values,updates,settled",
     [
@@ -22,6 +32,10 @@ pytestmark = pytest.mark.anyio
         ("export", {"export": "prepared"}, {}, False),
         ("export", {"export": "published"}, {}, True),
         ("export", {"export": "rejected"}, {}, True),
+        ("export", {"export": "prepared", "delivery": "excluded"}, {}, False),
+        ("export", {"export": "prepared", "cleanup": "excluded"}, {}, True),
+        ("export", {"export": "prepared", "cleanup": "retired"}, {}, True),
+        ("export", {"export": "prepared"}, {"cleanup_ack": operation("ack")}, True),
         ("publish_answer", {"request_state": "answered"}, {}, True),
         (
             "publish_answer",
@@ -89,4 +103,9 @@ async def test_missing_or_ambiguous_readback_never_releases_a_turn(monkeypatch, 
         return outcome
 
     monkeypatch.setattr(reconciliation, "inspect_producer_output", inspect)
-    assert await reconciliation.reconcile_maintenance(object(), intent, context=object()) is None
+    assert (
+        await reconciliation.reconcile_maintenance(
+            SimpleNamespace(_secret_redactor=SecretRedactor()), intent, context=object()
+        )
+        is None
+    )

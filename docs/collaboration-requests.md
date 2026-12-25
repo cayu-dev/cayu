@@ -906,9 +906,10 @@ These states are distinct:
   delivered.
 - `export_producer_output()` authorizes one registered destination's projection.
   Private reasoning and provider state are not answer content.
-  A deterministic validator rejection, oversized source envelope, oversized
-  serialized projection, or oversized export record retains bounded native
-  contract-failure evidence. Publishing without a destination then
+  An answer can be up to 128 KiB of UTF-8 text, within the registered `output_bytes`.
+  A deterministic validator rejection, or a refusal because the source, the projection,
+  its record or the session's retained bytes exceed their limit, retains bounded native
+  contract-failure evidence with its reason. Publishing without a destination then
   elects `failed` from that exact evidence, without rerunning production or the
   projector. Authorization denial and transient export failures do not qualify.
   Authorized export-receipt lookup reports unavailable for retained rejection;

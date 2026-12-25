@@ -21,6 +21,7 @@ from tests.core.test_native_peer_content_ownership import _exercise
 from tests.core.test_native_peer_content_ownership import _request as _peer_request
 
 from cayu.sessions import _memory_peer_content as peer
+from cayu.sessions._external_content import MemoryExternalContents
 
 OPERATIONS = (
     "append_peer_content",
@@ -56,6 +57,7 @@ class _PeerComposition:
         self.state = peer.MemoryPeerContentState(
             append_events=q.append_events,
             checkpoints=q.checkpoints,
+            external_contents=MemoryExternalContents(),
             ownership_clock=q.ownership_clock,
             participant_session_bindings=_bindings(source, target),
             peer_content_attempts={},
@@ -83,7 +85,13 @@ class _PeerComposition:
             yield self.state
 
     def snapshot(self):
-        return deepcopy(tuple(value for value in self.state if not callable(value)))
+        return deepcopy(
+            tuple(
+                vars(value) if isinstance(value, MemoryExternalContents) else value
+                for value in self.state
+                if not callable(value)
+            )
+        )
 
 
 def test_memory_peer_imports_without_stores():

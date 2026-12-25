@@ -836,16 +836,18 @@ async def test_public_host_example_delivers_and_continues_once(
         deferred_continuations.append(continuation.ticket_key)
         return outcome
 
-    async def append_after_raw_attempt(app, request, *, context):
+    async def append_after_raw_attempt(app, request, *, context, **kwargs):
         # Identical public data and genuine disclosure permission do not carry
         # the private producer-owner provenance. Run the real public entrance
         # in an empty context, as an independent caller would.
-        raw = asyncio.create_task(append(app, request, context=context), context=Context())
+        raw = asyncio.create_task(
+            append(app, request, context=context, **kwargs), context=Context()
+        )
         with pytest.raises(PeerContentUnavailable):
             await raw
         assert await app.session_store.read_peer_content_attempt(request) is None
         raw_rejections.append(request.operation_key)
-        return await append(app, request, context=context)
+        return await append(app, request, context=context, **kwargs)
 
     monkeypatch.setattr(CayuApp, "append_peer_content", append_after_raw_attempt)
     monkeypatch.setattr(

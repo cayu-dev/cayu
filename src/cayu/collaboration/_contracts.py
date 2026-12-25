@@ -33,6 +33,10 @@ from cayu.collaboration._validation_snapshot import (
 )
 
 MAX_ENVELOPE_BYTES = 64 * 1024
+#: The most text one participant hands another, in UTF-8 bytes: an exported answer, the
+#: source text selected for it, reviewed text and peer text. Text that doesn't fit a
+#: contract's envelope is stored beside the contract, which names it by digest.
+MAX_EXCHANGED_TEXT_BYTES = 128 * 1024
 MAX_NODES = 8192
 MAX_DEPTH = 64
 MAX_ENTRIES = 64
@@ -89,7 +93,7 @@ _CANONICAL_ENCODER = json.JSONEncoder(
 )
 
 
-def _proven_canonical_bytes(plain: Any, strings: list[str]) -> bytes | None:
+def _proven_canonical_bytes(plain: Any, strings: list[str], max_bytes: int) -> bytes | None:
     """Encode a detached tree in C when that proves what the bounded walk checks.
 
     The walk counts exactly the bytes of the compact encoding, so its length
@@ -97,22 +101,23 @@ def _proven_canonical_bytes(plain: Any, strings: list[str]) -> bytes | None:
     NUL as its escape and a surrogate as an encoding failure. Text length is
     bounded before anything is encoded. None means "not proven", never "invalid".
     """
-    if sum(map(len, strings)) > MAX_ENVELOPE_BYTES:
+    if sum(map(len, strings)) > max_bytes:
         return None
     try:
         encoded = _CANONICAL_ENCODER.encode(plain).encode("utf-8")
     except UnicodeEncodeError:
         return None
-    if len(encoded) > MAX_ENVELOPE_BYTES or b"\\u0000" in encoded:
+    if len(encoded) > max_bytes or b"\\u0000" in encoded:
         return None
     return encoded
 
 
-def admit_input(value: object) -> AdmittedInput:
+def admit_input(value: object, *, max_bytes: int = MAX_ENVELOPE_BYTES) -> AdmittedInput:
     """Detach only known model fields and primitive containers, without serializers.
 
     This adapter bounds model traversal before text, numbers and aggregate bytes
-    are validated. It never invokes repr or model_dump on input.
+    are validated. It never invokes repr or model_dump on input. Only text that is
+    stored beside its contract may have a larger ``max_bytes`` than the envelope.
     """
     remaining = MAX_NODES
     containers: list[Any] = []
@@ -180,13 +185,13 @@ def admit_input(value: object) -> AdmittedInput:
         # The visitor refers to itself, which would keep this input alive until
         # a full garbage collection.
         visit = cast("Any", None)
-    canonical = None if needs_walk else _proven_canonical_bytes(plain, strings)
+    canonical = None if needs_walk else _proven_canonical_bytes(plain, strings, max_bytes)
     if canonical is None:
         # The walk owns every refusal, with its code and path.
         inspect_bounded_durable_json(
             plain,
             "contract",
-            max_bytes=MAX_ENVELOPE_BYTES,
+            max_bytes=max_bytes,
             max_nodes=MAX_NODES,
             max_nesting=MAX_DEPTH,
             max_object_entries=MAX_ENTRIES,
@@ -317,6 +322,8 @@ class ContractValue(BaseModel):
         validate_default=True,
     )
     unordered_fields: ClassVar[frozenset[str]] = frozenset()
+    #: Raised only by a value that carries text across a call and is never stored whole.
+    max_input_bytes: ClassVar[int] = MAX_ENVELOPE_BYTES
 
     @model_validator(mode="wrap")
     @classmethod
@@ -346,7 +353,9 @@ class ContractValue(BaseModel):
                     except SnapshotChanged:
                         pass
                 if not admitted:
-                    value, containers, _strings, _canonical = admit_input(value)
+                    value, containers, _strings, _canonical = admit_input(
+                        value, max_bytes=cls.max_input_bytes
+                    )
             if type(value) is not dict or not value.keys() <= cls.model_fields.keys():
                 failed = True
             elif snapshots is not None and not sealed:

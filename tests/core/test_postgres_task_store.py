@@ -262,6 +262,7 @@ _TABLES = (
     "cayu_mcp_manifest_baselines",
     "cayu_checkpoints",
     "cayu_session_operations",
+    "cayu_external_contents",
     "cayu_tasks",
     "cayu_participant_session_bindings",
     "cayu_sessions",

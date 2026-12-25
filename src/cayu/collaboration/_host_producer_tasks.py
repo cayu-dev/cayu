@@ -79,7 +79,9 @@ def start_producer_maintenance(
     async def reconcile():
         from cayu.collaboration._host_producer_reconciliation import reconcile_maintenance
 
-        retained = await reconcile_maintenance(app, intent, context=context)
+        retained = await reconcile_maintenance(
+            app, intent, context=context, disclosure_context=disclosure_context
+        )
         return None if retained is None else HostMaintenanceResult(True, retained)
 
     # Reserve the bounded native receipt as well as the retained intent before

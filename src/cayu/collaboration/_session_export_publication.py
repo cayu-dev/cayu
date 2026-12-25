@@ -32,6 +32,7 @@ async def publish_export_mutation(
     source=(),
     additional_records=None,
     expected_old=None,
+    contents=None,
 ):
     """Bind the exact mutation and run its guard at the store's commit time.
 
@@ -41,6 +42,7 @@ async def publish_export_mutation(
     exact before/after values.
     """
     records = {key: record, **(additional_records or {})}
+    contents = dict(contents or {})
     mutation = ExportMutation(
         session.id,
         session.instance_id,
@@ -50,6 +52,7 @@ async def publish_export_mutation(
         tuple(r.index for r in source),
         source_digest(source) if source else None,
         tuple(encoded(e.model_dump(mode="json")) for e in events),
+        tuple(contents.items()),
     )
 
     def transform(current, checkpoint, old, now):
@@ -58,7 +61,9 @@ async def publish_export_mutation(
         commit_guard(now)
         updated = {} if checkpoint is None else dict(checkpoint)
         updated[ROOT_KEY] = after.model_dump(mode="json")
-        return SessionOperationPublication(checkpoint=updated, operation_records=records)
+        return SessionOperationPublication(
+            checkpoint=updated, operation_records=records, operation_contents=contents
+        )
 
     with mutation_scope(mutation):
         await store.publish_session_operation_guarded_with_store_time(

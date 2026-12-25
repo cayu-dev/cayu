@@ -686,6 +686,7 @@
           "PeerContentOccurrence",
           "PeerContentPayload",
           "PeerContentReceipt",
+          "PeerContentReference",
           "PeerContentUnavailable",
           "PeerDeliveryAttemptKey",
           "PeerModelAttemptOrigin",

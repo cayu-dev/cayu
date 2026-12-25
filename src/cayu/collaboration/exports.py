@@ -57,6 +57,7 @@ if TYPE_CHECKING:
         PeerContentOccurrence,
         PeerContentPayload,
         PeerContentReceipt,
+        PeerContentReference,
         PeerModelAttemptOrigin,
     )
     from cayu.sessions.records import TranscriptRecord
@@ -441,7 +442,7 @@ class SessionExportPolicy(ABC):
         model: Identifier,
         model_attempt_id: Identifier,
         capability_version: Generation,
-    ) -> AbstractAsyncContextManager[PeerContentPayload]:
+    ) -> AbstractAsyncContextManager[PeerContentPayload | PeerContentReference]:
         """Authorize one trusted model-attempt peer disclosure.
 
         The default is deliberately fail-closed. A production policy may

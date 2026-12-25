@@ -75,6 +75,7 @@ _POSTGRES_TABLES = (
     "cayu_mcp_manifest_baselines",
     "cayu_checkpoints",
     "cayu_session_operations",
+    "cayu_external_contents",
     "cayu_task_terminalization_receipts",
     "cayu_completion_decision_application_receipts",
     "cayu_completion_decisions",

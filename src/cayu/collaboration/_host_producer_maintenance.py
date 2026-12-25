@@ -227,7 +227,9 @@ async def service_producer_maintenance(
         from cayu.collaboration._host_producer_reconciliation import reconcile_maintenance
 
         try:
-            retained = await reconcile_maintenance(app, intent, context=context)
+            retained = await reconcile_maintenance(
+                app, intent, context=context, disclosure_context=disclosure_context
+            )
         except Exception as recovery:
             raise ExceptionGroup(
                 "Producer maintenance and exact readback failed", [primary, recovery]

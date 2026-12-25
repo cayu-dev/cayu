@@ -220,6 +220,27 @@ async def prepare_export(
     return record
 
 
+async def export_interest_ended(store, tx, initialized, command, destination, *, redactor):
+    """Whether no first export or delivery to this destination can start any more.
+
+    An exclusion, a closed request and a passed deadline are all final. The first write of
+    an export intent, of a native admission and of a delivery each check them again.
+    """
+    from cayu.collaboration._producer_destination_exclusion import read_destination_exclusion
+
+    if await read_destination_exclusion(tx, command, destination, redactor=redactor) is not None:
+        return True
+    request = command.admission.expected
+    snapshot = await retained_request(
+        store, tx, initialized, request.intent.request, request.initiator, redactor
+    )
+    if snapshot is None:
+        raise CollaborationUnavailable("Producer export request is unavailable.")
+    return snapshot.state not in {"open", "answered"} or await tx.now_ms() >= min(
+        command.limits.deadline_at_ms, destination.attempt.deadline_at_ms
+    )
+
+
 async def require_export_interest(
     store, tx, initialized, command, destination, expected, *, redactor
 ):
@@ -232,17 +253,43 @@ async def require_export_interest(
     if registration is None or retained is None or retained.operation not in registration.exports:
         raise CollaborationUnavailable("Producer export responsibility is unavailable.")
     require_exact_contract(retained.request, expected.request, redactor=redactor)
+    if await export_interest_ended(store, tx, initialized, command, destination, redactor=redactor):
+        raise CollaborationConflict("Producer export has no current request interest.")
+
+
+async def exportable_siblings(store, tx, initialized, command, destination, *, redactor):
+    """The other destinations that can still make their first native export.
+
+    Only these still need the reservation that launch qualified for them. A published or
+    rejected one holds its own. What leaves out any other is final (an exclusion, a passed
+    deadline or a closed request), and ``require_export_interest`` refuses it for the same
+    reasons. Native admission asks that after it reads the export root, and publishing a
+    stored answer changes the root. So an export that is left out here, even one that was
+    already dispatched, is never admitted after the answer that used its room.
+    """
+    from cayu.collaboration._producer_destination_exclusion import read_destination_exclusion
+
     request = command.admission.expected
     snapshot = await retained_request(
         store, tx, initialized, request.intent.request, request.initiator, redactor
     )
+    now = await tx.now_ms()
     if (
         snapshot is None
         or snapshot.state not in {"open", "answered"}
-        or await tx.now_ms()
-        >= min(command.limits.deadline_at_ms, destination.attempt.deadline_at_ms)
+        or now >= command.limits.deadline_at_ms
     ):
-        raise CollaborationConflict("Producer export has no current request interest.")
+        return ()
+    siblings = []
+    for item in command.destinations:
+        if item == destination or now >= item.attempt.deadline_at_ms:
+            continue
+        if await read_destination_exclusion(tx, command, item, redactor=redactor) is not None:
+            continue
+        retained = await read_export(tx, command, item, redactor=redactor)
+        if retained is None or (retained.state == "prepared" and retained.rejection is None):
+            siblings.append(item)
+    return tuple(siblings)
 
 
 async def acknowledge_export(

@@ -23,6 +23,7 @@ async def completed_export_scenario(
     planned=False,
     requested_session_id=None,
     budget_binding_factory=None,
+    environment=None,
     fork=False,
 ):
     values = await output_scenario(
@@ -34,6 +35,7 @@ async def completed_export_scenario(
         planned=planned,
         requested_session_id=requested_session_id,
         budget_binding_factory=budget_binding_factory,
+        environment=environment,
         fork=fork,
     )
     app, resolver, _admission, provider, session, initialized, proposal, execution = values

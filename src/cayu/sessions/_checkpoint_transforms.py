@@ -190,6 +190,7 @@ def _versioned_operation_transform(
                 checkpoint=versioned,
                 operation_records=publication.operation_records,
                 model_completion_stage_release=(publication.model_completion_stage_release),
+                operation_contents=publication.operation_contents,
             )
         except BaseException:
             checkpoint = None

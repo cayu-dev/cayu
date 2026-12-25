@@ -31,11 +31,11 @@ class _SourceTooLarge(SessionExportCapacityExceeded):
 def validation_error(reason):
     if reason == "source_too_large":
         return _SourceTooLarge()
-    if reason == "record_too_large":
+    if reason == "projection_too_large":
+        return _ProjectionTooLarge()
+    if reason in ("record_too_large", "retained_capacity"):
         return SessionExportCapacityExceeded(reason)
-    return (
-        _ProjectionTooLarge() if reason == "projection_too_large" else _ProjectionRejected(reason)
-    )
+    return _ProjectionRejected(reason)
 
 
 async def retain_validation_failure(exports, session, preparation, reason, authorization, source):

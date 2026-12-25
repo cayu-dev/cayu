@@ -231,9 +231,9 @@ from cayu.collaboration.peer_content import (
     PeerAppendKey,
     PeerContentExposureItem,
     PeerContentExposureRequest,
-    PeerContentPayload,
     PeerContentUnavailable,
     PeerModelAttemptOrigin,
+    released_peer_texts,
 )
 from cayu.collaboration.planning import RequestPlanningControl, RequestPlanningRequest
 from cayu.collaboration.prepared_admission import (
@@ -2428,11 +2428,10 @@ class CayuApp(
                             )
                         )
                     raise
-                if (
-                    type(projections) is not tuple
-                    or len(projections) != len(parts)
-                    or any(type(projection) is not PeerContentPayload for projection in projections)
-                ):
+                texts = await released_peer_texts(
+                    self.session_store, session.id, projections, exposure_items, parts
+                )
+                if texts is None:
                     for exposure_request in exposure_requests:
                         await self.session_store.record_peer_content_exposure(
                             exposure_request.model_copy(
@@ -2443,11 +2442,8 @@ class CayuApp(
                             )
                         )
                     raise PeerContentUnavailable()
-                projections = tuple(
-                    PeerContentPayload.model_validate(projection) for projection in projections
-                )
-                for part, projection in zip(parts, projections, strict=True):
-                    projected_part = part.model_copy(update={"text": projection.text})
+                for part, text in zip(parts, texts, strict=True):
+                    projected_part = part.model_copy(update={"text": text})
                     model_request.messages[:] = [
                         message.model_copy(
                             update={

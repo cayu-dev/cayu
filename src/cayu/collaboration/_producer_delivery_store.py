@@ -16,7 +16,11 @@ from cayu.collaboration._producer_store import read_output_registration
 from cayu.collaboration._request_store import operation_key, require_request_event
 from cayu.collaboration._session_export_store import digest
 from cayu.collaboration.participants import CollaborationUnavailable
-from cayu.collaboration.peer_content import PeerContentAppendRequest, PeerContentReceipt
+from cayu.collaboration.peer_content import (
+    PeerContentAppendRequest,
+    PeerContentReceipt,
+    PeerContentReference,
+)
 from cayu.collaboration.requests import ProducerOutcomeCommand, RequestOutcomeReceipt
 
 
@@ -103,7 +107,13 @@ async def read_delivery(tx, command, destination, *, redactor):
         or occurrence.source_export_receipt_id != record.source_receipt.event_id
         or "sha256:" + sha256(contract_bytes(record.source_receipt, redactor=redactor)).hexdigest()
         != exported.receipt_commitment
-        or "sha256:" + digest({"text": occurrence.payload.text}) != exported.output_commitment
+        or "sha256:"
+        + (
+            occurrence.payload.content.sha256
+            if isinstance(occurrence.payload, PeerContentReference)
+            else digest({"text": occurrence.payload.text})
+        )
+        != exported.output_commitment
     ):
         raise CollaborationConflict("Producer delivery identity conflicts.")
     if record.acceptance is not None:
@@ -126,52 +136,12 @@ async def read_delivery(tx, command, destination, *, redactor):
     return record
 
 
-async def prepare_delivery(
-    store,
-    tx,
-    initialized,
-    command,
-    destination,
-    append,
-    source_receipt,
-    *,
-    authority_expires_at_ms,
-    redactor,
-):
-    """Called only under the registered source owner's current disclosure guard."""
-    from cayu.collaboration._producer_destination_exclusion import require_destination_live
-
-    await require_destination_live(tx, command, destination, redactor=redactor)
-    append = prepare_contract(PeerContentAppendRequest, append, redactor=redactor)
-    registration = await read_output_registration(tx, command, redactor=redactor)
-    exported = await read_export(tx, command, destination, redactor=redactor)
-    if registration is None or exported is None or exported.state != "published":
-        raise CollaborationUnavailable("Producer delivery lacks published source responsibility.")
-    existing = await read_delivery(tx, command, destination, redactor=redactor)
-    if existing is not None:
-        require_exact_contract(existing.append, append, redactor=redactor)
-        require_exact_contract(existing.source_receipt, source_receipt, redactor=redactor)
-        return existing
-    if type(authority_expires_at_ms) is not int or await tx.now_ms() >= authority_expires_at_ms:
-        raise CollaborationConflict("Producer delivery disclosure expired.")
-    await require_export_interest(
-        store, tx, initialized, command, destination, exported, redactor=redactor
-    )
-    anchor = await store._anchor(tx, initialized, redactor)
-    operation = delivery_operation(destination, redactor)
-    record = ProducerDeliveryRecord(
-        operation=operation,
-        registration=command.operation,
-        destination=destination.operation,
-        export=exported.operation,
-        outcome=outcome_operation(command, redactor),
-        source_receipt=source_receipt,
-        append=append,
-        sequence=anchor.event_sequence + 1,
-    )
-    # Reserve the complete receiving outcome envelope before queue dispatch,
-    # not merely its byte-accounting charge. This schema-only bound is never
-    # persisted or treated as receiving acceptance.
+def _qualified_delivery(record, redactor):
+    """Reserve the complete receiving outcome envelope before queue dispatch,
+    not merely its byte-accounting charge. This schema-only bound is never
+    persisted or treated as receiving acceptance.
+    """
+    operation, append = record.operation, record.append
     key = append.append_key
     maximum = "\x01" * MAX_ID_BYTES
     prepare_contract(
@@ -196,6 +166,71 @@ async def prepare_delivery(
         ),
         redactor=redactor,
     )
+    return record
+
+
+async def prepare_delivery(
+    store,
+    tx,
+    initialized,
+    command,
+    destination,
+    appends,
+    source_receipt,
+    *,
+    authority_expires_at_ms,
+    redactor,
+):
+    """Called only under the registered source owner's current disclosure guard.
+
+    ``appends`` holds the same delivery in each form it may take, preferred first. The
+    first whose complete outcome fits its record is retained, and stays the choice.
+    """
+    from cayu.collaboration._producer_destination_exclusion import require_destination_live
+
+    await require_destination_live(tx, command, destination, redactor=redactor)
+    appends = tuple(
+        prepare_contract(PeerContentAppendRequest, append, redactor=redactor) for append in appends
+    )
+    registration = await read_output_registration(tx, command, redactor=redactor)
+    exported = await read_export(tx, command, destination, redactor=redactor)
+    if registration is None or exported is None or exported.state != "published":
+        raise CollaborationUnavailable("Producer delivery lacks published source responsibility.")
+    existing = await read_delivery(tx, command, destination, redactor=redactor)
+    if existing is not None:
+        retained = type(existing.append.occurrence.payload)
+        append = next(
+            (item for item in appends if type(item.occurrence.payload) is retained), appends[-1]
+        )
+        require_exact_contract(existing.append, append, redactor=redactor)
+        require_exact_contract(existing.source_receipt, source_receipt, redactor=redactor)
+        return existing
+    if type(authority_expires_at_ms) is not int or await tx.now_ms() >= authority_expires_at_ms:
+        raise CollaborationConflict("Producer delivery disclosure expired.")
+    await require_export_interest(
+        store, tx, initialized, command, destination, exported, redactor=redactor
+    )
+    anchor = await store._anchor(tx, initialized, redactor)
+    operation = delivery_operation(destination, redactor)
+    for index, append in enumerate(appends):
+        try:
+            record = _qualified_delivery(
+                ProducerDeliveryRecord(
+                    operation=operation,
+                    registration=command.operation,
+                    destination=destination.operation,
+                    export=exported.operation,
+                    outcome=outcome_operation(command, redactor),
+                    source_receipt=source_receipt,
+                    append=append,
+                    sequence=anchor.event_sequence + 1,
+                ),
+                redactor,
+            )
+            break
+        except ValueError:
+            if index == len(appends) - 1:
+                raise
     updated = registration.model_copy(
         update={
             "deliveries": tuple(

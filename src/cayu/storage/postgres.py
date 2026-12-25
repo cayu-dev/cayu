@@ -41,6 +41,12 @@ from cayu.sessions._closure_records import (
     ranked_closure_statement,
 )
 from cayu.sessions._event_snapshot import EventSnapshotConsumer
+from cayu.sessions._external_content import (
+    ExternalContentOwnerKind,
+    ExternalContentRef,
+    closure_row,
+    require_content_read,
+)
 from cayu.sessions.event_delivery import (
     PersistedEventSideEffectHealth,
     PersistedEventSideEffectPage,
@@ -65,6 +71,7 @@ from cayu.storage import _artifact_index_store as artifact_index_ops
 from cayu.storage import _creation_fence
 from cayu.storage import _event_chain as event_chain
 from cayu.storage import _event_chain_heads as event_chain_heads
+from cayu.storage import _external_content_sql as external_content_ops
 from cayu.storage import _postgres_alias_checks as alias_checks
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_context_views as context_view_ops
@@ -98,6 +105,7 @@ from cayu.storage._event_chain_heads import (
     EventChainHeadPage,
 )
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
+from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._external_wait_postgres import PostgresExternalWaitMixin
 from cayu.storage._receipt_ledger_rows import join_receipt_ledger
 from cayu.storage._session_execution import PostgresSessionExecutionMixin
@@ -488,6 +496,7 @@ _POSTGRES_SESSION_MIN_REQUIRED_REVISION = max(
     TRACE_EVENTS_REVISION,
     SESSION_SUMMARY_REVISION,
     HOSTED_SEARCH_BILLING_REVISION,
+    EXTERNAL_CONTENT_REVISION,
 )
 
 _SESSION_LABELS_QUERY = locked_reads.SESSION_LABELS_QUERY
@@ -736,6 +745,7 @@ class PostgresSessionStore(
     context_view_selection_fence_version: ClassVar[int | None] = 1
     context_view_version: ClassVar[int | None] = 1
     peer_content_version: ClassVar[int | None] = 1
+    external_content_version: ClassVar[int | None] = 1
     service_durability: RuntimeStoreDurability = RuntimeStoreDurability.DURABLE
     _min_required_revision = _POSTGRES_SESSION_MIN_REQUIRED_REVISION
     _supports_read_only = True
@@ -6539,6 +6549,14 @@ class PostgresSessionStore(
                 "bound_at, use_id",
                 _targeted_tool_use_from_postgres_row,
             ),
+            (
+                "external_contents",
+                "owner_kind, owner_key, body",
+                "cayu_external_contents",
+                "session_id",
+                "owner_kind, owner_key",
+                lambda row: closure_row(*row),
+            ),
         )
         for chunk in chunks:
             sessions = await page_read_ops.load_sessions(cur, chunk)
@@ -8307,6 +8325,13 @@ class PostgresSessionStore(
                 max_bytes=query.max_result_bytes,
             )
 
+    async def load_external_content(
+        self, owner_kind: ExternalContentOwnerKind, owner_key: str, ref: ExternalContentRef
+    ) -> str:
+        require_content_read(owner_kind, owner_key)
+        async with self._ready_connection() as conn, conn.cursor() as cur:
+            return ref.require(await external_content_ops.postgres_get(cur, owner_kind, owner_key))
+
     @runtime_session_query
     async def append_peer_content(
         self,
@@ -8314,12 +8339,14 @@ class PostgresSessionStore(
         *,
         qualify_target: Callable[[Session], None] | None = None,
         pending_transcript_cursor: int | None = None,
+        text: str | None = None,
     ) -> PeerContentReceipt:
         return await peer_content_ops.append_peer_content(
             self._connection,
             request,
             qualify_target=qualify_target,
             pending_transcript_cursor=pending_transcript_cursor,
+            text=text,
             ensure_ready=self._ensure_ready,
             load_for_update=self._load_for_update,
             session_store_now=self._session_store_now,

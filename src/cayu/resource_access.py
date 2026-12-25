@@ -607,9 +607,9 @@ class ScopedCayuAccess:
             lambda: self.__app.snapshot_session_message_source(session_id, context=context)
         )
 
-    async def append_peer_content(self, request, *, context):
+    async def append_peer_content(self, request, *, context, text=None):
         return await self.sessions._query(
-            lambda: self.__app.append_peer_content(request, context=context)
+            lambda: self.__app.append_peer_content(request, context=context, text=text)
         )
 
     async def revalidate_delivery(self, event):

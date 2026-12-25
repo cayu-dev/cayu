@@ -1097,7 +1097,7 @@
     "service_producer_maintenance.<locals>.dispatch"
   ],
   "cayu.collaboration._host_producer_reconciliation:inspect_producer_output": [
-    "reconcile_maintenance"
+    "_read_settled"
   ],
   "cayu.collaboration._host_producer_registration:producer_registration_ready": [
     "attach_host_producer",
@@ -1137,7 +1137,7 @@
   "cayu.collaboration._planning_stages:_write_transition": [
     "retain_preparation_stage"
   ],
-  "cayu.collaboration._producer_delivery:acquire_clarification_source": [
+  "cayu.collaboration._producer_delivery:acquire_exported_text": [
     "deliver_producer_output.<locals>.deliver"
   ],
   "cayu.collaboration._producer_export_absence:publish_export_mutation": [

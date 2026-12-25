@@ -15,6 +15,44 @@ when they exactly match an accepted occurrence. Only authenticated peer delivery
 may insert these parts; durable transcript reconstruction preserves them as
 historical data, not as permission for another caller-authored insertion.
 
+## Long text
+
+Peer text can be up to 128 KiB of UTF-8 (`PEER_CONTENT_MAX_TEXT_BYTES`). A
+`PeerContentPayload` holds the text itself and shares a 64 KiB contract with everything
+around it, so use it for text that fits. For longer text, put a `PeerContentReference`
+in the occurrence and pass the text beside the request:
+
+```python
+payload = PeerContentReference.of(text)
+# ... build the occurrence and PeerContentAppendRequest with this payload ...
+await app.append_peer_content(request, context=context, text=text)
+```
+
+The reference holds the text's digest and length, and is neither the text nor a
+permission. Its `content_sha256` is the one that an inline payload with the same text
+has, so a policy can compute it from the text without knowing the form. Text that is not
+exactly the named text is refused with `PeerContentUnavailable`.
+
+While an append is pending, Cayu keeps the text with the sender's session, in the
+transaction that records the attempt. Servicing and retries read it under current append
+authority and check it in full, so they need no `text`. If it is missing or damaged,
+nothing is delivered and the attempt stays pending; append again with the text, or
+exclude the attempt. The kept text is removed when the append succeeds or is excluded,
+and when the sender's session is deleted. It belongs to the sender even while the target
+does not exist yet, so it always has a session whose deletion erases it. After delivery
+the text is in the target's own queue and transcript, like inline peer text.
+
+A receipt for such an append holds the reference, not the text. An exposure receiver
+releases the text by yielding the item's own payload. Before the provider request is
+built, the runtime checks the delivered text against that reference, and then applies
+the application's current secret redaction to what the provider gets. Any other
+projection must be an inline payload.
+
+`deliver_producer_output` chooses the form itself, inline when it fits. Cayu versions
+before this support cannot read an append that holds a reference.
+
+## Admission and exposure
+
 Before queue admission, the registered export policy must authenticate the
 producing occurrence and its current source/export authority through
 `acquire_peer_append`; it yields typed evidence binding the exact source export
@@ -211,7 +249,8 @@ a caller-supplied receipt or a fabricated export context. The model-step owner
 now mints a distinct
 `PeerModelAttemptOrigin`, loads the exact append receipt, acquires this guard
 before provider dispatch, and serializes only the bounded
-`PeerContentPayload` yielded by the receiver. Exposure evidence is recorded
+`PeerContentPayload` yielded by the receiver, or the text named by a yielded
+`PeerContentReference`. Exposure evidence is recorded
 against the same model attempt. A missing receiver, malformed origin, changed
 target incarnation, or revoked authorization fails closed.
 The attempt owner resolves the authorized projection before request measurements

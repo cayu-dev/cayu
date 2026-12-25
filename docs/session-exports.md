@@ -210,9 +210,35 @@ permission: lookup, replay, and exposure acquire fresh policy guards.
 
 The export transaction retains output, receipt, metadata event, and pending
 responsibility together. Limits cover export count, pending count, and retained
-bytes; admission reserves capacity for settlement. Output is bounded to 8 KiB,
-selected source to 32 KiB, and complete contract representations remain bounded.
-An individually small payload does not guarantee admission.
+bytes; admission reserves capacity for settlement.
+
+Output, the source content selected for it, and reviewed text are each limited to
+128 KiB. The limit counts UTF-8 bytes of text, not characters and not the escapes that
+JSON adds. Output of the form `{"text": ...}` is measured by its text; any other output
+is measured by its canonical JSON. Private parts of a selected assistant record do not
+count, because no projector receives them.
+
+Output that fits its record is kept inside it, exactly as released versions write it: up
+to 8 KiB of canonical JSON, if the receipts beside it leave room. Longer output is stored
+beside the record in the same transaction, and the record keeps its SHA-256 and length.
+Records stay within their 64 KiB envelope either way. `read_session_export` checks
+current authority first, then the complete stored output against the record and the
+receipt. If the stored output is missing or differs, the read raises
+`SessionExportUnavailable`; it never returns part of the output. Receipt lookup and
+replay need no output, so they still answer.
+
+Each export is charged 64 KiB against `max_retained_bytes`, plus the bytes of output
+stored beside its record. A producer's stored output leaves 64 KiB free for each of its
+destinations that can still make its first export, and is refused with `retained_capacity`
+otherwise. A destination that was excluded or whose deadline has passed needs no room:
+native admission checks both again, so an export call that was already on its way is
+refused with nothing charged, and excluding the destination closes it.
+So every destination can be published or closed, but to deliver long answers to several
+destinations, `max_retained_bytes` needs room for all of them. Deleting the session
+erases that output with it. A store that does not support stored output
+(`external_content_version`) refuses output that does not fit its record, with
+`record_too_large`. Cayu versions before this support cannot read an export whose output
+is stored beside its record, nor delete the session that holds it.
 
 Pending responsibility fences session erasure. Use a distinct operation key in
 `SessionExportSettlementRequest`:
@@ -274,6 +300,11 @@ settles. Every other reason refuses the same request each time. `retained_capaci
 means that the session reached `max_exports` or `max_retained_bytes`, which settling an
 export never lowers, and it is reported first when `max_pending` is also reached. The
 rest are `source_too_large`, `projection_too_large`, `record_too_large` and `registration`.
+For a participant's export, a size or retained-capacity refusal that is found after the
+export was prepared is retained with its reason: repeating the request gives the same
+answer under current authority, and a producer's request can be closed as failed.
+For reviewed text only the size of the text is retained: how much room its record takes
+depends on the current approval.
 `export_producer_output` raises the same type with the same `reason`, as
 `RequestExportCapacityExceeded`, which is also a `CollaborationUnavailable`.
 Malformed contracts can raise `CollaborationContractError`. Missing registration

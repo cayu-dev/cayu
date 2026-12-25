@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cayu._validation import copy_durable_json_object
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
@@ -15,6 +15,7 @@ from cayu.runtime._child_session_notifications import (
 )
 from cayu.sessions import authority as session_authority_rules
 from cayu.sessions._checkpoint_mutations import SessionRuntimePublicationConflict
+from cayu.sessions._external_content import ExternalContent, operation_contents
 
 RUNTIME_PUBLICATION_OPERATION_KEY_PREFIX = "__cayu_runtime_publication_v1__:"
 #: Storage-retention attestations that keep compacted receipts verifiable.
@@ -213,6 +214,18 @@ class SessionOperationPublication(BaseModel):
     checkpoint: dict[str, Any]
     operation_records: dict[str, dict[str, Any]] = Field(default_factory=dict)
     model_completion_stage_release: ModelCompletionStageRelease | None = None
+    # Text stored beside a record of this publication, by that record's key. Stores
+    # commit it with the record; the record itself names it by digest and length.
+    operation_contents: dict[str, str] = Field(default_factory=dict, repr=False)
+
+    @model_validator(mode="after")
+    def contents_belong_to_records(self) -> SessionOperationPublication:
+        if not self.operation_contents.keys() <= self.operation_records.keys():
+            raise ValueError("Stored content requires its operation record.")
+        return self
+
+    def external_contents(self, session_id: str) -> tuple[ExternalContent, ...]:
+        return operation_contents(session_id, self.operation_contents)
 
     @field_validator("checkpoint", mode="before")
     @classmethod

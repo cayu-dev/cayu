@@ -1372,14 +1372,25 @@ async def _deletion_size(
         "FROM cayu_session_operations WHERE session_id = ?",
         (session_id,),
     )
-    assert events and transcript and checkpoint and operations
+    # Text stored beside a record belongs to the session, whichever owner names it.
+    contents = await sql.one(
+        "SELECT COALESCE(SUM(byte_length), 0) FROM cayu_external_contents WHERE session_id = ?",
+        (session_id,),
+    )
+    assert events and transcript and checkpoint and operations and contents
     counts = {
         "sessions_removed": 1,
         "events_removed": int(events[0]),
         "transcript_messages_removed": int(transcript[0]),
         "session_operations_removed": int(operations[0]),
     }
-    size = int(events[1]) + int(transcript[1]) + int(checkpoint[0]) + int(operations[1])
+    size = (
+        int(events[1])
+        + int(transcript[1])
+        + int(checkpoint[0])
+        + int(operations[1])
+        + int(contents[0])
+    )
     return counts, size
 
 

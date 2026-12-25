@@ -35,6 +35,7 @@ from cayu.sessions.messaging import (
 from cayu.sessions.records import Session
 from cayu.storage import _creation_fence
 from cayu.storage import _event_chain as event_chain
+from cayu.storage import _external_content_sql as external_content_ops
 from cayu.storage import _postgres_locked_reads as locked_reads
 from cayu.storage import _postgres_support as pg_support
 
@@ -47,6 +48,7 @@ async def append_peer_content(
     *,
     qualify_target: Callable[[Session], None] | None = None,
     pending_transcript_cursor: int | None = None,
+    text: str | None = None,
     ensure_ready: Callable[[], Awaitable[None]],
     load_for_update: Callable[[Any, str], Awaitable[Session | None]],
     session_store_now: Callable[[Any], Awaitable[datetime]],
@@ -98,7 +100,12 @@ async def append_peer_content(
                 (key, request.operation_key),
             )
             row = await cur.fetchone()
-            from cayu.storage._peer_attempts import historical_replay, replay_or_advance
+            from cayu.storage._peer_attempts import (
+                historical_replay,
+                pending_text,
+                replay_or_advance,
+                stores_text,
+            )
 
             await cur.execute(
                 "SELECT request_json, receipt_json FROM cayu_peer_content_attempts WHERE operation_key = %s",
@@ -148,6 +155,15 @@ async def append_peer_content(
                 None if row is None else PeerContentReceipt.model_validate(row[1]),
                 pending_transcript_cursor,
             )
+            if stores_text(request):
+                # Keeping the text also locks the sender's row, through its foreign key.
+                # Take both rows in one order, so that crossing appends can't deadlock.
+                sender_id = request.occurrence.sender_session_id
+                for locked_id in sorted({sender_id} | ({target_id} if target_id else set())):
+                    strength = "UPDATE" if locked_id == target_id else "KEY SHARE"
+                    await cur.execute(
+                        f"SELECT 1 FROM cayu_sessions WHERE id = %s FOR {strength}", (locked_id,)
+                    )
             await cur.execute(
                 "SELECT instance_id, run_epoch, status, agent_name, environment_name FROM cayu_sessions WHERE id = %s FOR UPDATE",
                 (target_id,),
@@ -295,6 +311,7 @@ async def append_peer_content(
                             append_key=request.append_key,
                             projection_id=request.append_key.projection_id,
                             operation_key=request.operation_key,
+                            text=text,
                         ),
                     ),
                 )
@@ -322,7 +339,7 @@ async def append_peer_content(
                         queue_id,
                         target_id,
                         request.operation_key,
-                        request.occurrence.payload.text,
+                        request.occurrence.require_text(text),
                         pg_support._dumps(message.model_dump(mode="json")),
                         str(delivery_mode),
                         session[1],
@@ -426,6 +443,11 @@ async def append_peer_content(
                     pg_support._dumps(result.model_dump(mode="json")),
                 ),
             )
+            if stores_text(request):
+                await external_content_ops.postgres_delete(
+                    cur, "peer_content", request.operation_key
+                )
+                await external_content_ops.postgres_put(cur, pending_text(request, result, text))
         await conn.commit()
         return result
 
@@ -729,6 +751,7 @@ async def exclude_peer_content(
                 pg_support._dumps(result.model_dump(mode="json")),
             ),
         )
+        await external_content_ops.postgres_delete(cur, "peer_content", request.operation_key)
     return result
 
 

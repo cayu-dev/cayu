@@ -41,9 +41,9 @@ def test_nested_validation_admits_json_once_but_still_builds_detached_records(mo
     calls = []
     admit = _contracts.admit_input
 
-    def observe(value):
+    def observe(value, **limits):
         calls.append(value)
-        return admit(value)
+        return admit(value, **limits)
 
     monkeypatch.setattr(_contracts, "admit_input", observe)
     raw = {"branches": [{"leaves": [{"text": "one"}, {"text": "two"}]}]}

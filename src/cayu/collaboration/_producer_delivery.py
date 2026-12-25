@@ -1,6 +1,8 @@
 """Retained producer obligations serviced through the existing peer entrance."""
 
-from cayu.collaboration._clarification_export import acquire_clarification_source
+from contextlib import suppress
+
+from cayu.collaboration._clarification_export import acquire_exported_text
 from cayu.collaboration._contracts import OperationRef
 from cayu.collaboration._preparation import contract_bytes, prepare_contract, require_exact_contract
 from cayu.collaboration._producer_contracts import ProducerOutputRegistration
@@ -20,6 +22,7 @@ from cayu.collaboration.peer_content import (
     PeerContentAppendRequest,
     PeerContentOccurrence,
     PeerContentPayload,
+    PeerContentReference,
 )
 from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget
 
@@ -69,41 +72,59 @@ async def deliver_producer_output(
             exported = await read_export(tx, command, destination, redactor=redactor)
         if exported is None or exported.state != "published":
             raise CollaborationUnavailable("Producer delivery requires published output.")
-        async with acquire_clarification_source(
+        async with acquire_exported_text(
             exports,
             exported.request,
             context=context,
             sender=prepared.recipient,
             audience=destination.recipient,
         ) as source:
-            payload_data = {"text": source.text, "artifact_commitments": []}
-            payload = prepare_contract(
-                PeerContentPayload,
-                {**payload_data, "content_sha256": digest(payload_data)},
-                redactor=redactor,
-            )
-            occurrence_data = {
-                "occurrence_id": destination.attempt.append_key.occurrence_id,
-                "sender_participant_id": prepared.recipient.participant_id,
-                "sender_participant_incarnation": prepared.recipient.incarnation,
-                "sender_session_id": target.session_id,
-                "sender_session_instance_id": target.session_instance_id,
-                "producer_receipt_id": command.operation.caller_key,
-                "source_export_receipt_id": source.receipt.event_id,
-                "payload": payload.model_dump(mode="json"),
-                "audience": [destination.recipient.participant_id],
-            }
-            occurrence = prepare_contract(
-                PeerContentOccurrence,
-                {**occurrence_data, "provenance_sha256": digest(occurrence_data)},
-                redactor=redactor,
-            )
-            append = PeerContentAppendRequest(
-                operation_key=delivery_operation(destination, redactor).caller_key,
-                append_key=destination.attempt.append_key,
-                attempt_key=destination.attempt,
-                occurrence=occurrence,
-            )
+            text = source.text
+
+            def inline_payload():
+                payload_data = {"text": text, "artifact_commitments": []}
+                return prepare_contract(
+                    PeerContentPayload,
+                    {**payload_data, "content_sha256": digest(payload_data)},
+                    redactor=redactor,
+                )
+
+            def build_append(payload):
+                occurrence_data = {
+                    "occurrence_id": destination.attempt.append_key.occurrence_id,
+                    "sender_participant_id": prepared.recipient.participant_id,
+                    "sender_participant_incarnation": prepared.recipient.incarnation,
+                    "sender_session_id": target.session_id,
+                    "sender_session_instance_id": target.session_instance_id,
+                    "producer_receipt_id": command.operation.caller_key,
+                    "source_export_receipt_id": source.receipt.event_id,
+                    "payload": payload.model_dump(mode="json"),
+                    "audience": [destination.recipient.participant_id],
+                }
+                occurrence = prepare_contract(
+                    PeerContentOccurrence,
+                    {**occurrence_data, "provenance_sha256": digest(occurrence_data)},
+                    redactor=redactor,
+                )
+                return PeerContentAppendRequest(
+                    operation_key=delivery_operation(destination, redactor).caller_key,
+                    append_key=destination.attempt.append_key,
+                    attempt_key=destination.attempt,
+                    occurrence=occurrence,
+                )
+
+            # Inline first, as released versions read it. The export owner has already
+            # checked this text, so only its size can refuse the inline form; any other
+            # fault refuses the reference too. Prepare it whole: a request can fit the
+            # envelope as given and pass it once its defaults are added.
+            appends = []
+            with suppress(ValueError):
+                appends.append(
+                    prepare_contract(
+                        PeerContentAppendRequest, build_append(inline_payload()), redactor=redactor
+                    )
+                )
+            appends.append(build_append(PeerContentReference.of(text)))
             async with store._transaction(initialized.owner.application_scope, write=True) as tx:
                 preparation = await prepare_delivery(
                     store,
@@ -111,7 +132,7 @@ async def deliver_producer_output(
                     initialized,
                     command,
                     destination,
-                    append,
+                    tuple(appends),
                     source.receipt,
                     authority_expires_at_ms=source.expires_at_ms,
                     redactor=redactor,
@@ -132,7 +153,15 @@ async def deliver_producer_output(
             from cayu.collaboration._producer_peer_scope import producer_delivery_scope
 
             with producer_delivery_scope(command, current.append, redactor=redactor):
-                await app.append_peer_content(current.append, context=peer_context)
+                await app.append_peer_content(
+                    current.append,
+                    context=peer_context,
+                    **(
+                        {"text": text}
+                        if isinstance(current.append.occurrence.payload, PeerContentReference)
+                        else {}
+                    ),
+                )
             current = await reconcile_delivery(
                 store,
                 initialized,

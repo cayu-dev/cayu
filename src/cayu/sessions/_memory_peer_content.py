@@ -24,6 +24,7 @@ from cayu.sessions import _memory_queued_messages as memory_queued_messages
 from cayu.sessions import _tool_round_publication_rules as tool_publication_rules
 from cayu.sessions import messaging as session_messaging
 from cayu.sessions._access_rules import require_resource_session
+from cayu.sessions._external_content import MemoryExternalContents
 from cayu.sessions.messaging import (
     SESSION_MESSAGE_DELIVERY_BATCH_LIMIT,
     SessionMessageConditions,
@@ -50,6 +51,7 @@ class MemoryPeerContentState(NamedTuple):
 
     append_events: Callable[[Session, list[Event]], Session]
     checkpoints: dict[str, dict[str, Any]]
+    external_contents: MemoryExternalContents
     ownership_clock: Callable[[], datetime]
     participant_session_bindings: dict[str, ParticipantSessionBinding]
     peer_content_attempts: dict[str, tuple[str, str]]
@@ -79,6 +81,7 @@ async def append_peer_content(
     *,
     qualify_target: Callable[[Session], None] | None = None,
     pending_transcript_cursor: int | None = None,
+    text: str | None = None,
 ) -> PeerContentReceipt:
     from cayu.collaboration.peer_content import PeerContentReceipt
 
@@ -104,7 +107,11 @@ async def append_peer_content(
             require_resource_session(
                 None if target_id is None else state.sessions.get(target_id), "modify"
             )
-        from cayu.storage._peer_attempts import historical_replay, replay_or_advance
+        from cayu.storage._peer_attempts import (
+            historical_replay,
+            pending_text,
+            replay_or_advance,
+        )
 
         historical = historical_replay(
             request, state.peer_content_attempts.get(request.operation_key)
@@ -286,6 +293,7 @@ async def append_peer_content(
                         append_key=request.append_key,
                         projection_id=request.append_key.projection_id,
                         operation_key=request.operation_key,
+                        text=text,
                     ),
                 ),
             )
@@ -328,7 +336,7 @@ async def append_peer_content(
                 queue_id=queue_id,
                 session_id=target.id,
                 idempotency_key=request.operation_key,
-                content=request.occurrence.payload.text,
+                content=request.occurrence.require_text(text),
                 message=peer_message,
                 delivery_mode=delivery_mode,
                 status=SessionMessageQueueStatus.QUEUED,
@@ -359,6 +367,10 @@ async def append_peer_content(
             )
         if receipt.status == "pending":
             require_capacity(outstanding)
+        # Built before anything is changed: missing text leaves no trace of the attempt.
+        contents = pending_text(request, receipt, text)
+        state.external_contents.delete("peer_content", request.operation_key)
+        state.external_contents.put(contents)
         state.peer_content_receipts[key] = receipt
         state.peer_content_operation_commitments[key] = commitment
         state.peer_content_operations[request.operation_key] = commitment
@@ -561,6 +573,7 @@ async def exclude_peer_content(
             status="excluded",
             reason=reason,
         )
+        state.external_contents.delete("peer_content", request.operation_key)
         state.peer_content_receipts[key] = receipt
         state.peer_content_operation_commitments[key] = commitment
         state.peer_content_operations[request.operation_key] = commitment

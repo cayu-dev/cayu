@@ -40,6 +40,12 @@ from cayu.sessions._closure_records import (
     closure_size_chunks,
 )
 from cayu.sessions._event_snapshot import EventSnapshotConsumer
+from cayu.sessions._external_content import (
+    ExternalContentOwnerKind,
+    ExternalContentRef,
+    closure_row,
+    require_content_read,
+)
 from cayu.sessions.event_delivery import (
     PersistedEventSideEffectHealth,
     PersistedEventSideEffectPage,
@@ -64,6 +70,7 @@ from cayu.storage import _artifact_index_store as artifact_index_ops
 from cayu.storage import _creation_fence
 from cayu.storage import _event_chain as event_chain
 from cayu.storage import _event_chain_heads as event_chain_heads
+from cayu.storage import _external_content_sql as external_content_ops
 from cayu.storage import _session_summary_rows as summary_rows
 from cayu.storage import _sqlite_context_views as context_view_ops
 from cayu.storage import _sqlite_event_delivery as event_delivery_ops
@@ -92,6 +99,7 @@ from cayu.storage._event_chain_heads import (
     EventChainHeadPage,
 )
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
+from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._external_wait_sqlite import SQLiteExternalWaitMixin
 from cayu.storage._phase_timing import TimedStoreLock, TimedStoreReadQueue
 from cayu.storage._read_lanes import ReadLane, current_read_lane
@@ -478,6 +486,7 @@ _SQLITE_SESSION_MIN_REQUIRED_REVISION = max(
     TRACE_EVENTS_REVISION,
     SESSION_SUMMARY_REVISION,
     HOSTED_SEARCH_BILLING_REVISION,
+    EXTERNAL_CONTENT_REVISION,
 )
 _T = TypeVar("_T")
 # Read-only connections per file-backed session store. Interactive reads (one
@@ -1231,6 +1240,7 @@ class SQLiteSessionStore(
     context_view_selection_fence_version: ClassVar[int | None] = 1
     context_view_version: ClassVar[int | None] = 1
     peer_content_version: ClassVar[int | None] = 1
+    external_content_version: ClassVar[int | None] = 1
 
     def __init__(
         self,
@@ -6795,6 +6805,16 @@ class SQLiteSessionStore(
                 )
             ),
         )
+        builder.add_class(
+            "external_contents",
+            (
+                closure_row(*row)
+                for row in connection.execute(
+                    "SELECT owner_kind, owner_key, body FROM cayu_external_contents WHERE session_id = ? ORDER BY owner_kind, owner_key LIMIT ?",
+                    (session_id, max_records + 1),
+                )
+            ),
+        )
         return builder.finish()
 
     async def _complete_native_producer_cleanup(self, registration, *, authority):
@@ -8973,6 +8993,18 @@ class SQLiteSessionStore(
             touch_activity=_touch_session_activity,
         )
 
+    async def load_external_content(
+        self, owner_kind: ExternalContentOwnerKind, owner_key: str, ref: ExternalContentRef
+    ) -> str:
+        require_content_read(owner_kind, owner_key)
+        return ref.require(
+            await self._run_read(
+                lambda connection: external_content_ops.sqlite_get(
+                    connection, owner_kind, owner_key
+                )
+            )
+        )
+
     @runtime_session_query
     async def append_peer_content(
         self,
@@ -8980,12 +9012,14 @@ class SQLiteSessionStore(
         *,
         qualify_target: Callable[[Session], None] | None = None,
         pending_transcript_cursor: int | None = None,
+        text: str | None = None,
     ) -> PeerContentReceipt:
         return await peer_content_ops.append_peer_content(
             self._run_write,
             request,
             qualify_target=qualify_target,
             pending_transcript_cursor=pending_transcript_cursor,
+            text=text,
             load_unlocked=self._load_unlocked,
             ownership_clock=self._ownership_clock,
         )

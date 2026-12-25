@@ -16,6 +16,7 @@ from cayu.collaboration._producer_completion import retain_producer_completion
 from cayu.collaboration._producer_contracts import ProducerOutputRegistration
 from cayu.collaboration._producer_export_store import (
     acknowledge_export,
+    exportable_siblings,
     prepare_export,
     read_export,
     require_export_interest,
@@ -24,11 +25,46 @@ from cayu.collaboration._request_coordinator import _initiator, _safe_request_fa
 from cayu.collaboration.access import CollaborationAccessDenied
 from cayu.collaboration.exports import (
     SessionExportAccessContext,
+    SessionExportDenied,
     SessionExportRef,
     SessionExportRequest,
 )
 from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.collaboration.prepared_admission import CreatedRecipientAdmissionTarget
+
+
+def _export_caller_key(destination, redactor):
+    return (
+        "producer:" + sha256(contract_bytes(destination.operation, redactor=redactor)).hexdigest()
+    )
+
+
+async def acknowledge_native_export(app, command, destination, intent, *, context):
+    """Acknowledge an export that its native owner has published; never dispatch one.
+
+    Says whether it was published. Like a replay, this needs current readback access.
+    """
+    try:
+        found = await app._session_export_coordinator.lookup(
+            intent.request, context=context, finish=True, wait_for_settlement=True
+        )
+    except SessionExportDenied:
+        return False
+    if not isinstance(found, ExactMatch):
+        return False
+    store, initialized = app._participant_coordinator._ready()
+    async with store._transaction(initialized.owner.application_scope, write=True) as tx:
+        await acknowledge_export(
+            store,
+            tx,
+            initialized,
+            command,
+            destination,
+            intent,
+            found.receipt,
+            redactor=app._secret_redactor,
+        )
+    return True
 
 
 async def export_producer_output(
@@ -67,7 +103,6 @@ async def export_producer_output(
 
     async def dispatch(intent):
         from cayu.collaboration._producer_output_failure import retain_output_failure
-        from cayu.collaboration.exports import SessionExportDenied
 
         if await retain_output_failure(app, command, destination, intent) is not None:
             # The export owner checks current authority before it repeats its
@@ -76,8 +111,10 @@ async def export_producer_output(
                 intent.request, context=context, wait_for_settlement=wait_for_settlement
             )
             raise SessionExportDenied()
+        # Only the publication counts as evidence here, and nothing visits it again after
+        # the source has it. So its admission must be settled first.
         found = await exports.lookup(
-            intent.request, context=context, wait_for_settlement=wait_for_settlement
+            intent.request, context=context, finish=True, wait_for_settlement=wait_for_settlement
         )
         if isinstance(found, ExactMatch):
             return found.receipt
@@ -87,13 +124,39 @@ async def export_producer_output(
             raise CollaborationUnavailable("Producer export readback is not qualified.")
         if intent.state == "published":
             raise CollaborationUnavailable("Acknowledged producer export is unavailable.")
-        async with store._transaction(initialized.owner.application_scope, write=True) as tx:
-            await require_export_interest(
-                store, tx, initialized, command, destination, intent, redactor=redactor
+
+        async def require_interest():
+            async with store._transaction(initialized.owner.application_scope, write=False) as tx:
+                await require_export_interest(
+                    store, tx, initialized, command, destination, intent, redactor=redactor
+                )
+
+        await require_interest()
+
+        async def owed_exports():
+            async with store._transaction(initialized.owner.application_scope, write=False) as tx:
+                siblings = await exportable_siblings(
+                    store, tx, initialized, command, destination, redactor=redactor
+                )
+            return tuple(
+                intent.request.ref.operation.model_copy(
+                    update={"caller_key": _export_caller_key(item, redactor)}
+                )
+                for item in siblings
             )
+
         try:
             return await exports.export(
-                intent.request, context=context, wait_for_settlement=wait_for_settlement
+                intent.request,
+                context=context,
+                wait_for_settlement=wait_for_settlement,
+                # Launch qualified one reservation per destination. A long answer must
+                # not spend another destination's, which could then neither be
+                # published nor be refused with retained evidence.
+                owed_exports=owed_exports,
+                # This call can wait past an exclusion or a deadline, after which others
+                # may have used its room. So its native admission checks again.
+                require_admissible=require_interest,
             )
         except Exception:
             await retain_output_failure(app, command, destination, intent)
@@ -133,8 +196,7 @@ async def export_producer_output(
                     application_scope=namespace.owner.application_scope,
                     namespace_incarnation=namespace.namespace_incarnation,
                     generation=namespace.generation,
-                    caller_key="producer:"
-                    + sha256(contract_bytes(destination.operation, redactor=redactor)).hexdigest(),
+                    caller_key=_export_caller_key(destination, redactor),
                 ),
             ),
             source_indices=completion.output.source_indices,

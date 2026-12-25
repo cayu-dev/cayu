@@ -39,6 +39,10 @@ from cayu.storage._eval_view_summary_schema import (
     POSTGRES_EVAL_VIEW_SUMMARIES_DDL,
 )
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION, POSTGRES_EVENT_CHAIN_DDL
+from cayu.storage._external_content_schema import (
+    EXTERNAL_CONTENT_REVISION,
+    POSTGRES_EXTERNAL_CONTENT_DDL,
+)
 from cayu.storage._external_wait_schema import POSTGRES_EXTERNAL_WAIT_DDL
 from cayu.storage._knowledge_lookup_schema import (
     KNOWLEDGE_LOOKUP_TOTALS_REVISION,
@@ -1135,6 +1139,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     # What a running task is on.
     TASK_PROGRESS_NOTE_REVISION: POSTGRES_TASK_PROGRESS_NOTE_DDL,
     TASK_FIRST_START_REVISION: POSTGRES_TASK_FIRST_START_DDL,
+    # Text too large for the record that names it.
+    EXTERNAL_CONTENT_REVISION: POSTGRES_EXTERNAL_CONTENT_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

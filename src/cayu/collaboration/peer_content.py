@@ -8,9 +8,10 @@ and persist its result transactionally.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from hashlib import sha256
-from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
 
@@ -24,6 +25,7 @@ from cayu._validation import (
 from cayu.collaboration._contracts import (
     MAX_DEPTH,
     MAX_ENVELOPE_BYTES,
+    MAX_EXCHANGED_TEXT_BYTES,
     MAX_NODES,
     ContractValue,
     Generation,
@@ -31,7 +33,9 @@ from cayu.collaboration._contracts import (
     OwnerRef,
     only_reads_raw_input,
 )
+from cayu.collaboration._session_export_output import MAX_ENCODED_OUTPUT_BYTES, output_bytes
 from cayu.messages import PeerContentPart
+from cayu.sessions._external_content import ExternalContentRef
 from cayu.sessions.creation_fence import SessionCreationDecision, SessionCreationTarget, decide
 
 if TYPE_CHECKING:
@@ -39,11 +43,14 @@ if TYPE_CHECKING:
         SessionExportAccessContext,
         SessionExportRuntimeOrigin,
     )
+    from cayu.sessions.store import SessionStore
 
 PEER_CONTENT_CONTRACT_VERSION = 1
 PEER_CONTENT_MAX_BYTES = 256 * 1024
-PEER_CONTENT_MAX_TEXT_BYTES = 128 * 1024
+PEER_CONTENT_MAX_TEXT_BYTES = MAX_EXCHANGED_TEXT_BYTES
 PEER_CONTENT_MAX_ARTIFACTS = 32
+# The longest text as JSON, beside as many artifact commitments as a contract can hold.
+_MAX_PAYLOAD_BYTES = MAX_ENCODED_OUTPUT_BYTES + MAX_ENVELOPE_BYTES
 PEER_CONTENT_MAX_ATTEMPTS = 64
 PEER_CONTENT_MAX_OUTSTANDING_PER_CONSUMER = 64
 
@@ -55,12 +62,12 @@ def validate_peer_discovery(after_operation_key: str | None, limit: int) -> None
         require_durable_clean_nonblank(after_operation_key, "after_operation_key")
 
 
-def _commitment(value: object, field_name: str) -> str:
+def _commitment(value: object, field_name: str, max_bytes: int = MAX_ENVELOPE_BYTES) -> str:
     return sha256(
         canonical_bounded_durable_json_bytes(
             value,
             field_name,
-            max_bytes=MAX_ENVELOPE_BYTES,
+            max_bytes=max_bytes,
             max_nodes=MAX_NODES,
             max_nesting=MAX_DEPTH,
         )
@@ -84,8 +91,11 @@ class PeerContentExposureReceiver(Protocol):
         context: SessionExportAccessContext | None,
         *,
         items: tuple[PeerContentExposureItem, ...],
-    ) -> AbstractAsyncContextManager[tuple[PeerContentPayload, ...]]:
+    ) -> AbstractAsyncContextManager[tuple[PeerContentPayload | PeerContentReference, ...]]:
         """Authorize all items under one guard; yield projections in item order.
+
+        Yielding an item's own ``PeerContentReference`` discloses exactly the text it
+        names. Any other projection must be an inline payload.
 
         Retain current authority through serialization. Do not recursively enter
         a non-reentrant per-item guard. Unsupported batches must fail closed.
@@ -104,7 +114,7 @@ class PeerContentExposureReceiver(Protocol):
         model: Identifier,
         model_attempt_id: Identifier,
         capability_version: Generation,
-    ) -> AbstractAsyncContextManager[PeerContentPayload]:
+    ) -> AbstractAsyncContextManager[PeerContentPayload | PeerContentReference]:
         """Yield the bounded projection while holding disclosure authority.
 
         Provider adapters must serialize only this returned projection.  The
@@ -147,13 +157,45 @@ class RegisteredPeerContentExposureReceiver:
         if not callable(acquire):
             raise PeerContentUnavailable()
         async with acquire(context, **kwargs) as projection:
-            if type(projection) is not PeerContentPayload:
+            if type(projection) not in (PeerContentPayload, PeerContentReference):
                 raise PeerContentUnavailable()
             yield projection
 
 
+def _copied_artifact_commitments(value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("Peer artifact commitments must be a sequence.")
+    result = tuple(value)
+    if any(type(item) is not str for item in result):
+        raise ValueError("Peer artifact commitments must be strings.")
+    result = tuple(
+        require_durable_clean_nonblank(item, "peer_content.artifact_commitment") for item in result
+    )
+    inspect_bounded_durable_json(
+        list(result),
+        "peer_content.artifact_commitments",
+        max_bytes=PEER_CONTENT_MAX_BYTES,
+        max_nodes=MAX_NODES,
+        max_nesting=MAX_DEPTH,
+    )
+    return result
+
+
+def _bounded_peer_text(value: str) -> str:
+    value = require_durable_text(value, "peer_content.text")
+    if len(value.encode("utf-8")) > PEER_CONTENT_MAX_TEXT_BYTES:
+        raise ValueError("Peer content text exceeds the byte limit.")
+    return value
+
+
 class PeerContentPayload(ContractValue):
-    """Bounded historical content selected by the authenticated producer."""
+    """Bounded historical content selected by the authenticated producer.
+
+    The text shares its contract's 64 KiB envelope with everything around it. Use
+    ``PeerContentReference`` for text that doesn't fit.
+    """
 
     schema_version: Literal[1] = 1
     text: StrictStr
@@ -167,34 +209,13 @@ class PeerContentPayload(ContractValue):
     @field_validator("text")
     @classmethod
     def validate_text(cls, value: str) -> str:
-        value = require_durable_text(value, "peer_content.text")
-        if len(value.encode("utf-8")) > PEER_CONTENT_MAX_TEXT_BYTES:
-            raise ValueError("Peer content text exceeds the byte limit.")
-        return value
+        return _bounded_peer_text(value)
 
     @field_validator("artifact_commitments", mode="before")
     @classmethod
     @only_reads_raw_input
     def copy_artifacts(cls, value):
-        if value is None:
-            return ()
-        if not isinstance(value, (list, tuple)):
-            raise ValueError("Peer artifact commitments must be a sequence.")
-        result = tuple(value)
-        if any(type(item) is not str for item in result):
-            raise ValueError("Peer artifact commitments must be strings.")
-        result = tuple(
-            require_durable_clean_nonblank(item, "peer_content.artifact_commitment")
-            for item in result
-        )
-        inspect_bounded_durable_json(
-            list(result),
-            "peer_content.artifact_commitments",
-            max_bytes=PEER_CONTENT_MAX_BYTES,
-            max_nodes=MAX_NODES,
-            max_nesting=MAX_DEPTH,
-        )
-        return result
+        return _copied_artifact_commitments(value)
 
     @model_validator(mode="after")
     def validate_commitment(self) -> PeerContentPayload:
@@ -203,6 +224,64 @@ class PeerContentPayload(ContractValue):
         if self.content_sha256 != expected:
             raise ValueError("Peer content commitment does not match its payload.")
         return self
+
+
+class PeerContentReference(ContractValue):
+    """Names text of up to 128 KiB that is passed beside the append request.
+
+    ``content`` is the digest and length of the canonical JSON ``{"text": ...}``, as in
+    a session export's output commitment. ``content_sha256`` is what an inline payload
+    with the same text has, so it is checked wherever the text is. Neither is the text
+    or a permission.
+    """
+
+    schema_version: Literal[2] = 2
+    content: ExternalContentRef
+    artifact_commitments: tuple[StrictStr, ...] = Field(
+        default=(), max_length=PEER_CONTENT_MAX_ARTIFACTS
+    )
+    content_sha256: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("artifact_commitments", mode="before")
+    @classmethod
+    @only_reads_raw_input
+    def copy_artifacts(cls, value):
+        return _copied_artifact_commitments(value)
+
+    @field_validator("content")
+    @classmethod
+    def bounded_content(cls, value: ExternalContentRef) -> ExternalContentRef:
+        if value.byte_length > MAX_ENCODED_OUTPUT_BYTES:
+            raise ValueError("Peer content text exceeds the byte limit.")
+        return value
+
+    @classmethod
+    def of(cls, text: str, *, artifact_commitments: tuple[str, ...] = ()) -> PeerContentReference:
+        artifacts = _copied_artifact_commitments(artifact_commitments)
+        material = {"text": _bounded_peer_text(text), "artifact_commitments": list(artifacts)}
+        return cls(
+            content=ExternalContentRef.of(peer_text_body(text)),
+            artifact_commitments=artifacts,
+            content_sha256=_commitment(
+                material, "peer_content.payload", max_bytes=_MAX_PAYLOAD_BYTES
+            ),
+        )
+
+    def require_text(self, text: object) -> str:
+        """Return exactly the named text, or refuse; never return other or partial text."""
+        try:
+            if type(text) is str and self == PeerContentReference.of(
+                text, artifact_commitments=self.artifact_commitments
+            ):
+                return text
+        except ValueError:
+            pass
+        raise PeerContentUnavailable("Peer text is missing or is not the text it is named by.")
+
+
+def peer_text_body(text: str) -> str:
+    """The stored form of peer text, whose digest a reference holds."""
+    return output_bytes({"text": _bounded_peer_text(text)}).decode()
 
 
 class PeerAppendKey(ContractValue):
@@ -314,7 +393,7 @@ class PeerContentOccurrence(ContractValue):
     sender_session_instance_id: Identifier
     producer_receipt_id: Identifier
     source_export_receipt_id: Identifier
-    payload: PeerContentPayload
+    payload: PeerContentPayload | PeerContentReference
     audience: tuple[Identifier, ...] = Field(min_length=1, max_length=64)
     provenance_sha256: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
 
@@ -336,11 +415,24 @@ class PeerContentOccurrence(ContractValue):
             raise ValueError("Peer occurrence provenance does not match its evidence.")
         return self
 
+    def require_text(self, text: str | None = None) -> str:
+        """Return the occurrence's exact text, given the text that a reference names."""
+        if isinstance(self.payload, PeerContentReference):
+            return self.payload.require_text(text)
+        if text is not None and text != self.payload.text:
+            raise PeerContentConflict("Peer text conflicts with its inline payload.")
+        return self.payload.text
+
     def to_message_part(
-        self, *, append_key: PeerAppendKey, projection_id: str, operation_key: str
+        self,
+        *,
+        append_key: PeerAppendKey,
+        projection_id: str,
+        operation_key: str,
+        text: str | None = None,
     ) -> PeerContentPart:
         return PeerContentPart(
-            text=self.payload.text,
+            text=self.require_text(text),
             sender_participant_id=self.sender_participant_id,
             sender_participant_incarnation=self.sender_participant_incarnation,
             sender_session_id=self.sender_session_id,
@@ -386,6 +478,61 @@ class PeerContentExposureItem(ContractValue):
             "model_attempt_id": self.origin.model_attempt_id,
             "capability_version": self.origin.capability_version,
         }
+
+
+async def released_peer_texts(
+    store: SessionStore,
+    session_id: str,
+    projections: object,
+    items: Sequence[PeerContentExposureItem],
+    parts: Sequence[PeerContentPart],
+) -> tuple[str, ...] | None:
+    """The texts a receiver released for a request's parts, or None if they don't match.
+
+    The caller must redact them before disclosure. A request is redacted when it is
+    built, so its own text can differ from what was delivered; then a reference is
+    checked against the durable transcript instead.
+    """
+    texts = projected_peer_texts(projections, items, [part.text for part in parts])
+    if texts is not None or type(projections) is not tuple:
+        return texts
+    if not any(type(projection) is PeerContentReference for projection in projections):
+        return None
+    delivered = {
+        part.operation_key: part.text
+        for message in await store.load_transcript(session_id)
+        for part in message.content
+        if type(part) is PeerContentPart
+    }
+    return projected_peer_texts(
+        projections, items, [delivered.get(part.operation_key) for part in parts]
+    )
+
+
+def projected_peer_texts(
+    projections: object,
+    items: Sequence[PeerContentExposureItem],
+    delivered: Sequence[str | None],
+) -> tuple[str, ...] | None:
+    """The released texts, or None if a receiver yielded anything else.
+
+    A reference releases the text it names, so the delivered text must still be exactly
+    what the sender committed to.
+    """
+    if type(projections) is not tuple or len(projections) != len(delivered):
+        return None
+    texts = []
+    for projection, item, text in zip(projections, items, delivered, strict=True):
+        if type(projection) is PeerContentPayload:
+            texts.append(PeerContentPayload.model_validate(projection).text)
+        elif type(projection) is PeerContentReference and projection == item.occurrence.payload:
+            try:
+                texts.append(projection.require_text(text))
+            except PeerContentUnavailable:
+                return None
+        else:
+            return None
+    return tuple(texts)
 
 
 class PeerContentAppendRequest(ContractValue):
@@ -537,6 +684,7 @@ __all__ = [
     "PeerContentOccurrence",
     "PeerContentPayload",
     "PeerContentReceipt",
+    "PeerContentReference",
     "PeerContentUnavailable",
     "PeerDeliveryAttemptKey",
     "PeerModelAttemptOrigin",

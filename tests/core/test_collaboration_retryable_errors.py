@@ -115,7 +115,7 @@ async def test_changed_export_source_is_not_reported_as_retryable(backend, monke
 async def test_export_capacity_names_the_limit(backend):
     class Oversized(Projector):
         def project(self, source):
-            return {"text": "x" * 8192}
+            return {"text": "x" * (128 * 1024 + 1)}
 
     async with harness(backend) as case:
         app, store, _, _ = case.app(projectors=(Oversized(),))
@@ -125,7 +125,8 @@ async def test_export_capacity_names_the_limit(backend):
         assert raised.value.reason == "projection_too_large"
         await store.update_status(case.session_id, SessionStatus.RUNNING)
         await store.append_transcript_messages(
-            case.session_id, [Message(role="user", content=(TextPart(text="x" * 40_000),))]
+            case.session_id,
+            [Message(role="user", content=(TextPart(text="x" * (128 * 1024 + 1)),))],
         )
         large = (await case.request(app, "large")).model_copy(update={"source_indices": (1,)})
         with pytest.raises(SessionExportCapacityExceeded) as raised:

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 
 import pytest
+from tests.core.producer_export_scenario import completed_export_scenario
 from tests.core.test_participant_identity import CONTEXT
 from tests.core.test_participant_identity import app as make_app
 from tests.core.test_peer_content import QualifiedPeerProvider
@@ -14,9 +15,11 @@ from tests.core.test_producer_output_contracts import output_scenario
 from cayu import AgentSpec
 from cayu.approvals import UserInputResponse
 from cayu.collaboration import ParticipantLifecycleChange
+from cayu.collaboration._contracts import MAX_EXCHANGED_TEXT_BYTES
 from cayu.collaboration._producer_settlement import prepare_producer_cleanup
 from cayu.collaboration.exports import SessionExportAccessContext
 from cayu.collaboration.participants import CollaborationUnavailable
+from cayu.collaboration.peer_content import PeerContentReference
 from cayu.collaboration.requests import RequestControl
 from cayu.environments import Environment, EnvironmentSpec
 from cayu.environments.bindings import BoundWorkspace, WorkspaceBinding
@@ -392,6 +395,44 @@ async def test_resumed_producer_without_saved_workspace_settles_as_failed(
     if resumed == "answers":
         await app.settle_producer_output(command, context=CONTEXT)
         assert await obligations(app, command) == 0
+
+
+@pytest.mark.anyio
+async def test_long_answer_is_delivered_once_its_workspace_is_saved(native_stores, monkeypatch):
+    binding = WorkspaceSaveBinding()
+    binding.saves = True
+    answer = "x" * MAX_EXCHANGED_TEXT_BYTES
+    values, context = await completed_export_scenario(
+        native_stores,
+        monkeypatch,
+        visible_text=answer,
+        output_bytes=MAX_EXCHANGED_TEXT_BYTES,
+        environment=Environment(EnvironmentSpec(name="unsaved"), binding=binding),
+    )
+    app, _, _, _, session, _, command, _ = values
+    owed = workspace_owed_key(attachment_operation_key(command))
+    assert await native_stores[1].load_session_operation(session.id, owed) is not None
+    assert binding.attempts == 1
+
+    destination = command.destinations[0]
+    exported = await app.export_producer_output(command, destination.operation, context=context)
+    assert await app.read_session_export(exported.request, context=context) == {"text": answer}
+    elected = await app.publish_producer_outcome(
+        command, destination=destination.operation, context=context
+    )
+    assert elected.command.outcome == "answered"
+    source = await app.lookup_session_export(exported.request, context=context)
+    reference = PeerContentReference.of(answer)
+    policy = app._session_export_coordinator.registration.policy
+    policy.register_export(
+        source.receipt,
+        payload_sha256=reference.content_sha256,
+        consumer_id=destination.recipient.participant_id,
+    )
+    policy.allowed_receipts.add(command.operation.caller_key)
+    delivered = await app.deliver_producer_output(command, destination.operation, context=context)
+    assert delivered.receipt.status == "appended"
+    assert delivered.receipt.occurrence.payload == reference
 
 
 @pytest.mark.anyio

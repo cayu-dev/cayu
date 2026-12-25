@@ -1,5 +1,6 @@
 """Public registration/execution/export/election/peer delivery reaches a real model request."""
 
+import json
 from contextlib import aclosing, asynccontextmanager
 
 import pytest
@@ -9,13 +10,22 @@ from tests.core.test_participant_identity import CONTEXT
 from tests.core.test_prepared_admission_public import native_stores as native_stores
 
 from cayu.collaboration import ProducerDeliveryRecovery
-from cayu.collaboration._contracts import ExactMatch
+from cayu.collaboration._contracts import (
+    MAX_ENVELOPE_BYTES,
+    MAX_EXCHANGED_TEXT_BYTES,
+    ExactMatch,
+    admit_input,
+    admitted_canonical_bytes,
+)
 from cayu.collaboration._producer_outcome_store import outcome_operation
 from cayu.collaboration._request_store import operation_key
-from cayu.collaboration._session_export_store import digest
 from cayu.collaboration.access import CollaborationAccessDenied
 from cayu.collaboration.participants import CollaborationUnavailable
-from cayu.collaboration.peer_content import PeerContentExposureRequest
+from cayu.collaboration.peer_content import (
+    PeerContentExposureRequest,
+    PeerContentPayload,
+    PeerContentReference,
+)
 from cayu.providers.openai import OpenAIProvider
 from cayu.sessions import RunRequest
 from cayu.sessions.context_views import ParticipantSessionExecutionRequest
@@ -23,9 +33,20 @@ from cayu.sessions.invocation import InvocationOriginClaim
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("planned", [False, True])
+@pytest.mark.parametrize(
+    ("planned", "answer"),
+    [
+        (False, "retained answer"),
+        (True, "retained answer"),
+        # Escaping doubles this one inside its record, beside its receipts.
+        (False, '"a": "bcd", ' * 417),
+        (False, "report line " * 1_707),
+        (False, "x" * MAX_EXCHANGED_TEXT_BYTES),
+    ],
+    ids=["short", "planned", "quoted", "20KB", "limit"],
+)
 async def test_public_producer_output_reaches_recipient_provider_without_private_parts(
-    native_stores, monkeypatch, planned
+    native_stores, monkeypatch, planned, answer
 ):
     private = "private-producer-thinking-not-an-answer"
     payloads = []
@@ -67,7 +88,13 @@ async def test_public_producer_output_reaches_recipient_provider_without_private
     monkeypatch.setattr(peer_fixtures, "QualifiedPeerProvider", Provider)
     origin = InvocationOriginClaim(subject=CONTEXT.principal)
     values, context = await completed_export_scenario(
-        native_stores, monkeypatch, private_text=private, consumer_origin=origin, planned=planned
+        native_stores,
+        monkeypatch,
+        private_text=private,
+        visible_text=answer,
+        output_bytes=MAX_EXCHANGED_TEXT_BYTES,
+        consumer_origin=origin,
+        planned=planned,
     )
     app, _resolver, _, provider, _session, _, proposal, _ = values
     destination = proposal.destinations[0]
@@ -109,7 +136,7 @@ async def test_public_producer_output_reaches_recipient_provider_without_private
     policy = app._session_export_coordinator.registration.policy
     policy.register_export(
         source.receipt,
-        payload_sha256=digest({"text": "retained answer", "artifact_commitments": []}),
+        payload_sha256=PeerContentReference.of(answer).content_sha256,
         consumer_id=destination.recipient.participant_id,
     )
     policy.allowed_receipts.add(proposal.operation.caller_key)
@@ -120,7 +147,13 @@ async def test_public_producer_output_reaches_recipient_provider_without_private
     policy.denied.clear()
     delivered = await app.deliver_producer_output(proposal, destination.operation, context=context)
     assert delivered.receipt is not None and delivered.receipt.status == "appended"
-    assert delivered.receipt.occurrence.payload.text == "retained answer"
+    payload = delivered.receipt.occurrence.payload
+    if len(answer) < 30_000:
+        # It fits the form that released versions read.
+        assert isinstance(payload, PeerContentPayload) and payload.text == answer
+    else:
+        assert payload == PeerContentReference.of(answer)
+        assert len(delivered.model_dump_json()) < MAX_ENVELOPE_BYTES
     assert private not in delivered.model_dump_json()
     assert (
         await app.deliver_producer_output(proposal, destination.operation, context=context)
@@ -160,8 +193,6 @@ async def test_public_producer_output_reaches_recipient_provider_without_private
     ):
         events.append(event)
     if len(provider.requests) != 2:
-        import json
-
         pytest.fail(
             "Recipient did not reach the provider: "
             + json.dumps([(event.type, event.payload) for event in events[-4:]])
@@ -169,9 +200,9 @@ async def test_public_producer_output_reaches_recipient_provider_without_private
     assert any(event.type == "session.completed" for event in events)
     assert not any(event.type == "session.failed" for event in events)
     observed = provider.requests[-1].model_dump_json()
-    assert "retained answer" in observed
+    assert json.dumps(answer)[1:-1] in observed
     assert private not in observed
-    assert len(payloads) == 1 and "retained answer" in repr(payloads[0])
+    assert len(payloads) == 1 and answer in repr(payloads[0])
     assert private not in repr(payloads[0])
     assert app._session_export_coordinator.projectors[destination.projector].calls == 1
     assert len(policy.calls) == 1
@@ -195,3 +226,49 @@ async def test_public_producer_output_reaches_recipient_provider_without_private
         == elected
     )
     assert len(provider.requests) == 2
+
+
+@pytest.mark.anyio
+async def test_answer_whose_defaults_pass_the_envelope_is_delivered_by_reference(
+    native_stores, monkeypatch
+):
+    async def deliver(prefix, answer):
+        values, context = await completed_export_scenario(
+            native_stores,
+            monkeypatch,
+            visible_text=answer,
+            output_bytes=MAX_EXCHANGED_TEXT_BYTES,
+            operation_prefix=prefix,
+        )
+        app, _, _, _, _, _, proposal, _ = values
+        destination = proposal.destinations[0]
+        exported = await app.export_producer_output(
+            proposal, destination.operation, context=context
+        )
+        await app.publish_producer_outcome(
+            proposal, destination=destination.operation, context=context
+        )
+        source = await app.lookup_session_export(exported.request, context=context)
+        policy = app._session_export_coordinator.registration.policy
+        policy.register_export(
+            source.receipt,
+            payload_sha256=PeerContentReference.of(answer).content_sha256,
+            consumer_id=destination.recipient.participant_id,
+        )
+        policy.allowed_receipts.add(proposal.operation.caller_key)
+        delivered = await app.deliver_producer_output(
+            proposal, destination.operation, context=context
+        )
+        assert delivered.receipt.status == "appended"
+        return delivered.append
+
+    short = await deliver("a:", "x")
+    assert isinstance(short.occurrence.payload, PeerContentPayload)
+    supplied = {
+        name: getattr(short, name)
+        for name in ("operation_key", "append_key", "attempt_key", "occurrence")
+    }
+    # The fields that delivery supplies then fit the envelope, but not with the defaults.
+    answer = "x" * (1 + MAX_ENVELOPE_BYTES - len(admitted_canonical_bytes(admit_input(supplied))))
+    long = await deliver("b:", answer)
+    assert long.occurrence.payload == PeerContentReference.of(answer)

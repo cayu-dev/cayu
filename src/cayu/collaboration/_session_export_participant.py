@@ -137,7 +137,15 @@ class ExportParticipantAdapter:
         )
 
     async def admit(
-        self, session, request, authorization, source, *, reserved_bytes, selected_source=None
+        self,
+        session,
+        request,
+        authorization,
+        source,
+        *,
+        reserved_bytes,
+        selected_source=None,
+        require_admissible=None,
     ):
         exports = self.exports
         validation_commitment = source_digest(source)
@@ -202,6 +210,10 @@ class ExportParticipantAdapter:
                     "retained_bytes": root.retained_bytes + reserved_bytes,
                 }
             )
+            if require_admissible is not None:
+                # After the root was read: whoever gave this export's room away changed the
+                # root by then, or makes this publication conflict and check again.
+                await require_admissible()
             try:
                 await exports.publish(
                     session,

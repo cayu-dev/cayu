@@ -79,6 +79,10 @@ from cayu.sessions._execution_profile_checkpoint import (
     checkpoint_with_active_invocation_execution_profile,
 )
 from cayu.sessions._execution_profile_rules import SessionModelTransition
+from cayu.sessions._external_content import (
+    ExternalContentOwnerKind,
+    ExternalContentRef,
+)
 from cayu.sessions._interaction_transitions import (
     InteractionTransitionReceiptResult,
     InteractionTransitionResult,
@@ -559,6 +563,9 @@ class SessionStore(ABC):
     # Versioned proof for authenticated peer-content append/readback.  Stores
     # must implement the exact append-key CAS before advertising this value.
     peer_content_version: ClassVar[int | None] = None
+    # Versioned proof that a publication's ``operation_contents`` and long peer text
+    # commit atomically with the record that names them, and go with their session.
+    external_content_version: ClassVar[int | None] = None
 
     async def _prepare_session_creation_target(self, target, *, authority):
         raise NotImplementedError("This SessionStore does not support creation decisions.")
@@ -2196,12 +2203,22 @@ class SessionStore(ABC):
         This fence is not a persisted message freshness condition.
         """
 
+    async def load_external_content(
+        self, owner_kind: ExternalContentOwnerKind, owner_key: str, ref: ExternalContentRef
+    ) -> str:
+        """Return the exact body a record names, or raise ``ExternalContentUnavailable``.
+
+        The caller has authorized the read; a digest and length are not authority.
+        """
+        raise NotImplementedError("This SessionStore does not store content beside records.")
+
     async def append_peer_content(
         self,
         request: PeerContentAppendRequest,
         *,
         qualify_target: Callable[[Session], None] | None = None,
         pending_transcript_cursor: int | None = None,
+        text: str | None = None,
     ) -> PeerContentReceipt:
         """Atomically append or replay one authenticated peer occurrence.
 
@@ -2212,6 +2229,8 @@ class SessionStore(ABC):
         Missing qualification permits only pending/excluded decisions or replay.
         pending_transcript_cursor is a receiving-owner fence for servicing an
         already retained exact pending operation. It never changes caller intent.
+        text is the exact text that a PeerContentReference payload names. The store
+        keeps it only while the append is pending; a replay does not need it.
         """
         raise NotImplementedError("This SessionStore does not support peer content.")
 

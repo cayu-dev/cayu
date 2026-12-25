@@ -22024,6 +22024,18 @@ reads to reclaim capacity.
 Separate maintenance capacity does
 not authorize cleanup that the receiving owner refuses.
 
+An export or delivery turn can fail after an owner committed its outcome, for example
+when a store stops answering. Later passes and `aclose()` then read that outcome from
+its owner, and it frees the maintenance slot. A turn without an outcome is not run
+again, because its work may still be under way somewhere. It stays retained until its
+request closes, its destination is excluded, or its deadline passes. The host then
+excludes that destination itself: the session's owner excludes or retires the export,
+and the receiving session's owner excludes a delivery that was already prepared, so
+nothing can publish or append it later. Only that record frees the slot, not the
+failure. These writes need `request_control` in the context of the source or rule, and
+the export policy must admit the peer exclusion of a prepared delivery. While access or
+a store is missing, the turn stays retained and the host tries again.
+
 `host.inspect()`, `service_once()` and `aclose()` return `HostInspection`.
 Its counts describe local active/uncertain work, retained failures, pending reads,
 and observed blocked work; they are not global pending totals. `serviced` counts

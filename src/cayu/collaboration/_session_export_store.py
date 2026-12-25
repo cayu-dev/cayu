@@ -31,6 +31,11 @@ from cayu.collaboration._permits import PermitCommand
 from cayu.collaboration._preparation import contract_bytes
 from cayu.collaboration._producer_bounds import MAX_OUTPUT_DESTINATIONS
 from cayu.collaboration._session_export_bounds import initiator_bytes
+from cayu.collaboration._session_export_output import (
+    MAX_ENCODED_OUTPUT_BYTES,
+    output_bytes,
+    output_commitment,
+)
 from cayu.collaboration.exports import (
     ExportDigest,
     SessionExportAuthorization,
@@ -40,16 +45,28 @@ from cayu.collaboration.exports import (
     SessionExportReceipt,
     SessionExportRequest,
     SessionExportSettlementReceipt,
+    SessionExportUnavailable,
+)
+from cayu.messages import TextPart
+from cayu.sessions._external_content import (
+    ExternalContentRef,
+    ExternalContentUnavailable,
+    operation_content_key,
 )
 from cayu.vaults.redaction import SecretRedactor
 
 if TYPE_CHECKING:
     from cayu.events import Event
     from cayu.sessions.records import Session, TranscriptRecord
+    from cayu.sessions.store import SessionStore
 
 ROOT_KEY = "session_exports"
 OPERATION_PREFIX = "session-export:"
 NAMESPACE_KEY = OPERATION_PREFIX + "namespace"
+#: Charged for one export's records. Text stored beside them is charged on top of it.
+EXPORT_RESERVATION_BYTES = 64 * 1024
+#: Output that every released version reads inside its record.
+INLINE_OUTPUT_BYTES = 8 * 1024
 
 
 def encoded(value: object) -> bytes:
@@ -74,6 +91,24 @@ def source_bytes(records: Sequence[TranscriptRecord]) -> bytes:
         "export source",
         max_nesting=MAX_DURABLE_JSON_ENVELOPE_NESTING,
     )
+
+
+def selected_source_size(records: Sequence[TranscriptRecord]) -> int:
+    """Bytes of the content selected for a projector: text as itself, the rest as JSON."""
+    size = 0
+    for record in records:
+        for part in record.message.content:
+            if isinstance(part, TextPart):
+                size += len(part.text.encode("utf-8", "surrogatepass"))
+            else:
+                size += len(
+                    canonical_durable_json_bytes(
+                        part.model_dump(mode="json", warnings=False),
+                        "export source",
+                        max_nesting=MAX_DURABLE_JSON_ENVELOPE_NESTING,
+                    )
+                )
+    return size
 
 
 def operation_key(operation: ContractValue) -> str:
@@ -148,8 +183,14 @@ class ExportValidationFailure(ContractValue):
 
     request: SessionExportRequest
     source_commitment: ExportDigest
+    # Each refuses this request for good, so an owner can close it. A limit that clears,
+    # such as pending capacity, is never retained.
     reason: Literal[
-        "validator_rejected", "projection_too_large", "source_too_large", "record_too_large"
+        "validator_rejected",
+        "projection_too_large",
+        "source_too_large",
+        "record_too_large",
+        "retained_capacity",
     ]
 
 
@@ -183,7 +224,10 @@ class ExportPreparation(ContractValue):
 
 class ExportRecord(ContractValue):
     receipt: SessionExportReceipt
-    payload_json: str
+    # The output itself, as every released version wrote it, or the name of the output
+    # stored beside this record. One field, so an inline record keeps its stored form and
+    # every digest taken of it.
+    payload_json: str | ExternalContentRef
     state: Literal["pending", "released", "retired"] = "pending"
     settlement: SessionExportSettlementReceipt | None = None
     reserved_bytes: StrictInt = Field(ge=1, le=64 * 1024 * 1024)
@@ -194,13 +238,16 @@ class ExportRecord(ContractValue):
         expected = self.receipt.expected
         initiator_bytes(expected.initiator)
         authorization = expected.intent.authorization
-        payload = json.loads(self.payload_json)
-        if (
-            type(payload) is not dict
-            or encoded(payload).decode() != self.payload_json
-            or len(encoded(payload)) > 8192
-            or digest(payload) != expected.intent.output_commitment
-            or expected.initiator != authorization.initiating_identity()
+        if expected.initiator != authorization.initiating_identity():
+            raise ValueError("Conflicting export evidence.")
+        payload = self.payload_json
+        if isinstance(payload, str):
+            if len(payload.encode("utf-8")) > INLINE_OUTPUT_BYTES:
+                raise ValueError("Conflicting export evidence.")
+            self.parse_output(payload)
+        elif (
+            payload.sha256 != expected.intent.output_commitment
+            or payload.byte_length > MAX_ENCODED_OUTPUT_BYTES
         ):
             raise ValueError("Conflicting export evidence.")
         if (expected.initiator.participant is not None) != (self.admission is not None):
@@ -213,13 +260,7 @@ class ExportRecord(ContractValue):
         ):
             raise ValueError("Export receipt conflicts with participant admission.")
         release = expected.intent.release_receipt
-        if release is not None and (
-            release.expected.source_owner != expected.source
-            or set(payload) != {"text"}
-            or type(payload["text"]) is not str
-            or sha256(payload["text"].encode("utf-8")).hexdigest()
-            != release.expected.request.text_commitment
-        ):
+        if release is not None and release.expected.source_owner != expected.source:
             raise ValueError("Payload conflicts with exact reviewed content.")
         if self.state == "pending":
             if self.settlement is not None:
@@ -237,6 +278,49 @@ class ExportRecord(ContractValue):
             raise ValueError("Conflicting settlement evidence.")
         return self
 
+    @property
+    def expected_reservation(self) -> int:
+        payload = self.payload_json
+        stored = 0 if isinstance(payload, str) else payload.byte_length
+        return EXPORT_RESERVATION_BYTES + stored
+
+    def parse_output(self, canonical: str) -> dict[str, Any]:
+        """Check complete output, inline or loaded, against everything the receipt binds."""
+        intent = self.receipt.expected.intent
+        payload = json.loads(canonical)
+        raw = canonical.encode("utf-8")
+        if (
+            type(payload) is not dict
+            or output_bytes(payload) != raw
+            or output_commitment(raw) != intent.output_commitment
+        ):
+            raise ValueError("Conflicting export evidence.")
+        if intent.release_receipt is not None and (
+            set(payload) != {"text"}
+            or type(payload["text"]) is not str
+            or sha256(payload["text"].encode("utf-8")).hexdigest()
+            != intent.release_receipt.expected.request.text_commitment
+        ):
+            raise ValueError("Payload conflicts with exact reviewed content.")
+        return payload
+
+
+async def load_output(store: SessionStore, session_id: str, record: ExportRecord) -> dict[str, Any]:
+    """Return the complete exported output, or refuse; the caller holds read authority."""
+    payload = record.payload_json
+    if isinstance(payload, str):
+        return record.parse_output(payload)
+    key = operation_key(record.receipt.expected.intent.request.ref.operation)
+    try:
+        with read_scope(session_id):
+            body = await store.load_external_content(
+                "session_operation", operation_content_key(session_id, key), payload
+            )
+        # The store owns this check; a store that skips it must still not disclose.
+        return record.parse_output(payload.require(body))
+    except (ExternalContentUnavailable, NotImplementedError, ValueError):
+        raise SessionExportUnavailable() from None
+
 
 class SettlementRecord(ContractValue):
     settlement: SessionExportSettlementReceipt
@@ -252,6 +336,7 @@ class ExportMutation:
     source_indices: tuple[int, ...] = ()
     source_commitment: str | None = None
     events: tuple[bytes, ...] = ()
+    contents: tuple[tuple[str, str], ...] = ()
 
 
 _MUTATION: ContextVar[ExportMutation | None] = ContextVar("session_export_mutation", default=None)
@@ -400,6 +485,7 @@ def validate_publication(
     operation_records: Mapping[str, Any],
     selected_transcript_rows: tuple[TranscriptRecord, ...],
     events: Sequence[Event],
+    operation_contents: Mapping[str, str],
 ) -> None:
     mutation = _MUTATION.get()
     if mutation is None:
@@ -410,6 +496,8 @@ def validate_publication(
         raise SessionExportConflict()
     project_checkpoint_root(current_checkpoint, proposed_checkpoint, session_id=session.id)
     if {key: encoded(value) for key, value in operation_records.items()} != dict(mutation.records):
+        raise SessionExportConflict()
+    if dict(operation_contents) != dict(mutation.contents):
         raise SessionExportConflict()
     if tuple(encoded(event.model_dump(mode="json")) for event in events) != mutation.events:
         raise SessionExportConflict()

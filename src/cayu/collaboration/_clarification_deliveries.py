@@ -23,7 +23,11 @@ from cayu.collaboration._contracts import (
 from cayu.collaboration.clarifications import ClarificationQuestion, ClarificationReply
 from cayu.collaboration.exports import SessionExportRequest
 from cayu.collaboration.participants import ParticipantRef
-from cayu.collaboration.peer_content import PeerContentAppendRequest, PeerContentReceipt
+from cayu.collaboration.peer_content import (
+    PeerContentAppendRequest,
+    PeerContentPayload,
+    PeerContentReceipt,
+)
 
 
 class ClarificationDeliveryIntent(ContractValue):
@@ -79,6 +83,7 @@ class ClarificationDeliveryIntent(ContractValue):
             or key.collaboration_generation != self.operation.generation
             or self.append.wake_policy != "none"
             or self.append.attempt_key.deadline_at_ms > self.question.deadline_at_ms
+            or not isinstance(occurrence.payload, PeerContentPayload)
             or occurrence.payload.artifact_commitments
         ):
             raise ValueError("Clarification delivery conflicts with its source or target.")

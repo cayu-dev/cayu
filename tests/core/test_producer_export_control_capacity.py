@@ -206,10 +206,10 @@ async def test_full_optional_export_pool_preserves_producer_exclusion_and_unrela
 
 @pytest.mark.anyio
 async def test_producer_export_size_refusal_matches_session_export(native_stores, monkeypatch):
-    values, context = await completed_export_scenario(
-        native_stores, monkeypatch, visible_text="x" * 9000, output_bytes=16_384
-    )
+    values, context = await completed_export_scenario(native_stores, monkeypatch)
     app, command = values[0], values[6]
+    projector = app._session_export_coordinator.projectors[command.destinations[0].projector]
+    monkeypatch.setattr(projector, "project", lambda source: {"text": "x" * (128 * 1024 + 1)})
     destination = command.destinations[0].operation
     # The second call reads the retained rejection back, as after a lost acknowledgement.
     for _ in range(2):

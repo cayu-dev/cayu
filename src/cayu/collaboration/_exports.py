@@ -299,6 +299,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "PeerContentOccurrence": ("cayu.collaboration.peer_content", "PeerContentOccurrence"),
     "PeerContentPayload": ("cayu.collaboration.peer_content", "PeerContentPayload"),
     "PeerContentReceipt": ("cayu.collaboration.peer_content", "PeerContentReceipt"),
+    "PeerContentReference": ("cayu.collaboration.peer_content", "PeerContentReference"),
     "PeerContentUnavailable": ("cayu.collaboration.peer_content", "PeerContentUnavailable"),
     "PeerDeliveryAttemptKey": ("cayu.collaboration.peer_content", "PeerDeliveryAttemptKey"),
     "PeerModelAttemptOrigin": ("cayu.collaboration.peer_content", "PeerModelAttemptOrigin"),

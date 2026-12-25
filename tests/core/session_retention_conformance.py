@@ -24,6 +24,7 @@ from cayu.events import Event, EventType
 from cayu.messages import Message
 from cayu.sessions._checkpoint_mutations import SessionRuntimePublicationConflict
 from cayu.sessions._model_stage import MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY
+from cayu.sessions._operation_records import SessionOperationPublication
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.execution import _ExecutionOwner
 from cayu.sessions.records import MAX_SESSION_ID_BYTES, SessionIdentity, SessionStatus
@@ -453,6 +454,42 @@ async def assert_budget_takes_children_first(harness: RetentionHarness) -> None:
         policy(mode=RetentionMode.DELETE, max_bytes=1, dry_run=False)
     )
     assert item_ids(report) == ["a-root"]
+
+
+async def assert_deletion_size_includes_stored_bodies(harness: RetentionHarness) -> None:
+    bodies = {"operation": "x" * 100_000, "é": "é" * 50_000}
+
+    def publish(_session, checkpoint, _record):
+        return SessionOperationPublication(
+            checkpoint=checkpoint or {},
+            operation_records={key: {"stored": key} for key in bodies},
+            operation_contents=bodies,
+        )
+
+    store = harness.store
+    await create_retention_session(harness, "c-long")
+    await store.publish_session_operation(
+        "c-long", idempotency_key="operation", operation_transform=publish, events=[]
+    )
+    # A body counts for its session, whichever kind of owner names it.
+    await harness.sql(
+        "INSERT INTO cayu_external_contents "
+        "(owner_kind, owner_key, session_id, sha256, byte_length, body) "
+        "VALUES ('another_kind', 'waiting', 'c-long', 'digest', 7, 'waiting')"
+    )
+    await harness.age(days=1)
+    await create_retention_session(harness, "d-next")
+    await harness.age()
+    every = await store.apply_retention_policy(policy(mode=RetentionMode.DELETE))
+    size = {item.item_id: item.bytes for item in every.items}
+    assert 200_007 <= size["c-long"] - size["d-next"] < 201_000
+    applied = await store.apply_retention_policy(
+        policy(mode=RetentionMode.DELETE, max_bytes=150_000, dry_run=False)
+    )
+    assert item_ids(applied) == ["c-long"] and applied.deferred_count == 1
+    [entry] = (await store.load_retention_audit(applied.audit_id)).entries
+    assert entry.bytes == applied.items[0].bytes == size["c-long"]
+    assert await store.load("d-next") is not None
 
 
 async def assert_checkpoint_dependency_protects(harness: RetentionHarness) -> None:
@@ -1006,6 +1043,7 @@ SCENARIOS: tuple[Callable[[RetentionHarness], Awaitable[None]], ...] = (
     assert_pending_clarification_protects,
     assert_lineage_is_pruned_whole,
     assert_budget_takes_children_first,
+    assert_deletion_size_includes_stored_bodies,
     assert_checkpoint_dependency_protects,
     assert_snapshot_pin_protects,
     assert_eval_reference_protects,

@@ -42,19 +42,23 @@ from cayu.sessions.records import SessionIdentity
 from cayu.sessions.requests import RunRequest
 
 
-def _store_factory(backend, tmp_path, request):
+def _store_factory(backend, tmp_path, request, *, codec=None):
     if backend == "memory":
-        store = InMemorySessionStore()
+        store = InMemorySessionStore(public_authority_alias_codec=codec)
         return lambda: store
     if backend == "sqlite":
         from cayu.storage.sqlite import SQLiteSessionStore
 
-        return lambda: SQLiteSessionStore(tmp_path / "creation-fence.sqlite")
+        return lambda: SQLiteSessionStore(
+            tmp_path / "creation-fence.sqlite", public_authority_alias_codec=codec
+        )
     from cayu.storage.migrations import SchemaMode
     from cayu.storage.postgres import PostgresSessionStore
 
     dsn = request.getfixturevalue("postgres_dsn")
-    return lambda: PostgresSessionStore(dsn, schema_mode=SchemaMode.CREATE)
+    return lambda: PostgresSessionStore(
+        dsn, schema_mode=SchemaMode.CREATE, public_authority_alias_codec=codec
+    )
 
 
 async def _application(store, collaboration, registration_value, *, batches=()):

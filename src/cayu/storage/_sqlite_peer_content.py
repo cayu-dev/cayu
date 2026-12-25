@@ -40,6 +40,7 @@ from cayu.sessions.transcript_input import (
 )
 from cayu.storage import _creation_fence
 from cayu.storage import _event_chain as event_chain
+from cayu.storage import _external_content_sql as external_content_ops
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage._sqlite_connection import SQLiteOperationRunner
 
@@ -50,6 +51,7 @@ async def append_peer_content(
     *,
     qualify_target: Callable[[Session], None] | None = None,
     pending_transcript_cursor: int | None = None,
+    text: str | None = None,
     load_unlocked: Callable[[str], Session | None],
     ownership_clock: Callable[[], datetime],
 ) -> PeerContentReceipt:
@@ -83,7 +85,12 @@ async def append_peer_content(
                 "WHERE append_key_json = ? OR operation_key = ?",
                 (key, request.operation_key),
             ).fetchone()
-            from cayu.storage._peer_attempts import historical_replay, replay_or_advance
+            from cayu.storage._peer_attempts import (
+                historical_replay,
+                pending_text,
+                replay_or_advance,
+                stores_text,
+            )
 
             historical = historical_replay(
                 request,
@@ -271,6 +278,7 @@ async def append_peer_content(
                             append_key=request.append_key,
                             projection_id=request.append_key.projection_id,
                             operation_key=request.operation_key,
+                            text=text,
                         ),
                     ),
                 )
@@ -303,7 +311,7 @@ async def append_peer_content(
                         queue_id,
                         target_id,
                         request.operation_key,
-                        request.occurrence.payload.text,
+                        request.occurrence.require_text(text),
                         sqlite_records.json_dumps(message.model_dump(mode="json")),
                         str(delivery_mode),
                         session.run_epoch,
@@ -408,6 +416,11 @@ async def append_peer_content(
                 "request_json=excluded.request_json, receipt_json=excluded.receipt_json",
                 (request.operation_key, request.model_dump_json(), result.model_dump_json()),
             )
+            if stores_text(request):
+                external_content_ops.sqlite_delete(
+                    connection, "peer_content", request.operation_key
+                )
+                external_content_ops.sqlite_put(connection, pending_text(request, result, text))
             connection.commit()
             return result
         except BaseException:
@@ -696,6 +709,7 @@ async def exclude_peer_content(
                 "request_json=excluded.request_json, receipt_json=excluded.receipt_json",
                 (request.operation_key, request.model_dump_json(), result.model_dump_json()),
             )
+            external_content_ops.sqlite_delete(connection, "peer_content", request.operation_key)
             connection.commit()
             return result
         except BaseException:

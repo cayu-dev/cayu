@@ -22,6 +22,7 @@ from cayu.sessions._checkpoint_preservation import (
     _replace_checkpoint_preserving_completion_result_event_publications,
 )
 from cayu.sessions._closure_records import _check_closure_lineage_owner
+from cayu.sessions._external_content import ExternalContent
 from cayu.sessions._invocation_scope import _assert_session_run_epoch
 from cayu.sessions._model_stage import (
     MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY,
@@ -89,6 +90,7 @@ from cayu.sessions.records import (
     _validate_status_set,
 )
 from cayu.storage import _event_chain as event_chain
+from cayu.storage import _external_content_sql as external_content_ops
 from cayu.storage import _postgres_event_delivery as event_delivery_ops
 from cayu.storage import _postgres_locked_reads as locked_reads
 from cayu.storage import _postgres_model_stage as model_stage_ops
@@ -1017,6 +1019,7 @@ async def publish_checkpoint_events(
                     session_id=session_id,
                 )
                 operation_records: dict[str, dict[str, Any]] = {}
+                contents: tuple[ExternalContent, ...] = ()
                 model_completion_stage_release = None
                 if operation_read:
                     if context_view_compaction_cursor is None:
@@ -1054,6 +1057,7 @@ async def publish_checkpoint_events(
                         publication.operation_records,
                         "operation_records",
                     )
+                    contents = publication.external_contents(session_id)
                     model_completion_stage_release = publication.model_completion_stage_release
                     _validate_session_operation_record_keys(operation_records)
                     indices = session_exports.selected_transcript_indices(session_id=session_id)
@@ -1093,6 +1097,7 @@ async def publish_checkpoint_events(
                             operation_records=operation_records,
                             selected_transcript_rows=selected_rows,
                             events=copied_events,
+                            operation_contents=publication.operation_contents,
                         )
                 else:
                     if checkpoint_transform is not None:
@@ -1158,6 +1163,7 @@ async def publish_checkpoint_events(
                             for key, record in operation_records.items()
                         ],
                     )
+                await external_content_ops.postgres_put(cur, contents)
                 if model_completion_stage_release is not None:
                     _, _, preparation_key, terminal_key = _model_completion_stage_storage_identity(
                         session_id,

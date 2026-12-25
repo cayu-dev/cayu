@@ -106,6 +106,7 @@ from cayu.runtime._model_completion_contracts import (
 )
 from cayu.runtime._model_completion_recovery import ModelCompletionRecovery, _FutureModelStage
 from cayu.runtime._outcome_decision_settlement import completed_outcome
+from cayu.runtime._peer_content_qualification import require_portable_peer_content
 from cayu.runtime._pending_tool_round_recovery import PendingToolRoundRecovery
 from cayu.runtime._policy_wire import decode as decode_policy_evidence
 from cayu.runtime._recovery_ownership import (
@@ -312,7 +313,6 @@ from cayu.execution_units import (
 )
 from cayu.messages import (
     Message,
-    MessageRole,
     detach_message,
 )
 from cayu.observability.hooks import (
@@ -2910,7 +2910,11 @@ class SessionEngine(BeforeStopPolicies):
         return result
 
     async def append_peer_content(
-        self, request: PeerContentAppendRequest, *, pending_transcript_cursor: int | None = None
+        self,
+        request: PeerContentAppendRequest,
+        *,
+        pending_transcript_cursor: int | None = None,
+        text: str | None = None,
     ) -> PeerContentReceipt:
         """Admit peer content through the runtime session owner.
 
@@ -2940,37 +2944,14 @@ class SessionEngine(BeforeStopPolicies):
                 ]
             for provider_name, model in targets:
                 provider = self._get_registered_provider(provider_name).provider
-                qualification = provider.preflight_portable_messages(
-                    model=model,
-                    messages=[
-                        Message(
-                            role=MessageRole.ASSISTANT,
-                            content=(
-                                request.occurrence.to_message_part(
-                                    append_key=request.append_key,
-                                    projection_id=request.append_key.projection_id,
-                                    operation_key=request.operation_key,
-                                ),
-                            ),
-                        )
-                    ],
-                    tools=[],
-                )
-                if qualification is not None:
-                    import inspect
-
-                    from cayu.collaboration.peer_content import PeerContentUnavailable
-
-                    if inspect.iscoroutine(qualification):
-                        qualification.close()
-                    raise PeerContentUnavailable(
-                        "Peer provider qualification must complete synchronously."
-                    )
+                require_portable_peer_content(provider, model, request, text=text)
 
         return await self.session_store.append_peer_content(
             request,
             qualify_target=qualify_target,
             pending_transcript_cursor=pending_transcript_cursor,
+            # A store written before this argument existed never sees it.
+            **({} if text is None else {"text": text}),
         )
 
     async def _deliver_queued_session_messages(

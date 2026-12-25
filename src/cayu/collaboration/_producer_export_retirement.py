@@ -69,6 +69,9 @@ async def read_retired_export_native(
         )
     from cayu.collaboration._producer_export_absence import read_exclusion
 
+    if raw is None and intent.state == "prepared" and allow_pending:
+        # Its cleanup has not reached this owner yet, for example after a crash.
+        return None
     future = read_exclusion(raw, command, closure, intent, redactor=redactor)
     if future is not None:
         return future

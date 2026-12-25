@@ -7,6 +7,7 @@ from tests.core.test_prepared_admission_public import native_stores as native_st
 from tests.core.test_prepared_admission_public import prepared_scenario
 
 from cayu.collaboration._contracts import ExactMatch, ObjectRef
+from cayu.collaboration._producer_bounds import MAX_OUTPUT_BYTES
 from cayu.collaboration._producer_contracts import (
     ProducerDeliveryDestination,
     ProducerOutputLimits,
@@ -333,7 +334,7 @@ async def test_output_contract_from_real_admission_is_bounded_and_non_dispatchin
         {"destinations": (destination, destination)},
         {"limits": proposal.limits.model_copy(update={"deadline_at_ms": deadline + 1})},
         {"limits": proposal.limits.model_copy(update={"output_bytes": True})},
-        {"limits": proposal.limits.model_copy(update={"output_bytes": 65537})},
+        {"limits": proposal.limits.model_copy(update={"output_bytes": MAX_OUTPUT_BYTES + 1})},
         {"admission": admission.model_copy(update={"prepared": None})},
     ):
         with pytest.raises(ValueError):

@@ -226,6 +226,7 @@ _POSTGRES_TABLES = (
     "cayu_session_message_queue",
     "cayu_checkpoints",
     "cayu_session_operations",
+    "cayu_external_contents",
     "cayu_local_execution_attempts",
     "cayu_tasks",
     "cayu_participant_session_bindings",

@@ -35,6 +35,7 @@ from enum import StrEnum
 from cayu.storage._artifact_index_schema import ARTIFACT_INDEX_REVISION
 from cayu.storage._eval_view_summary_schema import EVAL_VIEW_SUMMARIES_REVISION
 from cayu.storage._event_chain_schema import EVENT_CHAIN_REVISION
+from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._knowledge_lookup_schema import KNOWLEDGE_LOOKUP_TOTALS_REVISION
 from cayu.storage._knowledge_validity_schema import (
     KNOWLEDGE_CHECK_RENEWALS_REVISION,
@@ -883,6 +884,16 @@ REVISIONS: tuple[Revision, ...] = (
     # revision 161's. Task stores require it.
     Revision(
         revision=TASK_FIRST_START_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_external_contents keeps text too large for the record that names it. A table of
+    # its own: older binaries never read it and keep working, and the foreign key erases a
+    # session's text when they delete the session. They cannot read a record that names
+    # text kept there, which no older binary writes. The floor stays at revision 161's.
+    # Session stores require it.
+    Revision(
+        revision=EXTERNAL_CONTENT_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

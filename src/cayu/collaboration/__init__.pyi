@@ -306,6 +306,7 @@ from cayu.collaboration.peer_content import PeerContentExposureRequest as PeerCo
 from cayu.collaboration.peer_content import PeerContentOccurrence as PeerContentOccurrence
 from cayu.collaboration.peer_content import PeerContentPayload as PeerContentPayload
 from cayu.collaboration.peer_content import PeerContentReceipt as PeerContentReceipt
+from cayu.collaboration.peer_content import PeerContentReference as PeerContentReference
 from cayu.collaboration.peer_content import PeerContentUnavailable as PeerContentUnavailable
 from cayu.collaboration.peer_content import PeerDeliveryAttemptKey as PeerDeliveryAttemptKey
 from cayu.collaboration.peer_content import PeerModelAttemptOrigin as PeerModelAttemptOrigin
@@ -591,6 +592,7 @@ __all__ = [
     "PeerContentOccurrence",
     "PeerContentPayload",
     "PeerContentReceipt",
+    "PeerContentReference",
     "PeerContentUnavailable",
     "PeerDeliveryAttemptKey",
     "PeerModelAttemptOrigin",
