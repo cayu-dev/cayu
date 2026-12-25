@@ -1572,6 +1572,14 @@ class RecoveryCoordinator:
             redactor=self._secret_redactor,
             field_name="UserInputResponse.structured_output",
         )
+        # The timer supplies only the answer. Restore the invocation's live policies
+        # for validation and any child wait without changing the timer's request digests.
+        if wake_delivery and not response.loop_policies and active_profile is not None:
+            policies = self._foreground_gate_policy_owner.for_invocation(
+                loaded_session, active_profile
+            )
+            if policies:
+                response = response.model_copy(update={"loop_policies": policies})
 
         (
             execution_profile_snapshot,

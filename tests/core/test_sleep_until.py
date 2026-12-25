@@ -1107,6 +1107,79 @@ def test_a_session_can_sleep_again_after_it_wakes() -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.anyio
+async def test_queued_turn_wakes_with_request_policy_after_final_tool_approval() -> None:
+    from tests.core.test_external_wait_request_policies import RequestStopPolicy
+    from tests.core.test_tool_completion import FinalTool, call, request
+
+    from cayu.approvals import ToolApprovalDecision, ToolApprovalRequest
+    from cayu.sessions import EnqueueSessionMessageRequest
+    from cayu.tools.policy import AlwaysRequireApprovalToolPolicy
+
+    clock, store = _Clock(), InMemorySessionStore()
+    app = CayuApp(
+        session_store=store,
+        task_store=InMemoryTaskStore(clock=clock),
+        clock=clock,
+        enable_logging=False,
+    )
+    sleep = [
+        ModelStreamEvent.tool_call(
+            id="call_sleep", name="sleep_until", arguments={"duration_seconds": 30}
+        ),
+        ModelStreamEvent.completed({"finish_reason": "tool_calls"}),
+    ]
+    answer = [ModelStreamEvent.text_delta("Awake"), ModelStreamEvent.completed()]
+    app.register_provider(_StableScriptedProvider([call(), sleep, answer]), default=True)
+    app.register_agent(
+        AgentSpec(name="support", model="scripted-model"),
+        tools=[FinalTool(), SleepUntilTool()],
+        tool_policy=AlwaysRequireApprovalToolPolicy(tools=["ask_customer"]),
+    )
+    policy = RequestStopPolicy()
+    sid = "queued-sleep"
+    try:
+        run = request(
+            session_id=sid,
+            tool_completion={"tool_names": ["ask_customer"]},
+            loop_policies=(policy,),
+        )
+        approval = None
+        async for event in app.run(run):
+            if event.type is EventType.MODEL_STARTED:
+                await app.enqueue_session_message(
+                    EnqueueSessionMessageRequest(
+                        session_id=sid,
+                        idempotency_key="follow-up",
+                        content="Wait, then report",
+                        delivery_mode="on_idle",
+                    )
+                )
+            if event.type is EventType.TOOL_CALL_APPROVAL_REQUESTED:
+                approval = event
+        assert approval is not None
+        decision = ToolApprovalRequest(
+            session_id=sid,
+            approval_id=approval.payload["approval_id"],
+            tool_round_id=approval.payload["tool_round_id"],
+            tool_call_id=approval.payload["tool_call_id"],
+            decision=ToolApprovalDecision.APPROVE,
+            loop_policies=(policy,),
+        )
+        events = [event async for event in app.resolve_tool_approval(decision)]
+        delivered = next(e for e in events if e.type is EventType.SESSION_MESSAGE_DELIVERED)
+        assert delivered.interaction_id != approval.interaction_id
+        pending = (await store.load_checkpoint(sid))["pending_wake"]["continuation"]
+        assert policy.calls == 0
+        clock.advance(30)
+        outcome = await deliver_session_wake(app, session_id=sid, wake_id=pending["input_id"])
+        assert outcome is SessionWakeOutcome.CONTINUED
+        assert policy.calls == 1
+        assert (await store.load(sid)).status is SessionStatus.COMPLETED
+    finally:
+        await app.aclose()
+
+
 def test_an_approval_gated_sleep_asks_first_and_never_sleeps_unapproved() -> None:
     from tests.core.test_tool_round_execution_identities import _SequencedProvider
 

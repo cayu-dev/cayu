@@ -3179,6 +3179,7 @@ class SessionEngine(BeforeStopPolicies):
                     interaction_started_event=interaction_started_event,
                 )
                 _activate_session_interaction(session_id, delivery_interaction_id)
+                self._foreground_gate_policy_owner.retain_invocation(invocation_context)
                 if on_successor is not None:
                     # The successor owns the run from this commit on. Install
                     # it before any await, so every exit settles the successor.
@@ -8185,7 +8186,6 @@ class SessionEngine(BeforeStopPolicies):
                 model_step_run.rebind_queued_interaction(rebound)
                 tool_round_runner.rebind_queued_interaction(rebound)
                 invocation_context = rebound
-                self._foreground_gate_policy_owner.retain_invocation(invocation_context)
                 if run_ledger is not None:
                     run_ledger.rebind(rebound)
 
