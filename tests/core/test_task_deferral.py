@@ -131,6 +131,7 @@ def test_worker_defers_after_cleanup_and_completes_same_event(backend, sqlite_re
                 pending = await store.load_task(task.id)
                 assert pending.status is TaskStatus.PENDING
                 assert pending.worker_id is pending.lease_expires_at is pending.started_at is None
+                assert pending.first_started_at is not None
                 assert pending.result is pending.error is pending.completed_at is None
                 assert pending.available_at == clock.now + timedelta(seconds=2.5)
                 assert pending.claim_generation == calls[0] + 1
@@ -151,6 +152,7 @@ def test_worker_defers_after_cleanup_and_completes_same_event(backend, sqlite_re
                 assert calls == [1, 3]
                 done = await store.load_task(task.id)
                 assert done.status is TaskStatus.COMPLETED and done.invocation == task.invocation
+                assert done.first_started_at == pending.first_started_at
                 after = await store.load_task_retry_key(key)
                 assert after.attempts == after.settled_attempts == 1
                 assert after.elapsed_deadline == before.elapsed_deadline

@@ -544,6 +544,8 @@ worker and lease, the validator and the evidence), and `status_payload["restart"
 carries the same details, so the next handler can tell it is a restart and decide
 what to reuse. Use new session ids on the new attempt, for example ones that
 include `restart_count`.
+`started_at` is the latest run's start; `first_started_at` keeps when the work first
+started, so show `task.first_started_at or task.started_at` for the whole of it.
 
 Restarts after worker loss are capped: two by default, set with
 `max_abandoned_restarts=` on the worker, `max_restarts=` on

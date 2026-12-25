@@ -3815,6 +3815,13 @@ class ApiTaskDetail(ApiTaskListItem):
     error: dict[str, Any] | None
     metadata: dict[str, Any]
     started_at: str | None
+    first_started_at: str | None = Field(
+        default=None,
+        description=(
+            "When the work first started, for a task that was restarted or put off since; "
+            "`started_at` is then the latest run's start."
+        ),
+    )
 
 
 class TaskFailureScrubRequest(ApiBaseModel):

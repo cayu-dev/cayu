@@ -210,6 +210,9 @@ The handler can tell a restart from a first run by `task.restart_count`. It
 doesn't have to: with the next two parts, a rerun from the top skips the work
 that finished.
 
+A restart clears `task.started_at`, and the next attempt sets its own. To show when
+the whole run began, read `task.first_started_at or task.started_at`.
+
 ## Hand the task over on a deploy
 
 On Cayu Cloud a worker run with `--until-idle` finishes on the release it started from,

@@ -1438,6 +1438,7 @@ def _print_task(payload: dict[str, Any]) -> None:
         "worker_id",
         "lease_expires_at",
         "created_at",
+        "first_started_at",
         "started_at",
         "updated_at",
         "completed_at",

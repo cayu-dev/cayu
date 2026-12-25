@@ -12,12 +12,17 @@ from cayu.tasks import TaskCreate, TaskStatus, run_task_worker
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 @pytest.mark.parametrize("grouped", [False, True])
-def test_shutdown_refused_task_group_returns_work_to_the_queue(backend, grouped, tmp_path):
+@pytest.mark.parametrize("restartable", [False, True])
+def test_shutdown_refused_task_group_returns_work_to_the_queue(
+    backend, grouped, restartable, tmp_path
+):
     async def scenario():
         store = _task_store(backend, tmp_path)
         app = _app(store)
         reopened = None
-        created = await app.create_task(TaskCreate(type="demo", title="still needs processing"))
+        created = await app.create_task(
+            TaskCreate(type="demo", title="still needs processing", restartable=restartable)
+        )
 
         async def handler(owned_app, task, worker_id):
             # As in the existing shutdown tests, the app seals after the task
@@ -44,6 +49,10 @@ def test_shutdown_refused_task_group_returns_work_to_the_queue(backend, grouped,
                 None,
                 None,
             ), "A shutdown refusal wrapped by TaskGroup permanently failed undispatched work"
+
+            assert current.restart_count == int(restartable)
+            # The handler ran, so a restart keeps when the work began.
+            assert (current.first_started_at is not None) is restartable
 
             # It must be processable by a new application, without an operator
             # having to repair or recreate a falsely failed task.

@@ -103,7 +103,7 @@ from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage._sqlite_connection import _run_off_thread_with_connection_ownership
-from cayu.storage._task_worker_stop_schema import TASK_WORKER_STOP_REVISION
+from cayu.storage._task_first_start_schema import TASK_FIRST_START_REVISION
 from cayu.storage.targets import require_sqlite_store_allowed
 from cayu.tasks import _verified_work_policy as verified_work_support
 from cayu.tasks._cancellation import (
@@ -451,7 +451,7 @@ def _busy_concurrency_key_sql(prefix: Literal["", "busy."] = "") -> str:
     )
 
 
-_SQLITE_TASK_MIN_REQUIRED_REVISION = TASK_WORKER_STOP_REVISION
+_SQLITE_TASK_MIN_REQUIRED_REVISION = TASK_FIRST_START_REVISION
 _CONTINUATION_CANDIDATE_SAVEPOINT = "cayu_continuation_candidate"
 # Statuses whose unadmitted schedule the expiry sweep settles; the wakeup
 # observation must report exactly these.
@@ -1427,7 +1427,7 @@ class SQLiteTaskStore(TaskStore):
                 status_reason = ?, status_payload_json = ?, result_json = ?, error_json = ?,
                 updated_at = ?, started_at = ?, completed_at = ?, retry_series_json = ?,
                 work_contract_json = ?, available_at = ?, schedule_json = ?, restart_count = ?,
-                restart_history_json = ?, claim_generation = ?
+                restart_history_json = ?, claim_generation = ?, first_started_at = COALESCE(?, first_started_at)
             WHERE id = ?
             """,
             (
@@ -1460,6 +1460,7 @@ class SQLiteTaskStore(TaskStore):
                 task.restart_count,
                 sqlite_records.restart_history_json(task),
                 task.claim_generation,
+                sqlite_records.format_optional_datetime(task.first_started_at),
                 task.id,
             ),
         )
@@ -4534,9 +4535,9 @@ class SQLiteTaskStore(TaskStore):
                     retry_series_json,
                     work_contract_json,
                     schedule_json, restartable, restart_count, concurrency_key,
-                    max_restarts, restart_history_json, claim_generation
+                    max_restarts, restart_history_json, claim_generation, first_started_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 sqlite_records.task_to_row_values(task),
             )
@@ -6554,8 +6555,8 @@ class SQLiteTaskStore(TaskStore):
                             result_json, error_json, metadata_json, created_at, updated_at,
                             started_at, completed_at, invocation_json, retry_series_json,
                             work_contract_json, schedule_json, restartable, restart_count, concurrency_key,
-                            max_restarts, restart_history_json, claim_generation
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            max_restarts, restart_history_json, claim_generation, first_started_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         sqlite_records.task_to_row_values(successor),
                     )
@@ -7730,7 +7731,7 @@ class SQLiteTaskStore(TaskStore):
                     raise WorkAttemptExecutionClaimLost(
                         "Admitted work attempts release ownership through proposal publication."
                     )
-                available_at = event_now = None
+                available_at = event_now = first_started_at = None
                 if defer_seconds is not None:
                     event_now = self._clock()
                     available_at = deferred_availability(
@@ -7740,6 +7741,8 @@ class SQLiteTaskStore(TaskStore):
                         now=event_now,
                         event=event,
                     )
+                    # A plain release may undo a claim whose handler never ran.
+                    first_started_at = task.first_started_at or task.started_at
                 cursor = self._connection.execute(
                     """
                     UPDATE cayu_tasks
@@ -7747,6 +7750,7 @@ class SQLiteTaskStore(TaskStore):
                         worker_id = NULL,
                         lease_expires_at = NULL,
                         claim_generation = claim_generation + 1,
+                        first_started_at = COALESCE(?, first_started_at),
                         started_at = NULL,
                         available_at = COALESCE(?, available_at),
                         updated_at = ?
@@ -7761,6 +7765,7 @@ class SQLiteTaskStore(TaskStore):
                     """,
                     (
                         str(TaskStatus.PENDING),
+                        sqlite_records.format_optional_datetime(first_started_at),
                         sqlite_records.format_optional_datetime(available_at),
                         sqlite_records.format_datetime(now),
                         task_id,

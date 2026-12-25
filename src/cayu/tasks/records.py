@@ -432,11 +432,23 @@ class Task(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     started_at: datetime | None = None
+    #: When the work first started, kept once a restart or a deferral has cleared
+    #: ``started_at``, which then says when the latest run did. ``None`` until then. Stores
+    #: keep it in a column of its own: serialized tasks leave it out, so the copies kept in
+    #: receipts stay readable by the previous release, and it doesn't count in ``==``. A
+    #: receipt read back from a database has none: load the task for it.
+    first_started_at: datetime | None = Field(default=None, exclude=True)
     completed_at: datetime | None = None
     invocation: TaskInvocation = Field(frozen=True)
     schedule: TaskScheduleState | None = None
     retry_series: TaskRetrySeriesSnapshot | None = None
     work_contract: WorkContractRef | None = Field(default=None, frozen=True)
+
+    def __eq__(self, other: Any) -> bool:
+        # A copy read back from a receipt has no ``first_started_at``.
+        if type(other) is Task and other.first_started_at != self.first_started_at:
+            other = other.model_copy(update={"first_started_at": self.first_started_at})
+        return super().__eq__(other)
 
     @model_validator(mode="after")
     def validate_restart_policy(self) -> Task:
@@ -671,6 +683,7 @@ def copy_task(task: Task) -> Task:
         created_at=task.created_at,
         updated_at=task.updated_at,
         started_at=task.started_at,
+        first_started_at=task.first_started_at,
         completed_at=task.completed_at,
         invocation=copy_task_invocation(task.invocation),
         retry_series=(

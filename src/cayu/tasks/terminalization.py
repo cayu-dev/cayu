@@ -24,6 +24,7 @@ from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
     canonical_durable_json_bytes,
     copy_durable_json_object,
+    revalidate_model_input,
 )
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
 from cayu.tasks.records import (
@@ -158,7 +159,7 @@ class TaskTerminalizationReceipt(BaseModel):
     def copy_terminal_task(cls, value: Task) -> Task:
         if type(value) is not Task:
             raise TypeError("task must be a Task instance.")
-        return Task.model_validate(value.model_dump(mode="python"))
+        return revalidate_model_input(value, Task)
 
     @field_validator("committed_at")
     @classmethod
@@ -207,7 +208,7 @@ class TaskTerminalizationRetryResult(BaseModel):
     def copy_terminal_task(cls, value: Task) -> Task:
         if type(value) is not Task:
             raise TypeError("task must be a Task instance.")
-        return Task.model_validate(value.model_dump(mode="python"))
+        return revalidate_model_input(value, Task)
 
 
 class TaskTerminalizationUncertain(RuntimeError):
@@ -353,11 +354,12 @@ def _replay_task_terminalization_receipt(
         raise TaskTerminalizationConflict(
             "Task terminalization idempotency key conflicts with another intent."
         )
-    if current_task != receipt.task:
+    if current_task is None or current_task != receipt.task:
         raise TaskTerminalizationConflict(
             "Task terminalization receipt conflicts with the current terminal task."
         )
-    return receipt.task.model_copy(deep=True)
+    # The same task, with what its receipt leaves out (``Task.first_started_at``).
+    return current_task.model_copy(deep=True)
 
 
 def _bounded_task_terminalization_evidence(value: str) -> str:

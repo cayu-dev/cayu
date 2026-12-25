@@ -7098,6 +7098,18 @@
             "description": "Why the task failed, in one line: the error's type and the first line of its message, such as \"GitError: couldn't find remote ref refs/pull/217/head\". Redacted like the detail's error, then cut to 240 characters with an ellipsis. Null when the task has no error or the error has no type or message; the full error is in the task's detail.",
             "title": "Error Summary"
           },
+          "first_started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the work first started, for a task that was restarted or put off since; `started_at` is then the latest run's start.",
+            "title": "First Started At"
+          },
           "graph_id": {
             "anyOf": [
               {

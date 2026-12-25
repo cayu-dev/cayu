@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import io
 from datetime import timedelta
 
 import pytest
 
 from cayu import CayuApp
+from cayu.storage.jsonl_export import export_tasks, import_tasks
 from cayu.storage.sqlite import SQLiteTaskStore
 from cayu.tasks import (
     InMemoryTaskStore,
     TaskCreate,
     TaskStatus,
+    TaskTerminalizationRequest,
+    TaskTerminalKind,
     complete_managed_task,
     requeue_restartable_task,
     run_task_worker,
+    terminalize_task_with_retry,
 )
 from cayu.tasks.records import TaskClaimLost
 from cayu.tasks.terminalization import TaskTerminalizationConflict
@@ -98,6 +103,8 @@ def test_shutdown_waits_for_cleanup_then_requeues_or_respects_operator_cancel(
             assert current.status is TaskStatus.PENDING
             assert current.restart_count == 1
             assert current.worker_id is None and current.started_at is None
+            assert before.started_at is not None and before.first_started_at is None
+            assert current.first_started_at == before.started_at
             with pytest.raises(TaskClaimLost, match="exact worker claim"):
                 await store.start_task(current.id)
             if backend == "sqlite":
@@ -122,7 +129,10 @@ def test_shutdown_waits_for_cleanup_then_requeues_or_respects_operator_cancel(
                 )
                 == 1
             )
-            assert (await store.load_task(created.id)).status is TaskStatus.COMPLETED
+            finished = await store.load_task(created.id)
+            assert finished.status is TaskStatus.COMPLETED
+            # The run that finished it started later; when the work began isn't lost.
+            assert finished.started_at > finished.first_started_at == before.started_at
         finally:
             release.set()
             if not worker.done():
@@ -259,9 +269,26 @@ def test_postgres_restart_preserves_policy_and_rejects_stale_owner(postgres_dsn)
             await store.admit_ordinary_session_cleanup("retired-postgres-session")
             second = await store.claim_task("second")
             assert second.restartable and second.restart_count == 1
+            assert first.started_at is not None
+            assert second.first_started_at == first.started_at
             with pytest.raises(TaskClaimLost):
                 await requeue_restartable_task(store, first, "first")
-            await complete_managed_task(store, second, "second", {})
+            # A second restart keeps the first start, not the second.
+            second = await store.attach_task(
+                second.id,
+                session_id="second-postgres-session",
+                session_invocation=await task_backed_session_invocation(
+                    store, second.id, "second-postgres-session"
+                ),
+                worker_id="second",
+                lease_expires_at=second.lease_expires_at,
+            )
+            assert second.started_at > second.first_started_at
+            again = await requeue_restartable_task(store, second, "second")
+            assert again.first_started_at == first.started_at
+            second = await store.claim_task("second")
+            await _assert_a_receipt_leaves_out_the_first_start(store, second)
+            await _assert_a_plain_release_records_no_first_start(store)
         finally:
             await store.close()
 
@@ -683,5 +710,96 @@ def test_shutdown_preserves_restartable_post_terminal_cleanup(backend, tmp_path)
             await app.aclose()
             if backend == "sqlite":
                 await store.close()
+
+    asyncio.run(scenario())
+
+
+async def _assert_a_receipt_leaves_out_the_first_start(store, task) -> None:
+    """The previous release's workers read receipts, and refuse a field they don't know."""
+
+    assert task.first_started_at is not None
+    request = TaskTerminalizationRequest(
+        task_id=task.id,
+        worker_id=task.worker_id,
+        lease_expires_at=task.lease_expires_at,
+        idempotency_key="finish",
+        kind=TaskTerminalKind.COMPLETED,
+        result={},
+    )
+    result = await terminalize_task_with_retry(store, request)
+    done = result.task
+    assert done.first_started_at == task.first_started_at
+    receipt = await store.load_task_terminalization_receipt(task.id, "finish")
+    assert "first_started_at" not in receipt.task.model_dump(mode="json")
+    # The copy without it is still the same task, and an exact replay still answers.
+    assert receipt.task.model_copy(update={"first_started_at": None}) == done
+    replayed = await store.terminalize_task(request)
+    assert replayed.status is TaskStatus.COMPLETED
+    assert replayed.first_started_at == task.first_started_at
+    assert (await store.load_task(task.id)).first_started_at == task.first_started_at
+
+
+async def _assert_a_plain_release_records_no_first_start(store) -> None:
+    """A worker marks the start before it calls the handler, and may release without calling."""
+
+    async def claim():
+        claimed = await store.claim_task("worker")
+        assert claimed.id == created.id
+        return await store.mark_claimed_task_execution_started(
+            claimed.id,
+            "worker",
+            claimed.lease_expires_at,
+            claim_generation=claimed.claim_generation,
+        )
+
+    created = await store.create_task(TaskCreate(type="released", restartable=True))
+    marked = await claim()
+    assert marked.started_at is not None
+    released = await store.release_task(
+        marked.id, "worker", claim_generation=marked.claim_generation
+    )
+    assert released.started_at is None and released.first_started_at is None
+    ran = await claim()
+    deferred = await store.release_task(
+        ran.id, "worker", claim_generation=ran.claim_generation, defer_seconds=0.001
+    )
+    assert deferred.first_started_at == ran.started_at
+    await asyncio.sleep(0.05)
+    again = await claim()
+    released = await store.release_task(again.id, "worker", claim_generation=again.claim_generation)
+    assert released.first_started_at == ran.started_at
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_a_receipt_leaves_out_when_the_task_first_started(backend, tmp_path):
+    from tests.core.task_invocation_fixtures import task_backed_session_invocation
+
+    async def scenario():
+        store = (
+            InMemoryTaskStore() if backend == "memory" else SQLiteTaskStore(tmp_path / "tasks.db")
+        )
+        created = await store.create_task(TaskCreate(type="job", restartable=True))
+        first = await store.claim_task("first")
+        first = await store.attach_task(
+            first.id,
+            session_id="first-session",
+            session_invocation=await task_backed_session_invocation(
+                store, first.id, "first-session"
+            ),
+            worker_id="first",
+            lease_expires_at=first.lease_expires_at,
+        )
+        await requeue_restartable_task(store, first, "first")
+        second = await store.claim_task("second")
+        assert second.id == created.id
+        await _assert_a_receipt_leaves_out_the_first_start(store, second)
+        # An export is the whole record.
+        lines = io.StringIO()
+        await export_tasks(store, stream=lines)
+        [exported] = import_tasks(lines.getvalue().splitlines())
+        assert exported.first_started_at == second.first_started_at
+        await _assert_a_plain_release_records_no_first_start(store)
+        if backend == "sqlite":
+            await store.close()
 
     asyncio.run(scenario())

@@ -822,6 +822,7 @@ def task_projection(task: Task, *, detail: bool = False) -> dict[str, Any]:
             error=task.error,
             metadata=task.metadata,
             started_at=_iso(task.started_at),
+            first_started_at=_iso(task.first_started_at),
         )
     return row
 

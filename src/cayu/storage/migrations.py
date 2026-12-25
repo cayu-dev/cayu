@@ -50,6 +50,7 @@ from cayu.storage._session_list_index_schema import (
 )
 from cayu.storage._session_summary_schema import SESSION_SUMMARY_REVISION
 from cayu.storage._single_worker_schema import SINGLE_WORKER_REVISION
+from cayu.storage._task_first_start_schema import TASK_FIRST_START_REVISION
 from cayu.storage._task_index_schema import TASK_INDEX_REVISION
 from cayu.storage._task_progress_schema import TASK_PROGRESS_NOTE_REVISION, TASK_PROGRESS_REVISION
 from cayu.storage._task_series_schema import TASK_SERIES_REVISION
@@ -872,6 +873,16 @@ REVISIONS: tuple[Revision, ...] = (
     # Task progress stores require it.
     Revision(
         revision=TASK_PROGRESS_NOTE_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_tasks.first_started_at keeps when a task's work first started once a restart or a
+    # deferral has cleared started_at. Nullable, and NULL until then. Older binaries name
+    # their columns, never read it and keep working; a restart they make leaves it as it was.
+    # Task JSON in receipts leaves it out, so they read those too. The floor stays at
+    # revision 161's. Task stores require it.
+    Revision(
+        revision=TASK_FIRST_START_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

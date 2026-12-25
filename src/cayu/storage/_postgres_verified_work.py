@@ -1113,7 +1113,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
                 status_reason = %s, status_payload = %s, result = %s, error = %s,
                 updated_at = %s, started_at = %s, completed_at = %s, retry_series = %s,
                 work_contract = %s, available_at = %s, schedule = %s, restart_count = %s,
-                restart_history = %s, claim_generation = %s
+                restart_history = %s, claim_generation = %s, first_started_at = COALESCE(%s, first_started_at)
             WHERE id = %s
             """,
             (
@@ -1142,6 +1142,7 @@ class PostgresVerifiedWorkMixin(PostgresMutationMixin):
                 task.restart_count,
                 pg_support.restart_history_json(task),
                 task.claim_generation,
+                pg_support.to_utc_optional(task.first_started_at),
                 task.id,
             ),
         )

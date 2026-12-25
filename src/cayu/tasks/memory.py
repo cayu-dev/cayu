@@ -4883,6 +4883,9 @@ class InMemoryTaskStore(TaskStore):
                     "lease_expires_at": None,
                     "claim_generation": task.claim_generation + 1,
                     "started_at": None,
+                    # A plain release may undo a claim whose handler never ran.
+                    "first_started_at": task.first_started_at
+                    or (None if defer_seconds is None else task.started_at),
                     "available_at": available_at,
                     "updated_at": now,
                 }

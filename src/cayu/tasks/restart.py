@@ -199,6 +199,7 @@ def _requeued_task(task: Task, *, now: datetime, restart: dict[str, object]) -> 
             "lease_expires_at": None,
             "claim_generation": task.claim_generation + 1,
             "started_at": None,
+            "first_started_at": task.first_started_at or task.started_at,
             "completed_at": None,
             "result": None,
             "error": None,

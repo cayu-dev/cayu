@@ -3577,6 +3577,12 @@ export type ApiTaskDetail = {
      */
     error_summary?: string | null;
     /**
+     * First Started At
+     *
+     * When the work first started, for a task that was restarted or put off since; `started_at` is then the latest run's start.
+     */
+    first_started_at?: string | null;
+    /**
      * Graph Id
      */
     graph_id: string | null;

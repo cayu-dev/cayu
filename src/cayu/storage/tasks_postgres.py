@@ -16,7 +16,7 @@ from cayu._resource_store_surface import model_store_surface
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
 from cayu.storage._phase_timing import PostgresTimingScope
-from cayu.storage._task_worker_stop_schema import TASK_WORKER_STOP_REVISION
+from cayu.storage._task_first_start_schema import TASK_FIRST_START_REVISION
 from cayu.tasks._series_store import (
     advance_series_async,
     advances_after,
@@ -328,7 +328,7 @@ def _busy_concurrency_key_sql(prefix: Literal["", "busy."] = "") -> str:
     )
 
 
-_POSTGRES_TASK_MIN_REQUIRED_REVISION = TASK_WORKER_STOP_REVISION
+_POSTGRES_TASK_MIN_REQUIRED_REVISION = TASK_FIRST_START_REVISION
 _CONTINUATION_CANDIDATE_SAVEPOINT = "cayu_continuation_candidate"
 # Statuses whose unadmitted schedule the expiry sweep settles; the wakeup
 # observation must report exactly these.
@@ -347,7 +347,7 @@ _TASK_RETURNING_COLUMNS = (
     "task.created_at, task.updated_at, task.started_at, task.completed_at, task.invocation, "
     "task.retry_series, task.work_contract, task.schedule, task.graph_id, task.prerequisite_task_ids, "
     "task.restartable, task.restart_count, task.concurrency_key, task.max_restarts, "
-    "task.restart_history, task.claim_generation"
+    "task.restart_history, task.claim_generation, task.first_started_at"
 )
 
 
@@ -1328,7 +1328,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     %s, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s
+                    %s, %s, %s, %s
                 )
                 """,
                 pg_support.task_insert_values(task),
@@ -1604,7 +1604,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                 %s, %s, %s, %s, %s, %s, %s, %s,
                 %s, %s, %s, %s, %s, %s, %s, %s,
                 %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s
+                %s, %s, %s, %s
             )
             ON CONFLICT (id) DO NOTHING
             """,
@@ -4455,7 +4455,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                                 %s, %s, %s, %s, %s, %s, %s, %s,
                                 %s, %s, %s, %s, %s, %s, %s, %s,
                                 %s, %s, %s, %s, %s, %s, %s, %s,
-                                %s, %s, %s
+                                %s, %s, %s, %s
                             )
                             """,
                             pg_support.task_insert_values(successor),
@@ -4710,7 +4710,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                                 %s, %s, %s, %s, %s, %s, %s, %s,
                                 %s, %s, %s, %s, %s, %s, %s, %s,
                                 %s, %s, %s, %s, %s, %s, %s, %s,
-                                %s, %s, %s
+                                %s, %s, %s, %s
                             )
                             """,
                             pg_support.task_insert_values(successor),
@@ -5996,7 +5996,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     # Reads after waiting for attempt and event locks need fresh snapshots.
                     await cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 task = await self._load_task_locked(cur, task_id)
-                available_at = event_now = event = None
+                available_at = event_now = event = first_started_at = None
                 fenced = False
                 if defer_seconds is not None:
                     fenced = await self._locked_local_execution_blocked(cur, task)
@@ -6040,6 +6040,8 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                         now=event_now,
                         event=event,
                     )
+                    # A plain release may undo a claim whose handler never ran.
+                    first_started_at = task.first_started_at or task.started_at
                 await cur.execute(
                     f"""
                     UPDATE cayu_tasks
@@ -6047,6 +6049,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                         worker_id = NULL,
                         lease_expires_at = NULL,
                         claim_generation = claim_generation + 1,
+                        first_started_at = COALESCE(%s, first_started_at),
                         started_at = NULL,
                         available_at = COALESCE(%s, available_at),
                         updated_at = %s
@@ -6059,6 +6062,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     """,
                     (
                         str(TaskStatus.PENDING),
+                        first_started_at,
                         available_at,
                         now,
                         task_id,

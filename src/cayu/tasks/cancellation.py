@@ -1177,14 +1177,14 @@ def _replay_task_cancellation_reconciliation(
             request,
             "Task cancellation idempotency key is bound to another intent.",
         )
-    if current_task != receipt.task:
+    if current_task is None or current_task != receipt.task:
         raise _task_cancellation_reconciliation_conflict(
             request,
             "Task cancellation receipt conflicts with the current terminal task.",
         )
     return TaskCancellationReconciliationResult(
         request_sha256=request_sha256,
-        task=receipt.task,
+        task=current_task,
         terminalization_receipt=receipt,
         reconciliation=reconciliation,
         committed_at=receipt.committed_at,

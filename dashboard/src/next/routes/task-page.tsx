@@ -348,7 +348,18 @@ function TaskPageView({ taskId }: { taskId: string }) {
 
         <dl className="mt-6 border-t border-border pt-2">
           <Row k="Created">{at(task.created_at)}</Row>
-          {task.started_at && <Row k="Started">{at(task.started_at)}</Row>}
+          {task.first_started_at && <Row k="First started">{at(task.first_started_at)}</Row>}
+          {/* Cancelling a task that waits to run again fills its start with its end. */}
+          {task.started_at &&
+            !(
+              task.first_started_at &&
+              task.status === "cancelled" &&
+              task.started_at === task.completed_at
+            ) && (
+              <Row k={task.first_started_at ? "Last started" : "Started"}>
+                {at(task.started_at)}
+              </Row>
+            )}
           {task.completed_at && <Row k="Finished">{at(task.completed_at)}</Row>}
           {!task.schedule && task.available_at && Date.parse(task.available_at) > now() && (
             <Row k={task.retry_series ? "Next attempt" : "Starts"}>{at(task.available_at)}</Row>

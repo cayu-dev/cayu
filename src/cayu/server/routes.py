@@ -4178,12 +4178,9 @@ def _serialize_task_detail(cayu_app: Any, task: Task) -> dict[str, Any]:
         "input": _redact_control_plane_json(cayu_app, task.input, "task.input"),
         "result": _redact_control_plane_json(cayu_app, task.result, "task.result"),
         "error": _redact_control_plane_json(cayu_app, task.error, "task.error"),
-        "metadata": _redact_control_plane_json(
-            cayu_app,
-            task.metadata,
-            "task.metadata",
-        ),
+        "metadata": _redact_control_plane_json(cayu_app, task.metadata, "task.metadata"),
         "started_at": task.started_at.isoformat() if task.started_at else None,
+        "first_started_at": (task.first_started_at.isoformat() if task.first_started_at else None),
     }
 
 

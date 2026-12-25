@@ -7280,7 +7280,8 @@ async def _settle_task_refused_by_shutdown(
 ) -> bool:
     """Leave a claim the closing app refused for the next worker, without failing it.
 
-    An unattached claim goes back to pending. A task already attached to a session
+    An unattached claim goes back to pending; as its handler ran, a restartable task goes
+    back as restarted, like one a stopping worker hands over. A task already attached to a session
     or settled keeps its lease until it expires, and owner-loss recovery continues
     it as after a crash. Returns False when a requested cancellation must still
     settle through the ordinary failure path.
@@ -7300,9 +7301,8 @@ async def _settle_task_refused_by_shutdown(
         return True
     # A claim that moved on or changed meanwhile is left to lease expiry.
     try:
-        await task_store.release_task(
-            task_id, worker_id, claim_generation=lease_authority.claim_generation
-        )
+        hand_back = task_store.restart_task if current.restartable else task_store.release_task
+        await hand_back(task_id, worker_id, claim_generation=lease_authority.claim_generation)
     except TaskClaimLost:
         pass
     except TaskTerminalizationConflict:

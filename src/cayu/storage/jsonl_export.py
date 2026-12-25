@@ -192,7 +192,15 @@ async def export_tasks(store: TaskStore, *, stream: _TextStream) -> int:
                 stream,
                 {
                     "type": "task",
-                    "task": task.model_dump(mode="json"),
+                    "task": {
+                        **task.model_dump(mode="json"),
+                        # Serialized tasks leave it out; an export is the whole record.
+                        **(
+                            {}
+                            if task.first_started_at is None
+                            else {"first_started_at": task.first_started_at.isoformat()}
+                        ),
+                    },
                 },
             )
             count += 1
