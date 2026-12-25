@@ -33,7 +33,11 @@ from cayu.runtime._pending_tool_round_recovery import PendingToolRoundRecovery
 from cayu.runtime._recovery_ownership import RecoveryOwnership
 from cayu.runtime._run_limits import SessionUsageTracker
 from cayu.runtime._run_settlement import RunLedger
-from cayu.runtime._session_control import ActiveSessionRun, SessionInterruptedByRequest
+from cayu.runtime._session_control import (
+    ActiveSessionRun,
+    SessionControl,
+    SessionInterruptedByRequest,
+)
 from cayu.runtime._session_finalization import SessionFinalization
 from cayu.runtime._session_steering import has_promoted_safe_stop
 from cayu.runtime._tool_effect_state import ToolEffectReconciliationRequired
@@ -41,11 +45,20 @@ from cayu.runtime._tool_round_executor import InterruptedToolRoundRequest
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions._invocation_scope import _mark_session_invocation_terminal_event
+from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.records import Session, SessionStatus, SessionStatusConflict
 from cayu.sessions.store import SessionStore
 from cayu.workspaces.observation_recovery import (
     retain_workspace_observation_pending_cancellation_requests,
     workspace_observation_pending_cancellation_requests,
+)
+
+# What a stop, or a consumer closing the stream, can end an outcome's publication with.
+_ENDS_A_PUBLICATION = (
+    asyncio.CancelledError,
+    GeneratorExit,
+    SessionStatusConflict,
+    SessionRunFenced,
 )
 
 _PROVIDER_CANCELLATION_FINALIZATION_FAILURE_STATE = (
@@ -301,11 +314,13 @@ class SessionInterruptionCleanup:
         self,
         *,
         session_store: SessionStore,
+        session_control: SessionControl[SessionUsageTracker],
         session_finalization: SessionFinalization,
         recovery_ownership: RecoveryOwnership,
         pending_tool_round_recovery: PendingToolRoundRecovery,
     ) -> None:
         self.session_store = session_store
+        self._session_control = session_control
         self._session_finalization = session_finalization
         self._recovery_ownership = recovery_ownership
         self._pending_tool_round_recovery = pending_tool_round_recovery
@@ -569,18 +584,19 @@ class SessionInterruptionCleanup:
         session: Session,
         ledger: RunLedger | None,
     ) -> tuple[bool, bool]:
-        """Whether a stop ended a pause's write, and whether it is a safe stop.
+        """Whether a stop ended a pause's or a failure's write, and whether it is a safe stop.
 
         The durable status decides: a session ``INTERRUPTING`` under this run's
         epoch owes that stop its publication, whether the stop cancelled the
         write or the store refused the write or one of its replays. A failure
         that is neither is the pause's own. The status is read here again after a
         failed read, because the run's caller acts on ``ended`` before settlement
-        does. One that stays unreadable is not taken for a stop.
+        does. One that stays unreadable is not taken for a stop, and settlement
+        then reads whose outcome an unfinished failure's session holds.
         """
 
-        if not isinstance(ended, asyncio.CancelledError) and not exception_tree_contains(
-            ended, SessionStatusConflict
+        if not exception_tree_contains(ended, _ENDS_A_PUBLICATION) or exception_tree_contains(
+            ended, (KeyboardInterrupt, SystemExit)
         ):
             return False, False
         found: list[tuple[bool, bool]] = []
@@ -608,11 +624,57 @@ class SessionInterruptionCleanup:
             steps=(("cancelled pause interruption classification", classify),),
         )
         if failures or not found:
+            if ledger is not None and ledger.failure_yields_to_stop:
+                ledger.failure_owned_by_body = False
             return False, False
         if ledger is not None and found[0][0]:
             # Settlement publishes the stop if the run can't.
             ledger.withdraw_uncommitted()
         return found[0]
+
+    async def publish_failure(
+        self,
+        failure: AsyncGenerator[Event, None],
+        *,
+        session: Session,
+        ledger: RunLedger | None,
+        settle_stop: Callable[[BaseException, list[Event]], Awaitable[None]],
+        on_published: Callable[[], None],
+        close_undecided: Callable[[AsyncGenerator[Event, None]], Awaitable[None]],
+    ) -> AsyncGenerator[Event, None]:
+        """Publish a run's failure, or the stop that reached the store before it.
+
+        A failure's first durable write, the claim for a linked task or else the
+        session's transition, commits only while the session runs, and a stop
+        commits only while no failure is claimed. So a session found stopping
+        under this run's epoch has nothing of the failure in it, and the stop is
+        published. ``settle_stop`` raises what it was given when no stop is owed.
+        Its events are yielded once nothing is left that waits for the consumer.
+        """
+
+        if ledger is not None:
+            ledger.failure_owned_by_body = ledger.failure_yields_to_stop = True
+        settled: list[Event] = []
+        closed = False
+        try:
+            async for event in failure:
+                yield event
+            on_published()
+        except (*_ENDS_A_PUBLICATION, BaseExceptionGroup) as ended:
+            closed = isinstance(ended, GeneratorExit)
+            # The stop may be about to cancel its own publication.
+            self._session_control.begin_emitting_interrupted(session.id)
+            try:
+                await settle_stop(ended, settled)
+            finally:
+                self._session_control.end_emitting_interrupted(session.id)
+            if closed:
+                raise
+        finally:
+            await close_undecided(failure)
+            if not closed:
+                for event in settled:
+                    yield event
 
     async def close_durable_pending_tool_round_after_interrupt(
         self,

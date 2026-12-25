@@ -43,6 +43,7 @@ from cayu.sessions._paired_writes import owed_decision_of_status
 from cayu.sessions.records import SessionStatus
 
 if TYPE_CHECKING:
+    from cayu.events import Event
     from cayu.runtime._environment_lifecycle import EnvironmentLifecycle
     from cayu.runtime._invocation_lifecycle import InvocationContext
     from cayu.runtime._recovery_ownership import RecoveryOwnership
@@ -104,6 +105,8 @@ class RunLedger:
     remainder: Callable[[], Awaitable[bool | None]] | None = None
     failure_owned_by_body: bool = False
     """The body's failure handler owns an ordinary failure: never re-decide it."""
+    failure_yields_to_stop: bool = False
+    """Until that failure is durable, a stop takes the outcome back from the body."""
     before_abandonment: Callable[[], Awaitable[None]] | None = None
     """Publish state the body would publish on failure (deferred input)."""
     provider_free_exit: bool = False
@@ -132,6 +135,17 @@ class RunLedger:
         self.remainder = remainder
         self.advance(OutcomeStage.DECIDED)
 
+    async def decided_stop(self, stop: AsyncGenerator[Event, None]) -> list[Event]:
+        """Publish a stop after the run's cleanup, and return its events to yield.
+
+        The run could not release its fence while the session was stopping.
+        Settlement does, before the run returns and if the consumer closes.
+        """
+
+        events = [event async for event in stop]
+        self.decided(lambda: drain_event_stream(stop))
+        return events
+
     def advance(self, stage: OutcomeStage) -> None:
         if stage > self.stage:
             self.stage = stage
@@ -147,8 +161,12 @@ class RunLedger:
         committed, and a lost acknowledgement leaves none. What protects a
         committed pause is that settlement then reads durable state, and
         publishes the decision it finds before it asks who owns a failure.
+        A failure the body was publishing gives way too, so that settlement
+        publishes the stop if the body can't.
         """
 
+        if self.failure_yields_to_stop:
+            self.failure_owned_by_body = False
         if self.stage is OutcomeStage.DECIDED and not (
             _latest_session_invocation_interaction_is_settled(self.session_id)
         ):
@@ -424,10 +442,20 @@ class RunSettlement:
             )
         ):
             return _Owed.COMPLETION
+        decision = invocation_terminal_decision_from_checkpoint(checkpoint)
+        if (
+            ledger.failure_yields_to_stop
+            and session.status is SessionStatus.INTERRUPTING
+            and decision is not None
+            and decision.outcome is InvocationTerminalOutcome.INTERRUPTED
+        ):
+            # The run was publishing a failure that this recorded stop beat, so
+            # publishing the stop is still the run's, and nobody else is doing it.
+            return _Owed.DECISION
         settled = settled_invocation_terminal_decision_from_checkpoint(checkpoint)
         if (
             session.status not in _LIVE_STATUSES
-            or invocation_terminal_decision_from_checkpoint(checkpoint) is not None
+            or decision is not None
             or (settled is not None and settled.run_epoch == ledger.run_epoch)
             or pending_completion_finalization_from_checkpoint(checkpoint) is not None
         ):

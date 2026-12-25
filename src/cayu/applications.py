@@ -1912,13 +1912,13 @@ class CayuApp(
             event_writer=self._event_writer,
             session_control=self._session_control,
             foreground_gate_policy_owner=self._foreground_gate_policy_owner,
-            background_interruption_coordinator=self._background_interruption_coordinator,
             secret_redactor=self._secret_redactor,
             clock=self._clock,
         )
 
         self._interruption_cleanup = SessionInterruptionCleanup(
             session_store=self._runtime_session_store,
+            session_control=self._session_control,
             session_finalization=self._session_finalization,
             recovery_ownership=self._recovery_ownership,
             pending_tool_round_recovery=self._pending_tool_round_recovery,

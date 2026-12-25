@@ -8896,9 +8896,32 @@ policies, budgets, tools, and environment authority against the retained
 invocation profile. A mismatch fails without consuming the retry's durable
 authority; no historical profile may authorize current process-local hooks or
 environment finalization. A matching process reconstructs authenticated
-invocation authority and finishes the same deterministic `task.failed`,
-`interaction.failed`, failed `turn.completed`, and `session.failed` boundaries.
-It does not admit the continuation again or redispatch providers and tools. A
+invocation authority and finishes the same deterministic `task.failed`, failed
+`turn.completed`, `interaction.failed`, and `session.failed` boundaries, in that
+order. The order is the same when a run that finished its setup fails before it
+has started its linked task: the failure then starts the task, elects its
+terminal decision, and only after that fails the task. It elects no decision while
+the session still has a tool round, a pending action or a wait to recover: that
+failure publishes `task.failed`, `interaction.paused`, `turn.completed`, and
+`session.failed`, so a later dispatch with another task can recover the round and
+deliver the input kept behind it. A stop that commits before that failure's session
+transition wins, and the task can already be `failed`. The write that records the
+decision is attempted up to three times. If all of them fail, the run raises and
+leaves the session and task `running` without a decision, as a process lost at that
+point does: periodic orphaned-session reconciliation does not finish it. If a store
+error stops the run after the decision is recorded and before the failed turn is, the
+run raises and leaves the session `running` with the decision recorded, and the task
+`running` or already `failed`. A task worker finishes it for a task it claimed.
+Otherwise the periodic reconciliation that `cayu serve` and `cayu worker` run does,
+as do `resume` and `recover_incomplete_session(...)`; the startup recovery plan does
+not. A failure during a new run's setup elects no decision. When the prompt cannot be
+prepared, it publishes `task.failed`, `interaction.failed`, and `session.failed`
+without `turn.completed`, and a later `resume` raises `RuntimeError` because the setup
+published no initial transcript. When an environment factory raises, `task.started`
+comes first and a later `resume` raises `TaskClaimLost`. A task that failed without an
+elected decision, under
+an older Runtime, is finished with `interaction.failed` before `turn.completed`.
+Recovery does not admit the continuation again or redispatch providers and tools. A
 dispatched model stage is settled conservatively as provider-effect outcome
 unknown because the task receipt proves the runtime observed a failure, not
 that the provider had no effect. Once the terminal session event is durable,
@@ -8910,6 +8933,14 @@ fail closed.
 
 When an external interruption races that linked task failure, the invocation
 elects one durable terminal decision before either outcome can become visible.
+A run without a linked task elects its failure in the session's own transition,
+which commits only while the session is running. Of a stop and such a failure,
+the one that commits first is the only one published: a run whose failure comes
+second publishes the stop, and an interruption that comes second is refused. This
+does not cover a failure during the setup of a `run` or `resume`. A stop that
+commits before that failure's transition can leave the session `interrupting` with
+no terminal event, its caller with `TimeoutError`, and a linked task already
+failed.
 The decision binds the session incarnation, source run epoch, the profile's
 admission interaction, the interaction being terminalized, the execution-profile
 fingerprint, the exact session event and either the new interaction-terminal event

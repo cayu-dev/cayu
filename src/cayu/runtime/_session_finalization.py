@@ -2213,6 +2213,7 @@ class SessionFinalization:
         tool_completion_result: ToolCompletionResult | None = None,
         abandoned_provider_operation_stage_id: str | None = None,
         owed_outcome: OwedOutcome | None = None,
+        run_publishes_stop: bool = False,
     ) -> tuple[Session, Event | None, bool]:
         """Publish the interaction's transition, settling any active model stage.
 
@@ -2220,6 +2221,9 @@ class SessionFinalization:
         recovery, except ``abandoned_provider_operation_stage_id``: an abandonment
         without the environment cancelled or recorded that operation and settled
         its budget, so the stage settles here like any other abandoned call.
+
+        Without ``from_statuses`` it commits from either live status, except that
+        ``run_publishes_stop`` leaves a session that a stop has moved to the stop.
         """
 
         if invocation_context is not None:
@@ -2257,6 +2261,9 @@ class SessionFinalization:
                 raise SessionRunFenced(
                     "Interaction transition substituted its recovery claim authority."
                 )
+        live_statuses = {SessionStatus.RUNNING}
+        if not run_publishes_stop:
+            live_statuses.add(SessionStatus.INTERRUPTING)
         interaction_id = _current_session_interaction_id(session.id)
         if terminal_decision is not None:
             if interaction_id != terminal_decision.interaction_id:
@@ -2549,11 +2556,7 @@ class SessionFinalization:
                         to_status=SessionStatus.FAILED,
                     )
                 return transitioned, None, True
-            allowed_statuses = (
-                {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}
-                if from_statuses is None
-                else from_statuses
-            )
+            allowed_statuses = live_statuses if from_statuses is None else from_statuses
             if expected_recovery_claim_id is not None:
                 transitioned = await self._transition_status_under_terminal_finalization_claim(
                     session=session,
@@ -2600,11 +2603,7 @@ class SessionFinalization:
         replay_event = copy_event(event)
         from cayu.runtime._session_steering import SessionSteeringBoundaryReached
 
-        replay_from_statuses = frozenset(
-            {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}
-            if from_statuses is None
-            else from_statuses
-        )
+        replay_from_statuses = frozenset(live_statuses if from_statuses is None else from_statuses)
         replay_transition = InteractionTransitionSpec(
             event=replay_event,
             from_statuses=tuple(replay_from_statuses),
@@ -3038,6 +3037,7 @@ class SessionFinalization:
                 terminal_event=terminal_event,
                 terminal_decision=terminal_decision,
                 owed_outcome=owed_outcome,
+                run_publishes_stop=run_publishes_stop,
             )
         except asyncio.CancelledError as cancellation:
             await self._reconcile_sibling_interaction_transition_cancellation(
@@ -5747,24 +5747,46 @@ class SessionFinalization:
                 "Frozen abandonment runtime does not match the durable session identity."
             )
         if session.status == SessionStatus.INTERRUPTING:
-            try:
-                async for _ in self.interrupt_recovery(
-                    RecoveryInterruptionRequest(
-                        session=session,
-                        registered_agent=registered_agent,
-                        registered_environment=registered_environment,
-                        environment_name=_environment_name(registered_environment),
-                        execution_profile=execution_profile,
-                        invocation_context=invocation_context,
-                        run_terminal_hooks=run_terminal_hooks,
-                    )
-                ):
+            # The status can commit before the stop's event, or neither may have. The same
+            # publication, made again, looks for the event by the stop's request first.
+            for _ in range(2):
+                try:
+                    async for _event in self.interrupt_recovery(
+                        RecoveryInterruptionRequest(
+                            session=session,
+                            registered_agent=registered_agent,
+                            registered_environment=registered_environment,
+                            environment_name=_environment_name(registered_environment),
+                            execution_profile=execution_profile,
+                            invocation_context=invocation_context,
+                            run_terminal_hooks=run_terminal_hooks,
+                        )
+                    ):
+                        pass
+                    return
+                except BaseException:
+                    # Preserve the existing best-effort fallback if the durable
+                    # operator-interruption payload cannot be finalized.
                     pass
+                try:
+                    current = await self.session_store.load(session_id)
+                    checkpoint = await self.session_store.load_checkpoint(session_id)
+                except Exception:
+                    return
+                if (
+                    current is None
+                    or current.run_epoch != session.run_epoch
+                    or current.status not in {SessionStatus.INTERRUPTING, SessionStatus.INTERRUPTED}
+                ):
+                    return
+                if _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY not in (checkpoint or {}):
+                    # Within one run epoch the marker goes only once its event is stored.
+                    if current.status is not SessionStatus.INTERRUPTING:
+                        return
+                    break
+                session = current
+            if session.status is not SessionStatus.INTERRUPTING:
                 return
-            except BaseException:
-                # Preserve the existing best-effort fallback if the durable
-                # operator-interruption payload cannot be finalized.
-                pass
         try:
             await self.finalize_abandoned_session_run(
                 RecoveryAbandonedSessionRequest(

@@ -962,8 +962,8 @@ def test_extension_cannot_claim_interaction_lifecycle_publication_rejection() ->
             }
         ] == [
             EventType.TASK_FAILED,
-            EventType.INTERACTION_FAILED,
             EventType.TURN_COMPLETED,
+            EventType.INTERACTION_FAILED,
             EventType.SESSION_FAILED,
         ]
         assert emitted[-1].payload["error_type"] == "InteractionLifecyclePublicationRejected"

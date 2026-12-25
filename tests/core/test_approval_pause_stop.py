@@ -21,11 +21,14 @@ from cayu.events import Event
 from cayu.observability.hooks import RuntimeHook, RuntimeHookContext
 from cayu.providers.base import ModelRequest, ModelStreamEvent
 from cayu.runtime import _session_control, _session_outcome_publication
+from cayu.runtime._pending_tool_round_recovery import PendingToolRoundRecovery
+from cayu.runtime._session_control import SessionControl
 from cayu.runtime._session_finalization import SessionFinalization
 from cayu.runtime._session_interruption_cleanup import SessionInterruptionCleanup
 from cayu.runtime._terminal_finalization_lifetime import InterruptionFinalization
 from cayu.runtime._tool_invocation.admission import ToolInvocationAdmission
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
+from cayu.runtime.orphaned_sessions import DEFAULT_ORPHANED_SESSION_INACTIVE_AFTER_SECONDS
 from cayu.sessions._invocation_terminal_decision import (
     invocation_terminal_decision_from_checkpoint,
     settled_invocation_terminal_decision_from_checkpoint,
@@ -274,6 +277,42 @@ def _break_the_first_publication(monkeypatch, fault: str) -> None:
     monkeypatch.setattr(SessionFinalization, "handle_session_interrupted", publish_after_a_fault)
 
 
+# The call that fails once while settlement publishes the stop.
+_ERRORS_WHILE_SETTLEMENT_PUBLISHES = {
+    "no_second_error": None,
+    "before_the_status": (SessionFinalization, "publish_sibling_interaction_transition"),
+    "between_the_status_and_the_event": (SessionControl, "wait_for_interrupted_event"),
+}
+
+
+def _leave_the_stop_to_settlement(monkeypatch, fault: str) -> None:
+    """Fail to close the stopped tool round, so settlement publishes the stop, and fail that once."""
+
+    close_round = PendingToolRoundRecovery.close_interrupted_tool_round
+    second = _ERRORS_WHILE_SETTLEMENT_PUBLISHES[fault]
+    failed: list[str] = []
+
+    async def fail_to_close(self, *args, **options):
+        if not failed:
+            failed.append("close")
+            raise RuntimeError("The store was briefly unavailable.")
+        async for event in close_round(self, *args, **options):
+            yield event
+
+    monkeypatch.setattr(PendingToolRoundRecovery, "close_interrupted_tool_round", fail_to_close)
+    if second is None:
+        return
+    call = getattr(*second)
+
+    async def call_or_fail(*args, **options):
+        if failed == ["close"]:
+            failed.append(second[1])
+            raise RuntimeError("The store was briefly unavailable.")
+        return await call(*args, **options)
+
+    monkeypatch.setattr(*second, call_or_fail)
+
+
 _CHECKING: contextvars.ContextVar[bool] = contextvars.ContextVar("_CHECKING", default=False)
 
 
@@ -340,6 +379,7 @@ async def _stop_an_approval(
     approve: str = "approve",
     close_at: int | None = None,
     wait_at: int | None = None,
+    reconcile: bool = False,
 ) -> dict:
     """Stop a run that asked for approval; say what a caller can see of the end.
 
@@ -378,6 +418,8 @@ async def _stop_an_approval(
             stops = _stop_at(patch, where, app, other, session_id)
             if fault == "stop_check_fails_once":
                 _fail_the_stop_check(patch, app, times=1)
+            elif fault in _ERRORS_WHILE_SETTLEMENT_PUBLISHES:
+                _leave_the_stop_to_settlement(patch, fault)
             elif fault is not None:
                 if start == "second_approval":
                     # The stop is never published there, so its caller waits in vain.
@@ -387,6 +429,10 @@ async def _stop_an_approval(
                 _read(stream, stops, close_at=close_at, wait_at=wait_at), return_exceptions=True
             )
             [stopped] = await asyncio.gather(*stops, return_exceptions=True)
+        if reconcile:
+            await app.reconcile_orphaned_sessions(
+                inactive_for_seconds=DEFAULT_ORPHANED_SESSION_INACTIVE_AFTER_SECONDS
+            )
         session = await sessions.load(session_id)
         checkpoint = await sessions.load_checkpoint(session_id) or {}
         records = await sessions.query_events(EventQuery(session_id=session_id, limit=500))
@@ -629,6 +675,25 @@ def test_a_stop_ends_while_its_runs_consumer_waits_for_it(
     )
     assert waited["stop"] == [EventType.SESSION_INTERRUPTED]
     assert waited == ordinary_stop_of_two_calls
+
+
+@pytest.mark.parametrize("fault", ["before_the_status", "between_the_status_and_the_event"])
+@pytest.mark.parametrize("where", ["wins_the_write", "cancels_the_write"])
+def test_a_stop_that_settlement_publishes_is_published_once_despite_a_store_error(
+    where, fault, monkeypatch
+) -> None:
+    def stop(fault: str, *, reconcile: bool = False) -> dict:
+        stopped = _stop_an_approval(
+            InMemorySessionStore(), monkeypatch, where=where, fault=fault, reconcile=reconcile
+        )
+        return asyncio.run(stopped)
+
+    plain = stop("no_second_error")
+    assert plain["status"] is SessionStatus.INTERRUPTED
+    assert plain["interrupted"] == plain["hooks"] == ["operator_requested"]
+    assert stop(fault) == plain
+    # What the first attempt left behind does not make reconciliation publish another.
+    assert stop(fault, reconcile=True) == plain
 
 
 @pytest.mark.parametrize("consumer", [{"wait_at": 0}, {"close_at": 0}], ids=["waits", "closes"])

@@ -6,7 +6,7 @@ import contextlib
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeVar
 
 from cayu._exception_groups import (
     exception_cause,
@@ -90,9 +90,6 @@ from cayu.runtime._foreground_gate_continuation import ForegroundGatePolicyOwner
 from cayu.runtime._interaction_events import (
     build_interaction_started_event,
 )
-from cayu.runtime._interruption_coordinator import (
-    BackgroundInterruptionCoordinator,
-)
 from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
 )
@@ -122,6 +119,7 @@ from cayu.runtime._session_finalization import (
     _interaction_transition_failure_diagnostics,
     _interaction_transition_replay_failures,
     _is_interaction_transition_run_fence,
+    _pending_interaction_action_kind,
     _raise_primary_with_secondary_failure,
     _task_event,
 )
@@ -168,7 +166,6 @@ from cayu.sessions._invocation_terminal_decision import (
     InvocationTerminalOutcome,
     build_invocation_terminal_decision,
     checkpoint_with_invocation_terminal_decision,
-    invocation_terminal_decision_from_checkpoint,
     invocation_terminal_decision_matches_active_profile,
     settled_invocation_terminal_decision_from_checkpoint,
 )
@@ -177,7 +174,6 @@ from cayu.sessions._terminal_evidence import (
     _INTERRUPTION_TYPE_TOOL_APPROVAL_REQUIRED,
     _INTERRUPTION_TYPE_USER_INPUT_REQUIRED,
     _session_run_operation_from_checkpoint,
-    interruption_request_id_from_payload,
 )
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.event_queries import EventOrder, EventQuery
@@ -196,6 +192,8 @@ from cayu.tasks.records import Task, TaskStatus
 from cayu.tasks.store import TaskStore
 from cayu.tasks.terminalization import TaskTerminalizationConflict
 from cayu.vaults.redaction import SecretRedactor
+
+_ResultT = TypeVar("_ResultT")
 
 
 @dataclass(slots=True)
@@ -249,7 +247,6 @@ class SessionOutcomePublication:
         event_writer: RuntimeEventWriter,
         session_control: SessionControl[SessionUsageTracker],
         foreground_gate_policy_owner: ForegroundGatePolicyOwner,
-        background_interruption_coordinator: BackgroundInterruptionCoordinator,
         secret_redactor: SecretRedactor,
         clock: Callable[[], datetime],
     ) -> None:
@@ -262,7 +259,6 @@ class SessionOutcomePublication:
         self._event_writer = event_writer
         self._session_control = session_control
         self._foreground_gate_policy_owner = foreground_gate_policy_owner
-        self._background_interruption_coordinator = background_interruption_coordinator
         self._secret_redactor = secret_redactor
         self._clock = clock
 
@@ -1211,18 +1207,62 @@ class SessionOutcomePublication:
                 timestamp=runtime_failure_identity.observed_at,
             )
         )
-        prepared_runtime_task_error: dict[str, Any] | None = None
-        failure_terminal_decision: InvocationTerminalDecision | None = None
+        task_start_error: Exception | None = None
+        starts_task_late = False
         if (
-            runtime_failure_identity is not None
-            and state.task_started
-            and not state.task_finished
+            not state.task_started
+            and not state.task_start_attempted
             and task_id is not None
             and self.task_store is not None
         ):
-            if payload is None or prepared_failure_turn_completed is None:
+            # Start the task before the claim below, which only a started task's
+            # failure takes. Failing it unclaimed would let a stop commit between
+            # the two stores' writes.
+            starts_task_late = True
+            try:
+                task_start_event = await self.start_linked_task_if_needed(
+                    context, only_if_exists=True
+                )
+                if task_start_event is not None:
+                    yield task_start_event
+            except Exception as task_exc:
+                task_start_error = task_exc
+                if payload is not None:
+                    # The claimed decision fixes this payload.
+                    payload.update(
+                        task_update_error_payload(task_exc, redactor=self._secret_redactor)
+                    )
+        prepared_runtime_task_error: dict[str, Any] | None = None
+        failure_terminal_decision: InvocationTerminalDecision | None = None
+        failure_checkpoint: dict[str, Any] | None = None
+        claims_failure = (
+            runtime_failure_identity is not None
+            and state.task_started
+            and not state.task_finished
+            and self.task_store is not None
+        )
+        if claims_failure:
+            failure_checkpoint = await _despite_a_store_error(
+                lambda: self.session_store.load_checkpoint(state.session.id)
+            )
+            if starts_task_late:
+                # A claimed failure closes the interaction. One that a tool round or a
+                # wait still needs is paused by the transition below instead, so that
+                # the round and the input deferred behind it stay recoverable.
+                claims_failure = (
+                    _pending_interaction_action_kind(
+                        failure_checkpoint, run_epoch=state.session.run_epoch
+                    )
+                    is None
+                )
+        if claims_failure:
+            if (
+                runtime_failure_identity is None
+                or task_id is None
+                or payload is None
+                or prepared_failure_turn_completed is None
+            ):
                 raise AssertionError("Runtime failure lost its terminal evidence.") from exc
-            failure_checkpoint = await self.session_store.load_checkpoint(state.session.id)
             failure_operation = _session_run_operation_from_checkpoint(failure_checkpoint)
             if (
                 failure_operation is not None
@@ -1292,42 +1332,20 @@ class SessionOutcomePublication:
                     session=state.session,
                     decision=failure_terminal_decision,
                 )
-            except (SessionRunFenced, SessionStatusConflict):
-                winner_session = await self.session_store.load(state.session.id)
-                winner_checkpoint = await self.session_store.load_checkpoint(state.session.id)
-                active_winner = invocation_terminal_decision_from_checkpoint(winner_checkpoint)
-                settled_winner = settled_invocation_terminal_decision_from_checkpoint(
-                    winner_checkpoint
-                )
-                winner = active_winner or settled_winner
+            except (SessionRunFenced, SessionStatusConflict) as refused:
+                # A stop that has moved the session on is published by whoever
+                # publishes this failure. One that already ended it is replayed here.
+                try:
+                    winner_session = await self.session_store.load(state.session.id)
+                    winner = settled_invocation_terminal_decision_from_checkpoint(
+                        await self.session_store.load_checkpoint(state.session.id)
+                    )
+                except Exception as unread:
+                    raise refused from unread
                 if (
                     winner_session is not None
                     and winner_session.instance_id == state.session.instance_id
-                    and winner_session.run_epoch == state.session.run_epoch
-                    and winner_session.status is SessionStatus.INTERRUPTING
-                    and winner is None
-                ):
-                    pending_interrupt_payload = await self._background_interruption_coordinator.load_pending_session_interrupt_payload(
-                        state.session.id,
-                        default={},
-                    )
-                    pending_interruption_request_id = interruption_request_id_from_payload(
-                        pending_interrupt_payload
-                    )
-                    if pending_interruption_request_id is not None:
-                        active_winner = (
-                            await self._session_finalization.ensure_interruption_terminal_decision(
-                                session=winner_session,
-                                terminal_payload=pending_interrupt_payload,
-                                interruption_request_id=(pending_interruption_request_id),
-                            )
-                        )
-                        winner = active_winner
-                if (
-                    winner_session is not None
-                    and winner_session.instance_id == state.session.instance_id
-                    and winner_session.status
-                    in {SessionStatus.INTERRUPTING, SessionStatus.INTERRUPTED}
+                    and winner_session.status is SessionStatus.INTERRUPTED
                     and winner is not None
                     and winner.outcome is InvocationTerminalOutcome.INTERRUPTED
                     and winner.session_id == state.session.id
@@ -1335,8 +1353,6 @@ class SessionOutcomePublication:
                     and winner.run_epoch == state.session.run_epoch
                     and winner.interaction_id == runtime_failure_identity.interaction_id
                     and winner.execution_profile_fingerprint == execution_profile.fingerprint
-                    and (winner_session.status is SessionStatus.INTERRUPTING)
-                    == (active_winner is not None)
                 ):
                     async for (
                         interruption_event
@@ -1355,21 +1371,7 @@ class SessionOutcomePublication:
                     return
                 raise
         await materialize_deferred_messages_after_failure()
-        task_failure_error: Exception | None = None
-        if (
-            not state.task_started
-            and not state.task_start_attempted
-            and task_id is not None
-            and self.task_store is not None
-        ):
-            try:
-                task_start_event = await self.start_linked_task_if_needed(
-                    context, only_if_exists=True
-                )
-                if task_start_event is not None:
-                    yield task_start_event
-            except Exception as task_exc:
-                task_failure_error = task_exc
+        task_failure_error = task_start_error if failure_terminal_decision is None else None
         if (
             state.task_started
             and not state.task_finished
@@ -1505,6 +1507,7 @@ class SessionOutcomePublication:
                     registered_environment=registered_environment,
                     environment_name=environment_name,
                     to_status=SessionStatus.FAILED,
+                    run_publishes_stop=True,
                     observed_at=failure_interaction_observed_at,
                     event_id=(
                         None
@@ -1624,10 +1627,11 @@ class SessionOutcomePublication:
                 )
             if context.on_outcome_decided is not None:
                 context.on_outcome_decided()
-            if interaction_failed_event is not None:
-                yield interaction_failed_event
+            # The claimed failure stored its turn before this transition.
             for event in failure_turn_events:
                 yield event
+            if interaction_failed_event is not None:
+                yield interaction_failed_event
         if failure_terminal_decision is None:
             async for event in self._terminal_event_publication.emit(
                 event=session_failed_event,
@@ -1720,7 +1724,11 @@ class SessionOutcomePublication:
         session: Session,
         decision: InvocationTerminalDecision,
     ) -> None:
-        """Install one exact terminal winner before outcome-specific effects."""
+        """Install one exact terminal winner before outcome-specific effects.
+
+        A failed write is made again: one that had committed replays its own decision,
+        and one that a stop or another owner has overtaken since is refused.
+        """
 
         def install_decision(
             current_session: Session,
@@ -1757,13 +1765,28 @@ class SessionOutcomePublication:
             return checkpoint_with_invocation_terminal_decision(checkpoint, decision)
 
         with _invocation_lifecycle_authority_mutation_scope():
-            await self.session_store.publish_checkpoint_and_events(
-                session.id,
-                checkpoint_transform=install_decision,
-                events=[],
-                expected_statuses={SessionStatus.RUNNING},
-                expected_run_epoch=session.run_epoch,
+            await _despite_a_store_error(
+                lambda: self.session_store.publish_checkpoint_and_events(
+                    session.id,
+                    checkpoint_transform=install_decision,
+                    events=[],
+                    expected_statuses={SessionStatus.RUNNING},
+                    expected_run_epoch=session.run_epoch,
+                )
             )
+
+
+async def _despite_a_store_error(call: Callable[[], Awaitable[_ResultT]]) -> _ResultT:
+    """Make a repeatable store call up to three times. A refusal is final."""
+
+    for _ in range(2):
+        try:
+            return await call()
+        except (SessionRunFenced, SessionStatusConflict):
+            raise
+        except Exception:
+            continue
+    return await call()
 
 
 def _decided_by(

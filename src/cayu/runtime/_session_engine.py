@@ -2716,14 +2716,15 @@ class SessionEngine(BeforeStopPolicies):
                 if self._session_control.is_interruption_request_active(
                     session.id
                 ) and await self._session_control.interrupt_requested(session.id):
-                    async for event in self._session_finalization.handle_session_interrupted(
+                    stop = self._session_finalization.handle_session_interrupted(
                         session=session,
                         registered_agent=registered_agent,
                         registered_environment=registered_environment,
                         environment_name=_environment_name(registered_environment),
                         execution_profile=execution_profile,
                         invocation_context=invocation_context,
-                    ):
+                    )
+                    for event in await ledger.decided_stop(stop):
                         yield event
                     return
                 raise propagated_cancellation
@@ -9764,19 +9765,22 @@ class SessionEngine(BeforeStopPolicies):
                 # unrelated terminal session that the pending disposition cannot
                 # finish after restart.
                 raise
-            if run_ledger is not None:
-                run_ledger.failure_owned_by_body = True
             decided_outcome = self._session_outcomes.fail(
                 outcome_context(),
                 exc=exc,
                 materialize_deferred_messages_after_failure=materialize_deferred_messages_after_failure,
             )
-            try:
-                async for event in decided_outcome:
+            failure_events = self._interruption_cleanup.publish_failure(
+                decided_outcome,
+                session=outcome_state.session,
+                ledger=run_ledger,
+                settle_stop=settle_stop_that_ended_pause,
+                on_published=decided_outcome_published,
+                close_undecided=close_undecided_outcome,
+            )
+            async with contextlib.aclosing(failure_events):
+                async for event in failure_events:
                     yield event
-                decided_outcome_published()
-            finally:
-                await close_undecided_outcome(decided_outcome)
         except BaseExceptionGroup as failure:
             if preserve_failure_until_initial_provider_dispatch and (
                 not initial_provider_dispatch_started

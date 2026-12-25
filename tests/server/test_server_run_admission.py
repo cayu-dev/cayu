@@ -406,8 +406,8 @@ def test_server_run_binding_failure_terminalizes_prestarted_task() -> None:
         EventType.TASK_STARTED,
         EventType.ENVIRONMENT_BINDING_FAILED,
         EventType.TASK_FAILED,
-        EventType.INTERACTION_FAILED,
         EventType.TURN_COMPLETED,
+        EventType.INTERACTION_FAILED,
         EventType.SESSION_FAILED,
     ]
     tasks = asyncio.run(task_store.list_tasks())
