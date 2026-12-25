@@ -3,7 +3,11 @@
 `show` reads `GET /v1/organization/limits`: the limits the Cayu Cloud install sets for the
 Organization (CPU, memory and running Agents, each null where none is set), what its Agents use
 against them, each Agent that counts, and, as `ceilings`, the ceilings an admin of the
-Organization sets. Reading needs a developer or an admin, or an API key that can read.
+Organization sets. A Cloud that also answers `quotas` lists every quota it declares, in its
+order, with its value, where the value comes from and its use; `show` prints that list in place
+of the limits, each quota it doesn't know by its title, value and unit, and skips an item it
+can't read. A Cloud older than the list gets the limits as before. Reading needs a developer or
+an admin, or an API key that can read.
 
 `set` sets the ceilings it names (`PUT /v1/organization/limits/ceilings`) and leaves the others
 as they are. `compass_mission_budget_usd` limits the budget a mission or enrollment
@@ -25,6 +29,7 @@ ceiling, and the same holds for it. Both print text, or the JSON envelope with `
 from __future__ import annotations
 
 import argparse
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -68,6 +73,11 @@ RUN_CEILING_HOLDS = (
     "lower of its own run ceiling and this one, and its runs take no more steps; an older one "
     "can't hold it, and its settings say so."
 )
+# Where a quota's value comes from, as Cloud names it; one this CLI doesn't know shows as sent.
+# `unset`, or none sent: neither an override, the plan nor the install sets it, so its default holds.
+_SOURCES = {"unset": "default"}
+# The words of a quota's value in its unit that read better otherwise.
+_WORDS = {"included or none": {"none": "not included"}}
 # How each limit Cloud names reads; one this CLI doesn't know is shown by its own name.
 _DIMENSIONS = {
     "cpu_millis": "CPU (millicores)",
@@ -94,12 +104,13 @@ def add_organization_limits_parser(
     commands = limits.add_subparsers(dest="organization_limits_command", required=True)
     show = commands.add_parser(
         "show",
-        help="Show the limits, what the Agents use, and the ceilings.",
+        help="Show the quotas or limits, what the Agents use, and the ceilings.",
         description=(
-            "Show the Organization's limits (CPU, memory and running Agents; none where the "
-            "install sets none), what its Agents use against them, each Agent that counts, and "
-            "the ceilings its admin set. Needs a developer or an admin, or an API key that can "
-            "read."
+            "Show the Organization's quotas, each with its value, what its Agents use and "
+            "where the value comes from (from a Cayu Cloud older than quotas, its limits: CPU, "
+            "memory and running Agents, none where the install sets none), each Agent that "
+            "counts, and the ceilings its admin set. Needs a developer or an admin, or an API "
+            "key that can read."
         ),
     )
     add_output_argument(show, render_organization_limits)
@@ -242,17 +253,13 @@ def render_organization_limits(output: Mapping[str, Any]) -> str:
         # `organization_limits_command` names at least one ceiling `set` sent.
         return "\n".join(_ceiling_lines(result, changed=set(output["changed"])))
     lines = [f"Organization {_cell(result.get('organization_id'))}"]
-    limits, used = result["limits"], result["used"]
-    rows = [
-        (
-            _DIMENSIONS.get(name, _cell(name)),
-            _cell(used.get(name)),
-            "none" if limits.get(name) is None else _cell(limits.get(name)),
-        )
-        for name in [*limits, *(name for name in used if name not in limits)]
-    ]
-    lines.append("  Limits the Cayu Cloud install sets:")
-    lines += [f"    {line}" for line in _table(("LIMIT", "USED", "MAXIMUM"), rows)]
+    listed_quotas = result.get("quotas")
+    quotas = _quota_rows(listed_quotas if isinstance(listed_quotas, list) else [])
+    if quotas:
+        lines.append("  Quotas:")
+        lines += [f"    {line}" for line in _table(("QUOTA", "VALUE", "FROM"), quotas)]
+    else:
+        lines += _limit_lines(result["limits"], result["used"])
     listed = result.get("agents")
     agents = _agent_rows(listed if isinstance(listed, list) else [])
     if agents:
@@ -268,6 +275,104 @@ def render_organization_limits(output: Mapping[str, Any]) -> str:
         lines.append("  Ceilings its admin sets:")
         lines += [f"    {line}" for line in _ceiling_lines(ceilings, changed=None)]
     return "\n".join(lines)
+
+
+def _limit_lines(limits: Mapping[str, Any], used: Mapping[str, Any]) -> list[str]:
+    """The limits table of a Cloud that lists no quotas."""
+
+    rows = [
+        (
+            _DIMENSIONS.get(name, _cell(name)),
+            _cell(used.get(name)),
+            "none" if limits.get(name) is None else _cell(limits.get(name)),
+        )
+        for name in [*limits, *(name for name in used if name not in limits)]
+    ]
+    lines = ["  Limits the Cayu Cloud install sets:"]
+    return lines + [f"    {line}" for line in _table(("LIMIT", "USED", "MAXIMUM"), rows)]
+
+
+def _quota_rows(quotas: Sequence[Any]) -> list[tuple[str, str, str]]:
+    """Each quota Cloud lists that this CLI can read, in Cloud's order: its title, its value
+    (with its use where metered) and where the value comes from. An item of a shape it doesn't
+    know, or without a value, is skipped (only an explicit null means no limit); none at all
+    (an older Cloud) gives no rows."""
+
+    rows: list[tuple[str, str, str]] = []
+    for quota in quotas:
+        if (
+            not isinstance(quota, dict)
+            or not isinstance(quota.get("name"), str)
+            or "value" not in quota
+        ):
+            continue
+        name, value, used = quota["name"], quota["value"], quota.get("used")
+        if not name or not (value is None or isinstance(value, (bool, str)) or _finite(value)):
+            continue
+        title, unit, source = quota.get("title"), quota.get("unit"), quota.get("source")
+        rows.append(
+            (
+                _cell(title if isinstance(title, str) and title else name),
+                _quota_value(
+                    value, used if _finite(used) else None, unit if isinstance(unit, str) else ""
+                ),
+                _cell(_SOURCES.get(source, source) if isinstance(source, str) else "default"),
+            )
+        )
+    return rows
+
+
+def _quota_value(value: bool | str | float | None, used: float | None, unit: str) -> str:
+    """What the portal's "Your plan" says: "1.5 of 4 vCPU used", "512 MB of 8 GB used",
+    "3 Agents used, no limit", "not included", or another word as Cloud sends it."""
+
+    def amount(number: float) -> tuple[str, str]:
+        if unit in _UNITS:
+            return _UNITS[unit](number)
+        return _number(number), unit
+
+    if isinstance(value, bool):
+        return "included" if value else "not included"
+    if isinstance(value, str):
+        return _cell(_WORDS.get(unit, {}).get(value, value))
+    if value is None:
+        return "no limit" if used is None else f"{_amount(*amount(used))} used, no limit"
+    if used is None:
+        return _amount(*amount(value))
+    (used_number, used_unit), (number, most_unit) = amount(used), amount(value)
+    used_text = used_number if used_unit == most_unit else _amount(used_number, used_unit)
+    return _cell(f"{used_text} of {_amount(number, most_unit)} used")
+
+
+def _amount(number: str, unit: str) -> str:
+    return _cell(f"{number} {unit}".strip())
+
+
+def _number(number: float) -> str:
+    """A number as sent: a whole float without its ".0", another without float noise."""
+
+    if isinstance(number, float):
+        return str(int(number)) if number.is_integer() else f"{number:.12g}"
+    return str(number)
+
+
+def _vcpu(millis: float) -> tuple[str, str]:
+    return _number(millis / 1000), "vCPU"
+
+
+def _gb_or_mb(mb: float) -> tuple[str, str]:
+    if mb >= 1024 and mb % 1024 == 0:
+        return _number(mb / 1024), "GB"
+    return _number(mb), "MB"
+
+
+# Units the portal shows otherwise, by its rule (`formatCpu`, `formatMemory`): CPU in vCPU, and
+# memory in GB where it is a whole number of them, otherwise in MB.
+_UNITS = {"millicores": _vcpu, "MB": _gb_or_mb}
+
+
+def _finite(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _ceiling_lines(ceilings: Mapping[str, Any], *, changed: set[str] | None) -> list[str]:

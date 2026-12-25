@@ -10,6 +10,7 @@ import pytest
 from tests.cli.test_cloud_features import cloud as _cloud
 
 from cayu.cli import main
+from cayu.cli._cloud_organization_limits import render_organization_limits
 
 cloud = _cloud
 
@@ -202,6 +203,179 @@ def test_a_limit_cloud_adds_is_shown_by_its_own_name(
     assert code == 0
     assert "    gpus              1     2" in out
     assert "    Running Agents    0     none" in out
+
+
+def _quotas() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "cayu_models",
+            "title": "Cayu's models",
+            "unit": "included or none",
+            "value": "none",
+            "source": "plan",
+            "used": None,
+        },
+        {
+            "name": "total_agents",
+            "title": "Agents in total",
+            "unit": "Agents",
+            "value": None,
+            "source": "unset",
+            "used": 3,
+        },
+        {
+            "name": "agents",
+            "title": "Agents running at once",
+            "unit": "Agents",
+            "value": 5,
+            "source": "override",
+            "used": 2,
+        },
+        {
+            "name": "cpu_millis",
+            "title": "CPU at once",
+            "unit": "millicores",
+            "value": 4000,
+            "source": "install",
+            "used": 1500,
+        },
+        {
+            "name": "memory_mb",
+            "title": "Memory at once",
+            "unit": "MB",
+            "value": None,
+            "source": "unset",
+            "used": None,
+        },
+        {
+            "name": "always_on",
+            "title": "Always-on Agents",
+            "unit": "allowed or not",
+            "value": False,
+            "source": "plan",
+            "used": None,
+        },
+    ]
+
+
+def test_a_cloud_listing_quotas_shows_them_in_place_of_the_limits(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cloud({("GET", _LIMITS): httpx.Response(200, json=_limits(quotas=_quotas()))})
+
+    code, out, _ = _text(["show"], capsys)
+
+    assert code == 0
+    assert out.splitlines()[:9] == [
+        "Organization org_test",
+        "  Quotas:",
+        "    QUOTA                   VALUE                    FROM",
+        "    Cayu's models           not included             plan",
+        "    Agents in total         3 Agents used, no limit  default",
+        "    Agents running at once  2 of 5 Agents used       override",
+        "    CPU at once             1.5 of 4 vCPU used       install",
+        "    Memory at once          no limit                 default",
+        "    Always-on Agents        not included             plan",
+    ]
+    assert "Limits the Cayu Cloud install sets" not in out
+    assert out.splitlines()[9] == "  Agents that count:"
+
+    code, output = _json(["show"], capsys)
+    assert code == 0
+    assert output["result"]["quotas"] == _quotas()
+
+
+def test_a_quota_the_cli_doesnt_know_shows_generically_and_an_unreadable_one_is_left_out(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    quotas = [
+        {"name": "gpus", "unit": "GPUs", "value": 2.0, "source": "plan", "used": 1},
+        {"name": "sandboxes", "title": "Sandboxes", "unit": "", "value": 10, "source": "new"},
+        {"name": "email", "title": "Email", "unit": "sent or not", "value": True, "used": "?"},
+        {"name": "models", "title": "Models", "unit": "included or none", "value": "included"},
+        {"name": "disk", "title": "Disk", "unit": "GB", "value": 1.5, "used": float("nan")},
+        {"name": "mem", "title": "Memory", "unit": "MB", "value": 8192, "used": 512},
+        {"name": "mem2", "title": "Memory 2", "unit": "MB", "value": 2048, "used": 1024.0},
+        {"name": "mem3", "title": "Memory 3", "unit": "MB", "value": 1000, "used": None},
+        {"name": "cpu", "title": "CPU", "unit": "millicores", "value": None, "used": 250},
+        {"name": "regions", "title": "Regions", "value": ["eu"], "source": "plan"},
+        {"name": "burst", "title": "Burst", "value": float("inf")},
+        {"name": "", "title": "Blank", "value": 1},
+        {"title": "No name", "value": 1},
+        "not a quota",
+    ]
+    # Python's JSON reader takes NaN and Infinity, which httpx won't send as `json=`.
+    answer = json.dumps(_limits(quotas=quotas)).encode()
+    headers = {"content-type": "application/json"}
+    cloud({("GET", _LIMITS): httpx.Response(200, content=answer, headers=headers)})
+
+    code, out, _ = _text(["show"], capsys)
+
+    assert code == 0
+    assert out.splitlines()[1:12] == [
+        "  Quotas:",
+        "    QUOTA      VALUE                     FROM",
+        "    gpus       1 of 2 GPUs used          plan",
+        "    Sandboxes  10                        new",
+        "    Email      included                  default",
+        "    Models     included                  default",
+        "    Disk       1.5 GB                    default",
+        "    Memory     512 MB of 8 GB used       default",
+        "    Memory 2   1 of 2 GB used            default",
+        "    Memory 3   1000 MB                   default",
+        "    CPU        0.25 vCPU used, no limit  default",
+    ]
+    assert out.splitlines()[12] == "  Agents that count:"
+
+
+def test_a_quota_without_a_value_is_left_out_and_only_an_explicit_null_means_no_limit(
+    cloud, capsys: pytest.CaptureFixture[str]
+) -> None:
+    quotas = [
+        {"name": "agents", "title": "Agents running at once", "unit": "Agents", "used": 2},
+        {
+            "name": "total_agents",
+            "title": "Agents in total",
+            "unit": "Agents",
+            "value": None,
+            "used": 3,
+        },
+    ]
+    cloud({("GET", _LIMITS): httpx.Response(200, json=_limits(quotas=quotas))})
+
+    code, out, _ = _text(["show"], capsys)
+
+    assert code == 0
+    assert out.splitlines()[1:5] == [
+        "  Quotas:",
+        "    QUOTA            VALUE                    FROM",
+        "    Agents in total  3 Agents used, no limit  default",
+        "  Agents that count:",
+    ]
+
+
+@pytest.mark.parametrize(
+    "quotas",
+    [
+        [],
+        None,
+        "none",
+        [{"value": 1}],
+        [{"name": "x", "value": {}}],
+        [{"name": "agents", "unit": "Agents", "used": 2}, {"name": "cpu_millis", "used": 1500}],
+    ],
+)
+def test_a_cloud_with_no_readable_quotas_prints_the_limits_as_before(
+    cloud, capsys: pytest.CaptureFixture[str], quotas: object
+) -> None:
+    cloud({("GET", _LIMITS): httpx.Response(200, json=_limits(quotas=quotas))})
+
+    code, out, _ = _text(["show"], capsys)
+
+    assert code == 0
+    before = {"operation": "organizations.limits.show", "result": _limits()}
+    assert out == render_organization_limits(before) + "\n"
+    assert "  Limits the Cayu Cloud install sets:" in out
 
 
 def test_a_cloud_without_the_limits_route_says_so(

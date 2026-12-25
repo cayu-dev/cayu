@@ -27,7 +27,7 @@ top-level commands are:
 - `login`, `logout`, and `whoami` for interactive identity, and `organizations` to
   [list and choose your Organizations](#organizations);
 - `organizations limits show|set` for the Organization's
-  [limits, what its Agents use against them, and its ceilings](#limits-and-ceilings);
+  [quotas or limits, what its Agents use against them, and its ceilings](#limits-and-ceilings);
 - `organizations telemetry show|enable|disable` for whether its Agents
   [send their traces and counts to the install](#agent-telemetry);
 - `organizations tool-guards show|set|exempt|unexempt|dry-run` for the
@@ -1681,8 +1681,9 @@ own code with `cayu.cloud_people` ([The Organization's People](#the-organization
 
 ### Limits and ceilings
 
-The Cayu Cloud install may limit what each Organization's Agents use at once, and an admin of the
-Organization may set ceilings over what its enrollments and its Agents' runs ask for:
+The Cayu Cloud install, an Organization's plan or an override for it may set quotas on what
+the Organization's Agents use, and an admin of the Organization may set ceilings over what its
+enrollments and its Agents' runs ask for:
 
 ```console
 cayu cloud organizations limits show
@@ -1692,15 +1693,21 @@ cayu cloud organizations limits set --run-max-steps 40
 cayu cloud organizations limits set --remove-run-max-steps
 ```
 
-`show` reads `GET /v1/organization/limits` in the Organization the command acts in: each limit
-the install sets (CPU in millicores, memory in MB and running Agents; `none` where it sets none),
-what the Organization's Agents use against it, each Agent that counts with its processes and
-runs, and the ceilings with who set them last and when. `--json` prints Cloud's answer in the
-JSON envelope. It needs a developer or an admin, or an API key that can read; a member is
-refused with `developer_required`. A Cloud from before ceilings answers no `ceilings`: `show`
-prints its limits and "Ceilings: not offered by this Cayu Cloud", and `result.ceilings` is
-null; one from before the ceiling on a run's steps prints "Steps per run: not offered by this
-Cayu Cloud". A Cloud without the limits route at all gives `organization_limits_unsupported`.
+`show` reads `GET /v1/organization/limits` in the Organization the command acts in: each limit the
+install sets (CPU in millicores, memory in MB and running Agents; `none` where it sets none), what
+the Organization's Agents use against it, each Agent that counts with its processes and runs, and
+the ceilings with who set them last and when. A Cloud that lists the Organization's quotas
+(`quotas`) gets that list in place of the limits table, in Cloud's order: each quota's title, its
+value with what is used of it ("1.5 of 4 vCPU used", "512 MB of 8 GB used", "3 Agents used, no
+limit") or the value itself ("included", "not included"), with CPU in vCPU and memory in MB or GB as
+the portal shows them, and where the value comes from (`override`, `plan`, `install`, or `default`
+where none of them sets it). A quota this CLI doesn't know shows the same way; an item it can't read
+is skipped, and a Cloud from before the list prints the limits as before. `--json` prints Cloud's
+answer in the JSON envelope. It needs a developer or an admin, or an API key that can read; a member
+is refused with `developer_required`. A Cloud from before ceilings answers no `ceilings`: `show`
+prints its limits and "Ceilings: not offered by this Cayu Cloud", and `result.ceilings` is null; one
+from before the ceiling on a run's steps prints "Steps per run: not offered by this Cayu Cloud". A
+Cloud without the limits route at all gives `organization_limits_unsupported`.
 
 `set` sets the ceilings it names (`PUT /v1/organization/limits/ceilings`) and leaves the others
 as they are; it needs at least one option. `--compass-mission-budget-usd` sets the highest mission
