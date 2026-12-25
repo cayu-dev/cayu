@@ -5732,18 +5732,24 @@ class InMemoryTaskStore(TaskStore):
         self._publish_prepared_task_write_once(prepared, event_now=event_now)
         task, prior, _ = prepared
         finished = finished_occurrence(prior, task)
-        state = None if finished is None else self._task_series.get(finished[0])
+        state = None if finished is None else self._task_series.get(finished.series_id)
         if finished is None or state is None:
             return
         next_task = None if state.next_task_id is None else self._tasks.get(state.next_task_id)
         if advances_after(state, task, next_task):
-            self._advance_task_series(state, after=finished[1])
+            self._advance_task_series(state, after=finished.at, ran_at=finished.ran_at)
 
     def _advance_task_series(
-        self, state: TaskSeriesState, *, after: datetime | None
+        self,
+        state: TaskSeriesState,
+        *,
+        after: datetime | None,
+        ran_at: datetime | None = None,
     ) -> TaskSeriesState:
         now = self._clock()
-        state, created = advance_series(state, after=after, now=now, load=self._tasks.get)
+        state, created = advance_series(
+            state, after=after, now=now, load=self._tasks.get, ran_at=ran_at
+        )
         if created is not None:
             self._publish_prepared_task_write(self._prepare_task_write(created), event_now=now)
         self._task_series[state.series.series_id] = state

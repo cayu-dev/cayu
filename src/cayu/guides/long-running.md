@@ -414,8 +414,9 @@ until abandoned-task recovery settles it, and the series waits for that; see
 paused or deleted series without running the handler. With
 `misfire_policy=SKIP` (the default), an occurrence a worker first picks up more
 than `misfire_grace_seconds` late completes without running it. `FIRE_ONCE` runs
-an occurrence already queued however late it is, then queues the latest of any
-further missed ones instead of each.
+once for the whole gap: an occurrence already queued runs however late it is and
+stands for every one due by the time a worker picks it up. Of those that come due
+while it runs, the latest runs after it.
 `cayu task series skip ID` cancels the occurrence queued now, with its schedule
 revision, and the series goes on with the next one.
 `set_task_series_paused(series_id, True)` pauses it, and `cayu task series list`,

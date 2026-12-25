@@ -4000,13 +4000,13 @@ class SQLiteTaskStore(TaskStore):
         record_transition(self, prior, current, settled_execution=settled_execution)
         self._record_schedule_transition_unlocked(prior, current, operation_id=operation_id)
         finished = finished_occurrence(prior, current)
-        state = None if finished is None else self._load_task_series_unlocked(finished[0])
+        state = None if finished is None else self._load_task_series_unlocked(finished.series_id)
         if finished is not None and state is not None:
             next_task = (
                 None if state.next_task_id is None else self._load_task_unlocked(state.next_task_id)
             )
             if advances_after(state, current, next_task):
-                self._advance_task_series_unlocked(state, after=finished[1])
+                self._advance_task_series_unlocked(state, after=finished.at, ran_at=finished.ran_at)
 
     def _load_task_series_unlocked(self, series_id: str) -> TaskSeriesState | None:
         row = self._connection.execute(
@@ -4022,10 +4022,18 @@ class SQLiteTaskStore(TaskStore):
         )
 
     def _advance_task_series_unlocked(
-        self, state: TaskSeriesState, *, after: datetime | None
+        self,
+        state: TaskSeriesState,
+        *,
+        after: datetime | None,
+        ran_at: datetime | None = None,
     ) -> TaskSeriesState:
         state, created = advance_series(
-            state, after=after, now=self._clock(), load=self._load_task_unlocked
+            state,
+            after=after,
+            now=self._clock(),
+            load=self._load_task_unlocked,
+            ran_at=ran_at,
         )
         if created is not None:
             self._insert_task_unlocked(created)

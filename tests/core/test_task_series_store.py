@@ -358,3 +358,65 @@ def test_a_series_without_retries_or_misses_keeps_its_stored_shape() -> None:
     assert set(stored) == {"series", "paused", "revision", "next_task_id", "updated_at"}
     assert "retry_policy" not in stored["series"]
     assert TaskSeriesState.model_validate_json(state.model_dump_json()) == state
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_catch_up_run_stands_for_everything_missed(
+    backend: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    """An outage costs one late run, not one for the queued occurrence and one more."""
+
+    async def scenario() -> None:
+        # Postgres compares due times with its own clock, so the outage ends now.
+        start = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=5, minutes=30)
+        clock = {"now": start}
+        store = _store(backend, tmp_path, request)
+        if backend == "postgres":
+
+            async def database_now(_cur: object) -> datetime:
+                return clock["now"]
+
+            store._database_now = database_now  # type: ignore[attr-defined]
+        else:
+            store._clock = store._ownership_clock = lambda: clock["now"]  # type: ignore[attr-defined]
+
+        def at(hours: float) -> datetime:
+            return start + timedelta(hours=hours)
+
+        await store.save_task_series(_series("s9", start, misfire_policy="fire_once"))
+        assert (await _finish(store, "digest-s9")).id == occurrence_task_id("s9", start)
+
+        # Nothing runs from here until half past five.
+        clock["now"] = at(5.5)
+        assert (await _finish(store, "digest-s9")).id == occurrence_task_id("s9", at(1))
+        assert await store.claim_task("worker", TaskQuery(type="digest-s9")) is None
+        state = await store.load_task_series("s9")
+        assert state is not None and state.next_task_id == occurrence_task_id("s9", at(6))
+        assert (state.missed_occurrences, state.last_missed_at) == (4, at(5))
+        queued = await store.load_task(occurrence_task_id("s9", at(6)))
+        assert queued is not None and queued.metadata["cayu_series"]["missed"] == {
+            "count": 4,
+            "first_at": at(2).isoformat(),
+            "last_at": at(5).isoformat(),
+        }
+
+        if backend == "postgres":
+            await _close(store)
+            return
+
+        # What comes due while a run goes on isn't covered by it: the latest runs after it.
+        clock["now"] = at(6)
+        running = await store.claim_task(
+            "worker", TaskQuery(type="digest-s9"), lease_seconds=86_400
+        )
+        assert running is not None
+        clock["now"] = at(8.5)
+        await store.complete_task(
+            running.id, {}, worker_id="worker", claim_generation=running.claim_generation
+        )
+        state = await store.load_task_series("s9")
+        assert state is not None and state.next_task_id == occurrence_task_id("s9", at(8))
+        assert (state.missed_occurrences, state.last_missed_at) == (5, at(7))
+        await _close(store)
+
+    asyncio.run(scenario())

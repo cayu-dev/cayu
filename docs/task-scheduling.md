@@ -285,8 +285,12 @@ settings, and Cayu keeps its occurrences:
 - `misfire_policy` says what happens to occurrences missed while nothing published
   or ran them. `SKIP` (the default) goes on with the next future occurrence, and an
   occurrence that a worker first picks up more than `misfire_grace_seconds` (60)
-  late completes with `{"series_skipped": true}` without running the handler. `FIRE_ONCE` runs the latest
-  missed occurrence once.
+  late completes with `{"series_skipped": true}` without running the handler. `FIRE_ONCE` runs
+  one occurrence for the whole gap: the one already queued, however late a worker picks it
+  up, stands for every occurrence due by then, and the next one is still ahead. For a
+  series the task store keeps, the latest occurrence that comes due while a run goes on
+  runs once after it. For one the application keeps, the next occurrence is already queued
+  before the handler runs; picked up late, it stands in turn for every one due by then.
 - To pause, have `series_for` return `None`: the queued occurrence completes with
   `{"series_paused": true}` without running the handler, and nothing more is
   published. To cancel it at once instead, use `cancel_scheduled_task` on it. To

@@ -1544,7 +1544,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         await self._record_schedule_transition(cur, prior, current, operation_id=operation_id)
         finished = finished_occurrence(prior, current)
         if finished is not None:
-            state = await self._load_task_series_row(cur, finished[0], lock=True)
+            state = await self._load_task_series_row(cur, finished.series_id, lock=True)
             if state is not None:
                 next_task = (
                     None
@@ -1552,7 +1552,9 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     else await self._load_task(cur, state.next_task_id)
                 )
                 if advances_after(state, current, next_task):
-                    await self._advance_task_series(cur, state, after=finished[1])
+                    await self._advance_task_series(
+                        cur, state, after=finished.at, ran_at=finished.ran_at
+                    )
 
     async def _load_task_series_row(
         self, cur: Any, series_id: str, *, lock: bool = False
@@ -1573,13 +1575,19 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
         )
 
     async def _advance_task_series(
-        self, cur: Any, state: TaskSeriesState, *, after: datetime | None
+        self,
+        cur: Any,
+        state: TaskSeriesState,
+        *,
+        after: datetime | None,
+        ran_at: datetime | None = None,
     ) -> TaskSeriesState:
         state, created = await advance_series_async(
             state,
             after=after,
             now=await self._verified_evidence_now(cur),
             load=lambda task_id: self._load_task(cur, task_id),
+            ran_at=ran_at,
         )
         if created is not None:
             await self._insert_task_occurrence(cur, created)

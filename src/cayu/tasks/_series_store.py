@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Generator
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 from cayu._clock import normalize_utc_datetime
 from cayu.tasks._scheduling import schedule_creation_digest
@@ -191,14 +191,25 @@ def leftover_occurrence(
     )
 
 
-def finished_occurrence(prior: Task | None, current: Task) -> tuple[str, datetime] | None:
-    """The series and time of an occurrence this transition ended, or ``None``."""
+class FinishedOccurrence(NamedTuple):
+    series_id: str
+    at: datetime
+    #: When a worker first picked it up; ``None`` if none did.
+    ran_at: datetime | None
+
+
+def finished_occurrence(prior: Task | None, current: Task) -> FinishedOccurrence | None:
+    """The occurrence this transition ended, or ``None``."""
 
     if prior is None or prior.status in _TERMINAL_TASK_STATUSES:
         return None
     if current.status not in _TERMINAL_TASK_STATUSES:
         return None
-    return task_occurrence(current)
+    occurrence = task_occurrence(current)
+    if occurrence is None:
+        return None
+    admitted = None if current.schedule is None else current.schedule.admitted_at
+    return FinishedOccurrence(*occurrence, ran_at=admitted)
 
 
 def advances_after(state: TaskSeriesState, finished: Task, next_task: Task | None) -> bool:
@@ -256,12 +267,12 @@ def _too_many_cancelled(state: TaskSeriesState) -> ValueError:
 
 
 def _advance(
-    state: TaskSeriesState, after: datetime | None, now: datetime
+    state: TaskSeriesState, after: datetime | None, now: datetime, ran_at: datetime | None
 ) -> Generator[str, Task | None, tuple[TaskSeriesState, Task | None]]:
     """Yield each task id to look up and receive its task; return what to store."""
 
     at, missed = planned_occurrence(
-        state.series, after=after, now=now, missed_after=state.resumed_at
+        state.series, after=after, now=now, missed_after=state.resumed_at, ran_at=ran_at
     )
     for _ in range(_CANCELLED_SKIP_MAX):
         if at is None:
@@ -287,10 +298,11 @@ def advance_series(
     after: datetime | None,
     now: datetime,
     load: Callable[[str], Task | None],
+    ran_at: datetime | None = None,
 ) -> tuple[TaskSeriesState, Task | None]:
     """The state after queueing the next occurrence, and the task to insert (``None``: it exists)."""
 
-    steps = _advance(state, after, now)
+    steps = _advance(state, after, now, ran_at)
     try:
         task_id = next(steps)
         while True:
@@ -305,10 +317,11 @@ async def advance_series_async(
     after: datetime | None,
     now: datetime,
     load: Callable[[str], Awaitable[Task | None]],
+    ran_at: datetime | None = None,
 ) -> tuple[TaskSeriesState, Task | None]:
     """:func:`advance_series` for a store that reads tasks asynchronously."""
 
-    steps = _advance(state, after, now)
+    steps = _advance(state, after, now, ran_at)
     try:
         task_id = next(steps)
         while True:

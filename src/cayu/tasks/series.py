@@ -227,8 +227,8 @@ class TaskSeries(BaseModel):
     time and policy, and records the series in ``metadata["cayu_series"]``. Labels,
     input and ``restartable`` carry over. ``misfire_policy`` says what to do with
     occurrences missed while nothing published or ran them: ``SKIP`` (the default)
-    goes on with the next future occurrence, ``FIRE_ONCE`` runs the latest missed one
-    once and then goes on. ``misfire_grace_seconds`` is how late an occurrence may
+    goes on with the next future occurrence, ``FIRE_ONCE`` runs one occurrence for the
+    whole gap and then goes on. ``misfire_grace_seconds`` is how late an occurrence may
     start and still count as on time. ``retry_policy`` gives every occurrence that
     retry policy, so a failed occurrence is retried as its own retry series; it can't
     set ``max_elapsed_seconds``, since an occurrence is queued before it is due.
@@ -350,6 +350,7 @@ def planned_occurrence(
     after: datetime | None,
     now: datetime,
     missed_after: datetime | None = None,
+    ran_at: datetime | None = None,
 ) -> tuple[datetime | None, dict[str, Any] | None]:
     """The occurrence to queue after ``after`` (``None``: from ``start_at``), by the misfire rule.
 
@@ -357,23 +358,47 @@ def planned_occurrence(
     "last_at"}``, or ``None`` when it jumps over none. Before a series' first
     occurrence (``after`` is ``None``) nothing counts as missed, and neither does an
     occurrence due at or before ``missed_after``.
+
+    ``ran_at`` is when a worker first picked up the occurrence at ``after``. With
+    ``FIRE_ONCE`` that run stood for every occurrence due by then, so the next one is
+    planned after them and they count as jumped over.
     """
 
     recurrence = series.recurrence
+    covered = None
+    if (
+        after is not None
+        and ran_at is not None
+        and series.misfire_policy is TaskMisfirePolicy.FIRE_ONCE
+    ):
+        latest = last_occurrence(recurrence, ran_at)
+        covered = latest if latest is not None and latest > after else None
     due = next_occurrence(
-        recurrence, recurrence.start_at - timedelta(microseconds=1) if after is None else after
+        recurrence,
+        recurrence.start_at - timedelta(microseconds=1) if after is None else covered or after,
     )
-    if due is None or (now - due).total_seconds() <= series.misfire_grace_seconds:
+    # After a run that covered others, the latest one due since stands for the rest, even
+    # when the grace is long enough to reach an earlier one.
+    on_time = (
+        due is None
+        or due >= now
+        or (covered is None and (now - due).total_seconds() <= series.misfire_grace_seconds)
+    )
+    if on_time and covered is None:
         return due, None
     at = (
-        next_occurrence(recurrence, now)
-        if series.misfire_policy is TaskMisfirePolicy.SKIP
-        else last_occurrence(recurrence, now)
+        due
+        if on_time
+        else (
+            next_occurrence(recurrence, now)
+            if series.misfire_policy is TaskMisfirePolicy.SKIP
+            else last_occurrence(recurrence, now)
+        )
     )
     if after is None:
         return at, None
-    first: datetime | None = due
-    if missed_after is not None and due <= missed_after:
+    first = due if covered is None else next_occurrence(recurrence, after)
+    if missed_after is not None and first is not None and first <= missed_after:
         first = next_occurrence(recurrence, missed_after)
     return at, None if first is None else _missed(recurrence, first, at, now)
 
@@ -472,6 +497,7 @@ async def publish_next_occurrence(
     *,
     after: datetime | None = None,
     now: datetime | None = None,
+    ran_at: datetime | None = None,
 ) -> Task | None:
     """Queue the series' first occurrence after ``after``; return its task.
 
@@ -479,7 +505,10 @@ async def publish_next_occurrence(
     series' ``start_at`` (that occurrence included). An occurrence already past its
     grace at ``now`` (the current time by default) is missed: with ``SKIP`` the next
     occurrence after ``now`` is queued instead, with ``FIRE_ONCE`` the latest missed
-    one. The task's id comes from the series and the occurrence time, so a repeated or
+    one. ``ran_at`` is when a worker first picked up the occurrence at ``after``: with
+    ``FIRE_ONCE`` that run also stood for the occurrences due by then, and none of them
+    is queued. Without ``ran_at``, a ``FIRE_ONCE`` occurrence before ``after`` that still waits
+    for a worker is returned as it is: it runs first, and queues the next one. The task's id comes from the series and the occurrence time, so a repeated or
     racing call for the same occurrence returns the task already queued, whatever
     state it is in now. Returns ``None`` when the series has no further occurrence.
     """
@@ -487,7 +516,16 @@ async def publish_next_occurrence(
     series = TaskSeries.model_validate(series.model_dump())
     current = datetime.now(UTC) if now is None else normalize_utc_datetime(now, "now")
     recurrence = series.recurrence
-    at, missed = planned_occurrence(series, after=after, now=current)
+    at, missed = planned_occurrence(series, after=after, now=current, ran_at=ran_at)
+    if (
+        after is not None
+        and ran_at is None
+        and series.misfire_policy is TaskMisfirePolicy.FIRE_ONCE
+    ):
+        waiting = await _waiting_occurrence(task_store, series, before=after)
+        if waiting is not None:
+            # It queues the next one, with what it stood for, when a worker picks it up.
+            return waiting
     for _ in range(_CANCELLED_SKIP_MAX):
         if at is None:
             return None
@@ -501,6 +539,44 @@ async def publish_next_occurrence(
         f"Series {series.series_id!r} has more than {_CANCELLED_SKIP_MAX} cancelled "
         "occurrences ahead; publish after the last of them."
     )
+
+
+async def _waiting_occurrence(
+    task_store: TaskStore, series: TaskSeries, *, before: datetime
+) -> Task | None:
+    """The series' earliest occurrence before ``before`` that no worker ever picked up."""
+
+    from cayu.tasks.queries import TaskOrder, TaskQuery
+
+    found: tuple[datetime, Task] | None = None
+    page = 100
+    offset = 0
+    while True:
+        # A series has one or two of these, so it is a page unless many share the type.
+        tasks = await task_store.list_tasks(
+            TaskQuery(
+                type=series.task.type,
+                status=TaskStatus.PENDING,
+                order_by=TaskOrder.CREATED_AT_ASC,
+                limit=page,
+                offset=offset,
+            )
+        )
+        for task in tasks:
+            occurrence = task_occurrence(task)
+            if occurrence is None or occurrence[0] != series.series_id or occurrence[1] >= before:
+                continue
+            # A retry, or a task that restarted, ran before: the one after it was already
+            # queued then, and may have come and gone.
+            if task.id != _first_attempt_id(task, occurrence):
+                continue
+            if task.schedule is not None and task.schedule.admitted_at is not None:
+                continue
+            if found is None or occurrence[1] < found[0]:
+                found = (occurrence[1], task)
+        if len(tasks) < page:
+            return None if found is None else found[1]
+        offset += page
 
 
 async def _publish_occurrence(
@@ -609,7 +685,7 @@ async def _follow_change(
         now = datetime.now(UTC)
         if not withdrawable(fresh, now=now):
             return
-        planned, _ = planned_occurrence(current, after=after, now=admitted)
+        planned, _ = planned_occurrence(current, after=after, now=admitted, ran_at=admitted)
         if own[1] == planned:
             return
         if not _on_timetable(current.recurrence, own[1], now=now):
@@ -624,7 +700,9 @@ async def _follow_change(
         # The new timetable's next after this run. When the published time is still on
         # the new timetable it stays: this is an earlier time the new one added, and the
         # run of it publishes onward and converges on the one kept.
-        await publish_next_occurrence(task_store, current, after=after, now=admitted)
+        await publish_next_occurrence(
+            task_store, current, after=after, now=admitted, ran_at=admitted
+        )
     except Exception:
         _LOG.warning(
             "Couldn't follow the changed series %s after %s.",
@@ -709,7 +787,7 @@ def series_task_handler(
         published = None
         if series_for is not None and not await _kept_by_store(task_store, occurrence[0]):
             published = await publish_next_occurrence(
-                task_store, series, after=occurrence[1], now=admitted
+                task_store, series, after=occurrence[1], now=admitted, ran_at=admitted
             )
         late = (admitted - occurrence[1]).total_seconds() > series.misfire_grace_seconds
         if late and series.misfire_policy is TaskMisfirePolicy.SKIP:
