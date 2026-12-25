@@ -8,10 +8,16 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 from uuid import uuid4
 
 import pytest
+from tests.core._bounded_waits import (
+    FAKE_STEP_TIMEOUT_SECONDS,
+    wait_for_caller_settlement,
+    wait_for_fake_step,
+)
 from tests.core._execution_profile_fixtures import (
     create_admitted_session,
     profiled_session_identity,
@@ -702,6 +708,7 @@ class _BlockingCancellationAdapter(_CancellableOfflineOperationAdapter):
         self.cancel_entered = asyncio.Event()
         self.cancel_release = asyncio.Event()
         self.cancel_exited = asyncio.Event()
+        self.cancel_reason: str | None = None
 
     async def cancel(self, state: ProviderOperationState) -> ProviderOperationSnapshot:
         self.cancel_calls.append(state)
@@ -710,6 +717,9 @@ class _BlockingCancellationAdapter(_CancellableOfflineOperationAdapter):
             await self.cancel_release.wait()
             self.status = ProviderOperationStatus.CANCELLED
             return ProviderOperationSnapshot(state=state, status=self.status)
+        except asyncio.CancelledError as exc:
+            self.cancel_reason = str(exc)
+            raise
         finally:
             self.cancel_exited.set()
 
@@ -885,8 +895,9 @@ class _CorruptCancellationEvidenceStore(_CrashAfterCancellationEventStore):
 class _FailCancellationClaimHeartbeatStore(InMemorySessionStore):
     invocation_lifecycle_command_version = 1
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, *, ownership_clock, cancel_entered: asyncio.Event) -> None:
+        super().__init__(ownership_clock=ownership_clock)
+        self.cancel_entered = cancel_entered
         self.fail_heartbeat = False
         self.heartbeat_failed = asyncio.Event()
 
@@ -896,6 +907,7 @@ class _FailCancellationClaimHeartbeatStore(InMemorySessionStore):
             self.fail_heartbeat = True
         elif self.fail_heartbeat and not events:
             self.fail_heartbeat = False
+            await self.cancel_entered.wait()
             self.heartbeat_failed.set()
             raise OSError("transient cancellation-claim heartbeat failure")
         return await super().publish_checkpoint_and_events(session_id, **kwargs)
@@ -906,6 +918,7 @@ class _FailCancellationClaimHeartbeatStore(InMemorySessionStore):
             self.fail_heartbeat = True
         elif self.fail_heartbeat and not events:
             self.fail_heartbeat = False
+            await self.cancel_entered.wait()
             self.heartbeat_failed.set()
             raise OSError("transient cancellation-claim heartbeat failure")
         return await super().publish_checkpoint_and_events_with_store_time(
@@ -4217,14 +4230,11 @@ def test_concurrent_exact_fallback_replay_does_not_start_a_second_transition(
 
         first = asyncio.create_task(collect_resolution())
         second = asyncio.create_task(collect_resolution())
-        await both_callers_ready.wait()
-        release_transitions.set()
-        await provider.billing_entered.wait()
-        done, pending = await asyncio.wait(
-            {first, second},
-            timeout=1,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        async with asyncio.timeout(FAKE_STEP_TIMEOUT_SECONDS):
+            await both_callers_ready.wait()
+            release_transitions.set()
+            await provider.billing_entered.wait()
+            done, pending = await asyncio.wait({first, second}, return_when=asyncio.FIRST_COMPLETED)
 
         assert len(done) == 1
         assert len(pending) == 1
@@ -6997,7 +7007,10 @@ def test_concurrent_exact_resolution_replays_one_budget_settlement() -> None:
 
         first = asyncio.create_task(collect_resolution())
         second = asyncio.create_task(collect_resolution())
-        await asyncio.wait_for(ledger.concurrent_loads_entered.wait(), timeout=1)
+        await asyncio.gather(
+            wait_for_fake_step(ledger.concurrent_loads_entered, first),
+            wait_for_fake_step(ledger.concurrent_loads_entered, second),
+        )
         ledger.concurrent_loads_release.set()
         first_events, second_events = await asyncio.gather(first, second)
 
@@ -7551,7 +7564,7 @@ def test_offline_interruption_keeps_provider_frozen_across_status_transition(
             ]
 
         interrupt_task = asyncio.create_task(interrupt())
-        await asyncio.wait_for(store.transition_entered.wait(), timeout=1)
+        await wait_for_fake_step(store.transition_entered, interrupt_task)
         app._provider_registry._providers[provider.name] = (
             replacement_app._provider_registry.registrations[provider.name]
         )
@@ -7603,7 +7616,7 @@ def test_cancellation_claim_blocks_epoch_takeover_during_provider_call(
             ]
 
         interrupt_task = asyncio.create_task(interrupt())
-        await asyncio.wait_for(provider.adapter.cancel_entered.wait(), timeout=1)
+        await wait_for_fake_step(provider.adapter.cancel_entered, interrupt_task)
         before = await store.load(session_id)
         assert before is not None
         fenced = await store.fence_stalled_run(
@@ -7636,18 +7649,16 @@ def test_cancellation_claim_heartbeat_failure_stops_the_active_owner(
 ) -> None:
     monkeypatch.setattr(
         cancellation_owner,
-        "_PROVIDER_OPERATION_CANCELLATION_CLAIM_LEASE",
-        timedelta(milliseconds=500),
-    )
-    monkeypatch.setattr(
-        cancellation_owner,
         "_PROVIDER_OPERATION_CANCELLATION_CLAIM_HEARTBEAT_SECONDS",
         0.005,
     )
 
     async def scenario() -> None:
-        store = _FailCancellationClaimHeartbeatStore()
         provider = _BlockingCancellationProvider()
+        store_now = datetime.now(UTC)
+        store = _FailCancellationClaimHeartbeatStore(
+            ownership_clock=lambda: store_now, cancel_entered=provider.adapter.cancel_entered
+        )
         session_id = "provider-cancellation-heartbeat-lost"
         await _stage_offline_operation(store, session_id=session_id, provider=provider)
         app = CayuApp(session_store=store, enable_logging=False)
@@ -7664,13 +7675,18 @@ def test_cancellation_claim_heartbeat_failure_stops_the_active_owner(
                 pass
 
         interrupt_task = asyncio.create_task(interrupt())
-        await asyncio.wait_for(provider.adapter.cancel_entered.wait(), timeout=1)
-        await asyncio.wait_for(store.heartbeat_failed.wait(), timeout=1)
-        await asyncio.wait_for(provider.adapter.cancel_exited.wait(), timeout=1)
+        await wait_for_fake_step(provider.adapter.cancel_entered, interrupt_task)
+        await wait_for_fake_step(store.heartbeat_failed, interrupt_task)
+        await wait_for_caller_settlement(interrupt_task)
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(interrupt_task, timeout=1)
+            await interrupt_task
+        assert provider.adapter.cancel_exited.is_set()
+        # The fallback cleanup timeout can also stop the provider, without this reason.
+        assert (
+            provider.adapter.cancel_reason == "Provider-operation cancellation ownership was lost."
+        )
 
-        await asyncio.sleep(0.51)
+        store_now += cancellation_owner._PROVIDER_OPERATION_CANCELLATION_CLAIM_LEASE
         fenced = await store.fence_stalled_run(
             session_id,
             statuses={SessionStatus.INTERRUPTING},
@@ -7684,18 +7700,9 @@ def test_cancellation_claim_heartbeat_failure_stops_the_active_owner(
 def test_cancellation_claim_acknowledgement_expiry_prevents_provider_dispatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        cancellation_owner,
-        "_PROVIDER_OPERATION_CANCELLATION_CLAIM_LEASE",
-        timedelta(milliseconds=50),
-    )
-    monkeypatch.setattr(
-        cancellation_owner,
-        "_PROVIDER_OPERATION_CANCELLATION_CLAIM_HEARTBEAT_SECONDS",
-        0.005,
-    )
-
     async def scenario() -> None:
+        elapsed = 0.0
+        monkeypatch.setattr(cancellation_owner, "time", SimpleNamespace(monotonic=lambda: elapsed))
         store = _DelayCancellationClaimAcknowledgementStore()
         provider = _CancellableOfflineOperationProvider()
         session_id = "provider-cancellation-delayed-claim-ack"
@@ -7716,14 +7723,20 @@ def test_cancellation_claim_acknowledgement_expiry_prevents_provider_dispatch(
             ]
 
         interrupt_task = asyncio.create_task(interrupt())
-        await asyncio.wait_for(store.claim_committed.wait(), timeout=1)
-        await asyncio.sleep(0.06)
-        store.release_acknowledgement.set()
+        try:
+            await wait_for_fake_step(store.claim_committed, interrupt_task)
+            # Consume the owner's lease only after publication, before acknowledgement.
+            elapsed = (
+                cancellation_owner._PROVIDER_OPERATION_CANCELLATION_CLAIM_LEASE.total_seconds()
+            )
+        finally:
+            store.release_acknowledgement.set()
+        await wait_for_caller_settlement(interrupt_task)
         with pytest.raises(
             RuntimeError,
             match="claim acknowledgement consumed its lease",
         ):
-            await asyncio.wait_for(interrupt_task, timeout=1)
+            await interrupt_task
         assert provider.adapter.cancel_calls == []
 
     asyncio.run(scenario())
@@ -8201,7 +8214,7 @@ def test_cancellation_claim_blocks_epoch_takeover_during_budget_settlement() -> 
                 pass
 
         interrupt_task = asyncio.create_task(interrupt())
-        await asyncio.wait_for(ledger.load_entered.wait(), timeout=1)
+        await wait_for_fake_step(ledger.load_entered, interrupt_task)
         before = await store.load(session_id)
         assert before is not None
         fenced = await store.fence_stalled_run(
@@ -8250,7 +8263,7 @@ def test_live_cancellation_claim_blocks_takeover_through_budget_settlement() -> 
             ]
 
         run_task = asyncio.create_task(run_session())
-        await asyncio.wait_for(provider.adapter.stream_started.wait(), timeout=1)
+        await wait_for_fake_step(provider.adapter.stream_started, run_task)
 
         async def interrupt() -> list[Event]:
             return [
@@ -8264,7 +8277,7 @@ def test_live_cancellation_claim_blocks_takeover_through_budget_settlement() -> 
             ]
 
         interrupt_task = asyncio.create_task(interrupt())
-        await asyncio.wait_for(ledger.reconcile_entered.wait(), timeout=1)
+        await wait_for_fake_step(ledger.reconcile_entered, interrupt_task)
         before = await store.load(session_id)
         assert before is not None
         fenced = await store.fence_stalled_run(
