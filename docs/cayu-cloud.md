@@ -898,6 +898,19 @@ wait that runs out exits `2` with category `agent_data_transfer_still_running` a
   `import_interrupted`; run it again with `--overwrite`.
 - Only one export or import of an Agent runs at a time (`agent_data_transfer_in_progress`).
   `/data` may be at most 5 GiB compressed.
+- An export leaves out Cayu Cloud's record of the Agent's [email](#agent-email): the messages,
+  the senders list and held mail, which it keeps under the Agent's own address and an import
+  doesn't change. It still holds the mail the Agent kept itself, such as the text and sender
+  of each mail a session was shown. A copy has its own address and starts with no mail, so the sessions it was given name
+  messages it can't read or answer (`mail_message_not_found`). It also doesn't know what the
+  source sent: code that sends under a key of its own sends that mail again, from the copy's
+  address. Before starting a copy that declares email, deploy code that doesn't send, unless it
+  may write to the same people. Approval of every send holds only what goes through the
+  email tools, not code that calls `EmailClient.send` itself, and dropping the `mail:send`
+  scope alone can take effect only after the copy's processes have started. The same Agent
+  restored in place keeps its mail; mail it picked up since the export isn't offered again,
+  so list it with `cayu cloud email messages list --application my-agent --state picked_up`
+  and read each message picked up after the export started.
 
 Both work on the Organization's own Agents and exports, in the Organization the command acts
 in. Moving an Agent's records to another Organization is the install operator's.
