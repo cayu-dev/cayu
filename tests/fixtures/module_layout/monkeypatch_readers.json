@@ -2203,7 +2203,7 @@
   ],
   "cayu.runners.docker:run_subprocess": [
     "DockerRunner._exec",
-    "DockerRunner.observe_command_receipt",
+    "DockerRunner._read_command_receipt",
     "_run_docker"
   ],
   "cayu.runners.docker:settle_creation_cleanup": [

@@ -25,6 +25,7 @@ from cayu.artifacts.base import ArtifactReadResult, ArtifactStore
 from cayu.context.structured_output import (
     STRUCTURED_OUTPUT_TOOL_NAME,
 )
+from cayu.environments.factory import EnvironmentFactoryOperation, EnvironmentFactoryRequest
 from cayu.events import (
     Event,
     EventType,
@@ -40,6 +41,7 @@ from cayu.execution_units import (
 )
 from cayu.messages import Message
 from cayu.runtime import _approval_support as approval_support
+from cayu.runtime import _environment_operation_boundary as environment_operation_boundary
 from cayu.runtime import _invocation_secrets as invocation_secrets
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_call_replay as tool_call_replay
@@ -64,6 +66,7 @@ from cayu.runtime._durable_tool_round import (
     InterruptedToolRoundRequest,
     _interrupted_tool_round_results,
 )
+from cayu.runtime._environment_allocation import _factory_reconnect_state_from_checkpoint
 from cayu.runtime._environment_lifecycle import (
     EnvironmentLifecycle,
 )
@@ -113,6 +116,7 @@ from cayu.runtime._tool_effect_state import (
     ToolEffectStateOwner,
     ToolEffectTerminal,
 )
+from cayu.runtime._tool_execution_requirements import effective_execution_requirements
 from cayu.runtime._tool_invocation.admission import (
     ToolApprovalRequired,
 )
@@ -144,7 +148,11 @@ from cayu.sessions.records import (
 )
 from cayu.sessions.store import SessionStore
 from cayu.tools import _terminal_controls as tool_terminal_controls
-from cayu.tools._runner import durable_runner_receipt_observer, durable_runner_recovery_authority
+from cayu.tools._runner import (
+    durable_runner_receipt_observer,
+    durable_runner_recovery_authority,
+    durable_runner_timeout_settler,
+)
 from cayu.tools.base import (
     DurableToolOperationConflict,
     DurableToolRecoveryAuthority,
@@ -588,6 +596,47 @@ class PendingToolRoundRecovery:
         return await registered.durable_tool_recovery.inspect_durable_tool_call(
             identity=identity, load_operation=load_operation, observe_receipt=observer
         )
+
+    async def recoverable_allocation_is_disposed(
+        self,
+        *,
+        session: Session,
+        registered_agent: runtime_records.RegisteredAgentState,
+        registered_environment: runtime_records.RegisteredEnvironment,
+    ) -> bool:
+        """Whether the factory proves that the session's own allocation is gone.
+
+        A worker can die after it removed the sandbox and before it published
+        the call that caused the removal. Reconnecting can then never succeed,
+        but the call's journaled result is still valid.
+        """
+
+        factory = registered_environment.factory
+        if not registered_environment.factory_backed or factory is None:
+            return False
+        reconnect, owner = _factory_reconnect_state_from_checkpoint(
+            await self._session_store.load_checkpoint(session.id),
+            environment_name=registered_environment.spec.name,
+        )
+        if owner != session.id or not reconnect:
+            return False
+        request = EnvironmentFactoryRequest(
+            session_id=session.id,
+            agent_name=registered_agent.spec.name,
+            environment_name=registered_environment.spec.name,
+            operation=EnvironmentFactoryOperation.RECONNECT,
+            reconnect_metadata=reconnect,
+            execution_requirements=effective_execution_requirements(session, registered_agent),
+        )
+        try:
+            disposed = await environment_operation_boundary.await_environment_operation(
+                lambda: factory.is_allocation_disposed(request),
+                operation_name="Recovered environment allocation disposal verification",
+                redactor=self._secret_redactor,
+            )
+        except Exception:
+            return False  # No proof, so recovery treats the sandbox as present.
+        return disposed is True
 
     async def has_completed_tool_round_results(
         self,
@@ -1939,6 +1988,24 @@ class PendingToolRoundRecovery:
                 if registered_environment is None
                 else registered_environment.environment.runner
             )
+            sandbox_disposed = (
+                recovery_runner is None
+                and registered_environment is not None
+                and await self.recoverable_allocation_is_disposed(
+                    session=session,
+                    registered_agent=registered_agent,
+                    registered_environment=registered_environment,
+                )
+            )
+            allocation_fingerprint = (
+                None
+                if registered_environment is None
+                else await self._environment_lifecycle.durable_live_allocation_fingerprint(
+                    session_id=session.id, environment_name=registered_environment.spec.name
+                )
+                if sandbox_disposed
+                else registered_environment.live_allocation_fingerprint
+            )
             runner_resource_identity, reconcile_runner_operation = (
                 durable_runner_recovery_authority(recovery_runner)
             )
@@ -1961,6 +2028,8 @@ class PendingToolRoundRecovery:
                 reconcile_runner_receipt=durable_runner_receipt_observer(
                     recovery_runner, redactor=self._secret_redactor
                 ),
+                sandbox_disposed=sandbox_disposed,
+                settle_timed_out_command=durable_runner_timeout_settler(recovery_runner),
             )
 
             evidence = await registered_tool.durable_tool_recovery.reconcile_durable_tool_call(
@@ -1974,11 +2043,7 @@ class PendingToolRoundRecovery:
                     None if execution_profile is None else execution_profile.fingerprint
                 ),
                 environment_name=environment_name,
-                environment_allocation_fingerprint=(
-                    None
-                    if registered_environment is None
-                    else registered_environment.live_allocation_fingerprint
-                ),
+                environment_allocation_fingerprint=allocation_fingerprint,
                 model_step_id=pending_round.model_step_id,
                 model_attempt_id=pending_round.model_attempt_id,
                 tool_round_id=pending_round.tool_round_id,

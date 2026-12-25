@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import subprocess
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 import pytest
 from tests.runners.test_command_or_sandbox_cleanup import _bind_app_tool_call
+from tests.runners.test_timed_out_receipt_recovery import CALL, recover_call
 
 from cayu import ToolContext
 from cayu.environments import (
@@ -21,11 +23,13 @@ from cayu.environments import (
     DockerCodingDependencyInput,
     DockerCodingEnvironmentFactory,
     DockerCodingToolchainProfile,
+    EnvironmentFactoryOperation,
     EnvironmentFactoryReleaseAction,
     EnvironmentFactoryRequest,
+    EnvironmentFactoryResult,
 )
 from cayu.runners import DockerImageIdentity, ExecCommand
-from cayu.runners.docker import DOCKER_COMMAND_STATE_DIR
+from cayu.runners.docker import DOCKER_COMMAND_STATE_DIR, DockerRunner
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.tools import (
     CommandPolicy,
@@ -342,17 +346,108 @@ async def _exercise_profile(
             await created.release(EnvironmentFactoryReleaseAction.DISCARD)
 
 
+class _WorkerDied(BaseException):
+    pass
+
+
+async def _exercise_timeout_recovery(
+    factory: DockerCodingEnvironmentFactory,
+    created: EnvironmentFactoryResult,
+    workspace: Any,
+    profile: DockerCodingToolchainProfile,
+    *,
+    label: str,
+    survivor: bool,
+) -> None:
+    session_id = f"live-{label}-crash-{survivor}"
+    arguments = {"selector": "detached-timeout", "args": []}
+    records: dict[str, dict[str, Any]] = {}
+    ctx = ToolContext(
+        session_id=session_id,
+        agent_name="agent",
+        environment_name="coding",
+        workspace_id=workspace.id,
+        idempotency_key="invocation",
+        workspace=workspace,
+        runner=invocation_runner_handle(
+            created.environment.runner,
+            redactor_snapshot_provider=lambda: InvocationRedactorSnapshot(
+                revision=0, redactor=SecretRedactor()
+            ),
+        ),
+    )
+    _bind_app_tool_call(ctx, tool_name="run_command", arguments=arguments, records=records)
+    tool = RunCommandTool(toolchain_profile=profile)
+
+    async def die(self, **_kwargs):
+        raise _WorkerDied
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(DockerRunner, "_cleanup_command", die)
+        with contextlib.suppress(_WorkerDied, BaseExceptionGroup):
+            await tool.run(ctx, arguments)
+    (record,) = records.values()
+    assert record["state"] == "dispatching"
+
+    container_id = created.reconnect_metadata["container_id"]
+    if survivor:
+        subprocess.run(
+            ["docker", "exec", container_id, "sh", "-c", "sleep 300 >/dev/null 2>&1 &"],
+            check=True,
+            timeout=20,
+            stdin=subprocess.DEVNULL,
+        )
+    reconnected = await factory.create(
+        EnvironmentFactoryRequest(
+            session_id=f"live-{label}-timeout",
+            agent_name="agent",
+            environment_name="coding",
+            operation=EnvironmentFactoryOperation.RECONNECT,
+            reconnect_metadata=created.reconnect_metadata,
+        )
+    )
+    successor = reconnected.environment.runner
+    assert isinstance(successor, DockerRunner)
+
+    async def load(key):
+        return records.get(key)
+
+    async def store(key, expected, desired, _secondary):
+        assert records[key] == expected
+        records[key] = desired
+        return desired
+
+    evidence = await recover_call(
+        tool,
+        successor,
+        {**CALL, "parent_session_id": session_id, "arguments": arguments},
+        workspace=workspace,
+        load=load,
+        store=store,
+    )
+    assert evidence.disposition == "confirmed"
+    recovered = evidence.result.structured
+    assert recovered["status"] == "timed_out"
+    assert int(recovered["stdout"].strip()) > 1
+    assert recovered["workspace_mutation_settlement"] == (
+        "runner_quiescent" if survivor else "complete"
+    )
+    assert successor.lifecycle_state == ("closed" if survivor else "reusable")
+    assert await DockerRunner.container_exists(container_id) is not survivor
+
+
 async def _exercise_timeout_cleanup(
     source: LocalWorkspace,
     profile: DockerCodingToolchainProfile,
     *,
     label: str,
 ) -> None:
-    created = await DockerCodingEnvironmentFactory(
+    factory = DockerCodingEnvironmentFactory(
         source_workspace=source,
         toolchain_profile=profile,
         command_cleanup="command_or_sandbox",
-    ).create(
+    )
+    created = await factory.create(
         EnvironmentFactoryRequest(
             session_id=f"live-{label}-timeout",
             agent_name="agent",
@@ -410,6 +505,11 @@ async def _exercise_timeout_cleanup(
                 timeout_s=10,
             )
             assert (receipt.exit_code == 0) is app_tool_call
+        # A worker that dies before it verified the stop leaves that to recovery.
+        for survivor in (False, True):
+            await _exercise_timeout_recovery(
+                factory, created, bound.workspace, profile, label=label, survivor=survivor
+            )
     finally:
         if created.release is not None:
             await created.release(EnvironmentFactoryReleaseAction.DISCARD)

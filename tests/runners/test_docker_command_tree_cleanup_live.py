@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shlex
 import shutil
 import subprocess
+import sys
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -241,6 +244,128 @@ def test_receipt_command_that_kills_its_supervisor_loses_the_container() -> None
     asyncio.run(run())
 
 
+async def _reconnect(
+    docker: str, image_identity: DockerImageIdentity, container_id: str, cleanup: Any
+) -> DockerRunner:
+    return await DockerRunner.reconnect_strict(
+        f"cayu-tree-cleanup-live-{container_id[:12]}",
+        container_id=container_id,
+        image_identity=image_identity,
+        workload_restrictions=DockerWorkloadRestrictions(),
+        required_executables=("python3", "setsid", "sh", "sleep"),
+        docker_path=docker,
+        cancellation_cleanup=cleanup,
+        timeout_cleanup=cleanup,
+    )
+
+
+async def _run_worker(launch: dict[str, Any]) -> None:
+    runner = await _reconnect(
+        launch["docker"],
+        DockerImageIdentity.model_validate(launch["image"]),
+        launch["receipt"]["container_id"],
+        launch["cleanup"],
+    )
+    await runner.exec_with_receipt(
+        ExecCommand.process("sh", "-c", _TREE_SCRIPT),
+        receipt=launch["receipt"],
+        redactor=SecretRedactor(),
+        cwd=None,
+        env=None,
+        timeout_s=launch["receipt"]["timeout_seconds"],
+        stdin=None,
+        output_limit_bytes=1024,
+    )
+
+
+@pytest.mark.parametrize(
+    ("cleanup", "survivor"),
+    [
+        # The supervisor still waits to be verified.
+        ("command_or_sandbox", False),
+        # It has exited; only its signed identity is left.
+        ("sandbox", False),
+        # A process that started after it is still running.
+        ("command_or_sandbox", True),
+    ],
+)
+def test_recovery_verifies_the_timeout_of_a_killed_worker(cleanup: str, survivor: bool) -> None:
+    docker, image_identity = _docker_and_image()
+
+    async def run() -> None:
+        runner = await _strict_runner(docker, image_identity)
+        container_id = runner.container_id
+        assert container_id is not None
+        worker = None
+        try:
+            identity, receipt = prepare(
+                runner, ExecCommand.process("sh", "-c", _TREE_SCRIPT), timeout_s=4
+            )
+            launch = {
+                "docker": docker,
+                "image": image_identity.model_dump(mode="json"),
+                "receipt": receipt,
+                "cleanup": cleanup,
+            }
+            worker = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "tests.runners.test_docker_command_tree_cleanup_live",
+                    json.dumps(launch),
+                ],
+                stdin=subprocess.DEVNULL,
+            )
+            started = ExecCommand.bash(
+                f'while test "$(cat {_PIDS} 2>/dev/null | wc -l)" -lt 3; do sleep 0.05; done'
+            )
+            assert (await runner.exec(started, timeout_s=30)).exit_code == 0
+            worker.kill()
+            worker.wait(timeout=10)
+
+            async with asyncio.timeout(20):
+                while (observed := await runner.observe_command_receipt(identity, receipt)) is None:
+                    await asyncio.sleep(0.2)
+            assert observed.timed_out is True
+            assert observed.artifacts == []
+            if survivor:
+                subprocess.run(
+                    [docker, "exec", container_id, "sh", "-c", "sleep 300 >/dev/null 2>&1 &"],
+                    check=True,
+                    timeout=20,
+                    stdin=subprocess.DEVNULL,
+                )
+
+            successor = await _reconnect(docker, image_identity, container_id, cleanup)
+            existed = []
+
+            async def before_removal() -> None:
+                existed.append(_container_exists(docker, container_id))
+
+            artifacts = await successor.settle_timed_out_command(
+                identity, receipt, before_removal=before_removal
+            )
+
+            steps = [(item["action"], item["status"]) for item in artifacts]
+            if survivor:
+                assert steps == [("kill_command", "failed"), ("kill_sandbox", "completed")]
+                assert existed == [True]
+                assert successor.lifecycle_state == "closed"
+                assert not _container_exists(docker, container_id)
+            else:
+                assert steps == [("kill_command", "completed")]
+                assert existed == []
+                assert successor.lifecycle_state == "reusable"
+                await _recorded_pids_are_gone(successor)
+        finally:
+            if worker is not None and worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=10)
+            await runner.close()
+
+    asyncio.run(run())
+
+
 # Points the guest-writable state file at a decoy that acknowledges a stop
 # and exits, while the real tree keeps running.
 _DECOY = """
@@ -387,3 +512,7 @@ def test_unverifiable_command_tree_falls_back_to_container_removal() -> None:
             await runner.close()
 
     asyncio.run(run())
+
+
+if __name__ == "__main__":
+    asyncio.run(_run_worker(json.loads(sys.argv[1])))

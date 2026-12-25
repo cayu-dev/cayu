@@ -598,8 +598,7 @@ class RunCheckTool(Tool, DurableToolRecovery):
                 if journal is not None:
                     _bind_durable_runner_operation(
                         ctx.runner,
-                        journal.record.get("runner_operation"),
-                        journal.record.get("runner_receipt"),
+                        journal,
                     )
                     await journal.mark_dispatching()
             except _CommandJournalError:

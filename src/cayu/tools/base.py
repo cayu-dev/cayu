@@ -922,6 +922,18 @@ class DurableToolRecoveryAuthority:
     reconcile_runner_receipt: (
         Callable[[dict[str, Any], dict[str, Any]], Awaitable[dict[str, Any] | None]] | None
     ) = None
+    # Positive proof that the call's sandbox no longer exists. There is then no
+    # workspace, and nothing in the sandbox can still run.
+    sandbox_disposed: bool = False
+    # Verify a timed-out command's stop, or remove its sandbox after the last
+    # argument has run. Returns the cleanup artifacts.
+    settle_timed_out_command: (
+        Callable[
+            [dict[str, Any], dict[str, Any], Callable[[], Awaitable[None]]],
+            Awaitable[list[dict[str, Any]]],
+        ]
+        | None
+    ) = None
 
 
 @dataclass(frozen=True, slots=True)

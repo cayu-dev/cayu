@@ -217,6 +217,15 @@ created with. The `confirmed_cancellation` evidence reports
 alongside `container_cleanup`; see the Docker cleanup notes in
 [runtime contracts](runtime-contracts.md) for the mechanism.
 
+If the worker dies after a command timed out and before the result was published,
+recovery finishes the cleanup. It runs the same check on the reconnected container,
+whichever `command_cleanup` is set: a verified stop keeps the container and its
+workspace, and anything else removes the container. The command is never run
+again, and its result, with the output it had, is delivered in both cases. A
+timeout recorded by an earlier Cayu version doesn't name the process to check, so
+its container is always removed, and the workspace changes that were not yet
+published are lost with it. A command that finished by itself keeps its container.
+
 If timeout or cancellation removes the owned container before workspace
 publication, finalization fails explicitly and the session cannot claim committed
 output. After that failure is durable, a disposal-only retry can release immutable

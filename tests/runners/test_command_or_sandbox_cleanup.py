@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -761,16 +762,24 @@ def test_tree_observer_launcher_runs_only_a_system_interpreter(tmp_path) -> None
     assert _launch(str(root / "missing"), other, system=system).returncode == 1
 
 
-def _bind_app_tool_call(ctx: ToolContext, *, tool_name: str, arguments: dict[str, Any]) -> None:
+def _bind_app_tool_call(
+    ctx: ToolContext,
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    records: dict[str, dict[str, Any]] | None = None,
+    before_write: Callable[[dict[str, Any]], None] = lambda _record: None,
+) -> None:
     """Bind the durable authority CayuApp gives every tool call."""
 
-    records: dict[str, dict[str, Any]] = {}
+    records = {} if records is None else records
 
     async def load_operation(storage_key: str):
         return records.get(storage_key)
 
     async def compare_and_set_operation(storage_key, expected, desired, secondary):
         assert records.get(storage_key) == expected
+        before_write(desired)
         records[storage_key] = desired
         return desired
 

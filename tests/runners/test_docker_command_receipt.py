@@ -97,6 +97,21 @@ def test_even_authenticated_malformed_receipts_are_rejected(field, value):
         _verify(seal(payload, KEY))
 
 
+def test_only_a_timed_out_receipt_names_its_supervisor():
+    timed_out = {**_payload(), "timed_out": True}
+    assert _verify(seal(timed_out, KEY)) == timed_out  # From an earlier version.
+    named = {**timed_out, "supervisor": [2, 0]}
+    assert _verify(seal(named, KEY)) == named
+    with pytest.raises(ValueError):
+        _verify(seal({**_payload(), "supervisor": [2, 0]}, KEY))
+
+
+@pytest.mark.parametrize("supervisor", [None, [], [2], [1, 5], [2, -1], [2, True], ["2", 5]])
+def test_malformed_supervisor_identity_is_rejected(supervisor):
+    with pytest.raises(ValueError):
+        _verify(seal({**_payload(), "timed_out": True, "supervisor": supervisor}, KEY))
+
+
 @pytest.mark.parametrize("bounds", [{"output_limit": 512}, {"timeout_seconds": 4}])
 def test_receipt_cannot_reconcile_different_execution_bounds(bounds):
     with pytest.raises(ValueError):
@@ -268,6 +283,8 @@ def test_timed_out_supervisor_stays_to_be_verified_after_it_saved_its_receipt(tm
         receipt = _verify(path.read_bytes(), timeout_seconds=1)
         assert receipt["timed_out"] is True
         assert base64.b64decode(receipt["stdout"]) == b"partial\n"
+        stat = Path(f"/proc/{owner.pid}/stat").read_text()
+        assert receipt["supervisor"] == [owner.pid, int(stat[stat.rindex(")") + 2 :].split()[19])]
         with pytest.raises(subprocess.TimeoutExpired):
             owner.wait(timeout=0.5)
         owner.send_signal(signal.SIGTERM)

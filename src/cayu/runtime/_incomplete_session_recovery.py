@@ -3473,6 +3473,13 @@ class IncompleteSessionRecovery:
                             for call in pending.tool_calls
                         ]
                     )
+                    # A sandbox that is provably gone cannot be reconnected; the
+                    # round is then closed from the journaled results alone.
+                    and not await self._pending_tool_round_recovery.recoverable_allocation_is_disposed(
+                        session=recovery_session,
+                        registered_agent=registered_agent,
+                        registered_environment=registered_environment,
+                    )
                 ):
                     try:
                         command_binding_authority = (

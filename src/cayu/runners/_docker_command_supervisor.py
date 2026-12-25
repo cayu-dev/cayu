@@ -22,6 +22,7 @@ import sys
 import time
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 if __package__:
     from cayu.runners._docker_command_receipt import (
@@ -44,6 +45,13 @@ def _children() -> tuple[int, ...]:
     # requires ECHILD, not merely exit of the command's original process group.
     value = Path(f"/proc/{os.getpid()}/task/{os.getpid()}/children").read_text()
     return tuple(int(item) for item in value.split())
+
+
+def _own_identity() -> list[int]:
+    """This process's PID and start time, as the host's tree observer reads them."""
+
+    stat = Path("/proc/self/stat").read_bytes()
+    return [os.getpid(), int(stat[stat.rindex(b")") + 2 :].split()[19])]
 
 
 def _reserve(directory: int, output_limit: int) -> int | None:
@@ -266,7 +274,7 @@ def main() -> int:
         # A stop request that arrives after the deadline does not change the outcome.
         if direct_status is None or (interrupted and not timed_out):
             return 125
-        payload = {
+        payload: dict[str, Any] = {
             "schema": SCHEMA,
             "identity": identity,
             "request_sha256": request_sha256,
@@ -277,6 +285,10 @@ def main() -> int:
             **{name: base64.b64encode(value).decode("ascii") for name, value in retained.items()},
             **{name + "_bytes": value for name, value in counts.items()},
         }
+        if timed_out:
+            # A host that takes over after this one died has to verify the stop
+            # itself. By then this process can be gone, so it is named here.
+            payload["supervisor"] = _own_identity()
         document = seal(payload, key)
         if reservation is not None:
             os.close(reservation)  # Frees the space that the receipt needs now.
@@ -284,7 +296,8 @@ def main() -> int:
         if timed_out and hold_after_timeout:
             # The host keeps the container only if it can find this process,
             # stop it and then see nothing left behind. The receipt is already
-            # durable, so a host that is gone loses nothing.
+            # durable and names this process, so another host can still verify
+            # the stop after this one is gone.
             hold_until = time.monotonic() + VERIFICATION_HOLD_SECONDS
             while not interrupted and time.monotonic() < hold_until:
                 time.sleep(0.01)

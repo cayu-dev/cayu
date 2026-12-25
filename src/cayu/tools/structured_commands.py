@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from types import MappingProxyType
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 from pydantic import ValidationError
 
@@ -189,14 +190,25 @@ class _StructuredCommandJournal:
 
         if self.record.get("state") != "dispatching":
             raise _CommandJournalError("Structured-command journal is not dispatching.")
-        desired = _copy_command_journal_record(self.record)
-        desired["runner_terminal_result"] = result.model_dump(mode="json")
-        desired["runner_terminal_timing"] = copy_json_value(dict(timing), "runner_timing")
-        desired["runner_terminal_identity"] = _sha256_identity(
-            result.model_dump(mode="json"),
-            purpose="structured_command_runner_terminal",
+        await self._advance(_with_runner_terminal(self.record, result, timing))
+
+    async def checkpoint_timeout(self, result: ExecResult) -> None:
+        """Keep a timed-out result whose cleanup may remove the sandbox and its receipt.
+
+        It has no cleanup evidence yet, so recovery settles the stop itself.
+        """
+
+        await self._advance(
+            _with_runner_terminal(
+                self.record,
+                _raw_command_tool_result(result),
+                {
+                    "started_at": None,
+                    "finished_at": datetime.now(UTC).isoformat(),
+                    "duration_ms": None,
+                },
+            )
         )
-        await self._advance(desired)
 
     async def _advance(self, desired: dict[str, Any]) -> None:
         expected = self.record
@@ -218,6 +230,18 @@ class _StructuredCommandJournal:
                 "Structured-command journal publication returned conflicting evidence."
             )
         self.record = desired
+
+
+def _with_runner_terminal(
+    record: Mapping[str, Any], result: ToolResult, timing: Mapping[str, object]
+) -> dict[str, Any]:
+    """Return the journal record with the runner's result, before its projection."""
+
+    desired = _copy_command_journal_record(record)
+    desired["runner_terminal_result"] = result.model_dump(mode="json")
+    desired["runner_terminal_timing"] = copy_json_value(dict(timing), "runner_timing")
+    desired["runner_terminal_identity"] = _runner_terminal_identity(result)
+    return desired
 
 
 @runtime_checkable
@@ -755,8 +779,7 @@ class RunCommandTool(Tool):
             if journal is not None:
                 _bind_durable_runner_operation(
                     ctx.runner,
-                    journal.record.get("runner_operation"),
-                    journal.record.get("runner_receipt"),
+                    journal,
                 )
                 await journal.mark_dispatching()
         except _CommandJournalError:
@@ -1628,9 +1651,9 @@ def _command_runner_operation_identity(
     }
 
 
-def _bind_durable_runner_operation(
-    runner: object, identity: object, receipt: object = None
-) -> None:
+def _bind_durable_runner_operation(runner: object, journal: _StructuredCommandJournal) -> None:
+    identity = journal.record.get("runner_operation")
+    receipt = journal.record.get("runner_receipt")
     if identity is None:
         return
     binder = getattr(runner, "bind_durable_command_operation", None)
@@ -1645,6 +1668,7 @@ def _bind_durable_runner_operation(
             binder(
                 copy_json_value(identity, "runner_operation"),
                 receipt=copy_json_value(receipt, "private_runner_receipt"),
+                on_timeout=journal.checkpoint_timeout,
             )
     except (RuntimeError, TypeError, ValueError) as exc:
         raise _CommandJournalError(
@@ -1938,8 +1962,12 @@ async def _recover_command_journal_result(
                     return False
                 return (
                     raw.structured is not None
-                    and raw.structured.get("workspace_mutation_settlement")
-                    in {"complete", "runner_quiescent"}
+                    and (
+                        raw.structured.get("workspace_mutation_settlement")
+                        in {"complete", "runner_quiescent"}
+                        # The recovery owner verifies the stop or removes the sandbox.
+                        or _is_unsettled_receipt_timeout(record, raw)
+                    )
                     and _recover_before_command_manifest(record) is not None
                 )
             except (TypeError, ValueError):
@@ -2109,6 +2137,82 @@ def _recover_before_command_manifest(
     return manifest
 
 
+def _runner_terminal_identity(result: ToolResult) -> str:
+    return _sha256_identity(
+        result.model_dump(mode="json"), purpose="structured_command_runner_terminal"
+    )
+
+
+def _is_unsettled_receipt_timeout(record: Mapping[str, object], result: ToolResult) -> bool:
+    """Whether the command timed out and nothing shows that its processes are gone."""
+
+    return (
+        record.get("runner_receipt") is not None
+        and result.structured is not None
+        and result.structured.get("timed_out") is True
+        and result.structured.get("workspace_mutation_settlement") == "uncertain"
+    )
+
+
+async def _settle_recovered_timeout(
+    record: dict[str, Any],
+    result: ToolResult,
+    *,
+    timing: Mapping[str, object],
+    storage_key: str,
+    recovery_authority: DurableToolRecoveryAuthority,
+) -> tuple[dict[str, Any], ToolResult]:
+    """Verify the stop of a timed-out command for its dead worker, or remove its sandbox.
+
+    The only receipt is inside that sandbox, so the known result is journaled
+    before a removal: a second crash then still finds it. That record says the
+    stop is unverified, so the next recovery settles it again.
+    """
+
+    async def keep_result() -> None:
+        nonlocal record
+        if record.get("runner_terminal_result") is not None:
+            return
+        desired = _with_runner_terminal(record, result, timing)
+        persisted = await recovery_authority.compare_and_set_operation(
+            storage_key, record, desired, {}
+        )
+        if persisted != desired:
+            raise _CommandJournalError("Recovered command result was not journaled.")
+        record = desired
+
+    if recovery_authority.sandbox_disposed:
+        cleanup = [
+            {
+                "type": "cayu.runner_cleanup.v1",
+                "adapter": "environment",
+                "action": "kill_sandbox",
+                "status": "completed",
+                "evidence": "allocation_disposed",
+            }
+        ]
+    elif recovery_authority.settle_timed_out_command is not None:
+        cleanup = await recovery_authority.settle_timed_out_command(
+            copy_json_value(record["runner_operation"], "runner_operation"),
+            copy_json_value(record["runner_receipt"], "private_runner_receipt"),
+            keep_result,
+        )
+    else:
+        return record, result  # Stays unsettled, and is reported so.
+    artifacts: list[dict[str, Any]] = [
+        *(dict(item) for item in result.artifacts if item.get("type") != "cayu.runner_cleanup.v1"),
+        *cleanup,
+    ]
+    structured = {
+        **(result.structured or {}),
+        "artifacts": copy_json_value(artifacts, "artifacts"),
+        "workspace_mutation_settlement": runner_workspace_mutation_settlement(
+            result=ExecResult(exit_code=-1, timed_out=True, artifacts=artifacts), error=None
+        ),
+    }
+    return record, result.model_copy(update={"structured": structured, "artifacts": artifacts})
+
+
 async def _recover_runner_terminal_command_result(
     record: dict[str, Any],
     *,
@@ -2128,16 +2232,15 @@ async def _recover_runner_terminal_command_result(
     execution_profile_fingerprint: str,
     recovery_authority: DurableToolRecoveryAuthority | None,
 ) -> DurableToolRecoveryEvidence:
-    if recovery_authority is None or recovery_authority.workspace is None:
+    if recovery_authority is None or (
+        recovery_authority.workspace is None and not recovery_authority.sandbox_disposed
+    ):
         return _command_recovery_refusal("durable_runner_recovery_authority_unavailable")
     try:
         runner_result = ToolResult.model_validate(raw_result)
     except Exception:
         return _command_recovery_refusal("durable_runner_terminal_result_invalid")
-    terminal_identity = _sha256_identity(
-        runner_result.model_dump(mode="json"),
-        purpose="structured_command_runner_terminal",
-    )
+    terminal_identity = _runner_terminal_identity(runner_result)
     recorded_terminal_identity = record.get("runner_terminal_identity")
     if recorded_terminal_identity is not None and recorded_terminal_identity != terminal_identity:
         return _command_recovery_refusal("durable_runner_terminal_result_invalid")
@@ -2145,15 +2248,29 @@ async def _recover_runner_terminal_command_result(
     if before_manifest is None:
         return _command_recovery_refusal("durable_command_before_manifest_invalid")
     workspace = recovery_authority.workspace
-    if recovery_authority.environment_name != environment_name or _optional_command_identity_sha256(
-        getattr(workspace, "id", None)
-    ) != record.get("workspace_id_sha256"):
+    if recovery_authority.environment_name != environment_name or (
+        workspace is not None
+        and _optional_command_identity_sha256(getattr(workspace, "id", None))
+        != record.get("workspace_id_sha256")
+    ):
         return _command_recovery_refusal("durable_command_workspace_identity_mismatch")
+    if _is_unsettled_receipt_timeout(record, runner_result):
+        try:
+            record, runner_result = await _settle_recovered_timeout(
+                record,
+                runner_result,
+                timing=cast("Mapping[str, object]", timing) if type(timing) is dict else {},
+                storage_key=_command_journal_key(parent_session_id, idempotency_key),
+                recovery_authority=recovery_authority,
+            )
+        except Exception:
+            return _command_recovery_refusal("durable_command_recovery_settlement_failed")
+        terminal_identity = _runner_terminal_identity(runner_result)
     post_capture_started_at = datetime.now(UTC)
-    try:
-        after_manifest = await _capture_workspace_command_manifest(workspace)
-    except _WorkspaceManifestError:
-        after_manifest = None
+    after_manifest = None
+    if workspace is not None:
+        with suppress(_WorkspaceManifestError):
+            after_manifest = await _capture_workspace_command_manifest(workspace)
     recovered_timing: dict[str, Any] = (
         copy_json_value(timing, "runner_terminal_timing") if type(timing) is dict else {}
     )
@@ -2226,6 +2343,10 @@ async def _recover_runner_terminal_command_result(
         stderr=_required_text(raw_structured, "stderr"),
         maximum=tool._result_publication_ceiling,
     )
+    if _is_unsettled_receipt_timeout(record, runner_result):
+        # A terminal record is final. Leave this one open, so that the next
+        # recovery can still verify the stop or remove the sandbox.
+        return _command_terminal_recovery_evidence(result)
     desired = _copy_command_journal_record(record)
     desired.update(
         {

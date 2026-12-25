@@ -81,10 +81,12 @@ def build_app(root: Path, patch):
     code = (
         "import pathlib,time\n"
         "pathlib.Path('checked.txt').write_text('retained-command-effect')\n"
+        "print('partial', flush=True)\n"
         f"pathlib.Path({str(root / 'started')!r}).touch()\n"
         f"while not pathlib.Path({str(root / 'release')!r}).exists(): time.sleep(0.01)\n"
         "print('checked-once')\n"
     )
+    timeout_seconds = 2 if (root / "times-out").exists() else 30
     authority = DockerCodingCommandAuthority(
         selector="test",
         revision="1",
@@ -94,7 +96,7 @@ def build_app(root: Path, patch):
         fixed_arguments=("-c", code),
         max_arguments=0,
         dependency_sensitive=False,
-        timeout_seconds=30,
+        timeout_seconds=timeout_seconds,
         max_output_bytes=1024,
     )
     profile = DockerCodingToolchainProfile(
@@ -118,7 +120,7 @@ def build_app(root: Path, patch):
         name="test",
         description="Test",
         command=ExecCommand.process(sys.executable, "-c", code),
-        timeout_s=30,
+        timeout_s=timeout_seconds,
         max_output_bytes=1024,
         execution_profile_identity=ExecutionProfileBehaviorIdentity(
             name="tests.durable-check", behavior_version="1", implementation_version="1"
@@ -166,6 +168,8 @@ def build_app(root: Path, patch):
                 (root / "reconnect-waiting").touch()
                 while not (root / "release-reconnect").exists():
                     await asyncio.sleep(0.01)
+            if (root / "container-removed").exists():
+                raise RuntimeError("No such container")
             (root / "reconnected").touch()
             return await allocated(container, **kwargs)
 
@@ -532,7 +536,10 @@ while True:
                     assert len(terminal) == 1
                     assert terminal[0].payload["recovered"] is True
                     assert terminal[0].payload["result"]["structured"]["status"] == "passed"
-                    assert terminal[0].payload["result"]["structured"]["stdout"] == "checked-once\n"
+                    assert (
+                        terminal[0].payload["result"]["structured"]["stdout"]
+                        == "partial\nchecked-once\n"
+                    )
                     assert (
                         tmp_path / "source" / "checked.txt"
                     ).read_text() == "retained-command-effect"

@@ -63,6 +63,8 @@ def install_transport(monkeypatch, root):
     async def transport(command, **kwargs):
         argv = command.argv
         calls.append(tuple(argv))
+        if argv[1:3] == ["container", "ls"]:
+            return ExecResult(stdout=CONTAINER)
         assert argv[1] == "exec", "Unexpected mutation outside the requested command"
         guest = argv[argv.index(CONTAINER) + 1 :]
         options = dict(kwargs)
@@ -343,17 +345,15 @@ def test_timed_out_receipt_keeps_its_output_and_is_recovered_without_redispatch(
         # What the guest signed never keeps the container by itself.
         assert bool(removed) is not verified
         assert runner.lifecycle_state == ("reusable" if verified else "closed")
-        assert steps == [
-            ("kill_command", "completed"),
-            *(
-                [("kill_command", "completed")]
-                if verified
-                else [("kill_command", "failed"), ("kill_sandbox", "completed")]
-            ),
-        ]
+        assert steps == (
+            [("kill_command", "completed")]
+            if verified
+            else [("kill_command", "failed"), ("kill_sandbox", "completed")]
+        )
         # A worker that restarts reads the same outcome from the kept container.
         recovered = await make_runner(tmp_path).observe_command_receipt(identity, receipt)
         assert recovered is not None
+        assert recovered.artifacts == []  # Reading proves nothing about the stop.
         assert recovered.model_copy(update={"artifacts": []}) == result.model_copy(
             update={"artifacts": []}
         )

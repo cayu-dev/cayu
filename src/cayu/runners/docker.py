@@ -18,7 +18,7 @@ import secrets
 import shlex
 import shutil
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -1278,6 +1278,35 @@ done
 unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH LOCPATH
 exec "$python" -I -S -c "$0" "$@"
 """
+# Stops the supervisor a signed receipt names, if it still waits to be verified.
+# It has usually exited, and its PID may name another process by now, so the
+# start time must match too. This is no evidence; the observer decides.
+_STOP_SIGNED_SUPERVISOR_SCRIPT = """\
+import os
+import signal
+import sys
+import time
+
+pid, started = int(sys.argv[1]), sys.argv[2].encode()
+
+def running():
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as handle:
+            stat = handle.read()
+    except OSError:
+        return False
+    fields = stat[stat.rindex(b")") + 2 :].split()
+    return fields[0] not in (b"Z", b"X") and fields[19] == started
+
+if running():
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + 2
+    while running() and time.monotonic() < deadline:
+        time.sleep(0.05)
+"""
 # Writable in every hardened container besides its tmpfs mounts.
 _GUEST_WRITABLE_SYSTEM_PATHS = ("/dev", "/proc", "/sys")
 # Where the observer's shell, loader, loader configuration, libraries,
@@ -1527,6 +1556,9 @@ class _DockerCommandHandle:
         # the guest-writable paths the observer must not run from. Without it
         # the stop can only be confirmed from guest-writable files.
         self.tree_observer_writable_paths: tuple[str, ...] | None = None
+        # PID and start time from a signed receipt, when another worker launched
+        # the supervisor and this one cannot find it by its launch arguments.
+        self.signed_supervisor: tuple[int, int] | None = None
 
     def _exec_argv(self, script: str) -> list[str]:
         argv = ["exec"]
@@ -1593,7 +1625,8 @@ class _DockerCommandHandle:
 
         The command can rewrite its state file and acknowledgement, so neither
         is evidence here. The observer finds the supervisor from host-recorded
-        launch arguments, the command's user signals that exact process, and
+        launch arguments (a recovering host takes it from the signed receipt
+        instead), the command's user signals that exact process, and
         the observer then requires the supervisor gone and no process that
         started with or after it left under PID 1. Any failure returns
         ``False``, so ``command_or_sandbox`` removes the container.
@@ -1601,34 +1634,49 @@ class _DockerCommandHandle:
 
         if self.tree_observer_writable_paths is None:
             return False
-        # Read the identity before redaction: an allowlisted value such as an
-        # AWS profile named "4321" must not erase digits from it.
-        found = await _run_docker(
-            self.docker_path,
-            self._observer_argv("find", self.pid_file, str(_COMMAND_TREE_START_SECONDS)),
-            docker_cli_env_allowlist=self.docker_cli_env_allowlist,
-            redact_output=False,
-        )
-        identity = found.stdout.split()
-        if (
-            found.exit_code != 0
-            or found.timed_out
-            or len(identity) != 2
-            or not all(value.isdigit() for value in identity)
-            or int(identity[0]) <= 1
-        ):
-            return False
-        supervisor, started = identity
-        stopped = await _run_docker(
-            self.docker_path,
-            self._exec_argv(
+        if self.signed_supervisor is not None:
+            supervisor, started = (str(value) for value in self.signed_supervisor)
+            stop_argv = [
+                "exec",
+                self.name,
+                "python3",
+                "-I",
+                "-S",
+                "-c",
+                _STOP_SIGNED_SUPERVISOR_SCRIPT,
+                supervisor,
+                started,
+            ]
+        else:
+            # Read the identity before redaction: an allowlisted value such as an
+            # AWS profile named "4321" must not erase digits from it.
+            found = await _run_docker(
+                self.docker_path,
+                self._observer_argv("find", self.pid_file, str(_COMMAND_TREE_START_SECONDS)),
+                docker_cli_env_allowlist=self.docker_cli_env_allowlist,
+                redact_output=False,
+            )
+            identity = found.stdout.split()
+            if (
+                found.exit_code != 0
+                or found.timed_out
+                or len(identity) != 2
+                or not all(value.isdigit() for value in identity)
+                or int(identity[0]) <= 1
+            ):
+                return False
+            supervisor, started = identity
+            stop_argv = self._exec_argv(
                 f"kill -TERM {supervisor} 2>/dev/null || true; "
                 "attempts=0; "
                 f'while kill -0 {supervisor} 2>/dev/null && test "$attempts" -lt 20; do '
                 "attempts=$((attempts + 1)); sleep 0.1; "
                 "done; "
                 f"rm -f {shlex.quote(self.pid_file)} {shlex.quote(self.pid_file + '.stopped')}"
-            ),
+            )
+        stopped = await _run_docker(
+            self.docker_path,
+            stop_argv,
             docker_cli_env_allowlist=self.docker_cli_env_allowlist,
         )
         if stopped.exit_code != 0 or stopped.timed_out:
@@ -3608,6 +3656,7 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
         timeout_s: int | None,
         stdin: str | None,
         output_limit_bytes: int | None,
+        on_timeout: Callable[[ExecResult], Awaitable[None]] | None = None,
     ) -> ExecResult:
         return await self._exec(
             command,
@@ -3619,13 +3668,16 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
             stdin=stdin,
             output_limit_bytes=output_limit_bytes,
             receipt=command_receipt.descriptor(receipt),
+            on_timeout=on_timeout,
         )
 
-    async def observe_command_receipt(
+    async def _read_command_receipt(
         self,
         identity: dict[str, Any],
         receipt: dict[str, Any],
-    ) -> ExecResult | None:
+    ) -> dict[str, Any] | None:
+        """Return the exact operation's authenticated receipt payload, if there is one."""
+
         owned = command_receipt.descriptor(receipt)
         if (
             owned["identity"] != command_receipt.validate_identity(identity)
@@ -3670,7 +3722,7 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
         if result.exit_code or result.timed_out or result.stdout_truncated:
             return None
         try:
-            payload = command_receipt.verify(
+            return command_receipt.verify(
                 result.stdout.encode("utf-8"),
                 identity=owned["identity"],
                 key=bytes.fromhex(owned["key"]),
@@ -3680,6 +3732,17 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
             )
         except ValueError:
             return None
+
+    async def observe_command_receipt(
+        self,
+        identity: dict[str, Any],
+        receipt: dict[str, Any],
+    ) -> ExecResult | None:
+        payload = await self._read_command_receipt(identity, receipt)
+        if payload is None:
+            return None
+        # A timeout carries no cleanup artifact: the guest's word that its tree
+        # is gone does not verify it.
         return ExecResult(
             stdout=base64.b64decode(payload["stdout"]).decode("utf-8", errors="replace"),
             stderr=base64.b64decode(payload["stderr"]).decode("utf-8", errors="replace"),
@@ -3687,19 +3750,79 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
             timed_out=payload["timed_out"],
             stdout_bytes=payload["stdout_bytes"],
             stderr_bytes=payload["stderr_bytes"],
-            stdout_truncated=payload["stdout_bytes"] > owned["output_limit"],
-            stderr_truncated=payload["stderr_bytes"] > owned["output_limit"],
-            artifacts=[]
-            if not payload["timed_out"]
-            else [
-                {
-                    "type": "cayu.runner_cleanup.v1",
-                    "adapter": "docker",
-                    "action": "kill_command",
-                    "status": "completed",
-                    "evidence": "authenticated_command_receipt",
-                }
-            ],
+            stdout_truncated=payload["stdout_bytes"] > payload["output_limit"],
+            stderr_truncated=payload["stderr_bytes"] > payload["output_limit"],
+        )
+
+    async def settle_timed_out_command(
+        self,
+        identity: dict[str, Any],
+        receipt: dict[str, Any],
+        *,
+        before_removal: Callable[[], Awaitable[None]],
+    ) -> list[dict[str, Any]]:
+        owned = command_receipt.descriptor(receipt)
+        if (
+            owned["identity"] != command_receipt.validate_identity(identity)
+            or owned["container_id"] != self.container_id
+        ):
+            raise ValueError("Durable command settlement names another allocation.")
+        handle = _DockerCommandHandle(
+            docker_path=self.docker_path,
+            name=self.container_reference,
+            pid_file="",  # Only the worker that launched the supervisor knows it.
+            docker_cli_env_allowlist=self.docker_cli_env_allowlist,
+        )
+        # Verify whatever the cleanup policy is: a kept container needs proof.
+        handle.require_confirmed_tree = True
+        # No new command may start before the stop is verified.
+        self._command_cleanups_pending += 1
+        try:
+            try:
+                payload = await self._read_command_receipt(identity, receipt)
+            except Exception:
+                payload = None  # As if there were no receipt: nothing can be verified.
+            except BaseException:
+                self._poison_exec()
+                raise
+            if payload is not None and not payload["timed_out"]:
+                raise ValueError("Durable command did not time out.")
+            if (
+                payload is not None
+                and "supervisor" in payload
+                and _command_tree_is_verifiable(self._runtime_evidence)
+            ):
+                assert self._runtime_evidence is not None
+                supervisor, started = payload["supervisor"]
+                handle.signed_supervisor = (supervisor, started)
+                handle.tree_observer_writable_paths = _guest_writable_paths(
+                    self._runtime_evidence.restrictions
+                )
+            # Without both, the handle refuses, so the container is removed.
+            stopped = await self._settle_receipt_cleanup(handle, "command")
+            if stopped.artifact["status"] == "completed":
+                return stopped.artifacts
+            await before_removal()
+            removed = await self._settle_receipt_cleanup(None, "sandbox")
+            return [*stopped.artifacts, *removed.artifacts]
+        finally:
+            self._command_cleanups_pending -= 1
+            self._command_cleanup_settled()
+
+    async def _settle_receipt_cleanup(
+        self, handle: _DockerCommandHandle | None, policy: RunnerCleanupPolicy
+    ) -> RunnerCleanupResult:
+        return await self._settle_command_cleanup(
+            lambda: cleanup_runner_command_with_diagnostic(
+                self,
+                handle=handle,
+                adapter="docker",
+                timeout_s=self.cancel_timeout_s,
+                policy=policy,
+            ),
+            adapter="docker",
+            timeout_s=runner_cleanup_observation_timeout(policy, self.cancel_timeout_s),
+            policy=policy,
         )
 
     async def exec(
@@ -3882,6 +4005,7 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
         stdout_stream: BinaryIO | None = None,
         stdout_limit_bytes: int | None = None,
         receipt: dict[str, Any] | None = None,
+        on_timeout: Callable[[ExecResult], Awaitable[None]] | None = None,
     ) -> ExecResult:
         binary_input = validate_binary_input_stream(stdin_stream)
         binary_output = validate_binary_output_stream(stdout_stream)
@@ -4109,6 +4233,13 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                         result = redact_command_receipt_result(
                             observed, invocation_redactor, receipt["output_limit"]
                         )
+                        if result.timed_out and on_timeout is not None:
+                            self._command_cleanups_pending += 1  # As above.
+                            try:
+                                with contextlib.suppress(Exception):
+                                    await on_timeout(result)
+                            finally:
+                                self._command_cleanups_pending -= 1
                     elif not result.timed_out:
                         if result.exit_code == command_receipt.DISK_FULL_EXIT_CODE:
                             self._record_loss("sandbox_disk_full")

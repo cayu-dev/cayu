@@ -16523,9 +16523,23 @@ deadline, so such a timeout is reported about two seconds late. The signed recei
 supplies the outcome and output, also to a worker that recovers the command after
 a restart, which never dispatches it again. The host reads it again after the verified
 stop if the first read was too early. Without an authenticated receipt, a timed-out
-result has empty streams marked truncated. The receipt does not by itself keep the container
-on the live path: any failed step still removes it. A cancelled command leaves no
-receipt. `confirmed_cancellation` reports `receipt_command_tree_cleanup`
+result has empty streams marked truncated.
+
+The receipt never keeps the container by itself. On the live path any failed step
+still removes it. The receipt is lost with the container, so the worker first saves
+the timed-out result in the command journal, without cleanup evidence. When a worker
+dies before the cleanup is recorded, the recovery owner settles it before it
+publishes the result. A signed timeout names the supervisor's process and start
+time. Recovery stops that process if it is still waiting, and then runs the same
+`/proc` check. A verified stop keeps the container. If the check fails or the
+receipt is from an earlier version and names no process, recovery saves the result
+and removes the container, under every `timeout_cleanup` mode. If the removal
+fails too, the result stays marked uncertain and the next recovery tries again.
+If the container is already gone, recovery publishes the saved result. For a
+factory environment this needs `is_allocation_disposed()` to confirm the disposal.
+A cancelled command leaves no receipt, so its outcome stays unresolved.
+
+`confirmed_cancellation` reports `receipt_command_tree_cleanup`
 under the same conditions as `command_tree_cleanup`.
 
 After Docker or E2B allocation is acknowledged, failed or cancelled initial

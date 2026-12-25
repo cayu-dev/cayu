@@ -150,6 +150,7 @@ class InvocationRunnerHandle:
     __slots__ = (
         "__ambiguous_capture_observer",
         "__durable_command_receipt",
+        "__durable_command_timeout",
         "__durable_operation_identity",
         "__execution_observer",
         "__interactive_processes",
@@ -188,6 +189,7 @@ class InvocationRunnerHandle:
         self.__runner = runner
         self.__durable_operation_identity: dict[str, Any] | None = None
         self.__durable_command_receipt: dict[str, Any] | None = None
+        self.__durable_command_timeout: Callable[[ExecResult], Awaitable[None]] | None = None
         self.__redactor_snapshot_provider = redactor_snapshot_provider
         self.__ambiguous_capture_observer = ambiguous_capture_observer
         self.__mutation_owner = mutation_owner
@@ -438,7 +440,11 @@ class InvocationRunnerHandle:
         )
 
     def bind_durable_command_operation(
-        self, identity: dict[str, Any], *, receipt: dict[str, Any] | None = None
+        self,
+        identity: dict[str, Any],
+        *,
+        receipt: dict[str, Any] | None = None,
+        on_timeout: Callable[[ExecResult], Awaitable[None]] | None = None,
     ) -> None:
         """Bind the next dispatch to one pre-published durable operation identity."""
 
@@ -461,6 +467,19 @@ class InvocationRunnerHandle:
         )
         self.__durable_operation_identity = owned
         self.__durable_command_receipt = owned_receipt
+        self.__durable_command_timeout = None
+        if on_timeout is None or owned_receipt is None:
+            return
+        publish, limit = on_timeout, owned_receipt["output_limit"]
+
+        async def publish_redacted(result: ExecResult) -> None:
+            # A secret can have been resolved since the command started.
+            redactor = resolve_invocation_redactor_snapshot(
+                self.__redactor_snapshot_provider
+            ).redactor
+            await publish(redact_command_receipt_result(result, redactor, limit))
+
+        self.__durable_command_timeout = publish_redacted
 
     async def exec(
         self,
@@ -588,6 +607,8 @@ class InvocationRunnerHandle:
         self.__durable_operation_identity = None
         durable_command_receipt = self.__durable_command_receipt
         self.__durable_command_receipt = None
+        durable_command_timeout = self.__durable_command_timeout
+        self.__durable_command_timeout = None
         if durable_operation_identity is not None:
             _publish_durable_runner_operation(
                 self.__runner,
@@ -681,6 +702,7 @@ class InvocationRunnerHandle:
                 private_output=private_output,
                 command_evidence_revision=command_evidence_revision,
                 durable_command_receipt=durable_command_receipt,
+                durable_command_timeout=durable_command_timeout,
             )
 
         operation = None
@@ -1506,6 +1528,25 @@ def durable_runner_receipt_observer(runner: object, *, redactor: SecretRedactor)
     return observe
 
 
+def durable_runner_timeout_settler(runner: object):
+    """Settle a timed-out command that lost its worker; only for the recovery fence's owner."""
+    if not isinstance(runner, Runner) or not isinstance(runner, DurableCommandRunner):
+        return None
+    resource_identity = _durable_runner_resource_identity(runner)
+
+    async def settle(
+        identity: dict[str, Any],
+        receipt: dict[str, Any],
+        before_removal: Callable[[], Awaitable[None]],
+    ) -> list[dict[str, Any]]:
+        owned = _validate_durable_runner_operation_identity(identity)
+        if owned["runner_resource_identity"] != resource_identity:
+            raise ValueError("Durable command settlement names another allocation.")
+        return await runner.settle_timed_out_command(owned, receipt, before_removal=before_removal)
+
+    return settle
+
+
 def durable_runner_recovery_authority(
     runner: Runner | None,
 ) -> tuple[
@@ -1570,6 +1611,7 @@ async def _capture_runner_dispatch_outcome(
     private_output: bool,
     command_evidence_revision: int,
     durable_command_receipt: dict[str, Any] | None = None,
+    durable_command_timeout: Callable[[ExecResult], Awaitable[None]] | None = None,
 ) -> _RunnerDispatchOutcome:
     """Freeze settlement evidence before an extension can mutate its outcome."""
 
@@ -1617,7 +1659,10 @@ async def _capture_runner_dispatch_outcome(
             if private_output or not isinstance(runner, DurableCommandRunner):
                 raise ValueError("Runner cannot consume this durable command authority.")
             result = await runner.exec_with_receipt(
-                command, receipt=durable_command_receipt, **kwargs
+                command,
+                receipt=durable_command_receipt,
+                on_timeout=durable_command_timeout,
+                **kwargs,
             )
         elif private_output:
             private_kwargs = dict(kwargs)
