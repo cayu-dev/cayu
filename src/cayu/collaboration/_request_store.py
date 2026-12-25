@@ -427,7 +427,15 @@ async def control_in_transaction(
     await tx.put("requests", _key(original), updated_snapshot, insert=False)
     await tx.put("request_events", (event.sequence,), event, insert=True)
     await tx.put("anchors", (), updated, insert=False)
-    await control_request_plans(store, tx, initialized, receipt, redactor=redactor)
+    await control_request_plans(
+        store,
+        tx,
+        initialized,
+        original,
+        kind=state,
+        initiator=expected.initiator,
+        redactor=redactor,
+    )
     return receipt
 
 

@@ -44,6 +44,7 @@ from cayu.collaboration._request_arbitration import (
     outcome_in_transaction,
     progress_in_transaction,
     register_observation_in_transaction,
+    unstarted_responsibility_is_local,
 )
 from cayu.collaboration._request_store import (
     accept_in_transaction,
@@ -1077,6 +1078,10 @@ class RequestCoordinator:
         async with store._transaction(initialized.binding.application_scope, write=False) as tx:
             if await tx.get("operations", key) is not None:
                 return await operation(store, tx, initialized, command, redactor=self._redactor)
+        if isinstance(command, RequestOutcomeCommand) and command.outcome == "declined":
+            declined = await self._decline_unstarted(command, context=context, operation=operation)
+            if declined is not None:
+                return declined
         # Only new work needs the currently registered receiver. A deployment
         # change cannot reinterpret or prevent replay of exact committed evidence.
         if receiver is None or self._receiving_ref is None:
@@ -1168,6 +1173,85 @@ class RequestCoordinator:
                         redactor=self._redactor,
                     )
                 return await operation(store, tx, initialized, command, redactor=self._redactor)
+
+    async def _decline_unstarted(
+        self, command: RequestOutcomeCommand, *, context: MandateAccessContext, operation
+    ) -> RequestOutcomeReceipt | None:
+        """Decline under the recipient's own mandate, or None when work was started.
+
+        Nothing was started, so there is no producer evidence for a receiving
+        owner to authenticate. The recipient needs the access grant and mandate
+        that a planned decline needs.
+        """
+        registration, resolver_ref = self._registration, self._resolver_ref
+        assert registration is not None and resolver_ref is not None
+        store, initialized = self._participants._ready()
+        scope = initialized.binding.application_scope
+        async with store._transaction(scope, write=False) as tx:
+            prior = await retained_request(
+                store,
+                tx,
+                initialized,
+                command.expected.intent.request,
+                command.expected.initiator,
+                self._redactor,
+            )
+            if prior is None:
+                raise CollaborationUnavailable("Request acceptance is unavailable.")
+            if prior.state != "open":
+                raise CollaborationConflict("Request is already terminal or unavailable.")
+            if prior.revision != command.expected_revision:
+                raise CollaborationConflict("Request outcome revision changed.")
+            if not await unstarted_responsibility_is_local(
+                store, tx, initialized, prior, redactor=self._redactor
+            ):
+                return None
+        # Readback authority alone must not close a request.
+        selected = command.expected.intent.selection
+        _, grant = self._participants._authorize(
+            CollaborationAccessContext(principal=context.principal), "request_accept"
+        )
+        self._participants._require_refs(
+            grant, (selected.sender.reference, selected.recipient.reference)
+        )
+        require_exact_contract(
+            resolver_ref,
+            prepare_contract(ObjectRef, registration.mandates.ref, redactor=self._redactor),
+            redactor=self._redactor,
+        )
+        async with registration.mandates.acquire(context) as raw:
+            resolution = prepare_contract(MandateResolution, raw, redactor=self._redactor)
+            async with store._transaction(scope, write=False) as tx:
+                now = await tx.now_ms()
+            validate_mandate_resolution(
+                resolution,
+                context=context,
+                resolver=resolver_ref,
+                use=MandateUse(
+                    audience=initialized.owner,
+                    scope=scope,
+                    actions=("readback", "prepare"),
+                    resources=(),
+                    inputs=(),
+                ),
+                now_ms=now,
+                resource_owners=self._resource_owners,
+                redactor=self._redactor,
+            )
+            self._participants._capability(store, initialized, mutation=True, family=REQUEST_FAMILY)
+            async with store._transaction(scope, write=True) as tx:
+                if await tx.now_ms() >= min(
+                    resolution.principal.expires_at_ms,
+                    *(entry.expires_at_ms for entry in resolution.chain.entries),
+                ):
+                    raise CollaborationAccessDenied(
+                        "Receiving authority expired before publication."
+                    )
+                # The transaction compares the revision again, so an admission or
+                # control that committed meanwhile wins.
+                return await operation(store, tx, initialized, command, redactor=self._redactor)
+        # A resolver that suppresses a failure cannot manufacture a decline.
+        raise CollaborationUnavailable("Request decline did not settle.")
 
     async def _run(self, value: _Submission, *, mode: str, wait_for_settlement=False):
         if self._registration is None:
@@ -1614,6 +1698,9 @@ class RequestCoordinator:
                 self._participants._require_refs(
                     grant, (chosen.sender.reference, chosen.recipient.reference)
                 )
+                if found.state != "open":
+                    # A closed request needs no receiving owner to refuse this.
+                    raise CollaborationConflict("Request already closed or revision changed.")
                 if found.admission != "undecided" or found.delivery != "pending":
                     from cayu.collaboration._planning_control import local_planning_quiescence
 

@@ -179,19 +179,17 @@ async def local_planning_quiescence(
     return matched
 
 
-async def control_request_plans(store, tx, initialized, receipt, *, redactor):
-    """Fence local planning in the same transaction as authenticated root control."""
+async def control_request_plans(store, tx, initialized, request, *, kind, initiator, redactor):
+    """Fence local planning in the same transaction that closes its request."""
     rows = await tx.scan_request_plans(
-        receipt.expected.intent.expected.intent.selection.reference,
+        request.intent.selection.reference,
         limit=MAX_REQUEST_PLANNING_GENERATIONS + 1,
     )
     if len(rows) > MAX_REQUEST_PLANNING_GENERATIONS:
         raise CollaborationConflict("Request planning history exceeds its bound.")
     for raw in rows:
         record = prepare_contract(RequestPlanningRecord, raw, redactor=redactor)
-        require_exact_contract(
-            receipt.expected.intent.expected, record.receipt.command.expected, redactor=redactor
-        )
+        require_exact_contract(request, record.receipt.command.expected, redactor=redactor)
         if record.state in {"admitted", "declined", "superseded", "cancelled", "expired"}:
             continue
         await control_plan_in_transaction(
@@ -201,8 +199,8 @@ async def control_request_plans(store, tx, initialized, receipt, *, redactor):
             RequestPlanningControl(
                 expected=record.receipt.command,
                 expected_revision=record.revision,
-                kind=receipt.state,
-                initiator=receipt.expected.initiator,
+                kind=kind,
+                initiator=initiator,
             ),
             redactor=redactor,
         )

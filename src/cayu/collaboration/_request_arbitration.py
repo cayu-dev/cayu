@@ -474,6 +474,22 @@ async def progress_in_transaction(
     return receipt
 
 
+async def unstarted_responsibility_is_local(
+    store: CollaborationStore,
+    tx: _Repository,
+    initialized: CollaborationInitialization,
+    prior: RequestSnapshot,
+    *,
+    redactor: SecretRedactor,
+) -> bool:
+    """Whether this owner's own records prove that no recipient work was started."""
+    from cayu.collaboration._planning_control import local_planning_quiescence
+
+    return prior.admission == "undecided" or await local_planning_quiescence(
+        store, tx, initialized, prior, redactor=redactor
+    )
+
+
 async def outcome_in_transaction(
     store: CollaborationStore,
     tx: _Repository,
@@ -517,11 +533,9 @@ async def outcome_in_transaction(
         raise CollaborationConflict("Request outcome revision changed.")
     if command.outcome == "answered" and prior.admission != "admitted":
         raise CollaborationConflict("An answer requires an admitted request.")
-    if command.outcome in {"failed", "declined"} and prior.admission not in {
-        "preparing",
-        "admitted",
-    }:
-        raise CollaborationConflict("Failure or decline requires an active admission.")
+    unadmitted = prior.admission not in {"preparing", "admitted"}
+    if command.outcome == "failed" and unadmitted:
+        raise CollaborationConflict("Failure requires an active admission.")
     if prior.admission_operation is not None:
         retained_admission = prepare_contract(
             RequestAdmissionReceipt,
@@ -556,6 +570,20 @@ async def outcome_in_transaction(
         ):
             raise CollaborationConflict("Answer source does not match the admitted export.")
     if not producer:
+        if (
+            settlement is None
+            and command.outcome == "declined"
+            and await unstarted_responsibility_is_local(
+                store, tx, initialized, prior, redactor=redactor
+            )
+        ):
+            settlement = ReceivingSettlementReceipt(
+                expected=prior.permit,
+                receiving_owner=initialized.owner,
+                receipt_id="decline-"
+                + sha256(contract_bytes(command, redactor=redactor)).hexdigest(),
+                outcome="quiescent",
+            )
         if settlement is None:
             raise CollaborationUnavailable(
                 "Terminal outcome lacks authenticated settlement evidence."
@@ -613,6 +641,19 @@ async def outcome_in_transaction(
         consume_reserved=True,
         redactor=redactor,
     )
+    if unadmitted:
+        from cayu.collaboration._planning_control import control_request_plans
+
+        # An unfinished plan must not admit or keep preparing a declined request.
+        await control_request_plans(
+            store,
+            tx,
+            initialized,
+            prior.receipt.expected,
+            kind="cancelled",
+            initiator=command.initiator,
+            redactor=redactor,
+        )
     return receipt
 
 

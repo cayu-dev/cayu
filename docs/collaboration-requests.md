@@ -767,6 +767,21 @@ commands. Admission state is not the same as the request's terminal outcome.
 Delivery is pending, then excluded when unstarted responsibility is closed.
 Neither receipt stage claims that a recipient ran or read the contribution.
 
+The selected recipient can decline an open request without admitting it: publish a
+`RequestOutcomeCommand` with `outcome="declined"` and the request's current
+revision through `app.publish_collaboration_outcome`. This applies while the
+admission is `undecided`, and to planner-owned deferrals and closed planner-owned
+questions, because the owner's own records prove that nothing was started. The
+recipient needs the `request_accept` access grant and current `readback` and
+`prepare` mandate authority; no receiving owner is needed or consulted. Once other work was admitted, the registered receiving
+owner must authenticate the decline and its settlement. Declining releases the
+request's reservation and permit, and cancels its unfinished plan in the same
+transaction. A plan that had already started recipient preparation keeps that
+stage pending until it is reconciled. If an admission, cancellation or expiry
+commits first, the decline conflicts. A `failed` outcome still requires an active
+admission. An admission command with `decision="decline"` also closes the request,
+but goes through the registered receiving owner.
+
 Acceptance atomically records the resolved participants, original addressing
 intent, owner-time deadline, permit, receipt, event, and mandatory control
 reservation. Disabling a recipient prevents fresh acceptance without erasing
