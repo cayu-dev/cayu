@@ -35,8 +35,31 @@ and add `_SYSTEM_PROMPT_PARTS.append(KNOWLEDGE_UPKEEP_PROMPT)` below the line th
 `PRIMARY_EXECUTION_PROFILE_IDENTITY` in that file, as the project's README asks after any
 change to the primary prompt.
 
-Nothing changes for an app that adds neither. The text asks the agent to say what each note
-rests on and until when it holds. It is a request, which the model may not follow, and an
+The text tells the agent to call `current_time` to work out a date. A project `cayu new`
+makes today gives its agent that tool, but `knowledge_upkeep(app)` doesn't register it. In an
+app you write yourself, or a project whose agent lacks it, add it to the agent's tools (see
+`cayu guide tool-effects#the-current-time`), or use your own version of the text without that
+sentence:
+
+```python
+from cayu.tools import current_time_tool
+
+app.register_agent(AgentSpec(...), tools=[..., current_time_tool(app)])
+```
+
+A generated project holds the text itself, so one made with the earlier text, which starts
+"When you remember something, say what it rests on", keeps it when you upgrade. To take the
+current one, replace those sentences in `prompts/agent.py` (`prompts/coding.py` in the coding
+preset) with this text, and in a Docker coding project advance `behavior_version` as above:
+
+```text
+When you remember something, also record where it comes from and how long it holds. `basis`: the file, record or document you checked it against; leave it out if you checked none. If the user names a source you haven't read, name it in the text, not in `basis`. `valid_until`: set it whenever the fact has an end, stated or implied (such as `for the rest of the month`). Call current_time first to work out the full date, and use the end of that day if no time is given. If you can't work out an end, leave it out. Never invent a source or an end.
+```
+
+Nothing changes for an app that adds neither. The text asks the agent to record as `basis`
+what it checked the note against and, when the fact has an end, until when it holds. It
+leaves out what it didn't check or can't work out: a source the user names but the agent
+hasn't read goes in the note's text. It is a request, which the model may not follow, and an
 entry with no date is never flagged by this check. Sessions already running keep the prompt
 they started with; new sessions get the new one. Call `knowledge_upkeep` once: a second
 call, or registering `valid_until_check()` as well, is refused with an error. Apps that

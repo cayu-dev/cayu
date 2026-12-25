@@ -185,6 +185,29 @@ def test_apps_that_share_their_checks_share_the_call() -> None:
     assert [check.id for check in second.knowledge_checks.checks] == ["cayu.valid-until"]
 
 
+def test_the_prompt_is_the_text_that_was_measured() -> None:
+    """What models record with this wording was measured, so another word is another text:
+    measure again before changing it here."""
+
+    assert KNOWLEDGE_UPKEEP_PROMPT == (
+        "When you remember something, also record where it comes from and how long it holds. "
+        "`basis`: the file, record or document you checked it against; leave it out if you "
+        "checked none. If the user names a source you haven't read, name it in the text, not "
+        "in `basis`. `valid_until`: set it whenever the fact has an end, stated or implied "
+        "(such as `for the rest of the month`). Call current_time first to work out the full "
+        "date, and use the end of that day if no time is given. If you can't work out an "
+        "end, leave it out. Never invent a source or an end."
+    )
+
+
+def test_the_call_registers_no_tool_and_needs_none() -> None:
+    app = CayuApp(enable_logging=False)
+    app.register_provider(ScriptedModelProvider([]), default=True)
+    app.register_agent(AgentSpec(name="a", model="m", system_prompt=KNOWLEDGE_UPKEEP_PROMPT))
+    knowledge_upkeep(app)
+    assert not app._agent_registry.registrations["a"].tools
+
+
 def test_the_prompt_text_survives_being_written_into_generated_code() -> None:
     """Generated projects hold the text inside string literals, some of them triple-quoted.
     A backslash, triple quotes or a character past the basic plane would come out changed

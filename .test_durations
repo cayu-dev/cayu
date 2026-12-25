@@ -72825,5 +72825,8 @@
     "tests/core/test_decided_stop_model_call_recovery.py::test_the_store_clock_decides_whether_an_unsettled_call_is_refused[postgres-5]": 5.002,
     "tests/core/test_decided_stop_model_call_recovery.py::test_the_store_clock_decides_whether_an_unsettled_call_is_refused[sqlite--5]": 4.619,
     "tests/core/test_decided_stop_model_call_recovery.py::test_the_store_clock_decides_whether_an_unsettled_call_is_refused[sqlite-0]": 4.801,
-    "tests/core/test_decided_stop_model_call_recovery.py::test_the_store_clock_decides_whether_an_unsettled_call_is_refused[sqlite-5]": 4.573
+    "tests/core/test_decided_stop_model_call_recovery.py::test_the_store_clock_decides_whether_an_unsettled_call_is_refused[sqlite-5]": 4.573,
+    "tests/cli/test_knowledge_upkeep_guide.py::test_the_guide_gives_the_current_text_and_the_tool_it_names": 0.02,
+    "tests/core/test_knowledge_upkeep.py::test_the_call_registers_no_tool_and_needs_none": 0.02,
+    "tests/core/test_knowledge_upkeep.py::test_the_prompt_is_the_text_that_was_measured": 0.0
 }

@@ -48,8 +48,9 @@ def _repository(path: Path) -> Path:
 
 def _built(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: dict[str, Any]
-) -> tuple[list[str], str, bool]:
-    """The built app's check ids, its main agent's prompt, and whether it keeps flags."""
+) -> tuple[list[str], str, bool, set[str]]:
+    """The built app's check ids, its main agent's prompt, whether it keeps flags, and the
+    names of its main agent's tools."""
 
     project = tmp_path / "project"
     for relative, content in project_files(_NAME, **options).items():
@@ -66,7 +67,7 @@ def _built(
             arguments["workspace_root"] = _repository(tmp_path / "source")
         app = importlib.import_module("app").build_app(**arguments)
 
-        async def inspect() -> tuple[list[str], str, bool]:
+        async def inspect() -> tuple[list[str], str, bool, set[str]]:
             try:
                 if app.knowledge_store is not None:
                     # As the guide counts a project's entries.
@@ -74,10 +75,12 @@ def _built(
                         app.knowledge_store, access_scope=app.knowledge_access_scope
                     )
                     assert report.active.total == report.pending.total == 0
+                agent = app._agent_registry.registrations[_NAME]
                 return (
                     [check.id for check in app.knowledge_checks.checks],
-                    app._agent_registry.registrations[_NAME].spec.system_prompt or "",
+                    agent.spec.system_prompt or "",
                     app.notice_store is not None,
+                    {tool.name for tool in agent.tools.values()},
                 )
             finally:
                 await app.aclose()
@@ -102,10 +105,13 @@ _DOCKER_CODING = {"preset": "coding", "execution": "docker", "coding_toolchain":
 def test_a_project_with_knowledge_starts_with_the_upkeep_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: dict[str, Any]
 ) -> None:
-    checks, prompt, keeps_flags = _built(tmp_path, monkeypatch, options)
+    checks, prompt, keeps_flags, tools = _built(tmp_path, monkeypatch, options)
     assert checks == ["cayu.valid-until"]
-    # Projects hold the text itself, so this is also what keeps it from drifting.
+    # Projects hold the text itself, so this is also what keeps it from drifting: the model
+    # gets the measured wording, character for character.
     assert prompt.count(KNOWLEDGE_UPKEEP_PROMPT) == 1
+    # The tools the text names.
+    assert {"current_time", "remember_knowledge"} <= tools
     assert keeps_flags
 
 
@@ -129,13 +135,13 @@ def test_a_project_without_knowledge_gets_neither_part(
         for path, text in files.items()
         if "knowledge_upkeep" in text or KNOWLEDGE_UPKEEP_PROMPT in text
     ]
-    checks, prompt, _ = _built(tmp_path, monkeypatch, options)
+    checks, prompt, _, _ = _built(tmp_path, monkeypatch, options)
     assert checks == []
     assert KNOWLEDGE_UPKEEP_PROMPT not in prompt
 
 
 @pytest.mark.parametrize(
-    ("without", "version"), [((), "3"), (("knowledge",), "2")], ids=["knowledge", "no-knowledge"]
+    ("without", "version"), [((), "4"), (("knowledge",), "2")], ids=["knowledge", "no-knowledge"]
 )
 def test_the_docker_coding_profile_advances_only_with_the_new_prompt(
     without: tuple[str, ...], version: str

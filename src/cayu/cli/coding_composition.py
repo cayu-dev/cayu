@@ -7387,7 +7387,7 @@ def coding_project_files(
             .replace(
                 # The knowledge prompt changed what the primary agent is told.
                 "__CODING_PRIMARY_BEHAVIOR_VERSION__",
-                "3" if "knowledge" in selected else "2",
+                "4" if "knowledge" in selected else "2",
             )
             .replace(
                 "__CODING_KNOWLEDGE_TOOL_NAMES__",

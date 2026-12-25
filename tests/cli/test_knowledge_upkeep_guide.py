@@ -16,7 +16,7 @@ from cayu.cli.scaffold import project_files
 from cayu.knowledge.agent_checks import agent_knowledge_check
 from cayu.knowledge.checks import MAX_KNOWLEDGE_CHECKS_PER_USE, KnowledgeChecks
 from cayu.knowledge.records import KnowledgeEntry
-from cayu.knowledge.upkeep import KnowledgeUpkeepCounts
+from cayu.knowledge.upkeep import KNOWLEDGE_UPKEEP_PROMPT, KnowledgeUpkeepCounts
 
 _DOCS = "../../../docs/memory-foundation.md"
 
@@ -145,6 +145,19 @@ def test_the_guide_says_what_the_ready_made_upkeep_does(capsys) -> None:
     assert KnowledgeChecks().max_concurrency == 8
     for field in dataclasses.fields(KnowledgeUpkeepCounts):
         assert f"`{field.name}`" in guide
+
+
+def test_the_guide_gives_the_current_text_and_the_tool_it_names(capsys) -> None:
+    guide = _guide(capsys)
+    # On one line, so that it can be copied into a prompt as it is.
+    assert f"\n```text\n{KNOWLEDGE_UPKEEP_PROMPT}\n```\n" in guide
+    words = " ".join(guide.split())
+    assert "`knowledge_upkeep(app)` doesn't register it" in words
+    assert "tools=[..., current_time_tool(app)]" in words
+    assert "keeps it when you upgrade" in words
+    assert "record as `basis` what it checked the note against" in words
+    assert "a source the user names but the agent hasn't read goes in the note's text" in words
+    assert "in a Docker coding project advance `behavior_version`" in words
 
 
 def test_a_project_with_knowledge_points_to_the_guide_and_registers_the_upkeep() -> None:

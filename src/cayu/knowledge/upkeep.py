@@ -7,7 +7,8 @@ Two lines turn it on in an app: the call, and the text in the agent's prompt::
     knowledge_upkeep(app)
     AgentSpec(..., system_prompt=f"{MY_PROMPT}\\n{KNOWLEDGE_UPKEEP_PROMPT}")
 
-An app that adds neither works as before. :func:`count_knowledge_upkeep` tells how many
+The text expects the agent to have the ``current_time`` tool, which :func:`knowledge_upkeep`
+doesn't register. An app that adds neither works as before. :func:`count_knowledge_upkeep` tells how many
 entries record what they rest on and until when they hold.
 """
 
@@ -29,11 +30,18 @@ if TYPE_CHECKING:
 
 #: The prompt part for an agent that has ``remember_knowledge``. An agent's prompt is fixed
 #: when it is registered, so :func:`knowledge_upkeep` can't add it: put it in the
-#: ``system_prompt`` yourself. It is a request, which a model may not follow.
+#: ``system_prompt`` yourself. It is a request, which a model may not follow. It tells the
+#: agent to call ``current_time``, so give the agent that tool too
+#: (``cayu.tools.current_time_tool``). The wording was chosen by measuring what a model
+#: records with it: measure again before changing it.
 KNOWLEDGE_UPKEEP_PROMPT = (
-    "When you remember something, say what it rests on (`basis`: the file, record or "
-    "document you checked) and until when it holds (`valid_until`), if you know. "
-    "Never guess a source or a date: leave out what you don't know."
+    "When you remember something, also record where it comes from and how long it holds. "
+    "`basis`: the file, record or document you checked it against; leave it out if you "
+    "checked none. If the user names a source you haven't read, name it in the text, not in "
+    "`basis`. `valid_until`: set it whenever the fact has an end, stated or implied (such as "
+    "`for the rest of the month`). Call current_time first to work out the full date, and "
+    "use the end of that day if no time is given. If you can't work out an end, leave it "
+    "out. Never invent a source or an end."
 )
 
 _PAGE_ENTRIES = 200
@@ -57,7 +65,8 @@ def knowledge_upkeep(app: CayuApp) -> None:
     shown. So are the entries past the first 100 in one result.
 
     Only entries that record a date can be flagged, so also add
-    :data:`KNOWLEDGE_UPKEEP_PROMPT` to the prompt of each agent that remembers things.
+    :data:`KNOWLEDGE_UPKEEP_PROMPT` to the prompt of each agent that remembers things, and
+    give that agent the ``current_time`` tool the text names. This call registers no tool.
 
     Raises ``ValueError``, changing nothing, when the app already has this check, from an
     earlier call, registered by hand, or through another app that was given the same

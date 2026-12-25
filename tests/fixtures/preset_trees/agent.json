@@ -52,7 +52,7 @@
     "configuration/runtime.py": "e91a556e78418e0599da733e743279ed8b555783957d0732c01886994d90e37c",
     "agents/agent.py": "1756d1cee8869be7334b0e50301c97eee3c04c762eceb77004ede1366c9449e2",
     "agents/registration.py": "b99d4730a5073aada0e251386f665556338089b2c5cd9671509982f981b682ed",
-    "prompts/agent.py": "08faedd8f5e8813921838a6fbc0d5ad2b78809ea5a6f82b8e47059458d30e6e6",
+    "prompts/agent.py": "5743f199867a7258cb1d0250ef2840cb657c9e3f512f2d2670d100e38e00e8d7",
     "tools/registration.py": "0b3a0ea2845aa881acdb7870bbf6e17c0201de3992a67ed2086df606b7402c30",
     "policies/tools.py": "eb133ec2c37bc37b6eaae7da68f3a80e11cdd7784c15b2082529016513d20f2a",
     "policies/context.py": "f4f97474dc1469f231f5d8977ded07c8510156381f53ed2deb6cfcb9b0df0aa5",
