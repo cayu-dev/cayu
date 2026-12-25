@@ -43,6 +43,8 @@ _INTERRUPTION_TYPES = frozenset(
 )
 #: The ``reason`` of a ``runtime_interrupted`` run whose task somebody cancelled.
 INTERRUPTION_REASON_TASK_CANCELLED = "task_cancellation_requested"
+#: The ``reason`` of a ``runtime_interrupted`` producer whose turn completed with input still queued.
+INTERRUPTION_REASON_PRODUCER_COMPLETED = "producer_completed_with_queued_messages"
 INTERRUPTION_ORIGIN_PAYLOAD_KEY = "interruption_origin"
 INTERRUPTION_ORIGIN_BACKGROUND_CASCADE = "background_cascade"
 

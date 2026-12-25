@@ -4656,6 +4656,7 @@ class SessionFinalization:
         run_terminal_hooks: bool = True,
         preserve_interaction_id: str | None = None,
         recovery_claim_id: str | None = None,
+        interruption_reason: str | None = None,
     ) -> AsyncGenerator[Event, None]:
         clear_current_task_cancellation()
         current_task = asyncio.current_task()
@@ -4695,6 +4696,8 @@ class SessionFinalization:
                 USER_INPUT_SUPERSESSION_INTENT_KEY in payload
                 or AMBIGUOUS_USER_INPUT_SUPERSESSION_INTENT_KEY in payload
             )
+            if interruption_reason is not None and not payload:
+                payload["reason"] = interruption_reason
             payload.setdefault("interruption_type", _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED)
             payload.setdefault("interruption_request_id", str(uuid4()))
             interruption_request_id = interruption_request_id_from_payload(payload)

@@ -33,7 +33,7 @@ from cayu.runtime._pending_tool_round_recovery import PendingToolRoundRecovery
 from cayu.runtime._recovery_ownership import RecoveryOwnership
 from cayu.runtime._run_limits import SessionUsageTracker
 from cayu.runtime._run_settlement import RunLedger
-from cayu.runtime._session_control import ActiveSessionRun
+from cayu.runtime._session_control import ActiveSessionRun, SessionInterruptedByRequest
 from cayu.runtime._session_finalization import SessionFinalization
 from cayu.runtime._session_steering import has_promoted_safe_stop
 from cayu.runtime._tool_effect_state import ToolEffectReconciliationRequired
@@ -381,6 +381,11 @@ class SessionInterruptionCleanup:
                 turn_usage_tracker=turn_usage_tracker,
                 active_run=active_run,
                 terminal_finalization_handoff_source_task=current_task,
+                interruption_reason=(
+                    authoritative_failure.reason
+                    if isinstance(authoritative_failure, SessionInterruptedByRequest)
+                    else None
+                ),
             ):
                 events.append(event)
 

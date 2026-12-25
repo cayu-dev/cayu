@@ -53,6 +53,50 @@ to user authority.
 Peer content does not create recipient sessions, wake a model, grant tools,
 transfer budgets/resources, or replace human/approval gates.
 
+## When a session reads queued content
+
+An `appended` receipt means that the content is in the target session's message
+queue. It doesn't mean that the model has read it. The session reads the queue at
+two points only:
+
+- before the first model step of a new turn;
+- when the current turn would otherwise complete. The content then starts another
+  interaction in the same run, unless the run has used its last step.
+
+It never reads the queue between two model calls of a running turn, so content sent
+to a working agent does not change what that agent does next in the turn. Both
+`wake_policy` values follow this rule. [Durable session steering](runtime-contracts.md#durable-session-steering)
+lists the turns that skip the first point.
+
+What an append returns depends on what the target is doing:
+
+- **In a model call, with no tool round open:** `appended`, if the request's target run
+  epoch and transcript cursor are still current. The content waits for one of the two
+  points above. If either has changed, the append returns `pending` with the reason
+  `target_cursor_changed`, and the content is not in the queue.
+  `service_pending_peer_content` can append it while the epoch is current.
+- **In an open tool round:** `pending` with the reason `target_busy`. The content is not in
+  the queue, and the runtime does not retry it. Call `service_pending_peer_content`
+  after the round closes and before the run ends. That call skips a request whose
+  `target_run_epoch` is no longer current, and the end of a run changes the epoch. Such a
+  request stays `pending` and counts toward the consumer's capacity until you settle it
+  with `exclude_peer_content` or, once the session has finished, by sending the same
+  request again.
+- **Finished (`completed`, `failed` or `interrupted`):** `excluded` with the reason
+  `source_or_target_unavailable`. This includes a session paused for an approval or for
+  user input.
+- **Parked on a wait:** the exception to the previous rule. Only content with
+  `wake_policy="none"` can be appended. A clarification wait that hasn't been answered
+  accepts any such content that is otherwise authorized; the store doesn't check that it
+  is a clarification. A wait that selected a producer accepts that producer's output,
+  sent by `deliver_producer_output()`. Other content raises `PeerContentUnavailable` and
+  is not excluded.
+
+A retained producer that completes its turn with messages still queued doesn't read
+them. Its session ends `interrupted`, with a reason that tells this apart from a
+real interruption; see
+[Retained producer output](collaboration-requests.md#retained-producer-output).
+
 ## Current authorization, attempts, and interruption
 
 The registered append policy receives the complete request, including interest,

@@ -864,6 +864,16 @@ its receiving transaction using owner-store time, not the worker clock.
 A completed producer does not consume queued successor
 input while its responsibility remains unsettled: the original interaction is
 retained for cleanup and the successor stays queued for separate authorization.
+The session then ends `interrupted`, and its `session.interrupted` event has the
+`interruption_type` `runtime_interrupted` and the `reason`
+`producer_completed_with_queued_messages`. `SessionOutcome.details` and
+`RunOutcome.interruption` carry the same reason. It means that the turn completed
+and its output was retained, not that work was cut off. If the run has also used its
+last model step, the type is `limit_reached` with the `limit` `model_steps` instead.
+An operator interruption keeps its own type and reason. Events written before this reason existed don't have it, and neither
+does the event that recovery writes when the worker was lost after retaining the
+output. So decide what a producer did by its retained output, not by its session
+status.
 After authenticated cleanup settlement, a separately authorized new interaction
 may resume the session and consume queued input. The native cleanup receipt
 releases only the original producer's ownership; it does not grant execution or

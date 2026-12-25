@@ -360,6 +360,12 @@ async def main():
                 SessionMessageQuery(session_id=session_id)
             )
             assert after_queue.records == pending_queue.records
+        interruption_reasons = [
+            event.payload.get("reason")
+            for event in await sessions.load_events(session_id)
+            if event.type == "session.interrupted"
+        ]
+        assert ("producer_completed_with_queued_messages" in interruption_reasons) is queued
         native = await sessions._read_native_producer_release(command)
         accounting = await application._run_limit_controller._read_producer_budget_settlement(
             command

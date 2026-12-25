@@ -13,7 +13,10 @@ from cayu._validation import copy_json_value, require_clean_nonblank
 from cayu.events import Event, EventType, copy_event
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime._session_execution_presence import SessionExecutionPresence
-from cayu.sessions._terminal_evidence import interruption_request_id_from_payload
+from cayu.sessions._terminal_evidence import (
+    INTERRUPTION_REASON_PRODUCER_COMPLETED,
+    interruption_request_id_from_payload,
+)
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.execution import SessionExecutionConfig
 from cayu.sessions.records import SessionStatus
@@ -35,9 +38,18 @@ UsageTrackerT = TypeVar("UsageTrackerT")
 class SessionInterruptedByRequest(Exception):
     """Cooperative control-flow signal for a durable session interruption."""
 
+    #: Published when no recorded interruption request gives a cause of its own.
+    reason: str | None = None
+
     def __init__(self, session_id: str) -> None:
         self.session_id = require_clean_nonblank(session_id, "session_id")
         super().__init__(f"Session interrupted: {self.session_id}")
+
+
+class ProducerCompletedWithQueuedMessages(SessionInterruptedByRequest):
+    """A producer's completed turn cannot consume the messages still queued behind it."""
+
+    reason = INTERRUPTION_REASON_PRODUCER_COMPLETED
 
 
 @dataclass

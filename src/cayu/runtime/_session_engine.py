@@ -423,6 +423,7 @@ from cayu.runtime._run_limits import (
 )
 from cayu.runtime._session_control import (
     ActiveSessionRun,
+    ProducerCompletedWithQueuedMessages,
     SessionControl,
     SessionInterruptedByRequest,
     clear_current_task_cancellation,
@@ -3317,7 +3318,7 @@ class SessionEngine(BeforeStopPolicies):
                 if producer_owns_invocation(producer_checkpoint):
                     # Preserve the completed producer's identity and leave queued
                     # input for separately authorized work after owner settlement.
-                    raise SessionInterruptedByRequest(session.id)
+                    raise ProducerCompletedWithQueuedMessages(session.id)
                 await self._require_participant_execution(session, participant_context)
             except asyncio.CancelledError as cancellation:
                 # This read cannot dispatch a successor. The predecessor has
@@ -7783,7 +7784,9 @@ class SessionEngine(BeforeStopPolicies):
                 if interaction_completed_event is not None:
                     yield interaction_completed_event
                 if not session_completed:
-                    if producer_replay is not None or tool_completion_replay is not None:
+                    if producer_replay is not None:
+                        raise ProducerCompletedWithQueuedMessages(outcome_state.session.id)
+                    if tool_completion_replay is not None:
                         raise SessionInterruptedByRequest(outcome_state.session.id)
                     recovered_step = (
                         recovered_structured_outcome.payload.get("step")
@@ -8691,7 +8694,7 @@ class SessionEngine(BeforeStopPolicies):
                             yield interaction_completed_event
                         if not session_completed:
                             if producer_replay is not None:
-                                raise SessionInterruptedByRequest(outcome_state.session.id)
+                                raise ProducerCompletedWithQueuedMessages(outcome_state.session.id)
                             queued_completion = None
                             async with contextlib.aclosing(
                                 self._handle_queued_messages_before_completion(
@@ -8839,7 +8842,9 @@ class SessionEngine(BeforeStopPolicies):
                                     yield interaction_completed_event
                                 if not session_completed:
                                     if producer_replay is not None:
-                                        raise SessionInterruptedByRequest(outcome_state.session.id)
+                                        raise ProducerCompletedWithQueuedMessages(
+                                            outcome_state.session.id
+                                        )
                                     queued_completion = None
                                     async with contextlib.aclosing(
                                         self._handle_queued_messages_before_completion(
@@ -9100,7 +9105,7 @@ class SessionEngine(BeforeStopPolicies):
                         if producer_replay is not None:
                             # A retained result may complete its own interaction,
                             # but cannot consume a queue or admit its successor.
-                            raise SessionInterruptedByRequest(outcome_state.session.id)
+                            raise ProducerCompletedWithQueuedMessages(outcome_state.session.id)
                         queued_completion = None
                         async with contextlib.aclosing(
                             self._handle_queued_messages_before_completion(
@@ -9214,7 +9219,7 @@ class SessionEngine(BeforeStopPolicies):
                         if producer_replay is not None:
                             # A retained result may complete its own interaction,
                             # but cannot consume a queue or admit its successor.
-                            raise SessionInterruptedByRequest(outcome_state.session.id)
+                            raise ProducerCompletedWithQueuedMessages(outcome_state.session.id)
                         queued_completion = None
                         async with contextlib.aclosing(
                             self._handle_queued_messages_before_completion(
