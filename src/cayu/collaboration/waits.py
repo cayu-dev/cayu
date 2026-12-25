@@ -23,7 +23,8 @@ from cayu.collaboration._contracts import (
     ObjectRef,
     OperationRef,
     OwnerRef,
-    snapshot_input,
+    admit_input,
+    only_reads_raw_input,
 )
 from cayu.collaboration._preparation import contract_bytes
 from cayu.collaboration.requests import RequestCommand, RequestRef
@@ -33,8 +34,15 @@ from cayu.vaults.redaction import SecretRedactor
 _CONTRACT_REDACTOR = SecretRedactor()
 
 
+def _input_bytes(value: object, field_name: str) -> bytes:
+    admitted = admit_input(value)
+    if admitted.canonical is not None:
+        return admitted.canonical
+    return canonical_durable_json_bytes(admitted.plain, field_name)
+
+
 def _encoded(value: object) -> bytes:
-    return canonical_durable_json_bytes(snapshot_input(value), "collaboration wait")
+    return _input_bytes(value, "collaboration wait")
 
 
 WaitPredicate = Literal["ALL_SUCCESS", "ALL_SETTLED", "ANY_SUCCESS", "QUORUM_SUCCESS"]
@@ -109,6 +117,7 @@ class CollaborationWait(ContractValue):
 
     @model_validator(mode="before")
     @classmethod
+    @only_reads_raw_input
     def normalize_exact_duplicate_targets(cls, value: object) -> object:
         """Remove identical unordered targets before base uniqueness checks."""
         if type(value) is not dict:
@@ -120,7 +129,7 @@ class CollaborationWait(ContractValue):
         seen: set[bytes] = set()
         for target in raw_targets:
             try:
-                key = canonical_durable_json_bytes(snapshot_input(target), "wait target")
+                key = _input_bytes(target, "wait target")
             except (AttributeError, TypeError, ValueError):
                 return value
             if key not in seen:
@@ -600,10 +609,7 @@ def election_digest(
     elected_at_ms: int,
 ) -> str:
     def canonical(values):
-        indexed = [
-            (canonical_durable_json_bytes(snapshot_input(item), "wait election"), item)
-            for item in values
-        ]
+        indexed = [(_input_bytes(item, "wait election"), item) for item in values]
         return tuple(item for _, item in sorted(indexed, key=lambda pair: pair[0]))
 
     probe = {

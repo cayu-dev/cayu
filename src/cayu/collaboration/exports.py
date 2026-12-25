@@ -26,6 +26,7 @@ from cayu.collaboration._contracts import (
     ObjectRef,
     OperationRef,
     OwnerRef,
+    only_reads_raw_input,
 )
 from cayu.collaboration._permits import PermitCommand, ReceivingSettlementReceipt
 from cayu.collaboration._session_export_bounds import initiator_bytes
@@ -152,6 +153,7 @@ class SessionExportNamespace(ContractValue):
 
     @field_validator("generation", mode="before")
     @classmethod
+    @only_reads_raw_input
     def strict_generation(cls, value: object) -> object:
         if type(value) is not int:
             raise ValueError("Export namespace generation must be an integer.")

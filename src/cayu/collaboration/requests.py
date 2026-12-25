@@ -19,6 +19,8 @@ from cayu.collaboration._contracts import (
     ObjectRef,
     OperationRef,
     OwnerRef,
+    admit_input,
+    admitted_canonical_bytes,
     snapshot_input,
 )
 from cayu.collaboration._permits import PermitCommand, PermitReceipt
@@ -334,12 +336,8 @@ class RequestAdmissionCommand(ContractValue):
                 or self.prepared.recipient != self.expected.intent.selection.recipient.reference
             ):
                 raise ValueError("Prepared admission conflicts with its request.")
-            canonical_bounded_durable_json_bytes(
-                snapshot_input(self),
-                "prepared admission",
-                max_bytes=MAX_PREPARED_ADMISSION_BYTES,
-                max_nodes=MAX_NODES,
-                max_nesting=MAX_DEPTH,
+            admitted_canonical_bytes(
+                admit_input(self), "prepared admission", max_bytes=MAX_PREPARED_ADMISSION_BYTES
             )
         return self
 
@@ -410,22 +408,18 @@ class RequestAdmissionReceipt(ContractValue):
             identity = (
                 "prepared-admission:"
                 + sha256(
-                    canonical_bounded_durable_json_bytes(
-                        snapshot_input(self.command.operation),
+                    admitted_canonical_bytes(
+                        admit_input(self.command.operation),
                         "prepared admission operation",
                         max_bytes=MAX_PREPARED_ADMISSION_BYTES,
-                        max_nodes=MAX_NODES,
-                        max_nesting=MAX_DEPTH,
                     )
                 ).hexdigest()
             )
             commitment = sha256(
-                canonical_bounded_durable_json_bytes(
-                    snapshot_input(self.command),
+                admitted_canonical_bytes(
+                    admit_input(self.command),
                     "prepared admission",
                     max_bytes=MAX_PREPARED_ADMISSION_BYTES,
-                    max_nodes=MAX_NODES,
-                    max_nesting=MAX_DEPTH,
                 )
             ).hexdigest()
             if (

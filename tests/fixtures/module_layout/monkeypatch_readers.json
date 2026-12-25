@@ -1023,7 +1023,7 @@
     "cayu.collaboration._clarification_coordinator:ClarificationCoordinator.reply"
   ],
   "cayu.collaboration._contracts:inspect_bounded_durable_json": [
-    "snapshot_input"
+    "admit_input"
   ],
   "cayu.collaboration._export_validation_failure:retain_validation_failure": [
     "cayu.collaboration._session_export_coordinator:SessionExportCoordinator.export.<locals>.operation"

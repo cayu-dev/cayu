@@ -29,6 +29,7 @@ from cayu.collaboration._contracts import (
     Generation,
     Identifier,
     OwnerRef,
+    only_reads_raw_input,
 )
 from cayu.messages import PeerContentPart
 from cayu.sessions.creation_fence import SessionCreationDecision, SessionCreationTarget, decide
@@ -173,6 +174,7 @@ class PeerContentPayload(ContractValue):
 
     @field_validator("artifact_commitments", mode="before")
     @classmethod
+    @only_reads_raw_input
     def copy_artifacts(cls, value):
         if value is None:
             return ()

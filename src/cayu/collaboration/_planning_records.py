@@ -11,22 +11,20 @@ from typing import Annotated, Literal, cast
 
 from pydantic import Discriminator, Field, StrictInt, Tag, model_validator
 
-from cayu._validation import canonical_bounded_durable_json_bytes
 from cayu.collaboration._clarification_commands import (
     ClarificationOpenCommand,
     ClarificationOpenReceipt,
 )
 from cayu.collaboration._contracts import (
-    MAX_DEPTH,
-    MAX_ENVELOPE_BYTES,
-    MAX_NODES,
     CollaborationContractError,
     ContractValue,
     Generation,
     Identifier,
     InitiatorBinding,
     OperationRef,
-    snapshot_input,
+    admit_input,
+    admitted_canonical_bytes,
+    only_reads_raw_input,
 )
 from cayu.collaboration._planning_creation_types import (
     RequestCreationStageCommand,
@@ -74,13 +72,7 @@ def _validated_bytes(value: ContractValue) -> bytes:
     Public/store preparation still performs secret checks and bounded encoding.
     This helper is not an entrance for untrusted values or authentication.
     """
-    return canonical_bounded_durable_json_bytes(
-        snapshot_input(value),
-        "planning commitment",
-        max_bytes=MAX_ENVELOPE_BYTES,
-        max_nodes=MAX_NODES,
-        max_nesting=MAX_DEPTH,
-    )
+    return admitted_canonical_bytes(admit_input(value), "planning commitment")
 
 
 PlanningState = Literal[
@@ -343,6 +335,7 @@ class RequestPlanningStageIntent(ContractValue):
         return self
 
 
+@only_reads_raw_input
 def _stage_receipt_variant(value: object) -> str | None:
     """Choose a schema from positive tags; the selected schema still validates all data.
 

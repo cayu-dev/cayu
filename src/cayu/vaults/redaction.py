@@ -235,6 +235,16 @@ class SecretRedactor:
         )
         return normalized.redact_text(value)
 
+    def may_change_text(self, value: str) -> bool:
+        """Return False only when ``redact_text`` leaves *value*, and any part of it, unchanged.
+
+        The pattern matches every registered secret and the public marker, so
+        without a match there is nothing to replace and no marker for a
+        neighbouring fragment to complete.
+        """
+
+        return self._pattern is not None and self._pattern.search(value) is not None
+
     def redact_text(self, value: str) -> str:
         if type(value) is not str:
             raise TypeError("SecretRedactor.redact_text expects a string.")

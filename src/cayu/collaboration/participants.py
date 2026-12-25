@@ -13,11 +13,13 @@ from cayu.collaboration._contracts import (
     Identifier,
     OperationRef,
     OwnerRef,
+    only_reads_raw_input,
 )
 
 Counter = Annotated[StrictInt, Field(ge=0, le=2**53 - 1)]
 
 
+@only_reads_raw_input
 def _version_one(value: object) -> int:
     if type(value) is not int or value != 1:
         raise ValueError("Expected integer version one.")
