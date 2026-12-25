@@ -217,6 +217,8 @@ application handles itself, before or after, stays with the application's handle
 - **Failures.** A task that fails for now, because the service or the session's last run isn't
   ready, is queued again with growing waits for up to a day. A resume the application's current
   agent refuses keeps the mail queued in its session.
+  The task is also queued again while the mail waits for a run in progress. If that run is cut off
+  before it takes the mail, by a restart or a time limit, the next attempt resumes the session.
 
 `email.resume_on_reply(app, slot="email", *, client=None, context=None, prepare_resume=None,
 runs_tasks=False)` does the same for an application that sends with `EmailClient`, or to say what

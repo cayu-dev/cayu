@@ -11,7 +11,10 @@ a repeat the same message:
 - a session waiting for an approval, an answer or a timer goes on waiting. The content is never
   that decision: it is delivered once the turn has gone on from it.
 
-An ``interrupted`` session that waits for nothing was stopped, by a person or by a limit. It keeps
+An ``interrupted`` session that waits for nothing was either cut off or stopped. One whose run was
+cut off (its worker or caller went away, or it ran out of time or of model steps) is resumed like
+one whose turn ended. One that was stopped, by a person (cancelling its task
+counts), a loop policy or a limit on tokens, calls or cost, or that no resume can continue, keeps
 the message and isn't started again: whoever resumes it gets the message with that turn.
 ``takes_outside_content`` says beforehand whether a session would read what it is given.
 """
@@ -27,9 +30,16 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cayu._validation import copy_durable_json_object, require_durable_clean_nonblank
-from cayu.events import Event
+from cayu.events import Event, EventType
 from cayu.messages import Message
 from cayu.sessions._abandonment_checkpoint import ABANDONED_SESSION_CHECKPOINT_KEY
+from cayu.sessions._terminal_evidence import (
+    _INTERRUPTION_TYPE_LIMIT_REACHED,
+    _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
+    INTERRUPTION_REASON_TASK_CANCELLED,
+    TERMINAL_EVIDENCE_EVENT_TYPES,
+)
+from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.messaging import (
     EnqueueSessionMessageRequest,
     SessionMessageAccessContext,
@@ -60,6 +70,14 @@ _RESUMED = "Something arrived for this session while it was idle. It follows."
 #: What ``prepare_resume`` can't change: they say that nothing ran since the message was seen.
 _FIXED = ("session_id", "expected_session_instance_id", "expected_run_epoch", "messages")
 _ENDED = frozenset({SessionStatus.COMPLETED, SessionStatus.FAILED})
+#: The limits that end a run and that a later turn has anew: its time and its steps. Set for the
+#: whole session they aren't, which ``_is_read`` tells.
+_CUTTING_LIMITS = frozenset({"execution_deadline", "elapsed_seconds", "model_steps"})
+#: The reasons of a run that ended with no limit or stop of its own, where that isn't enough to go
+#: on: somebody cancelled its task, or its event was lost and the repaired one can't say why.
+_HOLDING_REASONS = frozenset(
+    {INTERRUPTION_REASON_TASK_CANCELLED, "terminal_event_evidence_repaired"}
+)
 _WAITS_FOR_A_DECISION = (
     SessionApprovalCheckpointPending,
     SessionInputCheckpointPending,
@@ -111,11 +129,13 @@ class OutsideContentDelivery:
     ``status`` is the message's: ``delivered`` once it is in the session's transcript, ``queued``
     while the session's run, or the turn after its wait, still has to take it. ``replayed`` says
     that an earlier delivery with the key added it, and ``run`` is the turn this call resumed the
-    session for, if it did."""
+    session for, if it did. ``awaits_run`` says that the message was left to a run in progress. If
+    that run is cut off first the message stays queued, so deliver it again later to be sure."""
 
     status: SessionMessageQueueStatus
     replayed: bool
     run: RunOutcome | None = None
+    awaits_run: bool = False
 
 
 async def deliver_outside_content(
@@ -126,6 +146,9 @@ async def deliver_outside_content(
     prepare_resume: Callable[[ResumeRequest], ResumeRequest] | None = None,
 ) -> OutsideContentDelivery:
     """Add ``content`` to its session once by its ``key``, resuming a session whose turn ended.
+
+    A session whose run was cut off is resumed too, and one that was stopped, or that no resume
+    can continue, is not: it keeps the content.
 
     Call it again after any failure: the content is added once, and a session that still has it
     queued is resumed then. A turn this call resumes runs inside the call, as ``app.resume``'s
@@ -154,12 +177,29 @@ async def deliver_outside_content(
     replayed, status, run = accepted.replayed, accepted.message.status, None
     from cayu.runtime._run_limit_stream import DeadlineOutcomeAdmission
 
+    awaits_run = False
     session_id, _ = await app._resolve_public_session_authority(content.session_id)
     while status is SessionMessageQueueStatus.QUEUED and run is None:
         session = await app.session_store.load(session_id)
-        # A run that owns the session takes the message before it can complete it, and any
-        # other status but these waits for someone's decision.
-        if session is None or session.status not in _ENDED:
+        if session is None:
+            break
+        turn: ResumeRequest | None = None
+        if session.status is SessionStatus.INTERRUPTED:
+            # It waits for someone's decision, was stopped, or was cut off: only the last goes on.
+            cut_off = await _cut_off(app, session)
+            if cut_off is False or await _waits(app, session_id):
+                break
+            # Not while the interruption is still being published, nor while a task has it.
+            goes_on = cut_off and await _tasks_let_go_on(app, session)
+            if goes_on:
+                turn = await _next_turn(app, content.session_id, session, prepare_resume)
+                goes_on = await _is_read(app, session, turn)
+            if not goes_on:
+                awaits_run = goes_on is None
+                break
+        elif session.status not in _ENDED:
+            # The run that owns the session takes the message before it can complete it.
+            awaits_run = True
             break
         # Read after the session: only a run delivers, and a run moves the session on. So a
         # message still queued now is queued at that place, and a resume from there finds it.
@@ -170,7 +210,9 @@ async def deliver_outside_content(
         events: list[Event] = []
         admission = DeadlineOutcomeAdmission()
         try:
-            await _resume(app, content.session_id, session, prepare_resume, events, admission)
+            if turn is None:
+                turn = await _next_turn(app, content.session_id, session, prepare_resume)
+            await _resume(app, turn, events, admission)
         except _WAITS_FOR_A_DECISION:
             break
         except Exception:
@@ -189,23 +231,115 @@ async def deliver_outside_content(
         else:
             run = RunOutcome.from_events(events, session_id=content.session_id)
             status = (await app.enqueue_session_message(request, context=context)).message.status
-    return OutsideContentDelivery(status=status, replayed=replayed, run=run)
+    return OutsideContentDelivery(
+        status=status,
+        replayed=replayed,
+        run=run,
+        awaits_run=awaits_run,
+    )
+
+
+async def _waits(app: CayuApp, session_id: str) -> bool:
+    """Whether the session waits for a decision, one on an unknown tool outcome included."""
+
+    waits = await app.session_store.query_pending_actions_for_sessions([session_id])
+    return bool(waits.actions or waits.issues)
+
+
+async def _cut_off(app: CayuApp, session: Session) -> bool | None:
+    """Whether an interrupted session's run was cut off, and not stopped or paused. ``None``
+    while its interruption is still being published, when nothing says yet which it was."""
+
+    from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
+
+    # The marker is written before the session is interrupted and removed after its event.
+    checkpoint = await app.session_store.load_checkpoint(session.id) or {}
+    records = await app.session_store.query_events(
+        EventQuery(
+            session_id=session.id,
+            event_types=TERMINAL_EVIDENCE_EVENT_TYPES,
+            order_by=EventOrder.SEQUENCE_DESC,
+            limit=1,
+        )
+    )
+    if (
+        _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY in checkpoint
+        or not records
+        or records[0].event.type != EventType.SESSION_INTERRUPTED
+    ):
+        return None
+    payload = records[0].event.payload
+    kind = payload.get("interruption_type")
+    if kind == _INTERRUPTION_TYPE_LIMIT_REACHED:
+        return payload.get("limit") in _CUTTING_LIMITS
+    # The runtime marks a run it lost, and one whose event stream was closed, which is no
+    # decision to stop it. A loop policy's own interruption has neither mark.
+    return (
+        kind == _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED
+        and (payload.get("abandoned") is True or payload.get("recovered") is True)
+        and payload.get("reason") not in _HOLDING_REASONS
+    )
+
+
+async def _is_read(app: CayuApp, session: Session, turn: ResumeRequest) -> bool:
+    """Whether the model of ``turn`` would read anything. It wouldn't where a deadline or a limit
+    on the whole session is reached, or a model call left open needs a person first."""
+
+    from cayu.runtime._continuation_deadline import session_deadline_passed
+    from cayu.runtime._resume_configuration import inherit_resume_configuration
+    from cayu.runtime.stop_policy import first_reached_limit
+
+    if session_deadline_passed(app.session_store, session, turn.execution_deadline):
+        return False
+    if await app._model_completion_recovery.refuses_resume(session):
+        return False
+    # The controls the resume runs with, resolved as the resume resolves them.
+    turn, _ = await inherit_resume_configuration(
+        app.session_store,
+        session,
+        app._with_application_run_defaults(turn, session),
+        app._effective_retry_policy(None),
+    )
+    if turn.limits.scope != "session":
+        return True
+    limits, controller = turn.limits, app._run_limit_controller
+    usage = await controller.session_usage_summary(session.id)
+    elapsed = int(controller.elapsed_seconds(session=session, limits=limits, started_at=0))
+    return first_reached_limit(limits=limits, usage=usage, elapsed_seconds=elapsed) is None
+
+
+async def _tasks_let_go_on(app: CayuApp, session: Session) -> bool | None:
+    """Whether the session's tasks let an ordinary resume run it, as the resume itself asks.
+
+    ``None`` while an open task has the session: its worker may be the one to continue it.
+    ``False`` is for good: a restart of its task retired the session, or its task has failed."""
+
+    from cayu.tasks.records import TaskClaimLost
+
+    ended = await app._session_abandonment.tasks_are_terminal(session.id)
+    try:
+        task_id, _ = await app._session_tasks.linked_continuation_task_id(
+            session_id=session.id, task_worker_id=None, task_handoff_id=None
+        )
+    except (TaskClaimLost, RuntimeError):
+        return False if ended else None
+    # The resume goes on with an open task no worker holds; an ended one it only replays.
+    if (task_id is None) == ended:
+        return True
+    return False if ended else None
 
 
 def _place(session: Session | None) -> tuple[object, ...] | None:
     return None if session is None else (session.instance_id, session.run_epoch, session.status)
 
 
-async def _resume(
+async def _next_turn(
     app: CayuApp,
     session_id: str,
     session: Session,
     prepare: Callable[[ResumeRequest], ResumeRequest] | None,
-    events: list[Event],
-    admission: DeadlineOutcomeAdmission,
-) -> None:
-    """One turn that starts with what is queued, only if nothing ran since ``session``. Its
-    events are added to ``events`` as they come."""
+) -> ResumeRequest:
+    """One turn that starts with what is queued, only if nothing ran since ``session``."""
 
     from cayu.runtime._resume_configuration import admitted_resume_configuration
 
@@ -228,13 +362,25 @@ async def _resume(
         getattr(request, name) != getattr(made, name) for name in _FIXED
     ):
         raise ValueError(f"prepare_resume answers the resume it is given with its {_FIXED}.")
+    return request
+
+
+async def _resume(
+    app: CayuApp, request: ResumeRequest, events: list[Event], admission: DeadlineOutcomeAdmission
+) -> None:
+    """Run the turn. Its events are added to ``events`` as they come."""
+
     async with aclosing(app.resume(resume_for_later_content(request, admission))) as stream:
         async for event in stream:
             events.append(event)
 
 
 async def takes_outside_content(
-    app: CayuApp, session_id: str, *, context: SessionMessageAccessContext | None = None
+    app: CayuApp,
+    session_id: str,
+    *,
+    context: SessionMessageAccessContext | None = None,
+    prepare_resume: Callable[[ResumeRequest], ResumeRequest] | None = None,
 ) -> bool:
     """Whether the session is in this application's store and would read what it is given.
 
@@ -242,7 +388,11 @@ async def takes_outside_content(
     work is bound to a contract, that was closed for good, or that the application's
     ``SessionMessageAccessPolicy`` keeps from ``context``. So it is for a collaboration
     participant's session, which only an administrator's own resume continues, and for one that
-    was interrupted and waits for nothing: that one keeps content until somebody resumes it."""
+    was stopped and waits for nothing: that one keeps content until somebody resumes it. One whose
+    run was cut off takes it, as ``deliver_outside_content`` resumes that one, unless nothing can:
+    a restart of its task retired it, its task failed, a model call left open needs a person, or a
+    limit on the whole session was hit. ``prepare_resume`` is the one the delivery is given, since
+    it may give the turn another limit."""
 
     from cayu.runtime._task_execution_admission import require_ordinary_session_execution
     from cayu.tasks.contracts import TaskCompletionDecisionRequired
@@ -280,5 +430,8 @@ async def takes_outside_content(
         return False
     if session.status is not SessionStatus.INTERRUPTED:
         return True
-    waits = await app.session_store.query_pending_actions_for_sessions([private_id])
-    return bool(waits.actions or waits.issues)
+    if await _waits(app, private_id):
+        return True
+    if not await _cut_off(app, session) or await _tasks_let_go_on(app, session) is False:
+        return False
+    return await _is_read(app, session, await _next_turn(app, session_id, session, prepare_resume))

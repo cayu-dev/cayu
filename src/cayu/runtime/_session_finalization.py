@@ -314,6 +314,7 @@ from cayu.sessions._terminal_evidence import (
     _INTERRUPTION_TYPE_OPERATOR_REQUESTED,
     _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
     _SESSION_RUN_OPERATION_ID_PAYLOAD_KEY,
+    INTERRUPTION_REASON_TASK_CANCELLED,
     _event_with_session_run_operation,
     _session_run_operation_from_checkpoint,
     interruption_request_id_from_payload,
@@ -348,6 +349,7 @@ from cayu.sessions.transcript_queries import (
     TranscriptQuery,
 )
 from cayu.tasks._terminalization import _terminalize_claimed_task_or_requested_cancellation
+from cayu.tasks.handler_cancellation import _enclosing_task_cancelled
 from cayu.tasks.records import Task, TaskStatus
 from cayu.tasks.store import TaskStore
 from cayu.tasks.terminalization import (
@@ -5272,7 +5274,11 @@ class SessionFinalization:
             return None
         payload: dict[str, Any] = {
             "interruption_type": _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
-            "reason": _ABANDONED_RUN_REASON,
+            "reason": (
+                INTERRUPTION_REASON_TASK_CANCELLED
+                if _enclosing_task_cancelled()
+                else _ABANDONED_RUN_REASON
+            ),
             "abandoned": True,
         }
         terminal_repair = request.retain_terminal_publication_repair

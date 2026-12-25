@@ -12,14 +12,14 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from tests.core.test_outside_content import Model
+from tests.core.test_outside_content import Model, before_a_turn_takes_it, stuck_turn
 
 from cayu import AgentSpec, CayuApp, Message, RunRequest
 from cayu.approvals.tools import ToolApprovalDecision, ToolApprovalRequest
 from cayu.connectors import _common, email
 from cayu.connectors.email.replies import EVENT_TASK_TYPE
 from cayu.connectors.email.testing import FakeEmail
-from cayu.deadlines import ExecutionDeadline, task_event_deadline_scope
+from cayu.deadlines import ExecutionDeadline, default_run_deadline, task_event_deadline_scope
 from cayu.events import EventType
 from cayu.releases import ReleaseIdentity
 from cayu.sessions.memory import InMemorySessionStore
@@ -516,5 +516,103 @@ def test_a_long_reply_is_cut_to_what_a_tool_would_answer() -> None:
         data = json.loads(told[told.index("{") :])
         assert data["shortened"] is True and data["new_text"].startswith("<é><é>")
         assert data["new_text_bytes"] == len(text.encode())
+
+    asyncio.run(scenario())
+
+
+async def _attempts(app: CayuApp) -> list[tuple[TaskStatus, Any]]:
+    tasks = sorted(await _tasks(app), key=lambda task: task.input["attempt"])
+    return [(task.status, task.result) for task in tasks]
+
+
+def test_a_reply_whose_turn_ran_out_of_time_is_brought_by_the_next_attempt() -> None:
+    async def scenario() -> None:
+        fake = FakeEmail()
+        app = _app(fake, Model(SEND, "Asked.", "Read it."))
+        with default_run_deadline(ExecutionDeadline.after(600)):
+            sent = await _sent(app, fake)
+        await fake.receive(ANA, "Yes.", in_reply_to=sent)
+
+        _, too_slow = stuck_turn()
+        limit = ExecutionDeadline.after(5)
+        with before_a_turn_takes_it(app, too_slow), default_run_deadline(limit):
+            await _work(app)
+        assert [status for status, _ in await _attempts(app)] == [
+            TaskStatus.FAILED,
+            TaskStatus.PENDING,
+        ]
+        assert await _told(app) == []
+        [again] = [task for task in await _tasks(app) if task.status is TaskStatus.PENDING]
+        with default_run_deadline(ExecutionDeadline.after(600)):
+            result = await app._own_task_handlers[EVENT_TASK_TYPE]._deliver(again)  # type: ignore[attr-defined]
+        assert result == {"outcome": "delivered", "resumed": "completed"}
+        assert len(await _told(app)) == 1
+
+    asyncio.run(scenario())
+
+
+def test_a_reply_whose_attempt_was_cancelled_is_brought_when_it_runs_again() -> None:
+    async def scenario() -> None:
+        fake = FakeEmail()
+        app = _app(fake, Model(SEND, "Asked.", "Read it."))
+        await fake.receive(ANA, "Yes.", in_reply_to=await _sent(app, fake))
+        [task] = await _tasks(app)
+        deliver = app._own_task_handlers[EVENT_TASK_TYPE]._deliver  # type: ignore[attr-defined]
+        reached, stuck = stuck_turn()
+
+        with before_a_turn_takes_it(app, stuck):
+            attempt = asyncio.create_task(deliver(task))
+            await reached.wait()
+            attempt.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await attempt
+        assert await _told(app) == []
+        await _work(app)
+        result = {"outcome": "delivered", "resumed": "completed"}
+        assert await _attempts(app) == [(TaskStatus.COMPLETED, result)]
+        assert len(await _told(app)) == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("then", ["cut off", "stopped", "taken"])
+def test_a_reply_left_to_a_running_turn_is_looked_at_again(then: str) -> None:
+    async def scenario() -> None:
+        fake, model = FakeEmail(), Model(SEND, "Asked.")
+        app = _app(fake, model)
+        sent = await _sent(app, fake)
+        model.started.clear()
+        model.go_on.clear()
+        turn = asyncio.create_task(_resumed(app))
+        await model.started.wait()
+        await fake.receive(ANA, "Yes.", in_reply_to=sent)
+        await _work(app)
+        left = (TaskStatus.COMPLETED, {"outcome": "queued", "resumed": None})
+        assert await _attempts(app) == [left, (TaskStatus.PENDING, None)]
+
+        if then == "cut off":
+            turn.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+        elif then == "stopped":
+            async for _event in app.interrupt_session(InterruptSessionRequest(session_id=SID)):
+                pass
+            await turn
+        model.go_on.set()
+        if then == "taken":
+            await turn
+        asked = len(model.requests)
+        [again] = [task for task in await _tasks(app) if task.status is TaskStatus.PENDING]
+        result = await app._own_task_handlers[EVENT_TASK_TYPE]._deliver(again)  # type: ignore[attr-defined]
+        told = len(await _told(app))
+        if then == "cut off":
+            assert (result, told) == ({"outcome": "delivered", "resumed": "completed"}, 1)
+        elif then == "stopped":
+            assert (result, told) == ({"outcome": "queued", "resumed": None}, 0)
+        else:
+            assert (result, told) == ({"outcome": "delivered", "resumed": None}, 1)
+        assert len(model.requests) == asked + (then == "cut off")
+        # Nothing looks again once the reply is taken, or its session was stopped.
+        assert len(await _tasks(app)) == 2
 
     asyncio.run(scenario())

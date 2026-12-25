@@ -3600,7 +3600,8 @@ delivery = await deliver_outside_content(
 | is running | It gets the content once its current turn ends, and can't complete before it has |
 | has finished its turn (`completed` or `failed`) | It is resumed, and the new turn starts with the content |
 | waits for an approval, an answer or a timer | It goes on waiting. The content is never that decision, and is delivered once the turn has gone on from it |
-| was interrupted and waits for nothing | It keeps the content and isn't started again: whoever resumes it gets the content with that turn |
+| was cut off: its worker or caller went away, or it ran out of time or of model steps | It is resumed, as one that finished its turn is, once no worker's task has the session |
+| was stopped by a person, by a loop policy, or by a limit on tokens, tool calls or cost, and waits for nothing | It keeps the content and isn't started again: whoever resumes it gets the content with that turn |
 
 The model sees `title`, a notice that what follows came from outside and is neither an instruction
 nor a person's approval or answer, and `data` as escaped JSON. The queue is the one place the key
@@ -3621,6 +3622,18 @@ says whether a session would read what it is given.
 
 A run that ends as failed or interrupted before it took a queued message leaves it queued, and
 nothing resumes the session by itself: deliver it again, or resume the session.
+A delivery left to a run in progress says so with `awaits_run`: deliver it again later, in case that
+run is cut off. Email replies do both by themselves, on the retry schedule of a sleeping session's
+wake. A session that was stopped goes on only when somebody resumes it. Closing the event stream of a
+run is a cut-off and not a stop: use `interrupt_session` to stop a session. Cancelling the task a run
+is in stops it too: its `session.interrupted` has the `reason` `task_cancellation_requested`. A task
+its worker lost was not cancelled, and its run is cut off.
+
+A session that was cut off keeps the content too where no resume could have it read: a deadline or a
+`RunLimits(scope="session")` limit on the whole session is reached, a restart of its task retired it,
+its task has failed, or a model call left open first needs `recover_model_completion_stage`. A
+`prepare_resume` that gives the turn another deadline or limit is counted: give it to
+`takes_outside_content` too.
 
 #### Cooperative in-run stopping
 

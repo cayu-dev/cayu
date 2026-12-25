@@ -41,6 +41,8 @@ _INTERRUPTION_TYPES = frozenset(
         "wake_scheduled",
     }
 )
+#: The ``reason`` of a ``runtime_interrupted`` run whose task somebody cancelled.
+INTERRUPTION_REASON_TASK_CANCELLED = "task_cancellation_requested"
 INTERRUPTION_ORIGIN_PAYLOAD_KEY = "interruption_origin"
 INTERRUPTION_ORIGIN_BACKGROUND_CASCADE = "background_cascade"
 

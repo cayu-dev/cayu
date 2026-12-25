@@ -30,6 +30,7 @@ class TaskCancellationSignal:
 
     def __init__(self) -> None:
         self._requested = asyncio.Event()
+        self._by_worker_loss = False
 
     @property
     def requested(self) -> bool:
@@ -38,6 +39,13 @@ class TaskCancellationSignal:
     def request(self) -> None:
         """Mark the task as asked to stop. Calling it again does nothing."""
         self._requested.set()
+
+    def _request_for_worker_loss(self) -> None:
+        """Stop the handler because its worker lost the task, which nobody cancelled."""
+
+        if not self.requested:
+            self._by_worker_loss = True
+            self._requested.set()
 
     async def wait(self) -> None:
         """Return once the task has been asked to stop."""
@@ -69,6 +77,17 @@ def _enclosing_task_cancellation_requested() -> bool:
     while binding is not None:
         signal, binding = binding
         if signal.requested:
+            return True
+    return False
+
+
+def _enclosing_task_cancelled() -> bool:
+    """Whether any enclosing handler's task was cancelled, and not just lost by its worker."""
+
+    binding = _CURRENT.get()
+    while binding is not None:
+        signal, binding = binding
+        if signal.requested and not signal._by_worker_loss:
             return True
     return False
 

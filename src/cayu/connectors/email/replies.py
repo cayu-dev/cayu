@@ -246,7 +246,9 @@ class _EmailEvents:
             raise DeliveryRefused(str(error)) from error
         if event.store_id != await self._store_id():
             raise DeliveryRefused("its session is in another store")
-        if not await takes_outside_content(self._app, event.session_id, context=slot.context):
+        if not await takes_outside_content(
+            self._app, event.session_id, context=slot.context, prepare_resume=slot.prepare_resume
+        ):
             raise DeliveryRefused("its session isn't here or can't go on")
         if event.event == REPLY:
             try:
@@ -344,6 +346,9 @@ class _EmailEvents:
         )
         if delivery.status is SessionMessageQueueStatus.QUEUED and delivery.run is not None:
             raise RuntimeError("The session's turn ended before it took the mail.")
+        if delivery.awaits_run:
+            # That run can be cut off before it takes the mail, and nothing else would notice.
+            await self._try_again(task)
         return {
             "outcome": delivery.status.value,
             "resumed": None if delivery.run is None else delivery.run.status.value,

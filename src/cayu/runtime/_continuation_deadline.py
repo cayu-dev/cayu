@@ -35,6 +35,7 @@ from cayu.deadlines import (
     ExecutionDeadlineRenewal,
     _independent_run_default,
     current_task_event_deadline,
+    deadline_from_metadata,
     effective_deadline,
     independent_event_deadline,
     renewal_from_metadata,
@@ -50,6 +51,7 @@ from cayu.sessions._deadline_replacement import (
     continuation_event_metadata,
     execution_deadline_metadata_snapshot,
     metadata_with_execution_deadline,
+    metadata_without_task_event,
     require_execution_deadline_admission,
 )
 from cayu.sessions._pending_approval_reader import PENDING_TOOL_APPROVAL_CHECKPOINT_KEY
@@ -597,27 +599,48 @@ def _renewed_inherited_default(
     if (
         not request._renews_inherited_deadline
         or request.execution_deadline is not None
-        or session.parent_session_id is not None
-        or not _supports_atomic_resume_deadline_admission(store)
+        or not _renews_inherited_default(store, session)
     ):
         return None
+    enclosing = independent_event_deadline(ExecutionDeadline(), explicit=True)
+    current = effective_deadline(_independent_run_default() or ExecutionDeadline(), enclosing)
+    # Only this call's, so a later one renews it again.
+    return current.with_origin("run_default")
+
+
+def session_deadline_passed(
+    store: SessionStore, session: Session, requested: ExecutionDeadline | None
+) -> bool:
+    """Whether the deadline refuses every later turn for new content, whichever event it is for.
+
+    That is ``requested``, the turn's own, or else the session's own behind any task event's. One
+    it inherited from a task handler is renewed instead, where the resume can renew it."""
+
+    if requested is not None:
+        return requested.expired
+    own = deadline_from_metadata(metadata_without_task_event(session.metadata))
+    return own.expired and not _renews_inherited_default(store, session)
+
+
+def _renews_inherited_default(store: SessionStore, session: Session) -> bool:
+    return (
+        session.parent_session_id is None
+        and _supports_atomic_resume_deadline_admission(store)
+        and _inherited_its_deadline(session)
+    )
+
+
+def _inherited_its_deadline(session: Session) -> bool:
     stored = session.execution_deadline
     binding = session.metadata.get(TASK_EVENT_BINDING_METADATA_KEY)
     if isinstance(binding, dict):
         # Beside an event the record names the session's own bound, which the stored deadline
         # is, or the event's where that ends first. Any other was set for the session since.
         event = task_event_deadline_from_metadata(session.metadata)
-        inherited = binding.get("base_origin") == "run_default" and (
+        return binding.get("base_origin") == "run_default" and (
             stored.origin == "run_default" or stored.expires_at == event.expires_at
         )
-    else:
-        inherited = stored.origin == "run_default"
-    if not inherited:
-        return None
-    enclosing = independent_event_deadline(ExecutionDeadline(), explicit=True)
-    current = effective_deadline(_independent_run_default() or ExecutionDeadline(), enclosing)
-    # Only this call's, so a later one renews it again.
-    return current.with_origin("run_default")
+    return stored.origin == "run_default"
 
 
 async def _plan_resume_deadline(

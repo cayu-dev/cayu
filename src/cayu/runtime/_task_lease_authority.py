@@ -39,6 +39,8 @@ class TaskLeaseAuthority:
         self._lease_expires_at = lease_expires_at
         self.deadline_monotonic = deadline_monotonic
         self.keep_renewing_on_cancellation = False
+        # Whether the cancellation the heartbeat saw only fences a claim its worker lost.
+        self.cancelled_by_worker_loss = False
         self.handoff_id = handoff_id
         self.lock = asyncio.Lock()
 

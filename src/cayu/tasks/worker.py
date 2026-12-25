@@ -213,6 +213,7 @@ from cayu.tasks.records import (
     TaskStatus,
     copy_task,
 )
+from cayu.tasks.restart import fenced_by_worker_loss
 from cayu.tasks.retry import (
     TaskRetryAttemptDisposition,
     TaskRetryAttemptReport,
@@ -2870,7 +2871,7 @@ async def _await_task_handler(
                 # gets while its worker keeps renewing; with
                 # interrupt_on_cancel=False it is only signalled. Then drained.
                 interrupt_handle = _ask_task_handler_to_stop(
-                    cancellation, handler_task, immediately=True
+                    cancellation, handler_task, immediately=True, worker_loss=True
                 )
                 logger.warning(
                     "Task %s worker lost its lease (%s); %s.",
@@ -4531,9 +4532,11 @@ def _ask_task_handler_to_stop(
     handler_task: asyncio.Future[Any],
     *,
     immediately: bool = False,
+    worker_loss: bool = False,
 ) -> asyncio.TimerHandle | None:
     """Tell a running handler to stop, then cancel it once its grace period passes.
 
+    ``worker_loss`` says that nobody cancelled the task: its worker lost it.
     ``immediately`` cancels it without the grace period. Return the pending
     interrupt, for the caller to cancel once the handler is done.
     """
@@ -4556,7 +4559,10 @@ def _ask_task_handler_to_stop(
         # the signal first can finish an enclosing ``wait_for`` that then
         # swallows the cancellation (Python 3.11).
         interrupt_handler()
-    cancellation.signal.request()
+    if worker_loss:
+        cancellation.signal._request_for_worker_loss()
+    else:
+        cancellation.signal.request()
     if immediately or cancellation.interrupt_after_s is None:
         return None
     # A stalled renewal must not delay the handler's grace deadline.
@@ -4588,7 +4594,11 @@ async def _quiesce_task_retry_handler_before_terminalization(
     owner_cancellation: asyncio.CancelledError | None = None
     lease_maintenance_failure: BaseException | None = None
     interrupt_handle = (
-        None if cancellation is None else _ask_task_handler_to_stop(cancellation, handler_task)
+        None
+        if cancellation is None
+        else _ask_task_handler_to_stop(
+            cancellation, handler_task, worker_loss=lease_authority.cancelled_by_worker_loss
+        )
     )
     try:
         while not handler_task.done():
@@ -6228,6 +6238,7 @@ async def _heartbeat_until(
                 _task_retry_cancellation_requested(updated) or _task_cancellation_requested(updated)
             )
         ):
+            lease_authority.cancelled_by_worker_loss = fenced_by_worker_loss(updated)
             return _TaskHeartbeatOutcome.CANCELLATION_REQUESTED
         if enforce_retry_deadline:
             retry_deadline_inspection = asyncio.create_task(

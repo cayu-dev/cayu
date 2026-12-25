@@ -484,6 +484,16 @@ class ModelCompletionRecovery:
             )
         return True
 
+    async def refuses_resume(self, session: Session) -> bool:
+        """Whether a model call left open refuses every resume of ``session``, by the resume's
+        own check, until ``CayuApp.recover_model_completion_stage`` settles it."""
+
+        try:
+            await self.preflight_model_completion_boundary(session)
+        except ModelCompletionManualRecoveryRequired:
+            return True
+        return False
+
     async def cancel_provider_operation_for_interruption(
         self,
         session: Session,

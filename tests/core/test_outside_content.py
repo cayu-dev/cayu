@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
+from collections.abc import Callable, Coroutine, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -12,6 +18,10 @@ from pydantic import ValidationError
 from tests.core.test_participant_continuation_boundaries import activate
 from tests.core.test_participant_identity import CONTEXT, create, registration
 from tests.core.test_participant_identity import app as participant_app
+from tests.core.test_provider_operation_offline_recovery import (
+    _OfflineOperationAdapter,
+    _OfflineOperationProvider,
+)
 from tests.core.test_session_message_lifecycle_stores import (
     _close_store,
     _open_store,
@@ -25,6 +35,7 @@ from cayu import AgentSpec, CayuApp, Message, RunRequest
 from cayu.approvals import ResolutionActor, ResolutionActorSource
 from cayu.approvals.tools import ToolApprovalDecision, ToolApprovalRequest
 from cayu.approvals.user_input import UserInputResponse
+from cayu.budgets.run_limits import RunLimits
 from cayu.collaboration.memory import InMemoryCollaborationStore
 from cayu.deadlines import (
     ExecutionDeadline,
@@ -33,8 +44,17 @@ from cayu.deadlines import (
     execution_deadline_scope,
     task_event_deadline_scope,
 )
-from cayu.events import EventType
+from cayu.events import Event, EventType
 from cayu.providers.base import ModelProvider, ModelRequest, ModelStreamEvent
+from cayu.providers.operations import (
+    ProviderOperationConnection,
+    ProviderOperationMode,
+    ProviderOperationSnapshot,
+    ProviderOperationStartRequest,
+    ProviderOperationState,
+    ProviderOperationStatus,
+)
+from cayu.runtime._model_completion_contracts import ModelCompletionManualRecoveryRequired
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.execution_profiles import (
     ExecutionProfileAdoptionIntent,
@@ -44,7 +64,9 @@ from cayu.runtime.execution_profiles import (
     ExecutionProfilePolicyAction,
     ExecutionProfilePolicyResult,
 )
+from cayu.runtime.loop_policies import BeforeStopContext, BeforeStopDecision, LoopPolicy
 from cayu.runtime.tool_completion import ToolCompletionPolicy
+from cayu.sessions import outside_content
 from cayu.sessions._completion_finalization import PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.event_queries import EventQuery
@@ -66,6 +88,11 @@ from cayu.sessions.outside_content import (
 )
 from cayu.sessions.records import SessionStatus, SessionStatusConflict
 from cayu.sessions.requests import InterruptSessionRequest, ResumeRequest
+from cayu.storage.sqlite import SQLiteSessionStore
+from cayu.tasks import run_task_worker
+from cayu.tasks.creation import TaskCreate
+from cayu.tasks.memory import InMemoryTaskStore
+from cayu.tasks.records import TaskClaimLost, TaskStatus
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.tools.policy import AlwaysRequireApprovalToolPolicy, TaintAwareToolPolicy
 from cayu.tools.user_input import UserInputTool
@@ -784,3 +811,687 @@ def test_its_text_marks_the_data_and_escapes_tags() -> None:
     assert "<" not in text and "\\u003c/data\\u003e \\u0026" in text
     with pytest.raises(ValidationError):
         OutsideContent(session_id=SID, key=" ", title="t", data={})
+
+
+@contextmanager
+def before_a_turn_takes_it(
+    app: CayuApp, happens: Callable[[], Coroutine[Any, Any, Any]]
+) -> Iterator[None]:
+    """Run ``happens`` in the first turn that is about to take what is queued."""
+
+    take, waiting = app._session_engine._deliver_queued_session_messages, [happens]
+
+    async def late(**fields: Any) -> Any:
+        if waiting:
+            await waiting.pop()()
+        return await take(**fields)
+
+    with patch.object(app._session_engine, "_deliver_queued_session_messages", late):
+        yield
+
+
+async def _forever() -> None:
+    await asyncio.Event().wait()
+
+
+def stuck_turn() -> tuple[asyncio.Event, Callable[[], Coroutine[Any, Any, None]]]:
+    """Something that never ends, for ``before_a_turn_takes_it``, and when it was reached."""
+
+    reached = asyncio.Event()
+
+    async def stuck() -> None:
+        reached.set()
+        await _forever()
+
+    return reached, stuck
+
+
+async def _interruption(app: CayuApp) -> dict[str, Any]:
+    query = EventQuery(session_id=SID, event_type=EventType.SESSION_INTERRUPTED)
+    return (await app.session_store.query_events(query))[-1].event.payload
+
+
+@pytest.mark.parametrize("cut", ["time limit", "cancelled"])
+def test_a_resumed_turn_cut_off_before_it_takes_it_is_made_up_for(lifecycle_case, cut) -> None:
+    async def scenario() -> None:
+        store = await _open_store(lifecycle_case)
+        try:
+            model = Model("First.", "Second.")
+            app = _app(store, model)
+            # A limit the session has from its task handler, as each later turn has its own.
+            with default_run_deadline(ExecutionDeadline.after(600)):
+                await _run(app)
+            reached, stuck = stuck_turn()
+
+            with before_a_turn_takes_it(app, stuck):
+                if cut == "cancelled":
+                    delivering = asyncio.create_task(deliver_outside_content(app, _content()))
+                    await reached.wait()
+                    delivering.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await delivering
+                else:
+                    with default_run_deadline(ExecutionDeadline.after(5)):
+                        try:
+                            first = await deliver_outside_content(app, _content())
+                            assert first.status is QUEUED
+                        except ExecutionDeadlineExceeded:
+                            pass
+            kind = "runtime_interrupted" if cut == "cancelled" else "limit_reached"
+            assert (await _interruption(app))["interruption_type"] == kind
+            assert await _status(app) is SessionStatus.INTERRUPTED
+            assert await _texts(app) == [] and len(model.requests) == 1
+
+            assert await takes_outside_content(app, SID)
+            with default_run_deadline(ExecutionDeadline.after(600)):
+                again = await deliver_outside_content(app, _content())
+            assert (again.status, again.replayed, again.awaits_run) == (DELIVERED, True, False)
+            assert again.run is not None and again.run.final_text == "Second."
+            assert len(await _texts(app)) == 1
+
+            # What is taken is never brought twice, whoever resumed the session.
+            last = await deliver_outside_content(app, _content())
+            assert (last.status, last.run, len(model.requests)) == (DELIVERED, None, 2)
+        finally:
+            await _close_store(store)
+
+    asyncio.run(scenario())
+
+
+def test_a_closed_stream_and_a_last_step_cut_a_run_off() -> None:
+    async def scenario() -> None:
+        for steps in (None, 1):
+            model = Model("First.", "Second.")
+            app = _app(InMemorySessionStore(), model)
+            if steps is None:
+                request = RunRequest(
+                    agent_name="desk", session_id=SID, messages=[Message.text("user", "Start.")]
+                )
+                stream = app.run(request)
+                async for event in stream:
+                    if event.type == EventType.SESSION_STARTED:
+                        break
+                await stream.aclose()
+            else:
+                model.go_on.clear()
+                running = asyncio.create_task(_run(app, max_steps=steps))
+                await model.started.wait()
+                left = await deliver_outside_content(app, _content())
+                assert (left.status, left.awaits_run) == (QUEUED, True)
+                model.go_on.set()
+                await running
+                assert (await _interruption(app))["limit"] == "model_steps"
+            assert await _status(app) is SessionStatus.INTERRUPTED
+            assert await takes_outside_content(app, SID)
+            assert (await deliver_outside_content(app, _content())).status is DELIVERED
+
+    asyncio.run(scenario())
+
+
+def test_a_stop_of_the_resumed_turn_holds_it() -> None:
+    async def scenario() -> None:
+        model = Model("First.")
+        app = _app(InMemorySessionStore(), model)
+        await _run(app)
+
+        reached, stuck = stuck_turn()
+
+        with before_a_turn_takes_it(app, stuck):
+            delivering = asyncio.create_task(deliver_outside_content(app, _content()))
+            await reached.wait()
+            async for _event in app.interrupt_session(InterruptSessionRequest(session_id=SID)):
+                pass
+            assert (await delivering).status is QUEUED
+        assert not await takes_outside_content(app, SID)
+        held = await deliver_outside_content(app, _content())
+        assert (held.status, held.run, held.awaits_run) == (QUEUED, None, False)
+        assert len(model.requests) == 1
+
+    asyncio.run(scenario())
+
+
+def test_a_limit_on_what_the_session_may_use_holds_it() -> None:
+    async def scenario() -> None:
+        model = Model(("act", {}), ("act", {}), "Acted.")
+        app = _app(InMemorySessionStore(), model, tools=[Act()])
+        await _run(app, limits=RunLimits(max_tool_calls=1))
+        payload = await _interruption(app)
+        assert (payload["interruption_type"], payload["limit"]) == ("limit_reached", "tool_calls")
+        asked = len(model.requests)
+        assert not await takes_outside_content(app, SID)
+        held = await deliver_outside_content(app, _content())
+        assert (held.status, held.run, held.awaits_run) == (QUEUED, None, False)
+        assert len(model.requests) == asked
+
+    asyncio.run(scenario())
+
+
+def test_a_run_cut_off_in_a_call_of_unknown_outcome_waits_for_a_person() -> None:
+    async def scenario() -> None:
+        calling = asyncio.Event()
+
+        class Stuck(Act):
+            async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+                calling.set()
+                await _forever()
+                raise AssertionError
+
+        model = Model(("act", {}))
+        app = _app(InMemorySessionStore(), model, tools=[Stuck()])
+        running = asyncio.create_task(_run(app))
+        await calling.wait()
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert (await _interruption(app))["interruption_type"] == "runtime_interrupted"
+        held = await deliver_outside_content(app, _content())
+        assert (held.status, held.run, held.awaits_run) == (QUEUED, None, False)
+        assert await _status(app) is SessionStatus.INTERRUPTED and len(model.requests) == 1
+
+    asyncio.run(scenario())
+
+
+def test_nothing_is_resumed_before_its_interruption_is_known_or_its_task_has_ended() -> None:
+    async def scenario() -> None:
+        app, tasks = _app_with_tasks(Model("First."))
+        store = app.session_store
+        await _run(app)
+        # Interrupted, with no event yet that says by whom.
+        await store.transition_status(
+            SID, from_statuses={SessionStatus.COMPLETED}, to_status=SessionStatus.INTERRUPTED
+        )
+        assert not await takes_outside_content(app, SID)
+        left = await deliver_outside_content(app, _content())
+        assert (left.status, left.run, left.awaits_run) == (QUEUED, None, True)
+
+        cut = Event(
+            type=EventType.SESSION_INTERRUPTED,
+            session_id=SID,
+            payload={"interruption_type": "runtime_interrupted", "abandoned": True},
+        )
+        await store.append_event(SID, cut)
+        task = await tasks.create_task(TaskCreate(type="own", session_id=SID))
+        left = await deliver_outside_content(app, _content())
+        assert (left.status, left.run, left.awaits_run) == (QUEUED, None, True)
+        await tasks.cancel_task(task.id)
+        ended = await tasks.load_task(task.id)
+        assert ended is not None and ended.status is TaskStatus.CANCELLED
+        assert (await deliver_outside_content(app, _content())).status is DELIVERED
+
+    asyncio.run(scenario())
+
+
+def _app_with_tasks(model: Model) -> tuple[CayuApp, InMemoryTaskStore]:
+    tasks = InMemoryTaskStore()
+    app = CayuApp(session_store=InMemorySessionStore(), task_store=tasks, enable_logging=False)
+    app.register_provider(model, default=True)
+    app.register_agent(AgentSpec(name="desk", model="m"))
+    return app, tasks
+
+
+@pytest.mark.parametrize("lost", ["cancelled", "renewal refused", "claim fenced"])
+def test_a_cancelled_task_stops_its_run_and_a_lost_one_cuts_it_off(lost: str) -> None:
+    async def scenario() -> None:
+        model = Model()
+        model.go_on.clear()
+        app, tasks = _app_with_tasks(model)
+        task = await tasks.create_task(TaskCreate(type="own"))
+
+        async def handler(app: CayuApp, task: Any, worker_id: str) -> None:
+            await _run(app)
+
+        worker = asyncio.create_task(
+            run_task_worker(app, tasks, handler, worker_id="w", max_tasks=1, execution_grace_s=0.1)
+        )
+        await model.started.wait()
+        if lost == "renewal refused":
+            refused = patch.object(tasks, "heartbeat", side_effect=TaskClaimLost("lost"))
+            with refused, pytest.raises(TaskClaimLost):
+                await worker
+        else:
+            # A claim that expired is fenced with the code of a lost worker, not a caller's.
+            code = {"code": "task_worker_lease_expired_after_dispatch"}
+            await tasks.cancel_task(task.id, None if lost == "cancelled" else code)
+            await worker
+        model.go_on.set()
+        payload = await _interruption(app)
+        assert payload["interruption_type"] == "runtime_interrupted"
+        if lost == "cancelled":
+            assert payload["reason"] == "task_cancellation_requested"
+            await _held(app, model)
+        else:
+            assert payload["reason"] == "event_stream_closed"
+            assert await takes_outside_content(app, SID)
+            assert (await deliver_outside_content(app, _content())).status is DELIVERED
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("then", ["restarted", "failed"])
+def test_a_session_its_task_left_for_good_keeps_it(then: str) -> None:
+    async def scenario() -> None:
+        model = Model()
+        model.go_on.clear()
+        app, tasks = _app_with_tasks(model)
+        task = await tasks.create_task(TaskCreate(type="own", restartable=then == "restarted"))
+
+        async def handler(app: CayuApp, task: Any, worker_id: str) -> None:
+            await _run(
+                app,
+                task_id=task.id,
+                task_worker_id=worker_id,
+                task_lease_expires_at=task.lease_expires_at,
+            )
+
+        limit = ExecutionDeadline.after(600 if then == "restarted" else 5)
+        with default_run_deadline(limit):
+            worker = asyncio.create_task(
+                run_task_worker(app, tasks, handler, worker_id="w", max_tasks=1)
+            )
+            await model.started.wait()
+            if then == "restarted":
+                worker.cancel()
+            await asyncio.wait({worker})
+        model.go_on.set()
+        ended = await tasks.load_task(task.id)
+        assert ended is not None
+        if then == "restarted":
+            assert (ended.status, ended.session_id) == (TaskStatus.PENDING, None)
+        else:
+            assert (ended.status, ended.session_id) == (TaskStatus.FAILED, SID)
+        assert await _status(app) is SessionStatus.INTERRUPTED
+        with default_run_deadline(ExecutionDeadline.after(600)):
+            await _held(app, model)
+            with pytest.raises(TaskClaimLost):
+                await _go_on(app, execution_deadline=ExecutionDeadline.after(600))
+
+    asyncio.run(scenario())
+
+
+def test_a_run_goes_on_with_an_open_task_no_worker_holds() -> None:
+    async def scenario() -> None:
+        model = Model()
+        app, tasks = _app_with_tasks(model)
+        task = await tasks.create_task(TaskCreate(type="own"))
+        await _cut(app, model, task_id=task.id)
+        assert await takes_outside_content(app, SID)
+        assert (await deliver_outside_content(app, _content())).status is DELIVERED
+        ended = await tasks.load_task(task.id)
+        assert ended is not None and ended.status is TaskStatus.COMPLETED
+
+    asyncio.run(scenario())
+
+
+async def _cut(app: CayuApp, model: Model, **fields: Any) -> None:
+    """Leave the session cut off in its first model call."""
+
+    model.go_on.clear()
+    running = asyncio.create_task(_run(app, **fields))
+    await model.started.wait()
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    model.go_on.set()
+
+
+async def _go_on(app: CayuApp, **fields: Any) -> None:
+    """The ordinary resume a delivery is compared with."""
+
+    request = ResumeRequest(session_id=SID, messages=[Message.text("user", "Go on.")], **fields)
+    async for _event in app.resume(request):
+        pass
+
+
+async def _read(app: CayuApp, model: Model, prepare: Any = None) -> None:
+    """The session takes the content and a model reads it."""
+
+    asked = len(model.requests)
+    assert await takes_outside_content(app, SID, prepare_resume=prepare)
+    delivery = await deliver_outside_content(app, _content(), prepare_resume=prepare)
+    assert delivery.status is DELIVERED and len(model.requests) > asked
+    assert "Yes, Tuesday." in str(model.requests[-1].messages)
+
+
+async def _held(app: CayuApp, model: Model) -> None:
+    """The session keeps the content and nothing starts it, or tries again."""
+
+    asked = len(model.requests)
+    assert not await takes_outside_content(app, SID)
+    held = await deliver_outside_content(app, _content())
+    assert (held.status, held.run, held.awaits_run) == (QUEUED, None, False)
+    assert len(model.requests) == asked and await _texts(app) == []
+
+
+def test_a_cut_off_session_whose_own_deadline_has_passed_keeps_it() -> None:
+    async def scenario() -> None:
+        model = Model()
+        app = _app(InMemorySessionStore(), model)
+        chosen = ExecutionDeadline.after(5)
+        await _cut(app, model, execution_deadline=chosen)
+        assert await takes_outside_content(app, SID)
+        await asyncio.sleep(chosen.remaining_seconds() or 0)
+        await _held(app, model)
+        # Nor would a resume that gives it no more time have the content read.
+        with pytest.raises(ExecutionDeadlineExceeded):
+            await _go_on(app)
+        # A person who gives the session more time has it read.
+        request = ResumeRequest(
+            session_id=SID,
+            messages=[Message.text("user", "Go on.")],
+            execution_deadline=ExecutionDeadline.after(600),
+        )
+        await run_to_completion(app, request)
+        assert (await deliver_outside_content(app, _content())).status is DELIVERED
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("scope", ["session", "run"])
+@pytest.mark.parametrize("cut", ["limit", "cancelled"])
+def test_a_time_limit_on_the_whole_session_is_not_a_turns(scope: Any, cut: str) -> None:
+    async def scenario() -> None:
+        model = Model()
+        app = _app(InMemorySessionStore(), model)
+        started = asyncio.get_running_loop().time()
+        if cut == "cancelled":
+            await _cut(app, model, limits=RunLimits(max_elapsed_seconds=2, scope=scope))
+            # The limit passes while nothing runs.
+            await asyncio.sleep(2.5 - (asyncio.get_running_loop().time() - started))
+        else:
+            model.turns[:] = [("act", {})]
+            app.register_agent(AgentSpec(name="acts", model="m"), tools=[Act()])
+            model.go_on.clear()
+            request = RunRequest(
+                agent_name="acts",
+                session_id=SID,
+                messages=[Message.text("user", "Start.")],
+                limits=RunLimits(max_elapsed_seconds=2, scope=scope),
+            )
+            running = asyncio.create_task(run_to_completion(app, request))
+            await model.started.wait()
+            await asyncio.sleep(2.5)
+            model.go_on.set()
+            await running
+            assert (await _interruption(app))["limit"] == "elapsed_seconds"
+        if scope == "session":
+            await _held(app, model)
+            # An ordinary resume is admitted, and ends before its model reads anything.
+            asked = len(model.requests)
+            await _go_on(app)
+            assert len(model.requests) == asked
+            assert (await _interruption(app))["limit"] == "elapsed_seconds"
+        else:
+            asked = len(model.requests)
+            assert await takes_outside_content(app, SID)
+            assert (await deliver_outside_content(app, _content())).status is DELIVERED
+            assert len(model.requests) > asked
+            assert "Yes, Tuesday." in str(model.requests[-1].messages)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        RunLimits(max_elapsed_seconds=600, finish_reserve_seconds=600, scope="session"),
+        RunLimits(max_tool_calls=1, scope="session"),
+    ],
+    ids=["time", "calls"],
+)
+def test_a_limit_that_is_only_near_does_not_hold_it(limits: RunLimits) -> None:
+    async def scenario() -> None:
+        model = Model(("act", {}))
+        app = _app(InMemorySessionStore(), model, tools=[Act()])
+        reached, stuck = stuck_turn()
+        # The first turn ends with one call made; the next is cut off.
+        await _run(app, limits=limits.model_copy(update={"on_limit": "finish"}))
+        with before_a_turn_takes_it(app, stuck):
+            running = asyncio.create_task(_go_on(app))
+            await reached.wait()
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+        await _read(app, model)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("own", [None, 9, 600])
+def test_a_task_events_end_hides_no_deadline_of_the_session(own: int | None) -> None:
+    async def scenario() -> None:
+        model = Model()
+        app = _app(InMemorySessionStore(), model)
+        # What a first run imports isn't counted in the times below.
+        await _run(_app(InMemorySessionStore(), Model()))
+        event = ExecutionDeadline.after(8)
+        chosen = None if own is None else ExecutionDeadline.after(own)
+        async with task_event_deadline_scope(event, event_id="e1"):
+            await _cut(app, model, **({} if chosen is None else {"execution_deadline": chosen}))
+        await asyncio.sleep(event.remaining_seconds() or 0)
+        if chosen is not None and own == 9:
+            await asyncio.sleep(chosen.remaining_seconds() or 0)
+        if own != 9:
+            # Said by a process outside any event, of the event that brings the content.
+            assert await takes_outside_content(app, SID)
+        async with task_event_deadline_scope(ExecutionDeadline.after(600), event_id="e2"):
+            if own != 9:
+                await _read(app, model)
+                return
+            await _held(app, model)
+            with pytest.raises(ExecutionDeadlineExceeded):
+                await _go_on(app)
+
+    asyncio.run(scenario())
+
+
+def test_a_turn_prepared_with_another_deadline_is_judged_by_that_one() -> None:
+    def longer(request: ResumeRequest) -> ResumeRequest:
+        return request.model_copy(update={"execution_deadline": ExecutionDeadline.after(600)})
+
+    async def scenario() -> None:
+        model = Model()
+        app = _app(InMemorySessionStore(), model)
+        chosen = ExecutionDeadline.after(5)
+        await _cut(app, model, execution_deadline=chosen)
+        await asyncio.sleep(chosen.remaining_seconds() or 0)
+        await _held(app, model)
+        await _read(app, model, longer)
+
+    asyncio.run(scenario())
+
+
+class BackgroundCall(_OfflineOperationAdapter):
+    """A background model call that is running when its caller goes away, and that the provider
+    doesn't confirm to have cancelled. The calls after it answer at once."""
+
+    def __init__(self) -> None:
+        super().__init__(ProviderOperationStatus.IN_PROGRESS)
+        self.started = asyncio.Event()
+        self.start_events = (
+            ModelStreamEvent.text_delta("Read it."),
+            ModelStreamEvent.completed({"finish_reason": "stop"}),
+        )
+
+    async def start(self, request: ProviderOperationStartRequest) -> ProviderOperationConnection:
+        connection = await super().start(request)
+        if self.start_calls > 1:
+            return connection
+
+        async def running():
+            self.started.set()
+            await _forever()
+            yield ModelStreamEvent.text_delta("Never.")
+
+        return ProviderOperationConnection(
+            state=self.state, status=ProviderOperationStatus.IN_PROGRESS, events=running()
+        )
+
+    async def cancel(self, state: ProviderOperationState) -> ProviderOperationSnapshot:
+        raise ConnectionError("The provider doesn't answer.")
+
+    async def reconnect(self, state: ProviderOperationState) -> ProviderOperationConnection:
+        raise ConnectionError("The provider doesn't answer.")
+
+
+@pytest.mark.parametrize("call", ["ended", "running", "lost"])
+def test_a_model_call_left_open_holds_it_only_where_it_refuses_the_resume(call: str) -> None:
+    class Background(_OfflineOperationProvider):
+        def __init__(self) -> None:
+            self.adapter = BackgroundCall()
+
+    class Synchronous(Background):
+        provider_operation_mode = ProviderOperationMode.SYNCHRONOUS
+        provider_operations = None
+
+    async def scenario() -> None:
+        store, provider = InMemorySessionStore(), Background()
+        app = CayuApp(session_store=store, enable_logging=False)
+        app.register_provider(provider, default=True)
+        app.register_agent(AgentSpec(name="desk", model="m"))
+        running = asyncio.create_task(_run(app))
+        await provider.adapter.started.wait()
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert (await _interruption(app))["interruption_type"] == "runtime_interrupted"
+        assert await store.load_active_model_completion_stage(SID) is not None
+
+        if call == "lost":
+            # This process can no longer ask the provider how the call ended.
+            app = CayuApp(session_store=store, enable_logging=False)
+            app.register_provider(Synchronous(), default=True)
+            app.register_agent(AgentSpec(name="desk", model="m"))
+            assert not await takes_outside_content(app, SID)
+            held = await deliver_outside_content(app, _content())
+            assert (held.status, held.run, held.awaits_run) == (QUEUED, None, False)
+            with pytest.raises(ModelCompletionManualRecoveryRequired):
+                await _go_on(app)
+            return
+        if call == "running":
+            # The resumed turn finds it unfinished and ends; the delivery is made again.
+            for _ in range(2):
+                assert await takes_outside_content(app, SID)
+                early = await deliver_outside_content(app, _content())
+                assert early.status is QUEUED and early.run is not None
+        provider.adapter.status = ProviderOperationStatus.COMPLETED
+        assert await takes_outside_content(app, SID)
+        delivery = await deliver_outside_content(app, _content())
+        assert delivery.status is DELIVERED and await _status(app) is SessionStatus.COMPLETED
+        assert len(await _texts(app)) == 1
+        assert "Yes, Tuesday." in str(provider.adapter.start_requests[-1])
+
+    asyncio.run(scenario())
+
+
+def test_an_interruption_a_loop_policy_chose_holds_it() -> None:
+    class Review(LoopPolicy):
+        name = "review"
+        execution_profile_identity = ExecutionProfileBehaviorIdentity(
+            name="test:review", behavior_version="1", implementation_version="1"
+        )
+
+        async def before_stop(self, context: BeforeStopContext) -> BeforeStopDecision:
+            return BeforeStopDecision.interrupt("awaiting_human_review")
+
+    async def scenario() -> None:
+        model = Model()
+        app = _app(InMemorySessionStore(), model, loop_policies=[Review()])
+        await _run(app)
+        payload = await _interruption(app)
+        assert payload["interruption_type"] == "runtime_interrupted"
+        assert payload["reason"] == "awaiting_human_review"
+        await _held(app, model)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("then", ["taken", "stopped"])
+def test_a_turn_somebody_else_starts_first_is_the_only_one(then: str) -> None:
+    async def scenario() -> None:
+        model = Model()
+        app = _app(InMemorySessionStore(), model)
+        await _cut(app, model)
+        judged, looks = outside_content._cut_off, 0
+
+        async def slow(*args: Any) -> bool | None:
+            nonlocal looks
+            found, looks = await judged(*args), looks + 1
+            if looks == 1:
+                # Between this delivery's look and its resume, a person resumes the session.
+                assert found is True
+                reached, stuck = stuck_turn()
+
+                request = ResumeRequest(session_id=SID, messages=[Message.text("user", "Go on.")])
+                if then == "taken":
+                    await run_to_completion(app, request)
+                    return found
+                with before_a_turn_takes_it(app, stuck):
+                    turn = asyncio.create_task(run_to_completion(app, request))
+                    await reached.wait()
+                    stop = InterruptSessionRequest(session_id=SID)
+                    async for _event in app.interrupt_session(stop):
+                        pass
+                    await turn
+            return found
+
+        with patch.object(outside_content, "_cut_off", slow):
+            if then == "taken":
+                delivery = await deliver_outside_content(app, _content())
+                assert (delivery.status, delivery.run) == (DELIVERED, None)
+            else:
+                with pytest.raises(SessionRunFenced):
+                    await deliver_outside_content(app, _content())
+        assert len(await _texts(app)) == (then == "taken")
+        asked = len(model.requests)
+        delivery = await deliver_outside_content(app, _content())
+        assert (delivery.status is DELIVERED) == (then == "taken")
+        assert delivery.run is None and len(model.requests) == asked
+
+    asyncio.run(scenario())
+
+
+def _worker_that_dies() -> None:
+    """Resumes the session with the content and dies before the turn takes it."""
+
+    async def scenario() -> None:
+        async def die() -> None:
+            os._exit(137)
+
+        app = _app(SQLiteSessionStore(os.environ["CAYU_OUTSIDE_TEST_STORE"]), Model("First."))
+        await _run(app)
+        with before_a_turn_takes_it(app, die):
+            await deliver_outside_content(app, _content())
+
+    asyncio.run(scenario())
+
+
+def test_a_killed_workers_session_is_resumed_once_it_is_reconciled(tmp_path: Path) -> None:
+    path = tmp_path / "sessions.sqlite"
+    worker = subprocess.run(
+        [sys.executable, "-c", f"from {__name__} import _worker_that_dies as die; die()"],
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry),
+            "CAYU_OUTSIDE_TEST_STORE": str(path),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert worker.returncode == 137, worker.stderr
+
+    async def scenario() -> None:
+        store = SQLiteSessionStore(path)
+        try:
+            app = _app(store, Model("Second."))
+            left = await deliver_outside_content(app, _content())
+            assert (left.status, left.replayed, left.awaits_run) == (QUEUED, True, True)
+            await app.reconcile_orphaned_sessions()
+            assert await _status(app) is SessionStatus.INTERRUPTED
+            assert (await _interruption(app))["interruption_type"] == "runtime_interrupted"
+            assert (await deliver_outside_content(app, _content())).status is DELIVERED
+            assert len(await _texts(app)) == 1
+        finally:
+            await _close_store(store)
+
+    asyncio.run(scenario())
