@@ -12,10 +12,6 @@ from typing import Any
 from cayu._task_wait import unexpected_child_cancellation_error
 from cayu._validation import canonical_bounded_durable_json_bytes
 from cayu.approvals.actors import resolution_actor_payload, resolution_decision_fields
-from cayu.approvals.user_input import (
-    PendingUserInput,
-    pending_user_input_interruption_payload,
-)
 from cayu.runtime._approval_support import public_resolution_audit_fields
 from cayu.runtime._invocation_secrets import SecretResolutionScope
 from cayu.runtime._tool_effect_state import ToolEffectConflict, ToolEffectRecord, _copy_model
@@ -30,7 +26,6 @@ from cayu.runtime.tool_effects import (
     ToolEffectReconciliationResult,
     tool_effect_arguments_digest,
 )
-from cayu.sessions._terminal_evidence import _INTERRUPTION_TYPE_USER_INPUT_REQUIRED
 from cayu.tools._operation_boundary import (
     BoundedInvocationOperationRegistry,
     await_invocation_operation,
@@ -464,21 +459,3 @@ def _reconciliation_digest(value: object) -> str:
             max_nesting=40,
         )
     ).hexdigest()
-
-
-def woken_tool_recovery_payload(
-    pending: PendingUserInput, *, tool_call_id: str, tool_name: str
-) -> dict[str, Any]:
-    """Keep the fired wake in manual recovery for the unresolved call."""
-    pause = pending_user_input_interruption_payload(pending)
-    # Keep the wake identity and timer, but only the unresolved call can supply
-    # the interruption's public tool_call_id alias.
-    pause["user_input"].pop("tool_call_id")
-    pause["user_input"].pop("tool_calls")
-    return {
-        "interruption_type": _INTERRUPTION_TYPE_USER_INPUT_REQUIRED,
-        **pause,
-        "manual_recovery_required": True,
-        "tool_call_id": tool_call_id,
-        "tool_name": tool_name,
-    }

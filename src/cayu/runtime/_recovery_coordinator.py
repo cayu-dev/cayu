@@ -336,7 +336,6 @@ from cayu.runtime._tool_effect_reconciliation import (
     project_accepted_reconciliation,
     reconciliation_attribution,
     reconciliation_request_digest,
-    woken_tool_recovery_payload,
 )
 from cayu.runtime._tool_effect_state import (
     ToolEffectConflict,
@@ -4911,7 +4910,7 @@ class RecoveryCoordinator:
                         and effect_settlement is None
                         and isinstance(exc, ToolEffectReconciliationTimeout)
                     ):
-                        interruption = woken_tool_recovery_payload(
+                        interruption = _woken_tool_recovery_payload(
                             pending,
                             tool_call_id=effect_reconciliation.tool_call_id,
                             tool_name=effect_reconciliation.tool_name,
@@ -9355,7 +9354,7 @@ class RecoveryCoordinator:
         assert record.observation is not None
         result = record.observation.result
         if pending_input is not None and pending_input.wake is not None:
-            interruption = woken_tool_recovery_payload(
+            interruption = _woken_tool_recovery_payload(
                 pending_input,
                 tool_call_id=record.intent.tool_call_id,
                 tool_name=record.intent.tool_name,
