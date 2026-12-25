@@ -2543,7 +2543,12 @@ class IncompleteSessionRecovery:
                             or pending_wake is not None
                             or pending_children
                         )
-                        and active_model_completion is None
+                        # A nested auxiliary attempt settles without resuming its tool
+                        # or consuming the retained gate.
+                        and (
+                            active_model_completion is None
+                            or active_model_completion.stage.purpose == "auxiliary-inference"
+                        )
                     )
                 )
                 and pending_provider_disposition is None
