@@ -1,5 +1,232 @@
 # Release notes
 
+## v0.34.0
+
+Upgrade: Storage stays at revision 173 with compatibility floor 161, so an
+application already on 0.33.0 has nothing to migrate; from an earlier release,
+run `cayu storage migrate` first. An agent with `ListFilesTool` needs a step
+first: its sessions from 0.33.0 can't be resumed unless the application adopts
+the change (Breaking changes). A stored execution profile names the Runtime
+version, so before upgrading or rolling back, let turns queued through
+`TaskStoreDispatcher` and parents waiting in the foreground for a subagent
+finish on the version that started them; with an `ExecutionProfilePolicy`, also
+let sessions that sleep or wait for an answer finish. After that, a deploy can
+be rolled back to 0.33.0 by redeploying it. 0.33.0 doesn't know the new task
+types, so before rolling back also stop taking new events, finish or cancel
+reminders and monitors, and let standing-agent and `email-event.v1` tasks finish
+on 0.34.0. Don't cancel those two: a cancelled standing event blocks later
+messages on its thread, and a confirmed reply whose task is cancelled is neither
+in the waiting mail nor in its session. Server contract stays 95 and app
+manifest schema stays 20. Read Breaking changes also if an agent sends email or
+you call `deliver_outside_content`, if your shell sets
+`CAYU_CLOUD_ORGANIZATION`, if your CI runs `cayu check --fail-on warning`, or if
+you implement your own stores.
+
+### Breaking changes
+
+- `ListFilesTool` leaves out `.git`, `.hg` and `.svn`, and its description says
+  that excluded folders aren't listed. Pass `exclude_directories=()` to list
+  them again. The new description changes the tool's part of the execution
+  profile, so resuming a session that an agent with this tool started on 0.33.0
+  raises `ExecutionProfileMismatchError`, whatever `exclude_directories` is.
+  Finish paused work before upgrading. For later turns, start a new session, or
+  adopt the change with an `ExecutionProfilePolicy` and
+  `ResumeRequest.profile_adoption`. Rolling back is the same.
+- `search_text` searches the workspace's own folder when that is a folder below
+  the runner's, so its paths are the ones `list_files` and `read_file` take. It
+  used to search the runner's whole folder. To search more, give the workspace
+  the wider folder.
+- Registering an agent with `email_send` in an application with a task store now
+  also handles `mail.reply`, `mail.bounced` and `mail.complained` on that slot:
+  a reply is added to the session that sent the mail, and a session whose turn
+  had ended or whose run was cut off is resumed with it. An event your
+  application handles itself stays with your handler, so to keep the old
+  behavior, handle the three events with `on_connection_event`. A worker whose
+  query names task types has to include `email-event.v1`; without a worker for
+  it, replies wait as ordinary mail. Don't leave 0.33.0 workers running beside
+  0.34.0: one that takes every task type hands a reply's task to your own
+  handler.
+- `cayu.sessions.deliver_outside_content` resumes an interrupted session whose
+  run was cut off: its worker or caller went away, or it reached its turn's
+  limit on time or model steps. It used to leave the content queued. Closing a
+  run's event stream is a cut-off too, so call `interrupt_session` while the
+  session runs if it should stay stopped. A session stopped by a person, by
+  cancelling its task, by a loop policy or by a limit on tokens, tool calls or
+  cost still keeps the content queued, and so does one that no resume can
+  continue. `takes_outside_content` answers by the same rule; pass it the
+  `prepare_resume` you deliver with.
+- A run that ends because its task was cancelled records the `reason`
+  `task_cancellation_requested` in `session.interrupted` instead of
+  `event_stream_closed`. Update code that looks for the old value.
+- `FakeEmail.bounce` in `cayu.connectors.email.testing` is async: write
+  `await fake.bounce(...)`.
+- `CAYU_CLOUD_ORGANIZATION` now also applies outside `cayu cloud`: to every
+  command that takes `--application`, such as `cayu session`, `cayu inbox` and
+  `cayu task`, and to a local process's toolkits from Cayu Cloud. A shell that
+  sets it moves them to that Organization, an empty or malformed value is
+  refused, and an API key for another Organization gets `organization_mismatch`.
+  Unset it, or name another one with `--organization`.
+- `cayu check` warns with `EDITING_SCOPE_UNSTATED` when the objectives file has
+  no `scope` under `[mutable_surfaces]`, so a project whose CI fails on warnings
+  can start failing. State what the file means today: `scope = "restricted"` if
+  it lists `body_paths`, and `scope = "whole_agent"` if it lists none.
+- `cayu cloud deployment promote` and `cayu cloud rollback` refuse a Release
+  that could bypass mandatory review, with
+  `unverified_release_consent_required`, until a signed-in person inspects it
+  and passes `--acknowledge-unverified`. An API key can't accept the risk.
+  `cayu cloud deployment retry` refuses to publish such a Release again when it
+  was selected without that decision, even with the flag: run
+  `cayu cloud rollback` with the flag on the same Release first. Once the
+  decision is recorded, a retry needs no flag. Other Releases need nothing new.
+- A caller with read-and-decide access is refused at a control-plane address
+  that the host application replaced with a route of its own. Call it with full
+  access, or serve the host's route at another address.
+- A custom `TaskStore` that sets `supports_task_event_execution` has to
+  implement `check_claimed_task_event(opened)`, one atomic check of the claim
+  and its event; without it, an unattached, unscheduled restartable task that
+  runs for an event fails before its handler runs. A custom `SessionStore`
+  without atomic resume admission gets `NotImplementedError` when a failed or
+  interrupted turn is resumed under another task event. See
+  `docs/task-event-execution.md` and `docs/runtime-contracts.md`.
+- `FakeSandboxBroker` runs four commands at once in a sandbox and answers
+  `sandbox_busy` to one more, as Cayu Cloud does. A test that ran more at once
+  through its runner sees them queue.
+
+### Added
+
+- Standing agents: `cayu.standing.register_standing_agent` gives each thread,
+  such as an issue or a chat, one lasting session.
+  `agent.enqueue(app, thread_key=..., event_id=..., text=...)` adds a message
+  once per event id, and messages of a thread are handled in order while other
+  threads go on. When a worker stops in the middle of a delivery, a retry finds
+  the original turn instead of sending the message again, also after a question,
+  an approval or a wake. `StandingDeployment` applies changes to direct tools
+  that the host approved, between finished turns. See `docs/standing-agents.md`.
+- `cayu.tools.reminders.reminder_tool`: an agent schedules a message to its own
+  conversation without pausing it.
+- `cayu.tools.monitor.monitor_tool`: an agent watches the output of a command
+  the application allows, and its conversation gets one message at the first
+  change. The application sets how often and how many times it is checked, and
+  the checks don't call the model.
+- `app.run_tool_call_once(agent, tool, arguments, session_id=...)` runs one of
+  an agent's tools from application code, without a model turn, and can be
+  called again after a crash. A finished call returns its stored outcome. If the
+  process died during the call, a `NONE` or `IDEMPOTENT` tool may run again
+  under the same idempotency key, and an `EXTERNAL` one that had started is not
+  sent again but reported as `unsettled`. See `cayu guide lost-worker`.
+- A handler of a restartable root task that has no session and no managed
+  schedule can return `cayu.tasks.TaskDeferred(delay_seconds=...)` to put the
+  task back until later, without spending a restart.
+- `OutsideContentDelivery.awaits_run` says that `deliver_outside_content` left
+  the content to a run in progress. Deliver it again later with the same key, in
+  case that run is cut off first. Replies to an agent's mail do this by
+  themselves.
+- `email.resume_on_reply(app, ...)` returns replies to their session for an
+  application that sends with `EmailClient`, and sets how its sessions resume.
+  Confirming mail can answer `reserved`: the reply is still on its way to its
+  own session. `FakeEmail` gains `deliver_to`, `events` and `send_again`.
+- `cayu cloud email` works with an Agent's address, senders, held mail,
+  messages, activity and daily sending cap. `cayu cloud inbox show`, `approve`
+  and `deny` read and decide held mail and proposed senders, and
+  `cayu cloud service status` says where the Agent's email stands. It needs a
+  Cayu Cloud that serves agent email.
+- `cayu cloud notifications emails` chooses which notifications reach you by
+  email. `cayu cloud notifications show`, `groups`, `destinations`,
+  `agent-people` and `administrators` manage the Organization's. Both need a
+  Cayu Cloud that supports them.
+- `--organization ORG_ID` on every command outside `cayu cloud` that takes
+  `--application`. The follow-up commands they print carry it.
+- `cayu cloud inbox list --application NAME` with `--from-records`, `--unread`
+  or `--fyi` lists that Agent's rows of Cloud's own records without waking it.
+- `cayu.sandbox_broker.open_brokered_sandbox(client, egress_mode=...)` holds one
+  Cayu Cloud sandbox for a block of code: it waits for the sandbox, keeps its
+  lease and destroys it when the block ends. `docs/environment-factories.md`
+  shows how to lend it to several runs.
+- A tool can run Claude Code or Codex in its session's own sandbox, when the
+  sandbox can open interactive processes: pass `ctx.runner` to
+  `runner_agent_launch`. Every process ends with the tool call. See
+  `cayu guide external-agents`.
+- `cayu generate portable --agent NAME --answer-tool TOOL` writes an evaluation
+  adapter, `cayu.evals.portable.PortableAdapter`, that records the agent's final
+  answer without running the answer tool. The coding preset needs its own.
+- For missions, on a Cayu Cloud that supports each:
+  `cayu cloud compound start --case-id` and `--confirmed-case-candidate-limit`
+  choose the case and how many candidates are checked, and
+  `approve-plan --confirmed-case-candidate-limit` confirms the count that
+  `status` showed. `cayu cloud cases confirm --wrong-example-stdin` and
+  `add-wrong-example` attach a private wrong answer. `mission-policy`,
+  `set-mission-policy` and `withdraw-mission-policy` manage private trials, and
+  `set-sealed-allowance` and `withdraw-sealed-allowance` the sealed submission
+  allowance.
+
+### Changed
+
+- A command over a sandbox's limit waits in line until one of the runner's own
+  commands ends, instead of failing after two minutes. It still fails with
+  `SandboxBusyError` after that time when only interactive processes or another
+  process hold the places. `SandboxRecord` has `max_running_commands`.
+- `RunnerWorkspace.create_bytes` and `replace_bytes` and every `E2BWorkspace`
+  write check the content's SHA-256 in the guest before changing anything.
+  Content that arrives incomplete raises
+  `cayu.workspaces.WorkspaceContentTransferError` and can be sent again;
+  `write_file` and `edit_file` return it as a refusal.
+- `RunnerWorkspace.write_bytes` on Lambda MicroVM and Kubernetes sandboxes
+  writes a file over about 18 MB in parts instead of refusing it. The guest's
+  temporary directory needs room for the file.
+- On E2B, sending and closing a command's stdin count against its timeout.
+- New projects with evals request `scope = "whole_agent"` for improvement
+  missions. Existing projects keep their file.
+- A started restartable task without a session or schedule is no longer
+  restarted or cancelled automatically after its worker is lost while a local
+  execution attempt of it is unresolved. `cayu task fenced` says that a person
+  settles it.
+- A recovery item shows no `decisions` to a caller who may read and decide but
+  not recover, and the CLI says who can help.
+- `cayu cloud api-keys create --scope` takes any scope Cayu Cloud has, such as
+  `sandboxes`; Cloud refuses an unknown one.
+- `cayu cloud cases write` and `writes` show each writer's result as text, and
+  `inbox deny --help` explains how a reason helps case review.
+- CLI help, warnings and errors say app for an outside service and toolkit for
+  its ready tools, where they said connector. The line `cayu serve` prints
+  starts with `Toolkits:` instead of `Connector tools:`. Commands, flags, error
+  codes and manifest keys are unchanged.
+- The server warns at startup when FastAPI is outside the supported range.
+
+### Fixed
+
+- Inbox listings no longer miss an approval with very long arguments (up to 16
+  MiB of stored copies, about 4 MB of arguments), one with an explicit `null`
+  argument on PostgreSQL, or one whose worker stopped before it recorded the
+  interruption.
+- A stop that lands while a run records its pause for an approval ends the
+  session once, and `resume` works afterwards. A run that was itself finishing
+  an interrupted tool round still leaves that approval pending.
+- Recovery publishes a stop that was already decided when the agent has since
+  lost a tool, instead of failing on every sweep, if no model call, tool round
+  or wait is left to settle.
+- `cancel_task` works on a task without a managed schedule after its worker was
+  lost, until the task restarts: recovery then settles it as cancelled. It used
+  to be refused, and recovery could run the task again.
+- An approval that expires and declares a revision is denied, and the run goes
+  on.
+- Two callers that resume a session at once: the one that loses gets a conflict,
+  and the winner keeps its deadline.
+- Recovery settles a closed approval by the task store's clock, finds a sleep
+  that was opened without being scheduled when its environment is gone, and lets
+  a reviewed answer's reconciliation be sent again.
+- Budgets: a completed call under a shared root budget charges its actual cost
+  when its request evidence is redacted, and so does a compaction whose lease
+  can't be renewed as it ends. Recovery accepts a reservation whose provider
+  added billing evidence, and charges the reserved amount when redaction hides
+  the exact one.
+- `OpenAIProvider` and `OpenAISubscriptionProvider` refuse a structured output
+  schema whose `pattern` uses a regex lookahead or lookbehind before a session
+  is created, and name where it is. OpenAI refuses it on the first model call.
+- An E2B command that ends after all its input was sent, but before its stdin is
+  closed, keeps its result, and the runner stays usable.
+- Member permissions stay the same whichever way FastAPI reports a route's
+  address.
+
 ## v0.33.0
 
 Upgrade: Run `cayu storage migrate` before deploying: storage moves from
