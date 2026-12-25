@@ -1869,10 +1869,12 @@ class SQLiteSessionStore(
             session = sqlite_records.load_session(self._connection, session_id)
             return reconstruct(dict(row), session)
 
-    async def capture_context_view_publication_source(self, session_id):
-        return (await self._capture_completed_turn_snapshot(session_id)).publication
+    async def capture_context_view_publication_source(self, session_id, *, history=False):
+        return (
+            await self._capture_completed_turn_snapshot(session_id, history=history)
+        ).publication
 
-    async def _capture_completed_turn_snapshot(self, session_id):
+    async def _capture_completed_turn_snapshot(self, session_id, *, history=False):
         from cayu.sessions._context_view_source import (
             CompletedTurnSnapshot,
             capture_source,
@@ -1941,7 +1943,7 @@ class SQLiteSessionStore(
                     "SELECT session_order, interaction_id, message_json FROM cayu_transcript_messages "
                     "WHERE session_id = ? AND session_order > ? AND session_order <= ? "
                     "ORDER BY session_order",
-                    (session_id, pointer.source_transcript_cursor, end),
+                    (session_id, 0 if history else pointer.source_transcript_cursor, end),
                 ).fetchall()
                 decode = transcript_content.decoder(
                     connection, session_id, [row["message_json"] for row in rows]
@@ -1955,7 +1957,14 @@ class SQLiteSessionStore(
                     for row in rows
                 )
                 publication = capture_source(
-                    session, binding, checkpoint, pointer, completion, records, tool_receipt
+                    session,
+                    binding,
+                    checkpoint,
+                    pointer,
+                    completion,
+                    records,
+                    tool_receipt,
+                    history=history,
                 )
                 queued = connection.execute(
                     "SELECT 1 FROM cayu_session_message_queue "
@@ -1988,9 +1997,13 @@ class SQLiteSessionStore(
 
         return await self._run_read(query)
 
-    async def publish_context_view(self, manifest, *, publication_key):
+    async def publish_context_view(self, manifest, *, publication_key, body=None):
         return await context_view_ops.publish_context_view(
-            self._connection, manifest, publication_key=publication_key, lock=self._lock
+            self._connection,
+            manifest,
+            publication_key=publication_key,
+            body=body,
+            lock=self._lock,
         )
 
     async def lookup_context_view_publication(self, publication_key):
@@ -2082,7 +2095,12 @@ class SQLiteSessionStore(
                 projection_schema=row["projection_schema"],
                 extension_set_commitment=row["extension_set_commitment"],
             )
-            require_independent_context_view_material(manifest)
+            require_independent_context_view_material(
+                manifest,
+                body=external_content_ops.sqlite_get(
+                    self._connection, "context_view", manifest.view_id
+                ),
+            )
 
     async def read_context_view_lifecycle_events(
         self, view_id: str, *, limit: int = 256, owner_participant=None

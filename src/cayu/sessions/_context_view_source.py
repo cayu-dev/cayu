@@ -6,7 +6,8 @@ No extension producer or user callback runs under that boundary.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from typing import Any
 
 from cayu.events import Event, EventType
@@ -16,11 +17,13 @@ from cayu.execution_profiles import (
 from cayu.messages import StructuredOutputPart, ToolCallPart, ToolResultPart
 from cayu.sessions._execution_profile_checkpoint import (
     execution_profile_from_session_metadata,
+    model_failover_progress_for_session,
 )
 from cayu.sessions._model_completion_publication import (
     ModelStepPublicationCheckpoint,
     model_step_publication_from_checkpoint,
 )
+from cayu.sessions._model_failover import MODEL_FAILOVER_CHECKPOINT_KEY
 from cayu.sessions._runtime_publication import RuntimePublicationReceipt
 from cayu.sessions.context_views import CONTEXT_VIEW_MAX_MESSAGES, ParticipantSessionBinding
 from cayu.sessions.records import Session, TranscriptRecord
@@ -37,6 +40,12 @@ class ContextViewPublicationSource:
     records: tuple[TranscriptRecord, ...]
     execution_profile: ExecutionProfileIdentity
     transcript_end_cursor: int
+    # Every row up to the cut and the checkpoint read with them, when asked for.
+    history: tuple[TranscriptRecord, ...] = ()
+    checkpoint: dict[str, Any] | None = field(default=None, repr=False)
+    # Where the model-facing list that the checkpoint's positions count in stops
+    # leaving out rows with provider-private state only. A durable index.
+    projection_cursor: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +142,21 @@ def closed_round_publication_id(
     return f"{kind}:{identity}"
 
 
+def _projection_cursor(session: Session, checkpoint: dict[str, Any] | None) -> int:
+    """The cursor of the current session, not of the one that completed the turn:
+    a later model switch also moves the positions in the checkpoint."""
+    from cayu.runtime._transcript_view import effective_projection_cursor
+
+    progress = None
+    if MODEL_FAILOVER_CHECKPOINT_KEY in (checkpoint or {}):
+        progress = model_failover_progress_for_session(
+            session=session,
+            execution_profile=execution_profile_from_session_metadata(session.metadata),
+            checkpoint=checkpoint,
+        )
+    return effective_projection_cursor(session, progress)
+
+
 def capture_source(
     session: Session,
     binding: ParticipantSessionBinding,
@@ -141,7 +165,10 @@ def capture_source(
     completion: Event | None,
     records: tuple[TranscriptRecord, ...],
     tool_receipt: RuntimePublicationReceipt | None = None,
+    *,
+    history: bool = False,
 ) -> ContextViewPublicationSource:
+    """Qualify one completed step. With ``history``, ``records`` start at row 0."""
     if (
         completion is None
         or completion.type is not EventType.MODEL_COMPLETED
@@ -151,6 +178,12 @@ def capture_source(
     ):
         raise ValueError("The completed-turn checkpoint has no authoritative completion event.")
     end = publication_frontier(pointer, tool_receipt)
+    retained: tuple[TranscriptRecord, ...] = ()
+    if history:
+        retained = records
+        if tuple(record.index for record in retained) != tuple(range(end)):
+            raise ValueError("The source transcript has missing rows before the completed turn.")
+        records = retained[pointer.source_transcript_cursor :]
     if tuple(record.index for record in records) != tuple(
         range(pointer.source_transcript_cursor, end)
     ):
@@ -225,4 +258,7 @@ def capture_source(
         records=tuple(record.model_copy(deep=True) for record in records),
         execution_profile=profile.model_copy(deep=True),
         transcript_end_cursor=end,
+        history=tuple(record.model_copy(deep=True) for record in retained),
+        checkpoint=deepcopy(checkpoint) if history else None,
+        projection_cursor=_projection_cursor(session, checkpoint) if history else 0,
     )

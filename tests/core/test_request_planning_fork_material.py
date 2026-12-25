@@ -26,16 +26,17 @@ from cayu.sessions.context_views import ContextViewOwnershipRequest, RecipientSe
 pytestmark = pytest.mark.anyio
 
 
-@pytest.mark.parametrize("lost_ack", [False, True])
+# The long answer makes a view that is stored beside its record.
+@pytest.mark.parametrize("lost_ack, padding", [(False, 0), (True, 0), (True, 100_000)])
 async def test_frozen_cross_participant_fork_native_creation_and_release(
-    native_stores, tmp_path, monkeypatch, lost_ack
+    native_stores, tmp_path, monkeypatch, lost_ack, padding
 ):
     value, resolver, admission, provider, _, initialized = await prepared_scenario(
         native_stores,
         request_ttl_ms=300_000,
         provider_events=[
             [
-                ModelStreamEvent.text_delta("historical answer"),
+                ModelStreamEvent.text_delta("historical answer" + " x" * padding),
                 ModelStreamEvent.completed(
                     {"finish_reason": "stop", "usage": {"input_tokens": 1, "output_tokens": 1}}
                 ),
@@ -78,6 +79,7 @@ async def test_frozen_cross_participant_fork_native_creation_and_release(
     assert resolved.creation.request_commitment != blueprint.base.creation.request_commitment
     assert isinstance(await native.read_session_creation_decision(resolved.creation), ExactNotFound)
     selected = await native.lookup_context_view_selection(source.selection_key)
+    assert (selected.view.content is not None) == bool(padding)
     creation = fork_creation_request(blueprint, retained.receipt, selected)
     session, receipt = await value.create_recipient_session(
         creation, context=CONTEXT, preparation=resolved

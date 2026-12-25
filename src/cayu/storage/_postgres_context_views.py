@@ -14,6 +14,7 @@ from typing import Any
 from cayu._validation import canonical_bounded_durable_json_bytes, require_nonblank
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
 from cayu.sessions.records import Session
+from cayu.storage import _external_content_sql as external_content_ops
 from cayu.storage._participant_bindings_schema import PARTICIPANT_BINDING_PROJECTION
 from cayu.storage._postgres_transcript import PostgresConnection
 
@@ -52,6 +53,7 @@ async def publish_context_view(
     manifest,
     *,
     publication_key,
+    body=None,
     ensure_ready: Callable[[], Awaitable[None]],
     load_session: Callable[[Any, str], Awaitable[Session | None]],
     jsonb: Callable[[Any], Any],
@@ -61,6 +63,7 @@ async def publish_context_view(
         CONTEXT_VIEW_MAX_PUBLICATIONS_PER_OWNER,
         ContextViewManifest,
         validate_context_view_manifest_storage,
+        view_external_content,
     )
 
     if type(manifest) is not ContextViewManifest or type(publication_key) is not str:
@@ -68,6 +71,7 @@ async def publish_context_view(
     if len(publication_key.encode("utf-8")) > 512:
         raise ValueError("publication_key must be at most 512 UTF-8 bytes.")
     publication_key = require_clean_nonblank(publication_key, "publication_key")
+    contents = view_external_content(manifest, body)
     await ensure_ready()
     owner = manifest.source_owner
     async with connect() as conn, conn.cursor() as cur:
@@ -167,6 +171,7 @@ async def publish_context_view(
                     "Context-view publication key conflicts with its manifest."
                 ) from None
             return restored.model_copy(deep=True)
+        await external_content_ops.postgres_put(cur, contents)
         await conn.commit()
         return manifest.model_copy(deep=True)
 
@@ -247,6 +252,8 @@ async def select_context_view(
         ContextViewSelectionRequest,
         context_view_manifest_bytes,
         json_commitment,
+        new_selection_receipt,
+        require_requested_view_bytes,
         validate_context_view_manifest_storage,
         validate_context_view_receipt_storage,
     )
@@ -473,9 +480,7 @@ async def select_context_view(
         if (await cur.fetchone())[0] >= request.limits.max_pins:
             raise OverflowError("Context-view pin count exceeds the requested limit.")
         await require_lifecycle_capacity(cur, selected.view_id, additional_slots=1)
-        selected_bytes = context_view_manifest_bytes(selected)
-        if selected_bytes > request.limits.max_view_bytes:
-            raise OverflowError("Context-view manifest exceeds the requested byte limit.")
+        require_requested_view_bytes(selected, request.limits)
         await cur.execute(
             "SELECT * FROM cayu_context_view_selections "
             "WHERE owner_scope = %s AND owner_id = %s AND owner_incarnation = %s "
@@ -512,7 +517,7 @@ async def select_context_view(
             "sha256:"
             + sha256(f"context-pin:{request.selection_key}:{selected.view_id}".encode()).hexdigest()
         )
-        receipt = ContextViewSelectionReceipt(
+        receipt = new_selection_receipt(
             selection_key=request.selection_key,
             view=selected,
             owner=owner,
@@ -587,6 +592,7 @@ async def transition_context_view_ownership(
         ContextViewSelectionReceipt,
         canonical_bounded_durable_json_bytes,
         json_commitment,
+        moved_selection_receipt,
         validate_context_view_receipt_storage,
     )
     from cayu.storage._context_selection_fence import (
@@ -739,14 +745,11 @@ async def transition_context_view_ownership(
                     )
             else:
                 next_participant = request.destination_participant
-        updated = receipt.model_copy(
-            update={
-                "state": next_state,
-                "owner": next_owner,
-                "ownership_revision": receipt.ownership_revision + 1,
-                "owner_participant": next_participant,
-            },
-            deep=True,
+        updated = moved_selection_receipt(
+            receipt,
+            state=next_state,
+            owner=next_owner,
+            owner_participant=next_participant,
         )
         updated_json = jsonb(updated.model_dump(mode="json"))
         event = ContextViewLifecycleEvent(
@@ -912,17 +915,19 @@ async def read_context_view(
         row = await cur.fetchone()
         if row is None:
             raise LookupError("Context view is unavailable.")
-        return ContextViewReadback(
-            view=validate_context_view_manifest_storage(
-                ContextViewManifest.model_validate(row[-1]),
-                view_id=row[0],
-                owner_scope=row[2],
-                owner_id=row[3],
-                owner_incarnation=row[4],
-                source_session_id=row[5],
-                source_session_instance_id=row[6],
-                transcript_cursor=row[7],
-                projection_schema=row[8],
-                extension_set_commitment=row[9],
-            )
+        view = validate_context_view_manifest_storage(
+            ContextViewManifest.model_validate(row[-1]),
+            view_id=row[0],
+            owner_scope=row[2],
+            owner_id=row[3],
+            owner_incarnation=row[4],
+            source_session_id=row[5],
+            source_session_instance_id=row[6],
+            transcript_cursor=row[7],
+            projection_schema=row[8],
+            extension_set_commitment=row[9],
         )
+        body = None
+        if view.content is not None:
+            body = await external_content_ops.postgres_get(cur, "context_view", view_id)
+    return ContextViewReadback(view=view, body=body)

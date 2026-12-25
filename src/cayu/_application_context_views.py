@@ -5,15 +5,21 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from hashlib import sha256
+from typing import Any
 
-from cayu._validation import MAX_DURABLE_JSON_ENVELOPE_NESTING, canonical_bounded_durable_json_bytes
+from cayu._validation import canonical_bounded_durable_json_bytes
 from cayu.artifacts.resources import LocalArtifactResourceOwner
+from cayu.collaboration._contracts import MAX_ENVELOPE_BYTES
 from cayu.collaboration._coordinator import ParticipantCoordinator
 from cayu.collaboration.access import CollaborationAccessContext
 from cayu.collaboration.participants import ParticipantRef
 from cayu.runtime import _session_request_boundary as session_request_boundary
 from cayu.runtime._runtime_records import RegisteredAgentState, RegisteredEnvironment
+from cayu.sessions._context_view_history import project_whole_history
+from cayu.sessions._external_content import ExternalContentRef
 from cayu.sessions.context_views import (
+    CONTEXT_VIEW_MAX_JSON_BYTES,
+    CONTEXT_VIEW_WHOLE_HISTORY,
     ContextViewExtensionRecord,
     ContextViewExtensionRegistration,
     ContextViewManifest,
@@ -22,10 +28,14 @@ from cayu.sessions.context_views import (
     ContextViewPublicationRequest,
     ContextViewReadback,
     ContextViewSelectionRequest,
+    ContextViewTooLarge,
+    canonical_view_text,
     context_view_artifact_ids,
     context_view_attachments,
     json_commitment,
     project_context_view_extensions,
+    view_body,
+    view_fits_record,
 )
 from cayu.sessions.store import SessionStore
 from cayu.vaults.redaction import SecretRedactor
@@ -38,11 +48,48 @@ class _ContextViewPublication:
     session_store: SessionStore
     manifest: ContextViewManifest
     publication_key: str
+    body: str | None
 
     async def __call__(self) -> ContextViewManifest:
+        if self.body is None:
+            return await self.session_store.publish_context_view(
+                self.manifest, publication_key=self.publication_key
+            )
         return await self.session_store.publish_context_view(
-            self.manifest, publication_key=self.publication_key
+            self.manifest, publication_key=self.publication_key, body=self.body
         )
+
+
+def _projected_extensions(
+    extensions: tuple[ContextViewExtensionRegistration, ...],
+    project_extensions: Callable[
+        [ContextViewProjectionSource], tuple[tuple[ContextViewExtensionRecord, ...], str]
+    ]
+    | None,
+    source: ContextViewProjectionSource,
+) -> dict[str, Any]:
+    records, commitment = (
+        project_context_view_extensions(extensions, source)
+        if project_extensions is None
+        else project_extensions(source)
+    )
+    return {
+        "extensions": [record.model_dump(mode="json") for record in records],
+        "extension_set_commitment": commitment,
+    }
+
+
+def _registered_context_policies(
+    get_registered_agent: Callable[[str], RegisteredAgentState] | None, agent_name: str
+) -> tuple[object, ...]:
+    """The source agent's policies, or none in a process that doesn't register it."""
+    if get_registered_agent is None:
+        return ()
+    try:
+        agent = get_registered_agent(agent_name)
+    except LookupError:
+        return ()
+    return agent.context_policy, agent.context_overflow_policy
 
 
 async def publish_completed_context_view(
@@ -127,8 +174,13 @@ async def publish_completed_context_view(
             ):
                 raise ValueError("Context-view publication key conflicts with its request.")
             return existing_manifest
-        source = await session_store.capture_context_view_publication_source(
-            request.source_session_id
+        whole_history = request.projection_schema == CONTEXT_VIEW_WHOLE_HISTORY
+        source = await (
+            session_store.capture_context_view_publication_source(
+                request.source_session_id, history=True
+            )
+            if whole_history
+            else session_store.capture_context_view_publication_source(request.source_session_id)
         )
         session = source.session
         if session.instance_id != request.source_session_instance_id:
@@ -153,22 +205,33 @@ async def publish_completed_context_view(
             raise ValueError(
                 "The publication boundary identity conflicts with completion evidence."
             )
-        records = source.records
+        compaction: dict[str, Any]
+        if whole_history:
+            history = project_whole_history(
+                source,
+                policies=_registered_context_policies(get_registered_agent, session.agent_name),
+                redactor=redactor,
+            )
+            messages, compaction = history.messages, history.compaction
+        else:
+            messages = tuple(record.message for record in source.records)
+            compaction = {
+                "state": "uncompacted",
+                "input_frontier": pointer.source_transcript_cursor,
+                "retained_output_frontier": source.transcript_end_cursor,
+                "retained_suffix_frontier": source.transcript_end_cursor,
+            }
 
-        required_artifacts = context_view_artifact_ids([record.message for record in records])
+        required_artifacts = context_view_artifact_ids(list(messages))
         if not set(required_artifacts) <= {
             item for receipt in request.resource_receipts for item in receipt.material_ids
         }:
             raise ValueError(
                 "Context-view publication requires independently qualified resource references."
             )
-        messages_json = canonical_bounded_durable_json_bytes(
-            [record.message.model_dump(mode="json") for record in records],
-            "context view messages",
-            max_bytes=8 * 1024 * 1024,
-            max_nodes=8192,
-            max_nesting=MAX_DURABLE_JSON_ENVELOPE_NESTING,
-        ).decode("utf-8")
+        messages_json = canonical_view_text(
+            [message.model_dump(mode="json") for message in messages], "context view messages"
+        )
         # Extensions receive only the bounded historical projection source.
         # Passing the executable Session model would expose invocation,
         # metadata, leases, and other private authority to a producer even
@@ -204,12 +267,7 @@ async def publish_completed_context_view(
             max_nesting=64,
         ).decode("utf-8")
         compaction_json = canonical_bounded_durable_json_bytes(
-            {
-                "state": "uncompacted",
-                "input_frontier": pointer.source_transcript_cursor,
-                "retained_output_frontier": source.transcript_end_cursor,
-                "retained_suffix_frontier": source.transcript_end_cursor,
-            },
+            compaction,
             "context view compaction relationship",
             max_bytes=256 * 1024,
             max_nodes=8192,
@@ -224,16 +282,11 @@ async def publish_completed_context_view(
             interaction_id=completion_event.interaction_id,
             boundary_id=pointer.logical_step_id,
             completion_event_id=pointer.completion_event_id,
-            source_transcript_cursor=pointer.source_transcript_cursor,
+            source_transcript_cursor=compaction["input_frontier"],
             transcript_cursor=source.transcript_end_cursor,
             messages_json=messages_json,
             compaction_json=compaction_json,
             historical_ancestry_json=historical_ancestry_json,
-        )
-        extension_records, extension_set_commitment = (
-            project_context_view_extensions(extensions, extension_source)
-            if project_extensions is None
-            else project_extensions(extension_source)
         )
         material = {
             "schema_version": 1,
@@ -247,10 +300,8 @@ async def publish_completed_context_view(
             "completion_event_id": pointer.completion_event_id,
             "transcript_cursor": source.transcript_end_cursor,
             "projection_schema": request.projection_schema,
-            "extension_set_commitment": extension_set_commitment,
             "messages_json": messages_json,
             "application_context_json": application_context_json,
-            "extensions": [record.model_dump(mode="json") for record in extension_records],
             "historical_ancestry_json": historical_ancestry_json,
             "causal_budget_ancestry_json": causal_budget_ancestry_json,
             "resource_references_json": resource_references_json,
@@ -260,13 +311,47 @@ async def publish_completed_context_view(
                 application_context_json or "null", "application context"
             ),
         }
+
+        body = None
+        fits = view_fits_record(material)
+        if fits:
+            material |= _projected_extensions(extensions, project_extensions, extension_source)
+            fits = view_fits_record(material)
+        if not fits:
+            # The record keeps the body's digest. Extensions are projected again,
+            # because each is bound to the source text its record names.
+            body = view_body(messages_json, historical_ancestry_json)
+            content = ExternalContentRef.of(body)
+            material |= _projected_extensions(
+                extensions,
+                project_extensions,
+                extension_source.model_copy(update={"content": content}),
+            )
+            material |= {
+                "messages_json": None,
+                "historical_ancestry_json": None,
+                "content": content.model_dump(mode="json"),
+            }
+            size = len(
+                canonical_bounded_durable_json_bytes(
+                    # The commitment is part of the record, and every one is this long.
+                    {**material, "manifest_commitment": json_commitment("")},
+                    "context view manifest",
+                    max_bytes=CONTEXT_VIEW_MAX_JSON_BYTES,
+                    max_nodes=8192,
+                    max_nesting=64,
+                )
+            )
+            if size > MAX_ENVELOPE_BYTES:
+                # Only extension projections and resource references are left.
+                raise ContextViewTooLarge("record_bytes", size=size, limit=MAX_ENVELOPE_BYTES)
         material["manifest_commitment"] = (
             "sha256:"
             + sha256(
                 canonical_bounded_durable_json_bytes(
                     material,
                     "context view manifest",
-                    max_bytes=8 * 1024 * 1024,
+                    max_bytes=CONTEXT_VIEW_MAX_JSON_BYTES,
                     max_nodes=8192,
                     max_nesting=64,
                 )
@@ -280,6 +365,7 @@ async def publish_completed_context_view(
             session_store,
             manifest,
             publication_key=request.publication_key,
+            body=body,
         )
 
         if request.resource_receipts:
@@ -310,7 +396,7 @@ async def publish_completed_context_view(
             return await resource_owner._run_context_view_commit(
                 request.resource_receipts,
                 participant=participant,
-                attachments=context_view_attachments([record.message for record in records]),
+                attachments=context_view_attachments(list(messages)),
                 artifact_store=environment.environment.artifact_store,
                 environment_name=environment.spec.name,
                 session_id=session.id,
@@ -465,6 +551,8 @@ async def read_context_view(
         }
         if participant not in authorized_participants:
             raise PermissionError("The authenticated participant does not own the source view.")
+        # Access may have been revoked while the store was read.
+        await participants.inspect(participant, context=context, action="readback")
         return readback
     finally:
         # Extension dependencies may have sensitive representations in tracebacks.
@@ -517,6 +605,8 @@ async def read_context_view_lifecycle_events(
         events = await session_store.read_context_view_lifecycle_events(view_id, limit=limit)
         if not events:
             raise LookupError("Context-view lifecycle evidence is unavailable.")
+        # Access may have been revoked while the store was read.
+        await participants.inspect(participant, context=context, action="readback")
         return events
     finally:
         # Extension dependencies may have sensitive representations in tracebacks.

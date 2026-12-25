@@ -1325,6 +1325,7 @@ class InMemorySessionStore(
                 restore_selection=self._restore_context_selection_unlocked,
                 context_publication_keys=self._context_publication_keys,
                 context_views=self._context_views,
+                external_contents=self._external_contents,
                 sessions=self._sessions,
             )
 
@@ -2011,23 +2012,27 @@ class InMemorySessionStore(
         )
 
     async def capture_context_view_publication_source(
-        self, session_id: str
+        self, session_id: str, *, history: bool = False
     ) -> ContextViewPublicationSource:
-        return (await self._capture_completed_turn_snapshot(session_id)).publication
+        return (
+            await self._capture_completed_turn_snapshot(session_id, history=history)
+        ).publication
 
-    async def _capture_completed_turn_snapshot(self, session_id: str) -> CompletedTurnSnapshot:
+    async def _capture_completed_turn_snapshot(
+        self, session_id: str, *, history: bool = False
+    ) -> CompletedTurnSnapshot:
         return await memory_context_views.capture_completed_turn_snapshot(
-            self._context_view_source_state,
-            session_id,
+            self._context_view_source_state, session_id, history=history
         )
 
     async def publish_context_view(
-        self, manifest: _ContextViewManifest, *, publication_key: str
+        self, manifest: _ContextViewManifest, *, publication_key: str, body: str | None = None
     ) -> _ContextViewManifest:
         return await memory_context_views.publish_context_view(
             self._context_view_state,
             manifest,
             publication_key=publication_key,
+            body=body,
         )
 
     async def lookup_context_view_publication(
@@ -5642,6 +5647,7 @@ class InMemorySessionStore(
                     ownership_clock=self._ownership_clock,
                     receipts=self._context_selection_receipts,
                     views=self._context_views,
+                    contents=self._external_contents,
                 )
             if (
                 expected_transcript_cursor is not None

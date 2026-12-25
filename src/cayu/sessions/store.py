@@ -626,12 +626,17 @@ class SessionStore(ABC):
         raise NotImplementedError("This SessionStore does not support creation-key lookup.")
 
     async def capture_context_view_publication_source(
-        self, session_id: str
+        self, session_id: str, *, history: bool = False
     ) -> ContextViewPublicationSource:
-        """Capture a bounded completed-turn snapshot under one native read boundary."""
+        """Capture a completed-turn snapshot under one native read boundary.
+
+        With ``history``, the same read returns every transcript row up to the cut.
+        """
         raise NotImplementedError("This SessionStore cannot capture context-view publication.")
 
-    async def _capture_completed_turn_snapshot(self, session_id: str) -> CompletedTurnSnapshot:
+    async def _capture_completed_turn_snapshot(
+        self, session_id: str, *, history: bool = False
+    ) -> CompletedTurnSnapshot:
         raise NotImplementedError("This SessionStore cannot capture a current completed turn.")
 
     async def capture_recipient_continuation(
@@ -652,8 +657,9 @@ class SessionStore(ABC):
         return select_continuation(await self._capture_completed_turn_snapshot(session_id))
 
     async def publish_context_view(
-        self, manifest: _ContextViewManifest, *, publication_key: str
+        self, manifest: _ContextViewManifest, *, publication_key: str, body: str | None = None
     ) -> _ContextViewManifest:
+        """Publish one immutable view, with ``body`` when its manifest names one."""
         raise NotImplementedError("This SessionStore does not support context-view publication.")
 
     async def lookup_context_view_selection(

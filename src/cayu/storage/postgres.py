@@ -1315,10 +1315,12 @@ class PostgresSessionStore(
             session = await self._load(cur, session_id)
             return reconstruct(row, session)
 
-    async def capture_context_view_publication_source(self, session_id):
-        return (await self._capture_completed_turn_snapshot(session_id)).publication
+    async def capture_context_view_publication_source(self, session_id, *, history=False):
+        return (
+            await self._capture_completed_turn_snapshot(session_id, history=history)
+        ).publication
 
-    async def _capture_completed_turn_snapshot(self, session_id):
+    async def _capture_completed_turn_snapshot(self, session_id, *, history=False):
         from cayu.sessions._context_view_source import (
             CompletedTurnSnapshot,
             capture_source,
@@ -1389,7 +1391,7 @@ class PostgresSessionStore(
                 "SELECT session_order, interaction_id, message FROM cayu_transcript_messages "
                 "WHERE session_id = %s AND session_order > %s AND session_order <= %s "
                 "ORDER BY session_order",
-                (session_id, pointer.source_transcript_cursor, end),
+                (session_id, 0 if history else pointer.source_transcript_cursor, end),
             )
             rows = await cur.fetchall()
             decode = await transcript_content.decoder(cur, session_id, [row[2] for row in rows])
@@ -1402,7 +1404,14 @@ class PostgresSessionStore(
                 for row in rows
             )
             publication = capture_source(
-                session, binding, checkpoint, pointer, completion, records, tool_receipt
+                session,
+                binding,
+                checkpoint,
+                pointer,
+                completion,
+                records,
+                tool_receipt,
+                history=history,
             )
             await cur.execute(
                 "SELECT 1 FROM cayu_session_message_queue "
@@ -1434,11 +1443,12 @@ class PostgresSessionStore(
                 current_transcript_cursor=await transcript_ops.transcript_cursor(cur, session_id),
             )
 
-    async def publish_context_view(self, manifest, *, publication_key):
+    async def publish_context_view(self, manifest, *, publication_key, body=None):
         return await context_view_ops.publish_context_view(
             self._connection,
             manifest,
             publication_key=publication_key,
+            body=body,
             ensure_ready=self._ensure_ready,
             load_session=self._load,
             jsonb=Jsonb,
@@ -1548,7 +1558,10 @@ class PostgresSessionStore(
                 projection_schema=row[8],
                 extension_set_commitment=row[9],
             )
-            require_independent_context_view_material(manifest)
+            require_independent_context_view_material(
+                manifest,
+                body=await external_content_ops.postgres_get(cur, "context_view", manifest.view_id),
+            )
 
     async def read_context_view_lifecycle_events(
         self, view_id: str, *, limit: int = 256, owner_participant=None

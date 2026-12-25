@@ -17,16 +17,18 @@ from typing import Any
 
 from cayu._validation import canonical_bounded_durable_json_bytes
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
+from cayu.storage import _external_content_sql as external_content_ops
 from cayu.storage import _sqlite_records as sqlite_records
 
 
 async def publish_context_view(
-    connection: sqlite3.Connection, manifest, *, publication_key, lock: Lock
+    connection: sqlite3.Connection, manifest, *, publication_key, lock: Lock, body=None
 ):
     from cayu.sessions.context_views import (
         CONTEXT_VIEW_MAX_PUBLICATIONS_PER_OWNER,
         ContextViewManifest,
         validate_context_view_manifest_storage,
+        view_external_content,
     )
 
     if type(manifest) is not ContextViewManifest or type(publication_key) is not str:
@@ -34,6 +36,7 @@ async def publish_context_view(
     if len(publication_key.encode("utf-8")) > 512:
         raise ValueError("publication_key must be at most 512 UTF-8 bytes.")
     publication_key = require_clean_nonblank(publication_key, "publication_key")
+    contents = view_external_content(manifest, body)
     manifest_json = sqlite_records.json_dumps(manifest.model_dump(mode="json"))
     owner = manifest.source_owner
     async with transaction(connection, lock=lock):
@@ -96,6 +99,7 @@ async def publish_context_view(
                 manifest_json,
             ),
         )
+        external_content_ops.sqlite_put(connection, contents)
         return manifest.model_copy(deep=True)
 
 
@@ -179,6 +183,8 @@ async def select_context_view(
         ContextViewSelectionRequest,
         context_view_manifest_bytes,
         json_commitment,
+        new_selection_receipt,
+        require_requested_view_bytes,
         validate_context_view_manifest_storage,
         validate_context_view_receipt_storage,
     )
@@ -384,9 +390,7 @@ async def select_context_view(
         if active >= request.limits.max_pins:
             raise OverflowError("Context-view pin count exceeds the requested limit.")
         require_lifecycle_capacity(connection, selected.view_id, additional_slots=1)
-        selected_bytes = context_view_manifest_bytes(selected)
-        if selected_bytes > request.limits.max_view_bytes:
-            raise OverflowError("Context-view manifest exceeds the requested byte limit.")
+        require_requested_view_bytes(selected, request.limits)
         retained_rows = connection.execute(
             "SELECT * FROM cayu_context_view_selections "
             "WHERE owner_scope = ? AND owner_id = ? AND owner_incarnation = ? "
@@ -419,7 +423,7 @@ async def select_context_view(
             "sha256:"
             + sha256(f"context-pin:{request.selection_key}:{selected.view_id}".encode()).hexdigest()
         )
-        receipt = ContextViewSelectionReceipt(
+        receipt = new_selection_receipt(
             selection_key=request.selection_key,
             view=selected,
             owner=owner,
@@ -487,6 +491,7 @@ async def transition_context_view_ownership(
         ContextViewSelectionReceipt,
         canonical_bounded_durable_json_bytes,
         json_commitment,
+        moved_selection_receipt,
         validate_context_view_receipt_storage,
     )
     from cayu.storage._context_selection_fence import (
@@ -627,14 +632,11 @@ async def transition_context_view_ownership(
                     )
             else:
                 next_participant = request.destination_participant
-        updated = receipt.model_copy(
-            update={
-                "state": next_state,
-                "owner": next_owner,
-                "ownership_revision": receipt.ownership_revision + 1,
-                "owner_participant": next_participant,
-            },
-            deep=True,
+        updated = moved_selection_receipt(
+            receipt,
+            state=next_state,
+            owner=next_owner,
+            owner_participant=next_participant,
         )
         updated_json = sqlite_records.json_dumps(updated.model_dump(mode="json"))
         event = ContextViewLifecycleEvent(
@@ -767,17 +769,19 @@ async def read_context_view(
         ).fetchone()
         if row is None or row["source_session_id"] != source_session_id:
             raise LookupError("Context view is unavailable.")
-        return ContextViewReadback(
-            view=validate_context_view_manifest_storage(
-                ContextViewManifest.model_validate(json.loads(row["manifest_json"])),
-                view_id=row["view_id"],
-                owner_scope=row["source_owner_scope"],
-                owner_id=row["source_owner_id"],
-                owner_incarnation=row["source_owner_incarnation"],
-                source_session_id=row["source_session_id"],
-                source_session_instance_id=row["source_session_instance_id"],
-                transcript_cursor=row["transcript_cursor"],
-                projection_schema=row["projection_schema"],
-                extension_set_commitment=row["extension_set_commitment"],
-            )
+        view = validate_context_view_manifest_storage(
+            ContextViewManifest.model_validate(json.loads(row["manifest_json"])),
+            view_id=row["view_id"],
+            owner_scope=row["source_owner_scope"],
+            owner_id=row["source_owner_id"],
+            owner_incarnation=row["source_owner_incarnation"],
+            source_session_id=row["source_session_id"],
+            source_session_instance_id=row["source_session_instance_id"],
+            transcript_cursor=row["transcript_cursor"],
+            projection_schema=row["projection_schema"],
+            extension_set_commitment=row["extension_set_commitment"],
         )
+        body = None
+        if view.content is not None:
+            body = external_content_ops.sqlite_get(connection, "context_view", view_id)
+    return ContextViewReadback(view=view, body=body)

@@ -16,6 +16,10 @@ EXPORTS: dict[str, tuple[str, str]] = {
         "cayu.sessions.context_views",
         "CONTEXT_VIEW_STORE_VERSION",
     ),
+    "CONTEXT_VIEW_WHOLE_HISTORY": (
+        "cayu.sessions.context_views",
+        "CONTEXT_VIEW_WHOLE_HISTORY",
+    ),
     "ContextViewExtensionRecord": ("cayu.sessions.context_views", "ContextViewExtensionRecord"),
     "ContextViewExtensionRegistration": (
         "cayu.sessions.context_views",
@@ -45,6 +49,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
         "cayu.sessions.context_views",
         "ContextViewSelectionRequest",
     ),
+    "ContextViewTooLarge": ("cayu.sessions.context_views", "ContextViewTooLarge"),
     "ParticipantSessionBinding": (
         "cayu.sessions.context_views",
         "ParticipantSessionBinding",
@@ -773,6 +778,7 @@ PUBLIC_NAMES = [
     "BoundedTranscriptWindow",
     "CONTEXT_VIEW_CONTRACT_VERSION",
     "CONTEXT_VIEW_STORE_VERSION",
+    "CONTEXT_VIEW_WHOLE_HISTORY",
     "CHECKPOINT_SCHEMA_VERSION_KEY",
     "CHILD_SESSION_CONTEXT_PROJECTION_VERSION",
     "CHILD_SESSION_PUBLIC_ALIAS_MAX_CHARS",
@@ -809,6 +815,7 @@ PUBLIC_NAMES = [
     "ContextViewReadback",
     "ContextViewSelectionReceipt",
     "ContextViewSelectionRequest",
+    "ContextViewTooLarge",
     "DEFAULT_CHILD_SESSION_RESULT_MAX_CHARS",
     "DEFAULT_PENDING_ACTION_RESULT_MAX_BYTES",
     "DEFAULT_RECOVERY_CLEANUP_MAX_SUPERVISED_TASKS",

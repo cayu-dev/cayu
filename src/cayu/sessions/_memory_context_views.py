@@ -21,6 +21,7 @@ from cayu.messages import Message, detach_message
 from cayu.sessions import _closure_records as closure_records
 from cayu.sessions import _runtime_publication as publication_contracts
 from cayu.sessions import _runtime_publication_rules as publication_rules
+from cayu.sessions._external_content import MemoryExternalContents
 from cayu.sessions._model_stage import MODEL_COMPLETION_ACTIVE_STAGE_STORAGE_KEY
 from cayu.sessions._runtime_publication import RuntimePublicationReceipt
 from cayu.sessions.messaging import SessionMessageDeliveryMode, SessionQueuedMessage
@@ -82,6 +83,7 @@ class MemoryContextViewState(NamedTuple):
     restore_selection: Callable[[MemoryContextSelectionSnapshot], None]
     context_publication_keys: dict[str, str]
     context_views: dict[str, _ContextViewManifest]
+    external_contents: MemoryExternalContents
     sessions: dict[str, Session]
 
 
@@ -89,7 +91,7 @@ LockedContextViews = Callable[[], AbstractAsyncContextManager[MemoryContextViewS
 
 
 async def capture_completed_turn_snapshot(
-    locked: LockedContextViewSource, session_id: str
+    locked: LockedContextViewSource, session_id: str, *, history: bool = False
 ) -> CompletedTurnSnapshot:
     from cayu.sessions._context_view_source import (
         CompletedTurnSnapshot,
@@ -152,7 +154,7 @@ async def capture_completed_turn_snapshot(
                 message=detach_message(messages[index]),
             )
             for index in range(
-                pointer.source_transcript_cursor,
+                0 if history else pointer.source_transcript_cursor,
                 min(end, len(messages)),
             )
         )
@@ -164,6 +166,7 @@ async def capture_completed_turn_snapshot(
             None if event is None else event.event,
             records,
             tool_receipt,
+            history=history,
         )
         return CompletedTurnSnapshot(
             publication=publication,
@@ -181,10 +184,15 @@ async def capture_completed_turn_snapshot(
 
 
 async def publish_context_view(
-    locked: LockedContextViews, manifest: _ContextViewManifest, *, publication_key: str
+    locked: LockedContextViews,
+    manifest: _ContextViewManifest,
+    *,
+    publication_key: str,
+    body: str | None = None,
 ) -> _ContextViewManifest:
     from cayu.sessions.context_views import (
         CONTEXT_VIEW_MAX_PUBLICATIONS_PER_OWNER,
+        view_external_content,
     )
     from cayu.sessions.context_views import (
         ContextViewManifest as ContextViewManifestType,
@@ -195,6 +203,7 @@ async def publish_context_view(
     if len(publication_key.encode("utf-8")) > 512:
         raise ValueError("publication_key must be at most 512 UTF-8 bytes.")
     publication_key = require_clean_nonblank(publication_key, "publication_key")
+    contents = view_external_content(manifest, body)
     async with locked() as state:
         existing_id = state.context_publication_keys.get(publication_key)
         if existing_id is not None:
@@ -212,6 +221,7 @@ async def publish_context_view(
         )
         if publication_count >= CONTEXT_VIEW_MAX_PUBLICATIONS_PER_OWNER:
             raise OverflowError("Context-view publication quota exceeded for the owner.")
+        state.external_contents.put(contents)
         state.context_views[manifest.view_id] = manifest.model_copy(deep=True)
         state.context_publication_keys[publication_key] = manifest.view_id
         return manifest.model_copy(deep=True)
@@ -245,7 +255,12 @@ async def read_context_view(
         view = state.context_views.get(view_id)
         if view is None or view.source_session_id != source_session_id:
             raise LookupError("Context view is unavailable.")
-        return ContextViewReadbackType(view=view.model_copy(deep=True))
+        return ContextViewReadbackType(
+            view=view.model_copy(deep=True),
+            body=None
+            if view.content is None
+            else state.external_contents.get("context_view", view_id),
+        )
 
 
 @asynccontextmanager
@@ -290,9 +305,8 @@ async def select_context_view(locked: LockedContextViews, request, *, target=Non
         CONTEXT_VIEW_EXPIRY_BATCH_SIZE,
         CONTEXT_VIEW_MAX_SELECTIONS_PER_OWNER,
         context_view_manifest_bytes,
-    )
-    from cayu.sessions.context_views import (
-        ContextViewSelectionReceipt as ContextViewSelectionReceiptType,
+        new_selection_receipt,
+        require_requested_view_bytes,
     )
     from cayu.sessions.context_views import (
         ContextViewSelectionRequest as ContextViewSelectionRequestType,
@@ -429,9 +443,7 @@ async def select_context_view(locked: LockedContextViews, request, *, target=Non
 
         require_selected_participant(target, selected)
         _require_lifecycle_capacity(state, selected.view_id, additional_slots=1)
-        selected_bytes = context_view_manifest_bytes(selected)
-        if selected_bytes > request.limits.max_view_bytes:
-            raise OverflowError("Context-view manifest exceeds the requested byte limit.")
+        require_requested_view_bytes(selected, request.limits)
         retained_views = {
             receipt.view.view_id: receipt.view
             for receipt in state.context_selection_receipts.values()
@@ -447,7 +459,7 @@ async def select_context_view(locked: LockedContextViews, request, *, target=Non
             "sha256:"
             + sha256(f"context-pin:{request.selection_key}:{selected.view_id}".encode()).hexdigest()
         )
-        receipt = ContextViewSelectionReceiptType(
+        receipt = new_selection_receipt(
             selection_key=request.selection_key,
             view=selected,
             owner=request.source_owner,
@@ -608,6 +620,7 @@ async def transition_ownership(locked: LockedContextViews, request, *, target=No
     )
     from cayu.sessions.context_views import (
         json_commitment,
+        moved_selection_receipt,
     )
 
     if type(request) is not ContextViewOwnershipRequestType:
@@ -701,14 +714,11 @@ async def transition_ownership(locked: LockedContextViews, request, *, target=No
                     )
             else:
                 next_participant = request.destination_participant
-        updated = receipt.model_copy(
-            update={
-                "owner": next_owner,
-                "state": next_state,
-                "ownership_revision": receipt.ownership_revision + 1,
-                "owner_participant": next_participant,
-            },
-            deep=True,
+        updated = moved_selection_receipt(
+            receipt,
+            owner=next_owner,
+            state=next_state,
+            owner_participant=next_participant,
         )
         _require_lifecycle_capacity(
             state, updated.view.view_id, additional_slots=int(next_state != "released")
@@ -758,6 +768,7 @@ async def validate_context_view_compaction(
             ownership_clock=state.ownership_clock,
             receipts=state.context_selection_receipts,
             views=state.context_views,
+            contents=state.external_contents,
         )
 
 
@@ -768,6 +779,7 @@ def validate_compaction(
     ownership_clock: Callable[[], datetime],
     receipts: Mapping[str, _ContextViewSelectionReceipt],
     views: Mapping[str, _ContextViewManifest],
+    contents: MemoryExternalContents,
 ) -> None:
     """Validate retained material while the caller holds the publication lock."""
     from cayu.sessions.context_views import require_independent_context_view_material
@@ -783,7 +795,9 @@ def validate_compaction(
             manifest = views.get(receipt.view.view_id)
             if manifest is None or manifest != receipt.view:
                 raise ValueError("Pinned context-view material is unavailable for compaction.")
-            require_independent_context_view_material(manifest)
+            require_independent_context_view_material(
+                manifest, body=contents.get("context_view", manifest.view_id)
+            )
 
 
 async def read_context_view_lifecycle_events(

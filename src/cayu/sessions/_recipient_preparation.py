@@ -27,6 +27,7 @@ from cayu.collaboration.recipient_preparation import (
     preparation_run_request,
     require_secret_free_preparation,
 )
+from cayu.sessions._fork_history import stored_history
 from cayu.sessions._participant_creation_preflight import prepare_participant_creation_material
 from cayu.sessions._recipient_admission import _prepare_recipient_creation_target
 from cayu.sessions.context_views import RecipientSessionCreationRequest, json_commitment
@@ -306,7 +307,9 @@ async def resolve_fork_recipient(app, blueprint, retained, *, context):
             creation.recipient, context=context, action="administration"
         )
     ).participant
-    material = await prepare_participant_creation_material(app, creation.participant_request)
+    material = await prepare_participant_creation_material(
+        app, creation.participant_request, history=stored_history(readback)
+    )
     target, _, _, _ = await _prepare_recipient_creation_target(
         app,
         creation.participant_request,
@@ -364,6 +367,7 @@ async def resolve_resource_recipient(app, proposal, resources, *, context):
     if not isinstance(owner, LocalArtifactResourceOwner):
         raise CollaborationUnavailable("Recipient resource owner is not qualified.")
     materials = [await owner.read_material(reference) for reference in resources]
+    history = ()
     if isinstance(proposal, ForkRecipientCreationPreparation):
         if proposal.resources:
             raise CollaborationUnavailable("Recipient material was already resolved.")
@@ -371,6 +375,15 @@ async def resolve_resource_recipient(app, proposal, resources, *, context):
             proposal.selection.selection_key
         )
         creation = resolved_fork_creation_request(proposal, selected)
+        if selected.view.content is not None:
+            history = stored_history(
+                await app.read_context_view(
+                    selected.view.view_id,
+                    source_session_id=selected.view.source_session_id,
+                    participant=recipient,
+                    context=context,
+                )
+            )
     else:
         creation = base.creation_request
     creation = replace(
@@ -378,7 +391,9 @@ async def resolve_resource_recipient(app, proposal, resources, *, context):
         resource_transfers=tuple(item.transfer for item in materials),
         preparation_receipts=tuple(item.preparation for item in materials),
     )
-    material = await prepare_participant_creation_material(app, creation.participant_request)
+    material = await prepare_participant_creation_material(
+        app, creation.participant_request, history=history
+    )
     target, _, _, _ = await _prepare_recipient_creation_target(
         app,
         creation.participant_request,

@@ -259,6 +259,7 @@ from cayu.sessions.context_views import (
     CONTEXT_VIEW_CONTRACT_VERSION as CONTEXT_VIEW_CONTRACT_VERSION,
 )
 from cayu.sessions.context_views import CONTEXT_VIEW_STORE_VERSION as CONTEXT_VIEW_STORE_VERSION
+from cayu.sessions.context_views import CONTEXT_VIEW_WHOLE_HISTORY as CONTEXT_VIEW_WHOLE_HISTORY
 from cayu.sessions.context_views import (
     ContextViewExtensionProjection as ContextViewExtensionProjection,
 )
@@ -277,6 +278,7 @@ from cayu.sessions.context_views import (
 from cayu.sessions.context_views import ContextViewReadback as ContextViewReadback
 from cayu.sessions.context_views import ContextViewSelectionReceipt as ContextViewSelectionReceipt
 from cayu.sessions.context_views import ContextViewSelectionRequest as ContextViewSelectionRequest
+from cayu.sessions.context_views import ContextViewTooLarge as ContextViewTooLarge
 from cayu.sessions.context_views import ParticipantSessionBinding as ParticipantSessionBinding
 from cayu.sessions.context_views import (
     ParticipantSessionCreationReceipt as ParticipantSessionCreationReceipt,
@@ -631,6 +633,7 @@ __all__ = [
     "CHILD_SESSION_RESULT_REFERENCE_VERSION",
     "CONTEXT_VIEW_CONTRACT_VERSION",
     "CONTEXT_VIEW_STORE_VERSION",
+    "CONTEXT_VIEW_WHOLE_HISTORY",
     "CURRENT_CHECKPOINT_SCHEMA_VERSION",
     "DEFAULT_CHILD_SESSION_RESULT_MAX_CHARS",
     "DEFAULT_PENDING_ACTION_RESULT_MAX_BYTES",
@@ -701,6 +704,7 @@ __all__ = [
     "ContextViewReadback",
     "ContextViewSelectionReceipt",
     "ContextViewSelectionRequest",
+    "ContextViewTooLarge",
     "ContinuationRecoveryExpectation",
     "CreateInvocationCommand",
     "DeferredInteractionInput",

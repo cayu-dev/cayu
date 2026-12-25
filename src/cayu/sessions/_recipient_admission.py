@@ -1,6 +1,8 @@
 """Runtime-owned recipient creation responsibility and exact settlement."""
 
 from hashlib import sha256
+from types import SimpleNamespace
+from uuid import uuid4
 
 from cayu._validation import canonical_durable_json_bytes
 from cayu.collaboration._contracts import (
@@ -137,6 +139,19 @@ async def prepare_request_admission(app, creation, *, context):
     checked = prepare_contract(PreparedRecipientAdmission, evidence, redactor=app._secret_redactor)
     require_secret_free_prepared(checked, app._secret_redactor)
     return checked
+
+
+def require_child_record_fits(build_records, validate_receipt, requested_session_id):
+    """Build the child's records once before anything is admitted.
+
+    A child whose records are over their limit is then refused without a permit to
+    settle. The records name only the child's identity from its session, and every
+    store mints identities of this length.
+    """
+    child = SimpleNamespace(id=requested_session_id or str(uuid4()), instance_id=str(uuid4()))
+    _, receipt = build_records(child)
+    if validate_receipt is not None:
+        validate_receipt(child, receipt)
 
 
 async def admit_recipient_creation(
@@ -333,9 +348,14 @@ class RecipientCreationSettlementReader(PermitSettlementReader):
         )
 
 
-async def settle_recipient_creation(app, target):
+async def settle_recipient_creation(app, target, *, exclude=False):
+    """Settle one decided creation; ``exclude`` first decides one that can't commit."""
     from cayu.sessions.creation_fence import _SESSION_CREATION_AUTHORITY
 
+    if exclude:
+        await app.session_store._exclude_session_creation_target(
+            target, authority=_SESSION_CREATION_AUTHORITY
+        )
     coordinator = app._participant_coordinator
     store, initialized = coordinator._ready()
     reader = RecipientCreationSettlementReader(app.session_store, target)

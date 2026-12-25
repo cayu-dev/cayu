@@ -30,6 +30,7 @@ from cayu.sessions.context_views import (
     ContextViewOwnershipRequest,
     ContextViewPublicationRequest,
     ContextViewSelectionRequest,
+    ContextViewTooLarge,
     ParticipantSessionCreationRequest,
     ParticipantSessionExecutionRequest,
     RecipientSessionCreationRequest,
@@ -450,6 +451,106 @@ async def test_fork_retains_source_attachment_with_exact_transfer(
         await application.create_recipient_session(
             replace(creation, resource_transfers=(), preparation_receipts=()), context=CONTEXT
         )
+    # A view with several receipts either has a record that a fork fits, or its fork is
+    # refused by name before the recipient owes a settlement.
+    outcomes = []
+    for count in (3, 4, 5, 8):
+        several = [owned]
+        for index in range(1, count):
+            extra = command(
+                source_participant.owner,
+                part.attachment["artifact_id"],
+                key=f"extra-{count}-{index}",
+                store=artifacts,
+            )
+            extra_permit = preparation_permit(extra)
+            extra_request = extra_permit.intent.request.model_copy(
+                update={"participant": source_participant}
+            )
+            extra_permit = extra_permit.model_copy(
+                update={"intent": extra_permit.intent.model_copy(update={"request": extra_request})}
+            )
+            several.append(
+                await source_owner.acquire(
+                    extra, preparation=await source_owner.authorize(extra, permit=extra_permit)
+                )
+            )
+        view = await application.publish_completed_context_view(
+            publication.model_copy(
+                update={
+                    "publication_key": f"{publication.publication_key}-{count}",
+                    "view_id": f"{publication.view_id}-{count}",
+                    "resource_receipts": tuple(several),
+                }
+            ),
+            participant=source_participant,
+            context=CONTEXT,
+            resource_owner=source_owner,
+        )
+        pin = await application.select_context_view(
+            ContextViewSelectionRequest(
+                source_owner=source_participant.owner,
+                source_session_id=source_session.id,
+                source_session_instance_id=source_session.instance_id,
+                selector="exact",
+                exact_view_id=view.view_id,
+                projection_schema=view.projection_schema,
+                extension_set_commitment=view.extension_set_commitment,
+                limits=ContextViewLimits(),
+                selection_key=f"several-{count}-{case_id}",
+            ),
+            participant=source_participant,
+            context=CONTEXT,
+        )
+        pin = await application.transition_context_view_ownership(
+            ContextViewOwnershipRequest(
+                selection_key=pin.selection_key,
+                view_id=view.view_id,
+                pin_commitment=pin.pin_commitment,
+                expected_state=pin.state,
+                expected_revision=pin.ownership_revision,
+                operation="adopt",
+                current_owner=source_participant.owner,
+                destination_owner=recipient.owner,
+                operation_key=f"several-adopt-{count}-{case_id}",
+            ),
+            participant=source_participant,
+            destination_participant=recipient,
+            context=CONTEXT,
+        )
+        transfers = [accepted]
+        for index, item in enumerate(several[1:]):
+            transfer = _transfer_command(item, source_participant.owner, recipient.owner)
+            operation = transfer.operation.model_copy(
+                update={"caller_key": f"transfer-{count}-{index}"}
+            )
+            transfers.append(
+                await destination.accept_transfer(
+                    transfer.model_copy(update={"operation": operation}),
+                    source_owner=source_owner,
+                )
+            )
+        several_creation = replace(
+            creation,
+            creation_key=f"{creation.creation_key}-{count}",
+            selected_view=pin,
+            resource_transfers=tuple(transfers),
+            preparation_receipts=tuple(
+                [await destination.read_preparation(item.command) for item in transfers]
+            ),
+        )
+        owed = await application.list_participant_obligations(recipient, context=CONTEXT)
+        try:
+            await application.create_recipient_session(
+                several_creation, context=CONTEXT, resource_owner=destination
+            )
+            outcomes.append((count, view.content is not None, "forked"))
+        except ContextViewTooLarge as refused:
+            outcomes.append((count, view.content is not None, refused.reason))
+        assert await application.list_participant_obligations(recipient, context=CONTEXT) == owed
+    # Three fit the view's own record; more go beside it, and eight fit no record.
+    assert [outcome for *_, outcome in outcomes] == ["forked"] * 3 + ["record_bytes"]
+    assert (outcomes[0][1], outcomes[2][1]) == (False, True)
     calls_before = len(provider.requests)
     child, receipt = await application.create_recipient_session(
         creation, context=CONTEXT, resource_owner=destination

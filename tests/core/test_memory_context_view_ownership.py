@@ -28,6 +28,7 @@ from cayu.sessions._execution_profile_checkpoint import (
     EXECUTION_PROFILE_METADATA_KEY,
     execution_profile_session_metadata,
 )
+from cayu.sessions._external_content import MemoryExternalContents
 from cayu.sessions._model_completion_publication import (
     LAST_MODEL_STEP_PUBLICATION_CHECKPOINT_KEY,
     ModelStepPublicationCheckpoint,
@@ -55,6 +56,7 @@ class _Composition:
         self.now = datetime(2026, 1, 1, tzinfo=UTC)
         self.restore_count = 0
         self.state = views.MemoryContextViewState(
+            external_contents=MemoryExternalContents(),
             context_lifecycle_events={},
             context_ownership_operation_commitments={},
             context_ownership_operation_receipts={},
@@ -88,7 +90,15 @@ class _Composition:
         )
 
     def snapshot(self):
-        return deepcopy(tuple(dict(value) for value in self.state if not callable(value)))
+        return deepcopy(
+            tuple(
+                value.closure_rows("session")
+                if isinstance(value, MemoryExternalContents)
+                else dict(value)
+                for value in self.state
+                if not callable(value)
+            )
+        )
 
 
 class _SourceComposition:
@@ -320,6 +330,7 @@ def test_memory_context_view_selection_ownership_and_retention_compose():
                 "session",
                 manifest.transcript_cursor,
                 ownership_clock=h.clock,
+                contents=MemoryExternalContents(),
                 receipts=h.state.context_selection_receipts,
                 views=h.state.context_views,
             )

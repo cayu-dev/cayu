@@ -3988,6 +3988,7 @@
           "ContextViewReadback",
           "ContextViewSelectionReceipt",
           "ContextViewSelectionRequest",
+          "ContextViewTooLarge",
           "ParticipantSessionBinding",
           "ParticipantSessionCreationReceipt",
           "ParticipantSessionCreationRequest",

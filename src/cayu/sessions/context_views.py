@@ -8,16 +8,18 @@ data, never an executable session or an authority token.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from pydantic import Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
 
 from cayu._validation import (
     MAX_DURABLE_JSON_ENVELOPE_NESTING,
     MAX_DURABLE_JSON_INTEGER,
+    DurableValueError,
     canonical_bounded_durable_json_bytes,
     copy_durable_json_object,
     require_durable_clean_nonblank,
@@ -33,21 +35,126 @@ from cayu.artifacts.resources import (
     ResourceTransferReceipt,
     resource_operation_digest,
 )
-from cayu.collaboration._contracts import ContractValue, Generation, Identifier, OwnerRef
+from cayu.collaboration._contracts import (
+    MAX_ENVELOPE_BYTES,
+    CollaborationContractError,
+    ContractValue,
+    Generation,
+    Identifier,
+    OwnerRef,
+    only_reads_raw_input,
+)
 from cayu.collaboration.participants import ParticipantRef
 from cayu.messages import FilePart, Message, ToolResultPart, _without_structured_output_parts
+from cayu.sessions._external_content import (
+    ExternalContent,
+    ExternalContentRef,
+    ExternalContentUnavailable,
+)
 from cayu.sessions.requests import RunRequest, copy_run_request
 
 CONTEXT_VIEW_CONTRACT_VERSION = 1
 CONTEXT_VIEW_STORE_VERSION = 1
 CONTEXT_VIEW_MAX_JSON_BYTES = 8 * 1024 * 1024
 CONTEXT_VIEW_MAX_MESSAGES = 512
+# A stored body is one bounded text, so its JSON may hold as many values as any
+# durable document. Records keep the smaller node limit of their envelope.
+CONTEXT_VIEW_MAX_CONTENT_NODES = 250_000
+#: The last completed model step: its assistant message and tool results.
+CONTEXT_VIEW_WHOLE_TURN = "whole-turn.v1"
+#: Everything the source would send its model at the cut, without its instructions.
+CONTEXT_VIEW_WHOLE_HISTORY = "whole-history.v1"
 # Store-enforced ceilings. Request limits may be narrower, but no caller can
 # grow one owner's durable publication/retention namespace without bound.
 CONTEXT_VIEW_MAX_PUBLICATIONS_PER_OWNER = 4096
 CONTEXT_VIEW_MAX_SELECTIONS_PER_OWNER = 4096
 CONTEXT_VIEW_MAX_LIFECYCLE_EVENTS_PER_VIEW = 4096
 CONTEXT_VIEW_EXPIRY_BATCH_SIZE = 256
+# What a fork's own record needs beside the view it embeds: identities, digests
+# and commitments. Its execution profile is counted separately.
+_FORK_RECORD_RESERVE_BYTES = 8 * 1024
+# The most a whole history takes of a fork's 64 KiB record, whatever its source is.
+_WHOLE_HISTORY_RECORD_BYTES = 12 * 1024
+# Leaves 1,024 of the 8,192 values of a fork's request for the rest of it.
+_RECORD_MAX_MESSAGE_NODES = 7168
+
+
+_Record = TypeVar("_Record", bound=ContractValue)
+
+
+class ContextViewTooLarge(ValueError, OverflowError):
+    """A view or a fork of it does not fit. Nothing was shortened.
+
+    A refused publication stores no view, and a refused fork creates no session and
+    leaves its participant nothing to settle. The view it was selected from stays
+    selected. ``reason`` names the limit. ``size`` is what was needed, or the least
+    it can be when measuring stopped at the limit.
+    """
+
+    def __init__(
+        self,
+        reason: Literal[
+            "view_bytes",
+            "view_nodes",
+            "fork_input_bytes",
+            "fork_input_nodes",
+            "requested_view_bytes",
+            "record_bytes",
+        ],
+        *,
+        size: int,
+        limit: int,
+    ) -> None:
+        subject, unit = {
+            "view_bytes": ("The history of this context view", "byte"),
+            "view_nodes": ("The history of this context view", "JSON value"),
+            "fork_input_bytes": ("The fork's first input, its history included,", "byte"),
+            "fork_input_nodes": ("The fork's first input, its history included,", "JSON value"),
+            "requested_view_bytes": ("This context view", "byte"),
+            "record_bytes": ("The record that carries this context view", "byte"),
+        }[reason]
+        super().__init__(
+            f"{subject} needs at least {size} {unit}s, over the {unit} limit of {limit} ({reason})."
+        )
+        self.reason = reason
+        self.size = size
+        self.limit = limit
+
+
+def _admit_large_fields(cls: type[ContractValue], value: object) -> Any:
+    """Admit one flat contract whose own validators bound each of its long texts."""
+    if type(value) is cls:
+        value = dict(value.__dict__)
+    if (
+        type(value) is not dict
+        or not value.keys() <= cls.model_fields.keys()
+        or any(type(child) in (dict, list, tuple) for child in value.values())
+    ):
+        raise CollaborationContractError("Invalid context-view material.")
+    return value
+
+
+def _projection_source_commitment(material: dict[str, Any]) -> str:
+    if material.get("content") is not None:
+        # The body's digest already binds both texts, so a manifest can recheck
+        # its extensions without loading them.
+        material = {
+            key: value
+            for key, value in material.items()
+            if key not in {"messages_json", "historical_ancestry_json"}
+        }
+    return (
+        "sha256:"
+        + sha256(
+            canonical_bounded_durable_json_bytes(
+                material,
+                "context projection source",
+                max_bytes=CONTEXT_VIEW_MAX_JSON_BYTES,
+                max_nodes=8192,
+                max_nesting=64,
+            )
+        ).hexdigest()
+    )
 
 
 class ContextViewProjectionSource(ContractValue):
@@ -64,35 +171,27 @@ class ContextViewProjectionSource(ContractValue):
     messages_json: StrictStr
     compaction_json: StrictStr
     historical_ancestry_json: StrictStr
+    content: ExternalContentRef | None = Field(default=None, exclude_if=lambda value: value is None)
 
-    @field_validator(
-        "participant_json", "messages_json", "compaction_json", "historical_ancestry_json"
-    )
+    @model_validator(mode="before")
+    @classmethod
+    @only_reads_raw_input
+    def bounded_input(cls, value: object) -> Any:
+        return _admit_large_fields(cls, value)
+
+    @field_validator("messages_json")
+    @classmethod
+    def validate_source_messages(cls, value: str) -> str:
+        return _canonical_messages_text(value, "messages_json", max_messages=None)
+
+    @field_validator("participant_json", "compaction_json", "historical_ancestry_json")
     @classmethod
     def validate_source_json(cls, value: str, info) -> str:
-        return _canonical_json_text(
-            value,
-            info.field_name,
-            max_bytes=CONTEXT_VIEW_MAX_JSON_BYTES,
-            max_nesting=MAX_DURABLE_JSON_ENVELOPE_NESTING
-            if info.field_name == "messages_json"
-            else 64,
-        )
+        return _canonical_json_text(value, info.field_name, max_bytes=CONTEXT_VIEW_MAX_JSON_BYTES)
 
     @property
     def commitment(self) -> str:
-        return (
-            "sha256:"
-            + sha256(
-                canonical_bounded_durable_json_bytes(
-                    self.model_dump(mode="json"),
-                    "context projection source",
-                    max_bytes=CONTEXT_VIEW_MAX_JSON_BYTES,
-                    max_nodes=8192,
-                    max_nesting=64,
-                )
-            ).hexdigest()
-        )
+        return _projection_source_commitment(self.model_dump(mode="json"))
 
 
 class ContextViewExtensionProjection(ContractValue):
@@ -160,18 +259,19 @@ class ParticipantSessionCreationRequest:
         material = self.request.model_dump(mode="json")
         if self.metadata_json is not None:
             material = {"request": material, "metadata": json.loads(self.metadata_json)}
-        return (
-            "sha256:"
-            + sha256(
-                canonical_bounded_durable_json_bytes(
-                    material,
-                    "participant_session_request",
-                    max_bytes=8 * 1024 * 1024,
-                    max_nodes=8192,
-                    max_nesting=64,
-                )
-            ).hexdigest()
-        )
+        with named_size_limits("fork_input") if self.is_fork else nullcontext():
+            encoded = canonical_bounded_durable_json_bytes(
+                material,
+                "participant_session_request",
+                max_bytes=8 * 1024 * 1024,
+                max_nodes=8192,
+                max_nesting=64,
+            )
+        return "sha256:" + sha256(encoded).hexdigest()
+
+    @property
+    def is_fork(self) -> bool:
+        return _names_fork(self.metadata_json)
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +318,12 @@ class RecipientSessionCreationRequest:
             object.__setattr__(self, "selected_view", selected_view)
             if self.selected_view.state not in {"adopted", "transferred"}:
                 raise ValueError("Fork creation requires an adopted or transferred view.")
+            if self.selected_view.view.content is None:
+                # The child's record embeds this receipt as escaped text. Name the
+                # limit here rather than fail while the child is being created.
+                size = _embedded_bytes(self.selected_view.model_dump(mode="json"))
+                if size > MAX_ENVELOPE_BYTES:
+                    raise ContextViewTooLarge("record_bytes", size=size, limit=MAX_ENVELOPE_BYTES)
         transfers = tuple(self.resource_transfers)
         if any(type(item) is not ResourceTransferReceipt for item in transfers):
             raise TypeError("Recipient resource transfers require typed receipts.")
@@ -243,11 +349,14 @@ class RecipientSessionCreationRequest:
 
     @property
     def metadata_json(self) -> str:
+        original = ParticipantSessionCreationRequest(
+            request=self.request, creation_key=self.creation_key
+        )
+        with named_size_limits("fork_input") if self.mode == "fork" else nullcontext():
+            original_commitment = original.request_commitment
         material = {
             "mode": self.mode,
-            "original_request_commitment": ParticipantSessionCreationRequest(
-                request=self.request, creation_key=self.creation_key
-            ).request_commitment,
+            "original_request_commitment": original_commitment,
             "recipient": self.recipient.model_dump(mode="json"),
             "selected_view": None
             if self.selected_view is None
@@ -269,18 +378,14 @@ class RecipientSessionCreationRequest:
 
     @property
     def participant_request(self) -> ParticipantSessionCreationRequest:
+        """The child's committed request, and the one its execution repeats.
+
+        A view stored beside its record is bound here by the digest in
+        ``metadata_json``. Its messages are in the child's transcript, not here.
+        """
         request = self.request
-        if self.mode == "fork":
-            assert self.selected_view is not None
-            try:
-                messages = [
-                    projected
-                    for item in json.loads(self.selected_view.view.messages_json)
-                    if (projected := _without_structured_output_parts(Message.model_validate(item)))
-                    is not None
-                ]
-            except (TypeError, ValueError, json.JSONDecodeError) as exc:
-                raise ValueError("Selected context-view messages are unavailable.") from exc
+        if self.selected_view is not None and self.selected_view.view.messages_json is not None:
+            messages = forked_messages(self.selected_view.view.messages_json)
             # The exact selected-view receipt retains the validation evidence.
             # A fork imports conversation history, not a new claim that its own
             # runtime validated the answer. Project only retained history; raw
@@ -304,28 +409,62 @@ class RecipientSessionCreationRequest:
     @property
     def input_attachments(self) -> tuple[FileAttachment, ...]:
         """Keep full resolution identity until retained-material validation."""
-        messages = self.participant_request.request.messages
-        references: dict[str, FileAttachment] = {}
-        for message in messages:
-            for part in message.content:
-                if type(part) is FilePart:
-                    payloads = (part.attachment,)
-                elif type(part) is ToolResultPart:
-                    payloads = tuple(part.artifacts)
-                else:
-                    continue
-                for payload in payloads:
-                    attachment = file_attachment_from_payload(payload)
-                    if attachment is not None:
-                        previous = references.get(attachment.artifact_id)
-                        if previous is not None and not same_file_attachment_reference(
-                            previous, attachment
-                        ):
-                            raise ValueError("Recipient attachment references conflict.")
-                        references[attachment.artifact_id] = attachment
-                    elif type(part) is FilePart:
-                        raise ValueError("Recipient file attachment is unsupported.")
-        return tuple(references.values())
+        return recipient_input_attachments(self.participant_request.request.messages)
+
+
+def recipient_input_attachments(messages: Sequence[Message]) -> tuple[FileAttachment, ...]:
+    """Every file a child's complete input names, history included."""
+    references: dict[str, FileAttachment] = {}
+    for message in messages:
+        for part in message.content:
+            if type(part) is FilePart:
+                payloads = (part.attachment,)
+            elif type(part) is ToolResultPart:
+                payloads = tuple(part.artifacts)
+            else:
+                continue
+            for payload in payloads:
+                attachment = file_attachment_from_payload(payload)
+                if attachment is not None:
+                    previous = references.get(attachment.artifact_id)
+                    if previous is not None and not same_file_attachment_reference(
+                        previous, attachment
+                    ):
+                        raise ValueError("Recipient attachment references conflict.")
+                    references[attachment.artifact_id] = attachment
+                elif type(part) is FilePart:
+                    raise ValueError("Recipient file attachment is unsupported.")
+    return tuple(references.values())
+
+
+def forked_messages(messages_json: str) -> list[Message]:
+    """The messages a child imports from one retained history, in order."""
+    try:
+        return [
+            projected
+            for item in json.loads(messages_json)
+            if (projected := _without_structured_output_parts(Message.model_validate(item)))
+            is not None
+        ]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Selected context-view messages are unavailable.") from exc
+
+
+def source_view_commitment(view: object) -> str:
+    """Digest of the selected manifest that a child's receipt names."""
+    material = view.model_dump(mode="json") if isinstance(view, ContextViewManifest) else view
+    return (
+        "sha256:"
+        + sha256(
+            canonical_bounded_durable_json_bytes(
+                material,
+                "selected context-view manifest",
+                max_bytes=CONTEXT_VIEW_MAX_JSON_BYTES,
+                max_nodes=8192,
+                max_nesting=64,
+            )
+        ).hexdigest()
+    )
 
 
 class RecipientSessionCreationReceipt(ContractValue):
@@ -391,9 +530,7 @@ class RecipientSessionCreationReceipt(ContractValue):
         return self
 
 
-def _canonical_json_text(
-    value: object, field_name: str, *, max_bytes: int, max_nesting: int = 64
-) -> str:
+def _canonical_json_text(value: object, field_name: str, *, max_bytes: int) -> str:
     if type(value) is str:
         text = value
         try:
@@ -407,7 +544,7 @@ def _canonical_json_text(
             field_name,
             max_bytes=max_bytes,
             max_nodes=8192,
-            max_nesting=max_nesting,
+            max_nesting=64,
         ).decode("utf-8")
         return text
     canonical = canonical_bounded_durable_json_bytes(
@@ -415,18 +552,138 @@ def _canonical_json_text(
         field_name,
         max_bytes=max_bytes,
         max_nodes=8192,
-        max_nesting=max_nesting,
+        max_nesting=64,
     ).decode("utf-8")
     if text != canonical:
         raise ValueError(f"{field_name} must be canonical JSON.")
-    if max_nesting > 64:
-        # Headroom belongs only to typed message envelopes, never arbitrary
-        # extension JSON. Each message still validates its individual leaves.
-        if type(parsed) is not list or len(parsed) > CONTEXT_VIEW_MAX_MESSAGES:
-            raise ValueError("A context view must contain a bounded message list.")
-        for item in parsed:
-            Message.model_validate(item)
     return text
+
+
+@contextmanager
+def named_size_limits(what: Literal["view", "fork_input"]) -> Iterator[None]:
+    """Turn an encoder's own size error into the refusal that names the limit."""
+    try:
+        yield
+    except DurableValueError as exc:
+        if exc.limit is None or exc.dimension not in {"bytes", "nodes"}:
+            raise
+        size = exc.observed_lower_bound or exc.limit + 1
+        if exc.dimension == "bytes":
+            reason = "view_bytes" if what == "view" else "fork_input_bytes"
+        else:
+            reason = "view_nodes" if what == "view" else "fork_input_nodes"
+        raise ContextViewTooLarge(reason, size=size, limit=exc.limit) from None
+
+
+def canonical_view_text(
+    value: object, field_name: str, *, what: Literal["view", "fork_input"] = "view"
+) -> str:
+    """Encode retained history, naming the limit and the size when it doesn't fit."""
+    with named_size_limits(what):
+        return canonical_bounded_durable_json_bytes(
+            value,
+            field_name,
+            max_bytes=CONTEXT_VIEW_MAX_JSON_BYTES,
+            max_nodes=CONTEXT_VIEW_MAX_CONTENT_NODES,
+            max_nesting=MAX_DURABLE_JSON_ENVELOPE_NESTING,
+        ).decode("utf-8")
+
+
+def _canonical_messages_text(value: str, field_name: str, *, max_messages: int | None) -> str:
+    """Require canonical typed messages.
+
+    The extra nesting headroom belongs only to typed message envelopes, never to
+    arbitrary extension JSON. Each message still validates its individual leaves.
+    """
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must contain canonical JSON.") from exc
+    if type(parsed) is not list or (max_messages is not None and len(parsed) > max_messages):
+        raise ValueError("A context view must contain a bounded message list.")
+    if canonical_view_text(parsed, field_name) != value:
+        raise ValueError(f"{field_name} must be canonical JSON.")
+    for item in parsed:
+        Message.model_validate(item)
+    return value
+
+
+def _embedded_bytes(value: object) -> int:
+    """Bytes of ``value`` as canonical JSON text inside another record's string."""
+    text = canonical_bounded_durable_json_bytes(
+        value,
+        "context view record",
+        max_bytes=CONTEXT_VIEW_MAX_JSON_BYTES,
+        max_nodes=8192,
+        max_nesting=64,
+    ).decode("utf-8")
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8"))
+
+
+def view_fits_record(material: dict[str, Any]) -> bool:
+    """Whether a view stays in its record rather than beside it.
+
+    A fork's record embeds the whole manifest as escaped text. A whole history
+    leaves most of that record free, so that an agent with long instructions can
+    be forked from it. A last-step view keeps the released format while a fork by
+    an agent of about its source's size still fits.
+    """
+    messages = json.loads(material["messages_json"])
+    try:
+        # A text over the envelope can't fit, and escaping it below could pass even
+        # the encoder's limit. A fork's request repeats these values beside its own.
+        canonical_bounded_durable_json_bytes(
+            messages,
+            "context view messages",
+            max_bytes=MAX_ENVELOPE_BYTES,
+            max_nodes=_RECORD_MAX_MESSAGE_NODES,
+            max_nesting=MAX_DURABLE_JSON_ENVELOPE_NESTING,
+        )
+    except DurableValueError:
+        return False
+    if len(messages) > CONTEXT_VIEW_MAX_MESSAGES:
+        return False
+    size = _embedded_bytes(material)
+    if material["projection_schema"] == CONTEXT_VIEW_WHOLE_HISTORY:
+        return size <= _WHOLE_HISTORY_RECORD_BYTES
+    return (
+        size
+        + _embedded_bytes(material["historical_ancestry_json"])
+        # A child also records each resource's transfer and its preparation. The two
+        # take under three times the size of the reference they repeat.
+        + 3 * _embedded_bytes(material["resource_references_json"])
+        + _FORK_RECORD_RESERVE_BYTES
+        <= MAX_ENVELOPE_BYTES
+    )
+
+
+def view_body(messages_json: str, historical_ancestry_json: str) -> str:
+    """One canonical body for the texts a large view keeps beside its record."""
+    body = (
+        '{"historical_ancestry":' + historical_ancestry_json + ',"messages":' + messages_json + "}"
+    )
+    size = len(body.encode("utf-8"))
+    if size > CONTEXT_VIEW_MAX_JSON_BYTES:
+        raise ContextViewTooLarge("view_bytes", size=size, limit=CONTEXT_VIEW_MAX_JSON_BYTES)
+    return body
+
+
+def view_external_content(
+    manifest: ContextViewManifest, body: str | None
+) -> tuple[ExternalContent, ...]:
+    """The body to commit with a manifest; exactly the one the manifest names."""
+    if manifest.content is None:
+        if body is not None:
+            raise ValueError("A context view kept in its record has no separate body.")
+        return ()
+    return (
+        ExternalContent(
+            owner_kind="context_view",
+            owner_key=manifest.view_id,
+            session_id=manifest.source_session_id,
+            body=manifest.content.require(body),
+        ),
+    )
 
 
 def json_commitment(value: str, field_name: str = "context view material") -> str:
@@ -786,6 +1043,77 @@ class ParticipantSessionCreationReceipt(ContractValue):
         return self
 
 
+def _names_fork(metadata_json: str | None) -> bool:
+    return metadata_json is not None and json.loads(metadata_json).get("mode") == "fork"
+
+
+def _stored(value: Any) -> Any:
+    if isinstance(value, ContractValue):
+        return value.model_dump(mode="json")
+    return [_stored(item) for item in value] if type(value) is tuple else value
+
+
+def _new_record(cls: type[_Record], material: dict[str, Any], *, carries_view: bool) -> _Record:
+    """Build one record in the form it is stored in, naming the limit it exceeds.
+
+    A contract admits its input before its defaults are added. A record built from
+    partial input could then be stored and be too large to be read again.
+    """
+    stored = {
+        name: _stored(material.get(name, field.default))
+        for name, field in cls.model_fields.items()
+        if name in material or not field.is_required()
+    }
+    for name, field in cls.model_fields.items():
+        if field.exclude_if is not None and field.exclude_if(stored.get(name)):
+            stored.pop(name, None)
+    try:
+        return cls.model_validate(stored)
+    except ValueError:
+        if carries_view:
+            _require_record_size(stored)
+        raise
+
+
+def new_session_binding(
+    recipient_metadata_json: str | None, **material: Any
+) -> ParticipantSessionBinding:
+    """Bind a new child to its participant, naming the limit when a fork doesn't fit."""
+    return _new_record(
+        ParticipantSessionBinding, material, carries_view=_names_fork(recipient_metadata_json)
+    )
+
+
+def new_creation_receipt(**material: Any) -> ParticipantSessionCreationReceipt:
+    """Build a new child's receipt, naming the limit when its record can't hold it."""
+    return _new_record(
+        ParticipantSessionCreationReceipt,
+        material,
+        carries_view=_names_fork(material.get("recipient_metadata_json")),
+    )
+
+
+def new_recipient_receipt(**material: Any) -> RecipientSessionCreationReceipt:
+    """Build the receipt around a child's own, which must fit the same limit."""
+    return _new_record(
+        RecipientSessionCreationReceipt, material, carries_view=material["mode"] == "fork"
+    )
+
+
+def _require_record_size(stored: dict[str, Any]) -> None:
+    size = len(
+        canonical_bounded_durable_json_bytes(
+            stored,
+            "context view record",
+            max_bytes=CONTEXT_VIEW_MAX_JSON_BYTES,
+            max_nodes=8192,
+            max_nesting=64,
+        )
+    )
+    if size > MAX_ENVELOPE_BYTES:
+        raise ContextViewTooLarge("record_bytes", size=size, limit=MAX_ENVELOPE_BYTES) from None
+
+
 @dataclass(frozen=True, slots=True)
 class ParticipantSessionExecutionRequest:
     """Authenticated, exact activation intent for one inert participant session."""
@@ -839,7 +1167,12 @@ class ParticipantSessionExecutionRequest:
 
 
 class ContextViewPublicationRequest(ContractValue):
-    """Authenticated request to publish one completed session boundary."""
+    """Authenticated request to publish one completed session boundary.
+
+    ``projection_schema`` says what the view keeps. Use ``whole-history.v1``
+    (``CONTEXT_VIEW_WHOLE_HISTORY``) for a fork that should know what its source
+    knows. ``whole-turn.v1`` keeps the last model step only.
+    """
 
     source_session_id: Identifier
     source_session_instance_id: Identifier
@@ -874,19 +1207,21 @@ class ContextViewManifest(ContractValue):
     transcript_cursor: StrictInt = Field(ge=0, le=MAX_DURABLE_JSON_INTEGER)
     projection_schema: Identifier
     extension_set_commitment: StrictStr
-    messages_json: StrictStr
+    messages_json: StrictStr | None
     application_context_json: StrictStr | None = None
     extensions: tuple[ContextViewExtensionRecord, ...] = ()
-    historical_ancestry_json: StrictStr
+    historical_ancestry_json: StrictStr | None
     causal_budget_ancestry_json: StrictStr
     resource_references_json: StrictStr | None = None
     compaction_json: StrictStr | None = None
     messages_commitment: StrictStr
     application_context_commitment: StrictStr
     manifest_commitment: StrictStr
+    # Set when the messages and ancestry are stored beside this record; both
+    # fields are then None. Absent from every view that fits its record.
+    content: ExternalContentRef | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator(
-        "messages_json",
         "historical_ancestry_json",
         "causal_budget_ancestry_json",
         "resource_references_json",
@@ -897,56 +1232,57 @@ class ContextViewManifest(ContractValue):
     def validate_json_fields(cls, value: str | None, info) -> str | None:
         if value is None:
             return None
-        return _canonical_json_text(
-            value,
-            info.field_name,
-            max_bytes=CONTEXT_VIEW_MAX_JSON_BYTES,
-            max_nesting=MAX_DURABLE_JSON_ENVELOPE_NESTING
-            if info.field_name == "messages_json"
-            else 64,
-        )
+        return _canonical_json_text(value, info.field_name, max_bytes=CONTEXT_VIEW_MAX_JSON_BYTES)
 
     @field_validator("messages_json")
     @classmethod
-    def validate_messages(cls, value: str) -> str:
-        parsed = json.loads(value)
-        if type(parsed) is not list or len(parsed) > CONTEXT_VIEW_MAX_MESSAGES:
-            raise ValueError("A context view must contain a bounded message list.")
-        return value
+    def validate_messages(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _canonical_messages_text(
+            value, "messages_json", max_messages=CONTEXT_VIEW_MAX_MESSAGES
+        )
 
     @model_validator(mode="after")
     def validate_commitments(self) -> ContextViewManifest:
+        if {self.messages_json is None, self.historical_ancestry_json is None} != {
+            self.content is not None
+        }:
+            raise ValueError("A context view keeps its history in its record or beside it.")
         if self.extensions:
             if self.compaction_json is None:
                 raise ValueError("Extensions require a retained compaction boundary.")
             compaction = json.loads(self.compaction_json)
-            source = ContextViewProjectionSource(
-                source_session_id=self.source_session_id,
-                source_session_instance_id=self.source_session_instance_id,
-                participant_json=canonical_bounded_durable_json_bytes(
+            source: dict[str, Any] = {
+                "source_session_id": self.source_session_id,
+                "source_session_instance_id": self.source_session_instance_id,
+                "participant_json": canonical_bounded_durable_json_bytes(
                     self.participant.model_dump(mode="json"),
                     "participant",
                     max_bytes=8192,
                     max_nodes=64,
                 ).decode("utf-8"),
-                interaction_id=self.interaction_id,
-                boundary_id=self.boundary_id,
-                completion_event_id=self.completion_event_id,
-                source_transcript_cursor=compaction["input_frontier"],
-                transcript_cursor=self.transcript_cursor,
-                messages_json=self.messages_json,
-                compaction_json=self.compaction_json,
-                historical_ancestry_json=self.historical_ancestry_json,
-            )
-            if any(
-                extension.source_commitment != source.commitment for extension in self.extensions
-            ):
+                "interaction_id": self.interaction_id,
+                "boundary_id": self.boundary_id,
+                "completion_event_id": self.completion_event_id,
+                "source_transcript_cursor": compaction["input_frontier"],
+                "transcript_cursor": self.transcript_cursor,
+                "messages_json": self.messages_json,
+                "compaction_json": self.compaction_json,
+                "historical_ancestry_json": self.historical_ancestry_json,
+            }
+            if self.content is not None:
+                source["content"] = self.content.model_dump(mode="json")
+            commitment = _projection_source_commitment(source)
+            if any(extension.source_commitment != commitment for extension in self.extensions):
                 raise ValueError("Context extensions conflict with the manifest boundary.")
         if self.application_context_commitment != json_commitment(
             self.application_context_json or "null", "application context"
         ):
             raise ValueError("Application-context commitment does not match its material.")
-        if self.messages_commitment != json_commitment(self.messages_json, "messages"):
+        if self.messages_json is not None and self.messages_commitment != json_commitment(
+            self.messages_json, "messages"
+        ):
             raise ValueError("Message commitment does not match retained material.")
         extension_material = [extension.model_dump(mode="json") for extension in self.extensions]
         canonical_bounded_durable_json_bytes(
@@ -980,24 +1316,37 @@ class ContextViewManifest(ContractValue):
 def require_independent_context_view_material(
     manifest: ContextViewManifest,
     *,
+    body: str | None = None,
     qualified_resources: tuple[ResourceAcquisitionReceipt, ...] | None = None,
 ) -> None:
     """Prove this retained value needs no mutable source material for readback.
 
     Called under the source mutation owner, not merely by public preflight.
-    Unsupported transforms and resource references remain fenced.
+    Unsupported transforms and resource references remain fenced. ``body`` is the
+    stored text of a view kept beside its record; without it that view is refused.
     """
 
     manifest = ContextViewManifest.model_validate(manifest.model_dump(mode="json", warnings=False))
     compaction = json.loads(manifest.compaction_json or "null")
-    messages = json.loads(manifest.messages_json)
+    try:
+        if manifest.content is not None and qualified_resources is None:
+            # Publication checked this body's messages and resources, and the digest
+            # proves it is that body. Don't parse megabytes under the source's lock.
+            manifest.content.require(body)
+            messages = None
+        else:
+            messages = json.loads(ContextViewReadback(view=manifest, body=body).messages_json)
+    except (ExternalContentUnavailable, ValueError):
+        raise ValueError("Pinned context-view material is unavailable for compaction.") from None
 
     references = json.loads(manifest.resource_references_json or "[]")
     if type(references) is not list:
         raise ValueError("Pinned context-view resource references are invalid.")
     try:
         receipts = tuple(ResourceAcquisitionReceipt.model_validate(item) for item in references)
-        required = context_view_artifact_ids([Message.model_validate(item) for item in messages])
+        required = context_view_artifact_ids(
+            [Message.model_validate(item) for item in messages or ()]
+        )
     except (TypeError, ValueError):
         raise ValueError("Pinned context-view material is invalid.") from None
     if not set(required) <= {item for receipt in receipts for item in receipt.material_ids}:
@@ -1006,22 +1355,53 @@ def require_independent_context_view_material(
         receipt not in qualified_resources for receipt in receipts
     ):
         raise ValueError("Pinned context-view material resource references are not qualified.")
-    if (
-        manifest.projection_schema != "whole-turn.v1"
-        or type(compaction) is not dict
-        or set(compaction)
-        != {"state", "input_frontier", "retained_output_frontier", "retained_suffix_frontier"}
-        or compaction["state"] != "uncompacted"
-        or any(
-            type(compaction[name]) is not int
-            for name in ("input_frontier", "retained_output_frontier", "retained_suffix_frontier")
-        )
-        or not 0 <= compaction["input_frontier"] <= manifest.transcript_cursor
-        or compaction["retained_output_frontier"] != manifest.transcript_cursor
-        or compaction["retained_suffix_frontier"] != manifest.transcript_cursor
-        or len(messages) != manifest.transcript_cursor - compaction["input_frontier"]
+    count = None if messages is None else len(messages)
+    if not _describes_whole_turn(manifest, compaction, count) and not (
+        _describes_whole_history(manifest, compaction, count)
     ):
         raise ValueError("Pinned context-view material is unavailable for compaction.")
+
+
+_FRONTIERS = ("input_frontier", "retained_output_frontier", "retained_suffix_frontier")
+_HISTORY_COUNTS = ("message_count", "omitted_system_messages", "withheld_peer_parts")
+
+
+def _counts(compaction: Any, names: tuple[str, ...]) -> bool:
+    return (
+        type(compaction) is dict
+        and set(compaction) == {"state", *names}
+        and all(type(compaction[name]) is int and compaction[name] >= 0 for name in names)
+    )
+
+
+def _describes_whole_turn(
+    manifest: ContextViewManifest, compaction: Any, messages: int | None
+) -> bool:
+    return (
+        manifest.projection_schema == CONTEXT_VIEW_WHOLE_TURN
+        and _counts(compaction, _FRONTIERS)
+        and compaction["state"] == "uncompacted"
+        and compaction["input_frontier"] <= manifest.transcript_cursor
+        and compaction["retained_output_frontier"] == manifest.transcript_cursor
+        and compaction["retained_suffix_frontier"] == manifest.transcript_cursor
+        and messages in {None, manifest.transcript_cursor - compaction["input_frontier"]}
+    )
+
+
+def _describes_whole_history(
+    manifest: ContextViewManifest, compaction: Any, messages: int | None
+) -> bool:
+    """A history starts at row 0; a summary may stand for the rows before its suffix."""
+    return (
+        manifest.projection_schema == CONTEXT_VIEW_WHOLE_HISTORY
+        and _counts(compaction, (*_FRONTIERS, *_HISTORY_COUNTS))
+        and compaction["state"] in {"uncompacted", "compacted"}
+        and compaction["input_frontier"] == 0
+        and compaction["retained_output_frontier"] == manifest.transcript_cursor
+        and compaction["retained_suffix_frontier"] <= manifest.transcript_cursor
+        and (compaction["retained_suffix_frontier"] == 0) == (compaction["state"] == "uncompacted")
+        and messages in {None, compaction["message_count"]}
+    )
 
 
 def context_view_artifact_ids(messages: list[Message]) -> tuple[str, ...]:
@@ -1109,7 +1489,7 @@ class ContextViewSelectionRequest(ContractValue):
 
 
 def context_view_manifest_bytes(manifest: ContextViewManifest) -> int:
-    """Return the canonical bounded size used by every retention admission."""
+    """Return the size every retention admission counts, a separate body included."""
 
     if type(manifest) is not ContextViewManifest:
         raise TypeError("Context-view size requires a typed manifest.")
@@ -1121,7 +1501,13 @@ def context_view_manifest_bytes(manifest: ContextViewManifest) -> int:
             max_nodes=8192,
             max_nesting=64,
         )
-    )
+    ) + (0 if manifest.content is None else manifest.content.byte_length)
+
+
+def require_requested_view_bytes(manifest: ContextViewManifest, limits: ContextViewLimits) -> None:
+    size = context_view_manifest_bytes(manifest)
+    if size > limits.max_view_bytes:
+        raise ContextViewTooLarge("requested_view_bytes", size=size, limit=limits.max_view_bytes)
 
 
 class ContextViewSelectionReceipt(ContractValue):
@@ -1134,6 +1520,28 @@ class ContextViewSelectionReceipt(ContractValue):
     ownership_revision: StrictInt = Field(default=1, ge=1, le=MAX_DURABLE_JSON_INTEGER)
     owner_participant: ParticipantRef | None = None
     schema_version: Literal[1] = 1
+
+
+def new_selection_receipt(**material: Any) -> ContextViewSelectionReceipt:
+    """Build a new pin's receipt, naming the limit when the view leaves it no room."""
+    return _new_record(ContextViewSelectionReceipt, material, carries_view=True)
+
+
+def moved_selection_receipt(
+    receipt: ContextViewSelectionReceipt, **changes: Any
+) -> ContextViewSelectionReceipt:
+    """The receipt of a pin's next owner or state.
+
+    An owner whose identity leaves too little room is refused while the pin is still
+    the previous owner's, so whoever holds a pin can always release it.
+    """
+    revision = receipt.ownership_revision + 1
+    moved = receipt.model_copy(update={**changes, "ownership_revision": revision}, deep=True)
+    if moved.state != "released":
+        released = {"state": "released", "ownership_revision": revision + 1}
+        for later in (moved, moved.model_copy(update=released)):
+            _require_record_size(later.model_dump(mode="json"))
+    return moved
 
 
 class ContextViewOwnershipRequest(ContractValue):
@@ -1202,14 +1610,49 @@ class ContextViewLifecycleEvent(ContractValue):
 
 
 class ContextViewReadback(ContractValue):
-    """Bounded historical readback; never an executable session object."""
+    """Bounded historical readback; never an executable session object.
+
+    Read the history through ``messages_json`` and ``historical_ancestry_json``
+    here, not on ``view``: a large view keeps them in ``body``, beside its record.
+    """
 
     view: ContextViewManifest
     historical_only: StrictBool = True
     schema_version: Literal[1] = 1
+    body: StrictStr | None = Field(default=None, repr=False, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="before")
+    @classmethod
+    @only_reads_raw_input
+    def bounded_input(cls, value: Any) -> Any:
+        # ``view`` admits itself and ``body`` must match the digest it names.
+        if type(value) is dict and type(value.get("view")) is dict:
+            value = {**value, "view": ContextViewManifest.model_validate(value["view"])}
+        return _admit_large_fields(cls, value)
 
     @model_validator(mode="after")
     def require_historical_marker(self) -> ContextViewReadback:
         if self.historical_only is not True:
             raise ValueError("Context-view readback must remain historical-only.")
+        if self.view.content is None:
+            if self.body is not None:
+                raise ValueError("A context view kept in its record has no separate body.")
+        else:
+            self.view.content.require(self.body)
+            if self.view.messages_commitment != json_commitment(self.messages_json, "messages"):
+                raise ValueError("Message commitment does not match retained material.")
         return self
+
+    def _text(self, inline: str | None, name: str) -> str:
+        if inline is not None:
+            return inline
+        assert self.body is not None
+        return canonical_view_text(json.loads(self.body)[name], name)
+
+    @property
+    def messages_json(self) -> str:
+        return self._text(self.view.messages_json, "messages")
+
+    @property
+    def historical_ancestry_json(self) -> str:
+        return self._text(self.view.historical_ancestry_json, "historical_ancestry")

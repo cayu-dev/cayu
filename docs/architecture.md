@@ -1352,6 +1352,9 @@ pins and lifecycle evidence in its native transaction. The stores supply explici
 connections, locks, readiness, clocks and session readers. Selection/exclusion
 arbitration shares the native transaction and advisory-lock helpers; planning
 entry points, completed-turn capture and compaction validation retain their owners.
+`sessions/_context_view_history.py` turns one captured transcript into what a
+whole-history view keeps. `sessions/_fork_history.py` carries a history stored
+beside its view into the forked session, and back into that session's first run.
 
 Native session creation and fork persistence live in
 `storage/_sqlite_session_creation.py` and `storage/_postgres_session_creation.py`.

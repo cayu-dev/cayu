@@ -10,9 +10,22 @@ There are two explicit modes:
 - `fresh` uses the bounded `RunRequest` supplied by the recipient. It cannot
   carry a selected context view.
 - `fork` requires an adopted or transferred `ContextViewSelectionReceipt`.
-  The selected manifest is read as historical material, and its exact detached
-  messages are used. A busy source session is never reloaded and a failed fork
-  is never silently changed into a fresh request.
+  The selected view is read as historical material, and its exact detached
+  messages come before the request's own. What they are depends on the view: a
+  `whole-history.v1` view gives the fork everything its source read and wrote (or
+  the source's summary and everything after it), and a `whole-turn.v1` view gives
+  it the last model step only. See
+  [what a view keeps](context-views.md#what-a-view-keeps). A busy source session is
+  never reloaded and a failed fork is never silently changed into a fresh request.
+
+A fork copies the messages into its own transcript when it is created, so it can run
+after its source is released and deleted. For a large view, the creation request and
+receipt name the history by digest only: `participant_request.request.messages` holds
+the new input alone. Pass that request to `execute_participant_session` as usual; the
+runtime adds the history from the fork's transcript. The fork's own context policy
+applies from its first turn, so an agent that compacts can compact a long history then.
+Without such a policy, a history larger than the model's context window fails at the
+provider like any other long session.
 
 The request has a caller-chosen creation key of at most 246 UTF-8 bytes for
 exact replay, reserving ten bytes for the internal `recipient:` namespace.
