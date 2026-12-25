@@ -172,17 +172,17 @@ def stop(*_):
     os.unlink(state)
     os._exit(0)
 signal.signal(signal.SIGTERM, stop)
-with open(state, "w") as handle:
-    handle.write(f"{os.getpid()} 2\\n")
+os.symlink(f"{os.getpid()} 2", state + ".decoy")
+os.rename(state + ".decoy", state)
 time.sleep(300)
 """
 _DECOY_SCRIPT = (
     f"state=$(ls {DOCKER_COMMAND_STATE_DIR}/*.pid); "
-    'read original ignored < "$state"; '
+    'original=$(readlink "$state"); '
     f'python3 -c {shlex.quote(_DECOY)} "$state" & '
     f"echo $! >> {_PIDS}; "
     f"sleep 300 & echo $! >> {_PIDS}; "
-    'while read current ignored < "$state" && test "$current" = "$original"; do sleep 0.05; done; '
+    'while test "$(readlink "$state")" = "$original"; do sleep 0.05; done; '
     f"echo $$ >> {_PIDS}; "
     "sleep 300"
 )

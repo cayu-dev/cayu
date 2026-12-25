@@ -12,6 +12,7 @@ from typing import Literal, cast
 from uuid import uuid4
 
 import pytest
+from tests.runners.test_command_or_sandbox_cleanup import _bind_app_tool_call
 
 from cayu import ToolContext
 from cayu.environments import (
@@ -35,6 +36,9 @@ from cayu.tools import (
     RunCommandTool,
     WriteFileTool,
 )
+from cayu.tools._redaction import InvocationRedactorSnapshot
+from cayu.tools._runner import invocation_runner_handle
+from cayu.vaults import SecretRedactor
 from cayu.workspaces import LocalWorkspace
 
 _LIVE_ENVIRONMENT = "CAYU_RUN_DOCKER_TOOLCHAIN_LIVE"
@@ -457,3 +461,104 @@ def test_real_docker_admits_python_and_non_python_profiles(
     finally:
         if tag:
             _remove_fixture_image(docker, tag)
+
+
+# Single bytes at the end also take what is left of the last page.
+_FILL_TMP_CODE = """\
+f = open('/tmp/fill', 'ab', buffering=0)
+for size in (65536, 1):
+    try:
+        while f.write(b'0' * size): pass
+    except OSError as error: print('full', error.errno)
+"""
+
+
+def test_app_commands_keep_working_while_tmp_is_full(tmp_path: Path) -> None:
+    docker = _require_live_docker()
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    (source_root / "README.md").write_text("full\n", encoding="utf-8")
+    source = LocalWorkspace(source_root, workspace_id="source-full")
+    tag, digest, architecture = _trusted_fixture_image(
+        docker, tmp_path, label="full", base_image=_PYTHON_BASE, packages="git"
+    )
+    profile = DockerCodingToolchainProfile(
+        profile_id="live-full",
+        revision="1",
+        image_identity=DockerImageIdentity(reference=tag, content_digest=digest),
+        platform_architecture=architecture,
+        command_authorities=tuple(
+            DockerCodingCommandAuthority(
+                selector=selector,
+                revision="1",
+                description=selector,
+                exposure="structured_command",
+                executable="/usr/local/bin/python3",
+                fixed_arguments=("-c", code),
+                max_arguments=0,
+                timeout_seconds=20,
+                max_output_bytes=4096,
+            )
+            for selector, code in (
+                ("fill-tmp", _FILL_TMP_CODE),
+                ("free-tmp", "import os; os.unlink('/tmp/fill'); print('freed')"),
+            )
+        ),
+    )
+
+    async def run() -> None:
+        created = await DockerCodingEnvironmentFactory(
+            source_workspace=source, toolchain_profile=profile
+        ).create(
+            EnvironmentFactoryRequest(
+                session_id="live-full", agent_name="agent", environment_name="coding"
+            )
+        )
+        runner = created.environment.runner
+        binding = created.environment.binding
+        assert runner is not None and binding is not None
+        try:
+            bound = await binding.bind(
+                created.environment.workspace,
+                runner,
+                session_id="live-full",
+                agent_name="agent",
+                environment_name="coding",
+            )
+            assert bound.workspace is not None
+            # Each call also hashes the workspace before and after the command.
+            for call, (selector, output) in enumerate(
+                (
+                    ("fill-tmp", "full 28\nfull 28\n"),
+                    ("fill-tmp", "full 28\nfull 28\n"),
+                    ("free-tmp", "freed\n"),
+                )
+            ):
+                arguments = {"selector": selector, "args": []}
+                ctx = ToolContext(
+                    session_id=f"live-full-{call}",
+                    agent_name="agent",
+                    environment_name="coding",
+                    workspace_id=bound.workspace.id,
+                    idempotency_key="invocation",
+                    workspace=bound.workspace,
+                    runner=invocation_runner_handle(
+                        runner,
+                        redactor_snapshot_provider=lambda: InvocationRedactorSnapshot(
+                            revision=0, redactor=SecretRedactor()
+                        ),
+                    ),
+                )
+                _bind_app_tool_call(ctx, tool_name="run_command", arguments=arguments)
+                result = await RunCommandTool(toolchain_profile=profile).run(ctx, arguments)
+                assert result.structured["status"] == "succeeded", (call, result.content)
+                assert result.structured["stdout"] == output
+            await binding.finalize(bound, outcome="completed")
+        finally:
+            if created.release is not None:
+                await created.release(EnvironmentFactoryReleaseAction.DISCARD)
+
+    try:
+        asyncio.run(run())
+    finally:
+        _remove_fixture_image(docker, tag)

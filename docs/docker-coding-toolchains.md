@@ -416,3 +416,12 @@ command authority and its overrides remain part of the toolchain identity.
 `HOME` and the base XDG variables are reserved and cannot be replaced through
 `fixed_environment`. Increase the explicitly configured `/tmp` size if the
 workload needs larger caches; this does not make them durable.
+
+Cayu also saves each command's receipt under `/tmp`. It reserves that space before
+the command starts, so a command that fills `/tmp` still returns its real result
+and keeps the sandbox. If `/tmp` is already full, the receipt goes to `/dev/shm`.
+Cayu's other commands in the container, such as those that read the workspace,
+record their state without using space, so they work while `/tmp` is full.
+Only when neither has room for the receipt at the end is the result lost: the command fails with
+`ENOSPC`, the container is removed, and the runner's `loss_reason` is
+`sandbox_disk_full`.

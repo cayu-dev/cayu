@@ -2139,7 +2139,7 @@
   ],
   "cayu.runners.docker:DOCKER_COMMAND_STATE_DIR": [
     "DockerRunner._exec",
-    "DockerRunner.observe_command_receipt"
+    "_receipt_directories"
   ],
   "cayu.runners.docker:_inspect_strict_container": [
     "DockerRunner.collect_execution_admission_candidate",

@@ -17,6 +17,8 @@ from typing import Any, cast
 SCHEMA = "cayu.docker_command_receipt.v1"
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_RECEIPT_BYTES = 3 * 1024 * 1024
+# Exit status of a supervisor that had no disk space left to publish a receipt.
+DISK_FULL_EXIT_CODE = 28
 IDENTITY_FIELDS = frozenset(
     {
         "operation_id",

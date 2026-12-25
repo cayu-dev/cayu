@@ -2072,7 +2072,7 @@ def test_docker_final_probe_settles_guest_before_factory_release(
     async def dispatch(command, **kwargs):
         nonlocal guest_active
         args = command.argv[1:]
-        if any("read pid process_group" in value for value in args):
+        if any('"$process_group" = 2' in value for value in args):
             cleanup_dispatched.set()
             await allow_cleanup.wait()
             guest_active = False

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
+import errno
 import json
 import os
 import selectors
@@ -24,6 +25,7 @@ from pathlib import Path
 
 if __package__:
     from cayu.runners._docker_command_receipt import (
+        DISK_FULL_EXIT_CODE,
         MAX_OUTPUT_BYTES,
         SCHEMA,
         seal,
@@ -32,6 +34,7 @@ if __package__:
 
 MAX_LAUNCH_BYTES = 128 * 1024
 CLEANUP_SECONDS = 2.0
+RECEIPT_OVERHEAD_BYTES = 4096  # Identity, digests, counts and JSON around the output.
 
 
 def _children() -> tuple[int, ...]:
@@ -39,6 +42,56 @@ def _children() -> tuple[int, ...]:
     # requires ECHILD, not merely exit of the command's original process group.
     value = Path(f"/proc/{os.getpid()}/task/{os.getpid()}/children").read_text()
     return tuple(int(item) for item in value.split())
+
+
+def _reserve(directory: int, output_limit: int) -> int | None:
+    """Hold enough space for the largest receipt, or return ``None``.
+
+    The command writes to the same filesystem and can fill it. The reservation
+    has no name, so a command that clears its temporary files leaves it alone.
+    """
+
+    size = 2 * 4 * ((output_limit + 2) // 3) + RECEIPT_OVERHEAD_BYTES
+    try:
+        fd = os.open(
+            "reserved",
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory,
+        )
+    except OSError:
+        return None
+    try:
+        os.unlink("reserved", dir_fd=directory)
+        os.posix_fallocate(fd, 0, size)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _reserve_receipt(directory: int, fallback: str, output_limit: int) -> tuple[int, int | None]:
+    """Return the directory to publish in and its reservation, taking ``directory``.
+
+    An earlier command may already have filled the first filesystem, so a
+    second one is tried. With no space on either, the command still runs: it
+    may be the one that frees the space.
+    """
+
+    reservation = _reserve(directory, output_limit)
+    if reservation is not None:
+        return directory, reservation
+    try:
+        os.mkdir(fallback, 0o700)
+        other = os.open(fallback, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return directory, None
+    reservation = _reserve(other, output_limit)
+    if reservation is None:
+        os.close(other)
+        return directory, None
+    os.close(directory)
+    return other, reservation
 
 
 def _publish(directory: int, document: bytes) -> None:
@@ -105,6 +158,7 @@ def main() -> int:
         "key",
         "argv",
         "directory",
+        "fallback_directory",
         "timeout_seconds",
         "output_limit",
         "request_sha256",
@@ -115,6 +169,7 @@ def main() -> int:
     if len(key) != 32:
         return 125
     argv, directory = launch["argv"], launch["directory"]
+    fallback = launch["fallback_directory"]
     timeout, limit = launch["timeout_seconds"], launch["output_limit"]
     request_sha256 = launch["request_sha256"]
     if (
@@ -123,6 +178,8 @@ def main() -> int:
         or any(type(item) is not str or "\0" in item for item in argv)
         or type(directory) is not str
         or not os.path.isabs(directory)
+        or type(fallback) is not str
+        or not os.path.isabs(fallback)
         or type(timeout) is not int
         or not 1 <= timeout <= 86_400
         or type(limit) is not int
@@ -136,6 +193,7 @@ def main() -> int:
     os.makedirs(os.path.dirname(directory), mode=0o700, exist_ok=True)
     os.mkdir(directory, 0o700)  # Exclusive operation reservation before dispatch.
     directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    directory_fd, reservation = _reserve_receipt(directory_fd, fallback, limit)
     deadline = time.monotonic() + timeout
     interrupted = False
 
@@ -213,7 +271,10 @@ def main() -> int:
             **{name: base64.b64encode(value).decode("ascii") for name, value in retained.items()},
             **{name + "_bytes": value for name, value in counts.items()},
         }
-        _publish(directory_fd, seal(payload, key))
+        document = seal(payload, key)
+        if reservation is not None:
+            os.close(reservation)  # Frees the space that the receipt needs now.
+        _publish(directory_fd, document)
         return 0
     finally:
         if not settled:
@@ -227,7 +288,8 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         exit_code = main()
-    except Exception:
+    except Exception as error:
         # Private launch material must not enter a traceback/guest log.
-        exit_code = 125
+        full = isinstance(error, OSError) and error.errno == errno.ENOSPC
+        exit_code = DISK_FULL_EXIT_CODE if full else 125
     raise SystemExit(exit_code)

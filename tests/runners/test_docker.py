@@ -388,10 +388,10 @@ def test_build_exec_argv_process():
     assert "/tmp/cayu-docker-commands/cmd.pid" in argv[7]
     assert "whois x.ai" in argv[7]
     assert " & " not in argv[7]
-    assert "> /tmp/cayu-docker-commands/cmd.pid || exit 1" in argv[7]
-    assert argv[7].count('"$$" "1"') == 1
+    assert " /tmp/cayu-docker-commands/cmd.pid || exit 1" in argv[7]
+    assert argv[7].count('"$$ ""1"') == 1
     assert 'test "$observed_group" = "$$"' in argv[7]
-    assert '"$$" "$process_group"' in argv[7]
+    assert '"$$ ""$process_group"' in argv[7]
 
 
 def test_build_exec_argv_strict_process_uses_fixed_python_supervisor() -> None:
@@ -451,7 +451,7 @@ def test_python_supervisor_cleanup_requires_descendant_settlement() -> None:
     script = _kill_supervised_command_script("/tmp/cayu-docker-commands/cmd.pid")
 
     assert 'process_group" = 2' in script
-    assert "while test -f" in script
+    assert "while test -h" in script
     assert "kill -KILL" in script
     assert "exit 1" in script
     assert "PR_SET_CHILD_SUBREAPER" in _PYTHON_PROCESS_SUPERVISOR
@@ -487,7 +487,7 @@ def test_build_exec_argv_shell_env_stdin():
     assert "/tmp/cayu-docker-commands/cmd.pid" in argv[10]
     assert "echo hi" in argv[10]
     assert " & " not in argv[10]
-    assert "> /tmp/cayu-docker-commands/cmd.pid || exit 1" in argv[10]
+    assert " /tmp/cayu-docker-commands/cmd.pid || exit 1" in argv[10]
 
 
 def test_exec_forwards_to_run_subprocess(monkeypatch):

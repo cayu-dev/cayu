@@ -441,7 +441,7 @@ def test_docker_durable_receipt_cleanup_uses_container_removal(monkeypatch) -> N
 def test_shell_supervisor_cleanup_signals_its_process_group(tmp_path) -> None:
     process = subprocess.Popen(["sleep", "30"], start_new_session=True)
     pid_file = tmp_path / "command.pid"
-    pid_file.write_text(f"{process.pid} 1\n", encoding="ascii")
+    pid_file.symlink_to(f"{process.pid} 1")
     try:
         completed = subprocess.run(
             [
@@ -459,7 +459,7 @@ def test_shell_supervisor_cleanup_signals_its_process_group(tmp_path) -> None:
             process.wait()
 
     assert completed.returncode == 0
-    assert not pid_file.exists()
+    assert not pid_file.is_symlink()
 
 
 _FAKE_PYTHON_SUPERVISOR = """\
@@ -471,9 +471,7 @@ def stop(_signum, _frame):
     os.unlink(state)
     os._exit(0)
 signal.signal(signal.SIGTERM, stop)
-with open(state + ".tmp", "w") as handle:
-    handle.write(f"{os.getpid()} 2\\n")
-os.rename(state + ".tmp", state)
+os.symlink(f"{os.getpid()} 2", state)
 time.sleep(30)
 """
 
@@ -507,7 +505,7 @@ def test_python_supervisor_stop_needs_its_acknowledgement_not_just_a_removed_sta
             supervisor.wait()
 
     assert completed.returncode == (0 if acknowledged else 1)
-    assert not pid_file.exists()
+    assert not pid_file.is_symlink()
     assert not (tmp_path / "command.pid.stopped").exists()
 
 

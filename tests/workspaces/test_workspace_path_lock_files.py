@@ -21,6 +21,7 @@ def lock_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     temporary = tmp_path / "temporary"
     temporary.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    monkeypatch.setenv("TMPDIR", str(temporary))
     return temporary / "cayu-workspace-locks"
 
 
@@ -58,6 +59,19 @@ def test_guest_path_lock_shares_the_host_file_and_deletes_it(
     with guest_lock("notes/a.txt"):
         assert list(lock_directory.iterdir()) == [host_file]
     assert list(lock_directory.iterdir()) == []
+
+
+def test_guest_lock_stays_in_a_full_temporary_directory(
+    root: Path,
+    lock_directory: Path,
+    guest_lock: Callable[[str], AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # What tempfile picks when its write probe finds every temporary directory full.
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    with guest_lock("notes/a.txt"):
+        assert len(list(lock_directory.iterdir())) == 1
+        assert list(root.iterdir()) == []
 
 
 def test_guest_path_lock_on_a_deleted_file_starts_over(

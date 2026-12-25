@@ -80,20 +80,20 @@ if TYPE_CHECKING:
 # events            events the session stores
 BUDGETS: dict[str, dict[str, int]] = {
     # One tool call on a bound brokered coding sandbox.
-    "read_file whole": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 28},
-    "read_file byte page": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 28},
-    "read_file line range": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 33},
+    "read_file whole": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 29},
+    "read_file byte page": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 29},
+    "read_file line range": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 34},
     "read_file several files": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 37},
-    "write_file create": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 28},
-    "edit_file": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 33},
+    "write_file create": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 29},
+    "edit_file": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 34},
     # The same calls through the invocation workspace handle the Runtime gives tools,
     # with no secret in scope.
     "read_file line range under the Runtime": {
         "sandbox_commands": 1,
         "broker_requests": 2,
-        "command_kib": 33,
+        "command_kib": 34,
     },
-    "edit_file under the Runtime": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 33},
+    "edit_file under the Runtime": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 34},
     "search_text": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 1},
     "search_text with path": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 2},
     "search_text with glob": {"sandbox_commands": 1, "broker_requests": 2, "command_kib": 2},
@@ -107,12 +107,12 @@ BUDGETS: dict[str, dict[str, int]] = {
     "sandbox setup": {
         "sandbox_commands": 3,
         "broker_requests": 8,
-        "command_kib": 111,
+        "command_kib": 112,
         "archive_uploads": 1,
         "upload_kib": 460,
         "target_cleans": 1,
     },
-    "sandbox copy-back": {"sandbox_commands": 3, "broker_requests": 8, "command_kib": 164},
+    "sandbox copy-back": {"sandbox_commands": 3, "broker_requests": 8, "command_kib": 165},
     # The next session on the same factory with BrokeredSandboxReuse, after one
     # source file changed: it takes the sandbox the first session left, resets
     # its workspace to the source and copies in only the changed file.

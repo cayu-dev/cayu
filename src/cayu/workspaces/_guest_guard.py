@@ -413,6 +413,14 @@ def lock_file_is_path(lock_fd, lock_path):
     return (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino)
 
 
+def lock_parent():
+    # tempfile.gettempdir() skips a full directory; locks are empty and must agree.
+    for path in (*map(os.environ.get, ("TMPDIR", "TEMP", "TMP")), "/tmp", "/var/tmp"):
+        if path and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK):
+            return path
+    return tempfile.gettempdir()
+
+
 @contextlib.contextmanager
 def workspace_path_lock(root_fd, rel_path):
     # Mirrors the host lock's remove_on_release.
@@ -420,7 +428,7 @@ def workspace_path_lock(root_fd, rel_path):
     normalized_path = unicodedata.normalize("NFC", rel_path.replace("\\", "/")).casefold()
     identity = f"{root_info.st_dev}:{root_info.st_ino}\0{normalized_path}".encode()
     lock_name = hashlib.sha256(identity).hexdigest()
-    lock_root = os.path.join(tempfile.gettempdir(), "cayu-workspace-locks")
+    lock_root = os.path.join(lock_parent(), "cayu-workspace-locks")
     os.makedirs(lock_root, mode=0o700, exist_ok=True)
     lock_path = os.path.join(lock_root, lock_name)
     lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
@@ -470,7 +478,7 @@ def workspace_source_lock(root_fd, exclusive):
     root_info = os.fstat(root_fd)
     identity = f"{root_info.st_dev}:{root_info.st_ino}".encode()
     lock_name = hashlib.sha256(identity).hexdigest()
-    lock_root = os.path.join(tempfile.gettempdir(), "cayu-workspace-source-locks")
+    lock_root = os.path.join(lock_parent(), "cayu-workspace-source-locks")
     os.makedirs(lock_root, mode=0o700, exist_ok=True)
     lock_fd = os.open(
         os.path.join(lock_root, lock_name),

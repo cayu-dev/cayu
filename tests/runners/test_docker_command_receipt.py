@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from cayu.runners._docker_command_receipt import (
+    DISK_FULL_EXIT_CODE,
     IDENTITY_FIELDS,
     SCHEMA,
     guest_program,
@@ -108,6 +109,7 @@ def _launch(tmp_path, code, *, timeout=5, limit=1024):
         "key": KEY.hex(),
         "request_sha256": "b" * 64,
         "directory": str(tmp_path / "operation"),
+        "fallback_directory": str(tmp_path / "fallback"),
         "argv": [sys.executable, "-c", code],
         "timeout_seconds": timeout,
         "output_limit": limit,
@@ -245,6 +247,51 @@ def test_publication_failure_after_command_does_not_authorize_redispatch(
         assert _verify(receipt.read_bytes())["exit_code"] == 0
     assert _run(launch).returncode == 125
     assert marker.read_text() == "once\n"
+
+
+def _on_full_disks(*directories: Path) -> str:
+    """The guest program, with no free space on the filesystems of ``directories``."""
+
+    start = "\nif __name__ == "
+    program = guest_program()
+    assert program.count(start) == 1
+    full = f"""
+_full = {[str(directory) for directory in directories]!r}
+def _refuse_when_full(call):
+    def checked(fd, *args):
+        if os.path.dirname(os.readlink(f"/proc/self/fd/{{fd}}")) in _full:
+            raise OSError(errno.ENOSPC, "injected-full-disk")
+        return call(fd, *args)
+    return checked
+os.posix_fallocate = _refuse_when_full(os.posix_fallocate)
+os.fsync = _refuse_when_full(os.fsync)
+"""
+    return program.replace(start, full + start)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux guest supervision requires prctl")
+def test_receipt_moves_to_the_fallback_when_the_first_disk_is_full(tmp_path):
+    marker = tmp_path / "dispatches"
+    launch = _launch(tmp_path, f"open({str(marker)!r}, 'a').write('once\\n')")
+    result = _run(launch, program=_on_full_disks(tmp_path / "operation"))
+    assert result.returncode == 0, result.stderr
+    assert _verify((tmp_path / "fallback/receipt.json").read_bytes())["exit_code"] == 0
+    assert not (tmp_path / "operation/receipt.json").exists()
+    # The first directory still reserves the operation once space is free.
+    assert _run(launch).returncode == 125
+    assert marker.read_text() == "once\n"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux guest supervision requires prctl")
+def test_command_runs_without_a_reservation_and_reports_the_full_disk(tmp_path):
+    marker = tmp_path / "dispatches"
+    launch = _launch(tmp_path, f"open({str(marker)!r}, 'a').write('once\\n')")
+    program = _on_full_disks(tmp_path / "operation", tmp_path / "fallback")
+    result = _run(launch, program=program)
+    assert result.returncode == DISK_FULL_EXIT_CODE
+    assert result.stdout == result.stderr == ""
+    assert marker.read_text() == "once\n"
+    assert not (tmp_path / "operation/receipt.json").exists()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux guest supervision requires prctl")

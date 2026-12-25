@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import errno
 import json
 import os
 import sys
@@ -9,9 +10,10 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from cayu.runners import _docker_command_receipt as command_receipt
 from cayu.runners import docker
 from cayu.runners._subprocess import SubprocessCommand, run_subprocess
-from cayu.runners.base import ExecCommand
+from cayu.runners.base import ExecCommand, ExecResult
 from cayu.runners.docker import DockerRunner, _DockerRuntimeEvidence
 from cayu.runners.docker_workload import DockerImageIdentity, DockerWorkloadRestrictions
 from cayu.tools._runner import _durable_runner_resource_identity
@@ -55,6 +57,7 @@ def install_transport(monkeypatch, root):
     """Controlled Docker transport only; run the shipped guest program for real."""
     calls = []
     monkeypatch.setattr(docker, "DOCKER_COMMAND_STATE_DIR", str(root / "receipts"))
+    monkeypatch.setattr(docker, "_DOCKER_RECEIPT_FALLBACK_PREFIX", str(root / "fallback-"))
 
     async def transport(command, **kwargs):
         argv = command.argv
@@ -76,13 +79,12 @@ def install_transport(monkeypatch, root):
     return calls
 
 
-def prepare(runner, command):
-    from cayu.runners._docker_command_receipt import IDENTITY_FIELDS
-
+def prepare(runner, command, *, operation="b"):
     identity = {
         "schema": "cayu.durable_runner_operation.v1",
-        **{field: "sha256:" + "b" * 64 for field in IDENTITY_FIELDS},
+        **{field: "sha256:" + "b" * 64 for field in command_receipt.IDENTITY_FIELDS},
     }
+    identity["operation_id"] = "sha256:" + operation * 64
     identity["runner_resource_identity"] = _durable_runner_resource_identity(runner)
     receipt = runner.prepare_command_receipt(
         identity, command=command, cwd=None, env=None, timeout_s=5, output_limit_bytes=1024
@@ -207,3 +209,39 @@ def test_runner_redacts_incomplete_secret_prefix_after_signed_capture(tmp_path, 
     )
     assert "sensit" not in result.stdout
     assert result.stdout_truncated
+
+
+def test_full_sandbox_disk_is_named_as_the_cause(tmp_path, monkeypatch):
+    calls = install_transport(monkeypatch, tmp_path)
+    runner = make_runner(tmp_path)
+    command = ExecCommand.process(sys.executable, "-c", "print('finished')")
+    _, receipt = prepare(runner, command)
+    program = command_receipt.guest_program()
+    publish = "    os.link("
+    assert program.count(publish) == 1
+    full = program.replace(publish, "    raise OSError(errno.ENOSPC, 'full')\n" + publish)
+    monkeypatch.setattr(command_receipt, "guest_program", lambda: full)
+    removed = []
+
+    async def docker_cli(_docker_path, args, **_kwargs):
+        removed.append(args[0])
+        return ExecResult(stdout="running\n")
+
+    monkeypatch.setattr(docker, "_run_docker", docker_cli)
+    with pytest.raises(OSError, match="sandbox's disk was full") as raised:
+        asyncio.run(
+            runner.exec_with_receipt(
+                command,
+                receipt=receipt,
+                redactor=SecretRedactor(),
+                cwd=None,
+                env=None,
+                timeout_s=5,
+                stdin=None,
+                output_limit_bytes=1024,
+            )
+        )
+    assert raised.value.errno == errno.ENOSPC
+    assert sum("-i" in call for call in calls) == 1
+    assert removed == ["container", "rm"]
+    assert runner.loss_reason == "sandbox_disk_full"

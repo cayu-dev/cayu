@@ -1615,8 +1615,9 @@ class Runner(ABC):
 
         A short, content-free code such as ``"container_missing"``,
         ``"container_not_running"``, ``"container_removed"``,
-        ``"docker_daemon_unavailable"`` or ``"lease_lost"``; ``None`` when the
-        runner has no evidence of loss. It never carries provider error text.
+        ``"docker_daemon_unavailable"``, ``"sandbox_disk_full"`` or
+        ``"lease_lost"``; ``None`` when the runner has no evidence of loss. It
+        never carries provider error text.
         Admission reports it, with the runtime event that closed the runner,
         when it refuses a runner that is closed or poisoned.
         """

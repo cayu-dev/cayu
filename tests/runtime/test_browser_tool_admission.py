@@ -373,7 +373,7 @@ def test_shared_docker_runner_keeps_admission_plans_request_local(monkeypatch):
                     {"Id": container_id, "Image": image_id, "State": {"Running": True}}
                 )
             )
-        if any("read pid process_group" in value for value in args):
+        if any('"$process_group" = 2' in value for value in args):
             finish_first.set()
             return ExecResult()
         executable = "/opt/first" if any("/opt/first" in value for value in args) else "/opt/second"
@@ -686,7 +686,7 @@ def test_docker_tool_admission_resolves_private_environment_before_guest_dispatc
                     {"Id": container_id, "Image": image_id, "State": {"Running": True}}
                 )
             )
-        if any("read pid process_group" in value for value in args):
+        if any('"$process_group" = 2' in value for value in args):
             return ExecResult()
         path = Path(args[args.index("--env-file") + 1])
         paths.append(path)
@@ -786,7 +786,7 @@ def test_docker_tool_admission_resolves_private_environment_before_guest_dispatc
         runner._ensure_exec_open()
     if outcome.startswith("file_unlink"):
         assert unlink_failed
-        assert not any("read pid process_group" in value for args in dispatched for value in args)
+        assert not any('"$process_group" = 2' in value for args in dispatched for value in args)
         runner._ensure_exec_open()
     try:
         assert all(not path.exists() for path in paths)

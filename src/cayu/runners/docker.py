@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -116,6 +117,8 @@ from cayu.vaults.redaction import SecretRedactor
 DEFAULT_DOCKER_IMAGE = "debian:stable-slim"
 DEFAULT_DOCKER_CWD = "/workspace"
 DOCKER_COMMAND_STATE_DIR = "/tmp/cayu-docker-commands"
+# Docker mounts /dev/shm separately, so it can have room when /tmp is full.
+_DOCKER_RECEIPT_FALLBACK_PREFIX = "/dev/shm/cayu-docker-"
 # Evidence-bearing runners must end every interrupted command's guest work:
 # by removing the container, or by a confirmed command-tree kill that falls
 # back to removing the container.
@@ -365,6 +368,13 @@ def _docker_lifecycle_detail(value: str, redactor: SecretRedactor) -> str:
         max_bytes=_DOCKER_LIFECYCLE_DIAGNOSTIC_MAX_BYTES,
     )
     return detail or "no stderr"
+
+
+def _receipt_directories(operation_id: str) -> tuple[str, str]:
+    """Where the guest may publish one operation's receipt, in the order it tries them."""
+
+    name = f"receipt-{operation_id[7:]}"
+    return f"{DOCKER_COMMAND_STATE_DIR}/{name}", f"{_DOCKER_RECEIPT_FALLBACK_PREFIX}{name}"
 
 
 def _validate_guest_cwd(cwd: str) -> str:
@@ -1098,11 +1108,8 @@ signal.signal(signal.SIGTERM, terminate_descendants)
 signal.signal(signal.SIGINT, terminate_descendants)
 signal.signal(signal.SIGHUP, terminate_descendants)
 try:
-    descriptor = os.open(state_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        os.write(descriptor, f"{os.getpid()} 2\\n".encode("ascii"))
-    finally:
-        os.close(descriptor)
+    # A short symlink's text needs no data block, so this works on a full disk.
+    os.symlink(f"{os.getpid()} 2", state_path)
 except BaseException:
     try:
         os.killpg(child, 9)
@@ -1377,6 +1384,21 @@ async def _run_docker(
     )
 
 
+def _read_supervisor_state_script(pid_file: str) -> str:
+    """Read the state a supervisor recorded, or exit.
+
+    The state, ``<pid> <kind>``, is the text of a symlink that points nowhere.
+    A command can fill the filesystem it is on, and a short symlink, unlike a
+    file with content, needs no free space there.
+    """
+
+    return (
+        f"state=$(readlink {shlex.quote(pid_file)} 2>/dev/null) || exit 1; "
+        "pid=${state%% *}; process_group=${state#* }; "
+        "case \"$pid\" in ''|*[!0-9]*) exit 1 ;; esac; "
+    )
+
+
 def _supervised_command_script(command_script: str, pid_file: str) -> str:
     quoted_state_dir = shlex.quote(posixpath.dirname(pid_file))
     setsid_body = _supervised_command_body(pid_file=pid_file, process_group=True)
@@ -1415,8 +1437,7 @@ def _supervised_command_body(
         process_group_probe = ""
         process_group_value = f'"{1 if process_group else 0}"'
     return (
-        process_group_probe
-        + f"printf '%s %s\\n' \"$$\" {process_group_value} > {quoted_pid_file} || exit 1; "
+        process_group_probe + f'ln -s "$$ "{process_group_value} {quoted_pid_file} || exit 1; '
         'sh -c "$1"; '
         "status=$?; "
         f"rm -f {quoted_pid_file}; "
@@ -1441,19 +1462,15 @@ def _kill_supervised_command_script(pid_file: str) -> str:
     quoted_stopped_file = shlex.quote(pid_file + ".stopped")
     return (
         "attempts=0; "
-        f'while ! test -f {quoted_pid_file} && test "$attempts" -lt 20; do '
+        f'while ! test -h {quoted_pid_file} && test "$attempts" -lt 20; do '
         "attempts=$((attempts + 1)); sleep 0.1; "
-        "done; "
-        f"if ! test -f {quoted_pid_file}; then exit 1; fi; "
-        f"read pid process_group < {quoted_pid_file} 2>/dev/null || exit 1; "
-        "case \"$pid\" in ''|*[!0-9]*) exit 1 ;; esac; "
-        'if test "$process_group" = 2; then '
+        "done; " + _read_supervisor_state_script(pid_file) + 'if test "$process_group" = 2; then '
         'kill -TERM "$pid" 2>/dev/null || true; '
         "attempts=0; "
-        f'while test -f {quoted_pid_file} && test "$attempts" -lt 20; do '
+        f'while test -h {quoted_pid_file} && test "$attempts" -lt 20; do '
         "attempts=$((attempts + 1)); sleep 0.1; "
         "done; "
-        f"if test -f {quoted_pid_file}; then "
+        f"if test -h {quoted_pid_file}; then "
         'kill -KILL "$pid" 2>/dev/null || true; '
         "exit 1; "
         "fi; "
@@ -1520,9 +1537,8 @@ class _DockerCommandHandle:
         result = await _run_docker(
             self.docker_path,
             self._exec_argv(
-                f"read pid group < {shlex.quote(self.pid_file)} 2>/dev/null || exit 1; "
-                "case \"$pid\" in ''|*[!0-9]*) exit 1 ;; esac; "
-                'case "$group" in 0|1|2) ;; *) exit 1 ;; esac; '
+                _read_supervisor_state_script(self.pid_file)
+                + 'case "$process_group" in 0|1|2) ;; *) exit 1 ;; esac; '
                 'test "$pid" -gt 1'
             ),
             docker_cli_env_allowlist=self.docker_cli_env_allowlist,
@@ -3614,14 +3630,21 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
             or owned["connection_sha256"] != self._receipt_connection_identity()
         ):
             return None
-        path = f"{DOCKER_COMMAND_STATE_DIR}/receipt-{identity['operation_id'][7:]}/receipt.json"
+        paths = [
+            f"{directory}/receipt.json"
+            for directory in _receipt_directories(owned["identity"]["operation_id"])
+        ]
         # This trusted read command cannot launch the original command. File
         # identity is not evidence: only the authenticated exact receipt is.
         script = (
-            "import os,sys; "
-            "fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK); "
-            "data=os.read(fd,3145729); os.close(fd); "
-            "sys.stdout.buffer.write(data)"
+            "import os,sys\n"
+            "for path in sys.argv[1:]:\n"
+            "    try: fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\n"
+            "    except OSError: continue\n"
+            "    data=os.read(fd,3145729); os.close(fd)\n"
+            "    sys.stdout.buffer.write(data)\n"
+            "    raise SystemExit(0)\n"
+            "raise SystemExit(1)"
         )
         result = await run_subprocess(
             SubprocessCommand(
@@ -3634,7 +3657,7 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                     "-S",
                     "-c",
                     script,
-                    path,
+                    *paths,
                 ]
             ),
             env=docker_cli_env(self.docker_cli_env_allowlist),
@@ -4015,6 +4038,9 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                     command_receipt.guest_program(),
                 ]
                 _validate_docker_exec_argv(argv)
+                directory, fallback_directory = _receipt_directories(
+                    receipt["identity"]["operation_id"]
+                )
                 standard_input = (
                     json.dumps(
                         {
@@ -4022,7 +4048,8 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                             "key": receipt["key"],
                             "request_sha256": receipt["request_sha256"],
                             "argv": list(owned_command.argv or ()),
-                            "directory": f"{DOCKER_COMMAND_STATE_DIR}/receipt-{receipt['identity']['operation_id'][7:]}",
+                            "directory": directory,
+                            "fallback_directory": fallback_directory,
                             "timeout_seconds": receipt["timeout_seconds"],
                             "output_limit": receipt["output_limit"],
                         }
@@ -4052,6 +4079,12 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
                 if receipt is not None and not result.timed_out:
                     observed = await self.observe_command_receipt(receipt["identity"], receipt)
                     if observed is None:
+                        if result.exit_code == command_receipt.DISK_FULL_EXIT_CODE:
+                            self._record_loss("sandbox_disk_full")
+                            raise OSError(
+                                errno.ENOSPC,
+                                "The sandbox's disk was full, so the command's result could not be saved.",
+                            )
                         raise RuntimeError("Durable command terminal evidence is unavailable.")
                     result = redact_command_receipt_result(
                         observed, invocation_redactor, receipt["output_limit"]

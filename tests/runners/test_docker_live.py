@@ -605,3 +605,82 @@ def test_real_docker_native_child_completed_result_survives_cancellation(
         )
     finally:
         asyncio.run(runner.close())
+
+
+def test_real_docker_full_tmp_keeps_the_result_and_the_sandbox(python_transport_image) -> None:
+    from tests.runners.test_docker_durable_commands import prepare
+
+    from cayu.vaults import SecretRedactor
+
+    docker_path, image = python_transport_image
+    content_digest = subprocess.run(
+        [docker_path, "image", "inspect", "--format", "{{.Id}}", image],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    ).stdout.strip()
+    fill = (
+        "f = open('{0}/fill', 'ab', buffering=0)\n"
+        "try:\n"
+        "    while f.write(b'0' * 65536): pass\n"
+        "except OSError as error: print('full', error.errno)\n"
+    )
+
+    async def run() -> None:
+        runner = await DockerRunner.create(
+            f"cayu-docker-full-{uuid4().hex[:12]}",
+            image=image,
+            image_identity=DockerImageIdentity(reference=image, content_digest=content_digest),
+            workload_restrictions=DockerWorkloadRestrictions(),
+            required_executables=("python3",),
+            network="none",
+            replace=False,
+            close_action="remove",
+            credential_mode="trusted_tool",
+            allow_raw_secret_env=False,
+            cancellation_cleanup="sandbox",
+            timeout_cleanup="sandbox",
+            default_cwd="/workspace",
+            docker_path=docker_path,
+        )
+
+        async def execute(operation: str, script: str):
+            command = ExecCommand.process("python3", "-c", script)
+            identity, receipt = prepare(runner, command, operation=operation)
+            result = await runner.exec_with_receipt(
+                command,
+                receipt=receipt,
+                redactor=SecretRedactor(),
+                cwd=None,
+                env=None,
+                timeout_s=5,
+                stdin=None,
+                output_limit_bytes=1024,
+            )
+            assert await runner.observe_command_receipt(identity, receipt) == result
+            return result.exit_code, result.stdout
+
+        try:
+            assert await execute("1", fill.format("/tmp")) == (0, "full 28\n")
+            # The disk is full before this command starts, and stays full.
+            assert await execute("2", "print('still running')") == (0, "still running\n")
+            assert await execute("3", fill.format("/dev/shm")) == (0, "full 28\n")
+            # Cayu's own commands, through either supervisor, need no space.
+            assert (await runner.exec(ExecCommand.process("true"))).exit_code == 0
+            await runner.refresh_execution_admission()
+            # With no space anywhere, a command that frees some still settles.
+            free = "import os; os.unlink('/tmp/fill'); print('freed')"
+            assert await execute("4", free) == (0, "freed\n")
+            assert await execute("5", fill.format("/tmp")) == (0, "full 28\n")
+            assert runner.lifecycle_state == "reusable"
+
+            with pytest.raises(OSError, match="sandbox's disk was full"):
+                # Neither filesystem can hold a reservation, and this takes what is left.
+                await execute("6", fill.format("/tmp") + fill.format("/dev/shm"))
+            assert runner.container_removed
+            assert runner.loss_reason == "sandbox_disk_full"
+        finally:
+            await runner.close()
+
+    asyncio.run(run())

@@ -507,7 +507,7 @@ def test_final_admission_probe_retains_guest_owner_and_fences_reconnect(
             return ExecResult(stdout=json.dumps(_inspection(restrictions)))
         if args[0] == "rm":
             return ExecResult()
-        if any("read pid process_group" in value for value in args):
+        if any('"$process_group" = 2' in value for value in args):
             cleanup_dispatched.set()
             await allow_cleanup.wait()
             guest_active = False

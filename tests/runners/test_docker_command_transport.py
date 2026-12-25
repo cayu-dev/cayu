@@ -46,7 +46,7 @@ def test_quote_heavy_command_transport_preserves_execution(tmp_path, direct, she
     result = subprocess.run(guest, input="stdin-canary", text=True, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stderr
     assert result.stdout == str(["alpha'beta"] * 1000) + "\nstdin-canary\n"
-    assert not (tmp_path / "command.pid").exists()
+    assert not (tmp_path / "command.pid").is_symlink()
 
 
 @pytest.mark.parametrize("direct, shell", [(False, False), (True, False), (False, True)])
