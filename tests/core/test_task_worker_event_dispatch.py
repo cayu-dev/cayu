@@ -20,6 +20,26 @@ from cayu.tasks import (
 )
 
 
+def _hold_lease_renewals(monkeypatch):
+    """Keep the worker's one-second renewal out of a test that moves the lease clock.
+
+    A renewal that lands after the clock passes the lease ends the worker with
+    TaskClaimLost before the dispatch check under test can settle the task.
+    """
+    import cayu.tasks.worker as worker
+
+    maintain = worker.run_durable_lease_heartbeat
+
+    async def until_stopped(_seconds, stop):
+        await stop.wait()
+        return True
+
+    async def held(*args, **kwargs):
+        return await maintain(*args, **{**kwargs, "wait": until_stopped})
+
+    monkeypatch.setattr(worker, "run_durable_lease_heartbeat", held)
+
+
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 @pytest.mark.parametrize(
     ("gate", "outcome"),
@@ -140,6 +160,7 @@ def test_deferred_event_at_dispatch(backend, gate, outcome, sqlite_resources, mo
 
                 monkeypatch.setattr(resource_access, "execution_access", delayed_access)
 
+            _hold_lease_renewals(monkeypatch)
             worker = resources.task(run())
             try:
                 await asyncio.wait_for(entered.wait(), 10)
