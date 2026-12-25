@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import io
@@ -15,7 +16,7 @@ import tarfile
 import tempfile
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
@@ -65,6 +66,7 @@ from cayu.workspaces import (
     TarStreamWriter,
     TarWriter,
     Workspace,
+    WorkspaceDirectoryPruner,
     WorkspaceFileIdentity,
     WorkspaceGitMode,
     WorkspaceGitModeMutator,
@@ -208,6 +210,9 @@ class _SyncBindingState:
     # before the path is published or deleted, so the map never names content
     # the source might not hold. None copies back every target path.
     target_digests: dict[str, _SyncTargetDigest] | None = None
+    # Source directories an unfinished copy-back replaces with files. A failed
+    # attempt may have deleted their files, which nothing else records.
+    replaced_directories: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +295,8 @@ MAX_WORKSPACE_TRANSFER_FILES = 100_000
 MAX_WORKSPACE_TRANSFER_FILE_BYTES = 64 * 1024 * 1024 * 1024
 MAX_WORKSPACE_TRANSFER_TOTAL_BYTES = 64 * 1024 * 1024 * 1024
 MAX_WORKSPACE_TRANSFER_ARCHIVE_BYTES = 128 * 1024 * 1024 * 1024
+# A bound on the walk, not a policy: past it a replaced directory is refused.
+_MAX_REPLACED_EMPTY_DIRECTORIES = 100_000
 _SYNC_GIT_MODE_TAR_OWNER = "cayu.git-mode.v1"
 
 
@@ -2416,6 +2423,28 @@ class SyncBinding(WorkspaceBinding):
                     source_paths=tuple(sorted(set(state.source_paths).union(copy_back_paths))),
                     source_revisions=state.source_revisions,
                 )
+
+                async def delete_source_path(path: str) -> None:
+                    # The baseline may include a speculative create that
+                    # never replaced a source directory, or a path whose
+                    # target is now a directory. Copy-back owns files only;
+                    # there is no file at this path left to remove.
+                    with contextlib.suppress(IsADirectoryError):
+                        await _await_sync_mutation(
+                            lambda: source_workspace.delete(path),
+                            operation=f"SyncBinding source delete for {path!r}",
+                        )
+
+                deleted_first, replaced_directories = _sync_replaced_directories(
+                    copy_back_paths, deleted_paths
+                )
+                for path in sorted(deleted_first):
+                    await delete_source_path(path)
+                for path in sorted(replaced_directories):
+                    await _await_sync_mutation(
+                        lambda path=path: self._prune_replaced_directory(source_workspace, path),
+                        operation=f"SyncBinding source directory removal for {path!r}",
+                    )
                 copied_bytes = await _copy_paths(
                     source=bound.workspace,
                     target=source_workspace,
@@ -2430,17 +2459,8 @@ class SyncBinding(WorkspaceBinding):
                     observed=await _observe_sync_transfer_sizes(bound.workspace, copy_back_paths),
                 )
                 for path in deleted_paths:
-                    try:
-                        await _await_sync_mutation(
-                            lambda path=path: source_workspace.delete(path),
-                            operation=f"SyncBinding source delete for {path!r}",
-                        )
-                    except IsADirectoryError:
-                        # The baseline may include a speculative create that
-                        # never replaced a source directory, or a path whose
-                        # target is now a directory. Copy-back owns files only;
-                        # there is no file at this path left to remove.
-                        continue
+                    if path not in deleted_first:
+                        await delete_source_path(path)
                 source_revisions = state.source_revisions
                 await _report_sync_lifecycle(
                     EnvironmentLifecyclePhase.COPY_BACK_PUBLICATION,
@@ -2609,6 +2629,31 @@ class SyncBinding(WorkspaceBinding):
             True,
         )
 
+    async def _prune_replaced_directory(self, source: Workspace, path: str) -> None:
+        """Remove the empty directories left at ``path``, where a file goes next.
+
+        A directory that still holds a file is refused, so copy-back never removes a file
+        it did not copy in. A source that can't prune fails at the write instead."""
+
+        if isinstance(source, WorkspaceDirectoryPruner):
+            await source.prune_empty_directories(
+                path, max_directories=_MAX_REPLACED_EMPTY_DIRECTORIES
+            )
+
+    def _retain_replaced_directories(
+        self, state_key: str, replaced: frozenset[str]
+    ) -> frozenset[str]:
+        """Every directory this generation's copy-back replaces with a file, those an earlier
+        attempt had started on included: it deleted their files, so only this names them."""
+
+        with self._state_lock:
+            state = self._states.get(state_key)
+            if state is None or state.phase != "finalizing":
+                raise RuntimeError("SyncBinding copy-back lost its ownership state.")
+            retained = state.replaced_directories | replaced
+            self._states[state_key] = replace(state, replaced_directories=retained)
+            return retained
+
     async def _copy_back_with_revisions(
         self,
         *,
@@ -2728,7 +2773,16 @@ class SyncBinding(WorkspaceBinding):
                 items_total=len(revisions),
             )
             applied: list[str] = []
-            operations = tuple(sorted(set(copy_back_paths).union(deleted_paths)))
+            deleted_first, replaced_directories = _sync_replaced_directories(
+                copy_back_paths, deleted_paths
+            )
+            replaced_directories = self._retain_replaced_directories(
+                state_key, replaced_directories
+            )
+            operations = (
+                *sorted(deleted_first),
+                *sorted(set(copy_back_paths).union(deleted_paths) - deleted_first),
+            )
             await _report_sync_lifecycle(
                 EnvironmentLifecyclePhase.COPY_BACK_PUBLICATION,
                 EnvironmentLifecycleProgressStatus.STARTED,
@@ -2759,6 +2813,8 @@ class SyncBinding(WorkspaceBinding):
                             git_mode = (
                                 _tar_member_git_mode(member) if self.preserve_git_modes else None
                             )
+                            if expected is None and path in replaced_directories:
+                                await self._prune_replaced_directory(source, path)
                             try:
                                 if self.preserve_git_modes:
                                     if not isinstance(source, WorkspaceGitModeMutator):
@@ -3032,6 +3088,7 @@ class SyncBinding(WorkspaceBinding):
                     "SyncBinding recovery state cannot be captured while finalizing."
                 )
             source_paths = list(state.source_paths)
+            replaced_directories = sorted(state.replaced_directories)
             target_baseline_paths = list(state.target_baseline_paths)
             source_revisions = [
                 {
@@ -3064,6 +3121,7 @@ class SyncBinding(WorkspaceBinding):
                 "source_paths": source_paths,
                 "target_baseline_paths": target_baseline_paths,
                 "source_revisions": source_revisions,
+                "replaced_directories": replaced_directories,
                 "path": bound.path,
                 "metadata": copy_json_value(bound.metadata, "binding metadata"),
                 "snapshot": snapshot,
@@ -3172,6 +3230,10 @@ class SyncBinding(WorkspaceBinding):
 
         source_paths = paths("source_paths")
         target_baseline_paths = paths("target_baseline_paths")
+        # State saved before this was recorded has none.
+        replaced_directories = (
+            paths("replaced_directories") if "replaced_directories" in state else ()
+        )
         raw_revisions = state.get("source_revisions")
         if type(raw_revisions) is not list or len(raw_revisions) > self.max_files:
             raise ValueError("SyncBinding recovery source_revisions must be a bounded list.")
@@ -3241,6 +3303,7 @@ class SyncBinding(WorkspaceBinding):
             target_id=target.id,
             target_resource_key=target_resource_key,
             recovered=True,
+            replaced_directories=frozenset(replaced_directories),
         )
         with self._state_lock:
             existing = self._states.get(generation)
@@ -3376,6 +3439,7 @@ class SyncBinding(WorkspaceBinding):
                     source_paths=source_paths,
                     target_baseline_paths=target_baseline_paths,
                     source_revisions=source_revisions,
+                    replaced_directories=frozenset(),
                     phase="active",
                 )
             else:
@@ -5128,6 +5192,32 @@ def _require_sync_git_mode(result: WorkspaceReadResult, path: str) -> WorkspaceG
 
 def _git_mode_tar_bits(git_mode: WorkspaceGitMode) -> int:
     return 0o755 if git_mode == "100755" else 0o644
+
+
+def _sync_replaced_directories(
+    copy_back_paths: Collection[str], deleted_paths: Collection[str]
+) -> tuple[frozenset[str], frozenset[str]]:
+    """The deletions that must precede every write, and the directories a file replaces.
+
+    A path can't be both a file and a directory: files under a path that becomes a file go
+    first, and so does a file whose path becomes a directory."""
+
+    written = frozenset(copy_back_paths)
+    written_parents = {parent for path in written for parent in _sync_parent_paths(path)}
+    first = set()
+    replaced = set()
+    for path in deleted_paths:
+        obstructing = written.intersection(_sync_parent_paths(path))
+        replaced.update(obstructing)
+        if obstructing or path in written_parents:
+            first.add(path)
+    return frozenset(first), frozenset(replaced)
+
+
+def _sync_parent_paths(path: str) -> Iterator[str]:
+    while "/" in path:
+        path = path.rpartition("/")[0]
+        yield path
 
 
 def _tar_member_git_mode(member: tarfile.TarInfo) -> WorkspaceGitMode:
