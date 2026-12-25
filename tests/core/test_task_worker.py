@@ -4329,6 +4329,73 @@ def test_unproductive_continuations_are_bounded_and_fail_the_task(
     assert task.error["unproductive_interrupted_handoffs"] == 3
 
 
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_input_during_stall_disposition_lookup_allows_continuation(
+    sqlite_resources, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    async def scenario() -> None:
+        async with sqlite_resources as resources:
+            if backend == "sqlite":
+                sessions = resources.own(SQLiteSessionStore(resources.path("sessions.db")))
+                tasks = resources.own(SQLiteTaskStore(resources.path("tasks.db")))
+            else:
+                sessions, tasks = InMemorySessionStore(), InMemoryTaskStore()
+            app = CayuApp(session_store=sessions, task_store=tasks, enable_logging=False)
+            app.register_provider(ScriptedModelProvider([]), default=True)
+            app.register_agent(AgentSpec(name="worker-agent", model="scripted-model"))
+            load = task_worker_module._load_disposition_task
+            queued = False
+
+            async def load_with_input(store, task_id, original):
+                nonlocal queued
+                if not queued:
+                    accepted = await app.enqueue_session_message(
+                        EnqueueSessionMessageRequest(
+                            session_id="session",
+                            idempotency_key="new-input",
+                            content="Here are the missing details.",
+                            delivery_mode=SessionMessageDeliveryMode.NEXT_TURN,
+                            admit_idle=True,
+                        )
+                    )
+                    assert accepted.event.type is EventType.SESSION_MESSAGE_QUEUED
+                    queued = True
+                return await load(store, task_id, original)
+
+            async def handler(_app, task, worker_id):
+                assert queued
+                await complete_managed_task(tasks, task, worker_id, {"continued": True})
+
+            async with app:
+                await _seed_receipt_backed_continuation(
+                    app, tasks, task_id="task", session_id="session"
+                )
+                for handoff_id in ("first", "second"):
+                    await sessions.append_event(
+                        "session",
+                        event_with_runtime_payload_authority(
+                            _handoff_event(handoff_id, progress=0), "task_id", "handoff_id"
+                        ),
+                    )
+                monkeypatch.setattr(task_worker_module, "_load_disposition_task", load_with_input)
+                await run_task_worker(
+                    app,
+                    tasks,
+                    handler,
+                    worker_id="next",
+                    recovered_interrupted_task_handler=handler,
+                    max_unproductive_interrupted_handoffs=2,
+                    reclaim=False,
+                    recover_interrupted_handoffs=False,
+                    max_tasks=1,
+                )
+                current = await tasks.load_task("task")
+                assert queued
+                assert current is not None and current.status is TaskStatus.COMPLETED
+
+    asyncio.run(scenario())
+
+
 class _UnproductiveHistoryStore:
     """Answer the worker's handoff-history reads from an in-order event list."""
 
@@ -4392,11 +4459,12 @@ def _progress_event() -> Event:
     return Event(type=EventType.MODEL_COMPLETED, session_id="session", payload={})
 
 
-def _count_handoffs(store: object, *, cap: int = 8) -> int:
+def _count_handoffs(store: object, *, progress_sequence: int = 0, cap: int = 8) -> int:
     return asyncio.run(
         task_worker_module._count_unproductive_interrupted_handoffs(
             _HistoryApp(store),
             SimpleNamespace(id="task", session_id="session"),
+            progress_sequence=progress_sequence,
             cap=cap,
         )
     )
@@ -4415,8 +4483,13 @@ def test_unproductive_handoff_count_ignores_handoffs_published_after_progress() 
         _handoff_event("diagnostic", progress=2, status="pending"),
     ]
 
-    assert _count_handoffs(_UnproductiveHistoryStore(events)) == 1
+    assert _count_handoffs(_UnproductiveHistoryStore(events), progress_sequence=2) == 1
     assert _count_handoffs(_FailingHistoryStore()) == 0
+
+
+def test_unreadable_session_progress_has_no_sequence() -> None:
+    app = _HistoryApp(_FailingHistoryStore())
+    assert asyncio.run(task_worker_module._session_progress_sequence(app, "session")) is None
 
 
 def test_unproductive_handoff_count_pages_past_diagnostic_events(
@@ -4444,6 +4517,7 @@ def test_unproductive_handoff_count_reaches_large_configured_bound() -> None:
         count = await task_worker_module._count_unproductive_interrupted_handoffs(
             _HistoryApp(_UnproductiveHistoryStore(events)),
             SimpleNamespace(id="task", session_id="session"),
+            progress_sequence=0,
             cap=20_000,
         )
         assert count == 20_000
