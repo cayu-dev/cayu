@@ -44,8 +44,7 @@ top-level commands are:
   and `rollback` for immutable releases, including [candidate releases](#candidate-releases),
   [downloading a release's source](#downloading-a-releases-source) and
   [cancelling, resuming and destroying a release](#cancelling-resuming-and-destroying-a-release);
-- `runtimes list|status|hold|release-hold|retire` for
-  [retained runtime artifacts](#retained-runtime-artifacts);
+- `runtimes list|status` for [retained runtime artifacts](#retained-runtime-artifacts);
 - `service check|credentials|database|destroy|health|logs|pause|quarantine|redeploy|restart|resume|sleep|status|wake`
   for Agent infrastructure, [publishing its Release again](#redeploying-an-agents-service),
   [its own post-deploy check](#operator-check), [its health](#an-agents-health) and
@@ -5407,26 +5406,19 @@ Bind one with `cayu cloud connections bind SLOT CONNECTION --application AGENT`.
 
 ## Retained runtime artifacts
 
-Cloud retains the immutable runtime artifacts an Agent's Releases ran on, and retires them once
-nothing needs them. `runtimes list|status` show them, for anyone who may see the Agent, and an
-Organization's developers and admins change one's lifecycle:
+Cloud retains the immutable runtime artifacts an Agent's Releases ran on. `runtimes list|status`
+show them, for anyone who may see the Agent:
 
 ```console
 cayu cloud runtimes list --application my-agent
 cayu cloud runtimes status rta_123 --application my-agent
-cayu cloud runtimes hold rta_123 --application my-agent --reason "Keep for review."
-cayu cloud runtimes release-hold rta_123 --application my-agent
-cayu cloud runtimes retire rta_123 --application my-agent
 ```
 
-`hold` keeps the artifact from being retired and records `--reason` with it, `release-hold`
-lets it be retired again, and `retire` retires it now
-(`POST /v1/applications/{id}/runtime-artifacts/{artifact}/hold|release-hold|retire`); each prints
-the artifact as Cloud answers it. They change the Agent, so they say which Organization they act
-in and are refused outside the one it deploys to
-([Where an Agent deploys](#where-an-agent-deploys)). To destroy one of the Agent's Releases and
-wait until it is gone, use `cayu cloud deployment destroy DEPLOYMENT_ID --application my-agent
---wait` ([Cancelling, resuming and destroying a release](#cancelling-resuming-and-destroying-a-release)).
+Cloud retires a runtime artifact when the last Release that runs it is destroyed, and deletes its
+image 30 days later, unless a hold placed with an earlier CLI still keeps it. To keep a Release
+you can still roll back to, don't destroy it. To destroy one and wait until it is gone, use
+`cayu cloud deployment destroy DEPLOYMENT_ID --application my-agent --wait`
+([Cancelling, resuming and destroying a release](#cancelling-resuming-and-destroying-a-release)).
 
 ## The install's operator
 

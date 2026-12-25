@@ -247,8 +247,6 @@ _SERVICE_STATUSES = _SERVICE_FAILURES | _SERVICE_IN_PROGRESS | _SERVICE_READY | 
 _SWITCH_REFUSED_SERVICE_ACTIONS = frozenset(
     {"destroy", "pause", "restart", "resume", "sleep", "wake"}
 )
-# The `runtimes` commands that change a retained runtime artifact.
-_RUNTIME_CHANGES = ("hold", "release-hold", "retire")
 # The commands that change something, and how each names what it changes: "agent" names an
 # Agent by any reference `_application_id` resolves, "agent_slug" by its exact slug (its id), and
 # "organization" changes the Organization itself. Each says which Organization it acts in, and
@@ -371,9 +369,7 @@ _CHANGING_COMMANDS: dict[tuple[str, ...], str] = {
     ("connections", "bind"): "agent",
     ("connections", "unbind"): "agent",
     ("connections", "run-tool"): "agent",
-    # Holding, releasing or retiring a runtime artifact, and setting up or restarting the
-    # activity reader, change one Agent.
-    **{("runtimes", action): "agent" for action in _RUNTIME_CHANGES},
+    # Setting up or restarting the activity reader changes one Agent.
     **{("activity", "reader", action): "agent" for action in READER_CHANGES},
 }
 _ORGANIZATION_HELP = (
@@ -1713,12 +1709,8 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
 
     runtimes = commands.add_parser(
         "runtimes",
-        help="Inspect, hold, release or retire retained runtime artifacts.",
-        description=(
-            "Inspect the immutable runtime artifacts Cloud retains for an Agent, and change "
-            "one's lifecycle: hold it so it is never retired, release that hold, or retire it "
-            "now. Cloud lets the Organization's developers and admins change them."
-        ),
+        help="Inspect retained runtime artifacts.",
+        description="Inspect the immutable runtime artifacts Cloud retains for an Agent.",
     )
     runtime_commands = runtimes.add_subparsers(dest="runtime_command", required=True)
     runtime_list = runtime_commands.add_parser(
@@ -1732,16 +1724,6 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
     )
     runtime_status.add_argument("artifact_id")
     runtime_status.add_argument("--application", required=True, help=APPLICATION_HELP)
-    for action, summary in (
-        ("hold", "Keep the artifact from being retired, with a reason Cloud records."),
-        ("release-hold", "Release the artifact's hold, so it can be retired again."),
-        ("retire", "Retire the artifact now."),
-    ):
-        change = runtime_commands.add_parser(action, help=summary, description=summary)
-        change.add_argument("artifact_id", help="The runtime artifact's id.")
-        change.add_argument("--application", required=True, help=APPLICATION_HELP)
-        if action == "hold":
-            change.add_argument("--reason", required=True, help="Why it must be kept.")
 
     service = commands.add_parser(
         "service",
@@ -6663,15 +6645,7 @@ def _runtimes(
         if not artifact.strip():
             # An empty variable in a script must never send an empty id.
             raise CloudCommandError("invalid_input", "The runtime artifact id must not be empty.")
-        path = f"{collection}/{quote(artifact, safe='')}"
-        if action == "status":
-            result = client.request("GET", path)
-        elif action == "hold":
-            if not arguments.reason.strip():
-                raise CloudCommandError("invalid_input", "--reason must not be empty.")
-            result = client.request("POST", f"{path}/hold", payload={"reason": arguments.reason})
-        else:
-            result = client.request("POST", f"{path}/{action}")
+        result = client.request("GET", f"{collection}/{quote(artifact, safe='')}")
     return {
         "operation": f"runtimes.{action}",
         "result": result,
