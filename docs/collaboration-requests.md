@@ -1026,6 +1026,24 @@ commands. It supports `ALL_SUCCESS`, `ALL_SETTLED`, `ANY_SUCCESS`, and
 and retention responsibility without starting a model, tool, session, or
 background worker.
 
+A wait names at most 64 targets, and in practice fewer. Its whole record, the
+complete request commands included, must fit in 64 KiB, and construction reserves
+room for the largest terminal record it could reach. Short requests leave room
+for about five or six targets; longer request text leaves room for fewer. A wait
+over the limit is refused when it is constructed, with an error that states its
+number of targets.
+
+A session-bound wait also carries its continuation ticket, which leaves room for
+about five short requests. The session's own record has a separate 64 KiB limit,
+and a `service_policy` other than `"none"` reserves part of it for the service
+history, which leaves room for about four targets. A run that exceeds either
+limit fails before its first model request, with the number of targets in the
+error.
+
+Retained evidence holds an outcome's `commitment` when it is a SHA-256 digest,
+with or without the `sha256:` prefix. Any other commitment is retained as its
+SHA-256; the original stays on the request's outcome receipt.
+
 Use `register_collaboration_wait()` once, then
 `observe_collaboration_wait()` to catch up the authenticated request-source
 frontiers and record evidence. The first qualifying evidence manifest is

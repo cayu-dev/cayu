@@ -7,6 +7,7 @@ owner perform those responsibilities.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Literal, cast
@@ -45,6 +46,9 @@ WaitResult = Literal["success", "settled", "failure", "unavailable"]
 MAX_WAIT_TARGETS = 64
 MAX_WAIT_EVIDENCE = 64
 MAX_WAIT_EVENTS = 128
+# A bare or algorithm-prefixed SHA-256, the forms every Cayu commitment uses.
+_RETAINED_DIGEST = re.compile(r"(?:sha256:)?[0-9a-fA-F]{64}")
+_RETAINED_DIGEST_BYTES = len("sha256:") + 64
 
 
 class ParticipantSessionWaitExclusionReceipt(ContractValue):
@@ -122,6 +126,22 @@ class CollaborationWait(ContractValue):
             if key not in seen:
                 seen.add(key)
                 unique.append(target)
+        fixed = {
+            name: item
+            for name, item in cast("dict[str, object]", value).items()
+            if name != "targets"
+        }
+        try:
+            size = (
+                len(_encoded(fixed))
+                + len('"targets":[]')
+                + sum(len(key) + len(",") for key in seen)
+            )
+        except (AttributeError, TypeError, ValueError):
+            return value
+        # The base input bound would refuse this too, without naming the targets.
+        if size > MAX_ENVELOPE_BYTES:
+            raise ValueError(_capacity_message(len(unique)))
         if len(unique) == len(raw_targets):
             return value
         copied = dict(value)
@@ -193,13 +213,11 @@ class CollaborationWait(ContractValue):
                 }
             ):
                 raise ValueError("Session ticket differs from the wait contract.")
-        encoded = _encoded(self)
-        if len(encoded) > MAX_ENVELOPE_BYTES:
-            raise ValueError("Wait registration exceeds its envelope.")
         # Admission must prove that the largest mandatory terminal snapshot
         # can fit, not merely that registration fits.  Evidence is source
         # owned and bounded independently from the request commands, so use a
-        # conservative serialized probe for every distinct target.
+        # conservative serialized probe for every distinct target.  The probe
+        # embeds this registration, so it bounds the registration as well.
         _require_terminal_capacity(self)
         return self
 
@@ -444,8 +462,12 @@ def _require_terminal_capacity(wait: CollaborationWait) -> None:
     No constructed probe is returned to a caller or persisted.
     """
     maximum = MAX_PORTABLE_JSON_INTEGER
-    # Identifier permits up to 512 UTF-8 bytes; JSON control escapes expand
-    # each byte to six. Source commitments need not be SHA-256 strings.
+    # The store ingests evidence through ``retained_evidence``, which bounds
+    # these per-target values.
+    digest = "0" * _RETAINED_DIGEST_BYTES
+    # A delivery receipt is one value per wait and is retained as given:
+    # Identifier permits 512 UTF-8 bytes and JSON control escapes expand each
+    # byte to six.
     identifier = "\x01" * 512
     refs = tuple(target.intent.selection.reference for target in wait.targets)
     evidence = tuple(
@@ -456,8 +478,8 @@ def _require_terminal_capacity(wait: CollaborationWait) -> None:
             source_sequence=maximum,
             accepted_at_ms=maximum,
             observed_at_ms=maximum,
-            receipt_digest=identifier,
-            commitment=identifier,
+            receipt_digest=digest,
+            commitment=digest,
         )
         for ref in refs
     )
@@ -470,7 +492,7 @@ def _require_terminal_capacity(wait: CollaborationWait) -> None:
                 sequence=index + 2,
                 kind="evidence",
                 target=ref,
-                evidence_digest=identifier,
+                evidence_digest=digest,
             )
             for index, ref in enumerate((*refs, *refs))
         ),
@@ -512,8 +534,40 @@ def _require_terminal_capacity(wait: CollaborationWait) -> None:
         update={"state": "unavailable", "election": None, "terminal_at_ms": maximum}
     )
     for probe in (pending, released, refused):
-        if len(_encoded(probe)) > MAX_ENVELOPE_BYTES:
-            raise ValueError("Wait terminal representation exceeds its envelope.")
+        try:
+            fits = len(_encoded(probe)) <= MAX_ENVELOPE_BYTES
+        except ValueError:
+            # The contract walk refuses an oversized probe before it is encoded.
+            fits = False
+        if not fits:
+            raise ValueError(_capacity_message(len(refs)))
+
+
+def _capacity_message(targets: int) -> str:
+    return (
+        f"A wait over {targets} target(s) cannot reserve its terminal record within "
+        f"{MAX_ENVELOPE_BYTES} bytes; use fewer or smaller requests."
+    )
+
+
+def retained_evidence(evidence: WaitEvidence) -> WaitEvidence:
+    """Bound source-chosen text to the size reserved for it at registration.
+
+    A failed or declined outcome may carry any identifier as its commitment.
+    The full value stays on the outcome receipt, which ``receipt_digest`` binds.
+    """
+
+    def bounded(value: str) -> str:
+        if _RETAINED_DIGEST.fullmatch(value) is not None:
+            return value
+        return sha256(value.encode("utf-8")).hexdigest()
+
+    return evidence.model_copy(
+        update={
+            "receipt_digest": bounded(evidence.receipt_digest),
+            "commitment": None if evidence.commitment is None else bounded(evidence.commitment),
+        }
+    )
 
 
 def ref_key(reference: RequestRef | ObjectRef) -> str:

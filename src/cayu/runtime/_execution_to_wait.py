@@ -69,6 +69,16 @@ class _ExecutionToWait:
             or invocation.binding.session_instance_id != self.session_instance_id
         ):
             raise PermissionError("Execution wait belongs to another session incarnation.")
+        if self.registration is not None:
+            # The ticket is part of the registered wait and can push it over its
+            # limit. A stored ticket for an invalid wait could never be cleaned up.
+            CollaborationWait.model_validate(
+                self.registration.wait.model_copy(
+                    update={
+                        "delivery_ticket": self.owner.ticket(self.intent, invocation=invocation)
+                    }
+                )
+            )
         prepared = await self.owner.prepare(self.intent, invocation=invocation)
         if self.registration is not None:
             wait = self.registration.wait.model_copy(

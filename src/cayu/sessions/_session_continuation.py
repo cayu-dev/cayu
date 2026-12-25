@@ -41,8 +41,10 @@ CONTINUATION_MAX_TARGETS = 64
 CONTINUATION_MAX_RELEASED_RETIREMENT_BYTES = 512
 CONTINUATION_MAX_DIGEST_BYTES = 256
 CONTINUATION_MAX_LATCH_EVIDENCE_BYTES = 8192
-CONTINUATION_MAX_CONSUMPTION_EVIDENCE_BYTES = 12288
-CONTINUATION_MAX_RETIREMENT_EVIDENCE_BYTES = 4096
+# The most these contracts' own field limits permit, with every character
+# JSON-escaped. Any slack here is taken from the targets a ticket can hold.
+CONTINUATION_MAX_CONSUMPTION_EVIDENCE_BYTES = 8960
+CONTINUATION_MAX_RETIREMENT_EVIDENCE_BYTES = 1792
 CONTINUATION_MAX_EVENTS = 8
 CONTINUATION_MAX_RECOVERY_WRITER_BYTES = 2048
 CONTINUATION_MAX_EVENT_BYTES = 512
@@ -56,6 +58,18 @@ CONTINUATION_SERVICE_PREFIX = CONTINUATION_OPERATION_PREFIX + "service:"
 
 class ContinuationConflict(ValueError):
     """A continuation key was reused with different authority or state."""
+
+
+class ContinuationCapacityExceeded(ContinuationConflict):
+    """A ticket's targets leave no room for its mandatory terminal evidence."""
+
+    def __init__(self, targets: int) -> None:
+        super().__init__(
+            f"A session wait over {targets} target(s) cannot reserve its terminal evidence "
+            f'within {MAX_ENVELOPE_BYTES} bytes; use fewer targets, or service_policy "none" '
+            "when the wait needs no temporary service."
+        )
+        self.targets = targets
 
 
 class ContinuationUnavailable(RuntimeError):

@@ -47,6 +47,9 @@ from cayu.sessions._session_continuation import (
 from cayu.sessions._session_continuation import (
     CONTINUATION_SERVICE_PREFIX as CONTINUATION_SERVICE_PREFIX,
 )
+from cayu.sessions._session_continuation import (
+    ContinuationCapacityExceeded as ContinuationCapacityExceeded,
+)
 from cayu.sessions._session_continuation import ContinuationConflict as ContinuationConflict
 from cayu.sessions._session_continuation import ContinuationConsumption as ContinuationConsumption
 from cayu.sessions._session_continuation import ContinuationEvent as ContinuationEvent

@@ -650,12 +650,13 @@ class CollaborationStore(ABC):
             election_digest,
             evaluate_wait,
             ref_key,
+            retained_evidence,
             source_key,
             wait_operation_key,
         )
 
         wait = prepare_contract(CollaborationWait, wait, redactor=redactor)
-        evidence = prepare_contract(WaitEvidence, evidence, redactor=redactor)
+        evidence = retained_evidence(prepare_contract(WaitEvidence, evidence, redactor=redactor))
         key = wait_operation_key(wait)
         async with self._transaction(initialized.binding.application_scope, write=True) as tx:
             raw = await tx.get("operations", key)
@@ -676,6 +677,8 @@ class CollaborationStore(ABC):
                 None,
             )
             if prior is not None:
+                # Earlier releases retained the source's commitment verbatim.
+                prior = retained_evidence(prior)
                 prior_without_ingestion = prior.model_copy(update={"ingestion_sequence": 0})
                 if prior_without_ingestion == evidence and not (
                     snapshot.state == "pending" and now >= deadline_ms(wait.deadline)

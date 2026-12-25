@@ -22,6 +22,7 @@ from cayu.collaboration._contracts import (
     ExactNotFound,
     OwnerRef,
 )
+from cayu.collaboration._preparation import contract_bytes
 from cayu.collaboration.access import CollaborationAccessDenied
 from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.collaboration.requests import RequestControl
@@ -30,6 +31,7 @@ from cayu.collaboration.waits import (
     WaitEvidence,
     WaitSnapshot,
     request_object_ref,
+    retained_evidence,
     source_key,
 )
 from cayu.evals.testing import ScriptedModelProvider
@@ -455,6 +457,135 @@ async def test_wait_normalizes_identical_duplicate_targets(stores):
     assert len(registered.registration.wait.targets) == 1
 
 
+async def wait_targets(application, resolver, values, count, **changes):
+    """Accept distinct requests that one wait can cover together."""
+    return [
+        await application.accept_collaboration_request(
+            values[4].model_copy(
+                update={
+                    "operation": values[1].operation(f"wait-target-request-{index}"),
+                    **changes,
+                }
+            ),
+            context=resolver.context,
+        )
+        for index in range(count)
+    ]
+
+
+async def test_quorum_of_two_of_three_registers_and_elects(stores):
+    application, resolver, values = await public_setup(stores())
+    sources = await wait_targets(application, resolver, values, 3)
+    wait = wait_for(
+        sources[0],
+        values[1],
+        predicate="QUORUM_SUCCESS",
+        threshold=2,
+        targets=[source.expected for source in sources],
+    )
+    registered = await application.register_collaboration_wait(wait, context=resolver.context)
+    assert len(registered.registration.wait.targets) == 3
+    pending = await application.observe_collaboration_wait(wait, context=resolver.context)
+    assert pending.state == "pending"
+    for index, source in enumerate(sources[:2]):
+        await application.control_collaboration_request(
+            RequestControl(
+                operation=values[1].operation(f"quorum-cancel-{index}"),
+                expected=source.expected,
+                expected_revision=1,
+                kind="cancel",
+            ),
+            context=resolver.context,
+        )
+    elected = await application.observe_collaboration_wait(wait, context=resolver.context)
+    assert elected.state == "elected"
+    assert elected.election is not None
+    assert elected.election.result == "failure"
+    assert await application.inspect_collaboration_wait(wait, context=resolver.context) == elected
+
+
+async def test_largest_admitted_wait_stores_its_largest_terminal_record(stores):
+    """Admission is a promise: no source evidence can make the election unwritable."""
+    store = stores()
+    application, resolver, values = await public_setup(store)
+    # Sized so that five requests almost fill the envelope and six exceed it.
+    sources = await wait_targets(application, resolver, values, 6, content="x" * 2800)
+    targets = [source.expected for source in sources]
+    with pytest.raises(ValueError, match=r"wait over 6 target\(s\)"):
+        wait_for(sources[0], values[1], predicate="ALL_SETTLED", targets=targets)
+    wait = wait_for(sources[0], values[1], predicate="ALL_SETTLED", targets=targets[:5])
+    await application.register_collaboration_wait(wait, context=resolver.context)
+    commitment = "\x01" * 512
+    snapshot = None
+    for status in ("unavailable", "failure"):
+        for source in sources[: len(wait.targets)]:
+            snapshot = await store.record_wait_evidence(
+                values[1],
+                wait,
+                WaitEvidence(
+                    target=source.expected.intent.selection.reference,
+                    status=status,
+                    source_sequence=2**53 - 1,
+                    accepted_at_ms=1,
+                    observed_at_ms=1,
+                    receipt_digest=sha256(status.encode()).hexdigest(),
+                    commitment=commitment,
+                ),
+                redactor=SecretRedactor(),
+            )
+    assert snapshot is not None
+    assert snapshot.state == "elected"
+    assert 60_000 < len(contract_bytes(snapshot, redactor=SecretRedactor())) <= 64 * 1024
+    assert {item.commitment for item in snapshot.evidence} == {
+        sha256(commitment.encode()).hexdigest()
+    }
+    assert await application.inspect_collaboration_wait(wait, context=resolver.context) == snapshot
+
+
+def test_retained_evidence_keeps_digests_and_hashes_other_text():
+    digest = sha256(b"declined").hexdigest()
+    for kept in (digest, digest.upper(), f"sha256:{digest}", f"sha256:{digest.upper()}"):
+        evidence = WaitEvidence.model_construct(receipt_digest=digest, commitment=kept)
+        assert retained_evidence(evidence).commitment == kept
+    evidence = WaitEvidence.model_construct(receipt_digest=digest, commitment="gave up")
+    assert retained_evidence(evidence).commitment == sha256(b"gave up").hexdigest()
+
+
+async def test_wait_replays_evidence_stored_with_a_verbatim_commitment(stores, monkeypatch):
+    """Earlier releases stored the source's commitment as given."""
+    from cayu.collaboration import waits
+
+    store = stores()
+    application, resolver, values = await public_setup(store)
+    sources = await wait_targets(application, resolver, values, 2)
+    wait = wait_for(
+        sources[0],
+        values[1],
+        predicate="ALL_SETTLED",
+        targets=[source.expected for source in sources],
+    )
+    await application.register_collaboration_wait(wait, context=resolver.context)
+    evidence = WaitEvidence(
+        target=sources[0].expected.intent.selection.reference,
+        status="failure",
+        source_sequence=2,
+        accepted_at_ms=1,
+        observed_at_ms=1,
+        receipt_digest=sha256(b"outcome").hexdigest(),
+        commitment="operator gave up",
+    )
+    with monkeypatch.context() as earlier_release:
+        earlier_release.setattr(waits, "retained_evidence", lambda value: value)
+        stored = await store.record_wait_evidence(
+            values[1], wait, evidence, redactor=SecretRedactor()
+        )
+    assert stored.evidence[0].commitment == "operator gave up"
+    replayed = await store.record_wait_evidence(
+        values[1], wait, evidence, redactor=SecretRedactor()
+    )
+    assert replayed == stored
+
+
 async def test_wait_rejects_maximum_terminal_envelope_before_registration(stores):
     application, resolver, values = await public_setup(stores())
     source = await application.accept_collaboration_request(values[4], context=resolver.context)
@@ -462,16 +593,25 @@ async def test_wait_rejects_maximum_terminal_envelope_before_registration(stores
     for index in range(64):
         operation = values[1].operation(f"maximum-wait-target-{index}")
         request = values[4].model_copy(update={"operation": operation})
+        selection = source.expected.intent.selection
+        reference = selection.reference.model_copy(update={"request_id": f"request-{index}"})
         targets.append(
             source.expected.model_copy(
                 update={
                     "operation": operation,
-                    "intent": source.expected.intent.model_copy(update={"request": request}),
+                    "intent": source.expected.intent.model_copy(
+                        update={
+                            "request": request,
+                            "selection": selection.model_copy(update={"reference": reference}),
+                        }
+                    ),
                 }
             )
         )
-    with pytest.raises(ValueError, match="Invalid or oversized"):
-        wait_for(source, values[1], targets=targets)
+    # Refused by the terminal reservation, by the wait's own size, and far beyond both.
+    for count in (7, 8, 9, 64):
+        with pytest.raises(ValueError, match=rf"wait over {count} target\(s\).* 65536 bytes"):
+            wait_for(source, values[1], targets=targets[:count])
 
 
 async def test_wait_source_pin_blocks_cross_generation_retirement_until_release(stores):

@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 from tests.core.test_collaboration_request_foundation import public_setup
-from tests.core.test_collaboration_waits import wait_for
+from tests.core.test_collaboration_waits import wait_for, wait_targets
 from tests.core.test_participant_identity import CONTEXT
 from tests.core.test_participant_identity import stores as stores
 
@@ -68,6 +68,89 @@ async def test_public_missing_wait_cleanup_after_namespace_transition(
     await test_public_execution_wait_authenticates_and_binds_the_complete_wait(
         stores, tmp_path, request, monkeypatch, False, "registration", namespace_transition
     )
+
+
+@pytest.mark.parametrize(
+    "target_count,service_policy,parks",
+    (
+        (3, "clarification", True),
+        (5, "none", True),
+        (5, "clarification", False),
+        # The wait fits on its own, but not once it carries the session's ticket.
+        (6, "none", False),
+    ),
+)
+async def test_execution_parks_on_several_targets_or_names_their_number(
+    stores, tmp_path, request, target_count, service_policy, parks
+):
+    source = stores()
+    if isinstance(source, InMemoryCollaborationStore):
+        store = InMemorySessionStore()
+    elif isinstance(source, SQLiteCollaborationStore):
+        store = SQLiteSessionStore(tmp_path / "several-targets.sqlite")
+    else:
+        store = PostgresSessionStore(
+            request.getfixturevalue("postgres_dsn"), schema_mode=SchemaMode.CREATE
+        )
+    try:
+        application, resolver, values = await public_setup(source, session_store=store)
+        initialized = values[1]
+        receipts = await wait_targets(application, resolver, values, target_count)
+        wait = wait_for(
+            receipts[0], initialized, targets=[receipt.expected for receipt in receipts]
+        ).model_copy(update={"service_policy": service_policy})
+        provider = ScriptedModelProvider(
+            [
+                [
+                    ModelStreamEvent.text_delta("Ready to wait."),
+                    ModelStreamEvent.completed({"finish_reason": "stop"}),
+                ]
+            ]
+        )
+        application.register_provider(provider, default=True)
+        application.register_agent(AgentSpec(name="root", model="model"))
+        creation = ParticipantSessionCreationRequest(
+            creation_key="several-targets:" + initialized.binding.application_scope,
+            request=RunRequest(agent_name="root", messages=[Message.text("user", "Then wait.")]),
+        )
+        participant = values[2].reference
+        session, _ = await application.create_participant_session(
+            creation, participant=participant, context=CONTEXT
+        )
+        events = [
+            event
+            async for event in application.execute_participant_session_to_wait(
+                ParticipantSessionExecutionRequest(
+                    request=creation.request.model_copy(update={"session_id": session.id}),
+                    session_instance_id=session.instance_id,
+                    execution_key="execute-and-wait",
+                ),
+                wait,
+                participant=participant,
+                context=CONTEXT,
+                wait_context=resolver.context,
+            )
+        ]
+        record = await store.load_continuation_ticket(
+            session.id,
+            session_instance_id=session.instance_id,
+            registration_key="execution-wait:" + continuation_digest(wait.operation),
+        )
+        if parks:
+            assert record is not None
+            assert record.ticket.state == "WAITING"
+            assert len(record.ticket.targets) == target_count
+            assert len(provider.requests) == 1
+        else:
+            assert record is None
+            assert provider.requests == []
+            failed = [event for event in events if event.type == EventType.SESSION_FAILED]
+            assert len(failed) == 1
+            assert f"wait over {target_count} target(s)" in str(failed[0].payload)
+    finally:
+        await source.close()
+        if not isinstance(store, InMemorySessionStore):
+            await store.close()
 
 
 @pytest.mark.parametrize("expired", (False, True))

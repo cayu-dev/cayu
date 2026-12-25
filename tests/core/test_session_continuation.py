@@ -1262,6 +1262,49 @@ async def _test_namespace_is_bound_to_session_incarnation() -> None:
         )
 
 
+def test_evidence_reserve_holds_the_largest_values_the_fields_accept() -> None:
+    """A smaller reserve would refuse evidence that earlier releases stored."""
+
+    async def run() -> None:
+        _, session, interaction_id = await _admitted_store()
+        ticket = _ticket(session, interaction_id)
+        waiting = ticket.model_copy(update={"state": "WAITING", "revision": 2})
+        # A control character takes six bytes in JSON, the most any character can.
+        text = "\x01" * 256
+        moment = "9999-12-31T23:59:59.999999+00:00"
+        consumption = ContinuationConsumption(
+            ticket=waiting,
+            latch=ContinuationLatch(
+                ticket=waiting,
+                wait_receipt_digest="a" * 64,
+                outcome_kind="success",
+                selected_manifest=(),
+                disclosure_digest="b" * 64,
+                latch_key="latch",
+                outcome_digest="c" * 64,
+                accepted_at=moment,
+            ),
+            continuation_id=text,
+            mode="queued",
+            input_digest=text,
+            profile_digest=text,
+            budget_digest=text,
+            service_digest="d" * 64,
+            admission_command_digest=text,
+            admission_expected_run_epoch=2**53 - 1,
+            admission_claimed=True,
+            admission_claim_id="\x01" * 128,
+            receipt_stage="prepared",
+            accepted_at=moment,
+        )
+        retirement = ContinuationRetirement(
+            ticket=ticket, control_id=text, reason="unavailable", retired_at=moment
+        )
+        assert consumption.continuation_id == retirement.control_id == text
+
+    asyncio.run(run())
+
+
 def test_namespace_is_bound_to_session_incarnation() -> None:
     asyncio.run(_test_namespace_is_bound_to_session_incarnation())
 

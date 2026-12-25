@@ -22,6 +22,7 @@ from cayu.sessions._session_continuation import (
     CONTINUATION_NAMESPACE_KEY,
     CONTINUATION_OPERATION_PREFIX,
     CONTINUATION_SERVICE_PREFIX,
+    ContinuationCapacityExceeded,
     ContinuationConflict,
     ContinuationEvent,
     ContinuationNamespace,
@@ -187,7 +188,7 @@ def require_reserved_capacity(preparation: ContinuationPreparation) -> None:
         + 1024
     )
     if required > MAX_ENVELOPE_BYTES:
-        raise ContinuationConflict("Continuation cannot reserve complete terminal evidence.")
+        raise ContinuationCapacityExceeded(len(ticket.targets))
 
 
 def service_receipt_epochs(record: ContinuationRecord) -> tuple[int, ...]:
