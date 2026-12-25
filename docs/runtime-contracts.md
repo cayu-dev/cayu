@@ -10533,9 +10533,11 @@ refuses raise `NativeStructuredOutputSchemaInvalid` with the offending JSON
 path, again with no persisted state changed. For OpenAI this covers strict
 mode's stable structural core (object root, `additionalProperties: false`,
 all properties in `required`, and internal resolvable `$ref`s with no sibling
-keys beyond `$defs`/`definitions` whose targets are held to the same rules);
-restrictions outside that core still surface as an OpenAI-side 400 at request
-time.
+keys beyond `$defs`/`definitions` whose targets are held to the same rules), and
+a `pattern` with a regex lookahead or lookbehind. Other restrictions still
+surface as an OpenAI-side 400 at request time. The Gateway provider checks the
+structural core only, since it also serves other vendors' models, so there a
+lookaround that the selected model refuses still surfaces at request time.
 OpenAI maps the spec to the Responses API
 `text.format` JSON-schema request shape. In native mode, Cayu does not inject the
 runtime final-output tool; it validates the final assistant text as JSON against

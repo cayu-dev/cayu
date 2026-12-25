@@ -3201,6 +3201,152 @@ def test_openai_native_schema_preflight_walks_anyof_and_items() -> None:
         )
 
 
+def _schema_with_pattern(pattern: str) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "titles": {
+                "type": "array",
+                "items": {"anyOf": [{"type": "string", "pattern": pattern}, {"type": "null"}]},
+            }
+        },
+        "required": ["titles"],
+        "additionalProperties": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("pattern", "construct"),
+    [
+        (r"^(?!x).*$", "(?!"),
+        (r"^(?=.{1,253}$)", "(?="),
+        (r"(?<=a)b", "(?<="),
+        (r"(?<!a)b", "(?<!"),
+        # An escaped backslash or a closed class leaves the group a real one.
+        (r"\\(?!x)", "(?!"),
+        (r"[\]](?!x)", "(?!"),
+        (r"[(?=](?!x)", "(?!"),
+    ],
+)
+def test_openai_native_schema_preflight_rejects_pattern_lookaround(
+    pattern: str, construct: str
+) -> None:
+    with pytest.raises(NativeStructuredOutputSchemaInvalid) as excinfo:
+        preflight_openai_native_structured_output_schema(_schema_with_pattern(pattern))
+
+    message = str(excinfo.value)
+    assert message.startswith("$/properties/titles/items/anyOf[0]/pattern: ")
+    assert f"'{construct}'" in message
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"^@[a-zA-Z0-9_]+$",
+        r"\S",
+        r"(?:a|b)",
+        r"(?P<name>a)",
+        r"(?<name>a)",
+        r"\(?!",
+        r"\(?=x",
+        r"[(?!]",
+        r"[^(?!]",
+        r"[](?!]",
+        r"[^](?!]",
+        r"[\](?!]",
+    ],
+)
+def test_openai_native_schema_preflight_accepts_pattern_without_lookaround(pattern: str) -> None:
+    preflight_openai_native_structured_output_schema(_schema_with_pattern(pattern))
+
+
+def test_openai_native_schema_preflight_ignores_lookaround_outside_pattern_keyword() -> None:
+    preflight_openai_native_structured_output_schema(
+        {
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "Such as (?!x)",
+                    "enum": ["(?!x)"],
+                }
+            },
+            "required": ["pattern"],
+            "additionalProperties": False,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("location", "path"),
+    [
+        *(
+            ({keyword: {"^a/b": {}}}, f"$/{keyword}/^a~1b")
+            for keyword in ("patternProperties", "$defs", "definitions", "dependentSchemas")
+        ),
+        *(({keyword: [{}]}, f"$/{keyword}[0]") for keyword in ("prefixItems", "oneOf", "allOf")),
+        *(
+            ({keyword: {}}, f"$/{keyword}")
+            for keyword in (
+                "items",
+                "contains",
+                "propertyNames",
+                "unevaluatedItems",
+                "unevaluatedProperties",
+                "not",
+                "if",
+                "then",
+                "else",
+            )
+        ),
+    ],
+)
+def test_openai_native_schema_preflight_checks_patterns_in_every_subschema(
+    location: dict[str, Any], path: str
+) -> None:
+    def fill(value: Any, subschema: dict[str, Any]) -> Any:
+        if type(value) is list:
+            return [subschema]
+        return {key: subschema for key in value} or subschema
+
+    def schema(subschema: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            **{keyword: fill(value, subschema) for keyword, value in location.items()},
+        }
+
+    with pytest.raises(NativeStructuredOutputSchemaInvalid) as excinfo:
+        preflight_openai_native_structured_output_schema(
+            schema({"type": "string", "pattern": "^(?!tmp-).+$"})
+        )
+    assert str(excinfo.value).startswith(f"{path}/pattern: ")
+    preflight_openai_native_structured_output_schema(
+        schema({"type": "string", "pattern": "^tag-.+$"})
+    )
+
+
+def test_openai_native_schema_preflight_checks_only_patterns_in_pattern_properties() -> None:
+    # The structural rules and $ref resolution do not reach these subschemas.
+    preflight_openai_native_structured_output_schema(
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "patternProperties": {
+                "^open_": {"type": "object", "properties": {"x": {"type": "string"}}},
+                "^self_": {"$ref": "#"},
+                "^missing_": {"$ref": "#/$defs/missing"},
+            },
+        }
+    )
+
+
+def test_openai_native_schema_preflight_scans_pattern_in_linear_time() -> None:
+    # Unclosed classes and trailing escapes are the shapes a scan could retry per character.
+    for pattern in ("[" * 200_000, "[" + "\\(" * 200_000 + "\\", "(?" * 200_000):
+        preflight_openai_native_structured_output_schema(_schema_with_pattern(pattern))
+
+
 def test_openai_provider_preflights_native_structured_output_schema() -> None:
     provider = OpenAIProvider(api_key="test-key", transport=RecordingTransport())
 

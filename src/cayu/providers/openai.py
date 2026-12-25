@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
+from collections import deque
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import replace
 from hashlib import sha256
@@ -260,6 +262,33 @@ _OPENAI_POINTER_INDEX_RE = re.compile(r"0|[1-9][0-9]*")
 # any schema OpenAI native mode accepts; NOT a model of OpenAI's (drifting)
 # nesting limit.
 _OPENAI_SCHEMA_PREFLIGHT_MAX_DEPTH = 128
+# Finds the lookaround groups of a regular expression in linear time. An escaped
+# character or a whole character class is consumed first, so "(?!" inside either
+# is text; an unclosed class runs to the end.
+_REGEX_LOOKAROUND_RE = re.compile(
+    r"\\.|\[\^?\]?(?:[^\]\\]|\\.)*\]?|(?P<lookaround>\(\?<?[=!])", re.DOTALL
+)
+# Every JSON Schema keyword that applies a subschema, by the shape of its value.
+_SCHEMA_MAP_KEYWORDS = (
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+)
+_SCHEMA_LIST_KEYWORDS = ("prefixItems", "anyOf", "oneOf", "allOf")
+_SCHEMA_VALUE_KEYWORDS = (
+    "items",
+    "additionalProperties",
+    "contains",
+    "propertyNames",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+)
 _OPENAI_NATIVE_CAPABILITY_MAX_MODELS = 256
 _OPENAI_NATIVE_CAPABILITY_MODEL_MAX_BYTES = 1024
 # Hosted tool entries of the Responses ``tools`` array, and a ``param`` that
@@ -6272,7 +6301,9 @@ def _openai_allowed_tool_selector(value: object) -> dict[str, str]:
     raise ValueError("OpenAI native dynamic-tool mode received an unsupported tool selector.")
 
 
-def preflight_openai_native_structured_output_schema(json_schema: dict[str, Any]) -> None:
+def preflight_openai_native_structured_output_schema(
+    json_schema: dict[str, Any], *, allow_pattern_lookaround: bool = False
+) -> None:
     """Reject a NATIVE structured-output schema OpenAI strict mode always refuses.
 
     Checks only the structural rules that have been invariant since strict
@@ -6280,10 +6311,13 @@ def preflight_openai_native_structured_output_schema(json_schema: dict[str, Any]
     set ``additionalProperties: false``, every ``properties`` key must appear
     in ``required``, and every ``$ref`` must resolve inside the document,
     carry no sibling keys beyond ``$defs``/``definitions``, and point at a
-    schema that itself satisfies these rules. Keyword-level limits are
+    schema that itself satisfies these rules. A ``pattern`` with a lookahead or
+    lookbehind is refused too: the API answers "regex lookaround is not
+    supported". ``allow_pattern_lookaround`` is for an adapter that sends this
+    format to other vendors' models as well. Other keyword-level limits are
     deliberately not checked: OpenAI has only ever relaxed them, so a denylist
-    would falsely reject schemas the API now accepts. Violations outside this
-    core still surface as an OpenAI-side 400.
+    would falsely reject schemas the API now accepts. Violations outside these
+    rules still surface as an OpenAI-side 400.
 
     Raises ``NativeStructuredOutputSchemaInvalid`` (a ``ValueError``) with the
     offending JSON path for schema-rule violations, and ``TypeError`` when
@@ -6300,6 +6334,8 @@ def preflight_openai_native_structured_output_schema(json_schema: dict[str, Any]
             "$: OpenAI native structured output requires the root schema to be an object type."
         )
     _walk_openai_strict_schema(json_schema, document=json_schema, path="$", walked_refs=set())
+    if not allow_pattern_lookaround:
+        _check_openai_patterns(json_schema)
 
 
 def _walk_openai_strict_schema(
@@ -6387,6 +6423,60 @@ def _walk_openai_strict_schema(
             walked_refs=walked_refs,
             depth=depth + 1,
         )
+
+
+def _check_openai_patterns(document: dict[str, Any]) -> None:
+    """Refuse a lookaround in the ``pattern`` of any subschema.
+
+    Separate from the structural walk, which leaves some keywords alone: only
+    the pattern rule reaches their subschemas. It uses no recursion, so it adds
+    no depth limit, and skips a ``$ref`` that does not resolve.
+    """
+
+    pending: deque[tuple[Any, str]] = deque([(document, "$")])
+    seen: set[int] = set()
+    while pending:
+        schema, path = pending.popleft()
+        if type(schema) is not dict or id(schema) in seen:
+            continue
+        seen.add(id(schema))
+        pattern = schema.get("pattern")
+        if type(pattern) is str:
+            _check_openai_pattern(pattern, path=f"{path}/pattern")
+        for keyword in _SCHEMA_MAP_KEYWORDS:
+            members = schema.get(keyword)
+            if type(members) is dict:
+                pending.extend(
+                    (member, f"{path}/{keyword}/{escape_json_pointer_segment(str(key))}")
+                    for key, member in members.items()
+                )
+        for keyword in _SCHEMA_LIST_KEYWORDS:
+            entries = schema.get(keyword)
+            if type(entries) is list:
+                pending.extend(
+                    (entry, f"{path}/{keyword}[{index}]") for index, entry in enumerate(entries)
+                )
+        pending.extend(
+            (schema[keyword], f"{path}/{keyword}")
+            for keyword in _SCHEMA_VALUE_KEYWORDS
+            if keyword in schema
+        )
+        ref = schema.get("$ref")
+        if type(ref) is str:
+            with contextlib.suppress(NativeStructuredOutputSchemaInvalid):
+                target = _resolve_openai_schema_ref(ref, document=document, path=path)
+                pending.append((target, f"${ref[1:]}"))
+
+
+def _check_openai_pattern(pattern: str, *, path: str) -> None:
+    for match in _REGEX_LOOKAROUND_RE.finditer(pattern):
+        lookaround = match["lookaround"]
+        if lookaround is not None:
+            raise NativeStructuredOutputSchemaInvalid(
+                f"{path}: OpenAI native structured output does not support regex lookaround "
+                f"(found {lookaround!r} at offset {match.start()}); write the pattern without "
+                "a lookahead or lookbehind."
+            )
 
 
 def _check_openai_object_schema(schema: dict[str, Any], *, path: str) -> None:

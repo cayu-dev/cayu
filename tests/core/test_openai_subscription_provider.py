@@ -21,6 +21,7 @@ from cayu.providers.base import (
     ModelRequest,
     ModelStreamDeadlineError,
     ModelStreamEventType,
+    NativeStructuredOutputSchemaInvalid,
 )
 from cayu.providers.deadlines import (
     ProviderDeadlineKind,
@@ -267,6 +268,22 @@ def test_subscription_provider_projects_native_hosted_web_search() -> None:
         "reasoning.encrypted_content",
         "web_search_call.action.sources",
     ]
+
+
+def test_subscription_provider_preflight_rejects_pattern_lookaround() -> None:
+    provider = OpenAISubscriptionProvider()
+
+    with pytest.raises(
+        NativeStructuredOutputSchemaInvalid, match=r"^\$/properties/x/pattern: .*lookaround"
+    ):
+        provider.preflight_native_structured_output_schema(
+            {
+                "type": "object",
+                "properties": {"x": {"type": "string", "pattern": "^(?!x).*$"}},
+                "required": ["x"],
+                "additionalProperties": False,
+            }
+        )
 
 
 def test_subscription_provider_hosted_web_search_preflight_uses_model_catalog() -> None:

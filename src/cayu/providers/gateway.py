@@ -356,7 +356,9 @@ class GatewayProvider(ChatCompletionsProvider):
     def preflight_native_structured_output_schema(self, json_schema: dict[str, Any]) -> None:
         from cayu.providers.openai import preflight_openai_native_structured_output_schema
 
-        preflight_openai_native_structured_output_schema(json_schema)
+        # OpenAI's models refuse a pattern with a lookaround. The Gateway also serves other
+        # vendors' models, and the model isn't known here.
+        preflight_openai_native_structured_output_schema(json_schema, allow_pattern_lookaround=True)
 
     def _request_options(self, request: ModelRequest) -> dict[str, Any]:
         """The request's options with the slot and native structured output in the

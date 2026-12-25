@@ -9,7 +9,12 @@ import pytest
 from cayu import AgentSpec, CayuApp, EventType, Message, ResumeRequest, RunRequest
 from cayu.context.structured_output import StructuredOutputSpec
 from cayu.providers import GatewayProvider, HttpxGatewayTransport
-from cayu.providers.base import ModelProviderError, ModelRequest, ModelStreamEventType
+from cayu.providers.base import (
+    ModelProviderError,
+    ModelRequest,
+    ModelStreamEventType,
+    NativeStructuredOutputSchemaInvalid,
+)
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.storage.sqlite import SQLiteSessionStore
 from cayu.tools.base import Tool, ToolEffect, ToolResult, ToolSpec
@@ -25,6 +30,19 @@ class EchoTool(Tool):
 
     async def run(self, ctx, args):
         return ToolResult(content="tool answer")
+
+
+def test_gateway_native_preflight_leaves_pattern_lookaround_to_the_selected_model():
+    provider = provider_for(lambda request: pytest.fail("preflight must not send a request"))
+    schema = {
+        "type": "object",
+        "properties": {"x": {"type": "string", "pattern": "^(?!x).*$"}},
+        "required": ["x"],
+        "additionalProperties": False,
+    }
+    provider.preflight_native_structured_output_schema(schema)
+    with pytest.raises(NativeStructuredOutputSchemaInvalid, match="missing: x"):
+        provider.preflight_native_structured_output_schema({**schema, "required": []})
 
 
 def chunk(delta=None, finish=None, **extra):
