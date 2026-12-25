@@ -35,6 +35,7 @@ from cayu.collaboration._contracts import (
     snapshot_input,
 )
 from cayu.collaboration._diagnostics import is_store_contention, safe_failure
+from cayu.collaboration._host_ownership import _seconds
 from cayu.collaboration._ownership import _MutationOwners
 from cayu.collaboration._preparation import prepare_contract
 from cayu.collaboration._session_export_authority import acquire_export_authority
@@ -212,6 +213,8 @@ class SessionExportCoordinator:
         if registration is not None:
             if type(registration) is not SessionExportRegistration:
                 raise SessionExportDenied()
+            _seconds(registration.observation_timeout_s)
+            self.owners.observation_timeout = registration.observation_timeout_s
             self.owner = self.prepare(OwnerRef, registration.owner)
             self.limits = self.prepare(ExportLimits, registration.limits)
             self.policy_ref = self.prepare(ObjectRef, registration.policy.ref)

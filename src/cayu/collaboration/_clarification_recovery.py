@@ -276,6 +276,7 @@ async def reconcile_service(
         ),
         redactor=redactor,
         track=app._request_coordinator.owners.track,
+        observation_timeout=app._request_coordinator.owners.observation_timeout,
         temporary_permits=TemporaryServicePermitAuthority(
             store, initialized, redactor=redactor, owners=app._request_coordinator.owners
         ),

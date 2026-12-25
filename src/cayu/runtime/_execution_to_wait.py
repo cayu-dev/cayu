@@ -197,6 +197,7 @@ async def _build_execution_wait(
         ),
         redactor=app._secret_redactor,
         track=app._request_coordinator.owners.track,
+        observation_timeout=app._request_coordinator.owners.observation_timeout,
     )
     intent = ContinuationWait(
         registration_key="execution-wait:" + continuation_digest(wait.operation),

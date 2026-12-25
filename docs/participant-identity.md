@@ -103,7 +103,19 @@ retries join that work, and persistent transactions decide cross-instance
 retries. Preliminary exact readback also uses retained, bounded observation:
 a stalled transaction cannot leave a retry waiting indefinitely on its lock.
 No more than 64 mutation and exact-readback tasks combined are retained per
-store instance. Each owned operation's observation allowance is ten seconds.
+store instance.
+
+`CollaborationRegistration.observation_timeout_s` sets how long a caller waits
+for one of these operations: ten seconds by default, at most 3600. Raise it for
+large content, a slow disk or a busy event loop. It also bounds
+`store.close()`, `drain_collaboration_requests()` without a `timeout_s`, and the
+application's request, wait and continuation operations. It cancels nothing: an
+operation that takes longer raises `CollaborationUnavailable`, stays owned, and
+must be read back. The setting is local to the process. It is never stored and
+is not part of the bootstrap binding, so replicas can use different values and a
+restart can change it. Applications that share one store instance wait for its
+participant, permit and wait records as long as the longest of their settings.
+
 Cancellation preserves sanitized failure evidence already available from the
 completed operation; it does not wait indefinitely for future failures.
 `store.close()` stops new owned operations and observes pending work for a bounded

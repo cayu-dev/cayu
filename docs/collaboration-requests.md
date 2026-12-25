@@ -815,7 +815,8 @@ Use exact readback rather than assuming that the operation was aborted. During
 shutdown, call `drain_collaboration_requests()` (or `app.aclose()`, which includes
 it) before closing the collaboration store. Draining refuses this application's
 new collaboration operations and waits for every operation pending on the store,
-up to `timeout_s` (by default the application's observation bound). The store
+up to `timeout_s` (by default the application's
+`CollaborationRegistration.observation_timeout_s`). The store
 itself stays open, so other applications sharing it keep working; close it once
 every application using it has drained. An unavailable result means draining must be observed again.
 

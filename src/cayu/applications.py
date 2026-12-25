@@ -2315,6 +2315,7 @@ class CayuApp(
         self._bind_model_slots(model_slots)
         # Last: an application whose construction failed never holds the handoff.
         attention.bind_handoff(self, self.human_attention_handoff)
+        self._participant_coordinator.register_store_timeout()
 
     @asynccontextmanager
     async def _acquire_peer_exposure_for_model_attempt(

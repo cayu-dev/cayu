@@ -175,6 +175,7 @@ class SessionContinuationOwner:
         redactor: SecretRedactor,
         temporary_permits: TemporaryServicePermitAuthority | None = None,
         track: Callable[[asyncio.Task[Any]], None] | None = None,
+        observation_timeout: float | None = None,
     ) -> None:
         if not store._supports_session_continuation_protocol():
             raise ContinuationUnavailable("Session store does not qualify continuation ownership.")
@@ -194,6 +195,9 @@ class SessionContinuationOwner:
             redactor=redactor,
         )
         self.owners = _MutationOwners()
+        # The collaboration operations it waits on follow the application's setting.
+        if observation_timeout is not None:
+            self.owners.observation_timeout = observation_timeout
         # Lets the owning application's shutdown wait for work this owner retains;
         # None when the owner is used on its own, outside an application.
         self._track = track

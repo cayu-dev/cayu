@@ -26,6 +26,14 @@ projectors, `ExportLimits`, and optional receiving-owner acceptance readers.
 `release_readers` registers exact reviewed-content owners; `mandates` registers
 a trusted mandate resolver; `resource_owners` registers qualified subtree owners.
 This API is separate from the existing session snapshot/backup export API.
+`observation_timeout_s` sets how long a caller waits for one export operation: ten
+seconds by default, at most 3600. It also bounds `drain_session_exports()` without a
+`timeout_s`. A timeout raises `SessionExportUnavailable` and cancels nothing: the
+export stays owned, and `lookup_session_export` reads its outcome back. The setting is
+local to the process and never stored, so replicas can use different values and a
+restart can change it. For a participant export it includes the time spent on
+collaboration store checks and permit operations, which have no separate
+`CollaborationRegistration.observation_timeout_s` deadline.
 Readiness requires native store capability attestation, not merely a caller-set
 capability version or boolean. Registration alone cannot enable an unsupported
 store.

@@ -613,3 +613,7 @@ class SessionExportRegistration:
     # Optional peer disclosure owner.  Absence is fail-closed; peer content
     # must never reuse a historical export receipt as current authority.
     peer_exposure_receiver: PeerContentExposureReceiver | None = None
+    # How long a caller waits for one export operation, in seconds, at most 3600.
+    # Local to this process and never stored. A timeout cancels nothing; look
+    # the export up for its outcome.
+    observation_timeout_s: float = 10

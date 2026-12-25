@@ -70,3 +70,7 @@ class CollaborationRegistration:
     bootstrap: CollaborationBootstrap
     access_policy: CollaborationAccessPolicy
     configurations: tuple[ParticipantConfiguration, ...]
+    # How long a caller waits for one store operation, in seconds, at most 3600.
+    # Local to this process: never stored, and not part of the bootstrap binding.
+    # A timeout cancels nothing; read the operation back for its outcome.
+    observation_timeout_s: float = 10

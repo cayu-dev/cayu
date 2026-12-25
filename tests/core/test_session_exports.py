@@ -185,6 +185,7 @@ class Harness:
         owner=OWNER,
         collaboration=None,
         collaboration_store=None,
+        **settings,
     ):
         store = self.factory(store_type)
         if store not in self.stores:
@@ -203,6 +204,7 @@ class Harness:
             release_readers=release_readers,
             mandates=mandates,
             resource_owners=resource_owners,
+            **settings,
         )
         app = CayuApp(
             session_store=store,

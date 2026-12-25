@@ -243,10 +243,11 @@ class RequestCoordinator:
         self._registration = registration
         self._redactor = redactor
         # Share the store's mutation ownership through an application-scoped view:
-        # closing this application's requests must not close the shared store.
+        # closing this application's requests must not close the shared store. Without
+        # a request registration it still covers participant and wait operations.
         self._owners: _MutationOwners | _MutationScope = (
-            participants._store._owners.scope()
-            if registration is not None and participants._store is not None
+            participants._store._owners.scope(participants._registration.observation_timeout_s)
+            if participants._store is not None and participants._registration is not None
             else _MutationOwners()
         )
         self._resource_owners = {}

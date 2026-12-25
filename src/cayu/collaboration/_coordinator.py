@@ -31,6 +31,7 @@ from cayu.collaboration._diagnostics import (
     safe_cancelled_group_failure,
     safe_failure,
 )
+from cayu.collaboration._host_ownership import _seconds
 from cayu.collaboration._preparation import contract_bytes, prepare_contract
 from cayu.collaboration.access import (
     CollaborationAccessContext,
@@ -145,6 +146,18 @@ class ParticipantCoordinator:
                 self._configurations
             ):
                 raise ValueError("Duplicate participant configuration registration.")
+            _seconds(registration.observation_timeout_s)
+
+    def register_store_timeout(self) -> None:
+        """Give the store this application's bound, once the application is built.
+
+        A shared store keeps the longest bound, so a failed build must not set one.
+        """
+
+        if self._store is not None and self._registration is not None:
+            self._store._owners.register_observation_timeout(
+                self._registration.observation_timeout_s
+            )
 
     def _prepare(self, schema: type[T], value: object) -> T:
         return prepare_contract(schema, value, redactor=self._redactor)

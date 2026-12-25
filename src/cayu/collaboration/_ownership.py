@@ -20,6 +20,17 @@ class _MutationOwners:
         self._keys: dict[tuple[object, ...], tuple[bytes, asyncio.Task[Any]]] = {}
         self.closed = False
         self.observation_timeout = 10.0
+        self._registered_timeout = 0.0
+
+    def register_observation_timeout(self, timeout_s: float) -> None:
+        """Take one application's setting; a shared store uses the longest one.
+
+        Only a longer setting replaces the current one, so another application on
+        the same store never shortens how long this one's operations are waited for.
+        """
+
+        if timeout_s > self._registered_timeout:
+            self._registered_timeout = self.observation_timeout = timeout_s
 
     async def run(
         self,
@@ -132,10 +143,10 @@ class _MutationOwners:
             self.pending.add(task)
             task.add_done_callback(self.pending.discard)
 
-    def scope(self) -> _MutationScope:
+    def scope(self, observation_timeout: float) -> _MutationScope:
         """A view of this store's mutations owned by one application."""
 
-        return _MutationScope(self)
+        return _MutationScope(self, observation_timeout)
 
     def outstanding(self) -> set[asyncio.Task[Any]]:
         """Operations a drain waits for."""
@@ -162,12 +173,12 @@ class _MutationScope:
     settled while this application's work still runs.
     """
 
-    def __init__(self, parent: _MutationOwners) -> None:
+    def __init__(self, parent: _MutationOwners, observation_timeout: float) -> None:
         self._parent = parent
         self.pending: set[asyncio.Task[Any]] = set()
         self.closed = False
-        # This application's own observation bound; the store's stays unchanged.
-        self.observation_timeout = parent.observation_timeout
+        # This application's own observation bound; the store's may be longer.
+        self.observation_timeout = observation_timeout
 
     async def run(self, operation: Callable[[], Coroutine[Any, Any, T]], **kwargs: Any) -> T:
         if self.closed:

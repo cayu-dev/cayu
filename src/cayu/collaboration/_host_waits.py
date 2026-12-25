@@ -68,6 +68,7 @@ class HostWaitOwner:
                 ),
                 redactor=app._secret_redactor,
                 track=app._request_coordinator.owners.track,
+                observation_timeout=app._request_coordinator.owners.observation_timeout,
             )
         return self._continuations[key]
 

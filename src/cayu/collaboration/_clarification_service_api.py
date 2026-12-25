@@ -237,6 +237,7 @@ async def service_clarification(
         ),
         redactor=redactor,
         track=app._request_coordinator.owners.track,
+        observation_timeout=app._request_coordinator.owners.observation_timeout,
         temporary_permits=TemporaryServicePermitAuthority(
             store,
             initialized,
