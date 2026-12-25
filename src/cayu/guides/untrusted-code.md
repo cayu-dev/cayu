@@ -301,6 +301,7 @@ a real sandbox prevents can't be tested with it.
 
 The broker's attributes set what it offers and how it fails (`agent_limit`, `egress_modes`,
 `staged_copies`, `transient_copies`), and hold what it was asked (`started`, `requests`).
+`max_memory_mib` is the most memory a create may ask for with `memory_mib`.
 `broker.client()` is a client on its own, for code that opens its sandboxes itself.
 
 ## Use the parts on their own

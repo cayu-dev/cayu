@@ -880,6 +880,26 @@ creates again with `keep_free=0`.
 `BrokeredSandboxCodingEnvironmentFactory(..., keep_free=1)` asks it for each
 session's create.
 
+`create(..., memory_mib=8192)` asks Cloud for a sandbox that may use that much
+memory in all, in MiB, for work such as building a whole project. Without it
+the sandbox gets Cloud's default. It needs a Cayu Cloud that supports sandbox
+memory: `capacity().max_memory_mib` is the most a create may ask for there, and
+the record's `memory_mib` is what the sandbox has (both `None` from a Cloud that
+doesn't report them). Asking for more raises `SandboxMemoryTooLargeError`, with
+the `memory_mib` asked for and the `max_memory_mib`, and nothing is created.
+The client itself refuses only a value that isn't a positive integer
+(`ValueError`); less than Cloud's least is a `SandboxBrokerRefusedError` with
+code `sandbox_invalid`. It is part of the request, so a replay under the same
+key needs the same value, and it is sent only when given. A Cloud that predates
+it refuses the create with `SandboxMemoryUnsupportedError` (nothing created);
+the client doesn't drop the field and send it again, since the sandbox would
+have less memory than was asked for.
+`BrokeredSandboxCodingEnvironmentFactory(..., memory_mib=8192)`,
+`open_brokered_sandbox(..., memory_mib=8192)` and
+`BrokeredCodingBackendOptions(memory_mib=8192)` take it too. In a factory it is
+part of the environment's identity when given, and a shared `reuse_pool` hands
+a kept sandbox only to factories that ask for the same memory.
+
 While a session's sandbox waits in the queue, and its environment has a
 `lifecycle_policy` (see [bounded lifecycle progress](#bounded-lifecycle-progress)),
 the factory reports where it stands as `environment.lifecycle.progress` events:

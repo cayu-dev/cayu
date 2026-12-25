@@ -92,6 +92,7 @@ def test_capacity_reads_clouds_shape(tmp_path: Path) -> None:
             },
             "install": None,
             "queue": {"available": 8, "max_seconds": 3600, "requests": ()},
+            "max_memory_mib": 4096,
         }
         request = broker.requests[-1]
         assert request.method == "GET"
@@ -141,6 +142,7 @@ def test_capacity_reads_clouds_shape(tmp_path: Path) -> None:
         assert (example.queue.available, example.queue.max_seconds) == (8, 3600)
         # A Cloud that doesn't report queue positions leaves them out.
         assert example.queue.requests is None
+        assert example.max_memory_mib is None
         assert example.queued_request("sbx_1") is None
         await client.aclose()
 

@@ -41,6 +41,7 @@ async def open_brokered_sandbox(
     renew_every_s: float | None = None,
     queue_seconds: int = 0,
     keep_free: int = 0,
+    memory_mib: int | None = None,
     ready_timeout_s: float = DEFAULT_READY_TIMEOUT_SECONDS,
 ) -> AsyncIterator[BrokeredSandboxRunner]:
     """Create a sandbox, wait for it, and yield its runner with the lease kept.
@@ -68,6 +69,7 @@ async def open_brokered_sandbox(
             provenance=provenance,
             queue_seconds=queue_seconds,
             keep_free=keep_free,
+            memory_mib=memory_mib,
         )
     )
     try:

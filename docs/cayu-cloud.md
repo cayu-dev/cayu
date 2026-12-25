@@ -5537,6 +5537,11 @@ takes `queue_seconds` and `keep_free` as well and reports a waiting
 session's queue position in its lifecycle progress events
 ([limits and capacity](environment-factories.md#coding-in-a-sandbox-brokered-by-cayu-cloud)).
 
+A create with `memory_mib` asks for a sandbox with that much memory, up to the
+`max_memory_mib` that `capacity()` reports. The coding factory and the
+`cayu-cloud` coding backend's options take it as well. It needs a Cayu Cloud
+that supports sandbox memory.
+
 ### Reading an Agent's sandboxes
 
 `cayu cloud sandboxes` reads the sandboxes Cloud brokers for an Agent, with

@@ -233,7 +233,10 @@ def test_cloud_backend_runs_the_neutral_profile_at_the_brokers_bar(tmp_path: Pat
         options={
             **_docker_options(),
             CLOUD_CODING_BACKEND: BrokeredCodingBackendOptions(
-                image="release", broker=broker.client(), queue_seconds=120
+                image="release",
+                broker=broker.client(),
+                queue_seconds=120,
+                memory_mib=8192,
             ),
         },
         environ=_CLOUD,
@@ -243,6 +246,7 @@ def test_cloud_backend_runs_the_neutral_profile_at_the_brokers_bar(tmp_path: Pat
     assert isinstance(factory, BrokeredSandboxCodingEnvironmentFactory)
     assert (factory.egress, factory.image) == ("none", "release")
     assert factory.queue_seconds == 120
+    assert factory.memory_mib == 8192
     assert factory.toolchain_profile == profile
     assert backend.candidate == "cayu-cloud-sandbox"
     assert backend.execution_requirements().minimum_evidence == "available"

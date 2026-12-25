@@ -21,6 +21,9 @@ the identity a broker reports for an image it built.
 A create while one of them is full answers 429 ``sandbox_quota_exceeded``; one with
 ``queue_seconds`` waits in the queue until a place is free, oldest first, and
 ``/capacity`` lists the queued ones in order.
+A create may ask for ``memory_mib`` from ``DEFAULT_MEMORY_MIB`` to ``max_memory_mib``, which
+``/capacity`` reports; more answers 422 ``sandbox_memory_unsupported``. Nothing holds a
+command to it. ``sizes_memory = False`` is a Cloud that predates the field.
 ``hand_over`` moves a sandbox to another broker owner as Cloud does when its broker goes
 away: running commands end ``failed`` with ``interrupted: "broker_handover"``, operations
 answer 503 ``sandbox_handover`` a given number of times, then the new owner serves it with
@@ -71,6 +74,8 @@ GUARANTEES_V1 = (
 EGRESS_DENY_BY_DEFAULT = "egress_deny_by_default"
 MAX_OPEN_COPIES = 4
 MAX_RUNNING_COMMANDS = 4
+#: The memory of a sandbox whose create asked for none, and the least one may ask for.
+DEFAULT_MEMORY_MIB = 4096
 STAGED_COPIES = {"max_bytes": 5 * 1024 * 1024 * 1024, "sandbox_max_bytes": 20 * 1024 * 1024 * 1024}
 STORAGE_URL = "https://storage.example.test"
 
@@ -144,6 +149,8 @@ class FakeSandbox:
     staged_copies: dict[str, int] | None = None
     interactive_commands: bool = True
     max_running_commands: int = MAX_RUNNING_COMMANDS
+    # Whether its record says how much memory it has.
+    reports_memory: bool = True
     image_identity: dict[str, Any] | None = None
     # Set while the sandbox waits in the queue for a place under the Agent's limit.
     queued_until: datetime | None = None
@@ -179,6 +186,11 @@ class FakeSandbox:
             "staged_copies": self.staged_copies,
             "interactive_commands": self.interactive_commands,
             "max_running_commands": self.max_running_commands,
+            **(
+                {"memory_mib": self.body.get("memory_mib", DEFAULT_MEMORY_MIB)}
+                if self.reports_memory
+                else {}
+            ),
             "guarantees": {"version": self.guarantees_version, "items": list(self.guarantees)},
             "git": self.body.get("git"),
             "provenance": None
@@ -245,6 +257,11 @@ class FakeSandboxBroker:
         self.provenance = True
         # Whether creates may ask places to stay free; Cloud before it refuses the field.
         self.keeps_free = True
+        # Whether creates may ask for memory; Cloud before it refuses the field and reports none.
+        self.sizes_memory = True
+        # The most memory a create may ask for. Like Cloud's default, no more than every
+        # sandbox gets, until a test offers more.
+        self.max_memory_mib = DEFAULT_MEMORY_MIB
         # Whether the list applies and echoes its filters; Cloud before them ignores them.
         self.list_filters = True
         # Staged objects by key, and every request the storage received.
@@ -578,6 +595,7 @@ class FakeSandboxBroker:
                 "agent": scopes["agent"],
                 "organization": scopes["organization"],
                 "install": scopes.get("install"),
+                **({"max_memory_mib": self.max_memory_mib} if self.sizes_memory else {}),
                 "queue": {
                     "available": max(0, self.agent_limit - len(queued)),
                     "max_seconds": 3600,
@@ -649,10 +667,19 @@ class FakeSandboxBroker:
             detail = {"scope": "agent", "limit": 8} if code == "sandbox_quota_exceeded" else {}
             return _error(status, code, detail)
         # Cloud names the first unknown field in sorted order, so keep_free before provenance.
+        # memory_mib comes between them.
         if "keep_free" in body and not self.keeps_free:
             return _error(422, "sandbox_invalid", message="Unknown field: keep_free.")
+        if "memory_mib" in body and not self.sizes_memory:
+            return _error(422, "sandbox_invalid", message="Unknown field: memory_mib.")
         if "provenance" in body and not self.provenance:
             return _error(422, "sandbox_invalid", message="Unknown field: provenance.")
+        memory_mib = body.get("memory_mib", DEFAULT_MEMORY_MIB)
+        if type(memory_mib) is not int or memory_mib < DEFAULT_MEMORY_MIB:
+            return _error(422, "sandbox_invalid")
+        if memory_mib == DEFAULT_MEMORY_MIB:
+            # Asking for the default is the same request as leaving it out.
+            body = {name: value for name, value in body.items() if name != "memory_mib"}
         if body["image"] not in self.catalog:
             return _error(422, "image_unknown")
         egress = body.get("egress")
@@ -691,6 +718,13 @@ class FakeSandboxBroker:
             if existing.body != body:
                 return _error(409, "sandbox_idempotency_conflict")
             return httpx.Response(200, json=existing.record())
+        # A replay above returns its sandbox even once the maximum went down.
+        if memory_mib > self.max_memory_mib:
+            return _error(
+                422,
+                "sandbox_memory_unsupported",
+                {"memory_mib": memory_mib, "max_memory_mib": self.max_memory_mib},
+            )
         # A replay above returns its sandbox whatever is free now; a new create keeps its places.
         keep_free = body.get("keep_free", 0)
         places = self._places(application)
@@ -729,6 +763,7 @@ class FakeSandboxBroker:
             guarantees_version=self.guarantees_version,
             staged_copies=self.staged_copies,
             interactive_commands=self.interactive_commands,
+            reports_memory=self.sizes_memory,
             image_identity=self.image_identities.get(body["image"]),
             queued_until=queued_until,
             application=application,

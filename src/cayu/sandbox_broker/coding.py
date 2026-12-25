@@ -99,6 +99,7 @@ from cayu.sandbox_broker.client import (
     validate_keep_free,
     validate_labels,
     validate_lease_seconds,
+    validate_memory_mib,
     validate_queue_seconds,
 )
 from cayu.sandbox_broker.lease import SandboxLeaseKeeper
@@ -704,6 +705,11 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     ``SandboxPlacesKeptFreeError`` and nothing is allocated (see the client's
     ``create``). It can't be combined with ``queue_seconds``.
 
+    With ``memory_mib`` (default ``None``, Cloud's own default) each sandbox may
+    use that much memory in all, in MiB, for work such as building a whole
+    project. Asking for more than the Cloud gives fails the session with
+    ``SandboxMemoryTooLargeError`` (see the client's ``create``).
+
     ``setup_commands`` run in the fresh sandbox before the workspace is copied
     in. ``workspace_setup_commands`` run after copy-in (and after the Git
     baseline) in ``/workspace``, for example to install the project's locked
@@ -781,6 +787,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         workspace_repository: str | None = None,
         reuse: BrokeredSandboxReuse | None = None,
         reuse_pool: BrokeredSandboxPool | None = None,
+        memory_mib: int | None = None,
     ) -> None:
         if not isinstance(broker, SandboxBrokerClient):
             raise TypeError("broker must be a SandboxBrokerClient.")
@@ -868,6 +875,8 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         self.queue_seconds = validate_queue_seconds(queue_seconds)
         #: How many places each create keeps free beside it; 0 keeps none.
         self.keep_free = validate_keep_free(keep_free, queue_seconds=self.queue_seconds)
+        #: The memory each create asks for, in MiB; ``None`` leaves it to Cloud.
+        self.memory_mib = validate_memory_mib(memory_mib)
         self.renew_every_s = renew_every_s
         self.git_baseline = git_baseline
         self.setup_command_timeout_s = validate_setup_command_timeout(setup_command_timeout_s)
@@ -923,6 +932,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             "ready_timeout_s": self.ready_timeout_s,
             "queue_seconds": self.queue_seconds,
             "keep_free": self.keep_free,
+            "memory_mib": self.memory_mib,
             "renew_every_s": self.renew_every_s,
             "git_baseline": self.git_baseline,
             "workspace_setup_commands": self.workspace_setup_commands,
@@ -1497,6 +1507,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             labels=labels,
             queue_seconds=self.queue_seconds,
             keep_free=self.keep_free,
+            memory_mib=self.memory_mib,
             # What Cloud records the sandbox was for; the client adds the process's Release.
             provenance=SandboxProvenance(session_id=request.session_id, task_id=current_task_id()),
         )
@@ -1769,7 +1780,7 @@ async def _admit_toolchain(runner: BrokeredSandboxRunner, profile: CodingToolcha
 
 def _configuration_fingerprint(factory: BrokeredSandboxCodingEnvironmentFactory) -> str:
     limits = factory.transfer_limits
-    material = {
+    material: dict[str, Any] = {
         "schema": "cayu.brokered_sandbox_coding_environment.v1",
         "image": factory.image,
         "egress": factory.egress,
@@ -1797,6 +1808,9 @@ def _configuration_fingerprint(factory: BrokeredSandboxCodingEnvironmentFactory)
         material["egress_hosts"] = list(factory.egress_hosts)
     if factory.git_repositories is not None:
         material["git_repositories"] = list(factory.git_repositories)
+    if factory.memory_mib is not None:
+        # Left out when not asked for, so such a factory keeps its earlier fingerprint.
+        material["memory_mib"] = factory.memory_mib
     if factory.reuse is not None:
         # A reused sandbox keeps what earlier sessions left outside its workspace.
         material["reuse"] = {
@@ -1845,6 +1859,8 @@ def _sandbox_fingerprint(factory: BrokeredSandboxCodingEnvironmentFactory) -> st
             None if factory.toolchain_profile is None else factory.toolchain_profile.fingerprint
         ),
     }
+    if factory.memory_mib is not None:
+        material["memory_mib"] = factory.memory_mib
     return (
         "sha256:"
         + sha256(canonical_durable_json_bytes(material, "brokered_sandbox_reuse_fit")).hexdigest()
@@ -1875,6 +1891,8 @@ class BrokeredCodingBackendOptions:
     queue_seconds: int = 0
     #: Keep sandboxes between sessions (see the factory); ``None`` destroys each.
     reuse: BrokeredSandboxReuse | None = None
+    #: The memory each sandbox asks for, in MiB (see the factory); ``None`` leaves it to Cloud.
+    memory_mib: int | None = None
 
     def __post_init__(self) -> None:
         if type(self.image) is not str or not self.image.strip():
@@ -1885,6 +1903,7 @@ class BrokeredCodingBackendOptions:
         if type(self.git_baseline) is not bool:
             raise TypeError("git_baseline must be a bool.")
         validate_queue_seconds(self.queue_seconds)
+        validate_memory_mib(self.memory_mib)
         if self.reuse is not None and type(self.reuse) is not BrokeredSandboxReuse:
             raise TypeError("reuse must be a BrokeredSandboxReuse or None.")
 
@@ -2004,6 +2023,7 @@ def brokered_coding_backend(context: Any) -> Any:
             git_baseline=options.git_baseline,
             toolchain_profile=profile,
             queue_seconds=options.queue_seconds,
+            memory_mib=options.memory_mib,
             reuse=options.reuse,
             knowledge_store=knowledge_store,
             knowledge_access_scope=knowledge_access_scope,

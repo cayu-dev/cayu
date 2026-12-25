@@ -88,6 +88,8 @@ __all__ = [
     "SandboxKeepFreeUnsupportedError",
     "SandboxLeaseLostError",
     "SandboxLimitCapacity",
+    "SandboxMemoryTooLargeError",
+    "SandboxMemoryUnsupportedError",
     "SandboxNotFoundError",
     "SandboxNotReadyError",
     "SandboxOrganizationCapacity",
@@ -213,6 +215,7 @@ _KNOWN_CODES = frozenset(
         "egress_mode_unsupported",
         "sandbox_quota_exceeded",
         "sandbox_places_kept_free",
+        "sandbox_memory_unsupported",
         "on_behalf_of_not_allowed",
         "sandboxes_unavailable",
         "sandbox_not_ready",
@@ -325,6 +328,32 @@ class SandboxKeepFreeUnsupportedError(SandboxBrokerRefusedError):
 
     The client doesn't send the create again without it, since that would give up the places
     the caller asked to keep. A caller that can do without them sends it with ``keep_free=0``.
+    """
+
+
+class SandboxMemoryTooLargeError(SandboxBrokerRefusedError):
+    """The create's ``memory_mib`` is over what this Cloud gives a sandbox; nothing was created.
+
+    ``max_memory_mib`` is the most a create may ask for, which ``capacity`` reports too. The
+    contract's code is ``sandbox_memory_unsupported``.
+    """
+
+    @property
+    def memory_mib(self) -> int | None:
+        value = self.detail.get("memory_mib")
+        return value if type(value) is int else None
+
+    @property
+    def max_memory_mib(self) -> int | None:
+        value = self.detail.get("max_memory_mib")
+        return value if type(value) is int else None
+
+
+class SandboxMemoryUnsupportedError(SandboxBrokerRefusedError):
+    """The Cloud predates ``memory_mib`` and refused the create for naming it; nothing was created.
+
+    The client doesn't send the create again without it, since the sandbox would have less
+    memory than the caller asked for. A caller that can do with Cloud's default leaves it out.
     """
 
 
@@ -641,6 +670,9 @@ class SandboxRecord(BaseModel):
     #: How many commands the sandbox runs at once, interactive ones included; ``None`` from a
     #: broker that doesn't say.
     max_running_commands: int | None = None
+    #: The most memory the sandbox may use in all, in MiB; ``None`` from a broker that
+    #: doesn't say.
+    memory_mib: int | None = None
     guarantees: SandboxGuarantees | None = None
     image_identity: SandboxImageIdentity | None = None
     #: The repositories the sandbox fetches with brokered git credentials; ``None`` without
@@ -655,9 +687,9 @@ class SandboxRecord(BaseModel):
     def _owner_epoch_or_none(cls, value: Any) -> Any:
         return value if type(value) is int and value >= 0 else None
 
-    @field_validator("max_running_commands", mode="before")
+    @field_validator("max_running_commands", "memory_mib", mode="before")
     @classmethod
-    def _max_running_commands_or_none(cls, value: Any) -> Any:
+    def _positive_or_none(cls, value: Any) -> Any:
         return value if type(value) is int and value > 0 else None
 
     @field_validator("provenance", mode="before")
@@ -892,6 +924,9 @@ class SandboxCapacity(BaseModel):
     (``SandboxQuotaExceededError.scope``). ``install`` is ``None`` when the
     install sets no install-wide limit. It is a snapshot, not a reservation:
     another Agent may take a free place first.
+
+    ``max_memory_mib`` is the most memory a create may ask for with ``memory_mib``; ``None``
+    from a Cloud that doesn't report it.
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True)
@@ -902,6 +937,7 @@ class SandboxCapacity(BaseModel):
     organization: SandboxOrganizationCapacity
     install: SandboxLimitCapacity | None
     queue: SandboxQueueCapacity
+    max_memory_mib: _Count | None = None
 
     def scope(self, name: SandboxCapacityScope) -> SandboxLimitCapacity | None:
         """The named limit; ``None`` only for ``install`` when the install sets none."""
@@ -1210,6 +1246,17 @@ def validate_keep_free(keep_free: int, *, queue_seconds: int = 0) -> int:
     return keep_free
 
 
+def validate_memory_mib(memory_mib: int | None) -> int | None:
+    """Check the memory a create asks for: a positive number of MiB, or ``None`` to ask nothing.
+
+    The least and the most a sandbox may have are Cloud's to say.
+    """
+
+    if memory_mib is not None and (type(memory_mib) is not int or memory_mib < 1):
+        raise ValueError("Sandbox memory_mib must be a positive integer (MiB) or None.")
+    return memory_mib
+
+
 def validate_command_id(command_id: object) -> str:
     """``command_id`` as the broker takes it: 1 to 128 of ``[A-Za-z0-9._:-]``."""
 
@@ -1380,6 +1427,7 @@ class SandboxBrokerClient:
         egress_hosts: Sequence[str] | None = None,
         queue_seconds: int = 0,
         keep_free: int = 0,
+        memory_mib: int | None = None,
         git_repositories: Sequence[str] | None = None,
         provenance: SandboxProvenance | None = None,
         agent_broker: SandboxAgentBrokerListener | None = None,
@@ -1404,6 +1452,14 @@ class SandboxBrokerClient:
         under the same key needs the same value. A Cloud that predates it refuses the
         create with ``SandboxKeepFreeUnsupportedError``; the client doesn't drop it and
         send the create again, since that would give up the places it keeps.
+
+        ``memory_mib`` is the most memory the sandbox may use in all, in MiB; without it
+        Cloud gives its default. ``capacity`` reports the most a create may ask for
+        (``max_memory_mib``); over it the create raises ``SandboxMemoryTooLargeError`` and
+        nothing is created. It is part of the request too, so a replay under the same
+        key needs the same value. A Cloud that predates it refuses the create with
+        ``SandboxMemoryUnsupportedError``; the client doesn't drop it and send the
+        create again, since the sandbox would have less memory than was asked for.
 
         ``git_repositories`` asks Cayu Cloud to authenticate the sandbox's git
         fetches of those repositories with the Agent's bound git credential,
@@ -1457,6 +1513,7 @@ class SandboxBrokerClient:
                 git = {"repositories": list(repositories)}
         validate_queue_seconds(queue_seconds)
         validate_keep_free(keep_free, queue_seconds=queue_seconds)
+        validate_memory_mib(memory_mib)
         payload: dict[str, Any] = {
             "idempotency_key": idempotency_key,
             "image": image,
@@ -1471,6 +1528,9 @@ class SandboxBrokerClient:
         # Likewise left out when 0, so a Cloud that predates it sees the same body.
         if keep_free:
             payload["keep_free"] = keep_free
+        # And left out when not given, for the same reasons.
+        if memory_mib is not None:
+            payload["memory_mib"] = memory_mib
         if git is not None:
             payload["git"] = git
         if provenance is not None and type(provenance) is not SandboxProvenance:
@@ -1487,6 +1547,12 @@ class SandboxBrokerClient:
                 raise SandboxKeepFreeUnsupportedError(
                     str(error), status=error.status, code=error.code, detail=error.detail
                 ) from error
+            if "memory_mib" in payload and _refuses_unknown_field(error, "memory_mib"):
+                raise SandboxMemoryUnsupportedError(
+                    str(error), status=error.status, code=error.code, detail=error.detail
+                ) from error
+            # Cloud names the first unknown field in sorted order, so one that names
+            # provenance knows the two above and the create sent again keeps them.
             if "provenance" not in payload or not _refuses_unknown_field(error, "provenance"):
                 raise
             # Nothing was created: the broker refused the body before looking at the key.
@@ -2691,6 +2757,7 @@ def _broker_error(status: int, body: bytes, headers: httpx.Headers) -> SandboxBr
     error_type = {
         "sandbox_quota_exceeded": SandboxQuotaExceededError,
         "sandbox_places_kept_free": SandboxPlacesKeptFreeError,
+        "sandbox_memory_unsupported": SandboxMemoryTooLargeError,
         "archive_too_large": SandboxArchiveTooLargeError,
         "copy_too_large": SandboxArchiveTooLargeError,
         "sandbox_not_ready": SandboxNotReadyError,
