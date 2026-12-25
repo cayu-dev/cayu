@@ -36,6 +36,7 @@ from cayu.tasks.continuation_claims import (
     prepare_continuation_expectation,
     require_expected_continuation,
 )
+from cayu.tasks.deletion import require_deletion_access
 from cayu.tasks.series import TaskSeries, TaskSeriesReconciliation, TaskSeriesState
 from cayu.tasks.single_worker import SingleWorkerDeclaration
 from cayu.tasks.worker_stops import TaskWorkerStop
@@ -2572,10 +2573,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
     ) -> None:
         """Delete a bounded, quiescent session task graph transactionally."""
         from cayu.storage._postgres_task_graphs import lock_task_graphs, require_deletion_ready
-        from cayu.storage._session_closure_sql import (
-            TASK_CLOSURE_DEPENDENCIES,
-            task_closure_deletion_steps,
-        )
+        from cayu.storage._task_deletion import delete_task_rows_postgres
 
         session_id = require_clean_nonblank(session_id, "session_id")
         await self._ensure_ready()
@@ -2624,47 +2622,24 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
                     for row in rows
                 ):
                     raise ValueError("Task closure requires quiescent terminal tasks.")
-                await cur.execute(
-                    """
-                    SELECT DISTINCT kcu.table_name, kcu.column_name
-                    FROM information_schema.table_constraints AS tc
-                    JOIN information_schema.key_column_usage AS kcu
-                      ON tc.constraint_name = kcu.constraint_name
-                     AND tc.table_schema = kcu.table_schema
-                    JOIN information_schema.constraint_column_usage AS ccu
-                      ON tc.constraint_name = ccu.constraint_name
-                     AND tc.constraint_schema = ccu.constraint_schema
-                    WHERE tc.constraint_type = 'FOREIGN KEY'
-                      AND tc.table_schema = current_schema()
-                      AND ccu.table_name = 'cayu_tasks'
-                      AND ccu.column_name = 'id'
-                    """
-                )
-                discovered = {
-                    (table, column)
-                    for table, column in await cur.fetchall()
-                    if (table, column) in TASK_CLOSURE_DEPENDENCIES
-                }
-                for table, column, parent in task_closure_deletion_steps(discovered):
-                    if parent is None:
-                        statement = sql.SQL("DELETE FROM {} WHERE {} = ANY(%s)").format(
-                            sql.Identifier(table), sql.Identifier(column)
-                        )
-                    else:
-                        statement = sql.SQL(
-                            "DELETE FROM {} WHERE {} IN (SELECT {} FROM {} WHERE task_id = ANY(%s))"
-                        ).format(
-                            sql.Identifier(table),
-                            sql.Identifier(column),
-                            sql.Identifier(column),
-                            sql.Identifier(parent),
-                        )
-                    await cur.execute(statement, (list(task_ids),))
-                await cur.execute(
-                    "DELETE FROM cayu_tasks WHERE session_id = %s AND id = ANY(%s)",
-                    (session_id, list(task_ids)),
-                )
+                await delete_task_rows_postgres(cur, [row[0] for row in rows])
             await conn.commit()
+
+    async def delete_task(
+        self, task_id: str, *, allow_repeat: bool = False, check_only: bool = False
+    ) -> tuple[str, ...]:
+        from cayu.storage._task_deletion import delete_task_postgres
+
+        await require_deletion_access()
+        task_id = require_clean_nonblank(task_id, "task_id")
+        await self._ensure_ready()
+
+        async def operation(_conn: Any, cur: Any) -> tuple[str, ...]:
+            return await delete_task_postgres(
+                self, cur, task_id, allow_repeat=allow_repeat, check_only=check_only
+            )
+
+        return await self._run_task_series_mutation(operation)
 
     async def query_task_topology(
         self,

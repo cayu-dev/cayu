@@ -31,6 +31,7 @@ from cayu.tasks.continuation_claims import (
     prepare_continuation_expectation,
     require_expected_continuation,
 )
+from cayu.tasks.deletion import require_deletion_access
 from cayu.tasks.series import TaskSeries, TaskSeriesReconciliation, TaskSeriesState
 from cayu.tasks.single_worker import SingleWorkerDeclaration
 from cayu.tasks.worker_stops import TaskWorkerStop
@@ -4932,11 +4933,8 @@ class SQLiteTaskStore(TaskStore):
         this method owns the SQL dependency cleanup so receipts and attempt
         records cannot outlive their task rows.
         """
-        from cayu.storage._session_closure_sql import (
-            TASK_CLOSURE_DEPENDENCIES,
-            task_closure_deletion_steps,
-        )
         from cayu.storage._sqlite_task_graphs import require_deletion_ready
+        from cayu.storage._task_deletion import delete_task_rows_sqlite
 
         session_id = require_clean_nonblank(session_id, "session_id")
         async with self._lock:
@@ -4976,43 +4974,20 @@ class SQLiteTaskStore(TaskStore):
                 ):
                     raise ValueError("Task closure requires quiescent terminal tasks.")
                 if rows:
-                    table_rows = self._connection.execute(
-                        "SELECT name FROM sqlite_master WHERE type = 'table' "
-                        "AND name NOT LIKE 'sqlite_%'"
-                    ).fetchall()
-                    discovered: set[tuple[str, str]] = set()
-                    for table_row in table_rows:
-                        table = table_row["name"]
-                        if table == "cayu_tasks":
-                            continue
-                        foreign_keys = self._connection.execute(
-                            f"PRAGMA foreign_key_list('{table.replace(chr(39), chr(39) * 2)}')"
-                        ).fetchall()
-                        for foreign_key in foreign_keys:
-                            if foreign_key["table"] != "cayu_tasks":
-                                continue
-                            column = foreign_key["from"]
-                            if (table, column) in TASK_CLOSURE_DEPENDENCIES:
-                                discovered.add((table, column))
-                    for table, column, parent in task_closure_deletion_steps(discovered):
-                        quoted_table = table.replace(chr(34), chr(34) * 2)
-                        quoted_column = column.replace(chr(34), chr(34) * 2)
-                        if parent is None:
-                            owned = f"({placeholders})"
-                        else:
-                            quoted_parent = parent.replace(chr(34), chr(34) * 2)
-                            owned = (
-                                f'(SELECT "{quoted_column}" FROM "{quoted_parent}" '
-                                f"WHERE task_id IN ({placeholders}))"
-                            )
-                        self._connection.execute(
-                            f'DELETE FROM "{quoted_table}" WHERE "{quoted_column}" IN {owned}',
-                            task_ids,
-                        )
-                    self._connection.execute(
-                        f"DELETE FROM cayu_tasks WHERE session_id = ? AND id IN ({placeholders})",
-                        (session_id, *task_ids),
-                    )
+                    delete_task_rows_sqlite(self, task_ids)
+
+    async def delete_task(
+        self, task_id: str, *, allow_repeat: bool = False, check_only: bool = False
+    ) -> tuple[str, ...]:
+        from cayu.storage._task_deletion import delete_task_sqlite
+
+        await require_deletion_access()
+        task_id = require_clean_nonblank(task_id, "task_id")
+        async with self._lock:
+            with self._verified_transaction_unlocked():
+                return delete_task_sqlite(
+                    self, task_id, allow_repeat=allow_repeat, check_only=check_only
+                )
 
     async def query_task_topology(
         self,

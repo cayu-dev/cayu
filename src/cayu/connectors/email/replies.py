@@ -32,6 +32,7 @@ from cayu.sessions.outside_content import (
 )
 from cayu.tasks._own_tasks import handle_task_type, own_tasks_run
 from cayu.tasks.creation import TaskCreate, task_create_with_execution_source
+from cayu.tasks.operations import TaskCreationResultDeleted
 from cayu.tasks.scheduling import TaskSchedulePolicy
 from cayu.tasks.session_wakes import (
     _MAX_RETRY_BACKOFF,
@@ -383,9 +384,13 @@ class _EmailEvents:
             retry_key=following,
         )
         # ``task`` ran only because a received event made it, and so did this one.
-        await self._app.create_task(
-            task_create_with_execution_source(request, source=TaskExecutionSource.WEBHOOK)
-        )
+        try:
+            await self._app.create_task(
+                task_create_with_execution_source(request, source=TaskExecutionSource.WEBHOOK)
+            )
+        except TaskCreationResultDeleted:
+            # Queued before that restart too; it ended and was deleted since.
+            return
 
 
 def _passes(error: Exception) -> bool:

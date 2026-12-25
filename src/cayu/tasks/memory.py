@@ -2936,181 +2936,257 @@ class InMemoryTaskStore(TaskStore):
                 for task in tasks
             ):
                 raise ValueError("Task closure requires quiescent terminal tasks.")
-            # Resolve ownership before mutation. Equal strings in other identity
-            # namespaces (sessions, contracts, workers) do not confer task ownership.
-            attempt_ids = {
-                key for key, value in self._work_attempts.items() if value.task_id in task_id_set
-            }
-            admission_ids = {
-                key
-                for key, value in self._work_attempt_admissions.items()
-                if value.task_id in task_id_set
-            }
-            attempt_ids.update(
-                self._work_attempt_admissions[key].attempt_id for key in admission_ids
-            )
-            proposal_ids = {
-                key
-                for key, value in self._completion_proposals.items()
-                if value.attempt_id in attempt_ids
-            }
-            decision_ids = {
-                key
-                for key, value in self._completion_decisions.items()
-                if value.proposal_id in proposal_ids
-            }
-            local_attempt_ids = {
-                key
-                for key, value in self._local_execution_attempts.items()
-                if value.authority.task_id in task_id_set
-            }
-            owned_entries: tuple[tuple[dict[Any, Any], set[Any]], ...] = (
-                (self._schedule_events, task_id_set),
-                (
-                    self._schedule_receipts,
-                    {key for key in self._schedule_receipts if key[0] in task_id_set},
-                ),
-                (self._work_attempts, attempt_ids),
-                (self._work_attempt_admissions, admission_ids),
-                (self._completion_proposals, proposal_ids),
-                (self._completion_decisions, decision_ids),
-                (self._local_execution_attempts, local_attempt_ids),
-                (self._attempt_ids_by_task, task_id_set),
-                (self._latest_admission_id_by_task, task_id_set),
-                (self._admission_id_by_attempt, attempt_ids),
-                (self._proposal_id_by_attempt, attempt_ids),
-                (self._completion_verifier_profiles, proposal_ids),
-                (self._completion_verifier_dispatches, proposal_ids),
-                (self._completion_evaluation_runs, proposal_ids),
-                (
-                    self._completion_evaluation_run_proposals,
-                    {
-                        key
-                        for key, value in self._completion_evaluation_run_proposals.items()
-                        if value in proposal_ids
-                    },
-                ),
-                (
-                    self._completion_verifier_dispatch_proposals,
-                    {
-                        key
-                        for key, value in self._completion_verifier_dispatch_proposals.items()
-                        if value in proposal_ids
-                    },
-                ),
-                (self._completion_verification_claims, proposal_ids),
-                (self._decision_id_by_proposal, proposal_ids),
-                (self._decision_application_key_by_decision, decision_ids),
-                (self._work_attempt_lifecycle_receipts, admission_ids),
-                (
-                    self._admission_id_by_session_interaction,
-                    {
-                        key
-                        for key, value in self._admission_id_by_session_interaction.items()
-                        if value in admission_ids
-                    },
-                ),
-                (
-                    self._unreleased_admission_id_by_session,
-                    {
-                        key
-                        for key, value in self._unreleased_admission_id_by_session.items()
-                        if value in admission_ids
-                    },
-                ),
-                (
-                    self._lifecycle_admission_by_settlement_id,
-                    {
-                        key
-                        for key, value in self._lifecycle_admission_by_settlement_id.items()
-                        if value in admission_ids
-                    },
-                ),
-                (
-                    self._local_execution_attempt_by_lineage,
-                    {
-                        key
-                        for key, value in self._local_execution_attempt_by_lineage.items()
-                        if value in local_attempt_ids
-                    },
-                ),
-                (
-                    self._work_attempt_preparation_holds,
-                    {
-                        key
-                        for key, value in self._work_attempt_preparation_holds.items()
-                        if value.task.id in task_id_set
-                    },
-                ),
-                (
-                    self._work_attempt_execution_claims,
-                    {
-                        key
-                        for key, value in self._work_attempt_execution_claims.items()
-                        if value.admission_id in admission_ids
-                    },
-                ),
-                (
-                    self._verification_claims_by_id,
-                    {
-                        key
-                        for key, value in self._verification_claims_by_id.items()
-                        if value.proposal_id in proposal_ids
-                    },
-                ),
-            )
-            for mapping in (
-                self._terminalization_receipts,
-                self._interrupted_handoff_receipts,
-                self._retry_settlements,
-                self._retry_reconciliation_rejections,
-                self._cancellation_reconciliation_rejections,
-                self._decision_application_receipts,
-            ):
-                # These exact-replay indexes are keyed by (task_id, operation_id).
-                for key in tuple(mapping):
-                    if key[0] in task_id_set:
-                        mapping.pop(key, None)
-            for mapping, removed_ids in owned_entries:
-                for key in removed_ids:
-                    cast("dict[Any, Any]", mapping).pop(key, None)
-            for topology_index, scope_ids in (
-                (self._task_keys_by_session, {task.session_id for task in tasks}),
-                (self._task_keys_by_parent, {task.parent_task_id for task in tasks}),
-            ):
-                for scope_id in scope_ids:
-                    if scope_id is None:
-                        continue
-                    entries = [
-                        entry
-                        for entry in topology_index.get(scope_id, ())
-                        if entry[1] not in task_id_set
-                    ]
-                    if entries:
-                        topology_index[scope_id] = entries
-                    else:
-                        topology_index.pop(scope_id, None)
-            for scope_id in {task.session_id for task in tasks}:
+            self._remove_tasks(tasks, task_id_set)
+
+    def _remove_tasks(self, tasks: Sequence[Task], task_id_set: set[str]) -> None:
+        """Remove finished tasks and every record they own, under the store's lock."""
+
+        # Resolve ownership before mutation. Equal strings in other identity
+        # namespaces (sessions, contracts, workers) do not confer task ownership.
+        attempt_ids = {
+            key for key, value in self._work_attempts.items() if value.task_id in task_id_set
+        }
+        admission_ids = {
+            key
+            for key, value in self._work_attempt_admissions.items()
+            if value.task_id in task_id_set
+        }
+        attempt_ids.update(self._work_attempt_admissions[key].attempt_id for key in admission_ids)
+        proposal_ids = {
+            key
+            for key, value in self._completion_proposals.items()
+            if value.attempt_id in attempt_ids
+        }
+        decision_ids = {
+            key
+            for key, value in self._completion_decisions.items()
+            if value.proposal_id in proposal_ids
+        }
+        local_attempt_ids = {
+            key
+            for key, value in self._local_execution_attempts.items()
+            if value.authority.task_id in task_id_set
+        }
+        owned_entries: tuple[tuple[dict[Any, Any], set[Any]], ...] = (
+            (self._schedule_events, task_id_set),
+            (self._task_worker_stops, task_id_set),
+            (
+                self._schedule_receipts,
+                {key for key in self._schedule_receipts if key[0] in task_id_set},
+            ),
+            (self._work_attempts, attempt_ids),
+            (self._work_attempt_admissions, admission_ids),
+            (self._completion_proposals, proposal_ids),
+            (self._completion_decisions, decision_ids),
+            (self._local_execution_attempts, local_attempt_ids),
+            (self._attempt_ids_by_task, task_id_set),
+            (self._latest_admission_id_by_task, task_id_set),
+            (self._admission_id_by_attempt, attempt_ids),
+            (self._proposal_id_by_attempt, attempt_ids),
+            (self._completion_verifier_profiles, proposal_ids),
+            (self._completion_verifier_dispatches, proposal_ids),
+            (self._completion_evaluation_runs, proposal_ids),
+            (
+                self._completion_evaluation_run_proposals,
+                {
+                    key
+                    for key, value in self._completion_evaluation_run_proposals.items()
+                    if value in proposal_ids
+                },
+            ),
+            (
+                self._completion_verifier_dispatch_proposals,
+                {
+                    key
+                    for key, value in self._completion_verifier_dispatch_proposals.items()
+                    if value in proposal_ids
+                },
+            ),
+            (self._completion_verification_claims, proposal_ids),
+            (self._decision_id_by_proposal, proposal_ids),
+            (self._decision_application_key_by_decision, decision_ids),
+            (self._work_attempt_lifecycle_receipts, admission_ids),
+            (
+                self._admission_id_by_session_interaction,
+                {
+                    key
+                    for key, value in self._admission_id_by_session_interaction.items()
+                    if value in admission_ids
+                },
+            ),
+            (
+                self._unreleased_admission_id_by_session,
+                {
+                    key
+                    for key, value in self._unreleased_admission_id_by_session.items()
+                    if value in admission_ids
+                },
+            ),
+            (
+                self._lifecycle_admission_by_settlement_id,
+                {
+                    key
+                    for key, value in self._lifecycle_admission_by_settlement_id.items()
+                    if value in admission_ids
+                },
+            ),
+            (
+                self._local_execution_attempt_by_lineage,
+                {
+                    key
+                    for key, value in self._local_execution_attempt_by_lineage.items()
+                    if value in local_attempt_ids
+                },
+            ),
+            (
+                self._work_attempt_preparation_holds,
+                {
+                    key
+                    for key, value in self._work_attempt_preparation_holds.items()
+                    if value.task.id in task_id_set
+                },
+            ),
+            (
+                self._work_attempt_execution_claims,
+                {
+                    key
+                    for key, value in self._work_attempt_execution_claims.items()
+                    if value.admission_id in admission_ids
+                },
+            ),
+            (
+                self._verification_claims_by_id,
+                {
+                    key
+                    for key, value in self._verification_claims_by_id.items()
+                    if value.proposal_id in proposal_ids
+                },
+            ),
+        )
+        for mapping in (
+            self._terminalization_receipts,
+            self._interrupted_handoff_receipts,
+            self._retry_settlements,
+            self._retry_reconciliation_rejections,
+            self._cancellation_reconciliation_rejections,
+            self._decision_application_receipts,
+        ):
+            # These exact-replay indexes are keyed by (task_id, operation_id).
+            for key in tuple(mapping):
+                if key[0] in task_id_set:
+                    mapping.pop(key, None)
+        for mapping, removed_ids in owned_entries:
+            for key in removed_ids:
+                cast("dict[Any, Any]", mapping).pop(key, None)
+        for topology_index, scope_ids in (
+            (self._task_keys_by_session, {task.session_id for task in tasks}),
+            (self._task_keys_by_parent, {task.parent_task_id for task in tasks}),
+        ):
+            for scope_id in scope_ids:
                 if scope_id is None:
                     continue
-                contracted = self._contracted_task_ids_by_session.get(scope_id)
-                if contracted is not None:
-                    for task_id in task_id_set:
-                        contracted.pop(task_id, None)
-                    if not contracted:
-                        self._contracted_task_ids_by_session.pop(scope_id, None)
-            for task_id in task_id_set:
-                self._tasks.pop(task_id, None)
-            self._task_id_by_interrupted_handoff_id = {
-                key: value
-                for key, value in self._task_id_by_interrupted_handoff_id.items()
-                if value not in task_id_set
-            }
-            self._interrupted_continuation_claims = {
-                key: value
-                for key, value in self._interrupted_continuation_claims.items()
-                if value[0] not in task_id_set
-            }
+                entries = [
+                    entry
+                    for entry in topology_index.get(scope_id, ())
+                    if entry[1] not in task_id_set
+                ]
+                if entries:
+                    topology_index[scope_id] = entries
+                else:
+                    topology_index.pop(scope_id, None)
+        for scope_id in {task.session_id for task in tasks}:
+            if scope_id is None:
+                continue
+            contracted = self._contracted_task_ids_by_session.get(scope_id)
+            if contracted is not None:
+                for task_id in task_id_set:
+                    contracted.pop(task_id, None)
+                if not contracted:
+                    self._contracted_task_ids_by_session.pop(scope_id, None)
+        for task_id in task_id_set:
+            self._tasks.pop(task_id, None)
+        self._task_id_by_interrupted_handoff_id = {
+            key: value
+            for key, value in self._task_id_by_interrupted_handoff_id.items()
+            if value not in task_id_set
+        }
+        self._interrupted_continuation_claims = {
+            key: value
+            for key, value in self._interrupted_continuation_claims.items()
+            if value[0] not in task_id_set
+        }
+
+    async def delete_task(
+        self, task_id: str, *, allow_repeat: bool = False, check_only: bool = False
+    ) -> tuple[str, ...]:
+        from cayu.tasks.deletion import (
+            child_refusal,
+            closed_retry_key,
+            deleted_task_receipt,
+            graph_refusal,
+            load_attempts,
+            occurrence_series_id,
+            require_deletable,
+            require_deletion_access,
+            require_key_releasable,
+            require_occurrence_deletable,
+            unsettled_attempt_refusal,
+        )
+
+        await require_deletion_access()
+        task_id = require_clean_nonblank(task_id, "task_id")
+        async with self._lock:
+            tasks = load_attempts(task_id, self._tasks.get)
+            if not tasks:
+                return ()
+            require_deletable(tasks)
+            ids = tuple(task.id for task in tasks)
+            if any(
+                key in self._task_graph_by_task or key in self._task_group_retry_lineage
+                for key in ids
+            ):
+                raise graph_refusal()
+            for parent_id in ids:
+                for _, child_id in self._task_keys_by_parent.get(parent_id, ()):
+                    raise child_refusal(child_id)
+            if any(
+                not record.retry_admissible and record.authority.task_id in ids
+                for record in self._local_execution_attempts.values()
+            ):
+                raise unsettled_attempt_refusal()
+            state = self._task_series.get(occurrence_series_id(tasks) or "")
+            now = self._clock()
+            require_occurrence_deletable(tasks, state, now=now, allow_repeat=allow_repeat)
+            retry_key = tasks[0].invocation.event_retry_key
+            if retry_key is not None:
+                require_key_releasable(
+                    sorted(
+                        (task.id, task.status)
+                        for task in self._tasks.values()
+                        if task.invocation.event_retry_key == retry_key and task.id not in ids
+                    ),
+                    allow_repeat=allow_repeat,
+                )
+            if check_only:
+                return ids
+            self._remove_tasks(tasks, set(ids))
+            receipt = deleted_task_receipt(retry_key)
+            if allow_repeat:
+                self._creation_operation_receipts = {
+                    key: kept
+                    for key, kept in self._creation_operation_receipts.items()
+                    if key not in ids and (retry_key is None or kept != receipt)
+                }
+            else:
+                for deleted in ids:
+                    self._creation_operation_receipts[deleted] = receipt
+            if retry_key is not None and allow_repeat:
+                self._task_retry_keys.pop(retry_key, None)
+            elif retry_key is not None:
+                closed = closed_retry_key(self._task_retry_keys.get(retry_key), now=now)
+                if closed is not None:
+                    self._task_retry_keys[retry_key] = closed
+            return ids
 
     async def query_task_topology(
         self,

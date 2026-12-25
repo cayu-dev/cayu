@@ -19,6 +19,7 @@ from cayu.tasks.bulk_cancellation import (
     TaskBulkCancellation,
     cancel_tasks,
 )
+from cayu.tasks.deletion import TaskNotDeletable
 from cayu.tasks.index import TaskCountsCheck
 from cayu.tasks.progress import TaskProgress
 from cayu.tasks.queries import TaskOrder, TaskQuery
@@ -56,6 +57,23 @@ class TaskCancelBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: TaskCancelReason | None = None
+
+
+class TaskDeleteBody(BaseModel):
+    """Whether the same work may be queued again, which drops the task's retry key."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allow_repeat: bool = False
+
+
+class ApiTaskDeleted(BaseModel):
+    """The deleted task, and every attempt of its retry policy deleted with it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    deleted_task_ids: list[str]
 
 
 class TaskBulkCancelBody(BaseModel):
@@ -161,6 +179,33 @@ def register_task_controls_routes(
                 409, "Task cancellation conflicts with its current lifecycle."
             ) from None
         return serialize_task(cayu_app, task)
+
+    @router.post(
+        "/tasks/{task_id}/delete",
+        response_model=ApiTaskDeleted,
+        dependencies=protected,
+        description=(
+            "Delete a finished task with its steps, progress and every attempt of its retry "
+            "policy. 404 when there is none; 409 says why it can't be deleted now. "
+            "`cayu task delete` calls it."
+        ),
+    )
+    async def delete_task(task_id: NonBlankString, body: TaskDeleteBody | None = None):
+        if cayu_app.task_store is None:
+            raise HTTPException(404, "Task store is not configured.")
+        try:
+            deleted = await cayu_app.delete_task(
+                task_id, allow_repeat=body is not None and body.allow_repeat
+            )
+        except TaskNotDeletable as exc:
+            raise HTTPException(409, cayu_app.redact_json(str(exc))) from None
+        except ResourceAccessDenied:
+            raise HTTPException(403, "Deleting a task needs full task access.") from None
+        except NotImplementedError:
+            raise HTTPException(501, "This task store does not delete tasks.") from None
+        if not deleted:
+            raise HTTPException(404, "Task was not found.")
+        return ApiTaskDeleted(id=task_id, deleted_task_ids=list(deleted))
 
     @router.post(
         "/tasks/cancellations",

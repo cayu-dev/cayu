@@ -1065,6 +1065,20 @@ Managed schedules retain their revision fence: use the existing
 `POST /api/tasks/schedule/cancel` with `operation_id` and `expected_revision`;
 the general endpoint refuses them. Holds and resume retain their existing rules.
 
+`POST /api/tasks/{task_id}/delete` requires full access and deletes a finished task:
+its input, result, receipts, saved steps, progress and every attempt of its
+`retry_policy`. It answers `{"id": ..., "deleted_task_ids": [...]}`, 404 when there is
+no such task, and 409 with the reason when the task can't be deleted now: it hasn't
+finished, belongs to a session (delete the session), is one Cayu counts for itself (a
+session wake, an external wait's task, a probe for a running worker), is part of a task graph,
+has a child task (delete the child first), or ran the latest occurrence of its task
+series. Sessions its handler started stay. The work isn't queued again: its id makes no
+other task, its retry key admits no further attempt, and a webhook delivery sent again is
+answered as a duplicate. The body `{"allow_repeat": true}` drops both records, so the same
+event queues a new task; it
+is also needed for an occurrence of a series the task store doesn't keep. In Python,
+`await app.delete_task(task_id)` does the same and raises `TaskNotDeletable`.
+
 Native extensions may implement `TaskStore.query_task_index` using
 `TaskIndexQuery` / `TaskIndexResult` from `cayu.tasks`. The operation must visit
 all eligible records in one snapshot, apply the supplied public search predicate
@@ -1082,6 +1096,7 @@ cayu task hold TASK_ID --reason "Waiting for review"
 cayu task block TASK_ID --reason "Missing source data"
 cayu task resume TASK_ID
 cayu task cancel TASK_ID --reason "Wrong input"
+cayu task delete TASK_ID
 cayu task replay TASK_ID --operation-id report-2026-10-29-again --json
 cayu task list --server-url http://127.0.0.1:8000 --json
 cayu task latest --type report --server-url http://127.0.0.1:8000 --json

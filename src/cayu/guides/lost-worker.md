@@ -47,6 +47,13 @@ a managed schedule (it needs an explicit `task_id`), so retry a failed scheduled
 task by creating a new one with its own ID. A retry series (`retry_policy`), a graph, a parent, a work contract or a
 session still can't be restartable.
 
+To delete a finished task's data, call `await app.delete_task(task_id)` (or
+`cayu task delete TASK_ID`), then `delete_session` for each session its handler
+started. The input, result, saved steps and progress go; the retry key stays used and
+admits no further attempt, so a late repeat of the event queues nothing and
+`create_task_once` returns `task=None, created=False`. A task that hasn't finished
+raises `TaskNotDeletable`: cancel it and let it settle first.
+
 A restartable task is already requeued when its worker is asked to stop: on SIGTERM,
 `cayu worker` cancels the handler at once and returns the task to the queue when the
 handler's cleanup is done. So let `asyncio.CancelledError` through, and join

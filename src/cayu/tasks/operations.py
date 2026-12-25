@@ -31,7 +31,7 @@ class TaskCreationConflict(ValueError):
 
 
 class TaskCreationResultDeleted(TaskCreationConflict):
-    """An exact operation already committed, but its task has been deleted."""
+    """The identity already made a task, which has been deleted; it makes no other."""
 
 
 class TaskReplaySource(BaseModel):
@@ -211,10 +211,10 @@ def verify_creation_receipt(
     expected_digest: str | None,
     task: Task | None,
 ) -> Task:
+    if task is None:
+        raise TaskCreationResultDeleted("The task created with this identity was deleted.")
     if retained_digest != expected_digest:
         raise TaskCreationConflict("Task creation operation identity has different content.")
-    if task is None:
-        raise TaskCreationResultDeleted("The task created by this operation was deleted.")
     return task.model_copy(deep=True)
 
 

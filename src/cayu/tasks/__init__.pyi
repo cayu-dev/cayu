@@ -184,6 +184,7 @@ from cayu.tasks.creation import (
     task_create_with_execution_source as task_create_with_execution_source,
 )
 from cayu.tasks.creation import task_invocation_for_create as task_invocation_for_create
+from cayu.tasks.deletion import TaskNotDeletable as TaskNotDeletable
 from cayu.tasks.dispatch import Dispatcher as Dispatcher
 from cayu.tasks.dispatch import DispatchHandle as DispatchHandle
 from cayu.tasks.dispatch import DispatchRequest as DispatchRequest

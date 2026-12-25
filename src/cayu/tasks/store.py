@@ -1122,6 +1122,19 @@ class TaskStore(ABC):
 
         raise NotImplementedError("This TaskStore does not support session task closure deletion.")
 
+    async def delete_task(
+        self, task_id: str, *, allow_repeat: bool = False, check_only: bool = False
+    ) -> tuple[str, ...]:
+        """Delete a finished task with its records; return the ids deleted, () if there is none.
+
+        Call ``CayuApp.delete_task``, which also clears the app's step and progress stores
+        and says what is refused. Every attempt of the task's ``retry_policy`` goes with it.
+        Its id makes no other task and its retry key gives up; ``allow_repeat`` drops both
+        records instead. ``check_only`` makes the same checks and deletes nothing.
+        """
+
+        raise NotImplementedError("This TaskStore does not delete tasks.")
+
     async def query_task_index(
         self,
         query: TaskIndexQuery,

@@ -6974,6 +6974,29 @@
         "title": "ApiSupervisionEvent",
         "type": "object"
       },
+      "ApiTaskDeleted": {
+        "additionalProperties": false,
+        "description": "The deleted task, and every attempt of its retry policy deleted with it.",
+        "properties": {
+          "deleted_task_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Deleted Task Ids",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "deleted_task_ids"
+        ],
+        "title": "ApiTaskDeleted",
+        "type": "object"
+      },
       "ApiTaskDetail": {
         "additionalProperties": false,
         "properties": {
@@ -51093,6 +51116,19 @@
         "title": "TaskCreationResponse",
         "type": "object"
       },
+      "TaskDeleteBody": {
+        "additionalProperties": false,
+        "description": "Whether the same work may be queued again, which drops the task's retry key.",
+        "properties": {
+          "allow_repeat": {
+            "default": false,
+            "title": "Allow Repeat",
+            "type": "boolean"
+          }
+        },
+        "title": "TaskDeleteBody",
+        "type": "object"
+      },
       "TaskExecutionSource": {
         "description": "The trusted boundary that created one durable task.",
         "enum": [
@@ -71666,6 +71702,64 @@
           }
         },
         "summary": "Cancel Task"
+      }
+    },
+    "/api/tasks/{task_id}/delete": {
+      "post": {
+        "description": "Delete a finished task with its steps, progress and every attempt of its retry policy. 404 when there is none; 409 says why it can't be deleted now. `cayu task delete` calls it.",
+        "operationId": "delete_task_api_tasks__task_id__delete_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TaskDeleteBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiTaskDeleted"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Task"
       }
     },
     "/api/tasks/{task_id}/dependents": {

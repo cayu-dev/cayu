@@ -79,6 +79,7 @@ from cayu.server.oidc import (
 from cayu.sessions.invocation import TaskExecutionSource
 from cayu.tasks._own_tasks import probe_as_receiver
 from cayu.tasks.creation import TaskCreate, task_create_with_execution_source
+from cayu.tasks.operations import TaskCreationResultDeleted
 from cayu.webhooks import webhook_task_id
 
 if TYPE_CHECKING:
@@ -86,7 +87,6 @@ if TYPE_CHECKING:
 
     from cayu.applications import CayuApp
     from cayu.server.oidc import OidcSigningKeys
-    from cayu.tasks.records import Task
 
 logger = logging.getLogger(__name__)
 
@@ -497,15 +497,15 @@ class CloudWebhookReceiver:
 
     async def accept(
         self, subscription: _Subscription, delivery: CloudWebhookDelivery
-    ) -> tuple[Task, bool]:
-        """The delivery's task, and whether this call created it."""
+    ) -> tuple[str, bool]:
+        """The id of the delivery's task, and whether this call created it."""
 
         task_id = webhook_task_id(delivery.delivery_id, namespace=_TASK_ID_NAMESPACE)
         # A send again after a lost answer finds its task before the task function runs
         # again, which could now refuse it or repeat what it does.
         existing = await self._task_store.load_task(task_id)
         if existing is not None:
-            return existing, False
+            return task_id, False
         if subscription.check is not None:
             await _run_step(subscription.check, delivery)
         if isinstance(subscription.task, TaskCreate):
@@ -524,14 +524,18 @@ class CloudWebhookReceiver:
             request = request.model_copy(update={"task_id": task_id})
         request = task_create_with_execution_source(request, source=TaskExecutionSource.WEBHOOK)
         try:
-            return await self.app.create_task(request), True
+            await self.app.create_task(request)
+            return task_id, True
+        except TaskCreationResultDeleted:
+            # Taken already; its task was deleted since.
+            return task_id, False
         except ValueError:
             # Taken already, by a send racing this one; any other refusal finds no task and
             # is raised.
             existing = await self._task_store.load_task(task_id)
             if existing is None:
                 raise
-            return existing, False
+            return task_id, False
 
     def router(self, *, allow_insecure_loopback: bool = False) -> APIRouter | None:
         """``POST /.cayu/webhooks/{path}``, outside any auth dependency, or None.
@@ -633,7 +637,7 @@ class CloudWebhookReceiver:
         if subscription is None:
             return _not_subscribed()
         try:
-            task, created = await self.accept(subscription, delivery)
+            task_id, created = await self.accept(subscription, delivery)
             if subscription.confirm is not None:
                 # On every send, since the answer to an earlier one may have been lost.
                 await _run_step(subscription.confirm, delivery)
@@ -655,7 +659,7 @@ class CloudWebhookReceiver:
                 type(cause).__name__,
             )
             return JSONResponse({"code": "task_refused"}, status_code=422)
-        return JSONResponse({"task_id": task.id, "duplicate": not created}, status_code=202)
+        return JSONResponse({"task_id": task_id, "duplicate": not created}, status_code=202)
 
 
 class _StepFailed(Exception):

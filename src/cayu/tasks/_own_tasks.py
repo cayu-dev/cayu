@@ -68,10 +68,10 @@ def is_own_task(app: CayuApp, task: Task) -> bool:
     """Whether ``run_own_task`` runs the task: a type ``handle_task_type`` registered, or a probe
     of any type, since another Release's application may have types this one doesn't."""
 
-    return task.type in app._own_task_handlers or _is_probe(task)
+    return task.type in app._own_task_handlers or is_probe(task)
 
 
-def _is_probe(task: Task) -> bool:
+def is_probe(task: Task) -> bool:
     return task.input == _PROBE_INPUT and task.id.startswith(f"{_PROBE_NAMESPACE}-")
 
 
@@ -80,7 +80,7 @@ async def run_own_task(app: CayuApp, task: Task, worker_id: str) -> object:
 
     from cayu.tasks.worker import complete_managed_task
 
-    if _is_probe(task) and app.task_store is not None:
+    if is_probe(task) and app.task_store is not None:
         # Only an application that runs the type can say that its Release does.
         release = app.release_identity if task.type in app._own_task_handlers else None
         shown = {"release": None if release is None else release.id}

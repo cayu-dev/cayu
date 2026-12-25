@@ -139,6 +139,16 @@ def _mutation_result(args: argparse.Namespace, body: dict[str, Any], result: Any
             if not _receipt_identity(result.get("task_id")):
                 raise invalid
             return {"task_id": result["task_id"], "replayed_task_id": args.task_id}
+        if args.task_command == "delete":
+            deleted = result.get("deleted_task_ids")
+            if (
+                result.get("id") != args.task_id
+                or not isinstance(deleted, list)
+                or not all(_receipt_identity(item) for item in deleted)
+                or args.task_id not in deleted
+            ):
+                raise invalid
+            return {"task_id": args.task_id, "deleted_task_ids": deleted}
         if (
             not _receipt_identity(result.get("id"))
             or result["id"] != args.task_id
@@ -409,6 +419,9 @@ def run_action(args: argparse.Namespace) -> int:
                         body["operation_id"] = operation
                     elif command == "cancel" and args.task_id is None:
                         path, body = "/tasks/cancellations", bulk_cancellation_body(args)
+                    elif command == "delete":
+                        path = f"/tasks/{quote(args.task_id, safe='')}/delete"
+                        body = {"allow_repeat": True} if args.allow_repeat else {}
                     elif command in {"cancel", "resume", "replay"}:
                         path = f"/tasks/{quote(args.task_id, safe='')}/{command}"
                         reason = getattr(args, "reason", None)

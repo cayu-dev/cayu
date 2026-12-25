@@ -91,7 +91,9 @@ _TIMED_OUT = "timed_out"
 DEFAULT_WAIT_SECONDS = 6 * 60 * 60.0
 DEFAULT_POLL_SECONDS = 5.0
 # Commands that change a task through the agent's API (`_control_plane_actions`).
-_ACTIONS = frozenset({"create", "graph-create", "block", "hold", "cancel", "resume", "replay"})
+_ACTIONS = frozenset(
+    {"create", "graph-create", "block", "hold", "cancel", "delete", "resume", "replay"}
+)
 
 
 def add_task_parser(subparsers: Any) -> None:
@@ -197,6 +199,28 @@ def add_task_parser(subparsers: Any) -> None:
         help="Without a task id: wait up to this long (at most 60) for the tasks to settle.",
     )
     add_action_target_options(cancel)
+    delete = commands.add_parser(
+        "delete",
+        help="Delete a finished task and what is stored with it.",
+        description=(
+            "Delete a finished task: its input, result, receipts, saved steps, progress and "
+            "every attempt of its retry policy. Refused, with the reason, for one that "
+            "hasn't finished (cancel it first), that belongs to a session or a task graph, "
+            "that has a child task (delete that first), or whose task series could queue its "
+            "occurrence again. Sessions its handler started stay (`cayu session delete`). "
+            "Its retry key stays used, so a late repeat of the same event queues nothing."
+        ),
+    )
+    delete.add_argument("task_id")
+    delete.add_argument(
+        "--allow-repeat",
+        action="store_true",
+        help=(
+            "Drop the task's retry key too, so the same event queues a new task. Also needed "
+            "for an occurrence of a series the task store doesn't keep."
+        ),
+    )
+    add_action_target_options(delete)
     resume = commands.add_parser(
         "resume",
         help="Resume a held, blocked or attention-needed task.",

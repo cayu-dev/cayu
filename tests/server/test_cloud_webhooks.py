@@ -34,6 +34,8 @@ from cayu.tasks._own_tasks import handle_task_type
 from cayu.tasks.creation import TaskCreate
 from cayu.tasks.memory import InMemoryTaskStore
 from cayu.tasks.queries import TaskQuery
+from cayu.tasks.records import TaskRetryPolicy
+from cayu.tasks.retry import TaskRetryAttemptDisposition, TaskRetrySettlementRequest
 
 ISSUER = "https://api.cloud.example"
 AUDIENCE = "cayu-agent:app_1"
@@ -206,6 +208,51 @@ def test_the_same_delivery_twice_makes_one_task() -> None:
             True,
         ]
         assert len(await _tasks(app)) == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("retried", [False, True])
+def test_a_delivery_sent_again_after_its_task_was_deleted_makes_none(retried: bool) -> None:
+    policy = TaskRetryPolicy(max_attempts=2, max_elapsed_seconds=3600) if retried else None
+
+    async def scenario() -> None:
+        app, client = _receiving(TaskCreate(type="triage", retry_policy=policy))
+        assert app.task_store is not None
+        async with client:
+
+            async def send() -> httpx.Response:
+                return await client.post(
+                    "/.cayu/webhooks/x", content=GITHUB_BODY, headers=_headers(GITHUB_BODY)
+                )
+
+            first = await send()
+            task_id = first.json()["task_id"]
+            last = task_id
+            if retried:
+                # The delivery's own task fails and a second attempt, under its own id, ends it.
+                claimed = await app.task_store.claim_task("worker")
+                assert claimed is not None and claimed.retry_series is not None
+                settled = await app.task_store.settle_task_retry_attempt(
+                    TaskRetrySettlementRequest(
+                        task_id=task_id,
+                        worker_id="worker",
+                        claim_generation=claimed.claim_generation,
+                        lease_expires_at=claimed.lease_expires_at,
+                        causal_budget_id=claimed.retry_series.causal_budget_id,
+                        idempotency_key="first",
+                        disposition=TaskRetryAttemptDisposition.RETRYABLE_FAILURE,
+                        error={"message": "busy"},
+                    )
+                )
+                assert settled.successor is not None
+                last = settled.successor.id
+            await app.task_store.cancel_task(last)
+            await app.delete_task(task_id)
+            again = await send()
+        assert again.status_code == 202
+        assert again.json() == {"task_id": task_id, "duplicate": True}
+        assert await _tasks(app) == []
 
     asyncio.run(scenario())
 

@@ -3517,6 +3517,22 @@ export type ApiSupervisionEvent = {
 };
 
 /**
+ * ApiTaskDeleted
+ *
+ * The deleted task, and every attempt of its retry policy deleted with it.
+ */
+export type ApiTaskDeleted = {
+    /**
+     * Deleted Task Ids
+     */
+    deleted_task_ids: Array<string>;
+    /**
+     * Id
+     */
+    id: string;
+};
+
+/**
  * ApiTaskDetail
  */
 export type ApiTaskDetail = {
@@ -25915,6 +25931,18 @@ export type TaskCreationResponse = {
 };
 
 /**
+ * TaskDeleteBody
+ *
+ * Whether the same work may be queued again, which drops the task's retry key.
+ */
+export type TaskDeleteBody = {
+    /**
+     * Allow Repeat
+     */
+    allow_repeat?: boolean;
+};
+
+/**
  * TaskExecutionSource
  *
  * The trusted boundary that created one durable task.
@@ -37172,6 +37200,39 @@ export type CancelTaskApiTasksTaskIdCancelPostResponses = {
 };
 
 export type CancelTaskApiTasksTaskIdCancelPostResponse = CancelTaskApiTasksTaskIdCancelPostResponses[keyof CancelTaskApiTasksTaskIdCancelPostResponses];
+
+export type DeleteTaskApiTasksTaskIdDeletePostData = {
+    /**
+     * Body
+     */
+    body?: TaskDeleteBody | null;
+    path: {
+        /**
+         * Task Id
+         */
+        task_id: string;
+    };
+    query?: never;
+    url: '/api/tasks/{task_id}/delete';
+};
+
+export type DeleteTaskApiTasksTaskIdDeletePostErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DeleteTaskApiTasksTaskIdDeletePostError = DeleteTaskApiTasksTaskIdDeletePostErrors[keyof DeleteTaskApiTasksTaskIdDeletePostErrors];
+
+export type DeleteTaskApiTasksTaskIdDeletePostResponses = {
+    /**
+     * Successful Response
+     */
+    200: ApiTaskDeleted;
+};
+
+export type DeleteTaskApiTasksTaskIdDeletePostResponse = DeleteTaskApiTasksTaskIdDeletePostResponses[keyof DeleteTaskApiTasksTaskIdDeletePostResponses];
 
 export type DependentsApiTasksTaskIdDependentsGetData = {
     body?: never;

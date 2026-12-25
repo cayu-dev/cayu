@@ -40,6 +40,7 @@ from cayu.tasks.groups import (
     TaskGroupResultResolutionPending,
     TaskGroupUnavailable,
 )
+from cayu.tasks.operations import TaskCreationResultDeleted
 from cayu.tasks.records import TaskClaimLost
 from cayu.tasks.retry_budgets import (
     TaskEventAlreadyCompleted,
@@ -628,6 +629,7 @@ def _detached_task_store_failure(
         WorkCompletionConflict,
         _GroupVerificationAdmissionRefused,
         TaskScheduleConflict,
+        TaskCreationResultDeleted,
         TaskGraphConflict,
         TaskGraphUnavailable,
         TaskGroupConflict,
@@ -803,6 +805,7 @@ def _generic_task_store_failure(
         WorkCompletionConflict,
         _GroupVerificationAdmissionRefused,
         TaskScheduleConflict,
+        TaskCreationResultDeleted,
         TaskGraphConflict,
         TaskGraphUnavailable,
         TaskGroupConflict,
