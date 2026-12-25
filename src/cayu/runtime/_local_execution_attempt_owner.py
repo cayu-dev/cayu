@@ -53,6 +53,7 @@ from cayu.runtime.local_execution_attempts import (
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.tasks.store import TaskStore
+    from cayu.tools._background_capture import BackgroundCapture
 
 
 _MEMFD_CLOEXEC = 0x0001
@@ -456,9 +457,13 @@ async def _read_bounded(
     limit: int,
     *,
     app: CayuApp,
+    capture: BackgroundCapture | None = None,
 ) -> tuple[str, bool]:
     if stream is None:
+        if capture is not None:
+            capture.abort()
         return "", False
+    capture_limit = min(limit, capture.max_bytes) if capture is not None else 0
     collected = bytearray()
     total = 0
     try:
@@ -466,6 +471,15 @@ async def _read_bounded(
             chunk = await stream.read(65_536)
             if not chunk:
                 break
+            if capture is not None:
+                # Capture never waits for storage or delivery. Keep draining even
+                # when the live prefix ends before the child stops writing.
+                remaining = capture_limit - total
+                if remaining:
+                    capture.feed(chunk[:remaining])
+                if len(chunk) > remaining:
+                    capture.abort()
+                    capture = None
             total += len(chunk)
             if len(collected) < limit:
                 collected.extend(chunk[: max(0, limit - len(collected))])
@@ -760,6 +774,7 @@ async def run_owned_local_execution_attempt(
     state_dir: Path,
     authority: LocalExecutionAttemptAuthority,
     request: LocalExecutionAttemptRequest,
+    stdout_capture: BackgroundCapture | None = None,
 ) -> LocalExecutionAttemptResult:
     receipt_path = _receipt_path(state_dir, authority)
     existing = await task_store.load_local_execution_attempt(authority.attempt_id)
@@ -903,6 +918,7 @@ async def run_owned_local_execution_attempt(
                 process.stdout,
                 request.limits.max_output_bytes,
                 app=app,
+                capture=stdout_capture,
             )
         )
         stderr_task = _create_local_execution_task(

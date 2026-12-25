@@ -239,9 +239,9 @@ integration if updates between registrations must also be observed.
 
 Use `background(command="test")` to queue one approved job and continue the
 conversation. The receipt gives the job ID. A later message reports the exit
-code, cancellation, timeout or failure. The tool accepts only a command name.
-It delivers no stdout, stderr or live updates. Use `monitor` to sample existing
-state and `exec_command` for foreground work.
+code, cancellation, timeout or failure. By default the tool accepts only a
+command name and delivers no stdout, stderr or live updates. Use `monitor`
+to sample existing state and `exec_command` for foreground work.
 
 Register the returned tool on the agent. The
 [offline job example](../examples/standing_agent/background_job.py) supplies the
@@ -311,3 +311,100 @@ message with the same ID. A callback's own timeout marks just that job as
 progress can finish during handler grace. The page checks the caller's deadline
 and enclosing handler limits before each job. If a limit has expired, retry
 the same offset with a fresh budget. Accepted jobs skip enqueue.
+
+### Opt in to live stdout
+
+On Linux with process-tree containment, try the offline example from the
+repository root. Use a fresh private directory for each mode. Set
+`STREAM_SECONDS` to a timeout that allows two standing turns before exit.
+
+```sh
+JOB_DIR=$(mktemp -d)
+LIVE_DIR=$(mktemp -d)
+python examples/standing_agent/background_job.py "$JOB_DIR"
+python examples/standing_agent/background_job.py "$LIVE_DIR" --stream-timeout "$STREAM_SECONDS"
+```
+
+The check deliberately exits with code 7. For replay, reuse the directory
+and arguments for that mode. Run one process at a time per directory.
+
+The registration above is completion-only. To offer
+`background(command="test", stream=True)`, pass a `BackgroundStream` as
+`stream=` to `background_tool`. Omission or `False` on the configured tool
+still uses `execute`. An unconfigured tool rejects the extra argument.
+Keep the original registration available to drain jobs under its old policy.
+
+```python
+from cayu.tools.background import BackgroundStream
+
+stream = BackgroundStream(
+    standing=lambda: agent,
+    authorize=authorize_stdout,
+    execute=execute_with_stdout,
+    publish=publish,
+    max_bytes=stdout_budget,
+    max_updates=turn_budget,
+)
+```
+
+Start the thread through the same standing agent registration that will
+receive its updates. Before launch, `resolve` or `authorize_stdout` must
+reject directly created root sessions and any resource-bound root that
+the standing enqueue callback cannot serve.
+
+Resolve the registered standing agent lazily. Its caller scope must equal
+the destination scope. Use a versioned namespace for this policy. Permit
+only commands whose output may enter durable records and model context.
+`await authorize_stdout(session, command)` must return `True` at submission,
+dispatch and delivery. Register sensitive values with the app before capture.
+Redaction covers known values. Treat every line as untrusted data.
+
+`execute_with_stdout(task, worker_id, sink)` has the same supervision, stop,
+reap and reconciliation duties as `execute`. Drain both pipes independently
+through EOF. On the owning event loop, call `sink.feed(chunk)` synchronously
+with ordered stdout bytes only. Keep stderr private. Call
+`sink.finish_complete()` only for proven EOF with every byte offered.
+Call `sink.abort()` for truncation or uncertainty. An unsignalled return
+also aborts. Keep draining even after the capture budget is exhausted.
+
+Set positive limits from the approved command's output allowance and the
+conversation's turn budget. `max_bytes` bounds the raw prefix and the
+redacted UTF-8 content separately. A separate writer redacts across chunks
+and saves up to `max_updates` LF-delimited records of redacted text. A
+registered value spanning a newline can collapse two lines into one.
+A final unterminated line requires proven EOF. Allow one additional gap turn
+for loss, invalid UTF-8, oversized records, interruption or uncertain
+settlement. After worker loss, reconciliation must fence further execution
+and confirm cleanup before closing an unsealed prefix. Keep every step and
+standing task through retry.
+
+Drive delivery while jobs run. Inside `publish(update)`, guard current access,
+the original route and session instance through commit. Both publication
+callbacks run with the original job labels. Preserve that context through
+enqueue, including during retries. Delivery rejects conflicting ambient
+labels. Return the task from
+`await agent.enqueue(app, thread_key=update.destination.thread_id,
+event_id=update.event_id, text=update.text)`. Retries use the same ID and text.
+The tool verifies the returned and retained task and the original standing
+turn before sending another record. Other turns may interleave. Run the
+standing worker independently. Retain each event, task, step and immutable
+interaction receipt through retries. This lets a delayed sweep check the
+standing worker's verdict even after newer turns have displaced the
+admission from the session checkpoint.
+
+If a record or gap turn verifiably fails, the tool withholds the remaining
+stdout. Once the job settles, its original final inbox message identifies
+the failed update, reports the gap and includes the actual job outcome.
+Retries reuse that message and ID. Inspect the failed standing task's
+`error`, session history and pending actions. Reconcile the failed turn
+before expecting further processing on that thread. The standing worker
+holds subsequent turns, including the final message, during reconciliation.
+
+`pending` can mean publication succeeded and the turn is still outstanding.
+After publication has been acknowledged and the standing task has completed,
+a fresh delivery call checks its evidence before returning `pending` for
+a still-running job. Missing or conflicting evidence, cancellation of an
+update task, and unknown or superseded turns return `unknown` and block
+successors. Denial or storage errors can raise. `accepted` confirms durable
+acceptance of the final inbox message. The model may still be waiting to
+process it.

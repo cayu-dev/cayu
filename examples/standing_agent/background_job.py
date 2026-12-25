@@ -1,6 +1,8 @@
 """Run a fixed, deliberately failing check. Use a private directory and one process at a time.
 
 On Linux with process-tree containment, run this file with the directory as its argument.
+For two live updates, pass --stream-timeout SECONDS and a fresh directory. Allow time for
+both standing turns. Keep the same mode and directory when restarting.
 Rerun after lease expiry or a deferred turn. Acceptance only queues the result.
 Inspect failed turns or missing proof. Replaying an elected turn only checks evidence.
 """
@@ -32,14 +34,33 @@ from cayu.tasks import (
     Task,
     TaskStatus,
     TaskSteps,
+    TaskWorkerIdleResult,
     current_task_cancellation,
     run_task_worker_until_idle,
 )
-from cayu.tools.background import BackgroundEvent, BackgroundResult, background_tool
+from cayu.tools.background import (
+    BackgroundCapture,
+    BackgroundEvent,
+    BackgroundResult,
+    BackgroundStream,
+    BackgroundUpdate,
+    background_tool,
+)
 from cayu.tools.reminders import ReminderDestination
 
 THREAD = "checks"
 AGENT = "developer"
+UPDATES = ("checking", "checking")
+OUTPUT = "".join(line + "\n" for line in UPDATES)
+# The supervisor deadline bounds this wait. Exit 7 requires both live turns.
+STREAM_CHECK = f"""
+import sys, time
+from pathlib import Path
+print({OUTPUT!r}, end="", flush=True)
+while not Path(sys.argv[1]).is_file():
+    time.sleep(float(sys.argv[2]))
+raise SystemExit(7)
+"""
 
 
 class JobStore(SQLiteTaskStore):
@@ -109,7 +130,15 @@ class JobStore(SQLiteTaskStore):
         return None
 
 
-async def run(state: Path) -> None:
+async def run(state: Path, *, stream_timeout: float | None = None) -> None:
+    streaming = stream_timeout is not None
+    limits = LocalExecutionAttemptLimits(
+        # The completion-only check just starts Python. Allow one supervisor startup budget.
+        deadline_seconds=stream_timeout
+        if streaming
+        else LocalExecutionAttemptLimits().startup_timeout_seconds,
+        max_output_bytes=len(OUTPUT.encode()) if streaming else 0,
+    )
     state.mkdir(mode=0o700, exist_ok=True)
     if state.stat().st_mode & 0o077:
         raise PermissionError("Use a private state directory")
@@ -119,6 +148,9 @@ async def run(state: Path) -> None:
     tasks = JobStore(database, steps)
     owner = LocalExecutionAttemptCoordinator(tasks, state_dir=state / "attempts")
     worker = str(uuid4())
+    # A fresh worker never reuses a previous run's acknowledgement.
+    barrier = state / f"{worker}.ready"
+    updates: dict[int, str] = {}
     async with CayuApp(
         session_store=sessions,
         task_store=tasks,
@@ -144,25 +176,30 @@ async def run(state: Path) -> None:
             await resolve(session)
             return command == "test"
 
-        async def execute(task: Task, worker_id: str) -> BackgroundResult:
+        async def execute(
+            task: Task, worker_id: str, capture: BackgroundCapture | None = None
+        ) -> BackgroundResult:
             stop = current_task_cancellation()
             if stop is None or stop.requested or task.input["command"] != "test":
                 raise PermissionError("No active check authorized")
+            check = (
+                (STREAM_CHECK, str(barrier), str(agent.defer_seconds))
+                if capture is not None
+                else ("raise SystemExit(7)",)
+            )
             request = LocalExecutionAttemptRequest(
                 effect_lineage_id=task.id,
-                argv=(sys.executable, "-I", "-S", "-B", "-c", "raise SystemExit(7)"),
+                argv=(sys.executable, "-I", "-S", "-B", "-c", *check),
                 inherit_env=False,
                 effect_policy=LocalExecutionEffectPolicy.LOCAL_ONLY,
-                # The check only starts Python. Allow one supervisor startup budget.
-                limits=LocalExecutionAttemptLimits(
-                    deadline_seconds=LocalExecutionAttemptLimits().startup_timeout_seconds,
-                    max_output_bytes=0,
-                ),
+                limits=limits,
             )
 
             # TaskGroup needs a coroutine. The decorated run method promises only Awaitable.
             async def run_check() -> None:
-                await owner.run(app=app, task=task, worker_id=worker_id, request=request)
+                await owner.run(
+                    app=app, task=task, worker_id=worker_id, request=request, stdout_capture=capture
+                )
 
             async with asyncio.TaskGroup() as group:
                 job = group.create_task(run_check())
@@ -176,7 +213,7 @@ async def run(state: Path) -> None:
                 raise RuntimeError("Check needs reconciliation")
             return result
 
-        async def enqueue(event: BackgroundEvent) -> str:
+        async def publish(event: BackgroundEvent | BackgroundUpdate) -> Task:
             # This single writer never replaces the session during acceptance.
             current = await sessions.load(event.session_id)
             if (
@@ -186,22 +223,47 @@ async def run(state: Path) -> None:
                 or await resolve(current) != event.destination
             ):
                 raise PermissionError("Conversation changed")
-            await agent.enqueue(app, thread_key=THREAD, event_id=event.event_id, text=event.text)
+            turn_task = await agent.enqueue(
+                app, thread_key=THREAD, event_id=event.event_id, text=event.text
+            )
+            if isinstance(event, BackgroundUpdate) and not event.gap:
+                updates[event.ordinal] = turn_task.id
+            return turn_task
+
+        async def enqueue(event: BackgroundEvent) -> str:
+            await publish(event)
             return event.event_id
+
+        stream = None
+        arguments: dict[str, object] = {"command": "test"}
+        policy = "check-v1"
+        if streaming:
+            policy = "check-live-v1"
+            arguments["stream"] = True
+            stream = BackgroundStream(
+                standing=lambda: agent,
+                authorize=authorize,
+                execute=execute,
+                publish=publish,
+                max_bytes=limits.max_output_bytes,
+                max_updates=len(UPDATES),
+            )
 
         tool = background_tool(
             app,
-            namespace=f"{database.as_uri()}/local/{AGENT}/{THREAD}/check-v1",
+            namespace=f"{database.as_uri()}/local/{AGENT}/{THREAD}/{policy}",
             resolve=resolve,
             authorize=authorize,
             execute=execute,
             reconcile=tasks.outcome,
             enqueue=enqueue,
+            stream=stream,
         )
         provider = DemoModelProvider(
             [
-                ModelStreamEvent.tool_call(name="background", arguments={"command": "test"}),
+                ModelStreamEvent.tool_call(name="background", arguments=arguments),
                 "Check queued.",
+                *(["Received a live update."] * len(UPDATES) if streaming else []),
                 "Received the check result.",
             ]
         )
@@ -209,8 +271,8 @@ async def run(state: Path) -> None:
         app.register_agent(AgentSpec(name=AGENT, model=DEMO_MODEL), tools=[tool])
         agent = register_standing_agent(app, AGENT, scope=scope, defer_seconds=1)
 
-        async def turn() -> None:
-            await run_task_worker_until_idle(
+        async def turn() -> TaskWorkerIdleResult:
+            return await run_task_worker_until_idle(
                 app,
                 tasks,
                 agent.handler,
@@ -220,6 +282,46 @@ async def run(state: Path) -> None:
                 restart_abandoned=True,
                 max_tasks=1,
             )
+
+        async def service() -> None:
+            # Settle abandoned jobs without restarting the command.
+            await run_task_worker_until_idle(
+                app,
+                tasks,
+                tool.handle_task,
+                worker_id=worker,
+                query=tool.query,
+                reconcile_abandoned_after_s=0,
+                max_tasks=1,
+            )
+
+        async def follow(job_id: str, work: asyncio.Task[None]) -> str:
+            # After the worker finishes, at most the records and one gap need turns.
+            remaining = len(UPDATES) + 1
+            while True:
+                settled = work.done()
+                ready = False
+                if len(updates) == len(UPDATES) and not barrier.exists():
+                    retained = await tasks.load_tasks(list(updates.values()))
+                    ready = len(retained) == len(UPDATES) and all(
+                        t.status == TaskStatus.COMPLETED for t in retained
+                    )
+                # This sole publisher makes a fresh sweep after both standing turns.
+                # Delivery rechecks their proofs before it can wait for more output.
+                status = await tool.deliver(job_id)
+                if status != "pending":
+                    return status
+                if ready:
+                    barrier.touch(exist_ok=False)
+                if settled:
+                    if not remaining:
+                        return status
+                    remaining -= 1
+                if (await turn()).handled:
+                    continue
+                if settled:
+                    return status
+                await asyncio.wait({work}, timeout=agent.defer_seconds)
 
         await owner.recover(worker_id=worker)
         opening = await agent.enqueue(
@@ -232,20 +334,15 @@ async def run(state: Path) -> None:
             raise RuntimeError("Unexpected extra jobs. Inspect the private state directory.")
         job = None
         if jobs:
-            # Settle abandoned jobs without restarting the command.
-            await run_task_worker_until_idle(
-                app,
-                tasks,
-                tool.handle_task,
-                worker_id=worker,
-                query=tool.query,
-                reconcile_abandoned_after_s=0,
-                max_tasks=1,
-            )
+            if streaming:
+                async with asyncio.TaskGroup() as group:
+                    delivery = await follow(jobs[0].id, group.create_task(service()))
+            else:
+                await service()
+                delivery = await tool.deliver(jobs[0].id)
             job = await tasks.load_task(jobs[0].id)
             if job is None:
                 raise RuntimeError("The submitted job disappeared")
-            delivery = await tool.deliver(job.id)
             if delivery == "accepted":
                 await turn()
         else:
@@ -275,4 +372,6 @@ async def run(state: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("state", type=Path)
-    asyncio.run(run(parser.parse_args().state.resolve()))
+    parser.add_argument("--stream-timeout", type=float, metavar="SECONDS")
+    args = parser.parse_args()
+    asyncio.run(run(args.state.resolve(), stream_timeout=args.stream_timeout))

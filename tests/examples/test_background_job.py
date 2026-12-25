@@ -16,6 +16,7 @@ from cayu.storage import SQLiteTaskStore
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE = ROOT / "examples" / "standing_agent" / "background_job.py"
+CHECK_TIMEOUT = 90
 
 
 pytestmark = [
@@ -27,15 +28,18 @@ pytestmark = [
 ]
 
 
-def test_background_job(tmp_path):
+@pytest.mark.parametrize("streaming", [False, True])
+def test_background_job(tmp_path, streaming):
+    options = ["--stream-timeout", str(CHECK_TIMEOUT)] if streaming else []
+
     def invoke():
         result = subprocess.run(
-            [sys.executable, "-B", str(EXAMPLE), str(tmp_path / "state")],
+            [sys.executable, "-B", str(EXAMPLE), str(tmp_path / "state"), *options],
             cwd=tmp_path,
             env={"PYTHONPATH": str(ROOT / "src"), "TMPDIR": str(tmp_path)},
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=2 * CHECK_TIMEOUT if streaming else CHECK_TIMEOUT,
         )
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
@@ -44,7 +48,6 @@ def test_background_job(tmp_path):
     assert first["status"] == "completed"
     assert first["delivery"] == "accepted"
     job = first["job_id"]
-    assert set(first["turns"]) == {"start", job}
     original = first["turns"]["start"]["proof"]
     update = first["turns"][job]
     assert original["session_instance_id"] and original["completion_event_id"]
@@ -53,7 +56,46 @@ def test_background_job(tmp_path):
     assert update["proof"]["session_instance_id"] == original["session_instance_id"]
     assert update["proof"]["completion_event_id"] != original["completion_event_id"]
     assert '"exit_code": 7' in update["text"]
+    live = [turn for key, turn in first["turns"].items() if key not in ("start", job)]
+    assert len(live) == (2 if streaming else 0)
+    # Only the child that observed the acknowledgement after both turns can exit 7.
+    previous = original
+    for turn in sorted(live, key=lambda t: t["proof"]["admitted_run_epoch"]):
+        proof = turn["proof"]
+        assert '"checking"' in turn["text"]
+        assert proof["session_instance_id"] == original["session_instance_id"]
+        assert previous["released_run_epoch"] < proof["admitted_run_epoch"]
+        previous = proof
+    assert previous["released_run_epoch"] < update["proof"]["admitted_run_epoch"]
     assert invoke() == first
+
+
+def test_overflow_drains_both_pipes_and_reports_gap_before_exit(tmp_path, monkeypatch, capsys):
+    run = runpy.run_path(str(EXAMPLE))["run"]
+    # Exceed the pipe capacity on both streams after the allowed prefix.
+    monkeypatch.setitem(
+        run.__globals__,
+        "STREAM_CHECK",
+        """
+import sys
+print("checking", flush=True)
+sys.stdout.write("x" * 2_000_000)
+sys.stderr.write("y" * 2_000_000)
+raise SystemExit(7)
+""",
+    )
+    asyncio.run(run(tmp_path / "state", stream_timeout=CHECK_TIMEOUT))
+    result = json.loads(capsys.readouterr().out)
+    assert result["delivery"] == "accepted"
+    opening, line, gap, final = sorted(
+        result["turns"].values(), key=lambda t: t["proof"]["admitted_run_epoch"]
+    )
+    assert opening["proof"]["event_id"] == "start"
+    assert '"checking"' in line["text"]
+    assert "Output gap" in gap["text"]
+    assert final["proof"]["event_id"] == result["job_id"]
+    assert '"exit_code": 7' in final["text"]
+    assert "xxxxx" not in str(result) and "yyyyy" not in str(result)
 
 
 @pytest.mark.parametrize("status", ["cancelled", "failed"])

@@ -11,10 +11,12 @@ from typing import TYPE_CHECKING, Any
 from cayu._resource_access_errors import ResourceAccessDenied
 from cayu._validation import MAX_DURABLE_JSON_INTEGER, require_durable_clean_nonblank
 from cayu.deadlines import ExecutionDeadlineExceeded, admit_handler_run, current_execution_deadline
+from cayu.knowledge.access import running_session_labels, session_knowledge_labels
 from cayu.resource_access import (
     ScopedCayuAccess,
     _runtime_owned_store_access,
     current_binding,
+    current_execution_labels,
     execution_access,
     require_dispatch,
 )
@@ -28,6 +30,9 @@ from cayu.tasks.queries import TaskOrder, TaskQuery
 from cayu.tasks.records import Task, TaskStatus
 from cayu.tasks.steps import TaskSteps
 from cayu.tasks.worker import _task_store_unavailable, complete_managed_task
+from cayu.tools._background_capture import BackgroundCapture as BackgroundCapture
+from cayu.tools._background_stream import BackgroundStream
+from cayu.tools._background_stream import BackgroundUpdate as BackgroundUpdate
 from cayu.tools.base import (
     MIN_ENFORCED_TERMINAL_PAYLOAD_BYTES,
     ToolContext,
@@ -39,11 +44,12 @@ from cayu.tools.reminders import ReminderDestination, _ConversationTool, _digest
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
+    from cayu.standing import StandingAgent
 
 
 @dataclass(frozen=True, slots=True)
 class BackgroundResult:
-    """A supervisor-confirmed outcome after cleanup. No process output is published."""
+    """A supervisor-confirmed outcome after cleanup. Contains no process output."""
 
     status: str
     exit_code: int | None = None
@@ -103,6 +109,7 @@ class BackgroundTool(_ConversationTool):
         execute: _Execute,
         reconcile: _Reconcile,
         enqueue: _Enqueue,
+        stream: BackgroundStream | None = None,
     ):
         if app.task_store is None or app.task_step_store is None:
             raise ValueError("Background jobs require task and task step stores.")
@@ -117,6 +124,16 @@ class BackgroundTool(_ConversationTool):
         self._reconcile = reconcile
         self._enqueue = enqueue
         policy = _digest(require_durable_clean_nonblank(namespace, "namespace"))
+        self._stream = stream
+        properties: dict[str, Any] = {"command": {"type": "string", "minLength": 1}}
+        if stream is not None:
+            if type(stream) is not BackgroundStream:
+                raise TypeError("Expected a background stream policy.")
+            policy = _digest([policy, "stdout.v1", stream.max_bytes, stream.max_updates])
+            properties["stream"] = {
+                "type": "boolean",
+                "description": "Request bounded stdout updates here before final status.",
+            }
         self._type = f"background.v1.{policy}"
         super().__init__(
             ToolSpec(
@@ -133,7 +150,7 @@ class BackgroundTool(_ConversationTool):
                 ),
                 input_schema={
                     "type": "object",
-                    "properties": {"command": {"type": "string", "minLength": 1}},
+                    "properties": properties,
                     "required": ["command"],
                     "additionalProperties": False,
                 },
@@ -151,10 +168,17 @@ class BackgroundTool(_ConversationTool):
 
     async def _route(
         self, session: Session, data: dict[str, Any]
-    ) -> tuple[ReminderDestination, str]:
+    ) -> tuple[ReminderDestination, str, StandingAgent | None]:
         destination = await self._resolve(session.model_copy(deep=True))
         if type(destination) is not ReminderDestination:
             raise ResourceAccessDenied()
+        agent = None
+        extra = []
+        if data.get("stream") is True:
+            if self._stream is None:
+                raise ResourceAccessDenied()
+            agent = await self._stream.route(session, data["command"], destination)
+            extra = [asdict(agent.scope), agent.task_type.name]
         intent = _digest(
             [
                 self._type,
@@ -165,9 +189,10 @@ class BackgroundTool(_ConversationTool):
                 session.invocation.model_dump(mode="json"),
                 destination.scope,
                 destination.thread_id,
+                *extra,
             ]
         )
-        return destination, f"background-{intent}"
+        return destination, f"background-{intent}", agent
 
     @staticmethod
     async def _registration(steps: TaskSteps, proof: dict[str, Any] | None) -> None:
@@ -204,7 +229,9 @@ class BackgroundTool(_ConversationTool):
 
     async def run(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         try:
-            if set(args) != {"command"}:
+            streaming = args.get("stream", False)
+            allowed = {"command"} if self._stream is None else {"command", "stream"}
+            if type(streaming) is not bool or not set(args) <= allowed or "command" not in args:
                 raise ValueError
             command = require_durable_clean_nonblank(args["command"], "command")
         except (ValueError, TypeError):
@@ -212,10 +239,16 @@ class BackgroundTool(_ConversationTool):
         session, authority = await self._authorize_call(ctx, args)
         execution = _digest(require_durable_clean_nonblank(authority.idempotency_key, "execution"))
         key = f"{self._type}:{execution}"
-        data = {"session_id": session.id, "execution": execution, "command": command}
+        data: dict[str, Any] = {
+            "session_id": session.id,
+            "execution": execution,
+            "command": command,
+        }
+        if streaming:
+            data["stream"] = True
         if authority.seal_durable_output(data) != data:
             raise ResourceAccessDenied()
-        _, job_id = await self._route(session, data)
+        _, job_id, _ = await self._route(session, data)
         if await self._authorize(session.model_copy(deep=True), command) is not True:
             return ToolResult(content="Background command denied.", is_error=True)
         steps = TaskSteps(self._steps, job_id)
@@ -266,16 +299,19 @@ class BackgroundTool(_ConversationTool):
 
     async def _authorized(
         self, task: Task, steps: TaskSteps, *, launching: bool = False
-    ) -> tuple[Session, ReminderDestination]:
+    ) -> tuple[Session, ReminderDestination, StandingAgent | None]:
+        expected = {"session_id", "execution", "command"}
+        if task.input.get("stream") is True:
+            expected.add("stream")
         if (
             task.type != self._type
             or task.invocation.resource_access != current_binding()
-            or set(task.input) != {"session_id", "execution", "command"}
+            or set(task.input) != expected
         ):
             raise ResourceAccessDenied()
         await require_dispatch()
         session = await self._root(task.input["session_id"])
-        destination, job_id = await self._route(session, task.input)
+        destination, job_id, agent = await self._route(session, task.input)
         if job_id != task.id:
             raise ResourceAccessDenied()
         proof = await self._app.session_store.load_session_operation(
@@ -300,7 +336,7 @@ class BackgroundTool(_ConversationTool):
         ):
             raise ResourceAccessDenied()
         await require_dispatch()
-        return session, destination
+        return session, destination, agent
 
     @staticmethod
     async def _save(steps: TaskSteps, result: BackgroundResult) -> dict[str, Any]:
@@ -347,7 +383,10 @@ class BackgroundTool(_ConversationTool):
                 refusal.add_note("Could not confirm the pre-dispatch proof write.")
             raise
         try:
-            result = await self._execute(current, worker_id)
+            if self._stream is not None and current.input.get("stream"):
+                result = await self._stream.run(self._app, current, worker_id, steps, launch.token)
+            else:
+                result = await self._execute(current, worker_id)
         except Exception:
             raise RuntimeError("Background execution requires reconciliation.") from None
         saved = await self._save(steps, result)
@@ -377,6 +416,19 @@ class BackgroundTool(_ConversationTool):
         task = await self._store.load_task(job_id) if scoped is None else await scoped.load(job_id)
         if task is None or task.id != job_id or task.type != self._type:
             raise ResourceAccessDenied()
+        labels = task.invocation.access_labels
+        if any(
+            ambient and ambient != labels
+            for ambient in (running_session_labels(), current_execution_labels())
+        ):
+            raise ResourceAccessDenied()
+        # As in the worker, unbound task creation inherits the running session labels.
+        # Pin them before either publisher can commit conversation data.
+        with session_knowledge_labels(labels):
+            return await self._deliver_as_task(task)
+
+    async def _deliver_as_task(self, task: Task) -> str:
+        job_id = task.id
         async with execution_access(
             task.invocation.resource_access,
             self._app.resource_access_policy,
@@ -384,22 +436,39 @@ class BackgroundTool(_ConversationTool):
             kind="tasks",
         ):
             steps = TaskSteps(self._steps, job_id)
-            await self._authorized(task, steps)
-            if task.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED):
-                return "pending"
-            if await steps.load("background.accepted") is not None:
+            session, destination, agent = await self._authorized(task, steps)
+            terminal = task.status in (
+                TaskStatus.COMPLETED,
+                TaskStatus.FAILED,
+                TaskStatus.CANCELLED,
+            )
+            if terminal and await steps.load("background.accepted") is not None:
                 return "accepted"
-            outcome = await self._outcome(task, steps)
+            outcome = await self._outcome(task, steps) if terminal else None
+            gap = ""
+            if self._stream is not None and agent is not None:
+                state = await self._stream.advance(
+                    self, task, steps, session, destination, agent, settled=outcome is not None
+                )
+                if isinstance(state, int):
+                    gap = (
+                        f"Output gap from update {state}. The standing turn failed. "
+                        "Further output withheld. Reconcile the failed turn before continuing. "
+                    )
+                elif state is not None:
+                    return state
+            if not terminal:
+                return "pending"
             if outcome is None:
                 return "unknown"
-            session, destination = await self._authorized(task, steps)
+            session, destination, _ = await self._authorized(task, steps)
             event = BackgroundEvent(
                 job_id,
                 destination,
                 session.id,
                 session.instance_id,
                 session.agent_name,
-                outcome["text"],
+                gap + outcome["text"],
                 BackgroundResult(**outcome["result"]),
             )
             receipt = await self._enqueue(event)
@@ -443,8 +512,9 @@ def background_tool(
     execute: _Execute,
     reconcile: _Reconcile,
     enqueue: _Enqueue,
+    stream: BackgroundStream | None = None,
 ) -> BackgroundTool:
-    """Build a completion-only tool for one store, access and command policy namespace.
+    """Build a background tool for one store, access and command policy namespace.
 
     Hosts must supervise and fence launches by job ID, stop and join on cancellation,
     confirm cleanup before returning results and reconcile without relaunching. Guard
@@ -458,4 +528,5 @@ def background_tool(
         execute=execute,
         reconcile=reconcile,
         enqueue=enqueue,
+        stream=stream,
     )

@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.tasks.records import Task
     from cayu.tasks.store import TaskStore
+    from cayu.tools._background_capture import BackgroundCapture
 
 
 LOCAL_EXECUTION_ATTEMPT_SCHEMA_VERSION = 1
@@ -1633,7 +1634,14 @@ class LocalExecutionAttemptCoordinator:
         task: Task,
         worker_id: str,
         request: LocalExecutionAttemptRequest,
+        stdout_capture: BackgroundCapture | None = None,
     ) -> LocalExecutionAttemptResult:
+        """Run once, optionally forwarding bounded stdout to the job's live capture."""
+        if stdout_capture is not None:
+            from cayu.tools._background_capture import BackgroundCapture
+
+            if type(stdout_capture) is not BackgroundCapture:
+                raise TypeError("Expected a background job capture.")
         if not getattr(self._task_store, "supports_local_execution_attempts", False):
             raise NotImplementedError(
                 "The configured TaskStore does not support local execution attempts."
@@ -1647,13 +1655,37 @@ class LocalExecutionAttemptCoordinator:
             worker_id=worker_id,
             request=request,
         )
-        return await run_owned_local_execution_attempt(
-            app=app,
-            task_store=self._task_store,
-            state_dir=self._state_dir,
-            authority=authority,
-            request=request,
-        )
+        try:
+            result = await run_owned_local_execution_attempt(
+                app=app,
+                task_store=self._task_store,
+                state_dir=self._state_dir,
+                authority=authority,
+                request=request,
+                stdout_capture=stdout_capture,
+            )
+        except BaseException:
+            if stdout_capture is not None:
+                stdout_capture.abort()
+            raise
+        if stdout_capture is not None:
+            # EOF can also follow forced shutdown. Never release a pending secret
+            # prefix until the readers and the supervised tree have both settled.
+            receipt = result.attempt.receipt
+            if (
+                not result.stdout_truncated
+                and receipt is not None
+                and receipt.quiescence is LocalExecutionAttemptQuiescence.QUIESCENT
+                and receipt.terminal_reason == "root_exit"
+                and receipt.exit_code is not None
+                and receipt.exit_code >= 0
+                and not receipt.term_sent
+                and not receipt.kill_sent
+            ):
+                stdout_capture.finish_complete()
+            else:
+                stdout_capture.abort()
+        return result
 
     async def recover(
         self,
