@@ -11,6 +11,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
+from itertools import takewhile
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4, uuid5
 
@@ -65,6 +66,7 @@ from cayu.events import (
     EventType,
     copy_event,
     event_with_runtime_generated_id,
+    event_with_runtime_nested_payload_authority,
     event_with_runtime_payload_authority,
 )
 from cayu.execution_profiles import (
@@ -167,7 +169,9 @@ from cayu.runtime._recovery_requests import (
     RecoveryTerminalEventRequest,
 )
 from cayu.runtime._run_limits import (
+    ModelCompletionBudgetSettlementPending,
     SessionUsageTracker,
+    recovered_call_settlement,
 )
 from cayu.runtime._session_abandonment import (
     EXPIRED_APPROVAL_DENIAL_REASON,
@@ -184,6 +188,7 @@ from cayu.runtime._session_engine import SessionEngine
 from cayu.runtime._session_finalization import (
     SessionFinalization,
     _checkpoint_with_pending_session_interrupt,
+    _provider_operation_owns_model_completion,
     _recovery_task_event,
 )
 from cayu.runtime._session_task_lifecycle import SessionTaskLifecycle
@@ -1941,6 +1946,53 @@ class IncompleteSessionRecovery:
             )
             is not None
         )
+
+    async def decided_stop_model_call(
+        self, session: Session, checkpoint: dict[str, Any] | None
+    ) -> ModelCompletionStage | None:
+        """The unanswered model call that is all a decided, unpublished stop left open.
+
+        Publishing that stop settles the call as interrupted with an unknown outcome,
+        so recovery owes it only its budget. A background provider operation keeps its
+        own cancellation, compaction and auxiliary calls their own recovery, and retained
+        human or tool work is settled first by the paths that own it.
+        """
+
+        profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        if not _records_stop_of_invocation(session, checkpoint, profile):
+            return None
+        active = await self._session_store.load_active_model_completion_stage(session.id)
+        if (
+            active is None
+            or active.stage.state != "in_flight"
+            or active.stage.purpose != "assistant-turn"
+            or not await self._model_call_was_sent(session, active)
+            or await _provider_operation_owns_model_completion(self._session_store, active)
+            or any(self._retained_work_from_checkpoint(checkpoint, session=session))
+        ):
+            return None
+        return active.stage
+
+    async def publishes_decided_stop(
+        self, session: Session, checkpoint: dict[str, Any] | None
+    ) -> bool:
+        """Whether recovery can publish a decided stop over its unanswered model call.
+
+        Not while the budget ledger cannot settle that call: it is unreachable, or it holds
+        the reservation in another state or, without a recorded charge, not at all.
+        """
+
+        stage = await self.decided_stop_model_call(session, checkpoint)
+        if stage is None:
+            return False
+        try:
+            with recovered_call_settlement(session.id):
+                await self._model_completion_recovery.settle_abandoned_dispatch_budget(
+                    session, stage, accept_published_charges=True, inspect_only=True
+                )
+        except ModelCompletionBudgetSettlementPending:
+            return False
+        return True
 
     async def _recover_incomplete_session_owned(
         self,
@@ -4547,6 +4599,10 @@ class IncompleteSessionRecovery:
                 raise RuntimeError(
                     "Provider cancellation interruption marker conflicts with session status."
                 )
+            if preserve_interaction_id is None and not external_cleanup:
+                open_call = await self.decided_stop_model_call(session, checkpoint)
+                if open_call is not None:
+                    events.extend(await self._charge_decided_stop_call(session, open_call))
             session = await self._finalize_interrupting_for_recovery(
                 recovery_claim_id=claim_id,
                 preserve_interaction_id=preserve_interaction_id,
@@ -4788,8 +4844,18 @@ class IncompleteSessionRecovery:
                 )
 
         model_interrupted = False
+        # A decided stop is published as it was decided. The abandoned-call settlement
+        # below elects a stop of its own, which the recorded decision would refuse.
+        decided_stop_call = (
+            None
+            if external_cleanup
+            or interrupt_for_manual_tool_recovery
+            or preserve_interaction_id is not None
+            else await self.decided_stop_model_call(session, checkpoint)
+        )
         if (
             recover_abandoned_model is not None
+            and decided_stop_call is None
             and invocation_context is not None
             and session.status in {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}
         ):
@@ -4910,7 +4976,10 @@ class IncompleteSessionRecovery:
         active_model_stage = await self._session_store.load_active_model_completion_stage(
             session.id
         )
-        if provider_operation_addressed and active_model_stage is not None:
+        if decided_stop_call is not None:
+            events.extend(await self._charge_decided_stop_call(session, decided_stop_call))
+            model_boundary = ModelCompletionBoundaryReconciliation(state="none", session=session)
+        elif provider_operation_addressed and active_model_stage is not None:
             # Cancellation already resolved the exact in-flight operation. A
             # cancelled, pending, unavailable, or unconfirmed provider outcome
             # must not be reinterpreted as recoverable model completion before
@@ -7686,6 +7755,69 @@ class IncompleteSessionRecovery:
             message="Interrupted the lost run; its retained work, uncertain effects and unavailable environment remain for recovery.",
         )
 
+    async def _charge_decided_stop_call(
+        self, session: Session, stage: ModelCompletionStage
+    ) -> list[Event]:
+        """Charge the call a decided stop left open, which publishing that stop requires.
+
+        The lost worker usually charged it before it died. Repeating that changes
+        nothing, and only a charge published now is returned. A ledger that cannot settle
+        the call leaves the session as it is, and one typed error says so.
+        """
+        charged = await self._session_store.query_events(
+            EventQuery(
+                session_id=session.id,
+                event_type=EventType.BUDGET_RECONCILED,
+                order_by=EventOrder.SEQUENCE_DESC,
+                limit=5000,
+            )
+        )
+        known = {record.event.id for record in charged}
+        with recovered_call_settlement(session.id):
+            settled = await self._model_completion_recovery.settle_abandoned_dispatch_budget(
+                session, stage, accept_published_charges=True
+            )
+        return list({event.id: event for event in settled if event.id not in known}.values())
+
+    async def _record_stopped_turn(self, session: Session) -> list[Event]:
+        """Record the turn a decided stop ended, if its worker died before doing so."""
+        decision = invocation_terminal_decision_from_checkpoint(
+            await self._session_store.load_checkpoint(session.id)
+        )
+        if decision is None or decision.outcome is not InvocationTerminalOutcome.INTERRUPTED:
+            return []
+        # An operator can also stop a session that is only paused. Its turn ended with the
+        # pause, so that stop, whoever publishes it, ends no other turn.
+        starts = (EventType.INTERACTION_STARTED, EventType.INTERACTION_RESUMED)
+        ends = (
+            EventType.SESSION_COMPLETED,
+            EventType.SESSION_FAILED,
+            EventType.SESSION_INTERRUPTED,
+        )
+        records = await self._session_store.query_events(
+            EventQuery(
+                session_id=session.id,
+                event_types=(*starts, EventType.TURN_COMPLETED, *ends),
+                order_by=EventOrder.SEQUENCE_DESC,
+                limit=5000,
+            )
+        )
+        if not records or records[0].event.type not in starts:
+            return []
+        # A turn also opens an interaction for each queued message it takes. An earlier run
+        # ended with its turn or, if that was lost, with its session event.
+        opened = takewhile(lambda event: event.type in starts, (record.event for record in records))
+        ids = [*[event.interaction_id for event in opened][::-1], decision.interaction_id]
+        turn = Event(  # Its duration and usage counters were lost with the worker.
+            type=EventType.TURN_COMPLETED,
+            session_id=session.id,
+            agent_name=session.agent_name,
+            environment_name=session.environment_name,
+            payload={"status": "interrupted", "interaction_ids": list(dict.fromkeys(ids))},
+        )
+        turn = event_with_runtime_nested_payload_authority(turn, ("interaction_ids", "*"))
+        return [await self._event_writer.emit(turn)]
+
     async def _finalize_interrupting_for_recovery(
         self,
         *,
@@ -7700,6 +7832,7 @@ class IncompleteSessionRecovery:
         recovery_claim_id: str | None = None,
     ) -> Session:
         if session.status == SessionStatus.INTERRUPTING:
+            events.extend(await self._record_stopped_turn(session))
             async for event in self._session_finalization.interrupt_recovery(
                 RecoveryInterruptionRequest(
                     recovery_claim_id=recovery_claim_id,

@@ -52,6 +52,7 @@ from cayu.runtime._recovery_coordinator import (
     RecoveryCoordinator,
 )
 from cayu.runtime._run_limits import (
+    ModelCompletionBudgetSettlementPending,
     SessionUsageTracker,
 )
 from cayu.runtime._session_abandonment import abandoned_session_from_checkpoint
@@ -479,7 +480,10 @@ class SessionRecovery:
                                     session.id, (RecoveryBlockerCode.REGISTRATION_INCOMPATIBLE,)
                                 )
                                 continue
-                            except ModelCompletionManualRecoveryRequired:
+                            except (
+                                ModelCompletionManualRecoveryRequired,
+                                ModelCompletionBudgetSettlementPending,
+                            ):
                                 record_blocked(
                                     session.id, (RecoveryBlockerCode.MODEL_EFFECT_OUTCOME_UNKNOWN,)
                                 )
@@ -568,6 +572,16 @@ class SessionRecovery:
 
         from cayu.runtime.provider_operations import load_recoverable_provider_operation_start
 
+        if (
+            invocation_context is None
+            and await self._incomplete_recovery.decided_stop_model_call(
+                session, await self.session_store.load_checkpoint(session.id)
+            )
+            is not None
+        ):
+            # The recorded stop refuses any other outcome for this call. The recovery
+            # that follows the takeover charges the call and publishes that stop.
+            return ()
         active = await self.session_store.load_active_model_completion_stage(session.id)
         if active is None:
             return ()

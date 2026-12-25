@@ -2254,6 +2254,62 @@ rejection evidence still apply. Auxiliary inference retains its existing dedicat
 settlement owner. It permits
 terminalization, not continuation or replay under an incompatible application profile.
 
+A worker can decide a stop while an assistant-turn model call is still unanswered and be
+lost before it publishes that stop. When the original profile still matches, the sweeps
+and `recover_incomplete_session` finish it as that worker would have. So does the next
+continuation of the session, before it does anything else: a resume then runs its turn,
+while an answer, an approval or a provider-operation resolution is refused if the session
+does not wait for it. Recovery charges the call's reserved budget, unless the worker
+already did, and then publishes the recorded stop, which settles the call as interrupted
+with an unknown outcome in the same transaction. The model is not called again, and a
+repeated recovery adds no second stop or charge. A recovery plan offers
+`automatic_repair` for this session, without a `model_effect_outcome_unknown` blocker or
+the operator decisions on the call, because the recorded stop refuses any other outcome.
+A background provider operation that owns the call is still cancelled through its own path.
+
+These cases differ:
+
+- After a change only to the runtime build, `reconcile_orphaned_sessions` and the next
+  continuation finish the session. `recover_incomplete_session` and
+  `recover_abandoned_sessions` refuse it, and the plan offers only `leave_intact`.
+- While the session's linked task is open, `reconcile_orphaned_sessions` leaves the
+  session alone and a resume is refused. `recover_incomplete_session` and
+  `recover_abandoned_sessions` publish the stop and leave the task `running`, with its
+  worker and lease. A later resume can complete an unclaimed task; it raises
+  `TaskClaimLost` for a claimed one. The plan offers only `leave_intact` for a direct
+  unclaimed task or a live worker lease. If an expired worker claim is eligible for
+  handoff, the plan offers `automatic_repair`, which also hands off the task: it stays
+  `running`, without a worker or lease, for another worker to continue.
+- While the budget ledger is unavailable, or what it holds for the call does not match the
+  call or the charge that the session records, `recover_incomplete_session` and a resume
+  raise `ModelCompletionBudgetSettlementPending`, and `reconcile_orphaned_sessions` and
+  `recover_abandoned_sessions` report the session as `failed`. Each of these attempts has
+  taken over the run, so it advances the run epoch. The first attempt after the ledger
+  answers correctly again finishes the session. A log line names the type of the cause.
+- A ledger that keeps its reservations only in process memory loses them in a restart. If the
+  session's events record that the call's own reservation was charged in full, recovery
+  publishes the stop without charging it again. Otherwise the session stays `interrupting`
+  as long as the reservation is missing. It also does if a context compaction ran inside the
+  call after the model refused the request as too large, even if both reservations were
+  charged, because the compaction's reservation is always looked up in the ledger.
+- When planning finds that the ledger cannot settle this call, the plan reports
+  `model_effect_outcome_unknown` and does not offer `automatic_repair`, and the startup
+  interruption sweep reports the session as blocked. This applies only to such a stopped
+  call. A session-store failure during these checks still propagates.
+- If recovery is lost after it publishes the stop and before it runs the
+  after-interruption hooks, those hooks do not run later, as when the worker itself is
+  lost there.
+- A recovery lost between replacing the run and recording itself as the new run's owner
+  leaves a session that `reconcile_orphaned_sessions` skips and a resume refuses. Call
+  `recover_incomplete_session` or `recover_abandoned_sessions` for it.
+
+When recovery publishes a decided stop whose worker was lost before it recorded
+`turn.completed`, recovery records that event first. It carries only the status and the
+IDs of all interactions of that turn, because the turn's duration and usage counters were
+lost. A stop of a session that was only paused ends no turn, because the turn ended with
+the pause, so recovery records none for it. It also records none when it terminalizes a
+run that did no work.
+
 Recovery publishes a decided stop under the retained profile when the registered Agent
 no longer matches it, for example after a deploy dropped a tool. This applies only when
 all of these hold:

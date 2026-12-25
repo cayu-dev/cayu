@@ -2298,8 +2298,13 @@ class ModelCompletionRecovery:
         )
 
     async def settle_abandoned_dispatch_budget(
-        self, session: Session, stage: ModelCompletionStage
-    ) -> None:
+        self,
+        session: Session,
+        stage: ModelCompletionStage,
+        *,
+        accept_published_charges: bool = False,
+        inspect_only: bool = False,
+    ) -> list[Event]:
         """Charge the budget an abandoned, dispatched model call reserved.
 
         The call reached its provider and no answer is recorded, so its spend is
@@ -2309,17 +2314,27 @@ class ModelCompletionRecovery:
         context compaction and an auxiliary inference call, each under the dispatch
         identity its purpose reserved with. Repeating it after the reservations
         settled changes nothing. Needs no registration: the stage records the
-        provider, model and reservations it dispatched with.
+        provider, model and reservations it dispatched with. Returns the settlement of
+        every reservation, including one that an earlier attempt already published.
+
+        With ``accept_published_charges``, a reservation the ledger lost needs no charge if
+        the session records one. With ``inspect_only``, only check that this would succeed.
         """
 
         contexts, provider_name, model, dispatch_id, identity = self._abandoned_stage_budget(
             session, stage
         )
-        await self._run_limit_controller.reconcile_borrowed_automatic_compaction_budget_authority(
-            session=session, stage=stage, allow_outcome_unknown=True
+        limits = self._run_limit_controller
+        events = await limits.reconcile_borrowed_automatic_compaction_budget_authority(
+            session=session, stage=stage, allow_outcome_unknown=True, inspect_only=inspect_only
         )
-        await self._run_limit_controller.reconcile_manual_model_completion_reservations(
-            reservation_ids=stage.reservation_ids,
+        reservation_ids = stage.reservation_ids
+        if accept_published_charges:
+            reservation_ids, contexts = await limits.without_published_charges(
+                reservation_ids=reservation_ids, recovery_contexts=contexts, session=session
+            )
+        events += await limits.reconcile_manual_model_completion_reservations(
+            reservation_ids=reservation_ids,
             recovery_contexts=contexts,
             session=session,
             provider_name=provider_name,
@@ -2327,12 +2342,15 @@ class ModelCompletionRecovery:
             model_attempt_identity=identity,
             dispatch_id=dispatch_id,
             is_automatic_context_compaction=stage.purpose == "context-compaction",
+            inspect_only=inspect_only,
         )
-        await self._run_limit_controller.require_model_completion_reservation_settlements(
-            reservation_ids=stage.reservation_ids,
-            recovery_contexts=contexts,
-            dispatch_id=dispatch_id,
-        )
+        if not inspect_only:
+            await limits.require_model_completion_reservation_settlements(
+                reservation_ids=reservation_ids,
+                recovery_contexts=contexts,
+                dispatch_id=dispatch_id,
+            )
+        return events
 
     @staticmethod
     def _abandoned_stage_budget(

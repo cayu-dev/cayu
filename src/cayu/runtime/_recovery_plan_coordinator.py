@@ -1014,6 +1014,14 @@ class RecoveryPlanCoordinator:
                 and dispatch is not None
                 and not provider_reattachment
                 and not auxiliary
+                # Recovery publishes a decided stop over this call once it can settle the
+                # call's budget; the recorded decision refuses any other outcome for it.
+                and (
+                    registration_status is not RecoveryRegistrationStatus.READY
+                    or not await self._incomplete_recovery.publishes_decided_stop(
+                        session, checkpoint
+                    )
+                )
             ):
                 blockers.append(
                     RecoveryPlanBlocker(

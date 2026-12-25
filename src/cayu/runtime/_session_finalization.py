@@ -198,6 +198,7 @@ from cayu.runtime._run_limits import (
     RunLimitController,
     SessionUsageTracker,
     budget_limit_reached_payload,
+    recovered_call_settlement,
 )
 from cayu.runtime._session_control import (
     ActiveSessionRun,
@@ -2277,12 +2278,18 @@ class SessionFinalization:
             recovery_context = model_completion_recovery_context_from_stage(
                 active_model_completion.stage
             )
-            await (
-                self._run_limit_controller.reconcile_borrowed_automatic_compaction_budget_authority(
+            recovers_outcome = (
+                terminal_decision is not None and expected_recovery_claim_id is not None
+            )
+            settlement_errors = (
+                recovered_call_settlement if recovers_outcome else contextlib.nullcontext
+            )
+            limits = self._run_limit_controller
+            with settlement_errors(session.id):
+                await limits.reconcile_borrowed_automatic_compaction_budget_authority(
                     session=session,
                     stage=active_model_completion.stage,
                 )
-            )
             budget_recovery_contexts = (
                 () if recovery_context is None else recovery_context.budget_reservations
             )
@@ -2349,11 +2356,22 @@ class SessionFinalization:
                         recovery_contexts=budget_recovery_contexts,
                         dispatch_id=budget_dispatch_id,
                     )
-            await self._run_limit_controller.require_model_completion_reservation_settlements(
-                reservation_ids=active_model_completion.stage.reservation_ids,
-                recovery_contexts=budget_recovery_contexts,
-                dispatch_id=budget_dispatch_id,
-            )
+            unsettled_ids = active_model_completion.stage.reservation_ids
+            with settlement_errors(session.id):
+                if recovers_outcome:
+                    (
+                        unsettled_ids,
+                        budget_recovery_contexts,
+                    ) = await limits.without_published_charges(
+                        reservation_ids=unsettled_ids,
+                        recovery_contexts=budget_recovery_contexts,
+                        session=session,
+                    )
+                await limits.require_model_completion_reservation_settlements(
+                    reservation_ids=unsettled_ids,
+                    recovery_contexts=budget_recovery_contexts,
+                    dispatch_id=budget_dispatch_id,
+                )
             # Accepted completions still require exact accounting settlement,
             # but retain their publication evidence instead of receiving an
             # in-flight provider-effect disposition.
