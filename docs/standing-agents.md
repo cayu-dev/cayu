@@ -234,3 +234,80 @@ and can starve newer monitors.
 For a continuing issue conversation, register a new monitor after handling each
 update if more notifications are needed. Keep a durable comment cursor in the
 integration if updates between registrations must also be observed.
+
+## Run a finite background job
+
+Use `background(command="test")` to queue one approved job and continue the
+conversation. The receipt gives the job ID. A later message reports the exit
+code, cancellation, timeout or failure. The tool accepts only a command name.
+It delivers no stdout, stderr or live updates. Use `monitor` to sample existing
+state and `exec_command` for foreground work.
+
+Register the returned tool on the agent. The
+[offline job example](../examples/standing_agent/background_job.py) supplies the
+host callbacks.
+
+```python
+from cayu.tools.background import background_tool
+
+jobs = background_tool(
+    app, namespace=namespace, resolve=resolve, authorize=authorize,
+    execute=execute, reconcile=reconcile, enqueue=enqueue,
+)
+```
+
+Run a separate task worker with `jobs.handle_task` and `query=jobs.query`.
+Use a stable namespace specific to the session, task and step stores, caller
+access boundary, registration and immutable command policy. The namespace
+partitions worker claims. Retain the original task, all steps, session proof,
+supervisor records and standing receipts across restarts and delivery retries.
+Reserve step names starting with `background.` for the tool.
+
+* `resolve(session)` checks current access and returns a `ReminderDestination`
+  at registration, dispatch and delivery. `authorize(session, command)` must
+  return `True` at registration and dispatch. Map allowed names to fixed
+  requests. Keep secrets out of commands, errors and task data.
+* `execute(task, worker_id)` runs under a single durable launch reservation.
+  Use the job ID (`task.id`) to serialize start, stop and recovery. Persist
+  the exact supervisor attempt and request identity before starting. Recheck
+  permissions, runner policy, ownership and cancellation at dispatch. Enforce
+  finite time and output limits and stop and join the whole process tree on
+  cancellation or worker interruption. Observe `current_task_cancellation()`.
+  A successful ownership check can already be stale. Check the durable stop
+  request even if the signal is clear. If stop wins, durably prevent any later
+  start for that job ID. Preserve an earlier settled exit.
+* Return `BackgroundResult("exited", exit_code=code)`, or use `"cancelled"`,
+  `"timed_out"` or `"failed"` without a code, only after confirmed cleanup.
+  Raise if uncertain. After worker loss, independently recover the supervisor
+  and settle abandoned claims as described in [worker recovery](#recover-a-worker).
+  For a terminal task with a reservation but no result or proof of non-dispatch,
+  `reconcile(task)` looks up that exact attempt. Return a confirmed result or
+  `None` if still uncertain. Never launch from reconciliation.
+* `enqueue(event)` must protect access, destination and session incarnation
+  through durable acceptance. Send the exact `event.event_id` and `event.text`
+  to the standing agent, deduplicate retries and return the ID on acceptance
+  or exact replay. Acceptance leaves the follow-up turn to the standing worker.
+
+Use authorized `access.tasks.load(job_id)` and `access.tasks.cancel(job_id)`.
+A claim alone gives no proof of launch. A request to stop gives no proof of
+cleanup. A repeated cancellation while the owner drains work can raise
+`TaskTerminalizationConflict`. Reload the job and wait for settlement.
+Cancellation needs no supervisor lookup if there was no reservation or the
+reservation winner durably recorded that its final check prevented dispatch.
+An interruption during that check also records proof when the write succeeds.
+If the proof is missing, cancellation alone cannot settle a reserved job.
+
+Drive delivery independently, including after restarts. Call
+`page = await jobs.deliver_page(limit=batch_size, offset=offset)` in creation
+order. Start at zero, follow `page.next_offset` until `None`, and repeat passes
+from zero to revisit earlier jobs. Bound callback duration so one unavailable
+destination cannot stall the pass. Inspect `page.results` by job ID. `pending`
+waits for task settlement, `unknown` needs evidence, `denied` requires restored
+access or routing, and `error` needs investigation or retry. `accepted` records
+durable inbox acceptance. To retry one job use `await jobs.deliver(job_id)`,
+which raises on denial or error. A lost acknowledgement retries the saved
+message with the same ID. A callback's own timeout marks just that job as
+`error` in a page. Caller cancellation stops the pass. A delivery already in
+progress can finish during handler grace. The page checks the caller's deadline
+and enclosing handler limits before each job. If a limit has expired, retry
+the same offset with a fresh budget. Accepted jobs skip enqueue.
