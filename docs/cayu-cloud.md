@@ -668,41 +668,48 @@ answers no field, and nothing is added; `--no-wait` doesn't read it.
 
 ### Schedules
 
-`expression` uses Amazon EventBridge Scheduler's syntax and is evaluated in UTC, or in
-the schedule's `timezone`:
+Cayu Cloud runs each schedule as a Kubernetes CronJob. `expression` is evaluated in UTC,
+or in the schedule's `timezone`, and takes one of these forms:
 
+- a CronJob's own schedule, `MINUTES HOURS DAY-OF-MONTH MONTH DAY-OF-WEEK`, such as
+  `0 14 * * MON-FRI` for 14:00 UTC on weekdays. Months are 1-12 or `JAN`-`DEC` and days
+  of the week 0 (Sunday) to 6 (Saturday) or `SUN`-`SAT`. Each field takes `*`, values,
+  lists, ranges and steps, such as `*/5` or `1-5/2`;
+- a macro: `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` or
+  `@hourly`. `@every` is refused: it counts from the last run, not on the clock, so use
+  `rate()` or cron fields;
 - `rate(VALUE UNIT)` with a unit of `minute`, `hour` or `day` for a value of 1
-  and `minutes`, `hours` or `days` otherwise, such as `rate(15 minutes)` or
-  `rate(1 day)`;
-- `cron(MINUTES HOURS DAY-OF-MONTH MONTH DAY-OF-WEEK YEAR)` with six fields,
-  where one of day-of-month and day-of-week is `?`, such as
-  `cron(0 14 ? * MON-FRI *)` for 14:00 UTC on weekdays. Numbered days of the week
-  run from 1 (Sunday) to 7 (Saturday).
+  and `minutes`, `hours` or `days` otherwise, such as `rate(15 minutes)`. Runs start on
+  the clock, so the value must be a minute rate that divides an hour, an hour rate that
+  divides a day, or `rate(1 day)`;
+- `cron(MINUTES HOURS DAY-OF-MONTH MONTH DAY-OF-WEEK YEAR)` with six fields, such as
+  `cron(0 14 ? * MON-FRI *)`. Here numbered days of the week run from 1 (Sunday) to
+  7 (Saturday), and the year is `*` or `?`.
 
-A run starts at its time, without a flexible window, and runs don't wait for
-each other: a run that outlasts its interval overlaps the next one. On an
-install that runs Agents on Kubernetes, an expression must keep its exact
-meaning as a five-field UTC cron: a minute rate that divides an hour, an hour
-rate that divides a day, `rate(1 day)`, or a `cron()` without `L`, `W`, `#`, a
-year limit, or a stepped day of the week. Each run's output is in
+When both day-of-month and day-of-week are set, a run starts when either matches:
+`0 3 1 * MON` runs on the first of the month and on every Monday. `L`, `W`, `#` and a
+year limit are refused, since a CronJob can't run them.
+
+Runs of a schedule never overlap: while one is still going, Kubernetes doesn't start the
+next, so a run that outlasts its interval makes the schedule skip one. Each run's output is in
 `cayu cloud service logs --process schedule:NAME` ([reading logs](#reading-an-agents-logs)).
 `cayu cloud deploy` and `cayu cloud init --check` apply these rules before anything is
-uploaded.
+uploaded. A Cayu Cloud that predates some of these forms refuses a Release that uses
+them, and its error names the forms it takes.
 
-`timezone` names the IANA time zone a `cron()` expression is read in, so a schedule
-fires at the same local time all year, across daylight-saving changes. Without one it
-is UTC. A `rate()` expression counts an interval rather than a time of day, so it takes
-no time zone, and an unknown zone is refused. A zoned schedule also can't run in an hour a
-daylight-saving change skips or repeats in its zone (1 AM and 2 AM in `America/Los_Angeles`,
-2 AM in `Europe/Paris`): EventBridge runs a repeated time once where Kubernetes runs it twice,
-so Cloud refuses those, and the error names the hours. An hourly schedule in such a zone is
-written in UTC:
+`timezone` names the IANA time zone the expression is read in, so a schedule fires at
+the same local time all year, across daylight-saving changes. Without one it is UTC. A
+`rate()` expression counts an interval rather than a time of day, so it takes no time
+zone, and an unknown zone is refused. The time zone goes only there: `TZ=` or `CRON_TZ=`
+in the expression is refused. A time that a clock change skips or repeats (between 1 AM
+and 3 AM in `America/Los_Angeles`) follows Kubernetes, so a run then can be skipped or
+start twice; choose another hour, or UTC, for a schedule where that matters:
 
 ```toml
 [[schedules]]
 name = "morning"
 command = "python -m courier digest --slot morning"
-expression = "cron(0 8 ? * MON-FRI *)"  # 8:00 AM Pacific, winter and summer
+expression = "0 8 * * MON-FRI"  # 8:00 AM Pacific, winter and summer
 timezone = "America/Los_Angeles"
 ```
 

@@ -1437,16 +1437,18 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
         metavar="NAME=EXPRESSION=COMMAND",
         help=(
             "Add a [[schedules]] entry (repeatable), for example "
-            "'digest=cron(0 8 * * ? *)=python -m agent digest'. With --force, one with the "
-            "name of a kept schedule replaces it."
+            "'digest=0 8 * * *=python -m agent digest'. EXPRESSION is a Kubernetes CronJob "
+            "schedule (five cron fields or a macro such as @daily), rate(...) or a six-field "
+            "cron(...). With --force, one with the name of a kept schedule replaces it."
         ),
     )
     initialize.add_argument(
         "--schedule-timezone",
         metavar="ZONE",
         help=(
-            "The IANA time zone the --schedule cron() expressions are read in, such as "
-            "America/Los_Angeles, so they fire at the same local time all year (default UTC)."
+            "The IANA time zone the --schedule expressions are read in, such as "
+            "America/Los_Angeles, so they fire at the same local time all year (default UTC). "
+            "A rate() expression takes none."
         ),
     )
     initialize.add_argument(

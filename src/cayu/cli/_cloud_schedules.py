@@ -1,28 +1,30 @@
 """The rules Cayu Cloud applies to a `[[schedules]]` entry, checked before anything is uploaded.
 
-Cloud runs an Agent's schedules with EventBridge Scheduler on ECS and as CronJobs on Kubernetes,
-and admits only expressions that keep their exact meaning on both. These are Cloud's own rules
-(`cayu_cloud.schedule_expressions`); keep them identical, so `cayu cloud init --check` and the
-deploy answer what Cloud would:
+Cloud runs an Agent's schedules as Kubernetes CronJobs, so an expression is what a CronJob takes,
+or one of two forms that translate to it exactly:
 
+- `<minutes> <hours> <day-of-month> <month> <day-of-week>` or a macro such as `@daily`, read as
+  Kubernetes reads them (`cron.ParseStandard` of robfig/cron v3). Days of the week are 0-6 from
+  Sunday. When both day fields are set, a run starts when either matches;
+- `cron(<minutes> <hours> <day-of-month> <month> <day-of-week> <year>)`: the same fields, but with
+  days of the week 1-7 from Sunday and any year (`*` or `?`);
 - `rate(<n> minute|minutes|hour|hours|day|days)` where the interval divides the clock: a minute
-  rate that divides an hour, an hour rate that divides a day, or `rate(1 day)`;
-- `cron(<minutes> <hours> <day-of-month> <month> <day-of-week> <year>)` with exactly one of the
-  day fields `?`, any year (`*` or `?`), and no `L`, `W`, `#` or stepped day of the week.
+  rate that divides an hour, an hour rate that divides a day, or `rate(1 day)`.
 
-A schedule's `timezone` is an IANA zone name (`America/Los_Angeles`) its `cron()` expression is
-read in, so it fires at the same local time all year; without one it is UTC. A `rate()`
-expression counts an interval, not a time of day, so it takes no zone. Nor may a zoned schedule run
-in an hour a daylight-saving change skips or repeats in its zone (1 AM to 2 AM in
-America/Los_Angeles): EventBridge runs a repeated time once where a CronJob runs it twice.
+`L`, `W`, `#` and a year limit are refused, since a CronJob can't run them. So is `@every`, which
+the parser takes but Kubernetes doesn't document: it counts from the last run, not on the clock.
+
+A schedule's `timezone` is an IANA zone name (`America/Los_Angeles`) its cron fields or macro are
+read in, so it fires at the same local time all year; without one it is UTC. Kubernetes decides
+what a time that a clock change skips or repeats does. A `rate()` expression counts an interval,
+not a time of day, so it takes no zone.
 """
 
 from __future__ import annotations
 
 import re
-from datetime import UTC, date, datetime, timedelta
 from functools import cache
-from zoneinfo import ZoneInfo, available_timezones
+from zoneinfo import available_timezones
 
 from cayu.cli._cloud_api import CloudApiError
 
@@ -33,17 +35,32 @@ UTC_NAMES = frozenset({"UTC", "Etc/UTC"})
 _RATE = re.compile(r"rate\((\d+) (minute|minutes|hour|hours|day|days)\)")
 _CRON = re.compile(r"cron\((.*)\)")
 _UNSUPPORTED_CRON = re.compile(r"[LW#]", re.IGNORECASE)
-# Month and day names, which may contain L or W without being those tokens.
-_NAMES = re.compile(
-    r"JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|SUN|MON|TUE|WED|THU|FRI|SAT", re.IGNORECASE
-)
-_DOW_NUMBER = re.compile(r"\d+")
+_ZONE_PREFIX = re.compile(r"(CRON_)?TZ=")
+_MACROS = ("@yearly", "@annually", "@monthly", "@weekly", "@daily", "@midnight", "@hourly")
 _FORMS = (
-    "use rate(<n> minutes|hours|days) or "
+    "use the five fields <minutes> <hours> <day-of-month> <month> <day-of-week>, a macro such as "
+    "@daily, rate(<n> minutes|hours|days) or "
     "cron(<minutes> <hours> <day-of-month> <month> <day-of-week> <year>)"
 )
-# The years whose daylight-saving changes a zoned schedule is checked against, as Cloud does.
-_CHANGE_YEARS = range(2020, 2046)
+_MONTHS = {
+    name: number
+    for number, name in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1
+    )
+}
+_DAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+# Month and day names, which may contain L or W without being those tokens.
+_NAMES = re.compile("|".join((*_MONTHS, *_DAYS)), re.IGNORECASE)
+# Each field's name, lowest and highest value, and the names it takes. The day of the week comes
+# after these, numbered from 0 or from 1.
+_FIELDS: tuple[tuple[str, int, int, dict[str, int]], ...] = (
+    ("minutes", 0, 59, {}),
+    ("hours", 0, 23, {}),
+    ("day-of-month", 1, 31, {}),
+    ("month", 1, 12, _MONTHS),
+)
+# A number as the parser reads it: ASCII digits that fit 64 bits, with an optional plus sign.
+_NUMBER = re.compile(r"\+?0*[0-9]{1,18}")
 # An IANA name's shape, for a machine whose zone database can't be listed.
 _ZONE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9][A-Za-z0-9_+-]*){0,2}")
 _ZONE_NAME_MAX = 64
@@ -54,7 +71,7 @@ def _invalid(message: str) -> CloudApiError:
 
 
 def check_schedule_expression(expression: str) -> None:
-    """Refuse ``expression`` unless Cayu Cloud runs it on ECS and Kubernetes alike."""
+    """Refuse ``expression`` unless Cayu Cloud can run it as a Kubernetes CronJob."""
 
     value = expression.strip()
     rate = _RATE.fullmatch(value)
@@ -62,15 +79,42 @@ def check_schedule_expression(expression: str) -> None:
         _check_rate(int(rate.group(1)), rate.group(2), expression)
         return
     cron = _CRON.fullmatch(value)
-    if cron is None:
-        raise _invalid(f"Schedule {expression!r} can't run on Cayu Cloud: {_FORMS}.")
-    fields = cron.group(1).split()
-    _check_cron(fields, expression)
-    if (fields[2] == "?") == (fields[4] == "?"):
+    if cron is not None:
+        fields = cron.group(1).split()
+        if len(fields) != 6:
+            raise _invalid(
+                f"Schedule {expression!r} must have six cron fields inside cron(); a five-field "
+                "schedule is written without cron()."
+            )
+        if fields[5] not in {"*", "?"}:
+            raise _invalid(f"Schedule {expression!r} limits the year, which Kubernetes can't run.")
+        _check_fields(fields[:5], expression, first_day=1)
+        return
+    if _ZONE_PREFIX.match(value):
         raise _invalid(
-            f"Schedule {expression!r} must set exactly one of the day-of-month and day-of-week "
-            "fields to ?, as EventBridge requires: for example cron(0 3 * * ? *) or "
-            "cron(0 3 ? * MON-FRI *)."
+            f"Schedule {expression!r} sets a time zone in the expression; set the schedule's "
+            "timezone instead."
+        )
+    if value.startswith("@"):
+        _check_macro(value, expression)
+        return
+    fields = value.split()
+    if len(fields) != 5:
+        raise _invalid(f"Schedule {expression!r} can't run on Cayu Cloud: {_FORMS}.")
+    _check_fields(fields, expression, first_day=0)
+
+
+def _check_macro(value: str, expression: str) -> None:
+    if value.split()[0] == "@every":
+        raise _invalid(
+            f"Schedule {expression!r} counts from its last run, not on the clock: use rate(), "
+            "such as rate(15 minutes), or cron fields."
+        )
+    # Kubernetes takes a macro only as it is written here, without spaces around it.
+    if expression not in _MACROS:
+        raise _invalid(
+            f"Schedule {expression!r} is not a macro Kubernetes takes: use one of "
+            f"{', '.join(_MACROS)}, written exactly so."
         )
 
 
@@ -87,26 +131,56 @@ def _check_rate(count: int, unit: str, expression: str) -> None:
     raise _invalid(
         f"Schedule {expression!r} can't keep its exact interval on Kubernetes, which runs "
         "schedules on the clock: use a minute rate that divides an hour, an hour rate that "
-        "divides a day, rate(1 day), or a cron() expression."
+        "divides a day, rate(1 day), or cron fields."
     )
 
 
-def _check_cron(fields: list[str], expression: str) -> None:
-    if len(fields) != 6:
-        raise _invalid(f"Schedule {expression!r} must have six cron fields.")
-    year, day_of_week = fields[5], fields[4]
-    if year not in {"*", "?"}:
-        raise _invalid(f"Schedule {expression!r} limits the year, which Kubernetes can't run.")
+def _check_fields(fields: list[str], expression: str, *, first_day: int) -> None:
+    """Check the five cron fields, with days of the week numbered from ``first_day`` (Sunday)."""
+
     if any(_UNSUPPORTED_CRON.search(_NAMES.sub("", field)) for field in fields):
         raise _invalid(
             f"Schedule {expression!r} uses L, W or #, which Kubernetes schedules don't support."
         )
-    if "/" in day_of_week:
-        raise _invalid(f"Schedule {expression!r} steps the day of the week; list the days instead.")
-    if day_of_week != "?":
-        for match in _DOW_NUMBER.finditer(day_of_week):
-            if not 1 <= int(match.group(0)) <= 7:
-                raise _invalid(f"Schedule {expression!r} has a day of the week outside 1-7.")
+    days = {name: number for number, name in enumerate(_DAYS, first_day)}
+    bounds = (*_FIELDS, ("day-of-week", first_day, first_day + 6, days))
+    for field, (label, lowest, highest, names) in zip(fields, bounds, strict=True):
+        # The parser skips an empty list item.
+        for item in filter(None, field.split(",")):
+            problem = _item_problem(item, lowest, highest, names)
+            if problem is not None:
+                raise _invalid(
+                    f"Schedule {expression!r} has {item!r} in its {label} field, {problem}."
+                )
+
+
+def _item_problem(item: str, lowest: int, highest: int, names: dict[str, int]) -> str | None:
+    """What Kubernetes refuses in one list item of a cron field, or None when it takes it."""
+
+    base, *steps = item.split("/")
+    if len(steps) > 1:
+        return "which has more than one step"
+    if steps and (_NUMBER.fullmatch(steps[0]) is None or int(steps[0]) == 0):
+        return "whose step is not a whole number of at least 1"
+    ends = base.split("-")
+    if ends[0] in {"*", "?"}:
+        # The parser reads no further, so it takes `*-5` as `*`.
+        return None
+    if len(ends) > 2:
+        return "which is not a value or a range"
+    values: list[int] = []
+    for end in ends:
+        value = names.get(end.lower())
+        if value is None and _NUMBER.fullmatch(end) is not None:
+            value = int(end)
+        if value is None:
+            return "which is not a value it takes"
+        if not lowest <= value <= highest:
+            return f"which is outside {lowest}-{highest}"
+        values.append(value)
+    if values[0] > values[-1]:
+        return "a range that runs backwards"
+    return None
 
 
 @cache
@@ -114,60 +188,6 @@ def _known_zones() -> frozenset[str]:
     # `localtime` links to the host's own zone and `Factory` is tzdata's placeholder: neither
     # names a place. Cloud refuses both too.
     return frozenset(available_timezones()) - {"localtime", "Factory"}
-
-
-@cache
-def _changed_hours(timezone: str) -> frozenset[int]:
-    """The local hours a daylight-saving (or other offset) change skips or repeats in
-    ``timezone``, over `_CHANGE_YEARS`."""
-
-    zone = ZoneInfo(timezone)
-    hours: set[int] = set()
-    day = date(_CHANGE_YEARS.start, 1, 1)
-    end = date(_CHANGE_YEARS.stop, 1, 1)
-    while day < end:
-        following = day + timedelta(days=1)
-        if (
-            datetime(day.year, day.month, day.day, tzinfo=zone).utcoffset()
-            != datetime(following.year, following.month, following.day, tzinfo=zone).utcoffset()
-        ):
-            for changed in (day, following):
-                for hour in range(24):
-                    for minute in (0, 15, 30, 45):
-                        local = datetime(
-                            changed.year, changed.month, changed.day, hour, minute, tzinfo=zone
-                        )
-                        repeated = local.utcoffset() != local.replace(fold=1).utcoffset()
-                        skipped = local.astimezone(UTC).astimezone(zone).replace(
-                            tzinfo=None
-                        ) != local.replace(tzinfo=None)
-                        if repeated or skipped:
-                            hours.add(hour)
-        day = following
-    return frozenset(hours)
-
-
-def _cron_hours(field: str) -> frozenset[int] | None:
-    """The hours a cron() hours field names, or None for one this doesn't read."""
-
-    hours: set[int] = set()
-    for part in field.split(","):
-        base, _, step = part.partition("/")
-        if base in {"*", "?"}:
-            first, last = 0, 23
-        elif re.fullmatch(r"\d{1,2}", base):
-            first = last = int(base)
-            if step:
-                last = 23
-        elif match := re.fullmatch(r"(\d{1,2})-(\d{1,2})", base):
-            first, last = int(match.group(1)), int(match.group(2))
-        else:
-            return None
-        # A step of 0 (or one that isn't a number) names no hours this can read.
-        if step and (not step.isdigit() or int(step) == 0):
-            return None
-        hours.update(range(first, last + 1, int(step) if step else 1))
-    return frozenset(hours)
 
 
 def check_schedule_timezone(timezone: object, *, expression: str, name: str) -> None:
@@ -191,23 +211,9 @@ def check_schedule_timezone(timezone: object, *, expression: str, name: str) -> 
             f'Schedule "{name}" timezone {timezone!r} is not an IANA time zone name, such as '
             "America/Los_Angeles."
         )
-    if timezone not in UTC_NAMES and _CRON.fullmatch(expression.strip()) is None:
+    if timezone not in UTC_NAMES and _RATE.fullmatch(expression.strip()) is not None:
         raise _invalid(
             f'Schedule "{name}" sets timezone {timezone!r} on {expression!r}: a rate() '
             "expression counts an interval, not a time of day, so it takes no time zone. "
-            "Use a cron() expression, or remove timezone."
-        )
-    if timezone in UTC_NAMES or not known:
-        return
-    fields = cron.group(1).split() if (cron := _CRON.fullmatch(expression.strip())) else []
-    hours = _cron_hours(fields[1]) if len(fields) == 6 else None
-    changed = _changed_hours(timezone)
-    clash = changed if hours is None else changed & hours
-    if clash:
-        shown = ", ".join(f"{hour}:00-{hour}:59" for hour in sorted(clash))
-        raise _invalid(
-            f'Schedule "{name}" ({expression!r}) can run at {shown} in {timezone}, which a '
-            "daylight-saving change skips or repeats there. EventBridge and Kubernetes run "
-            "those times differently (a repeated time runs once on one and twice on the "
-            "other), so choose hours outside them, or write the schedule in UTC."
+            "Use cron fields, or remove timezone."
         )

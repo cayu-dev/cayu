@@ -16,7 +16,6 @@ from cayu.cli import _cloud_api, main
 from cayu.cli import cloud as cloud_cli
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_project import CloudProjectManifest, _toml_value
-from cayu.cli._cloud_schedules import check_schedule_expression
 
 _BASE = """
 schema_version = 2
@@ -101,36 +100,22 @@ def test_a_rate_schedule_takes_no_time_zone() -> None:
 @pytest.mark.parametrize(
     ("expression", "zone"),
     [
-        ("cron(30 1 * * ? *)", "America/Los_Angeles"),
-        ("cron(0 2 ? * SUN *)", "America/Los_Angeles"),
-        ("cron(0 * * * ? *)", "America/Los_Angeles"),
-        ("cron(0 0-3 * * ? *)", "America/Los_Angeles"),
-        ("cron(15 2 * * ? *)", "Europe/Paris"),
-        # An hours field it can't read counts as every hour.
-        ("cron(0 */0 * * ? *)", "America/Los_Angeles"),
-        ("cron(0 1/x * * ? *)", "America/Los_Angeles"),
-    ],
-)
-def test_a_zoned_schedule_never_runs_in_an_hour_a_clock_change_skips_or_repeats(
-    expression: str, zone: str
-) -> None:
-    # EventBridge runs a repeated local time once and a CronJob twice; Cloud refuses both.
-    with pytest.raises(CloudApiError, match="daylight-saving change skips or repeats"):
-        _manifest(_schedule(expression, f'timezone = "{zone}"\n'))
-
-
-@pytest.mark.parametrize(
-    ("expression", "zone"),
-    [
+        ("0 8 * * MON-FRI", "America/Los_Angeles"),
+        ("@daily", "America/Los_Angeles"),
         ("cron(0 8 ? * MON-FRI *)", "America/Los_Angeles"),
-        ("cron(0 */6 * * ? *)", "America/Los_Angeles"),
-        ("cron(0 3,17 * * ? *)", "America/Los_Angeles"),
-        ("cron(30 1 * * ? *)", "Asia/Tokyo"),
-        ("cron(30 1 * * ? *)", "UTC"),
+        # A clock change skips or repeats these times; Kubernetes decides what the run does.
+        ("30 1 * * *", "America/Los_Angeles"),
+        ("cron(30 1 * * ? *)", "America/Los_Angeles"),
+        ("cron(0 * * * ? *)", "America/Los_Angeles"),
+        ("cron(15 2 * * ? *)", "Europe/Paris"),
     ],
 )
-def test_a_zoned_schedule_outside_clock_changes_is_kept(expression: str, zone: str) -> None:
-    assert _manifest(_schedule(expression, f'timezone = "{zone}"\n')).schedules[0].timezone == zone
+def test_cron_fields_and_macros_take_a_time_zone(expression: str, zone: str) -> None:
+    runtime = _manifest(_schedule(expression, f'timezone = "{zone}"\n')).runtime_payload()
+
+    assert runtime is not None
+    assert runtime["schedules"][0]["expression"] == expression
+    assert runtime["schedules"][0]["timezone"] == zone
 
 
 @pytest.mark.parametrize(
@@ -145,23 +130,73 @@ def test_a_zoned_schedule_outside_clock_changes_is_kept(expression: str, zone: s
         "cron(0 3 ? * MON-FRI *)",
         "cron(0 3 ? * 2-6 ?)",
         "cron(*/5 * ? * SUN *)",
+        "cron(0 3 ? * 7 *)",
+        "cron(0 3 1 * 2 *)",
+        "cron(0 3 * * * *)",
+        "cron(0 3 ? * ? *)",
+        "cron(0 3 ? * 1/2 *)",
+        "0 3 * * 1",
+        "*/5 * * * *",
+        "0 3 1 * MON",
+        "0 0 * * 1-5/2",
+        "0 3 * JAN sun",
+        "0 3 * jul-Sep wed",
+        "0 0 * * 0",
+        "0,30 9-17 ? * ?",
+        "5/15 * * * *",
+        "59 23 31 12 6",
+        "@yearly",
+        "@annually",
+        "@monthly",
+        "@weekly",
+        "@daily",
+        "@midnight",
+        "@hourly",
     ],
 )
-def test_expressions_cloud_runs_on_every_platform_pass(expression: str) -> None:
-    check_schedule_expression(expression)
+def test_expressions_a_cronjob_runs_pass_and_are_sent_as_written(expression: str) -> None:
+    runtime = _manifest(_schedule(expression)).runtime_payload()
+
+    assert runtime is not None
+    assert runtime["schedules"] == [
+        {"command": "python -m courier digest", "expression": expression, "name": "digest"}
+    ]
 
 
 @pytest.mark.parametrize(
     ("expression", "message"),
     [
-        ("cron(0 3 * * * *)", "exactly one of the day-of-month and day-of-week"),
-        ("cron(0 3 ? * ? *)", "exactly one of the day-of-month and day-of-week"),
+        ("60 * * * *", "minutes field, which is outside 0-59"),
+        ("0 24 * * *", "hours field, which is outside 0-23"),
+        ("0 3 0 * *", "day-of-month field, which is outside 1-31"),
+        ("0 3 * 13 *", "month field, which is outside 1-12"),
+        ("0 3 * * 7", "day-of-week field, which is outside 0-6"),
+        ("0 3 * * FRI-MON", "runs backwards"),
+        ("0 17-9 * * *", "runs backwards"),
+        ("*/0 * * * *", "step is not a whole number of at least 1"),
+        ("*/x * * * *", "step is not a whole number of at least 1"),
+        ("*/5/2 * * * *", "more than one step"),
+        ("1-2-3 * * * *", "not a value or a range"),
+        ("MON * * * *", "not a value it takes"),
+        ("0 3 * * MONDAY", "not a value it takes"),
+        ("1- * * * *", "not a value it takes"),
+        ("0 3 L * *", "L, W or #"),
+        ("0 3 * *", "five fields"),
+        ("0 0 3 * * 1", "five fields"),
+        ("CRON_TZ=UTC 0 3 * * *", "timezone instead"),
+        ("TZ=UTC 0 3 * * *", "timezone instead"),
+        ("@every 1h", r"use rate\(\)"),
+        ("@reboot", "not a macro"),
+        ("@Daily", "not a macro"),
+        (" @daily", "not a macro"),
+        ("cron(99 99 * * ? *)", "outside 0-59"),
+        ("cron(0 3 ? * FRI-MON *)", "runs backwards"),
+        ("cron(0 3 ? * 0 *)", "outside 1-7"),
+        ("cron(0 3 ? * 8 *)", "outside 1-7"),
         ("cron(0 3 * * ?)", "six cron fields"),
         ("cron(0 3 * * ? 2027)", "limits the year"),
         ("cron(0 3 L * ? *)", "L, W or #"),
         ("cron(0 3 ? * 2#1 *)", "L, W or #"),
-        ("cron(0 3 ? * 1/2 *)", "steps the day of the week"),
-        ("cron(0 3 ? * 8 *)", "outside 1-7"),
         ("rate(7 minutes)", "exact interval"),
         ("rate(5 hours)", "exact interval"),
         ("rate(2 days)", "exact interval"),
@@ -169,9 +204,11 @@ def test_expressions_cloud_runs_on_every_platform_pass(expression: str) -> None:
         ("at(2026-11-12T08:00:00)", "can't run on Cayu Cloud"),
     ],
 )
-def test_the_loader_refuses_what_cloud_refuses(expression: str, message: str) -> None:
-    with pytest.raises(CloudApiError, match=message):
+def test_the_loader_refuses_what_cloud_cannot_run(expression: str, message: str) -> None:
+    with pytest.raises(CloudApiError, match=message) as raised:
         _manifest(_schedule(expression))
+
+    assert raised.value.category == "manifest_invalid"
 
 
 @pytest.mark.parametrize(
@@ -250,6 +287,23 @@ def test_init_writes_schedules_in_a_time_zone(
     ]
 
 
+def test_init_writes_a_five_field_schedule_that_check_accepts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _project(tmp_path)
+
+    code, output = _cli(
+        ["init", str(tmp_path), "--schedule", "weekly=0 3 * * 1=python -m agent weekly"], capsys
+    )
+    assert code == 0, output
+
+    code, output = _cli(["init", str(tmp_path), "--check"], capsys)
+    assert code == 0, output
+    assert [(item["name"], item["expression"]) for item in output["result"]["schedules"]] == [
+        ("weekly", "0 3 * * 1")
+    ]
+
+
 @pytest.mark.parametrize(
     ("arguments", "category", "message"),
     [
@@ -261,6 +315,11 @@ def test_init_writes_schedules_in_a_time_zone(
             "name of its own",
         ),
         (["--schedule-timezone", "UTC"], "invalid_input", "applies to --schedule"),
+        (
+            ["--schedule", "digest=CRON_TZ=America/Denver 0 8 * * *=x"],
+            "invalid_input",
+            "use --schedule-timezone",
+        ),
         (["--schedule", "digest=rate(7 minutes)=x"], "manifest_invalid", "exact interval"),
         (
             ["--schedule", "digest=rate(1 hour)=x", "--schedule-timezone", "Europe/Paris"],
@@ -405,7 +464,7 @@ def test_init_check_reads_the_manifest_as_the_deploy_does(
 @pytest.mark.parametrize(
     ("change", "category", "message"),
     [
-        (("cron(0 16 * * ? *)", "cron(0 16 * * * *)"), "manifest_invalid", "day-of-week"),
+        (("cron(0 16 * * ? *)", "cron(0 24 * * ? *)"), "manifest_invalid", "hours field"),
         (("Europe/Paris", "Europe/Nowhere"), "manifest_invalid", "IANA"),
         (('[env]\nLOG_LEVEL = "debug"', "[env]\nLOG_LEVEL = 3"), "manifest_invalid", "wrong type"),
         (("[storage]", "[unknown]"), "manifest_invalid", "supported fields"),

@@ -281,7 +281,7 @@ class CloudSchedule:
     memory_mb: int | None = None
     # Each run's `CAYU_SCHEDULE_INPUT` (compact JSON); None: the schedule declares none.
     input: object = field(default=None, hash=False)
-    # The IANA zone a cron() expression is read in; None: UTC.
+    # The IANA zone the expression is read in, unless it is a rate(); None: UTC.
     timezone: str | None = None
 
 
@@ -1196,6 +1196,12 @@ def schedule_option(value: str) -> CloudSchedule:
     """One `cayu cloud init --schedule NAME=EXPRESSION=COMMAND`, checked as the manifest is."""
 
     name, separator, rest = value.partition("=")
+    if rest.lstrip().startswith(("TZ=", "CRON_TZ=")):
+        # Its own `=` would otherwise end the expression at `TZ`.
+        raise CloudApiError(
+            "invalid_input",
+            "--schedule takes no TZ= or CRON_TZ= in its expression; use --schedule-timezone.",
+        )
     expression, separator_two, command = rest.partition("=")
     if not (
         separator and separator_two and name.strip() and expression.strip() and command.strip()
@@ -1203,7 +1209,7 @@ def schedule_option(value: str) -> CloudSchedule:
         raise CloudApiError(
             "invalid_input",
             "--schedule takes NAME=EXPRESSION=COMMAND, for example "
-            "'digest=cron(0 8 * * ? *)=python -m agent digest'.",
+            "'digest=0 8 * * *=python -m agent digest'.",
         )
     return CloudSchedule(name=name.strip(), command=command.strip(), expression=expression.strip())
 
