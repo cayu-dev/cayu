@@ -1665,7 +1665,9 @@ class TaskStore(ABC):
         """Cancel idle work or durably request cancellation from its live owner.
 
         Tasks with a live worker remain fenced until that worker proves its
-        dispatched work quiescent and commits the cancellation receipt.
+        dispatched work quiescent and commits the cancellation receipt. On a
+        task fenced after its worker was lost, the request replaces the fence's
+        worker-loss error, so the task is settled as cancelled and never restarted.
         """
 
     async def request_claimed_task_cancellation(

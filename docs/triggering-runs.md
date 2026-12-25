@@ -554,7 +554,8 @@ next loss cancels the task as before, with evidence id
 its worker every time doesn't loop forever. Requeues after a quiescent shutdown
 (below) don't count toward the cap. A task whose cancellation someone asked
 for (`cancel_task`, a handler time limit) before its worker was lost is
-cancelled, not restarted. Tasks that aren't restartable, and session-attached
+cancelled, not restarted, and so is one without a managed schedule that is cancelled with
+`cancel_task` after the loss, before it was restarted. Tasks that aren't restartable, and session-attached
 and retry-series tasks, are settled as they are without the option;
 `abandoned_task_settlement(task)` says why.
 

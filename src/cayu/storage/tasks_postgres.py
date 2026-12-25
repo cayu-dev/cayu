@@ -96,6 +96,7 @@ from cayu.storage._postgres_verified_work import (
 )
 from cayu.tasks import _verified_work_policy as verified_work_support
 from cayu.tasks._cancellation import (
+    _accepts_cancellation_request,
     _deferrable_root,
     _reclaim_dispatched_task,
     _reconciled_task_cancellation,
@@ -6579,7 +6580,7 @@ class PostgresTaskStore(PostgresVerifiedWorkMixin, postgres_base._PostgresStoreB
             and status is TaskStatus.CANCELLED
             and task.worker_id is not None
             and task.lease_expires_at is not None
-            and not _task_cancellation_requested(task)
+            and _accepts_cancellation_request(task, by_worker=worker_id is not None)
         ):
             cancellation_requested = _task_cancellation_requested_task(
                 task,

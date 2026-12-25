@@ -193,6 +193,9 @@ the worker or Cayu Cloud recorded the stop, and the restart's evidence begins wi
 `planned-stop:`. A task with `max_restarts=0` isn't restarted after a lost claim at all. Tasks that aren't restartable,
 session-attached tasks and retry series keep the cancellation settlement, and a
 task someone asked to cancel is never restarted.
+For a restartable task without a managed schedule, `cancel_task` also works after its
+worker was lost, until it restarts: it returns the task still held with
+`status_reason="cancellation_requested"`, and recovery then settles it as cancelled.
 `cayu.tasks.abandoned.abandoned_task_settlement(task)` says why a task can't be
 restarted.
 

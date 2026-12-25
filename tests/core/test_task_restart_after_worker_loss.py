@@ -37,7 +37,10 @@ from cayu.tasks.queries import TaskQuery
 from cayu.tasks.records import Task, TaskClaimLost, TaskStatus
 from cayu.tasks.store import TaskStore
 from cayu.tasks.terminalization import TaskTerminalizationConflict
-from cayu.tasks.worker import run_task_worker
+from cayu.tasks.worker import (
+    _settle_ordinary_task_cancellation_after_quiescence,
+    run_task_worker,
+)
 
 LEASE_SECONDS = 30
 SETTLE = {
@@ -464,6 +467,124 @@ def test_an_explicit_cancellation_is_not_undone_by_a_restart(
             )
         [settled] = await reconcile_abandoned_tasks(store, **SETTLE)
         assert settled.status is TaskStatus.CANCELLED and settled.restart_count == 0
+        await _close(store)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("error", [None, {"code": "operator"}, {"code": ["a", "b"]}])
+def test_a_cancellation_after_the_worker_was_lost_is_not_undone_by_a_restart(
+    backend: str, tmp_path: Path, error: dict | None
+) -> None:
+    async def scenario() -> None:
+        clock = _Clock()
+        store = _store(backend, tmp_path, clock)
+        await store.create_task(TaskCreate(task_id="job", type="scan", restartable=True))
+        fenced = await _lose_worker(store, clock, "job", "worker-a")
+        requested = await store.cancel_task("job", error)
+        assert requested.status_reason == "cancellation_requested"
+        assert (requested.worker_id, requested.lease_expires_at) == (
+            fenced.worker_id,
+            fenced.lease_expires_at,
+        )
+        assert await store.load_task("job") == requested
+        with pytest.raises(TaskTerminalizationConflict, match="requested explicitly"):
+            await restart_abandoned_task(
+                store, "job", validator_id="v", validator_version="1", evidence_id="e"
+            )
+        [settled] = await reconcile_abandoned_tasks(store, **SETTLE)
+        assert settled.status is TaskStatus.CANCELLED and settled.restart_count == 0
+        assert settled.error == (error or {"code": "cancelled"})
+        await _close(store)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_a_claimed_cancellation_without_a_reason_is_not_taken_for_a_lost_worker(
+    backend: str, tmp_path: Path
+) -> None:
+    async def scenario() -> None:
+        clock = _Clock()
+        store = _store(backend, tmp_path, clock)
+        await store.create_task(TaskCreate(task_id="job", type="scan", restartable=True))
+        claimed = await store.claim_task("worker-a", TaskQuery(type="scan"), lease_seconds=30)
+        assert claimed is not None and claimed.lease_expires_at is not None
+        started = await store.mark_claimed_task_execution_started(
+            "job", "worker-a", claimed.lease_expires_at
+        )
+        await store.request_claimed_task_cancellation(
+            "job", "worker-a", claim_generation=started.claim_generation
+        )
+        clock.value = claimed.lease_expires_at + timedelta(seconds=1)
+        [settled] = await reconcile_abandoned_tasks(store, **SETTLE)
+        assert settled.status is TaskStatus.CANCELLED and settled.restart_count == 0
+        assert settled.error == {"code": "cancelled"}
+        await _close(store)
+
+    asyncio.run(scenario())
+
+
+def test_postgres_keeps_a_cancellation_after_the_worker_was_lost(postgres_dsn: str) -> None:
+    from cayu.storage.tasks_postgres import PostgresTaskStore
+
+    async def scenario() -> None:
+        store = PostgresTaskStore(postgres_dsn, schema_mode=SchemaMode.CREATE)
+        try:
+            await store.create_task(TaskCreate(task_id="job", type="scan", restartable=True))
+            claimed = await store.claim_task("worker-a", TaskQuery(type="scan"), lease_seconds=1)
+            assert claimed is not None
+            await store.mark_claimed_task_execution_started(
+                "job", "worker-a", claimed.lease_expires_at
+            )
+            await asyncio.sleep(1.2)
+            await store.reclaim_expired(query=TaskQuery(type="scan"))
+            requested = await store.cancel_task("job", {"code": "operator"})
+            assert requested.status_reason == "cancellation_requested"
+            [settled] = await reconcile_abandoned_tasks(store, **SETTLE)
+            assert settled.status is TaskStatus.CANCELLED and settled.restart_count == 0
+            assert settled.error == {"code": "operator"}
+        finally:
+            await store.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_a_stopping_worker_settles_a_cancellation_that_replaces_its_own_fence(
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        store = _store(backend, tmp_path, _Clock())
+        await store.create_task(TaskCreate(task_id="job", type="scan", restartable=True))
+        claimed = await store.claim_task("worker-a", TaskQuery(type="scan"), lease_seconds=30)
+        assert claimed is not None
+        started = await store.mark_claimed_task_execution_started(
+            "job", "worker-a", claimed.lease_expires_at
+        )
+        await store.request_claimed_task_cancellation(
+            "job",
+            "worker-a",
+            error={"code": "task_worker_owner_cancelled"},
+            claim_generation=started.claim_generation,
+        )
+        load, asked = store.load_task, []
+
+        async def load_then_cancel(task_id: str) -> Task | None:
+            task = await load(task_id)
+            if not asked:  # a person cancels just after the worker read its own fence
+                asked.append(task_id)
+                await store.cancel_task(task_id, {"code": "operator"})
+            return task
+
+        monkeypatch.setattr(store, "load_task", load_then_cancel)
+        await _settle_ordinary_task_cancellation_after_quiescence(
+            store, "job", "worker-a", claim_generation=started.claim_generation, original=started
+        )
+        settled = await load("job")
+        assert settled is not None and settled.status is TaskStatus.CANCELLED
+        assert settled.error == {"code": "operator"}
         await _close(store)
 
     asyncio.run(scenario())

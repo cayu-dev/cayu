@@ -77,6 +77,19 @@ def _task_cancellation_idempotency_key(
     return f"{prefix}:v1:{sha256(identity).hexdigest()}"
 
 
+def _accepts_cancellation_request(task: Task, *, by_worker: bool) -> bool:
+    """Whether a held ordinary task still takes a cancellation request.
+
+    One fenced only by the loss of its worker does: nobody asked for that fence, and
+    without the request the task could restart. A worker can't use this to change the
+    fence it is draining.
+    """
+
+    from cayu.tasks.restart import fenced_by_worker_loss
+
+    return not _task_cancellation_requested(task) or (not by_worker and fenced_by_worker_loss(task))
+
+
 def _task_cancellation_requested_task(
     task: Task,
     *,
@@ -120,7 +133,7 @@ def _task_cancellation_requested_task(
             raise TaskTerminalizationConflict(
                 "Task cancellation request conflicts with its event identity."
             )
-        return task.model_copy(deep=True)
+        return _explicit_cancellation_kept(task, payload, error)
     cancellation_error = (
         {"code": TaskStatus.CANCELLED.value}
         if error is None
@@ -166,6 +179,7 @@ def _reclaim_dispatched_task(task: Task, *, updated_at: datetime) -> Task:
     requested = _expired_dispatched_task_cancellation(
         task,
         updated_at=updated_at,
+        error={"code": "task_worker_lease_expired_after_dispatch"},
         reclaim_generation=task.claim_generation if _deferrable_root(task) else None,
     )
     return requested.model_copy(update={"claim_generation": task.claim_generation + 1})
@@ -175,29 +189,27 @@ def _expired_dispatched_task_cancellation(
     task: Task,
     *,
     updated_at: datetime,
-    error: dict[str, Any] | None = None,
+    error: dict[str, Any] | None,
     reclaim_generation: int | None = None,
 ) -> Task:
-    """Retain an expired dispatched claim until positive quiescence evidence exists."""
+    """Retain an expired dispatched claim until positive quiescence evidence exists.
+
+    Without an ``error`` it is a cancellation someone asked for, not a lost worker.
+    """
 
     if task.started_at is None:
         raise TaskTerminalizationConflict(
             "A task without durable dispatch evidence cannot enter drain reconciliation."
         )
-    cancellation_error = (
-        {"code": "task_worker_lease_expired_after_dispatch"}
-        if error is None
-        else copy_durable_json_object(error, "error")
-    )
     if task.retry_series is not None:
         return _task_retry_cancellation_requested_task(
             task,
-            error=cancellation_error,
+            error=error,
             updated_at=updated_at,
         )
     return _task_cancellation_requested_task(
         task,
-        error=cancellation_error,
+        error=error,
         updated_at=updated_at,
         reclaim_generation=reclaim_generation,
     )
@@ -526,21 +538,21 @@ def _explicit_cancellation_kept(
 ) -> Task:
     """Keep an explicit cancellation that arrives after a worker-loss fence.
 
-    The fence stays, but its error becomes the explicit one, so the attempt can't
-    later be retried as lost (``retry_lost_task_attempt``); it can only be cancelled.
+    The fence stays, but its error becomes the explicit one, so the task can't later be
+    restarted (``restart_abandoned_task``) or its attempt retried as lost
+    (``retry_lost_task_attempt``); it can only be cancelled.
     """
 
-    from cayu.tasks.restart import WORKER_LOSS_FENCE_CODES
+    from cayu.tasks.restart import WORKER_LOSS_FENCE_CODES, fenced_by_worker_loss
 
-    fenced = payload.get("error")
-    fenced_code = fenced.get("code") if type(fenced) is dict else None
     requested = (
         {"code": TaskRetrySeriesDisposition.CANCELLED.value}
         if error is None
         else copy_durable_json_object(error, "error")
     )
-    if fenced_code not in WORKER_LOSS_FENCE_CODES or requested.get("code") in (
-        WORKER_LOSS_FENCE_CODES
+    requested_code = requested.get("code")
+    if not fenced_by_worker_loss(task) or (
+        type(requested_code) is str and requested_code in WORKER_LOSS_FENCE_CODES
     ):
         return task.model_copy(deep=True)
     return task.model_copy(

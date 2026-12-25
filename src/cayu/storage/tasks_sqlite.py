@@ -106,6 +106,7 @@ from cayu.storage._task_worker_stop_schema import TASK_WORKER_STOP_REVISION
 from cayu.storage.targets import require_sqlite_store_allowed
 from cayu.tasks import _verified_work_policy as verified_work_support
 from cayu.tasks._cancellation import (
+    _accepts_cancellation_request,
     _deferrable_root,
     _expired_dispatched_task_cancellation,
     _reclaim_dispatched_task,
@@ -8181,7 +8182,7 @@ class SQLiteTaskStore(TaskStore):
             and status is TaskStatus.CANCELLED
             and task.worker_id is not None
             and task.lease_expires_at is not None
-            and not _task_cancellation_requested(task)
+            and _accepts_cancellation_request(task, by_worker=worker_id is not None)
         ):
             cancellation_requested = _task_cancellation_requested_task(
                 task,

@@ -32,6 +32,7 @@ from cayu.tasks._lifecycle import work_attempt_claim_execution
 from cayu.tasks.groups import TaskGroupExecutionObligation
 from cayu.tasks.records import Task, TaskStatus
 
+LOST = {"code": "task_worker_lease_expired_after_dispatch"}
 _SOURCE = Path(__file__).resolve().parents[2] / "src" / "cayu"
 _EVIDENCE_FIELDS = frozenset({"worker_id", "started_at"})
 _AUTHORITY = "cayu/tasks/_group_quiescence.py::claim_holds_execution"
@@ -241,7 +242,9 @@ def test_claim_generation_is_the_authority_for_a_group_execution():
     )
     assert claim_holds_execution(execution, started)
     # Reclaim's cancellation fence keeps the holder and advances the generation by one.
-    fenced = _expired_dispatched_task_cancellation(started, updated_at=started.started_at)
+    fenced = _expired_dispatched_task_cancellation(
+        started, updated_at=started.started_at, error=LOST
+    )
     assert claim_holds_execution(execution, fenced.model_copy(update={"claim_generation": 4}))
     assert not claim_holds_execution(execution, started.model_copy(update={"claim_generation": 4}))
     # The same worker name and start time under a later claim is another execution.
@@ -253,7 +256,7 @@ def test_claim_generation_is_the_authority_for_a_group_execution():
 def test_a_fenced_loser_keeps_its_claim_only_under_the_same_generation():
     held = _claim(generation=3)
     assert _keeps_claim(held, held.model_copy(update={"lease_expires_at": None}))
-    fenced = _expired_dispatched_task_cancellation(held, updated_at=_NOW)
+    fenced = _expired_dispatched_task_cancellation(held, updated_at=_NOW, error=LOST)
     assert _keeps_claim(held, fenced.model_copy(update={"claim_generation": 4}))
     # A later claim under the same worker name cannot resume a fenced loser.
     assert not _keeps_claim(held, _claim(generation=5))
