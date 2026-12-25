@@ -549,6 +549,19 @@ async def _connections_by_application(dsn: str, *names: str) -> dict[str, int]:
     return counts
 
 
+async def _assert_disconnected(dsn: str, *names: str, timeout_s: float = 10) -> None:
+    """Wait until the server counts no connection under these names.
+
+    The server ends each backend a moment after the client closes its socket, so one
+    count right after a close can still include it. A leaked connection never goes away.
+    """
+
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while any((counts := await _connections_by_application(dsn, *names)).values()):
+        assert asyncio.get_running_loop().time() < deadline, f"still connected: {counts}"
+        await asyncio.sleep(0.05)
+
+
 def test_postgres_application_product_store_uses_the_migrated_database(
     migrated_postgres_url: str,
     tmp_path: Path,
@@ -725,9 +738,7 @@ def test_direct_database_url_carries_only_the_listen_connection(
             if wakeup is not None:
                 wakeup.close()
             await stores.close()
-        assert await _connections_by_application(
-            migrated_postgres_url, pooled_name, direct_name
-        ) == {pooled_name: 0, direct_name: 0}
+        await _assert_disconnected(migrated_postgres_url, pooled_name, direct_name)
 
     asyncio.run(scenario())
 
@@ -931,8 +942,7 @@ def test_postgres_scoped_knowledge_stores_stay_within_the_connection_budget(
             assert max(observed) <= stores.connection_budget
         finally:
             await stores.close()
-        counts = await _connections_by_application(migrated_postgres_url, application_name)
-        assert counts[application_name] == 0
+        await _assert_disconnected(migrated_postgres_url, application_name)
         with pytest.raises(RuntimeError, match="closed"):
             stores.knowledge_store_for(_SCOPE_A)
 
