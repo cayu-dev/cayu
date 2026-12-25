@@ -37,6 +37,14 @@ class CollaborationUnavailable(RuntimeError):
     """Authoritative collaboration evidence or configuration is unavailable."""
 
 
+class CollaborationStoreBusy(CollaborationUnavailable):
+    """Another writer held a store's lock, so this attempt could not finish.
+
+    Temporary: send the identical operation again. Steps that already committed
+    are read back, not repeated.
+    """
+
+
 class CollaborationCapacityExceeded(RuntimeError):
     """New admission would exceed retained-state capacity."""
 

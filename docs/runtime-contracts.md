@@ -21921,6 +21921,14 @@ an empty finite selection never proves global quiescence. Read authorized
 operation/output/participant state through the corresponding native inspection
 APIs, not by interpreting a host counter as accepted, delivered or settled work.
 
+`failures` has one `HostFailure` for each count in `failed` and `source_failures`.
+`stage` is `execution`, `maintenance`, `discovery` or `shutdown`, and `reason` is
+one of a fixed set of codes, never exception text. `temporary` is true for
+`store_busy` and `contended`, which can clear without any change. A nonzero `failed`
+is not final: the operation is retained until its owner's state has been read back.
+Keep calling `service_once()` while `pending` is true. The original exception is
+raised by the later pass that settles the operation, and servicing can go on after it.
+
 `await host.aclose()` stops new local dispatch and boundedly observes retained
 ownership. Async context exit calls this method. Neither closes the application
 nor its stores. A returned inspection with `pending=True` requires further

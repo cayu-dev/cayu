@@ -307,6 +307,7 @@ async def retire_producer_export_native(exports, command, closure, intent, *, au
     )
     key = operation_key(settlement_request.operation)
     settlement = SettlementRecord(settlement=receipt)
+    conflict = SessionExportConflict()
     for _ in range(4):
         root = await exports.root(session)
         observed = await exports._record(session, request)
@@ -335,4 +336,5 @@ async def retire_producer_export_native(exports, command, closure, intent, *, au
                 return observed
             if not isinstance(error, SessionExportConflict):
                 raise
-    raise SessionExportConflict()
+            conflict = error
+    raise conflict

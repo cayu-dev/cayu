@@ -553,3 +553,61 @@ def test_cancelled_public_close_retains_read_until_later_failure_observation(mon
             assert app.calls == ["participant"]
 
     asyncio.run(scenario())
+
+
+def test_inspection_gives_a_bounded_reason_for_every_retained_failure():
+    from cayu.collaboration import CollaborationStoreBusy, CollaborationUnavailable, HostFailure
+    from cayu.collaboration._host_ownership import HostOperationIdentity
+
+    class FailingSource(App):
+        async def pending_producer_outputs(self, participant, **kwargs):
+            raise CollaborationStoreBusy("private detail")
+
+    async def scenario():
+        host = CollaborationHost(FailingSource(), replace(registration(), observation_timeout_s=1))
+        lost = CollaborationUnavailable("private detail")
+
+        async def action(stop):
+            raise lost
+
+        host._owned.start(
+            HostOperationIdentity("lost", "a" * 64),
+            role="maintenance",
+            reserved_bytes=1024,
+            action=action,
+        )
+        async with asyncio.timeout(5):
+            state = await host.service_once()
+            while not (state.failed and state.source_failures):
+                state = await host.service_once()
+        assert state.pending and state.uncertain == 1
+        assert state.failures == (
+            HostFailure("maintenance", "unavailable"),
+            HostFailure("discovery", "store_busy"),
+        )
+        assert [failure.temporary for failure in state.failures] == [False, True]
+        assert "private detail" not in repr(state)
+
+    asyncio.run(scenario())
+
+
+def test_failure_reasons_cover_groups_and_specific_types():
+    from cayu.collaboration._contracts import CollaborationConflict
+    from cayu.collaboration._host_failures import failure_reason
+    from cayu.collaboration.exports import (
+        RequestExportCapacityExceeded,
+        SessionExportContended,
+        SessionExportDenied,
+        SessionExportUnavailable,
+    )
+
+    contended, conflict = SessionExportContended(), CollaborationConflict()
+    assert failure_reason(contended) == "contended"
+    assert failure_reason(conflict) == "conflict"
+    assert failure_reason(RequestExportCapacityExceeded()) == "capacity_exceeded"
+    assert failure_reason(SessionExportDenied()) == "access_denied"
+    assert failure_reason(SessionExportUnavailable()) == "unavailable"
+    assert failure_reason(asyncio.CancelledError()) == "cancelled"
+    assert failure_reason(RuntimeError("private detail")) == "failed"
+    assert failure_reason(ExceptionGroup("", [conflict, conflict])) == "conflict"
+    assert failure_reason(ExceptionGroup("", [conflict, contended])) == "multiple"

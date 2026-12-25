@@ -36,6 +36,7 @@ from cayu.collaboration._host_continuations import (
     HostContinuationOwner,
     HostContinuationResult,
 )
+from cayu.collaboration._host_failures import HostFailure, failure_reason
 from cayu.collaboration._host_lifecycle import HostLifecycle, HostPassOutcome
 from cayu.collaboration._host_ownership import (
     HostCapacityExceeded,
@@ -125,6 +126,8 @@ class _HostInspection:
     observed_blocked: int
     discovery_pending: int = 0
     coverage_complete: bool = False
+    # One entry for each count in ``failed`` and ``source_failures``.
+    failures: tuple[HostFailure, ...] = ()
 
     @property
     def pending(self) -> bool:
@@ -212,18 +215,23 @@ class CollaborationHost:
 
     def inspect(self) -> _HostInspection:
         owned = self._owned.inspect()
+        failed = tuple(
+            (outcome.identity, outcome.error)
+            for outcome in owned.completed
+            if outcome.error is not None
+        )
+        source_errors = (
+            *self._source_errors.values(),
+            *self._clarification_maintenance.errors.values(),
+            *self._request_maintenance.errors.values(),
+        )
         return _HostInspection(
             closing=self._lifecycle.closing,
             servicing_pending=self._lifecycle.inspect().pending,
             active=len(owned.active),
             uncertain=len(owned.uncertain),
-            failed=sum(outcome.error is not None for outcome in owned.completed),
-            source_failures=(
-                len(self._source_errors)
-                + len(self._clarification_maintenance.errors)
-                + len(self._request_maintenance.errors)
-                + len(self._read_close_errors)
-            ),
+            failed=len(failed),
+            source_failures=len(source_errors) + len(self._read_close_errors),
             serviced=self._serviced,
             observed_blocked=self._observed_blocked,
             discovery_pending=(
@@ -231,6 +239,17 @@ class CollaborationHost:
                 + self._maintenance_reads.pending
                 + self._clarification_maintenance_reads.pending
                 + self._producer_maintenance_reads.pending
+            ),
+            failures=(
+                *(
+                    HostFailure(self._owned.role(identity), failure_reason(error))
+                    for identity, error in failed
+                ),
+                *(HostFailure("discovery", failure_reason(error)) for error in source_errors),
+                *(
+                    HostFailure("shutdown", failure_reason(error))
+                    for error in self._read_close_errors
+                ),
             ),
         )
 

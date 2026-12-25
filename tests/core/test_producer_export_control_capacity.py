@@ -16,7 +16,9 @@ from cayu.collaboration._producer_export_cleanup import retire_unneeded_producer
 from cayu.collaboration._request_store import retained_request
 from cayu.collaboration.exports import (
     ExportLimits,
+    SessionExportCapacityExceeded,
     SessionExportConflict,
+    SessionExportDenied,
     SessionExportRef,
     SessionExportRequest,
     SessionExportSettlementRequest,
@@ -200,3 +202,42 @@ async def test_full_optional_export_pool_preserves_producer_exclusion_and_unrela
     await app.session_store.delete_session(session.id)
     assert await settle_producer_output(app, proposal) == final
     assert len(provider.requests) == 1
+
+
+@pytest.mark.anyio
+async def test_producer_export_size_refusal_matches_session_export(native_stores, monkeypatch):
+    values, context = await completed_export_scenario(
+        native_stores, monkeypatch, visible_text="x" * 9000, output_bytes=16_384
+    )
+    app, command = values[0], values[6]
+    destination = command.destinations[0].operation
+    # The second call reads the retained rejection back, as after a lost acknowledgement.
+    for _ in range(2):
+        with pytest.raises(SessionExportCapacityExceeded) as raised:
+            await app.export_producer_output(command, destination, context=context)
+        assert raised.value.reason == "projection_too_large"
+        # Callers written before the size had a type of its own still catch it.
+        assert isinstance(raised.value, CollaborationUnavailable)
+    exports = app._session_export_coordinator
+    read, check_time, expired = exports._record, exports.check_time, []
+
+    async def expire_during_read(*args):
+        result = await read(*args)
+        expired.append(True)
+        return result
+
+    def checked(*args):
+        if expired:
+            raise SessionExportDenied()
+        return check_time(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(exports, "_record", expire_during_read)
+        patch.setattr(exports, "check_time", checked)
+        with pytest.raises(CollaborationUnavailable) as raised:
+            await app.export_producer_output(command, destination, context=context)
+    assert expired and not isinstance(raised.value, SessionExportCapacityExceeded)
+    exports.registration.policy.denied.add("readback")
+    with pytest.raises(CollaborationUnavailable) as raised:
+        await app.export_producer_output(command, destination, context=context)
+    assert not isinstance(raised.value, SessionExportCapacityExceeded)

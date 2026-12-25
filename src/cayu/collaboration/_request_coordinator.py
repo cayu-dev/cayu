@@ -31,7 +31,7 @@ from cayu.collaboration._contracts import (
     OperationRef,
 )
 from cayu.collaboration._coordinator import ParticipantCoordinator
-from cayu.collaboration._diagnostics import safe_failure
+from cayu.collaboration._diagnostics import STORE_BUSY, is_store_contention, safe_failure
 from cayu.collaboration._mandate_validation import (
     MandateInput,
     MandateUse,
@@ -61,6 +61,11 @@ from cayu.collaboration.access import (
 )
 from cayu.collaboration.base import REQUEST_FAMILY, _key, _Repository, _stored_mode
 from cayu.collaboration.clarifications import MAX_CLARIFICATION_POLICIES, ClarificationPolicy
+from cayu.collaboration.exports import (
+    RequestExportCapacityExceeded,
+    SessionExportCapacityExceeded,
+    SessionExportContended,
+)
 from cayu.collaboration.lifecycle import (
     CollaborationHistoryUnavailable,
     CollaborationNamespaceRetired,
@@ -76,6 +81,7 @@ from cayu.collaboration.mandates import (
 from cayu.collaboration.participants import (
     CollaborationCapacityExceeded,
     CollaborationNotInitialized,
+    CollaborationStoreBusy,
     CollaborationUnavailable,
     ParticipantAlias,
     ParticipantRef,
@@ -467,6 +473,15 @@ class RequestCoordinator:
         except MandateDenied as error:
             failure = CollaborationAccessDenied("Request authority was denied.")
             failure.__cause__ = _safe_request_failure(error, self._redactor)
+        except SessionExportCapacityExceeded as error:
+            failure = RequestExportCapacityExceeded(error.reason)
+            failure.__cause__ = _safe_request_failure(error, self._redactor)
+        except SessionExportContended as error:
+            failure = SessionExportContended()
+            failure.__cause__ = _safe_request_failure(error, self._redactor)
+        except CollaborationStoreBusy as error:
+            failure = CollaborationStoreBusy(STORE_BUSY)
+            failure.__cause__ = _safe_request_failure(error, self._redactor)
         except _REQUEST_ERRORS as error:
             kind = next(kind for kind in _REQUEST_ERRORS if isinstance(error, kind))
             failure = kind("Request owner refused the operation; reconcile exact state.")
@@ -482,7 +497,11 @@ class RequestCoordinator:
             failure = CollaborationUnavailable("Request dependency failed; reconcile exact state.")
             failure.__cause__ = _safe_request_failure(error, self._redactor)
         except Exception as error:
-            failure = CollaborationUnavailable("Request dependency failed; reconcile exact state.")
+            failure = (
+                CollaborationStoreBusy(STORE_BUSY)
+                if is_store_contention(error)
+                else CollaborationUnavailable("Request dependency failed; reconcile exact state.")
+            )
             failure.__cause__ = _safe_request_failure(error, self._redactor)
         else:
             if type(result) is PreparationReadFailure:

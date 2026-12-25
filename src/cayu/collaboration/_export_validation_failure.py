@@ -19,11 +19,13 @@ class _ProjectionRejected(SessionExportDenied):
 
 
 class _ProjectionTooLarge(SessionExportCapacityExceeded):
-    reason = "projection_too_large"
+    def __init__(self):
+        super().__init__("projection_too_large")
 
 
 class _SourceTooLarge(SessionExportCapacityExceeded):
-    reason = "source_too_large"
+    def __init__(self):
+        super().__init__("source_too_large")
 
 
 def validation_error(reason):

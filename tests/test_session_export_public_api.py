@@ -12,6 +12,7 @@ from cayu.collaboration import exports
 
 PUBLIC_EXPORT_NAMES = {
     "ExportLimits",
+    "RequestExportCapacityExceeded",
     "SessionExportAcceptance",
     "SessionExportAcceptanceReader",
     "SessionExportAccessContext",
@@ -19,6 +20,7 @@ PUBLIC_EXPORT_NAMES = {
     "SessionExportAuthorization",
     "SessionExportCapacityExceeded",
     "SessionExportConflict",
+    "SessionExportContended",
     "SessionExportDenied",
     "SessionExportIntent",
     "SessionExportNamespace",
@@ -32,6 +34,7 @@ PUBLIC_EXPORT_NAMES = {
     "SessionExportRequest",
     "SessionExportSettlementReceipt",
     "SessionExportSettlementRequest",
+    "SessionExportStoreBusy",
     "SessionExportUnavailable",
 }
 

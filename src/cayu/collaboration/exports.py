@@ -10,7 +10,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, get_args
 
 from pydantic import Field, StrictInt, StrictStr, field_validator, model_validator
 
@@ -36,6 +36,7 @@ from cayu.collaboration.mandates import (
     MandateResolver,
     ResourceSelectorOwner,
 )
+from cayu.collaboration.participants import CollaborationStoreBusy, CollaborationUnavailable
 from cayu.collaboration.releases import (
     ContentReleaseReader,
     ContentReleaseReceipt,
@@ -78,14 +79,55 @@ class SessionExportUnavailable(RuntimeError):
         super().__init__("Session export is unavailable.")
 
 
+class SessionExportStoreBusy(SessionExportUnavailable, CollaborationStoreBusy):
+    """A store's lock was held by another writer; send the identical request again."""
+
+    def __init__(self) -> None:
+        RuntimeError.__init__(self, "Session export storage was busy; retry the same request.")
+
+
 class SessionExportConflict(CollaborationConflict):
     def __init__(self) -> None:
         super().__init__("Session export conflicts with the expected operation.")
 
 
-class SessionExportCapacityExceeded(RuntimeError):
+class SessionExportContended(SessionExportConflict):
+    """Other exports of the session kept publishing first; send the identical request again."""
+
     def __init__(self) -> None:
+        CollaborationConflict.__init__(
+            self, "Session export lost to concurrent exports; retry the same request."
+        )
+
+
+SessionExportCapacityReason = Literal[
+    "retained_capacity",
+    "pending_capacity",
+    "source_too_large",
+    "projection_too_large",
+    "record_too_large",
+    "registration",
+]
+
+
+class SessionExportCapacityExceeded(RuntimeError):
+    """``reason`` names the limit.
+
+    ``pending_capacity`` clears once a pending export settles. The others refuse the
+    same request every time: settling an export never lowers the session's count of
+    exports or its retained bytes, which ``retained_capacity`` reports.
+    """
+
+    def __init__(self, reason: SessionExportCapacityReason = "retained_capacity") -> None:
+        # Callers may log the reason, so it never carries arbitrary text.
+        if reason not in get_args(SessionExportCapacityReason):
+            raise TypeError("Session export capacity requires a declared reason.")
         super().__init__("Session export capacity is exhausted.")
+        self.reason: SessionExportCapacityReason = reason
+
+
+class RequestExportCapacityExceeded(SessionExportCapacityExceeded, CollaborationUnavailable):
+    """The same refusal from a collaboration request or producer operation."""
 
 
 class SessionExportRef(ContractValue):

@@ -13,6 +13,7 @@ from cayu.collaboration._host_clarification_maintenance import (
 )
 from cayu.collaboration._host_clarifications import _ClarificationRule as HostClarificationRule
 from cayu.collaboration._host_continuations import _ContinuationRule as HostContinuationRule
+from cayu.collaboration._host_failures import HostFailure as HostFailure
 from cayu.collaboration._host_ownership import HostOwnershipLimits as HostOwnershipLimits
 from cayu.collaboration._host_planned_producer import HostPlannedProducer as HostPlannedProducer
 from cayu.collaboration._host_planned_producer import (
@@ -48,6 +49,7 @@ __all__ = [
     "HostClarificationMaintenanceSource",
     "HostClarificationRule",
     "HostContinuationRule",
+    "HostFailure",
     "HostInspection",
     "HostOwnershipLimits",
     "HostPlannedProducer",

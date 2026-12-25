@@ -3,8 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 
+from cayu.collaboration.participants import CollaborationStoreBusy
 from cayu.vaults.redaction import SecretRedactor
+
+STORE_BUSY = "Collaboration storage was busy; retry the same operation."
+# serialization_failure, deadlock_detected and lock_not_available.
+_POSTGRES_CONTENTION = frozenset({"40001", "40P01", "55P03"})
+
+
+def is_store_contention(error: BaseException) -> bool:
+    """Whether a store refused its transaction because another writer held a lock."""
+    if isinstance(error, CollaborationStoreBusy):
+        return True
+    if isinstance(error, sqlite3.OperationalError):
+        code = getattr(error, "sqlite_errorcode", None)
+        return type(code) is int and code & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+    # psycopg is optional, so recognize its errors without importing it.
+    return any(kind.__module__.startswith("psycopg") for kind in type(error).__mro__) and (
+        getattr(error, "sqlstate", None) in _POSTGRES_CONTENTION
+    )
 
 
 def safe_cancelled_group_failure(

@@ -25,7 +25,12 @@ from cayu.collaboration._contracts import (
     InitiatorBinding,
     snapshot_input,
 )
-from cayu.collaboration._diagnostics import safe_cancelled_group_failure, safe_failure
+from cayu.collaboration._diagnostics import (
+    STORE_BUSY,
+    is_store_contention,
+    safe_cancelled_group_failure,
+    safe_failure,
+)
 from cayu.collaboration._preparation import contract_bytes, prepare_contract
 from cayu.collaboration.access import (
     CollaborationAccessContext,
@@ -62,6 +67,7 @@ from cayu.collaboration.participants import (
     CollaborationCapacityExceeded,
     CollaborationInitialization,
     CollaborationNotInitialized,
+    CollaborationStoreBusy,
     CollaborationUnavailable,
     ParticipantAlias,
     ParticipantAliasChange,
@@ -176,6 +182,8 @@ class ParticipantCoordinator:
             failure = CollaborationNamespaceRetired("Namespace no longer admits operations.")
         except CollaborationHistoryUnavailable:
             failure = CollaborationHistoryUnavailable("Requested history is no longer retained.")
+        except CollaborationStoreBusy:
+            failure = CollaborationStoreBusy(STORE_BUSY)
         except CollaborationUnavailable:
             failure = CollaborationUnavailable(
                 "Collaboration acknowledgement is unavailable; exact readback is required."
@@ -198,8 +206,12 @@ class ParticipantCoordinator:
                 )
                 diagnostic = self._safe_failure(error)
         except Exception as error:
-            failure = CollaborationUnavailable(
-                "Collaboration acknowledgement is unavailable; exact readback is required."
+            failure = (
+                CollaborationStoreBusy(STORE_BUSY)
+                if is_store_contention(error)
+                else CollaborationUnavailable(
+                    "Collaboration acknowledgement is unavailable; exact readback is required."
+                )
             )
             diagnostic = self._safe_failure(error)
         # Neither cause nor context may retain raw store/driver material.

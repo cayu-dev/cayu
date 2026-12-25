@@ -35,6 +35,7 @@ from cayu.collaboration.exports import (
     ExportDigest,
     SessionExportAuthorization,
     SessionExportConflict,
+    SessionExportContended,
     SessionExportNamespace,
     SessionExportReceipt,
     SessionExportRequest,
@@ -368,7 +369,9 @@ def project_checkpoint_root(
     mutation = _MUTATION.get()
     if mutation is not None and mutation.session_id == session_id:
         if (None if before is None else encoded(before)) != mutation.expected_root:
-            raise SessionExportConflict()
+            # Only another export or its cleanup moves this root, never the
+            # session's own writes, so the same request can win on a later try.
+            raise SessionExportContended()
         if after is None or encoded(after) != mutation.desired_root:
             raise SessionExportConflict()
         return json.loads(mutation.desired_root)

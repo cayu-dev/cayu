@@ -93,6 +93,7 @@ async def exclude_absent_export(exports, session, command, closure, intent, *, a
         with read_scope(session.id):
             return await exports.store.load_session_operation(session.id, key)
 
+    conflict = SessionExportConflict()
     for _ in range(4):
         root = await exports.root(session)
         if root is None:
@@ -137,4 +138,5 @@ async def exclude_absent_export(exports, session, command, closure, intent, *, a
                 return None
             if not isinstance(error, SessionExportConflict):
                 raise
-    raise SessionExportConflict()
+            conflict = error
+    raise conflict

@@ -422,6 +422,9 @@ class HostOwnership:
             raise ValueError("Host uncertainty does not match a retained operation.")
         operation.phase = "uncertain"
 
+    def role(self, identity: HostOperationIdentity) -> Role:
+        return self._operations[identity.key].role
+
     def inspect(self) -> HostOwnedObservation:
         return self._snapshot(consume=False)
 

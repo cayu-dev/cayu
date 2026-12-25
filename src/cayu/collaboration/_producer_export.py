@@ -70,6 +70,11 @@ async def export_producer_output(
         from cayu.collaboration.exports import SessionExportDenied
 
         if await retain_output_failure(app, command, destination, intent) is not None:
+            # The export owner checks current authority before it repeats its
+            # retained reason, so ask it instead of answering from this record.
+            await exports.export(
+                intent.request, context=context, wait_for_settlement=wait_for_settlement
+            )
             raise SessionExportDenied()
         found = await exports.lookup(
             intent.request, context=context, wait_for_settlement=wait_for_settlement

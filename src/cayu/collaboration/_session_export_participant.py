@@ -145,6 +145,7 @@ class ExportParticipantAdapter:
             validation_commitment if selected_source is None else source_digest(selected_source)
         )
         proposal = None
+        conflict = SessionExportConflict()
         for _ in range(4):
             root = await exports.root(session)
             if root is None:
@@ -185,11 +186,14 @@ class ExportParticipantAdapter:
             exports.preflight_preparation(proposal)
             if (
                 root.export_count >= limits.max_exports
-                or root.pending_count >= limits.max_pending
-                or root.admission_count >= limits.max_pending
                 or root.retained_bytes + reserved_bytes > limits.max_retained_bytes
             ):
-                raise SessionExportCapacityExceeded()
+                raise SessionExportCapacityExceeded("retained_capacity")
+            if (
+                root.pending_count >= limits.max_pending
+                or root.admission_count >= limits.max_pending
+            ):
+                raise SessionExportCapacityExceeded("pending_capacity")
             desired = root.model_copy(
                 update={
                     "export_count": root.export_count + 1,
@@ -224,8 +228,9 @@ class ExportParticipantAdapter:
                     break
                 if not isinstance(error, SessionExportConflict):
                     raise
+                conflict = error
         else:
-            raise SessionExportConflict()
+            raise conflict
         assert proposal is not None
         await self.register(proposal.admission)
         # A reconciler may have excluded the source while registration was
@@ -265,6 +270,7 @@ class ExportParticipantAdapter:
         await self.settle(record.admission)
         exports = self.exports
         request = record.receipt.expected.intent.request
+        conflict = SessionExportConflict()
         for _ in range(4):
             root = await exports.root(session)
             current = await exports._record(session, request)
@@ -301,7 +307,8 @@ class ExportParticipantAdapter:
                     return settled
                 if not isinstance(error, SessionExportConflict):
                     raise
-        raise SessionExportConflict()
+                conflict = error
+        raise conflict
 
     async def exclude(self, session, request, authorization) -> ExportPreparation | ExportRecord:
         """Exclude publication before discharging, even if registration is still in flight."""
@@ -338,6 +345,7 @@ class ExportParticipantAdapter:
         and commit guard; this routine neither creates nor renews a grant.
         """
         exports = self.exports
+        conflict = SessionExportConflict()
         for _ in range(4):
             root = await exports.root(session)
             current = await exports._record(session, request)
@@ -371,8 +379,9 @@ class ExportParticipantAdapter:
                     break
                 if not isinstance(error, SessionExportConflict):
                     raise
+                conflict = error
         else:
-            raise SessionExportConflict()
+            raise conflict
         if current.admission.settled:
             return current
         store, initialized = self.participants._ready()
@@ -387,6 +396,7 @@ class ExportParticipantAdapter:
         )
         if result.expected != current.admission.permit:
             raise SessionExportUnavailable()
+        conflict = SessionExportConflict()
         for _ in range(4):
             root = await exports.root(session)
             current = await exports._record(session, request)
@@ -414,7 +424,8 @@ class ExportParticipantAdapter:
                     return reconciled
                 if not isinstance(error, SessionExportConflict):
                     raise
-        raise SessionExportConflict()
+                conflict = error
+        raise conflict
 
     async def prepare(
         self,

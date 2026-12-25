@@ -261,6 +261,21 @@ the owning store/policy boundary.
 
 Handle `SessionExportDenied`, `SessionExportConflict`,
 `SessionExportCapacityExceeded`, and `SessionExportUnavailable` separately.
+Two subclasses mark temporary refusals; send the identical request again after a
+short delay. `SessionExportContended`, a `SessionExportConflict`, means that other
+exports of the session kept publishing first. `SessionExportStoreBusy`, a
+`SessionExportUnavailable` and a `CollaborationStoreBusy`, means that another writer
+held a store's lock. Collaboration requests and producer operations raise
+`CollaborationStoreBusy`, a `CollaborationUnavailable`, for the same cause.
+
+`SessionExportCapacityExceeded.reason` names the limit. `pending_capacity` means that
+`max_pending` exports or admissions are open; the same request can succeed once one
+settles. Every other reason refuses the same request each time. `retained_capacity`
+means that the session reached `max_exports` or `max_retained_bytes`, which settling an
+export never lowers, and it is reported first when `max_pending` is also reached. The
+rest are `source_too_large`, `projection_too_large`, `record_too_large` and `registration`.
+`export_producer_output` raises the same type with the same `reason`, as
+`RequestExportCapacityExceeded`, which is also a `CollaborationUnavailable`.
 Malformed contracts can raise `CollaborationContractError`. Missing registration
 or an unsupported store fails closed. After interruption or uncertain delivery,
 reconcile the exact request rather than inventing a new key or reconstructing
