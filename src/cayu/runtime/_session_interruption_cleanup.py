@@ -644,11 +644,14 @@ class SessionInterruptionCleanup:
     ) -> AsyncGenerator[Event, None]:
         """Publish a run's failure, or the stop that reached the store before it.
 
-        A failure's first durable write, the claim for a linked task or else the
-        session's transition, commits only while the session runs, and a stop
-        commits only while no failure is claimed. So a session found stopping
-        under this run's epoch has nothing of the failure in it, and the stop is
-        published. ``settle_stop`` raises what it was given when no stop is owed.
+        A failure's claim for a linked task, or else the session's transition,
+        commits only while the session runs, and a stop commits only while no
+        failure is claimed. So a session found stopping under this run's epoch has
+        no failed outcome, and the stop is published. A late task's failure is not
+        claimed while a tool round, a foreground child or an approval still needs
+        the interaction: that task can already have failed when the stop is
+        published.
+        ``settle_stop`` raises what it was given when no stop is owed.
         Its events are yielded once nothing is left that waits for the consumer.
         """
 

@@ -8900,18 +8900,41 @@ invocation authority and finishes the same deterministic `task.failed`, failed
 `turn.completed`, `interaction.failed`, and `session.failed` boundaries, in that
 order. The order is the same when a run that finished its setup fails before it
 has started its linked task: the failure then starts the task, elects its
-terminal decision, and only after that fails the task. It elects no decision while
-the session still has a tool round, a pending action or a wait to recover: that
+terminal decision, and only after that fails the task.
+
+A failure before the linked task has started elects no decision while the session
+holds work that something can still take up if its interaction stays open: that
 failure publishes `task.failed`, `interaction.paused`, `turn.completed`, and
-`session.failed`, so a later dispatch with another task can recover the round and
-deliver the input kept behind it. A stop that commits before that failure's session
-transition wins, and the task can already be `failed`. The write that records the
-decision is attempted up to three times. If all of them fail, the run raises and
-leaves the session and task `running` without a decision, as a process lost at that
-point does: periodic orphaned-session reconciliation does not finish it. If a store
-error stops the run after the decision is recorded and before the failed turn is, the
-run raises and leaves the session `running` with the decision recorded, and the task
-`running` or already `failed`. A task worker finishes it for a task it claimed.
+`session.failed`. There are three such cases:
+
+- A tool round to recover. A later dispatch with another task recovers it and delivers
+  the input kept behind it.
+- A wait for a foreground child. While the child is unfinished, a later dispatch waits
+  for it again, and the child's result then continues the session. A child that finishes
+  before that dispatch does not continue it.
+- A tool approval that the recovery of a round wrote just before the run failed. The
+  approval can't be approved or denied, because its task has failed.
+  `recover_incomplete_session` returns the session to `interrupted` with the approval
+  pending, and `interrupt_session` or `close_session` then retires the approval and its
+  round. After `interrupt_session`, the input kept behind the round still blocks every
+  later run of the session. `close_session` clears that input too and ends the session
+  for good.
+
+Nothing moves a failed session on from an external-event wait, a question or a sleep,
+so a failure beside one of those elects its decision as usual.
+
+A stop that commits before the session transition of a failure without a decision wins,
+and the task can already be `failed`. If that stop cancels the run right after the
+task's failure commits, no `task.failed` event is published, so read the task's own
+status.
+
+The write that records the decision is attempted up to three times. If all of them
+fail, the run raises and leaves the session and task `running` without a decision, as
+a process lost at that point does: periodic orphaned-session reconciliation does not
+finish it. If a store error stops the run after the decision is recorded and before
+the failed turn is, the run raises and leaves the session `running` with the decision
+recorded, and the task `running` or already `failed`. A task worker finishes it for a
+task it claimed.
 Otherwise the periodic reconciliation that `cayu serve` and `cayu worker` run does,
 as do `resume` and `recover_incomplete_session(...)`; the startup recovery plan does
 not. A failure during a new run's setup elects no decision. When the prompt cannot be
@@ -8932,7 +8955,9 @@ stale-epoch, wrong-worker, profile-mismatched, and conflicting terminal evidence
 fail closed.
 
 When an external interruption races that linked task failure, the invocation
-elects one durable terminal decision before either outcome can become visible.
+elects one durable terminal decision before either outcome can become visible. The
+exception is the late failure above that elects none: its task can fail before the
+interruption that wins is published.
 A run without a linked task elects its failure in the session's own transition,
 which commits only while the session is running. Of a stop and such a failure,
 the one that commits first is the only one published: a run whose failure comes

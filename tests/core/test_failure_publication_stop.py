@@ -8,11 +8,16 @@ from uuid import uuid4
 
 import pytest
 from tests.core.test_approval_pause_stop import (
+    _approve,
     _break_the_first_publication,
     _comparable,
     _fail_the_stop_check,
     _StableApprovalPolicy,
 )
+from tests.core.test_external_wait_hosting import WORKER, _reserve, hosted_app
+from tests.core.test_external_waits_in_tasks import _drain, _job, _session_id
+from tests.core.test_foreground_subagent_recovery import _identity as _foreground_identity
+from tests.core.test_foreground_subagent_recovery import _Provider as _ForegroundProvider
 from tests.core.test_sleep_until import _collect, _StableScriptedProvider
 from tests.runtime.runtime_tool_support import SideEffectTool
 
@@ -38,8 +43,12 @@ from cayu.sessions._invocation_terminal_decision import (
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.pending_action_contracts import PendingActionQuery
+from cayu.sessions.queries import SessionQuery
 from cayu.sessions.records import SessionStatus
-from cayu.sessions.recovery import IncompleteSessionRecoveryRequest
+from cayu.sessions.recovery import (
+    IncompleteSessionRecoveryAction,
+    IncompleteSessionRecoveryRequest,
+)
 from cayu.sessions.requests import InterruptSessionRequest
 from cayu.storage import PostgresSessionStore, SQLiteSessionStore
 from cayu.storage.migrations import SchemaMode
@@ -47,6 +56,7 @@ from cayu.storage.sqlite import SQLiteTaskStore
 from cayu.tasks import InMemoryTaskStore, TaskCreate
 from cayu.tasks.dispatch import DispatchRequest
 from cayu.tasks.records import TaskStatus
+from cayu.tools.subagents import SubagentSpec, SubagentTool
 
 # Where a stop lands inside the failure's publication, and which call it lands beside.
 _POINTS = {
@@ -740,7 +750,343 @@ def test_a_stop_of_a_late_failure_beside_an_open_tool_round_leaves_one_outcome(
     # Nothing claims this failure, so its task can have failed before the stop wins.
     unstarted = (where, timing) == ("before_task_start", "cancels")
     assert raced["task"] is (TaskStatus.PENDING if unstarted else TaskStatus.FAILED)
+    # A stop that cancels the run as the task's failure commits leaves it no event.
+    unannounced = (where, timing) == ("after_task_failed", "cancels")
+    started = [] if unstarted else [EventType.TASK_STARTED]
+    told = [] if unstarted or unannounced else [EventType.TASK_FAILED]
+    assert [event for event in raced["events"] if event.startswith("task.")] == started + told
     assert _THE_ROUND_IS_RECOVERED.items() <= raced.items()
+
+
+async def _fail_beside_a_recovered_approval(
+    stores,
+    monkeypatch,
+    *,
+    where: str | None = None,
+    timing: str = "cancels",
+    retire: str = "stop",
+) -> dict:
+    """Break a dispatched run right after its recovery of a round wrote an approval.
+
+    The first run loses the approval that it asks for, so its round has no stored
+    policy decision. The dispatch recovers the round, stores the approval, and fails
+    on delivering its event, before it has started its task. Recovery and then a stop,
+    or a close, are what a person can do about it.
+    """
+
+    sessions, tasks = stores
+    session_id = f"s_{uuid4().hex}"
+    faults: list[str] = []
+    app = _build(sessions, tasks, _TerminalHook())
+    deliver = RuntimeEventWriter.fan_out_persisted
+
+    async def lose_the_approval(self, **options):
+        faults.append("approval")
+        raise RuntimeError("The approval was not stored.")
+
+    async def fail_once(self, events: list[Event]) -> list[Event]:
+        asked = any(event.type is EventType.TOOL_CALL_APPROVAL_REQUESTED for event in events)
+        if asked and faults == ["approval"]:
+            faults.append("delivery")
+            raise RuntimeError("The approval's event was not delivered.")
+        return await deliver(self, events)
+
+    async def held() -> dict:
+        checkpoint = await sessions.load_checkpoint(session_id)
+        return {
+            "status": (await sessions.load(session_id)).status,
+            "pending": sorted(key for key in checkpoint if key.startswith("pending_tool_")),
+            "message": await sessions.load_deferred_interaction_input(session_id) is not None,
+        }
+
+    async def stored() -> list[Event]:
+        records = await sessions.query_events(EventQuery(session_id=session_id, limit=500))
+        return [record.event for record in records]
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(ToolInvocationAdmission, "pause_for_approval", lose_the_approval)
+            messages = [Message.text("user", "use a tool")]
+            await _collect(
+                app.run(RunRequest(agent_name="worker", session_id=session_id, messages=messages))
+            )
+        earlier = len(await stored())
+        task = await app.create_task(TaskCreate(type="job", session_id=session_id))
+        messages = [Message.text("user", "wait for the round")]
+        request = DispatchRequest(session_id=session_id, task_id=task.id, messages=messages)
+        with monkeypatch.context() as patch:
+            patch.setattr(_session_control, "ACTIVE_INTERRUPTED_EVENT_WAIT_ATTEMPTS", 100)
+            patch.setattr(RuntimeEventWriter, "fan_out_persisted", fail_once)
+            stop = _Stop(patch, app, session_id, timing)
+            if where is not None:
+                _land_at(patch, stop, where)
+            await asyncio.gather(_collect(app.dispatch_inline(request)), return_exceptions=True)
+            stop.run_ended.set()
+            stopped = await asyncio.gather(*stop.landed, return_exceptions=True)
+        assert faults == ["approval", "delivery"] and len(stopped) == (where is not None)
+        seen = {
+            "events": [event.type for event in (await stored())[earlier:]],
+            "stop": [
+                [event.type for event in end] if isinstance(end, list) else repr(end)
+                for end in stopped
+            ],
+            "task": (await tasks.load_task(task.id)).status,
+            "left": await held(),
+        }
+        recovery = IncompleteSessionRecoveryRequest(session_id=session_id)
+        seen["recovery"] = list((await app.recover_incomplete_session(recovery)).actions)
+        seen["recovered"] = await held()
+        if retire == "stop":
+            await _collect(app.interrupt_session(InterruptSessionRequest(session_id=session_id)))
+        else:
+            await app.close_session(session_id, reason="enough")
+        seen["retired"] = await held()
+        return seen
+    finally:
+        await app.aclose()
+
+
+_THE_APPROVAL_IS_HELD = {
+    "pending": ["pending_tool_approval", "pending_tool_round"],
+    "message": True,
+}
+_THE_APPROVAL_IS_RESTORED = {
+    "recovery": [
+        IncompleteSessionRecoveryAction.REPAIRED_TERMINAL_EVIDENCE,
+        IncompleteSessionRecoveryAction.PENDING_APPROVAL,
+    ],
+    "recovered": {"status": SessionStatus.INTERRUPTED, **_THE_APPROVAL_IS_HELD},
+}
+
+
+@pytest.mark.parametrize(
+    ("backend", "retire"),
+    [("memory", "stop"), ("sqlite", "stop"), ("postgres", "stop"), ("memory", "close")],
+)
+def test_a_late_failure_leaves_a_recovered_approval_that_can_be_retired(
+    stores, backend, retire, monkeypatch
+) -> None:
+    failed = asyncio.run(_fail_beside_a_recovered_approval(stores, monkeypatch, retire=retire))
+    # Only a close also takes up the message that waited behind the round.
+    retired = (
+        {"status": SessionStatus.INTERRUPTED, "pending": [], "message": True}
+        if retire == "stop"
+        else {"status": SessionStatus.FAILED, "pending": [], "message": False}
+    )
+    assert failed == {
+        "events": [
+            EventType.INTERACTION_RESUMED,
+            EventType.SESSION_RESUMED,
+            EventType.SESSION_CHECKPOINTED,
+            EventType.TOOL_CALL_APPROVAL_REQUESTED,
+            EventType.TASK_STARTED,
+            EventType.TASK_FAILED,
+            EventType.INTERACTION_PAUSED,
+            EventType.TURN_COMPLETED,
+            EventType.SESSION_FAILED,
+            EventType.HOOK_STARTED,
+            EventType.HOOK_COMPLETED,
+        ],
+        "stop": [],
+        "task": TaskStatus.FAILED,
+        "left": {"status": SessionStatus.FAILED, **_THE_APPROVAL_IS_HELD},
+        **_THE_APPROVAL_IS_RESTORED,
+        "retired": retired,
+    }
+
+
+@pytest.mark.parametrize("timing", ["cancels", "commits"])
+@pytest.mark.parametrize(
+    "where", ["before_task_start", "after_task_failed", "before_transition", "after_transition"]
+)
+def test_a_stop_of_a_late_failure_beside_a_recovered_approval_leaves_one_outcome(
+    where, timing, monkeypatch
+) -> None:
+    raced = asyncio.run(
+        _fail_beside_a_recovered_approval(_memory(), monkeypatch, where=where, timing=timing)
+    )
+    failed_first = where == "after_transition"
+    ended = EventType.SESSION_FAILED if failed_first else EventType.SESSION_INTERRUPTED
+    terminal = {EventType.SESSION_FAILED, EventType.SESSION_INTERRUPTED}
+    assert [event for event in raced["events"] if event in terminal] == [ended]
+    assert raced["events"].count(EventType.INTERACTION_PAUSED) == 1
+    refused = ["ValueError('Session cannot be interrupted from status: failed')"]
+    assert raced["stop"] == (refused if failed_first else [[ended]])
+    unstarted = (where, timing) == ("before_task_start", "cancels")
+    assert raced["task"] is (TaskStatus.PENDING if unstarted else TaskStatus.FAILED)
+    status = SessionStatus.FAILED if failed_first else SessionStatus.INTERRUPTED
+    assert raced["left"] == {"status": status, **_THE_APPROVAL_IS_HELD}
+    # Whoever won, the approval is still there to restore and to retire.
+    assert _THE_APPROVAL_IS_RESTORED.items() <= raced.items()
+    assert raced["retired"]["pending"] == []
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_a_late_failure_leaves_a_wait_for_a_foreground_child_recoverable(
+    stores, backend, monkeypatch
+) -> None:
+    async def scenario() -> None:
+        sessions, tasks = stores
+        parent_id = f"s_{uuid4().hex}"
+        faults: list[str] = []
+        done = [ModelStreamEvent.text_delta("done"), ModelStreamEvent.completed()]
+        spawn = ModelStreamEvent.tool_call(
+            id="spawn", name="subagent", arguments={"agent": "child", "task": "work"}
+        )
+        record = ModelStreamEvent.tool_call(id="record", name="side_effect", arguments={})
+        provider = _ForegroundProvider(
+            [[spawn, ModelStreamEvent.completed()], [record, ModelStreamEvent.completed()]]
+            + [done] * 3
+        )
+        app = CayuApp(session_store=sessions, task_store=tasks, enable_logging=False)
+        app.register_provider(provider, default=True)
+        subagent = SubagentTool(
+            app,
+            agents={"child": SubagentSpec(agent_name="child")},
+            execution_profile_identity=_foreground_identity("late-failure"),
+        )
+        app.register_agent(AgentSpec(name="parent", model="scripted-model"), tools=[subagent])
+        tool = SideEffectTool()
+        app.register_agent(
+            AgentSpec(name="child", model="scripted-model"),
+            tools=[tool],
+            tool_policy=_StableApprovalPolicy(),
+        )
+        load_round = _pending_tool_round_reader.load_pending_tool_round
+        recover = PendingToolRoundRecovery.recover_pending_tool_round
+
+        async def stored(session_id: str) -> list[Event]:
+            records = await sessions.query_events(EventQuery(session_id=session_id, limit=500))
+            return [record.event for record in records]
+
+        async def dispatch(word: str) -> tuple[EventType, TaskStatus]:
+            task = await app.create_task(TaskCreate(type="job", session_id=parent_id))
+            messages = [Message.text("user", word)]
+            request = DispatchRequest(session_id=parent_id, task_id=task.id, messages=messages)
+            ran = await _collect(app.dispatch_inline(request))
+            return ran[-1].type, (await tasks.load_task(task.id)).status
+
+        async def recover_after_a_fault(self, **options):
+            with monkeypatch.context() as patch:
+
+                async def fail_once(*args, **read_options):
+                    if not faults:
+                        faults.append("read")
+                        raise RuntimeError("The round was not read.")
+                    return await load_round(*args, **read_options)
+
+                patch.setattr(_pending_tool_round_reader, "load_pending_tool_round", fail_once)
+                async for event in recover(self, **options):
+                    yield event
+
+        try:
+            messages = [Message.text("user", "delegate")]
+            await _collect(
+                app.run(RunRequest(agent_name="parent", session_id=parent_id, messages=messages))
+            )
+            [child] = (
+                await sessions.list_sessions(SessionQuery(parent_session_id=parent_id))
+            ).sessions
+            earlier = len(await stored(parent_id))
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    PendingToolRoundRecovery, "recover_pending_tool_round", recover_after_a_fault
+                )
+                failed = await dispatch("wait for the child")
+            assert faults == ["read"]
+            assert failed == (EventType.SESSION_FAILED, TaskStatus.FAILED)
+            assert [event.type for event in (await stored(parent_id))[earlier:]] == [
+                EventType.INTERACTION_RESUMED,
+                EventType.SESSION_RESUMED,
+                EventType.TASK_STARTED,
+                EventType.TASK_FAILED,
+                EventType.INTERACTION_PAUSED,
+                EventType.TURN_COMPLETED,
+                EventType.SESSION_FAILED,
+            ]
+            # The next dispatch waits for the child again, before it starts its task.
+            assert await dispatch("go on") == (EventType.SESSION_INTERRUPTED, TaskStatus.PENDING)
+            [asked] = [
+                event
+                for event in await stored(child.id)
+                if event.type is EventType.TOOL_CALL_APPROVAL_REQUESTED
+            ]
+            await _collect(app.resolve_tool_approval(_approve(child.id, asked)))
+            async with asyncio.timeout(20):
+                while (await sessions.load(parent_id)).status is not SessionStatus.COMPLETED:
+                    await asyncio.sleep(0.01)
+            assert len(tool.calls) == 1
+            texts = [
+                part.text
+                for message in provider.requests[-1].messages
+                for part in message.content
+                if isinstance(part, TextPart)
+            ]
+            assert texts == ["delegate", "wait for the child", "go on"]
+        finally:
+            await app.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("where", "timing"),
+    [
+        (None, "cancels"),
+        *(
+            (where, timing)
+            for where in ("after_task_failed", "before_transition")
+            for timing in ("cancels", "commits")
+        ),
+    ],
+)
+def test_a_late_failure_on_the_way_to_an_external_wait_is_claimed(
+    where, timing, monkeypatch
+) -> None:
+    async def scenario() -> None:
+        async with hosted_app("memory", None, None) as (app, hosting, scope, provider):
+            session_id = _session_id("job-1")
+            _, registration = await _reserve(hosting, scope)
+            await hosting.register(registration, context=WORKER)
+            await app.task_store.create_task(TaskCreate(task_id="job-1", type="job"))
+            faults: list[str] = []
+
+            def refuse(*args, **options) -> None:
+                faults.append("setup")
+                raise RuntimeError("The run broke before its task started.")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(_session_control, "ACTIVE_INTERRUPTED_EVENT_WAIT_ATTEMPTS", 100)
+                patch.setattr(_session_engine, "_require_native_structured_output_support", refuse)
+                stop = _Stop(patch, app, session_id, timing)
+                if where is not None:
+                    _land_at(patch, stop, where)
+                await asyncio.wait_for(_drain(app, _job(hosting, registration)), 40)
+                stop.run_ended.set()
+                stopped = await asyncio.gather(*stop.landed, return_exceptions=True)
+            assert faults == ["setup"] and provider.requests == []
+            # The claim was durable before the stop, which is refused.
+            refused = "Another invocation terminal outcome already owns this run."
+            assert [(type(end), str(end)) for end in stopped] == (
+                [] if where is None else [(RuntimeError, refused)]
+            )
+            records = await app.session_store.query_events(EventQuery(session_id=session_id))
+            assert [record.event.type for record in records] == [
+                EventType.INTERACTION_STARTED,
+                EventType.SESSION_STARTED,
+                EventType.TASK_STARTED,
+                EventType.TASK_FAILED,
+                EventType.TURN_COMPLETED,
+                EventType.INTERACTION_FAILED,
+                EventType.SESSION_FAILED,
+            ]
+            assert (await app.session_store.load(session_id)).status is SessionStatus.FAILED
+            assert (await app.task_store.load_task("job-1")).status is TaskStatus.FAILED
+            checkpoint = await app.session_store.load_checkpoint(session_id)
+            settled = settled_invocation_terminal_decision_from_checkpoint(checkpoint)
+            assert settled is not None and settled.outcome.value == "failed"
+
+    asyncio.run(scenario())
 
 
 def _publication_fails(patch, app, stop) -> None:

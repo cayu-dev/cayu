@@ -195,6 +195,15 @@ from cayu.vaults.redaction import SecretRedactor
 
 _ResultT = TypeVar("_ResultT")
 
+# Work that something can still take up in a failed session while its interaction is
+# open. A later dispatch recovers a tool round, or waits for a foreground child again.
+# Incomplete-session recovery interrupts the session for an approval that the round's
+# recovery wrote, and a stop or a close then retires it. Nothing moves a failed session
+# on from an external-event wait, a question or a sleep, so their failure is claimed.
+_OPEN_AFTER_A_LATE_FAILURE = frozenset(
+    {"tool_recovery", "waiting_on_child_action", "tool_approval"}
+)
+
 
 @dataclass(slots=True)
 class SessionOutcomeState:
@@ -1246,15 +1255,12 @@ class SessionOutcomePublication:
                 lambda: self.session_store.load_checkpoint(state.session.id)
             )
             if starts_task_late:
-                # A claimed failure closes the interaction. One that a tool round or a
-                # wait still needs is paused by the transition below instead, so that
-                # the round and the input deferred behind it stay recoverable.
-                claims_failure = (
-                    _pending_interaction_action_kind(
-                        failure_checkpoint, run_epoch=state.session.run_epoch
-                    )
-                    is None
+                # A claimed failure closes the interaction. One that something can still
+                # take up is paused by the transition below instead.
+                pending_kind = _pending_interaction_action_kind(
+                    failure_checkpoint, run_epoch=state.session.run_epoch
                 )
+                claims_failure = pending_kind not in _OPEN_AFTER_A_LATE_FAILURE
         if claims_failure:
             if (
                 runtime_failure_identity is None
