@@ -913,6 +913,12 @@ class BudgetReservationLeaseLostBeforeModelDispatch(BudgetReservationLeaseLost):
 class ModelCompletionBudgetSettlementPending(RuntimeError):
     """Raised while a model stage still owns reservations without durable settlement."""
 
+    def __init__(self, message: str, *, reason: str = "unsettled") -> None:
+        super().__init__(message)
+        self.reason = reason
+        # Whether ``recovered_call_settlement`` has logged it.
+        self.reported = False
+
 
 _SESSION_STORE_FAILURES: ContextVar[list[Exception] | None] = ContextVar(
     "session_store_failures", default=None
@@ -931,6 +937,26 @@ async def _session_store_call(call: Awaitable[_OperationResultT]) -> _OperationR
         raise
 
 
+# A sweep meets a call that the ledger can never settle on every pass.
+_REPORTED_UNSETTLED_CALLS: set[tuple[str, str, str]] = set()
+
+
+def _report_unsettled_call(session_id: str, cause: str, reason: str) -> None:
+    """Warn once in this process about each session and cause; repeat it for debugging only."""
+
+    call = (session_id, cause, reason)
+    repeated = call in _REPORTED_UNSETTLED_CALLS
+    if not repeated:
+        if len(_REPORTED_UNSETTLED_CALLS) >= 10_000:
+            _REPORTED_UNSETTLED_CALLS.clear()
+        _REPORTED_UNSETTLED_CALLS.add(call)
+    logger.log(
+        logging.DEBUG if repeated else logging.WARNING,
+        "Budget of an unanswered model call is unsettled session=%s cause=%s reason=%s",
+        *call,
+    )
+
+
 @contextlib.contextmanager
 def recovered_call_settlement(session_id: str) -> Iterator[None]:
     """Report a budget ledger that cannot settle a lost worker's model call as one error.
@@ -944,24 +970,23 @@ def recovered_call_settlement(session_id: str) -> Iterator[None]:
     try:
         yield
     except Exception as exc:
-        chain: list[BaseException] = []
-        cause: BaseException | None = exc
-        while cause is not None and cause not in chain:
-            chain.append(cause)
-            cause = cause.__cause__ or cause.__context__
-        if any(failure in chain for failure in failures):
+        if any(failure is exc for failure in failures):
             raise
-        logger.warning(
-            "Budget of an unanswered model call is unsettled session=%s cause=%s",
-            session_id,
-            type(exc).__name__,
-        )
         if isinstance(exc, ModelCompletionBudgetSettlementPending):
+            reason = exc.reason
+        else:
+            reason = "reservation_missing" if isinstance(exc, KeyError) else "ledger_error"
+        _report_unsettled_call(session_id, type(exc).__name__, reason)
+        if isinstance(exc, ModelCompletionBudgetSettlementPending):
+            exc.reported = True
             raise
-        raise ModelCompletionBudgetSettlementPending(
+        unsettled = ModelCompletionBudgetSettlementPending(
             "The budget of the model call that a lost worker left open could not be "
-            f"settled: {type(exc).__name__}."
-        ) from exc
+            f"settled: {type(exc).__name__}.",
+            reason=reason,
+        )
+        unsettled.reported = True
+        raise unsettled from exc
     finally:
         _SESSION_STORE_FAILURES.reset(token)
 
@@ -2191,7 +2216,8 @@ class RunLimitController:
     ) -> list[Event]:
         """Settle every reservation owned by the borrowed-stage companion record.
 
-        With ``inspect_only``, only check that the ledger still holds each of them.
+        With ``inspect_only``, only check that the ledger still holds each of them, and
+        every charge that the session records for what settling them would publish.
         """
 
         if type(session) is not Session or type(stage) is not ModelCompletionStage:
@@ -2253,6 +2279,9 @@ class RunLimitController:
                 )
             records.append(record)
         if inspect_only:
+            for record in records:
+                await self._require_recorded_charge_held(session, record.reservation_id)
+            await self._require_pending_charges_held(session)
             return []
         provider_dispatch_possible = any(record.dispatch_id is not None for record in records)
 
@@ -4268,6 +4297,59 @@ class RunLimitController:
                     "Model-completion budget settlement conflicts with its reservation."
                 )
 
+    async def _recorded_charge(self, session: Session, reservation_id: str) -> Event | None:
+        """The settlement of a reservation that the session's own events record."""
+
+        event_id = budget_settlement_event_id(budget_settlement_id(reservation_id))
+        rows = await _session_store_call(
+            self._session_store.query_events(
+                EventQuery(session_id=session.id, event_id=event_id, limit=1)
+            )
+        )
+        return rows[0].event if rows else None
+
+    async def _require_recorded_charge_held(self, session: Session, reservation_id: str) -> None:
+        """Refuse a reservation whose recorded charge its ledger does not hold.
+
+        A ledger restored from a backup may have forgotten the charge, or charged again
+        since. Neither charge can be published over the one that the session records.
+        """
+
+        recorded = await self._recorded_charge(session, reservation_id)
+        if recorded is None:
+            return
+        held = await self._budget_ledger.load_settlement(budget_settlement_id(reservation_id))
+        if held is None or held.event.payload.get("settled_at_unix_us") != recorded.payload.get(
+            "settled_at_unix_us"
+        ):
+            raise ModelCompletionBudgetSettlementPending(
+                "The budget ledger does not hold the model-completion charge that "
+                f"the session records: {reservation_id}",
+                reason="recorded_charge_not_held",
+            )
+
+    async def _require_pending_charges_held(self, session: Session) -> None:
+        """Make the same check for every settlement that the session has yet to publish."""
+
+        after: BudgetSettlementCursor | None = None
+        while True:
+            page = _validate_ledger_settlement_page(
+                await self._budget_ledger.list_pending_settlements(
+                    session_id=session.id, after=after, limit=100
+                ),
+                session_id=session.id,
+                after=after,
+                limit=100,
+            )
+            for settlement in page:
+                await self._require_recorded_charge_held(session, settlement.reservation_id)
+                after = BudgetSettlementCursor(
+                    settled_at=settlement.reconciliation.settled_at,
+                    settlement_id=settlement.settlement_id,
+                )
+            if not page:
+                return
+
     async def without_published_charges(
         self,
         *,
@@ -4285,38 +4367,19 @@ class RunLimitController:
 
         kept: list[BudgetReservationRecoveryContext] = []
         for context in recovery_contexts:
-            settlement_id = budget_settlement_id(context.reservation_id)
-            published = await _session_store_call(
-                self._session_store.query_events(
-                    EventQuery(
-                        session_id=session.id,
-                        event_id=budget_settlement_event_id(settlement_id),
-                        limit=1,
-                    )
-                )
-            )
-            recorded = published[0].event if published else None
             if await self._budget_ledger.load_reservation(context.reservation_id) is not None:
-                if recorded is not None:
-                    held = await self._budget_ledger.load_settlement(settlement_id)
-                    if held is None or held.event.payload.get(
-                        "settled_at_unix_us"
-                    ) != recorded.payload.get("settled_at_unix_us"):
-                        raise ModelCompletionBudgetSettlementPending(
-                            "The budget ledger does not hold the model-completion charge that "
-                            f"the session records: {context.reservation_id}"
-                        )
+                await self._require_recorded_charge_held(session, context.reservation_id)
                 kept.append(context)
                 continue
-            if (
-                recorded is None
-                or recorded.type is not EventType.BUDGET_RECONCILED
-                or recorded.payload.get("settlement_kind") != "conservative"
-                or recorded.payload.get("actual_amount") != recorded.payload.get("reserved_amount")
-            ):
+            recorded = await self._recorded_charge(session, context.reservation_id)
+            charge = {} if recorded is None else recorded.payload
+            if charge.get("settlement_kind") != "conservative" or Decimal(
+                charge["actual_amount"]
+            ) != Decimal(charge["reserved_amount"]):
                 raise ModelCompletionBudgetSettlementPending(
                     "Model-completion budget reservation is missing from the ledger, and the "
-                    f"session records no full charge for it: {context.reservation_id}"
+                    f"session records no full charge for it: {context.reservation_id}",
+                    reason="reservation_missing",
                 )
         kept_ids = {context.reservation_id for context in kept}
         return tuple(item for item in reservation_ids if item in kept_ids), tuple(kept)

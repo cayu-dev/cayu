@@ -26,6 +26,7 @@ from cayu.events import (
 from cayu.runtime._abandoned_session_recovery import _abandoned_execution
 from cayu.runtime._event_projection import PUBLIC_EVENT_ID_PREFIX
 from cayu.runtime._interruption_coordinator import _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY
+from cayu.runtime._run_limits import ModelCompletionBudgetSettlementPending
 from cayu.runtime._tool_effect_state import ToolEffectStateOwner
 from cayu.sessions._abandonment_checkpoint import ABANDONED_SESSION_CHECKPOINT_KEY
 from cayu.sessions._completion_finalization import (
@@ -1719,8 +1720,12 @@ class SessionAbandonment:
             # A refusal (the session moved on, or holds work this path leaves to its
             # own recovery) is expected; anything else is worth a warning.
             refused = isinstance(exc, SessionStatusConflict)
+            # The settlement has already warned, once, about a call its ledger cannot settle.
+            known = refused or (
+                isinstance(exc, ModelCompletionBudgetSettlementPending) and exc.reported
+            )
             logger.log(
-                logging.INFO if refused else logging.WARNING,
+                logging.INFO if known else logging.WARNING,
                 "Orphaned-session reconciliation %s session %s: error_type=%s",
                 "left" if refused else "failed for",
                 session.id,

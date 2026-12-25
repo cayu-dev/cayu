@@ -2283,9 +2283,24 @@ These cases differ:
 - While the budget ledger is unavailable, or what it holds for the call does not match the
   call or the charge that the session records, `recover_incomplete_session` and a resume
   raise `ModelCompletionBudgetSettlementPending`, and `reconcile_orphaned_sessions` and
-  `recover_abandoned_sessions` report the session as `failed`. Each of these attempts has
-  taken over the run, so it advances the run epoch. The first attempt after the ledger
-  answers correctly again finishes the session. A log line names the type of the cause.
+  `recover_abandoned_sessions` report the session as `failed`. Recovery reads the ledger
+  before it takes over the run, so a repeated attempt adds no event and does not advance
+  the run epoch. The session store's clock decides whether an attempt may take over the
+  run; one that may not is skipped, whatever the ledger answers. If the ledger can be read
+  but cannot record the charge, or fails after that first read, the attempt finds out
+  after the takeover: it advances the epoch and adds no session event, except that executing a
+  recovery plan records its own `recovery.plan.item.executed`. The first attempt after the
+  ledger can settle the call finishes the session.
+- Each process logs that failure as a warning once for each session and cause, and repeats
+  it at debug level. The line names the type of the cause and a reason:
+  `reservation_missing`, `recorded_charge_not_held`, `ledger_error` or `unsettled`. All
+  applications in the process share this memory. A recovered session stays in it, and it
+  is cleared at 10,000 entries, after which each failure is logged as a warning again. The
+  startup interruption sweep also warns about each blocked session every time it runs.
+- A ledger restored from a backup can hold a reservation as uncharged, or charged again,
+  although the session's events record its charge. Recovery then charges nothing for the
+  session. This covers the call's reservations, those of a context compaction that ran
+  inside the call and, with such a compaction, every charge the session has yet to publish.
 - A ledger that keeps its reservations only in process memory loses them in a restart. If the
   session's events record that the call's own reservation was charged in full, recovery
   publishes the stop without charging it again. Otherwise the session stays `interrupting`
@@ -2295,7 +2310,11 @@ These cases differ:
 - When planning finds that the ledger cannot settle this call, the plan reports
   `model_effect_outcome_unknown` and does not offer `automatic_repair`, and the startup
   interruption sweep reports the session as blocked. This applies only to such a stopped
-  call. A session-store failure during these checks still propagates.
+  call. A session-store failure during these checks still propagates. So does
+  `SessionRunFenced`, when another process takes over the run while the startup sweep is
+  settling this call or any other work. If the ledger refuses the charge because that
+  process made it first, the sweep reports as blocked a session that the other process may
+  already have finished.
 - If recovery is lost after it publishes the stop and before it runs the
   after-interruption hooks, those hooks do not run later, as when the worker itself is
   lost there.

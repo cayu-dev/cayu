@@ -1685,7 +1685,10 @@ class IncompleteSessionRecovery:
                 nonportable_message="Recovery failed with a non-portable diagnostic.",
                 redactor=self._secret_redactor,
             )
-            logger.warning(
+            # The settlement has already warned, once, about a call its ledger cannot settle.
+            known = isinstance(exc, ModelCompletionBudgetSettlementPending) and exc.reported
+            logger.log(
+                logging.INFO if known else logging.WARNING,
                 "Recovery failed for session %s (agent %s): error_type=%s error=%s",
                 session.id,
                 session.agent_name,
@@ -1986,13 +1989,37 @@ class IncompleteSessionRecovery:
         if stage is None:
             return False
         try:
-            with recovered_call_settlement(session.id):
-                await self._model_completion_recovery.settle_abandoned_dispatch_budget(
-                    session, stage, accept_published_charges=True, inspect_only=True
-                )
+            await self._require_settleable(session, stage)
         except ModelCompletionBudgetSettlementPending:
             return False
         return True
+
+    async def _require_settleable(self, session: Session, stage: ModelCompletionStage) -> None:
+        """Refuse, before anything is written, a call whose budget the ledger cannot settle."""
+
+        with recovered_call_settlement(session.id):
+            await self._model_completion_recovery.settle_abandoned_dispatch_budget(
+                session, stage, accept_published_charges=True, inspect_only=True
+            )
+
+    async def _unsettleable_decided_stop(
+        self, session: Session, checkpoint: dict[str, Any] | None
+    ) -> ModelCompletionBudgetSettlementPending | None:
+        """Why a decided stop cannot be published now, found out before taking over its run.
+
+        A sweep repeats this for as long as the ledger cannot settle the call, so the
+        attempt must leave no epoch and no event behind. It is returned, not raised: only
+        the session store's clock says whether this attempt may take over the run at all.
+        """
+
+        stage = await self.decided_stop_model_call(session, checkpoint)
+        if stage is None:
+            return None
+        try:
+            await self._require_settleable(session, stage)
+        except ModelCompletionBudgetSettlementPending as unsettled:
+            return unsettled
+        return None
 
     async def _recover_incomplete_session_owned(
         self,
@@ -3022,6 +3049,8 @@ class IncompleteSessionRecovery:
 
             provider_execution_transfer = transfer_provider_execution
 
+        unsettled: ModelCompletionBudgetSettlementPending | None = None
+
         def transfer_recovery_checkpoint(
             current_session: Session, current: dict[str, Any] | None
         ) -> dict[str, Any] | None:
@@ -3041,10 +3070,19 @@ class IncompleteSessionRecovery:
                 current = post_action_transfer(current_session, current)
             if provider_execution_transfer is not None:
                 current = provider_execution_transfer(current_session, current)
+            if unsettled is not None:
+                # The store would grant the claim. Its transaction ends here instead.
+                raise unsettled
             return current
 
         try:
             await admit_before_mutation()
+            if (
+                execution_to_wait is None
+                and not interrupt_for_manual_tool_recovery
+                and preserve_interaction_id is None
+            ):
+                unsettled = await self._unsettleable_decided_stop(session, checkpoint)
             claim = await self._recovery_ownership.claim(
                 session=session,
                 inactive_for_seconds=inactive_for_seconds,
@@ -3055,6 +3093,7 @@ class IncompleteSessionRecovery:
                     if post_action_transfer is not None
                     or provider_execution_transfer is not None
                     or external_recovery_record is not None
+                    or unsettled is not None
                     else None
                 ),
             )
@@ -4941,6 +4980,9 @@ class IncompleteSessionRecovery:
                     message="Recovered the committed terminal decision without redispatch.",
                 )
 
+        if decided_stop_call is not None:
+            # Before the next event, which a sweep would add on every failed attempt.
+            events.extend(await self._charge_decided_stop_call(session, decided_stop_call))
         if inactive_for_seconds is not None:
             events.append(
                 await self._event_writer.emit(
@@ -4977,7 +5019,6 @@ class IncompleteSessionRecovery:
             session.id
         )
         if decided_stop_call is not None:
-            events.extend(await self._charge_decided_stop_call(session, decided_stop_call))
             model_boundary = ModelCompletionBoundaryReconciliation(state="none", session=session)
         elif provider_operation_addressed and active_model_stage is not None:
             # Cancellation already resolved the exact in-flight operation. A
@@ -7762,8 +7803,10 @@ class IncompleteSessionRecovery:
 
         The lost worker usually charged it before it died. Repeating that changes
         nothing, and only a charge published now is returned. A ledger that cannot settle
-        the call leaves the session as it is, and one typed error says so.
+        the call leaves the session as it is, and one typed error says so. All of the call's
+        reservations are checked before the first is charged.
         """
+        await self._require_settleable(session, stage)
         charged = await self._session_store.query_events(
             EventQuery(
                 session_id=session.id,

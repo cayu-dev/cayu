@@ -54,6 +54,7 @@ from cayu.budgets.base import (
     BudgetPolicy,
     BudgetReservation,
     InMemoryBudgetLedger,
+    budget_settlement_id,
 )
 from cayu.budgets.pricing import ModelPrice, PriceBook
 from cayu.build_provenance import (
@@ -63,6 +64,8 @@ from cayu.build_provenance import (
 from cayu.context.base import CheckpointCompactionContextPolicy, ModelCompactor
 from cayu.environments import EnvironmentSpec
 from cayu.providers import ModelContextOverflowError, ModelRequest, ModelStreamEvent
+from cayu.runtime import _run_limits
+from cayu.runtime._external_execution_to_wait import _ExternalExecutionToWait
 from cayu.runtime._model_completion_contracts import ModelCompletionManualRecoveryRequired
 from cayu.runtime._run_limits import (
     UNKNOWN_POST_DISPATCH_BUDGET_REASON,
@@ -85,6 +88,7 @@ from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.messaging import EnqueueSessionMessageRequest, SessionMessageDeliveryMode
 from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
+    IncompleteSessionRecoveryRequest,
     RecoveryBlockerCode,
     RecoveryExecutionRequest,
     RecoveryItemExecutionStatus,
@@ -356,7 +360,8 @@ async def _stop_during_call(
     it does not die: it cannot charge the call, which publishing the stop requires.
     Without ``turn_recorded`` it dies before it records the turn that the stop ended.
     At the ``overflow`` point the model refused the call as too large and a compaction runs
-    inside it, on a reservation of its own. At the ``queued`` point the call answers a message queued during the turn's first call.
+    inside it, on a reservation of its own. At the ``queued`` point the call answers a
+    message queued during the turn's first call.
     ``continues`` an earlier turn that ended without its record.
     An ``unclean`` call's stream fails to close, which the stop then records.
     """
@@ -1057,8 +1062,11 @@ def test_a_stop_recovered_during_a_ledger_outage_is_finished_once_it_ends(
             with pytest.raises(ModelCompletionBudgetSettlementPending) as refused:
                 await _recover(app, session_id)
             assert isinstance(refused.value.__cause__, OSError)
-        # Each failed attempt had already taken over the run.
+        # Reading the ledger did not show that it cannot charge, so each attempt took over
+        # the run. Only the epoch says so: a sweep that fails every minute adds no event.
         assert await _epoch(world, session_id) == 3
+        kinds = [event.type for event in await world.sessions.load_events(session_id)]
+        assert EventType.SESSION_RUN_FENCED not in kinds
         assert (await _state(world, [hook], session_id, stage))["hooks"] == []
         [result] = await _finish(app, session_id, "orphans")
         assert result.status is SessionStatus.INTERRUPTED
@@ -1235,14 +1243,14 @@ def test_a_ledger_that_cannot_settle_the_call_gives_one_typed_error(
                 assert swept.actions == (IncompleteSessionRecoveryAction.FAILED,)
                 assert "ModelCompletionBudgetSettlementPending" in swept.message
             await lost.aclose()
-        cause = {
-            "lost": "ModelCompletionBudgetSettlementPending",
-            "down": "OSError",
-            "cannot charge": "OSError",
-        }.get(trouble, "RuntimeError")
-        logged = [line for line in caplog.messages if "is unsettled" in line]
-        assert logged
-        assert all(line.endswith(f"session={session_id} cause={cause}") for line in logged)
+        cause, reason = {
+            "lost": ("ModelCompletionBudgetSettlementPending", "reservation_missing"),
+            "down": ("OSError", "ledger_error"),
+            "cannot charge": ("OSError", "ledger_error"),
+        }.get(trouble, ("RuntimeError", "ledger_error"))
+        # Six attempts met the same call: one warning.
+        [logged] = [line for line in caplog.messages if "is unsettled" in line]
+        assert logged.endswith(f"session={session_id} cause={cause} reason={reason}")
         assert (await world.sessions.load(session_id)).status is SessionStatus.INTERRUPTING
         app, hook, _ = _app(world)
         await _finish(app, session_id, "recover")
@@ -1254,30 +1262,35 @@ def test_a_ledger_that_cannot_settle_the_call_gives_one_typed_error(
 
 
 @pytest.mark.parametrize(
-    ("charged", "point", "onwards"),
-    [
-        (True, "turn", False),
-        (False, "turn", False),
-        (False, "turn", True),
-        (False, "overflow", False),
-    ],
+    # A compaction inside the call takes every step that a call without one takes, so its
+    # start fails only once at each read that it repeats.
+    ("point", "onwards"),
+    [("turn", True), ("overflow", False)],
 )
-def test_startup_survives_a_ledger_that_fails_at_any_call(
-    charged, point, onwards, tmp_path
-) -> None:
+def test_startup_survives_a_ledger_that_fails_at_any_call(point, onwards, tmp_path) -> None:
     async def scenario() -> None:
+        stopped = _World("sqlite", tmp_path / "stopped")
+        session_id, _ = await _lose_worker(stopped, ledger_down=True, point=point)
+        events = await stopped.sessions.load_events(session_id)
         failed = []
-        for fails_at in range(1, 60):
-            world = _World("memory", tmp_path / "world")
-            session_id, _ = await _lose_worker(world, ledger_down=not charged, point=point)
+        runs = [0]  # The first start fails at no call and finds the calls to fail at.
+        for fails_at in runs:
+            world = stopped.copy(f"fails-at-{fails_at}")
             app, hook, _ = _app(world, point=point)
-            calls = []
+            calls, steps = [], {}
 
-            def counted(name, real, calls=calls, fails_at=fails_at):
+            def counted(name, real, world=world, calls=calls, steps=steps, fails_at=fails_at):
                 async def call(*args, **kwargs):
                     calls.append(name)
-                    if len(calls) == fails_at or (onwards and len(calls) > fails_at):
+                    if fails_at and (len(calls) == fails_at or (onwards and len(calls) > fails_at)):
                         raise OSError("the ledger is unavailable")
+                    if not fails_at:
+                        recorded = len(await world.sessions.load_events(session_id))
+                        writes = [each for each in calls if not each.startswith(("load", "list"))]
+                        state = await _epoch(world, session_id), recorded, len(writes)
+                        # With everything unchanged, the same read fails the same way.
+                        step = len(calls) if onwards else (name, repr((args, kwargs)), state)
+                        steps.setdefault(step, len(calls))
                     return await real(*args, **kwargs)
 
                 return call
@@ -1286,21 +1299,28 @@ def test_startup_survives_a_ledger_that_fails_at_any_call(
                 for name in _methods(world.ledger):
                     patch.setattr(world.ledger, name, counted(name, getattr(world.ledger, name)))
                 blocked = (await _start_up(app, "sweep")).blocked_session_count
-            assert blocked == (len(calls) >= fails_at)
+            assert blocked == bool(fails_at)
+            runs.extend(steps.values())
             if blocked:
                 failed.append(calls[fails_at - 1])
-                world.hours += 1
-                await _finish(app, session_id, "recover")
-            assert await app.drain_background_interruptions(timeout_s=10)
-            await _assert_stopped_after_charges(
-                world, hook, session_id, 2 if point == "overflow" else 1
-            )
+            if blocked and await _epoch(world, session_id) == 1:
+                # It failed while it only read, so the session is as it was.
+                assert await world.sessions.load_events(session_id) == events
+                assert hook.stopped == []
+            else:
+                if blocked:
+                    world.hours += 1
+                    await _finish(app, session_id, "recover")
+                assert await app.drain_background_interruptions(timeout_s=10)
+                await _assert_stopped_after_charges(
+                    world, hook, session_id, 2 if point == "overflow" else 1
+                )
             await app.aclose()
-            if not blocked:
-                break
+            await world.close()
         # The sweep plans, charges the call and publishes the stop; each reads the ledger.
         assert len(failed) > 6
         assert ("list_pending_settlements" in failed) == (point == "overflow")
+        await stopped.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 300))
 
@@ -1313,13 +1333,13 @@ async def _assert_stopped_after_charges(world: _World, hook, session_id: str, ch
     assert kinds.count(EventType.BUDGET_RECONCILED) == charges
 
 
-async def _assert_blocked(app, session_id: str) -> None:
+async def _assert_blocked(app, session_id: str, *other: RecoveryBlockerCode) -> None:
     """Startup leaves the session alone, a plan offers no repair, a direct call says why."""
 
     status = await _start_up(app, "sweep")
     assert status.completed
     assert [item.blocker_codes for item in status.blocked_sessions] == [
-        (RecoveryBlockerCode.MODEL_EFFECT_OUTCOME_UNKNOWN,)
+        (*other, RecoveryBlockerCode.MODEL_EFFECT_OUTCOME_UNKNOWN)
     ]
     [item] = (await _plan(app, session_id)).items
     assert RecoveryPlanAction.AUTOMATIC_REPAIR not in item.allowed_actions
@@ -1330,7 +1350,7 @@ async def _assert_blocked(app, session_id: str) -> None:
 @pytest.mark.parametrize("trouble", ["lost", "down"])
 @pytest.mark.parametrize("charged", [True, False])
 def test_a_stop_during_a_compaction_inside_the_call_waits_for_its_ledger(
-    charged, trouble, tmp_path
+    charged, trouble, tmp_path, caplog
 ) -> None:
     async def scenario() -> None:
         world = _World("sqlite", tmp_path / "world")
@@ -1342,6 +1362,12 @@ def test_a_stop_during_a_compaction_inside_the_call_waits_for_its_ledger(
             # Even a recorded charge does not free the compaction's lost reservation.
             await _assert_blocked(app, session_id)
             await app.aclose()
+        [logged] = [line for line in caplog.messages if "is unsettled" in line]
+        assert logged.endswith(
+            "cause=KeyError reason=reservation_missing"
+            if trouble == "lost"
+            else "cause=OSError reason=ledger_error"
+        )
         assert hook.stopped == []
         world.hours += 1
         app, hook, _ = _app(world, point="overflow")
@@ -1353,7 +1379,9 @@ def test_a_stop_during_a_compaction_inside_the_call_waits_for_its_ledger(
     asyncio.run(asyncio.wait_for(scenario(), 60))
 
 
-@pytest.mark.parametrize("held", ["another reason", "a backup from before the charge"])
+@pytest.mark.parametrize(
+    "held", ["another reason", "a backup from before the charge", "a charge made again since"]
+)
 def test_a_ledger_that_holds_another_charge_is_never_charged_again(held, tmp_path) -> None:
     async def scenario() -> None:
         world = _World("sqlite", tmp_path / "world")
@@ -1382,6 +1410,14 @@ def test_a_ledger_that_holds_another_charge_is_never_charged_again(held, tmp_pat
             await app.aclose()
             world.hours += 1
             world.ledger, backup.ledger = backup.ledger, world.ledger
+            if held == "a charge made again since":
+                await world.ledger.reconcile(
+                    reservation_id=reservation_id,
+                    actual_amount=Decimal("0.002"),
+                    settlement_kind="conservative",
+                    reason=UNKNOWN_POST_DISPATCH_BUDGET_REASON,
+                    occurred_at=datetime.now(UTC),
+                )
         before = await world.ledger.load_reservation(reservation_id)
         app, hook, _ = _app(world)
         await _assert_blocked(app, session_id)
@@ -1394,6 +1430,376 @@ def test_a_ledger_that_holds_another_charge_is_never_charged_again(held, tmp_pat
     asyncio.run(asyncio.wait_for(scenario(), 60))
 
 
+@pytest.mark.parametrize("charges", [1, 2])
+def test_a_ledger_restored_from_before_a_compaction_is_never_charged_again(
+    charges, tmp_path
+) -> None:
+    async def scenario() -> None:
+        world = _World("sqlite", tmp_path / "world")
+        session_id, stage = await _lose_worker(world, ledger_down=True, point="overflow")
+        backup = world.copy("backup")
+        published = world.ledger.mark_settlement_event_published
+        marked, crashed = [], []
+
+        async def die_after(*args, **kwargs):
+            marked.append(await published(*args, **kwargs))
+            if len(marked) == charges:
+                crashed.append(world.copy("crashed"))
+                raise RuntimeError("the recovery was lost")
+            return marked[-1]
+
+        app, _, _ = _app(world, point="overflow")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(world.ledger, "mark_settlement_event_published", die_after)
+            await _finish(app, session_id, "orphans")
+        await app.aclose()
+        reservations = [item.reservation_id for item in marked] + list(stage.reservation_ids)
+        # The compaction is charged first, then the call that it ran in.
+        assert (marked[0].reservation_id in stage.reservation_ids) is False
+        [restarted] = crashed
+        restarted.ledger, backup.ledger = backup.ledger, restarted.ledger
+
+        async def durable():
+            return (
+                [await restarted.ledger.load_reservation(item) for item in reservations],
+                await restarted.sessions.load_events(session_id),
+            )
+
+        before = await durable()
+        epoch = await _epoch(restarted, session_id)
+        assert {record.status for record in before[0]} == {"active"}
+        assert [event.type for event in before[1]].count(EventType.BUDGET_RECONCILED) == charges
+        for entry in ("sweep", "server", "server", "server that recovers"):
+            app, hook, _ = _app(restarted, point="overflow")
+            status = await _start_up(app, entry)
+            assert (status.status, status.blocked_session_count) == ("completed", 1)
+            assert hook.stopped == []
+            await app.aclose()
+        assert await _epoch(restarted, session_id) == epoch
+        # The lost recovery's claim still looks live by this process's clock, which a plan
+        # reports. By the session store's clock, which decides a takeover, it expired.
+        for _ in range(3):
+            app, hook, _ = _app(restarted, point="overflow")
+            with pytest.raises(ModelCompletionBudgetSettlementPending):
+                await _recover(app, session_id)
+            await _assert_blocked(app, session_id, RecoveryBlockerCode.ACTIVE_RECOVERY_CLAIM)
+            assert await _epoch(restarted, session_id) == epoch
+            await app.aclose()
+        assert await durable() == before
+        for each in (world, restarted, backup):
+            await each.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 60))
+
+
+def test_an_earlier_charge_that_the_ledger_made_again_blocks_only_the_session(tmp_path) -> None:
+    async def scenario() -> None:
+        world = _World("memory", tmp_path / "world")
+        session_id = _new_id()
+        lost, _, _, _ = await _stop_during_call(
+            world, session_id, ledger_down=True, point="overflow", continues=True
+        )
+        await lost.aclose()
+        world.hours += 1
+        charged = [
+            event.payload["reservation_id"]
+            for event in await world.sessions.load_events(session_id)
+            if event.type is EventType.BUDGET_RECONCILED
+        ]
+        # A ledger restored from a backup lost the first charge, then made it again.
+        ledger = world.ledger
+        settlement = await ledger.load_settlement(budget_settlement_id(charged[0]))
+        record = await ledger.load_reservation(charged[0])
+        del ledger._settlements[settlement.settlement_id]
+        ledger._records[record.reservation_id] = record.model_copy(
+            update={"status": "active", "actual_amount": None, "reason": None}
+        )
+        await ledger.reconcile(
+            reservation_id=record.reservation_id,
+            actual_amount=record.actual_amount,
+            settlement_kind="conservative",
+            reason=UNKNOWN_POST_DISPATCH_BUDGET_REASON,
+            occurred_at=datetime.now(UTC),
+        )
+        before = len(await world.sessions.load_events(session_id))
+        app, hook, _ = _app(world, point="overflow")
+        await _assert_blocked(app, session_id)
+        assert len(await world.sessions.load_events(session_id)) == before
+        assert hook.stopped == []
+        await app.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), 60))
+
+
+def _record_charges_as(patch, world: _World, change: dict) -> None:
+    """Let the session's events record its charges with other values."""
+
+    query = world.sessions.query_events
+
+    async def altered(*args, **kwargs):
+        rows = await query(*args, **kwargs)
+        for index, row in enumerate(rows):
+            if row.event.type is EventType.BUDGET_RECONCILED:
+                payload = {**row.event.payload, **change}
+                event = row.event.model_copy(update={"payload": payload})
+                rows[index] = row.model_copy(update={"event": event})
+        return rows
+
+    patch.setattr(world.sessions, "query_events", altered)
+
+
+def test_a_recorded_full_charge_counts_in_any_notation(tmp_path) -> None:
+    async def scenario() -> None:
+        world = _World("memory", tmp_path / "world")
+        session_id, _ = await _lose_worker(world)
+        with _ledger_trouble(world, "lost"), pytest.MonkeyPatch.context() as patch:
+            app, _, _ = _app(world)
+            _record_charges_as(patch, world, {"actual_amount": "2E-3"})
+            [result] = await _finish(app, session_id, "orphans")
+            assert result.status is SessionStatus.INTERRUPTED
+            await app.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), 60))
+
+
+async def _attempt(app, session_id: str, entry: str) -> None:
+    """One attempt to finish a stopped session whose call the ledger cannot settle."""
+
+    if entry == "startup":
+        assert (await _start_up(app, "sweep")).blocked_session_count == 1
+        return
+    if entry in ("orphans", "abandoned"):
+        sweep = {
+            "orphans": app.reconcile_orphaned_sessions,  # as the server calls it
+            "abandoned": functools.partial(app.recover_abandoned_sessions, inactive_for_seconds=0),
+        }[entry]
+        [swept] = await sweep()
+        assert swept.actions == (IncompleteSessionRecoveryAction.FAILED,)
+        return
+    with pytest.raises(ModelCompletionBudgetSettlementPending):
+        await (_resume if entry == "resume" else _recover)(app, session_id)
+
+
+@pytest.mark.parametrize("trouble", ["lost", "down"])
+@pytest.mark.parametrize("entry", ["orphans", "abandoned", "resume", "recover", "startup"])
+def test_attempts_that_cannot_settle_the_call_leave_nothing_behind(
+    entry, trouble, tmp_path, caplog
+) -> None:
+    async def scenario() -> None:
+        world = _World("sqlite", tmp_path / "world")
+        session_id, stage = await _lose_worker(world, ledger_down=True)
+        world.hours += 1
+        checkpoint = await world.sessions.load_checkpoint(session_id)
+        events = await world.sessions.load_events(session_id)
+        with _ledger_trouble(world, trouble):
+            app, hook, _ = _app(world)
+            for _ in range(6):
+                await _attempt(app, session_id, entry)
+            await app.aclose()
+        assert await _epoch(world, session_id) == 1
+        assert await world.sessions.load_events(session_id) == events
+        assert await world.sessions.load_checkpoint(session_id) == checkpoint
+        assert hook.stopped == []
+        warned = [item.getMessage() for item in caplog.records if item.levelname == "WARNING"]
+        blocked = [line for line in warned if line.startswith("Startup recovery blocked session")]
+        # Startup names each blocked session on every start.
+        assert len(blocked) == (6 if entry == "startup" else 0)
+        [settlement] = [line for line in warned if line not in blocked]
+        assert "is unsettled" in settlement
+        # The first sweep after the ledger is back finishes the session.
+        app, hook, _ = _app(world)
+        [result] = await app.reconcile_orphaned_sessions()
+        assert result.status is SessionStatus.INTERRUPTED
+        assert await app.drain_background_interruptions(timeout_s=10)
+        await _assert_stopped_once(world, [hook], session_id, stage)
+        await app.aclose()
+        await world.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 60))
+
+
+def _set_clock(app, hours: int) -> None:
+    """Let the worker's own clock run ahead of or behind the session store's."""
+
+    app._incomplete_recovery._clock = lambda: datetime.now(UTC) + timedelta(hours=hours)
+
+
+@pytest.mark.parametrize("app_hours", [-5, 0, 5])
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+@pytest.mark.store_semantics
+def test_the_store_clock_decides_whether_an_unsettled_call_is_refused(
+    backend, app_hours, tmp_path, request
+) -> None:
+    async def scenario() -> None:
+        world = _World(backend, tmp_path / "world", request)
+        session_id, _ = await _lose_worker(world, ledger_down=True)
+        world.hours += 1
+
+        async def durable():
+            return (
+                await world.sessions.load(session_id),
+                await world.sessions.load_checkpoint(session_id),
+                await world.sessions.load_events(session_id),
+            )
+
+        before = await durable()
+        app, _, _ = _app(world)
+        _set_clock(app, app_hours)
+        with _ledger_trouble(world, "down"):
+            for _ in range(2):
+                with pytest.raises(ModelCompletionBudgetSettlementPending):
+                    await app.recover_incomplete_session(
+                        IncompleteSessionRecoveryRequest(
+                            session_id=session_id,
+                            # The clock of a PostgreSQL store is the database's.
+                            inactive_for_seconds=None if backend == "postgres" else 1800,
+                        )
+                    )
+        assert await durable() == before
+        await app.aclose()
+        await world.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 60))
+
+
+@pytest.mark.parametrize("held", ["a live recovery claim", "recent activity"])
+@pytest.mark.parametrize("app_hours", [-5, 0, 5])
+def test_a_ledger_outage_does_not_hide_why_a_recovery_is_skipped(app_hours, held, tmp_path) -> None:
+    async def scenario() -> None:
+        world = _World("memory", tmp_path / "world")
+        session_id, _ = await _lose_worker(world, ledger_down=True)
+        world.hours += 1
+        app, _, _ = _app(world)
+        _set_clock(app, app_hours)
+        inactive_for_seconds = 7200
+        skipped = []
+
+        async def recover() -> None:
+            result = await app.recover_incomplete_session(
+                IncompleteSessionRecoveryRequest(
+                    session_id=session_id, inactive_for_seconds=inactive_for_seconds
+                )
+            )
+            skipped.append(result.actions)
+
+        if held == "recent activity":
+            with _ledger_trouble(world, "down"):
+                await recover()
+        else:
+            inactive_for_seconds = None
+            charge = RunLimitController.reconcile_manual_model_completion_reservations
+
+            async def meanwhile(self, *args, **kwargs):
+                if not kwargs["inspect_only"] and not skipped:
+                    with _ledger_trouble(world, "down"):
+                        await asyncio.get_running_loop().create_task(
+                            recover(), context=contextvars.Context()
+                        )
+                return await charge(self, *args, **kwargs)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(
+                    RunLimitController,
+                    "reconcile_manual_model_completion_reservations",
+                    meanwhile,
+                )
+                await _recover(app, session_id)
+        assert skipped == [(IncompleteSessionRecoveryAction.SKIPPED_ACTIVE,)]
+        await app.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), 60))
+
+
+@pytest.mark.parametrize(
+    "option", [None, "preserve_interaction_id", "manual tool recovery", "execution_to_wait"]
+)
+def test_only_a_recovery_that_publishes_the_stop_reads_the_ledger_before_its_claim(
+    option, tmp_path
+) -> None:
+    """The others leave the recorded stop, and so its call's budget, to their own paths."""
+
+    class Claiming(Exception):
+        pass
+
+    async def scenario() -> None:
+        world = _World("memory", tmp_path / "world")
+        session_id, stage = await _lose_worker(world, ledger_down=True)
+        world.hours += 1
+        app, _, _ = _app(world)
+        recovery = app._incomplete_recovery
+        read = []
+        load = world.ledger.load_reservation
+
+        async def loaded(reservation_id):
+            read.append(reservation_id)
+            return await load(reservation_id)
+
+        async def claim(**kwargs):
+            raise Claiming
+
+        async def inspected(self, session):
+            return object(), True
+
+        async def owned():
+            pass
+
+        recover, options = recovery.recover_incomplete_session, {}
+        if option == "manual tool recovery":
+            recover = recovery.interrupt_incomplete_session_for_manual_tool_recovery
+        elif option == "preserve_interaction_id":
+            options = {option: "interaction", "before_mutation": owned}
+        elif option == "execution_to_wait":
+            wait = options[option] = object.__new__(_ExternalExecutionToWait)
+            wait.request_loop_policies = ()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(world.ledger, "load_reservation", loaded)
+            patch.setattr(recovery._recovery_ownership, "claim", claim)
+            patch.setattr(_ExternalExecutionToWait, "inspect_recovery", inspected)
+            with pytest.raises(Claiming):
+                await recover(IncompleteSessionRecoveryRequest(session_id=session_id), **options)
+        assert set(read) == (set() if option else set(stage.reservation_ids))
+        await app.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), 60))
+
+
+def test_the_memory_of_logged_calls_is_bounded(monkeypatch, caplog) -> None:
+    reported = {(f"session-{number}", "OSError", "ledger_error") for number in range(9_999)}
+    monkeypatch.setattr(_run_limits, "_REPORTED_UNSETTLED_CALLS", reported)
+    for session_id, remembered in [("one", 10_000), ("one", 10_000), ("two", 1), ("one", 2)]:
+        _run_limits._report_unsettled_call(session_id, "OSError", "ledger_error")
+        assert len(reported) == remembered
+    assert [item.args[0] for item in caplog.records if item.levelname == "WARNING"] == [
+        "one",
+        "two",
+        "one",
+    ]
+
+
+@pytest.mark.parametrize("entry", ["orphans", "abandoned"])
+def test_a_sweep_still_warns_about_an_unsettled_budget_that_nothing_else_logged(
+    entry, tmp_path, caplog
+) -> None:
+    async def scenario() -> None:
+        world = _World("memory", tmp_path / "world")
+        session_id, _ = await _lose_worker(world)
+        world.hours += 1
+        app, _, _ = _app(world)
+
+        async def unsettled(**kwargs):
+            raise ModelCompletionBudgetSettlementPending("Another call is unsettled.")
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(app._incomplete_recovery, "recover_incomplete_session_scoped", unsettled)
+            await _attempt(app, session_id, entry)
+        await app.aclose()
+        assert [item.levelname for item in caplog.records if session_id in item.getMessage()] == [
+            "WARNING"
+        ]
+
+    asyncio.run(asyncio.wait_for(scenario(), 60))
+
+
 @pytest.mark.parametrize(
     "change", [{"actual_amount": "0.0000001"}, {"settlement_kind": "completed"}]
 )
@@ -1401,83 +1807,116 @@ def test_only_a_recorded_full_charge_replaces_a_lost_reservation(change, tmp_pat
     async def scenario() -> None:
         world = _World("memory", tmp_path / "world")
         session_id, _ = await _lose_worker(world)
-        query = world.sessions.query_events
-
-        async def altered(*args, **kwargs):
-            return [
-                record.model_copy(
-                    update={
-                        "event": record.event.model_copy(
-                            update={"payload": {**record.event.payload, **change}}
-                        )
-                    }
-                )
-                if record.event.type is EventType.BUDGET_RECONCILED
-                else record
-                for record in await query(*args, **kwargs)
-            ]
-
         with _ledger_trouble(world, "lost"), pytest.MonkeyPatch.context() as patch:
             app, _, _ = _app(world)
-            patch.setattr(world.sessions, "query_events", altered)
+            _record_charges_as(patch, world, change)
             await _assert_blocked(app, session_id)
             await app.aclose()
 
     asyncio.run(asyncio.wait_for(scenario(), 60))
 
 
-@pytest.mark.parametrize(
-    ("step", "call"),
-    [
-        *[
-            (step, call)
-            for step in (
-                "reconcile_borrowed_automatic_compaction_budget_authority",
-                "without_published_charges",
-            )
-            # The plan, the charge and the publisher of the stop each take both steps.
-            for call in (1, 2, 3)
-        ],
-        ("publish_budget_settlement", 1),
-    ],
-)
+@pytest.mark.parametrize("charged", [False, True])
 def test_a_session_store_failure_while_settling_the_call_still_fails_startup(
-    step, call, tmp_path
+    charged, tmp_path
 ) -> None:
+    """Fail each call to the session store that settling the call makes, one at a time."""
+
+    async def scenario() -> None:
+        stopped = _World("sqlite", tmp_path / "stopped")
+        session_id, _ = await _lose_worker(stopped, ledger_down=not charged, point="overflow")
+        events = await stopped.sessions.load_events(session_id)
+        failed = set()
+        inside = contextvars.ContextVar("inside", default=False)
+        for fails_at in range(1, 200):
+            world = stopped.copy(f"fails-at-{fails_at}")
+            app, hook, _ = _app(world, point="overflow")
+            calls = []
+
+            def counted(name, real, world=world, calls=calls, fails_at=fails_at):
+                @functools.wraps(real)
+                async def call(self, *args, **kwargs):
+                    if (
+                        self is not world.sessions
+                        or inside.get()
+                        or _run_limits._SESSION_STORE_FAILURES.get() is None
+                    ):
+                        return await real(self, *args, **kwargs)
+                    calls.append(name)
+                    if len(calls) == fails_at:
+                        raise OSError("the session store is unavailable")
+                    token = inside.set(True)
+                    try:
+                        return await real(self, *args, **kwargs)
+                    finally:
+                        inside.reset(token)
+
+                return call
+
+            raised = None
+            with pytest.MonkeyPatch.context() as patch:
+                for name in _methods(world.sessions):
+                    real = getattr(SQLiteSessionStore, name)
+                    patch.setattr(SQLiteSessionStore, name, counted(name, real))
+                try:
+                    await _start_up(app, "sweep")
+                except OSError as error:
+                    raised = str(error)
+            status = await app.get_startup_recovery_status()
+            assert status.blocked_session_count == 0
+            if len(calls) < fails_at:
+                assert raised is None
+            elif calls[fails_at - 1] == "mark_persisted_event_side_effect_delivered":
+                # The event writer leaves an unacknowledged delivery for a later one.
+                assert (status.status, raised) == ("completed", None)
+            else:
+                failed.add(calls[fails_at - 1])
+                assert (status.status, raised) == ("failed", "the session store is unavailable")
+                world.hours += 1
+            if raised is not None and await _epoch(world, session_id) == 1:
+                assert await world.sessions.load_events(session_id) == events
+                assert hook.stopped == []
+            else:
+                if raised is not None:
+                    await _finish(app, session_id, "recover")
+                assert await app.drain_background_interruptions(timeout_s=10)
+                await _assert_stopped_after_charges(world, hook, session_id, 2)
+            await app.aclose()
+            await world.close()
+            if len(calls) < fails_at:
+                break
+        assert len(calls) < fails_at
+        assert {"load_session_operation", "query_events"} <= failed
+        if not charged:
+            assert {
+                "append_event",
+                "claim_persisted_event_side_effect",
+                "load",
+                "publish_session_operation",
+            } <= failed
+        await stopped.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 300))
+
+
+def test_a_failed_read_of_a_reservation_event_is_a_session_store_failure(tmp_path) -> None:
+    """The one marked store call that no recovery above makes."""
+
     async def scenario() -> None:
         world = _World("memory", tmp_path / "world")
-        session_id, stage = await _lose_worker(world, ledger_down=True)
-        app, hook, _ = _app(world)
-        real = getattr(RunLimitController, step)
-        steps, failing = [], []
+        session_id, stage = await _lose_worker(world)
+        record = await world.ledger.load_reservation(stage.reservation_ids[0])
 
-        async def settle(self, *args, **kwargs):
-            steps.append(True)
-            if len(steps) == call:
-                failing.append(True)
-            return await real(self, *args, **kwargs)
-
-        def once(store_call):
-            async def fails(*args, **kwargs):
-                if failing:
-                    failing.pop()
-                    raise OSError("the session store is unavailable")
-                return await store_call(*args, **kwargs)
-
-            return fails
+        async def unavailable(*args, **kwargs):
+            raise OSError("the session store is unavailable")
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(RunLimitController, step, settle)
-            for name in ("load_session_operation", "query_events", "append_event"):
-                patch.setattr(world.sessions, name, once(getattr(world.sessions, name)))
-            with pytest.raises(OSError, match="the session store is unavailable"):
-                await _start_up(app, "sweep")
-        status = await app.get_startup_recovery_status()
-        assert (status.status, status.blocked_session_count) == ("failed", 0)
-        world.hours += 1
-        await _finish(app, session_id, "recover")
-        await _assert_stopped_once(world, [hook], session_id, stage)
-        await app.aclose()
+            patch.setattr(world.sessions, "query_events", unavailable)
+            with (
+                pytest.raises(OSError, match="the session store is unavailable"),
+                _run_limits.recovered_call_settlement(session_id),
+            ):
+                await _run_limits._reserved_billing_identity(world.sessions, record)
 
     asyncio.run(asyncio.wait_for(scenario(), 60))
 
