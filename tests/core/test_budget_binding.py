@@ -756,6 +756,90 @@ def test_common_root_binding_is_explicitly_opt_in() -> None:
         CayuApp(enable_common_root_budget_binding=True)
 
 
+def test_unaccounted_external_tools_are_an_explicit_choice_beside_the_binding() -> None:
+    with pytest.raises(ValueError, match="only when common-root binding is enabled"):
+        CayuApp(allow_unaccounted_external_tools=True)
+    with pytest.raises(TypeError, match="allow_unaccounted_external_tools must be bool"):
+        CayuApp(allow_unaccounted_external_tools=1)
+
+
+@pytest.mark.parametrize("allowed", [False, True], ids=["default", "allowed"])
+def test_external_tools_run_under_a_binding_only_when_allowed(allowed: bool) -> None:
+    """The choice frees the tool, not the model calls around it."""
+
+    import asyncio
+
+    ran = []
+
+    class Write(Tool):
+        spec = ToolSpec(
+            name="write",
+            input_schema={"type": "object"},
+            effect=ToolEffect.EXTERNAL,
+            max_terminal_payload_bytes=64 * 1024,
+        )
+
+        async def run(self, ctx, args):
+            ran.append(args)
+            return ToolResult(content="written")
+
+    binding = _binding(allowance=2)
+
+    class Receiver:
+        async def resolve_budget_binding(self, *, request):
+            return binding
+
+    provider = ScriptedModelProvider(
+        [
+            [
+                ModelStreamEvent.tool_call(name="write", id=f"call-{step}", arguments={}),
+                ModelStreamEvent.completed(
+                    {
+                        "finish_reason": "tool_calls",
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    }
+                ),
+            ]
+            for step in range(3)
+        ],
+        name="provider",
+    )
+
+    async def scenario():
+        app = CayuApp(
+            budget_binding_receiver=Receiver(),
+            enable_common_root_budget_binding=True,
+            enable_logging=False,
+            **({"allow_unaccounted_external_tools": True} if allowed else {}),
+        )
+        app.register_provider(provider, default=True)
+        app.register_agent(AgentSpec(name="assistant", model="model"), tools=[Write()])
+        async for _event in app.run(
+            RunRequest(
+                agent_name="assistant",
+                session_id="external",
+                messages=[Message.text("user", "go")],
+            )
+        ):
+            pass
+        return await app.session_store.load_events("external")
+
+    events = asyncio.run(scenario())
+    if not allowed:
+        assert ran == []
+        assert any(
+            "allow_unaccounted_external_tools=True" in str(event.payload) for event in events
+        )
+        return
+    assert ran == [{}, {}]
+    reserved = [event for event in events if event.type is EventType.BUDGET_RESERVED]
+    assert len(reserved) == 2
+    assert {event.payload["requested"] for event in reserved} == {"0.000002"}
+    # The third model step finds the allowance spent and never reaches the provider.
+    assert len(provider.requests) == 2
+    assert events[-1].type is not EventType.SESSION_COMPLETED
+
+
 def test_application_defensively_resolves_trusted_binding() -> None:
     class Receiver:
         async def resolve_budget_binding(self, *, request: object) -> BudgetBinding:

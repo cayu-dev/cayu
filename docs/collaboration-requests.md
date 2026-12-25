@@ -437,6 +437,12 @@ common-root budget binding receiver as well. No permissive receiver is installed
 by default. An optional existing `receiving_owner` continues to handle export-backed
 operations; it does not authenticate the prepared branch.
 
+Common-root binding makes the runtime refuse every `ToolEffect.EXTERNAL` tool in
+the application, including `write_file` and `run_command`. An application that
+accepts that such tools' own spending is not counted sets
+`allow_unaccounted_external_tools=True`; see
+[External tools](common-root-budgets.md#external-tools).
+
 Before acquiring material or creating a FRESH child, an explicit driver can call
 `prepare_recipient_creation(creation, context=...)` to obtain a
 `FreshRecipientPreparation`. It freezes the original bounded request, exact native

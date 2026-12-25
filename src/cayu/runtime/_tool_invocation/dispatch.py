@@ -164,7 +164,9 @@ class ToolInvocationDispatch:
             if self._strict_common_budget_admission:
                 raise RuntimeError(
                     "Opaque external tool adapters are not qualified for common-root "
-                    "budget admission and are refused before dispatch."
+                    "budget admission and are refused before dispatch. To run them without "
+                    "counting what they spend downstream, set "
+                    "CayuApp(allow_unaccounted_external_tools=True)."
                 )
             if invocation_context is None or execution_profile is None:
                 raise RuntimeError("External tool dispatch requires frozen invocation authority.")

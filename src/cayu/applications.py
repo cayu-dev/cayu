@@ -123,6 +123,7 @@ from cayu.artifacts.resources import (
     ResourceOwnerUnavailable,
     ResourceTransferReceipt,
 )
+from cayu.budgets._binding_options import require_budget_binding_options
 from cayu.budgets._store_ledgers import resolve_budget_ledger
 from cayu.budgets.base import (
     BudgetLedger,
@@ -1022,6 +1023,7 @@ class CayuApp(
         budget_ledger: BudgetLedger | None = None,
         budget_binding_receiver: BudgetBindingReceiver | None = None,
         enable_common_root_budget_binding: bool = False,
+        allow_unaccounted_external_tools: bool = False,
         event_watcher_store: EventWatcherStore | None = None,
         runtime_hooks: Iterable[RuntimeHook] | None = None,
         loop_policies: Iterable[LoopPolicy] | None = None,
@@ -1120,18 +1122,11 @@ class CayuApp(
             raise TypeError("budget_store must be a BudgetStore.")
         if budget_ledger is not None and not isinstance(budget_ledger, BudgetLedger):
             raise TypeError("budget_ledger must be a BudgetLedger.")
-        if (
-            budget_binding_receiver is not None
-            and not isinstance(budget_binding_receiver, BudgetBindingReceiver)
-            and not callable(getattr(budget_binding_receiver, "register", None))
-        ):
-            raise TypeError("budget_binding_receiver must implement BudgetBindingReceiver.")
-        if type(enable_common_root_budget_binding) is not bool:
-            raise TypeError("enable_common_root_budget_binding must be bool.")
-        if enable_common_root_budget_binding and budget_binding_receiver is None:
-            raise ValueError(
-                "A trusted budget binding receiver is required when common-root binding is enabled."
-            )
+        require_budget_binding_options(
+            receiver=budget_binding_receiver,
+            enabled=enable_common_root_budget_binding,
+            allow_unaccounted_external_tools=allow_unaccounted_external_tools,
+        )
         # Without its own, an app on a task store from ``open_application_stores`` keeps
         # progress and saved steps in the stores built beside it (``cayu._store_task_progress``,
         # ``cayu._store_task_steps``).
@@ -1408,6 +1403,9 @@ class CayuApp(
         self.budget_ledger = resolve_budget_ledger(budget_ledger, self.session_store)
         self.budget_binding_receiver = budget_binding_receiver
         self.enable_common_root_budget_binding = enable_common_root_budget_binding
+        #: Whether EXTERNAL tools run under common-root binding, although what they spend
+        #: downstream is not counted against the root budget.
+        self.allow_unaccounted_external_tools = allow_unaccounted_external_tools
         self._event_watcher_supervisor = EventWatcherSupervisor()
         self.event_watcher_store = resolve_event_watcher_store(
             event_watcher_store, self.session_store
@@ -1652,7 +1650,9 @@ class CayuApp(
             resources=tool_resources,
             secret_redactor=self._secret_redactor,
             tool_timeout_seconds=self._tool_timeout_seconds,
-            strict_common_budget_admission=self.enable_common_root_budget_binding,
+            strict_common_budget_admission=(
+                self.enable_common_root_budget_binding and not self.allow_unaccounted_external_tools
+            ),
             fork_lineage_tool_allowed=self._fork_lineage_tool_allowed,
             knowledge_flags=knowledge_flag_store,
             knowledge_checks=knowledge_check_binding,

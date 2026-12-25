@@ -27,10 +27,7 @@ pinned environment still applies to them. The runtime recognizes them by its own
 provider classes, never by a name or billing identity an application can set.
 
 The binding's root and ancestor causal ceilings must each have reservations.
-All ceilings are admitted atomically. Opaque external tool adapters are
-refused before dispatch while strict common-root admission is enabled because
-their downstream work cannot provide the required qualified accounting
-evidence.
+All ceilings are admitted atomically.
 
 Memory, SQLite, and PostgreSQL budget ledgers support registration and
 allowance consumption. SQLite and PostgreSQL persist both the registration and
@@ -44,3 +41,23 @@ not receive a fresh allowance through replay.
 
 This capability is intended for trusted application/runtime receivers. It does
 not make arbitrary tool or service adapters common-root qualified.
+
+## External tools
+
+By default, every tool with `ToolEffect.EXTERNAL` is refused before dispatch
+while common-root binding is enabled, because its downstream work cannot provide
+the required qualified accounting evidence. The built-in `write_file` and
+`run_command` are such tools. The refusal goes by a tool's declared effect and is
+not a read-only workspace policy: an idempotent tool can still write files.
+
+An application that accepts this gap sets
+`CayuApp(..., allow_unaccounted_external_tools=True)`. External tools then run
+under their ordinary policy, approval, effect and recovery rules, and whatever
+they spend downstream is neither reserved from nor charged to the root budget.
+Model and auxiliary inference dispatches stay bound as before: each still needs
+its allowance unit and its reservation against every ceiling.
+
+The setting covers every agent and tool of the application. It is refused unless
+`enable_common_root_budget_binding=True`. Like that option it is not part of the
+execution profile, so an existing session follows the setting of the application
+that runs it.
