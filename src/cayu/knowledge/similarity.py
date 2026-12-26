@@ -19,6 +19,8 @@ the part's ``scope_labels`` (``("module", "repository")``, say). Callers hand it
 they read through their own access scope, so a score never crosses tenants either.
 
 A score suggests and groups. It never keeps, drops or merges knowledge by itself.
+An application that wants a close note refused as it is written gives its own threshold in
+``cayu.knowledge.note_rules.SimilarNoteRule``, which scores with the lexical part.
 """
 
 from __future__ import annotations

@@ -159,6 +159,7 @@ from cayu.knowledge.maintenance_contracts import (
     copy_knowledge_maintenance_proposal,
     prepare_knowledge_maintenance_decision,
 )
+from cayu.knowledge.note_rules import KnowledgeNoteRules, note_checks
 from cayu.knowledge.publication_contracts import (
     MAX_REVISION_PUBLICATION_RECEIPTS,
     KnowledgePublicationConflict,
@@ -256,6 +257,7 @@ from cayu.storage._knowledge_closure import (
     KnowledgeClosureQuery,
     copy_knowledge_closure_query,
 )
+from cayu.storage._knowledge_note_rules import note_check_sql
 from cayu.storage._knowledge_validity_schema import KNOWLEDGE_CHECK_RENEWALS_REVISION
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage.targets import require_sqlite_store_allowed
@@ -283,6 +285,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
     """SQLite-backed durable knowledge store with FTS5 keyword search."""
 
     resource_knowledge_access_version = 1
+    enforces_note_rules = True
 
     def __init__(
         self,
@@ -776,6 +779,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         operation_id: str,
         expected_revision: int | None = None,
         activation_authority: KnowledgeActivationAuthority | None = None,
+        note_rules: KnowledgeNoteRules | None = None,
     ) -> KnowledgePublicationReceipt:
         scope = self._operation_access_scope(access_scope)
         (
@@ -812,7 +816,9 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                 expected_revision=expected_revision,
                 access_scope=self._presented_access_scope(access_scope),
             )
-        async with self._lock:
+        read_scope = await self._note_rules_scope(access_scope) if note_rules else None
+
+        def publish(_connection: sqlite3.Connection) -> KnowledgePublicationReceipt:
             with sqlite_connection._transaction(self._connection):
                 existing_receipt = self._load_publication_receipt_unlocked(
                     operation_id,
@@ -896,6 +902,10 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                         copied_entry.id
                     ):
                         _require_knowledge_activation_retirement_capacity(copied_entry)
+                if note_rules is not None and read_scope is not None:
+                    self._require_note_rules_unlocked(
+                        note_rules, copied_entry, existing_entry, read_scope
+                    )
                 self._require_chunk_ids_available_unlocked(
                     copied_chunks,
                     access_scope=scope,
@@ -959,6 +969,14 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                         access_entry=copied_entry,
                     )
             return copy_knowledge_publication_receipt(receipt)
+
+        if note_rules:
+            # Reading and scoring the group's texts takes as long as they are.
+            return await sqlite_connection._run_off_thread_with_connection_ownership(
+                self._lock, self._connection, publish
+            )
+        async with self._lock:
+            return publish(self._connection)
 
     @runtime_knowledge_operation("read")
     async def load_entry_publication_receipt(
@@ -3994,6 +4012,29 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             for row in rows[: query.limit]
         ]
         return facets, len(rows) > query.limit
+
+    def _require_note_rules_unlocked(
+        self,
+        rules: KnowledgeNoteRules,
+        note: KnowledgeEntry,
+        previous: KnowledgeEntry | None,
+        scope: KnowledgeAccessScope,
+    ) -> None:
+        """Check ``rules`` inside the write's transaction, which holds SQLite's write lock."""
+
+        for check in note_checks(rules, note, previous, now=datetime.now(UTC)):
+            sql, params = note_check_sql(
+                check,
+                scope,
+                metadata_filter=_knowledge_metadata_filter_sql,
+                access_filter=_knowledge_access_scope_filter_sql,
+                placeholder="?",
+            )
+            rows = self._connection.execute(sql, params)
+            if check.cap is not None:
+                check.require_room(rows.fetchone()[0])
+            else:
+                check.require_none(check.closest(rows))
 
     def _insert_entry_unlocked(self, entry: KnowledgeEntry) -> None:
         # Every new entry is inserted here: a revision 1 must meet the basis requirement.

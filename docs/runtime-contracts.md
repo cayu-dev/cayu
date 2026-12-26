@@ -19926,6 +19926,68 @@ corroboration reread the entry and try again, at most three times. Without `same
 `remember_knowledge` behaves exactly as before; `reason` without `same_as` is an
 invalid argument.
 
+`RememberKnowledgePolicy(refuse_similar=SimilarNoteRule(...), pending_caps=(PendingNoteCap(...),))`
+refuses a new note that repeats an entry, or that finds as many notes waiting for review as
+the application allows (`cayu.knowledge.note_rules`). Both are off unless set, and neither has
+a default number:
+
+```python
+RememberKnowledgePolicy(
+    copy_session_labels=("module", "repository"),
+    refuse_similar=SimilarNoteRule(
+        word_threshold=0.3, scope_labels=("module", "repository")
+    ),
+    pending_caps=(PendingNoteCap(labels=("module", "repository"), most=5),),
+)
+```
+
+- **Similar.** The note is compared with the current revision of every active or pending,
+  unexpired entry in its namespace and visibility that has the same value, or the same
+  absence, for each of `scope_labels` (and one of `kinds`, when set, or the note's own kind
+  with `kinds="same"`). Word overlap is
+  `LexicalKnowledgeSimilarity`'s; the same words in the same order always count. The closest
+  entry is named.
+- **Cap.** Pending, unexpired entries with the same value, or the same absence, for each of
+  the cap's `labels` are counted, whatever their kind or author. A note stored as active takes
+  no place.
+- **Not counted.** Archived (a rejected proposal), deleted and expired entries and earlier
+  revisions. A pending entry written again with the same text is neither compared nor counted
+  again; an archived or deleted one proposed again is a new note.
+- **Access.** Only entries the calling session may read are compared or counted. When a
+  similar entry is outside its scope, the note is written and the answer is the one it
+  would get if that entry didn't exist.
+- **Two calls at once.** The store checks in the transaction that writes, so only one passes.
+  SQLite's write transaction serializes writers. PostgreSQL runs a write with rules in READ
+  COMMITTED, whatever the session's default, and takes an advisory transaction lock
+  per namespace and rule label values: writers of the same group wait for each other, others
+  don't. Rules that name different labels take different locks, so tools that share a group
+  should share its rule. Writes that carry no rules (a person's, the curator's, a tool without
+  them) are neither checked nor made to wait.
+- **Cost.** Nothing when no rule is set. A cap counts through the labels' index. A
+  similarity rule reads and scores the text of every entry it compares with, so its time
+  grows with how many those are and how long: `scope_labels` and `kinds` narrow them, and a
+  rule with neither reads every live entry the session may read in the namespace and
+  visibility, indexed documents included. The texts are streamed, not gathered, and scored
+  in a worker thread. Meanwhile a PostgreSQL writer of the same group waits; on SQLite
+  everything that uses the same store object does, and every writer of the file, which in
+  another process gives up at SQLite's busy timeout; in memory nobody waits, and texts
+  others wrote meanwhile are scored too before the note is stored. If they write as much as
+  was just scored, that last part is scored on the event loop, so the write always ends.
+
+A refusal is a normal result, not an error: `written` is false and `refused` is `similar`
+(with `similar_to`: the entry's id and status, never its text or how close the note came),
+`pending_cap` or `application`. A repeated delivery of a call whose note was stored returns
+that note, also when the first one stores it while the second is being checked. A custom store
+checks `note_rules` in `publish_entry_revision` and sets
+`enforces_note_rules = True`; with a store that doesn't, a tool that has rules stores nothing
+and says so. A subclass of a Cayu store that overrides `publish_entry_revision` doesn't inherit
+that value: it passes `note_rules` on and sets it again.
+
+`RememberKnowledgeTool(note_refusal=...)` takes the application's own rule, a function (sync
+or async) of the `KnowledgeEntry` about to be stored that returns the reason for the model or
+`None`. It runs before the transaction, so a rule that reads the store doesn't hold between
+two calls at once.
+
 `KnowledgeGovernanceMode` is the application configuration for how generated
 knowledge may advance. The default `reviewed` mode never invokes an automatic
 policy and routes accepted model/curator candidates to `pending`.

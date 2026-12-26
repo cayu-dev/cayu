@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -171,6 +172,7 @@ from cayu.knowledge.maintenance_contracts import (
     copy_knowledge_maintenance_proposal,
     prepare_knowledge_maintenance_decision,
 )
+from cayu.knowledge.note_rules import KnowledgeNoteRules, note_checks
 from cayu.knowledge.publication_contracts import (
     MAX_REVISION_PUBLICATION_RECEIPTS,
     KnowledgePublicationConflict,
@@ -267,6 +269,8 @@ from cayu.storage._knowledge_closure import (
     KnowledgeClosureQuery,
     copy_knowledge_closure_query,
 )
+from cayu.storage._knowledge_note_rules import note_check_sql
+from cayu.storage.knowledge_indexer import DEFAULT_KNOWLEDGE_INDEX_ENTRY_TEXT_MAX_BYTES
 
 _MAINTENANCE_REJECTED_REPLACEMENT_RETIREMENT_TRANSITIONS = frozenset(
     {
@@ -297,6 +301,7 @@ async def _lock_knowledge_write_identities(
     relation_ids: tuple[str, ...] = (),
     relation_semantics: tuple[str, ...] = (),
     maintenance_proposal_ids: tuple[str, ...] = (),
+    note_groups: tuple[str, ...] = (),
 ) -> None:
     """Serialize overlapping knowledge writes in one global lock order."""
 
@@ -311,6 +316,7 @@ async def _lock_knowledge_write_identities(
             f"knowledge-maintenance-proposal:{proposal_id}"
             for proposal_id in maintenance_proposal_ids
         ),
+        *(f"knowledge-note-group:{group}" for group in note_groups),
     }
     if not identities:
         return
@@ -483,6 +489,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
     """Postgres-backed durable knowledge store with full-text search."""
 
     resource_knowledge_access_version = 1
+    enforces_note_rules = True
 
     # Lists drive from cayu_knowledge_entry_order.
     # What revisions rest on, and their confirmations, live in revision-166 tables.
@@ -1024,6 +1031,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         operation_id: str,
         expected_revision: int | None = None,
         activation_authority: KnowledgeActivationAuthority | None = None,
+        note_rules: KnowledgeNoteRules | None = None,
     ) -> KnowledgePublicationReceipt:
         scope = self._operation_access_scope(access_scope)
         (
@@ -1060,10 +1068,15 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                 expected_revision=expected_revision,
                 access_scope=self._presented_access_scope(access_scope),
             )
+        read_scope = await self._note_rules_scope(access_scope) if note_rules else None
         await self._ensure_ready()
         async with self._connection() as conn:
             try:
                 async with conn.cursor() as cur:
+                    if note_rules:
+                        # The rules read what the group's last writer committed, after waiting
+                        # for it, even under a stronger session default.
+                        await cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                     await _lock_knowledge_write_identities(cur, operation_ids=(operation_id,))
                     await _lock_knowledge_entry(cur, copied_entry.id)
                     await _lock_knowledge_write_identities(
@@ -1162,6 +1175,10 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
                             and await self._has_activation_receipts(cur, copied_entry.id)
                         ):
                             _require_knowledge_activation_retirement_capacity(copied_entry)
+                    if note_rules is not None and read_scope is not None:
+                        await self._require_note_rules(
+                            conn, cur, note_rules, copied_entry, existing_entry, read_scope
+                        )
                     await self._require_chunk_ids_available(
                         cur,
                         copied_chunks,
@@ -4357,6 +4374,53 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
             max_bytes=query.max_bytes,
             total_entries_known=total_entries_known,
         )
+
+    async def _require_note_rules(
+        self,
+        conn: Any,
+        cur: Any,
+        rules: KnowledgeNoteRules,
+        note: KnowledgeEntry,
+        previous: KnowledgeEntry | None,
+        scope: KnowledgeAccessScope,
+    ) -> None:
+        """Check ``rules`` inside the write's transaction.
+
+        An advisory lock per group (the namespace and the rule's label values), held to the
+        commit, makes a second writer of the same group wait here; its read below starts
+        after the first one committed and sees it. Writers of other groups, and writes
+        without rules, don't wait. The lock comes after the operation, entry, chunk and
+        evidence locks and before the change sequence's, in every write that takes it.
+        """
+
+        checks = note_checks(rules, note, previous, now=datetime.now(UTC))
+        await _lock_knowledge_write_identities(
+            cur, note_groups=tuple(check.lock_identity for check in checks)
+        )
+        for check in checks:
+            sql, params = note_check_sql(
+                check,
+                scope,
+                metadata_filter=_postgres_knowledge_metadata_filter_sql,
+                access_filter=_postgres_knowledge_access_scope_filter_sql,
+                placeholder="%s",
+            )
+            if check.cap is not None:
+                await cur.execute(cast("LiteralString", sql), params)
+                check.require_room((await cur.fetchone())[0])
+                continue
+            # The longest texts first, so no later row is longer than the last one read and
+            # a batch holds at most one text, or as much as one document the indexer takes.
+            sql += " ORDER BY octet_length(e.text) DESC"
+            best = None
+            size = 1
+            async with conn.cursor(name=f"note_rules_{uuid4().hex}") as rows:
+                await rows.execute(cast("LiteralString", sql), params)
+                while batch := await rows.fetchmany(size):
+                    best = await asyncio.to_thread(check.closest, batch, best)
+                    longest_left = len(batch[-1][3].encode("utf-8"))
+                    size = max(1, DEFAULT_KNOWLEDGE_INDEX_ENTRY_TEXT_MAX_BYTES // longest_left)
+            check.require_none(best)
 
     async def _insert_entry(self, cur: Any, entry: KnowledgeEntry) -> None:
         # Every new entry is inserted here: a revision 1 must meet the basis requirement.

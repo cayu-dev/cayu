@@ -4079,6 +4079,9 @@ overlap reaches `identifier_threshold` (0.5). The thresholds were set on pairs o
 that reviewers labelled as duplicates or not, kept as a regression fixture in
 `tests/fixtures/knowledge_duplicate_pairs.json`. That's precise enough to suggest
 candidates and group a review queue, not to reject proposals automatically.
+An application that wants close proposals refused sets a threshold of its own with
+`RememberKnowledgePolicy(refuse_similar=...)`
+([runtime contracts](runtime-contracts.md)).
 
 `matches(subject, candidates)` applies the scope rule every part shares before it scores:
 only candidates in the subject's namespace and visibility, with the same value (or the

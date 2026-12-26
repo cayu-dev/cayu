@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -114,6 +115,7 @@ from cayu.knowledge.maintenance_contracts import (
     copy_knowledge_maintenance_proposal,
     prepare_knowledge_maintenance_decision,
 )
+from cayu.knowledge.note_rules import KnowledgeNoteRules, _Match, _NoteCheck, note_checks
 from cayu.knowledge.publication_contracts import (
     KnowledgePublicationConflict,
     KnowledgePublicationReceipt,
@@ -228,10 +230,17 @@ _KNOWLEDGE_REJECTED_REPLACEMENT_RETIREMENT_TRANSITIONS = frozenset(
 )
 
 
+#: By entry id, the title and text that were scored against a note, and the first member of
+#: their ``_Match`` (``None`` for no match). An entry whose title or text is another now has
+#: no score, whatever its revision: an id deleted and used again starts at revision 1 again.
+_NoteScores = dict[str, tuple[str | None, str, float | None]]
+
+
 class InMemoryKnowledgeStore(KnowledgeStore):
     """In-memory knowledge store for tests, demos, and single-process apps."""
 
     resource_knowledge_access_version = 1
+    enforces_note_rules = True
 
     async def inspect_closure_sources(self, query: KnowledgeClosureQuery) -> dict[str, object]:
         query = copy_knowledge_closure_query(query)
@@ -750,6 +759,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         operation_id: str,
         expected_revision: int | None = None,
         activation_authority: KnowledgeActivationAuthority | None = None,
+        note_rules: KnowledgeNoteRules | None = None,
     ) -> KnowledgePublicationReceipt:
         scope = self._operation_access_scope(access_scope)
         (
@@ -786,6 +796,27 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 expected_revision=expected_revision,
                 access_scope=self._presented_access_scope(access_scope),
             )
+        scored: _NoteScores = {}
+        read_scope: KnowledgeAccessScope | None = None
+        checked_at = datetime.now(UTC)
+        unfinished: int | None = None
+        while note_rules and operation_id not in self._publication_receipts:
+            # Texts are scored off the event loop, so other writes may come meanwhile. Each
+            # pass reads everything again and scores only the texts it finds changed.
+            read_scope = await self._note_rules_scope(access_scope)
+            checked_at = datetime.now(UTC)
+            unread = self._unscored_notes(note_rules, copied_entry, read_scope, scored, checked_at)
+            if not unread:
+                break
+            size = sum(len(title or "") + len(text) for _, _, title, text in unread)
+            if unfinished is not None and size >= unfinished:
+                # Others write as fast as this scores, which could go on for ever: score what
+                # they wrote during the last pass here, where nobody can write more.
+                self._score_notes(note_rules, copied_entry, unread, scored)
+                break
+            unfinished = size
+            await asyncio.to_thread(self._score_notes, note_rules, copied_entry, unread, scored)
+        # Nothing awaits from here on, so no other write comes between a check and this one.
         existing_receipt = self._publication_receipts.get(operation_id)
         if existing_receipt is not None:
             receipt_access = self._publication_access.get(operation_id)
@@ -865,6 +896,10 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             if copied_authority is None and copied_entry.id in self._activation_entry_ids:
                 _require_knowledge_activation_retirement_capacity(copied_entry)
         self._require_basis(copied_entry, existing_entry)
+        if note_rules is not None and read_scope is not None:
+            self._require_note_rules(
+                note_rules, copied_entry, existing_entry, read_scope, scored, checked_at
+            )
         self._require_chunk_ids_available(
             copied_chunks,
             access_scope=scope,
@@ -928,6 +963,72 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             after_entry=copied_entry,
         )
         return copy_knowledge_publication_receipt(receipt)
+
+    def _note_check_entries(
+        self, check: _NoteCheck, scope: KnowledgeAccessScope, now: datetime
+    ) -> Iterator[KnowledgeEntry]:
+        for entry_id in self._entries:
+            entry = None if entry_id == check.note.id else self._current_entry(entry_id)
+            if (
+                entry is not None
+                and check.holds(entry, now)
+                and (check.kinds is None or entry.kind in check.kinds)
+                and _knowledge_scope_allows_entry(scope, entry, now=now)
+            ):
+                yield entry
+
+    def _unscored_notes(
+        self,
+        rules: KnowledgeNoteRules,
+        note: KnowledgeEntry,
+        scope: KnowledgeAccessScope,
+        scored: _NoteScores,
+        now: datetime,
+    ) -> list[tuple[str, str, str | None, str]]:
+        return [
+            (entry.id, entry.status, entry.title, entry.text)
+            for check in note_checks(rules, note, self._current_entry(note.id), now=now)
+            if check.cap is None
+            for entry in self._note_check_entries(check, scope, now)
+            if scored.get(entry.id, (None, None))[:2] != (entry.title, entry.text)
+        ]
+
+    @staticmethod
+    def _score_notes(
+        rules: KnowledgeNoteRules,
+        note: KnowledgeEntry,
+        rows: list[tuple[str, str, str | None, str]],
+        scored: _NoteScores,
+    ) -> None:
+        assert rules.similar is not None
+        matches = rules.similar.scores(note, rows)
+        for (entry_id, _, title, text), match in zip(rows, matches, strict=True):
+            scored[entry_id] = (title, text, None if match is None else match[0])
+
+    def _require_note_rules(
+        self,
+        rules: KnowledgeNoteRules,
+        note: KnowledgeEntry,
+        previous: KnowledgeEntry | None,
+        scope: KnowledgeAccessScope,
+        scored: _NoteScores,
+        now: datetime,
+    ) -> None:
+        for check in note_checks(rules, note, previous, now=now):
+            entries = self._note_check_entries(check, scope, now)
+            if check.cap is not None:
+                check.require_room(sum(1 for _ in entries))
+                continue
+            # The last pass left every one of these scored. Only the score is remembered:
+            # which entries count, and their status, are as they are now.
+            best: _Match | None = None
+            for entry in entries:
+                score = scored[entry.id][2]
+                if score is not None:
+                    pending = entry.status is not KnowledgeStatus.ACTIVE
+                    match = (score, pending, entry.id, entry.status)
+                    best = match if best is None else min(best, match)
+            check.require_none(best)
 
     @runtime_knowledge_operation("modify")
     async def publish_maintenance_proposal(

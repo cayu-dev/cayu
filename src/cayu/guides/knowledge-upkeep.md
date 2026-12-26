@@ -203,6 +203,13 @@ asks it of the model's new notes only. A note without one is refused before your
 sees the call, so nobody is asked to approve a note that can't be kept; the model is told
 what is missing. Passing `same_as` to add a source to an existing entry needs no basis.
 
+To keep repeats and floods out of the review queue, set `refuse_similar=SimilarNoteRule(
+word_threshold=...)` and `pending_caps=(PendingNoteCap(labels=(...), most=...),)` on the same
+policy (both from `cayu.knowledge.note_rules`); the numbers are yours to choose. The store
+checks them as it writes, and the model is told which entry it repeated or that the queue is
+full. For a rule of your own, give `RememberKnowledgeTool` a `note_refusal` function that
+returns the reason to refuse a note, or `None`.
+
 To check a note with your own code before it is kept, such as whether its quote is in the
 source, still let the model use `remember_knowledge`. Give `RememberKnowledgeTool` a
 `KnowledgeActivationPolicy` as `activation_policy=`, and a `RememberKnowledgePolicy` as

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -83,6 +84,12 @@ from cayu.knowledge.governance import (
     decide_knowledge_activation,
 )
 from cayu.knowledge.maintenance_contracts import KnowledgeMaintenanceConflict
+from cayu.knowledge.note_rules import (
+    KnowledgeNoteRefused,
+    KnowledgeNoteRules,
+    PendingNoteCap,
+    SimilarNoteRule,
+)
 from cayu.knowledge.publication_contracts import (
     KnowledgePublicationConflict,
     KnowledgePublicationReceipt,
@@ -206,6 +213,11 @@ _REMEMBER_KNOWLEDGE_STORE_METHODS = (
 )
 
 
+#: An application's own refusal of a note ``remember_knowledge`` is about to store: why it
+#: isn't stored, in words for the model, or ``None`` to go on.
+ApplicationNoteRefusal = Callable[[KnowledgeEntry], str | None | Awaitable[str | None]]
+
+
 class _ScopedReadOperations:
     """Retain reads in the tool's registry while the calling application waits for them."""
 
@@ -308,7 +320,8 @@ class RememberKnowledgePolicy(BaseModel):
     and your check as its ``activation_policy``
     (``cayu.knowledge.governance.KnowledgeActivationPolicy``, which says what it is shown and
     what is kept). It is asked about notes that would be written, not about a ``same_as``
-    source or a note already known.
+    source or a note already known. It runs before the store checks ``refuse_similar`` and
+    ``pending_caps``, so it can be asked about a note the store then refuses.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -337,6 +350,13 @@ class RememberKnowledgePolicy(BaseModel):
     #: answers to as well. A call with neither ``basis`` nor ``same_as`` is refused before
     #: the tool policy sees it, so nobody is asked to approve it.
     require_basis: StrictBool = False
+    #: Refuse a new note that repeats a kept or pending entry its session may read, and name
+    #: that entry. The store checks this and ``pending_caps`` as it writes the note
+    #: (``cayu.knowledge.note_rules``), so of two calls at once only one can pass.
+    refuse_similar: SimilarNoteRule | None = None
+    #: How many notes may wait for review, per value of the labels each cap names. A note
+    #: past one is refused until a person keeps or drops some.
+    pending_caps: tuple[PendingNoteCap, ...] = ()
 
     @field_validator("default_namespace", "default_kind")
     @classmethod
@@ -508,6 +528,8 @@ def _copy_remember_knowledge_policy(
             copy_session_labels=policy.copy_session_labels,
             corroborate_kept=policy.corroborate_kept,
             require_basis=policy.require_basis,
+            refuse_similar=policy.refuse_similar,
+            pending_caps=policy.pending_caps,
         )
     if type(policy) is not dict:
         raise TypeError("policy must be a RememberKnowledgePolicy or dictionary.")
@@ -1016,7 +1038,7 @@ class RememberKnowledgeTool(Tool):
         """Return material only when the write policy is Cayu's public default."""
 
         policy = self._policy
-        if policy != RememberKnowledgePolicy():
+        if policy != RememberKnowledgePolicy() or self._note_refusal is not None:
             # Application policy contains exact storage scope and attribution
             # values. Even an unkeyed hash of that low-entropy material would
             # provide a durable offline guessing oracle. Callers that need
@@ -1036,11 +1058,24 @@ class RememberKnowledgeTool(Tool):
         *,
         policy: RememberKnowledgePolicy | dict[str, Any] | None = None,
         activation_policy: KnowledgeActivationPolicy | None = None,
+        note_refusal: ApplicationNoteRefusal | None = None,
         max_text_bytes: int = DEFAULT_REMEMBER_KNOWLEDGE_MAX_BYTES,
         chunk_target_bytes: int = DEFAULT_REMEMBER_KNOWLEDGE_CHUNK_TARGET_BYTES,
         max_chunks: int = DEFAULT_REMEMBER_KNOWLEDGE_MAX_CHUNKS,
         max_terminal_payload_bytes: int | None = None,
     ) -> None:
+        """``note_refusal`` is a rule of the application's own, given each note about to be
+        stored (its title, text, kind, labels and basis; ``source_id`` is its session). The
+        reason it returns goes to the model and nothing is stored; ``None`` goes on. If it
+        fails, nothing is stored either. It runs before the store's transaction, so a rule
+        that reads the store can let two notes written at once both pass; the policy's
+        ``refuse_similar`` and ``pending_caps`` can't. It isn't asked about a ``same_as``
+        source, a note already known, or a repeat of a call whose note was stored. Cayu sets
+        it no deadline, so a rule that calls out should bound its own wait."""
+
+        if note_refusal is not None and not callable(note_refusal):
+            raise TypeError("note_refusal must be callable.")
+        self._note_refusal = note_refusal
         super().__init__(
             spec=spec_with_terminal_payload_bound(
                 type(self).spec if spec is None else spec,
@@ -1258,6 +1293,14 @@ class RememberKnowledgeTool(Tool):
                 entry_id=None,
                 outcome="owned_publication_unsupported",
             )
+        note_rules = KnowledgeNoteRules(
+            similar=policy.refuse_similar, pending_caps=policy.pending_caps
+        )
+        if note_rules and not store.enforces_note_rules:
+            return _knowledge_write_failed_result(
+                entry_id=None,
+                outcome="note_rules_unsupported",
+            )
         try:
             prior_receipt = await _remember_load_publication_receipt(
                 store,
@@ -1298,6 +1341,24 @@ class RememberKnowledgeTool(Tool):
                 entry_id,
                 operation_registry=reads,
             )
+            if (
+                existing_entry is not None
+                and ctx.idempotency_key is not None
+                and existing_entry.source_id == ctx.session_id
+            ):
+                # This session wrote it: maybe another delivery of this very call, since the
+                # read above. Then its receipt is the answer.
+                try:
+                    prior_receipt = await _remember_load_publication_receipt(
+                        store, operation_id, operation_registry=reads
+                    )
+                except Exception:
+                    return _knowledge_write_failed_result(
+                        entry_id=None, outcome="receipt_read_failed"
+                    )
+                if prior_receipt is not None:
+                    entry_id = prior_receipt.entry_id
+                    existing_entry = None
             if existing_entry is not None:
                 if _remember_entry_matches_material_and_scope(
                     existing_entry,
@@ -1370,11 +1431,14 @@ class RememberKnowledgeTool(Tool):
                 result = _remember_result_for_successor(result, revision_parent)
             if result.truncated:
                 raise ValueError("`text` exceeds the configured remember_knowledge chunk capacity.")
-        if prior_receipt is not None:
-            result = _remember_result_with_receipt_identity(result, prior_receipt)
-        with tool_argument_validation():
-            result = _remember_result_with_validity(result, basis, valid_until)
-        if prior_receipt is not None:
+        built = result
+
+        async def replay(prior_receipt: KnowledgePublicationReceipt) -> ToolResult:
+            """The answer for a call whose note is stored, checked against its receipts."""
+
+            result = _remember_result_with_receipt_identity(built, prior_receipt)
+            with tool_argument_validation():
+                result = _remember_result_with_validity(result, basis, valid_until)
             try:
                 activation_receipt = await _remember_load_activation_receipt(
                     store,
@@ -1438,6 +1502,10 @@ class RememberKnowledgeTool(Tool):
                 ),
             )
 
+        if prior_receipt is not None:
+            return await replay(prior_receipt)
+        with tool_argument_validation():
+            result = _remember_result_with_validity(result, basis, valid_until)
         return await self._await_owned_publication(
             store=store,
             result=result,
@@ -1454,6 +1522,9 @@ class RememberKnowledgeTool(Tool):
             intent_sha256=intent_sha256,
             scope=scope,
             reads=reads,
+            note_rules=note_rules or None,
+            corroborate_kept=policy.corroborate_kept,
+            replay=replay,
         )
 
     async def _await_owned_publication(
@@ -1474,11 +1545,14 @@ class RememberKnowledgeTool(Tool):
         intent_sha256: str,
         scope: KnowledgePublicationScope | None,
         reads: _InvocationOperationRegistry,
+        note_rules: KnowledgeNoteRules | None,
+        corroborate_kept: bool,
+        replay: Callable[[KnowledgePublicationReceipt], Awaitable[ToolResult]],
     ) -> ToolResult:
         return await self._run_owned(
             operation_id,
             intent_sha256,
-            lambda: _remember_publish_owned(
+            lambda: _remember_publish_or_replay(
                 store,
                 result=result,
                 operation_id=operation_id,
@@ -1492,6 +1566,10 @@ class RememberKnowledgeTool(Tool):
                 access_scope=access_scope,
                 model_identity=model_identity,
                 operation_registry=reads,
+                note_refusal=self._note_refusal,
+                note_rules=note_rules,
+                corroborate_kept=corroborate_kept,
+                replay=replay,
             ),
             scope=scope,
         )
@@ -1836,6 +1914,62 @@ def _remember_deterministic_publication_failure(
     return None
 
 
+#: Outcomes of a write that failed, given after its receipt was looked for.
+_REMEMBER_SETTLED_WRITE_FAILURES = frozenset(
+    {
+        "access_denied",
+        "ambiguous_publication",
+        "basis_required",
+        "invalid_publication_result",
+        "publication_conflict",
+        "store_cancelled",
+    }
+)
+
+
+async def _remember_publish_or_replay(
+    store: Any,
+    *,
+    operation_id: str,
+    operation_registry: _InvocationOperationRegistry,
+    replay: Callable[[KnowledgePublicationReceipt], Awaitable[ToolResult]],
+    **publication: Any,
+) -> ToolResult:
+    """Publish a note, unless another delivery of the same call stored it meanwhile.
+
+    That can happen at any point: while the application's rule or the activation policy is
+    asked, or during the write. A failed write has looked for its receipt already; any other
+    answer that says the note wasn't stored is given only after looking for it. So is an
+    operation conflict: the other delivery dated its ``basis`` itself, which only a note
+    built from its receipt matches.
+    """
+
+    result = await _remember_publish_owned(
+        store, operation_id=operation_id, operation_registry=operation_registry, **publication
+    )
+    answer = result.structured or {}
+    if (
+        answer.get("written")
+        or answer.get("publication_replayed")
+        or answer.get("outcome") in _REMEMBER_SETTLED_WRITE_FAILURES
+    ):
+        return result
+    try:
+        receipt = await _remember_load_publication_receipt(
+            store, operation_id, operation_registry=operation_registry
+        )
+    except Exception:
+        # A failure stands as it is; a refusal can't be given without knowing.
+        if result.is_error:
+            return result
+        return _knowledge_write_failed_result(entry_id=None, outcome="receipt_read_failed")
+    if receipt is None:
+        return result
+    replayed = await replay(receipt)
+    # What the receipts don't bear out (another call's operation id) keeps its own error.
+    return result if result.is_error and replayed.is_error else replayed
+
+
 async def _remember_publish_owned(
     store: Any,
     *,
@@ -1851,7 +1985,16 @@ async def _remember_publish_owned(
     access_scope: KnowledgeAccessScope,
     model_identity: str,
     operation_registry: _InvocationOperationRegistry,
+    note_refusal: ApplicationNoteRefusal | None = None,
+    note_rules: KnowledgeNoteRules | None = None,
+    corroborate_kept: bool = False,
 ) -> ToolResult:
+    if note_refusal is not None:
+        refused = await _remember_application_refusal(
+            copy_knowledge_entry(result.entry), note_refusal
+        )
+        if refused is not None:
+            return refused
     # Keep reconciliation authority detached from mutable objects handed to an
     # extension store. The public store hook receives its own normalized copies,
     # so in-place adapter normalization cannot redefine the operation Cayu later
@@ -1920,6 +2063,7 @@ async def _remember_publish_owned(
                 operation_id=operation_id,
                 expected_revision=_remember_expected_revision(entry),
                 activation_authority=activation_authority,
+                note_rules=note_rules,
             )
         )
 
@@ -2068,6 +2212,8 @@ async def _remember_publish_owned(
             ),
         )
     publication_absence_confirmed = operation_receipt_absent and not operation_receipt_present
+    if type(failure) is KnowledgeNoteRefused and publication_absence_confirmed:
+        return _remember_note_rule_refused_result(failure, corroborate_kept=corroborate_kept)
     if failure_is_conflict and operation_receipt_conflict:
         outcome_code = "operation_conflict"
     elif failure_is_conflict and conflict_reason in {
@@ -2106,6 +2252,79 @@ async def _remember_publish_owned(
     return _knowledge_write_failed_result(
         entry_id=result.entry.id,
         outcome=outcome_code,
+    )
+
+
+async def _remember_application_refusal(
+    note: KnowledgeEntry, note_refusal: ApplicationNoteRefusal
+) -> ToolResult | None:
+    """The result for a note the application's own rule refuses; ``None`` when it may go on."""
+
+    try:
+        reason = note_refusal(note)
+        if inspect.isawaitable(reason):
+            reason = await reason
+        if reason is None:
+            return None
+        if type(reason) is not str or not reason.strip():
+            raise TypeError("note_refusal must return a reason or None.")
+    except Exception:
+        return _knowledge_write_failed_result(entry_id=None, outcome="note_refusal_failed")
+    return _remember_note_refused_result("application", f"Not stored: {reason}")
+
+
+def _remember_note_rule_refused_result(
+    refused: KnowledgeNoteRefused, *, corroborate_kept: bool
+) -> ToolResult:
+    """Tell the model which rule refused its note and what it can do instead.
+
+    A similar entry is named by its id and status alone. A pending one's title and text are
+    unreviewed, and a check at use may be withholding a kept one's. How close the note came
+    isn't said either: repeated tries could home in on a text the model isn't shown.
+    """
+
+    if refused.cap is not None:
+        keys = ", ".join(f"`{key}`" for key in refused.cap.labels)
+        group = f" with the same {keys}" if keys else ""
+        return _remember_note_refused_result(
+            "pending_cap",
+            f"Not stored: {refused.cap.most} or more notes{group} already wait for a person's "
+            "review, as many as this application lets wait. Don't propose another until some "
+            "are reviewed. If a pending entry you know of states this fact, pass its id as "
+            "`same_as` instead.",
+            pending_cap={"labels": list(refused.cap.labels), "most": refused.cap.most},
+        )
+    assert refused.entry_id is not None and refused.status is not None
+    # Whether that entry takes another source is the call's to say, as it is written: its
+    # sources, the session's grant and a review in progress decide. Only what this policy
+    # never allows is left out.
+    advice = (
+        f'If this session checked the same fact, try same_as="{refused.entry_id}" to record it '
+        "as another source of that entry."
+        if _corroboration_takes_status(refused.status, corroborate_kept=corroborate_kept)
+        else "There is nothing more to record for the same fact."
+    )
+    return _remember_note_refused_result(
+        "similar",
+        f"Not stored: {refused.status.value} entry {refused.entry_id} already says much the "
+        f"same. {advice} If you found something that entry doesn't say, propose only that.",
+        similar_to={"entry_id": refused.entry_id, "status": refused.status.value},
+    )
+
+
+def _remember_note_refused_result(reason: str, content: str, **details: Any) -> ToolResult:
+    """An intended refusal, like an activation policy's: not a failed write."""
+
+    return ToolResult(
+        content=content,
+        structured={
+            "entry": None,
+            "written": False,
+            "already_known": False,
+            "status": None,
+            "refused": reason,
+            **details,
+        },
     )
 
 
@@ -2947,6 +3166,10 @@ async def _corroborate_owned(
     return _corroboration_refused_result(target_id, "target_busy")
 
 
+def _corroboration_takes_status(status: KnowledgeStatus, *, corroborate_kept: bool) -> bool:
+    return status is not KnowledgeStatus.ACTIVE or corroborate_kept
+
+
 def _corroboration_target_refusal(
     entry: KnowledgeEntry | None,
     *,
@@ -2963,7 +3186,7 @@ def _corroboration_target_refusal(
         return "target_out_of_scope"
     if not _remember_existing_entry_is_live(entry):
         return "target_not_live"
-    if entry.status is KnowledgeStatus.ACTIVE and not corroborate_kept:
+    if not _corroboration_takes_status(entry.status, corroborate_kept=corroborate_kept):
         return "target_not_pending"
     return None
 
@@ -3644,6 +3867,19 @@ class _ScopedKnowledgeStoreHandle:
     def bound_access_scope(self) -> KnowledgeAccessScope:
         return copy_knowledge_access_scope(self._access_scope)
 
+    @property
+    def enforces_note_rules(self) -> bool:
+        # From the class that defines the method in use, or one below it: an override that
+        # drops the rules must not pass for checking them on its parent's word.
+        if "publish_entry_revision" in getattr(self._store, "__dict__", {}):
+            return False
+        for cls in type(self._store).__mro__:
+            if "enforces_note_rules" in cls.__dict__:
+                return cls.__dict__["enforces_note_rules"] is True
+            if "publish_entry_revision" in cls.__dict__:
+                return False
+        return False
+
     async def read_store_identity(self) -> str:
         read = getattr(self._store, "read_store_identity", None)
         if not callable(read):
@@ -3764,9 +4000,12 @@ class _ScopedKnowledgeStoreHandle:
         expected_revision=None,
         activation_authority=None,
         evidence=None,
+        note_rules=None,
     ):
         # Only a corroboration passes evidence; other writes keep the call they always made.
         extra = {} if evidence is None else {"evidence": evidence}
+        if note_rules is not None:
+            extra["note_rules"] = note_rules
         if self._scope_is_store_bound:
             return await self._store.publish_entry_revision(
                 entry,
@@ -3831,6 +4070,15 @@ def _knowledge_write_failed_result(
     }
     if entry_id is not None:
         structured["entry_id"] = require_clean_nonblank(entry_id, "entry_id")
+    if outcome == "note_rules_unsupported":
+        return ToolResult(
+            content=(
+                "Not stored: this application limits which notes may be stored, and its "
+                "knowledge store can't check that. Go on without storing it."
+            ),
+            structured=structured,
+            is_error=True,
+        )
     if outcome == "basis_required":
         return ToolResult(
             content="Not stored. " + KNOWLEDGE_BASIS_REQUIRED_NOTE + " Remember it with `basis`.",

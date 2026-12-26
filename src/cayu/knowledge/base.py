@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from cayu.knowledge.activation_contracts import (
     KnowledgeActivationAuthority,
@@ -32,6 +32,7 @@ from cayu.knowledge.maintenance_contracts import (
     KnowledgeMaintenanceDecisionReceipt,
     KnowledgeMaintenanceProposal,
 )
+from cayu.knowledge.note_rules import KnowledgeNoteRules
 from cayu.knowledge.publication_contracts import KnowledgePublicationReceipt
 from cayu.knowledge.records import (
     DEFAULT_KNOWLEDGE_LIMIT,
@@ -135,6 +136,25 @@ class KnowledgeStore(ABC):
         direct write) answers to the one rule."""
 
         require_knowledge_basis(self._basis_requirement, entry, previous=previous)
+
+    #: Whether ``publish_entry_revision`` checks ``note_rules`` in the transaction that
+    #: writes. A caller with rules writes nothing through a store that doesn't say so. A
+    #: subclass that overrides ``publish_entry_revision`` says so again itself: the value it
+    #: inherits is about the method it replaced.
+    enforces_note_rules: ClassVar[bool] = False
+
+    async def _note_rules_scope(
+        self, access_scope: KnowledgeAccessScope | None
+    ) -> KnowledgeAccessScope:
+        """What the caller of a write may read, which its note is measured against: the
+        scope a read with ``access_scope`` gets here, wider than what it may change."""
+
+        from cayu.knowledge.access import resolve_read_scope
+
+        scope = await resolve_read_scope(self._presented_access_scope(access_scope))
+        if scope is None:
+            raise KnowledgeAccessDenied("publish_entry_revision")
+        return scope
 
     async def read_store_identity(self) -> str:
         """This store's identity: 32 lowercase hex digits, chosen once when its storage was
@@ -368,6 +388,7 @@ class KnowledgeStore(ABC):
         operation_id: str,
         expected_revision: int | None = None,
         activation_authority: KnowledgeActivationAuthority | None = None,
+        note_rules: KnowledgeNoteRules | None = None,
     ) -> KnowledgePublicationReceipt:
         """Publish one create/append exactly once with immutable replay evidence.
 
@@ -376,6 +397,12 @@ class KnowledgeStore(ABC):
         creates revision 1; a positive value appends exactly its successor.
         Use :func:`prepare_knowledge_publication` to copy and bind the canonical
         authority tuple before entering the store transaction.
+
+        ``note_rules`` refuses the revision with ``KnowledgeNoteRefused``
+        (``cayu.knowledge.note_rules``). A store that sets ``enforces_note_rules`` checks
+        them in the same transaction, once it knows that ``operation_id`` has no receipt
+        and ``expected_revision`` is current, so a replay is never refused. Two writers
+        whose notes one rule groups together must not both read before either commits.
         """
 
         raise NotImplementedError(
