@@ -61,12 +61,16 @@ from cayu.connectors.github.pulls import PullComment as PullComment
 from cayu.connectors.github.pulls import PullRequestFacts as PullRequestFacts
 from cayu.connectors.github.pulls import PullRequestList as PullRequestList
 from cayu.connectors.github.pulls import PullReview as PullReview
+from cayu.connectors.github.pulls import PullReviewComment as PullReviewComment
+from cayu.connectors.github.pulls import PullReviewThread as PullReviewThread
+from cayu.connectors.github.pulls import PullReviewThreads as PullReviewThreads
 from cayu.connectors.github.pulls import PullState as PullState
 from cayu.connectors.github.pulls import list_pulls as list_pulls
 from cayu.connectors.github.pulls import page_too_slow as page_too_slow
 from cayu.connectors.github.pulls import pull_facts_fragment as pull_facts_fragment
 from cayu.connectors.github.pulls import pull_facts_from_graphql as pull_facts_from_graphql
 from cayu.connectors.github.pulls import read_pull as read_pull
+from cayu.connectors.github.pulls import read_review_threads as read_review_threads
 from cayu.connectors.github.toolkit import approval_policy as approval_policy
 from cayu.connectors.github.toolkit import review_fields as review_fields
 from cayu.connectors.github.toolkit import tools as tools

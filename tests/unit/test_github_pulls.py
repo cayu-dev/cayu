@@ -1232,3 +1232,310 @@ def test_a_last_page_smaller_than_the_floor_is_not_halved() -> None:
         _list(broker, page_size=20, min_page_size=8, max_pages=1)
     # Halved to 10, then to the floor of 8; the 2 left of the budget fail below the floor.
     assert [query["variables"]["first"] for query in _queries(broker)] == [20, 10, 10, 8, 2]
+
+
+# The author's association, and review threads.
+
+
+def _threads(fake: FakeGitHub, number: int = 7, **client: Any) -> github.PullReviewThreads:
+    return asyncio.run(github.read_review_threads(fake.client(**client), REPO, number))
+
+
+def _with_threads(count: int, **settings: Any) -> FakeGitHub:
+    fake = FakeGitHub(**settings)
+    fake.add_pull(REPO, 7, head_sha=SHA)
+    for number in range(count):
+        fake.add_review_thread(REPO, 7, "src/a.py", f"finding {number}", line=number + 1)
+    return fake
+
+
+def _asked_first(fake: FakeGitHub) -> list[int]:
+    return [call.json()["variables"]["first"] for call in fake.requests]
+
+
+def test_the_authors_association_is_read_with_no_extra_request() -> None:
+    fake = FakeGitHub()
+    fake.add_pull(REPO, 7, author_association="MEMBER")
+    fake.add_pull(REPO, 8)
+    gh = fake.client()
+
+    assert asyncio.run(github.read_pull(gh, REPO, 7)).author_association == "MEMBER"
+    assert asyncio.run(github.read_pull(gh, REPO, 8)).author_association == "NONE"
+    # GitHub didn't say: unknown, not NONE.
+    assert _read(_rest(_routes())).author_association is None
+
+    broker = _graphql([{"data": _page([_node(7, authorAssociation="CONTRIBUTOR")])}])
+    (listed,) = _list(broker).pulls
+    assert listed.author_association == "CONTRIBUTOR" and len(broker.sent) == 1
+    assert "authorAssociation" in _queries(broker)[0]["query"]
+
+
+def test_review_threads_are_read_only_when_asked_for_with_one_more_request() -> None:
+    fake = _with_threads(1)
+    plain = asyncio.run(github.read_pull(fake.client(), REPO, 7))
+    without = [(call.method, call.path) for call in fake.requests]
+    fake.requests.clear()
+    asked = asyncio.run(github.read_pull(fake.client(), REPO, 7, review_threads=True))
+    with_threads = [(call.method, call.path) for call in fake.requests]
+
+    assert sorted(without) == sorted(
+        [
+            ("GET", f"{ROOT}/pulls/7"),
+            ("POST", GRAPHQL),
+            ("GET", f"{ROOT}/git/commits/{SHA}"),
+            ("GET", f"{ROOT}/commits/{SHA}/check-runs"),
+            ("GET", f"{ROOT}/actions/runs"),
+            ("GET", f"{ROOT}/commits/{SHA}/status"),
+            ("GET", f"{ROOT}/pulls/7/reviews"),
+            ("GET", f"{ROOT}/issues/7/comments"),
+        ]
+    )
+    assert sorted(with_threads) == sorted([*without, ("POST", GRAPHQL)])
+    assert plain.review_threads is None and plain.gaps == ()
+    assert asked.review_threads is not None and asked.gaps == ()
+    assert replace(asked, review_threads=None) == plain
+    assert not fake.writes() and not fake.unanswered
+
+
+def test_a_review_thread_answers_where_it_is_how_it_stands_and_what_was_said() -> None:
+    fake = _with_threads(0)
+    opened = fake.add_review_thread(
+        REPO, 7, "src/a.py", "Leaks.", author="acme-reviewer[bot]", line=12, resolved=True
+    )
+    answered = fake.add_thread_comment(REPO, 7, opened, "Fixed.", author="ana", commit_id="b" * 40)
+    fake.add_review_thread(REPO, 7, "src/b.py", "Old.", original_line=3, outdated=True)
+
+    found = _threads(fake)
+
+    assert found.gaps == () and found.threads is not None
+    first, second = found.threads
+    assert (first.id, first.path, first.line, first.original_line) == (
+        opened.id,
+        "src/a.py",
+        12,
+        12,
+    )
+    assert (first.resolved, first.outdated) == (True, False)
+    assert [(c.id, c.author, c.body, c.commit_id) for c in first.comments] == [
+        (opened.comments[0].id, "acme-reviewer[bot]", "Leaks.", SHA),
+        (answered.id, "ana", "Fixed.", "b" * 40),
+    ]
+    assert first.comments[0].created_at is not None
+    assert (second.line, second.original_line, second.outdated) == (None, 3, True)
+
+
+def test_a_pull_with_no_threads_reads_an_empty_tuple_with_no_gap() -> None:
+    assert _threads(_with_threads(0)) == github.PullReviewThreads(())
+
+
+def test_threads_on_several_pages_are_all_read_in_order() -> None:
+    fake = _with_threads(5, page_size=2)
+    found = _threads(fake)
+
+    assert found.threads is not None and found.gaps == ()
+    assert [thread.comments[0].body for thread in found.threads] == [
+        f"finding {number}" for number in range(5)
+    ]
+    assert [call.json()["variables"]["cursor"] for call in fake.requests] == [None, "2", "4"]
+
+
+def test_a_long_thread_keeps_its_first_comment_and_its_last_hundred_with_a_gap() -> None:
+    fake = _with_threads(1)
+    (thread,) = fake.repository(REPO).issues[7].review_threads
+    for number in range(1, 101):
+        fake.add_thread_comment(REPO, 7, thread, f"reply {number}")
+    whole = _threads(fake)
+    fake.add_thread_comment(REPO, 7, thread, "reply 101")
+    cut = _threads(fake)
+
+    assert whole.threads is not None and whole.gaps == ()
+    assert len(whole.threads[0].comments) == 101
+    assert cut.threads is not None
+    bodies = [comment.body for comment in cut.threads[0].comments]
+    assert (bodies[0], bodies[1], bodies[-1]) == ("finding 0", "reply 2", "reply 101")
+    assert [gap.fact for gap in cut.gaps] == ["review_threads"]
+    assert "At least 1 comment(s) weren't read" in cut.gaps[0].reason
+
+
+def test_a_review_not_submitted_yet_is_left_out() -> None:
+    fake = _with_threads(1)
+    pull = fake.repository(REPO).issues[7]
+    fake.add_thread_comment(REPO, 7, pull.review_threads[0], "draft", pending=True)
+    fake.add_review_thread(REPO, 7, "src/b.py", "draft too").comments[0].pending = True
+
+    found = _threads(fake)
+
+    assert found.threads is not None and found.gaps == ()
+    assert [[c.body for c in thread.comments] for thread in found.threads] == [["finding 0"]]
+
+
+def test_threads_this_credential_cant_read_are_a_gap_and_the_rest_stands() -> None:
+    fake = _with_threads(1)
+    fake.forbid_graphql("reviewThreads")
+
+    alone = _threads(fake)
+    facts = asyncio.run(github.read_pull(fake.client(), REPO, 7, review_threads=True))
+
+    assert alone.threads is None and facts.review_threads is None
+    assert alone.gaps == facts.gaps
+    assert [gap.fact for gap in facts.gaps] == ["review_threads"]
+    assert "Resource not accessible" in facts.gaps[0].reason
+    assert facts.behind_by == 0 and facts.checks.complete
+
+
+_NODE = {
+    "id": "PRRT_1",
+    "path": "src/a.py",
+    "comments": {"totalCount": 1, "nodes": [{"fullDatabaseId": "5", "body": "Leaks."}]},
+}
+
+
+def _answered(*pages: tuple[Any, bool]) -> tuple[list[str] | None, list[str]]:
+    """The thread ids and the gaps' facts read from pages of ``nodes``, each with whether a
+    ``FORBIDDEN`` error came with it."""
+
+    answers = []
+    for at, (nodes, forbidden) in enumerate(pages):
+        info = {"hasNextPage": at + 1 < len(pages), "endCursor": f"c{at}"}
+        threads = {"reviewThreads": {"pageInfo": info, "nodes": nodes}}
+        path = ("repository", "pullRequest", "reviewThreads", "nodes")
+        errors = [_graphql_error("FORBIDDEN", *path)] if forbidden else []
+        answers.append({"data": {"repository": {"pullRequest": threads}}, "errors": errors})
+    fake = _with_threads(0)
+    fake.on_graphql("PullRequestReviewThreads", lambda *_: answers.pop(0))
+    found = _threads(fake)
+    ids = None if found.threads is None else [thread.id for thread in found.threads]
+    return ids, [gap.fact for gap in found.gaps]
+
+
+@pytest.mark.parametrize(
+    ("nodes", "forbidden", "ids"),
+    [
+        (None, False, None),
+        (None, True, None),
+        ([None], False, None),
+        ([None], True, None),
+        ([None, _NODE], False, ["PRRT_1"]),
+        ([None, _NODE], True, ["PRRT_1"]),
+        ([], True, None),
+    ],
+)
+def test_a_page_not_read_whole_is_a_gap_on_the_first_page_and_a_later_one(
+    nodes: Any, forbidden: bool, ids: list[str] | None
+) -> None:
+    gap = ["review_threads"]
+    first = {**_NODE, "id": "PRRT_0"}
+
+    assert _answered((nodes, forbidden)) == (ids, gap)
+    # What another page answered stands, whichever came first.
+    assert _answered(([first], False), (nodes, forbidden)) == (["PRRT_0", *(ids or [])], gap)
+    assert _answered((nodes, forbidden), ([first], False)) == ([*(ids or []), "PRRT_0"], gap)
+    # An empty page beside it doesn't make the answer whole.
+    assert _answered(([], False), (nodes, forbidden)) == (ids, gap)
+
+
+def test_only_an_empty_answer_reads_as_no_threads() -> None:
+    assert _answered(([], False)) == ([], [])
+    assert _answered(([_NODE], False), ([], False)) == (["PRRT_1"], [])
+
+
+@pytest.mark.parametrize(
+    ("threads", "ids"),
+    [
+        (None, None),
+        ({"nodes": []}, None),
+        ({"nodes": [_NODE]}, ["PRRT_1"]),
+        ({"nodes": [_NODE], "pageInfo": {"hasNextPage": True, "endCursor": None}}, ["PRRT_1"]),
+    ],
+)
+def test_an_answer_that_doesnt_say_it_is_whole_leaves_a_gap(
+    threads: Any, ids: list[str] | None
+) -> None:
+    fake = _with_threads(0)
+    answer = {"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}
+    fake.on_graphql("PullRequestReviewThreads", lambda *_: answer)
+    found = _threads(fake)
+
+    assert (found.threads and [thread.id for thread in found.threads]) == ids
+    assert [gap.fact for gap in found.gaps] == ["review_threads"]
+
+
+@pytest.mark.parametrize("comments", [None, {"totalCount": 1, "nodes": [None]}, {"nodes": []}])
+def test_a_thread_whose_comments_were_left_out_is_a_gap(comments: Any) -> None:
+    fake = _with_threads(0)
+    page = {"pageInfo": {"hasNextPage": False}, "nodes": [{**_NODE, "comments": comments}]}
+    answer = {"data": {"repository": {"pullRequest": {"reviewThreads": page}}}}
+    fake.on_graphql("PullRequestReviewThreads", lambda *_: answer)
+    found = _threads(fake)
+
+    assert found.threads is not None and found.threads[0].comments == ()
+    assert [gap.fact for gap in found.gaps] == ["review_threads"]
+
+
+def test_a_bad_credential_fails_the_threads_read_and_a_refused_one_is_a_gap() -> None:
+    fake = _with_threads(3, page_size=2)
+    fake.fail("POST", GRAPHQL, status=401)
+    with pytest.raises(github.GitHubPermissionDenied) as raised:
+        _threads(fake)
+    assert raised.value.status == 401
+
+    fake.fail("POST", GRAPHQL, status=403)
+    refused = _threads(fake)
+    assert refused.threads is None and [gap.fact for gap in refused.gaps] == ["review_threads"]
+
+    fake.rate_limit("POST", GRAPHQL, retry_after=3600)
+    with pytest.raises(github.GitHubRateLimited):
+        _threads(fake)
+
+
+def test_a_comments_commit_this_credential_cant_read_is_none_with_a_gap() -> None:
+    fake = _with_threads(1)
+    answer = fake._threads(REPO, {"number": 7, "first": 100})
+    node = answer["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]
+    node["comments"]["nodes"][0]["commit"] = None
+    path = ("nodes", 0, "comments", "nodes", 0, "commit")
+    refused = _graphql_error("FORBIDDEN", "repository", "pullRequest", "reviewThreads", *path)
+    fake.on_graphql("PullRequestReviewThreads", lambda *_: {**answer, "errors": [refused]})
+
+    found = _threads(fake)
+
+    assert found.threads is not None and found.threads[0].comments[0].commit_id is None
+    assert [gap.fact for gap in found.gaps] == ["review_threads"]
+
+
+def test_a_threads_page_github_gives_up_on_is_asked_for_again_at_half_the_size() -> None:
+    fake = _with_threads(60)
+    fake.fail("POST", GRAPHQL, status=504)
+    found = _threads(fake, read_retries=0)
+
+    assert found.threads is not None and len(found.threads) == 60 and found.gaps == ()
+    assert _asked_first(fake) == [100, 50, 50]
+
+
+def test_one_thread_over_the_slots_size_limit_is_a_gap() -> None:
+    fake = _with_threads(1)
+    fake.refuse("upstream_response_too_large", "POST", GRAPHQL, status=502, times=20)
+    found = _threads(fake, read_retries=0)
+
+    assert found.threads is None and [gap.fact for gap in found.gaps] == ["review_threads"]
+    assert _asked_first(fake) == [100, 50, 25, 12, 6, 3, 1]
+
+
+def test_an_outage_or_a_missing_pull_fails_the_threads_read() -> None:
+    fake = _with_threads(1)
+    fake.fail("POST", GRAPHQL, status=500)
+    with pytest.raises(github.GitHubUnavailable):
+        _threads(fake, read_retries=0)
+    with pytest.raises(github.GitHubGraphQLFailed, match="PullRequest with the number of 9"):
+        _threads(fake, 9)
+    with pytest.raises(github.GitHubNotFound):
+        asyncio.run(github.read_review_threads(fake.client(), "acme/gone", 7))
+
+
+def test_the_fake_refuses_what_it_cant_model() -> None:
+    fake = _with_threads(0)
+    fake.add_issue(REPO, 8)
+    with pytest.raises(ValueError, match="reviewThreads"):
+        fake.forbid_graphql("title")
+    with pytest.raises(ValueError, match="isn't a pull request"):
+        fake.add_review_thread(REPO, 8, "src/a.py", "Leaks.")

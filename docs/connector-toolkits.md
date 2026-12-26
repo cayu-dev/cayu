@@ -786,6 +786,19 @@ attempts; `PullRequestList.complete` is false when `max_pages` (10) stopped it.
   workflow's concurrency group cancels the earlier, and GitHub keeps its checks on the commit.
   `PullChecks.superseded` lists those; the later run's checks decide. A run another event
   started, a manual one after a cancelled pull request run for instance, replaces nothing.
+- **Author.** `author_association` is GitHub's word for who the author is to the repository
+  (`OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `NONE`, ...), in both reads at no extra
+  request.
+- **Review threads.** `read_pull(..., review_threads=True)` adds `review_threads`, for a GraphQL
+  query per 100 threads; otherwise it is None, as it always is from `list_pulls`.
+  `read_review_threads(gh, repository, number)` reads them alone, as a `PullReviewThreads`: its
+  `threads` and `gaps`. Each `PullReviewThread` has its `id` (what GraphQL's
+  `resolveReviewThread` takes), `path`, `line` (None once outdated, or for the whole file),
+  `original_line`, `resolved`, `outdated` and `comments`, oldest first: the one that opened the
+  thread and the last 100. A `PullReviewComment` is a `PullComment` with the `commit_id` it is
+  shown on, so `trusted_markers` reads it too. Comments of a review not submitted yet are left
+  out. Threads the credential can't read are None with a `review_threads` gap, never an empty
+  tuple; comments or fields left out leave the same gap beside the threads that were read.
 - **Partial answers.** A fact this credential can't read (403) or GitHub can't find (404),
   among the compare, the head commit, check runs, workflow runs and statuses, is left out with
   a `FactGap(fact, reason)` in `gaps`, and the rest stands; so is one read in part, and any
@@ -1096,6 +1109,12 @@ assert not fake.unanswered
   included) and body, and `permissions`, what `with_permissions` narrowed it to; `writes()` the
   ones that would change GitHub. A call whose repository
   header doesn't name its repository is refused, as Cayu Cloud's connector refuses it.
+- **Review threads.** `add_review_thread(repository, number, path, body, author=, line=,
+  resolved=, outdated=)` opens one on a pull request and `add_thread_comment(repository, number,
+  thread, body)` answers in it (`pending=True` for a review not submitted yet). The fake
+  answers `read_review_threads`' query from them, paged; `forbid_graphql("reviewThreads")`
+  makes that answer GraphQL's `FORBIDDEN`. An issue's or pull request's `author_association`
+  is `NONE` unless the test says.
 - **GraphQL.** There is no GraphQL engine: `on_graphql(name, answer)` answers the operation
   named `name` (the document's first definition, so not one that starts with a `fragment`) with
   `answer(variables, repository)`, the whole answer with its `data` and `errors`. The fake

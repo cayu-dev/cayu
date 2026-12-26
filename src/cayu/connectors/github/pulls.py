@@ -1,5 +1,6 @@
 """One pull request's facts as a typed record: its state, head, mergeability, CI checks with
-their workflow run attempts, the reviewer App's check kept apart, reviews and comments."""
+their workflow run attempts, the reviewer App's check kept apart, reviews and comments.
+Its review threads when asked for, or alone."""
 
 from __future__ import annotations
 
@@ -92,6 +93,7 @@ query PullRequestFacts(
 _FACTS_FRAGMENT = """
 fragment PullRequestFactsActor on Actor { __typename login }
 fragment PullRequestFacts on PullRequest {
+  authorAssociation
   number title url state isDraft createdAt updatedAt mergedAt mergeable mergeStateStatus
   baseRefName headRefName headRefOid
   headRepository { nameWithOwner }
@@ -138,6 +140,30 @@ _CHECKS_FIELDS = """
             }
           }
         }"""
+#: Each thread's first comment and its last 100, the most GraphQL answers a page: the first says
+#: what the thread is about, and the last whether it was answered.
+_THREADS_QUERY = """
+query PullRequestReviewThreads(
+  $owner: String!, $name: String!, $number: Int!, $first: Int!, $cursor: String
+) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: $first, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved isOutdated path line originalLine
+          root: comments(first: 1) { nodes { ...ReviewThreadComment } }
+          comments(last: 100) { totalCount nodes { ...ReviewThreadComment } }
+        }
+      }
+    }
+  }
+}
+fragment ReviewThreadComment on PullRequestReviewComment {
+  fullDatabaseId state body createdAt updatedAt url author { __typename login } commit { oid }
+}
+"""
+_THREADS_PATH = ("repository", "pullRequest", "reviewThreads")
 _sleep = asyncio.sleep
 _Value = TypeVar("_Value")
 
@@ -327,12 +353,46 @@ class PullComment:
 
 
 @dataclass(frozen=True)
+class PullReviewComment(PullComment):
+    """A comment in a review thread; ``commit_id`` is the commit GitHub shows it on, None where
+    this credential can't read it."""
+
+    commit_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PullReviewThread:
+    """A review thread on a file of the pull request. ``id`` is the node id GraphQL's thread
+    mutations take. ``line`` is None once the thread is outdated, or on a comment about the
+    whole file; ``original_line`` is where it was written. ``comments`` are oldest first, the
+    first being the one that opened the thread; a review not submitted yet isn't in them."""
+
+    id: str
+    path: str
+    line: int | None
+    original_line: int | None
+    resolved: bool
+    outdated: bool
+    comments: tuple[PullReviewComment, ...]
+
+
+@dataclass(frozen=True)
 class FactGap:
     """A fact read in part or not at all, and why: ``fact`` is ``checks``, ``workflow_runs``,
-    ``behind_by``, ``head_committed_at``, ``mergeable``, ``reviews`` or ``comments``."""
+    ``behind_by``, ``head_committed_at``, ``mergeable``, ``reviews``, ``comments`` or
+    ``review_threads``."""
 
     fact: str
     reason: str
+
+
+@dataclass(frozen=True)
+class PullReviewThreads:
+    """A pull request's review threads, in GitHub's order: None when none could be read, which
+    ``gaps`` explains, as it does any part that wasn't."""
+
+    threads: tuple[PullReviewThread, ...] | None
+    gaps: tuple[FactGap, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -347,6 +407,9 @@ class PullRequestFacts:
     ``head_repository`` is the ``owner/name`` the head branch is in, another than
     ``repository`` for a fork's pull request and empty once that fork was deleted;
     ``default_branch`` and ``private`` are the repository's (an internal one is private).
+    ``author_association`` is GitHub's word for who the author is to the repository (``OWNER``,
+    ``MEMBER``, ``COLLABORATOR``, ``CONTRIBUTOR``, ``NONE``, ...), None where it didn't say.
+    ``review_threads`` is None unless the read asked for them and could read them.
     """
 
     repository: str
@@ -380,6 +443,8 @@ class PullRequestFacts:
     head_repository: str = ""
     default_branch: str = ""
     private: bool | None = None
+    author_association: str | None = None
+    review_threads: tuple[PullReviewThread, ...] | None = None
 
     @property
     def latest_reviews(self) -> tuple[PullReview, ...]:
@@ -412,6 +477,7 @@ async def read_pull(
     mergeable_wait_seconds: float = MERGEABLE_WAIT_SECONDS,
     comments: bool = True,
     checks: bool = True,
+    review_threads: bool = False,
 ) -> PullRequestFacts:
     """Every fact about pull request ``number`` of ``repository``, through GitHub's REST API.
 
@@ -424,6 +490,9 @@ async def read_pull(
     comments included, whose answer is over the slot's size limit. Only reads (GET and GraphQL
     queries), so a read-only client reads it all. ``checks=False`` skips the check runs,
     workflow runs and statuses: ``checks`` is then empty and incomplete, with a ``checks`` gap.
+
+    ``review_threads=True`` also reads what ``read_review_threads`` does, a GraphQL query for
+    every 100 threads; without it the record's ``review_threads`` is None and nothing is sent.
     """
 
     if number < 1:
@@ -439,7 +508,7 @@ async def read_pull(
     base = pull["base"]["ref"]
     base_repository = pull["base"].get("repo") or {}
     commit = f"{root}/commits/{head_sha}"
-    compared, committed, check_runs, runs, statuses, reviews, conversation = await _all(
+    compared, committed, check_runs, runs, statuses, reviews, conversation, threads = await _all(
         _fact("behind_by", _compare(gh, repository, base, head_sha)),
         _fact("head_committed_at", gh.get(f"{root}/git/commits/{head_sha}")),
         _fact(
@@ -461,9 +530,12 @@ async def read_pull(
         _fact("comments", gh.list(f"{root}/issues/{number}/comments"), missing=False)
         if comments
         else _nothing(),
+        _fact("review_threads", read_review_threads(gh, repository, number))
+        if review_threads
+        else _nothing(),
     )
     gaps: list[FactGap] = [] if checks else [FactGap("checks", _CHECKS_NOT_READ)]
-    for fact in (compared, committed, check_runs, runs, statuses, reviews, conversation):
+    for fact in (compared, committed, check_runs, runs, statuses, reviews, conversation, threads):
         if isinstance(fact, FactGap):
             gaps.append(fact)
     for page, fact, what in (
@@ -475,6 +547,8 @@ async def read_pull(
     ):
         if isinstance(page, Page) and not page.complete:
             gaps.append(FactGap(fact, f"GitHub has more {what} than were read."))
+    read_threads = threads if isinstance(threads, PullReviewThreads) else PullReviewThreads(None)
+    gaps.extend(read_threads.gaps)
     gaps = _merged(gaps)
     suites = {run.get("check_suite_id"): run for run in _items(runs) if run.get("check_suite_id")}
     by_id = {run.get("id"): run for run in _items(runs)}
@@ -529,7 +603,40 @@ async def read_pull(
         head_repository=(pull["head"].get("repo") or {}).get("full_name") or "",
         default_branch=base_repository.get("default_branch") or "",
         private=_flag(base_repository.get("private")),
+        author_association=pull.get("author_association"),
+        review_threads=read_threads.threads,
     )
+
+
+async def read_review_threads(gh: GitHubClient, repository: str, number: int) -> PullReviewThreads:
+    """Every review thread of pull request ``number``, through GraphQL, 100 a page, with each
+    thread's first comment and its last 100.
+
+    A page GitHub gave up on (``page_too_slow``) is asked for again at half the size, as in
+    ``list_pulls``. What this credential can't read, or what an answer left out, is a
+    ``review_threads`` gap; the threads that were read stand. A credential GitHub doesn't accept
+    (401), or a pull request or repository that isn't found, raises, as any other error does."""
+
+    nodes, reasons = await _connection(
+        gh, _THREADS_QUERY, repository, _THREADS_PATH, {"number": number}
+    )
+    if nodes is None:
+        gap = FactGap("review_threads", "; ".join(reasons) or "GitHub answered no review threads.")
+        return PullReviewThreads(None, (gap,))
+    threads = []
+    unread = 0
+    for node in nodes:
+        thread, left_out = _thread(node)
+        unread += left_out
+        if thread is not None:
+            threads.append(thread)
+    if unread:
+        reasons.append(
+            f"At least {unread} comment(s) weren't read; of a long thread, only its first and "
+            "its last 100 are."
+        )
+    gaps = (FactGap("review_threads", "; ".join(reasons)),) if reasons else ()
+    return PullReviewThreads(tuple(threads), gaps)
 
 
 async def list_pulls(
@@ -640,6 +747,10 @@ def page_too_slow(error: GitHubError) -> bool:
         return status is None or status in _GAVE_UP_STATUSES or 200 <= status < 300
     if isinstance(error, GitHubGraphQLFailed):
         return error.data is None and not error.errors
+    return _over_size(error)
+
+
+def _over_size(error: GitHubError) -> bool:
     return isinstance(error, GitHubConnectionRefused) and error.code == _TOO_LARGE
 
 
@@ -713,10 +824,79 @@ async def _fact(name: str, read: Awaitable[_Value], *, missing: bool = True) -> 
     try:
         return await read
     except GitHubError as error:
-        too_large = isinstance(error, GitHubConnectionRefused) and error.code == _TOO_LARGE
-        if too_large or (missing and isinstance(error, GitHubPermissionDenied | GitHubNotFound)):
+        if _over_size(error) or (
+            missing and isinstance(error, GitHubPermissionDenied | GitHubNotFound)
+        ):
             return FactGap(name, error.message)
         raise
+
+
+async def _connection(
+    gh: GitHubClient,
+    query: str,
+    repository: str,
+    path: tuple[str, ...],
+    variables: Mapping[str, object],
+) -> tuple[list[Mapping[str, Any]] | None, list[str]]:
+    """Every node of the GraphQL connection at ``path``, and why any were left out. None when
+    none could be read: with no reason, GitHub answered null for the connection itself. An empty
+    list is GitHub saying there are none. A 401 raises: it says nothing of a permission."""
+
+    owner, _, name = repository.partition("/")
+    sent = {"owner": owner, "name": name, **variables, "cursor": None}
+    nodes: list[Mapping[str, Any]] | None = None
+    reasons: list[str] = []
+    seen: set[object] = set()
+    size = MAX_LIST_PAGE_SIZE
+
+    def outcome() -> tuple[list[Mapping[str, Any]] | None, list[str]]:
+        return (nodes or None) if reasons else nodes, reasons
+
+    def refused(error: GraphQLError) -> bool:
+        # On the way to the connection, or anywhere under it.
+        on_path = all(step == at for step, at in zip(error.path, path, strict=False))
+        return error.type == "FORBIDDEN" and on_path
+
+    while True:
+        try:
+            answer = await gh.graphql(
+                query, {**sent, "first": size}, repository=repository, accept=refused
+            )
+        except GitHubError as error:
+            if size > 1 and page_too_slow(error):
+                size //= 2
+                continue
+            denied = isinstance(error, GitHubPermissionDenied) and error.status == 403
+            if not (denied or _over_size(error)):
+                raise
+            reasons.append(error.message)
+            return outcome()
+        found: Any = answer.data
+        for step in path:
+            found = (found or {}).get(step)
+        page: Any = (found or {}).get("nodes")
+        if answer.accepted:
+            said = "; ".join(dict.fromkeys(error.message for error in answer.accepted))
+            reasons.append(f"This credential can't read all of it (FORBIDDEN): {said}")
+        elif page is None and (found or nodes is not None):
+            reasons.append("GitHub left a page of them out without saying why.")
+        elif None in (page or ()):
+            reasons.append(f"GitHub left out {page.count(None)} of them without saying why.")
+        if not found:
+            return outcome()
+        nodes = [*(nodes or ()), *(node for node in page or () if node)]
+        info = found.get("pageInfo") or {}
+        more = info.get("hasNextPage")
+        if more is None and not answer.accepted:
+            reasons.append("GitHub didn't say whether it has more of them.")
+        if not more:
+            return outcome()
+        cursor = info.get("endCursor")
+        if not cursor or cursor in seen:
+            reasons.append("GitHub has more, but no new page to read them from.")
+            return outcome()
+        seen.add(cursor)
+        sent["cursor"] = cursor
 
 
 async def _compare(
@@ -868,6 +1048,45 @@ def _rest_comment(item: Mapping[str, Any]) -> PullComment:
         created_at=_time(item.get("created_at")),
         updated_at=_time(item.get("updated_at")),
         url=item.get("html_url") or "",
+    )
+
+
+def _thread(node: Mapping[str, Any]) -> tuple[PullReviewThread | None, int]:
+    """A review thread, None for one only in a review its author hasn't submitted, and how many
+    of its comments, at least, weren't read: every thread has one, so none read is one missing."""
+
+    listed = node.get("comments") or {}
+    read = [comment for comment in listed.get("nodes") or () if comment]
+    ids = {comment.get("fullDatabaseId") for comment in read}
+    root = [comment for comment in (node.get("root") or {}).get("nodes") or () if comment]
+    read = [comment for comment in root if comment.get("fullDatabaseId") not in ids] + read
+    unread = max((_count(listed.get("totalCount")) or len(read) + 1) - len(read), 0)
+    submitted = [comment for comment in read if comment.get("state") != "PENDING"]
+    if read and not submitted:
+        return None, unread
+    thread = PullReviewThread(
+        id=node.get("id") or "",
+        path=node.get("path") or "",
+        line=node.get("line"),
+        original_line=node.get("originalLine"),
+        resolved=bool(node.get("isResolved")),
+        outdated=bool(node.get("isOutdated")),
+        comments=tuple(_thread_comment(comment) for comment in submitted),
+    )
+    return thread, unread
+
+
+def _thread_comment(comment: Mapping[str, Any]) -> PullReviewComment:
+    # A BigInt, which GraphQL writes as a string; its databaseId is deprecated.
+    number = comment.get("fullDatabaseId")
+    return PullReviewComment(
+        id=int(number) if number else None,
+        author=_graphql_login(comment.get("author")),
+        body=comment.get("body") or "",
+        created_at=_time(comment.get("createdAt")),
+        updated_at=_time(comment.get("updatedAt")),
+        url=comment.get("url") or "",
+        commit_id=(comment.get("commit") or {}).get("oid"),
     )
 
 
@@ -1088,6 +1307,7 @@ def _graphql_pull(
         comments=None,
         gaps=tuple(gaps),
         head_repository=(node.get("headRepository") or {}).get("nameWithOwner") or "",
+        author_association=node.get("authorAssociation"),
     )
 
 

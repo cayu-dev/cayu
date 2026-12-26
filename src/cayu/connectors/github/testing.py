@@ -19,6 +19,9 @@ a test asserts is empty in case the application caught the error; ``route()`` ad
 has no GraphQL engine: it answers ``read_pull``'s ``PullRequestCompare`` query from the pulls, and
 ``on_graphql(name, answer)`` answers any other named operation, as the test writes it. Refusal texts and orders that GitHub's documentation doesn't give were checked
 against GitHub itself, and say so where they are made.
+
+It also answers ``read_review_threads``' query, from the threads ``add_review_thread`` made;
+``forbid_graphql("reviewThreads")`` answers it as to a credential that may not read them.
 """
 
 from __future__ import annotations
@@ -76,6 +79,10 @@ _REF_FIELD = re.compile(
 )
 _COMPARE_HEAD = re.compile(r"compare\(\s*headRef:\s*\$(\w+)\s*\)")
 _COMPARE_OPERATION = "PullRequestCompare"
+_THREADS_OPERATION = "PullRequestReviewThreads"
+#: The GraphQL fields ``forbid_graphql`` refuses, and GitHub's words for it.
+_FORBIDDABLE = frozenset({"reviewThreads"})
+_FORBIDDEN = "Resource not accessible by integration"
 _PULL_REF = re.compile(r"refs/pull/(\d+)/head")
 #: What a merge method may be.
 _MERGE_METHODS = frozenset({"merge", "squash", "rebase"})
@@ -193,6 +200,29 @@ class Comment:
 
 
 @dataclass
+class ReviewThreadComment(Comment):
+    """A comment in a review thread; ``pending`` while its review isn't submitted, when only
+    its author sees it."""
+
+    commit_id: str = ""
+    pending: bool = False
+
+
+@dataclass
+class ReviewThread:
+    """A review thread on a file. ``line`` is where it is now: GitHub answers null once it is
+    ``outdated``, which a test sets with it."""
+
+    id: str
+    path: str
+    line: int | None = None
+    original_line: int | None = None
+    resolved: bool = False
+    outdated: bool = False
+    comments: list[ReviewThreadComment] = field(default_factory=list)
+
+
+@dataclass
 class IssueEvent:
     """An event in an issue's timeline, such as ``labeled`` (with its ``label``). The fake
     records ``labeled`` and ``unlabeled`` for the labels its writes change; a test adds any
@@ -235,6 +265,8 @@ class Issue:
     updated_at: datetime | None = None
     id: int = field(default=0, kw_only=True)
     sub_issues: list[int] = field(default_factory=list, kw_only=True)
+    #: Who the author is to the repository: ``OWNER``, ``MEMBER``, ``CONTRIBUTOR``, ...
+    author_association: str = field(default="NONE", kw_only=True)
 
 
 @dataclass
@@ -303,6 +335,7 @@ class PullRequest(Issue):
     merge_method: str | None = None
     reviews: list[Review] = field(default_factory=list)
     files: list[ChangedFile] = field(default_factory=list, kw_only=True)
+    review_threads: list[ReviewThread] = field(default_factory=list, kw_only=True)
 
 
 @dataclass
@@ -512,6 +545,7 @@ class FakeGitHub:
         self._taken: set[int] = set()
         self._faults: list[_Fault] = []
         self._graphql: dict[str, GraphQLAnswerer] = {}
+        self._forbidden: set[str] = set()
         self._routes: list[tuple[str, re.Pattern[str], Callable[[_Served], ConnectionResponse]]]
         self._routes = list(_ROUTES)
 
@@ -611,6 +645,43 @@ class FakeGitHub:
         review = Review(self.new_id(), author, **settings)
         pull.reviews.append(review)
         return review
+
+    def add_review_thread(
+        self,
+        repository: str,
+        number: int,
+        path: str,
+        body: str,
+        *,
+        author: str = "octocat",
+        **settings: Any,
+    ) -> ReviewThread:
+        """A review thread on ``path`` of a pull request, opened with a comment of ``body``."""
+
+        settings.setdefault("original_line", settings.get("line"))
+        thread = ReviewThread(f"PRRT_{self.new_id()}", path, **settings)
+        self.add_thread_comment(repository, number, thread, body, author=author)
+        self._pull(repository, number).review_threads.append(thread)
+        return thread
+
+    def add_thread_comment(
+        self,
+        repository: str,
+        number: int,
+        thread: ReviewThread,
+        body: str,
+        *,
+        author: str = "octocat",
+        **settings: Any,
+    ) -> ReviewThreadComment:
+        """The next comment of ``thread``, on the pull request's head unless ``commit_id`` says."""
+
+        head = _head(self.repository(repository), self._pull(repository, number))
+        settings.setdefault("commit_id", head)
+        now = self.clock()
+        comment = ReviewThreadComment(self.new_id(), body, author, now, now, **settings)
+        thread.comments.append(comment)
+        return comment
 
     def add_workflow_run(
         self, repository: str, head_sha: str, *, id: int | None = None, **settings: Any
@@ -895,6 +966,15 @@ class FakeGitHub:
 
         self._graphql[operation] = answer
 
+    def forbid_graphql(self, field_name: str) -> None:
+        """From now on, answer GraphQL's ``reviewThreads`` as to a credential that may not read
+        it: ``FORBIDDEN`` at the field's path. The field can't be null, so the pull request
+        that holds it is null in the data, as GraphQL specifies."""
+
+        if field_name not in _FORBIDDABLE:
+            raise ValueError(f"FakeGitHub forbids {', '.join(sorted(_FORBIDDABLE))} only.")
+        self._forbidden.add(field_name)
+
     def _download_transport(self) -> httpx.MockTransport:
         def serve(request: httpx.Request) -> httpx.Response:
             repository_id, _, job = request.url.path.removeprefix(_LOG_PATH).partition("/")
@@ -1009,6 +1089,12 @@ class FakeGitHub:
     def _issue(self, repository: str, number: int) -> Issue:
         return self.repository(repository).issues[number]
 
+    def _pull(self, repository: str, number: int) -> PullRequest:
+        pull = self._issue(repository, number)
+        if not isinstance(pull, PullRequest):
+            raise ValueError(f"{repository}#{number} isn't a pull request.")
+        return pull
+
     def _answer_graphql(self, call: Call) -> ConnectionResponse:
         document = call.json() or {}
         matched = _OPERATION.match(_COMMENT.sub(" ", str(document.get("query", ""))))
@@ -1016,6 +1102,9 @@ class FakeGitHub:
         answer = self._graphql.get(operation or "")
         if answer is None and operation == _COMPARE_OPERATION:
             return reply(200, self._compare_refs(document, call.repository or ""))
+        if answer is None and operation == _THREADS_OPERATION:
+            variables = document.get("variables") or {}
+            return reply(200, self._threads(call.repository or "", variables))
         if answer is None:
             raise self.unanswerable(
                 call,
@@ -1034,9 +1123,7 @@ class FakeGitHub:
         variables = document.get("variables") or {}
         found = self.repositories.get(repository.lower())
         if found is None:
-            missing = f"Could not resolve to a Repository with the name '{repository}'."
-            error = {"type": "NOT_FOUND", "path": ["repository"], "message": missing}
-            return {"data": {"repository": None}, "errors": [error]}
+            return _no_repository(repository)
         data: dict[str, Any] = {}
         for alias, name, fields in _REF_FIELD.findall(str(document.get("query", ""))):
             qualified = str(variables.get(name, ""))
@@ -1053,6 +1140,36 @@ class FakeGitHub:
                 answered["compare"] = _ref_compare(found, base, str(variables.get(head[1], "")))
             data[alias or "ref"] = answered
         return {"data": {"repository": data}}
+
+    def _threads(self, name: str, variables: Mapping[str, Any]) -> dict[str, Any]:
+        """``read_review_threads``' query, answered from the pull's ``review_threads``."""
+
+        repository = self.repositories.get(name.lower())
+        if repository is None:
+            return _no_repository(name)
+        number = variables["number"]
+        pull = repository.issues.get(number)
+        path = ["repository", "pullRequest"]
+        if not isinstance(pull, PullRequest):
+            missing = f"Could not resolve to a PullRequest with the number of {number}."
+            error = {"type": "NOT_FOUND", "path": path, "message": missing}
+            return {"data": {"repository": {"pullRequest": None}}, "errors": [error]}
+        if "reviewThreads" in self._forbidden:
+            error = {"type": "FORBIDDEN", "path": [*path, "reviewThreads"], "message": _FORBIDDEN}
+            return {"data": {"repository": {"pullRequest": None}}, "errors": [error]}
+        url = _html(repository, "pull", number)
+        page = self._connection(
+            variables, [_thread_node(url, thread) for thread in pull.review_threads]
+        )
+        return {"data": {"repository": {"pullRequest": {"reviewThreads": page}}}}
+
+    def _connection(self, variables: Mapping[str, Any], nodes: list[Any]) -> dict[str, Any]:
+        """The page of ``nodes`` a query's ``$first`` and ``$cursor`` ask for."""
+
+        start = int(variables.get("cursor") or 0)
+        end = start + min(variables["first"], self.page_size)
+        info = {"hasNextPage": end < len(nodes), "endCursor": str(end)}
+        return {"pageInfo": info, "nodes": nodes[start:end]}
 
     def _page(
         self,
@@ -1086,6 +1203,44 @@ class FakeGitHub:
             chunk if key is None else {**(extra or {}), "total_count": len(items), key: chunk}
         )
         return reply(200, body, headers)
+
+
+def _no_repository(name: str) -> dict[str, Any]:
+    missing = f"Could not resolve to a Repository with the name '{name}'."
+    error = {"type": "NOT_FOUND", "path": ["repository"], "message": missing}
+    return {"data": {"repository": None}, "errors": [error]}
+
+
+def _thread_node(url: str, thread: ReviewThread) -> dict[str, Any]:
+    """A review thread as GraphQL answers it, with its first comment and its last 100."""
+
+    comments = [
+        {
+            "fullDatabaseId": str(comment.id),
+            "state": "PENDING" if comment.pending else "SUBMITTED",
+            "body": comment.body,
+            "createdAt": _iso(comment.created_at),
+            "updatedAt": _iso(comment.updated_at),
+            "url": f"{url}#discussion_r{comment.id}",
+            # GraphQL names an App's bot without its [bot].
+            "author": {
+                "__typename": _user(comment.author)["type"],
+                "login": comment.author.removesuffix("[bot]"),
+            },
+            "commit": {"oid": comment.commit_id},
+        }
+        for comment in thread.comments
+    ]
+    return {
+        "id": thread.id,
+        "isResolved": thread.resolved,
+        "isOutdated": thread.outdated,
+        "path": thread.path,
+        "line": thread.line,
+        "originalLine": thread.original_line,
+        "root": {"nodes": comments[:1]},
+        "comments": {"totalCount": len(comments), "nodes": comments[-MAX_PER_PAGE:]},
+    }
 
 
 def _repository_named(path: str) -> str | None:
@@ -1194,6 +1349,7 @@ def _item_body(repository: Repository, issue: Issue) -> dict[str, Any]:
         "state": issue.state,
         "state_reason": issue.state_reason,
         "user": _user(issue.author),
+        "author_association": issue.author_association,
         "labels": [_label_body(repository, name) for name in issue.labels],
         "assignee": _user(issue.assignees[0]) if issue.assignees else None,
         "assignees": [_user(login) for login in issue.assignees],
@@ -2649,6 +2805,8 @@ def _is_user(r: _Served, login: str) -> bool:
     authors = {item.author for item in found.issues.values()}
     authors |= {comment.author for item in found.issues.values() for comment in item.comments}
     authors |= {review.author for pull in found.pulls for review in pull.reviews}
+    threads = [thread for pull in found.pulls for thread in pull.review_threads]
+    authors |= {comment.author for thread in threads for comment in thread.comments}
     known = r.fake.users | {r.fake.login} | set(found.permissions) | authors
     return login.casefold() in {user.casefold() for user in known}
 

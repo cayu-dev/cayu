@@ -2339,3 +2339,17 @@ def test_git_data_writes_the_fake_doesnt_model_are_unanswered() -> None:
             run(call)
 
     assert len(fake.unanswered) == len(calls)
+
+
+def test_the_authors_of_review_thread_comments_are_users() -> None:
+    fake = FakeGitHub(login=BOT)
+    fake.add_repository(REPO, private=False)
+    fake.add_pull(REPO, 1)
+    thread = fake.add_review_thread(REPO, 1, "src/a.py", "Leaks.", author="ana")
+    fake.add_thread_comment(REPO, 1, thread, "Fixed.", author="ben")
+
+    for login in ("ana", "ben"):
+        read = run(fake.client().get(f"/repos/{REPO}/collaborators/{login}/permission"))
+        assert read["permission"] == "read"
+    with pytest.raises(github.GitHubNotFound):
+        run(fake.client().get(f"/repos/{REPO}/collaborators/nobody/permission"))
