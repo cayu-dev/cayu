@@ -47,7 +47,7 @@ def stores(backend, tmp_path, request):
         return store, store
     if backend == "sqlite":
         return tuple(SQLiteSessionStore(tmp_path / "sessions.db") for _ in range(2))
-    dsn = request.getfixturevalue("postgres_dsn")
+    dsn = request.getfixturevalue("postgres_test_dsn")
     return tuple(PostgresSessionStore(dsn, schema_mode=SchemaMode.CREATE) for _ in range(2))
 
 
