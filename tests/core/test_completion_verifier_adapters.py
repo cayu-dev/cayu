@@ -5246,6 +5246,139 @@ def test_claim_renewal_cancellation_retains_settlement_evidence_after_publicatio
     assert all(secret not in str(item.message) for item in caught_warnings)
 
 
+def test_a_renewal_that_meets_its_own_decision_does_not_fail_the_verification() -> None:
+    class DecisionBeforeRenewalStore(InMemoryTaskStore):
+        """The heartbeat's renewal reaches the claim just after the owner's decision."""
+
+        verified_work_mutations_are_cancellation_quiescent = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.renewals = 0
+            self.renewing = asyncio.Event()
+            self.decided = asyncio.Event()
+            self.refused = asyncio.Event()
+
+        async def renew_completion_verification_claim(self, request):
+            self.renewals += 1
+            if self.renewals == 1:
+                return await super().renew_completion_verification_claim(request)
+            self.renewing.set()
+            await self.decided.wait()
+            try:
+                return await super().renew_completion_verification_claim(request)
+            except CompletionVerificationClaimLost:
+                self.refused.set()
+                raise
+
+        async def record_completion_decision(self, request):
+            await self.renewing.wait()
+            decision = await super().record_completion_decision(request)
+            self.decided.set()
+            await self.refused.wait()
+            return decision
+
+    async def scenario() -> None:
+        store = DecisionBeforeRenewalStore()
+        contract = _contract()
+        proposal_id = await _proposal(store, contract)
+        app = CayuApp(task_store=store, enable_logging=False)
+        app.register_completion_verifier(contract.verifier, RecordingVerifier(_accepted_decision()))
+        # The heartbeat renews after a quarter of the lease.
+        request = _execution_request(proposal_id, lease_seconds=4, timeout_seconds=3)
+        decision = await asyncio.wait_for(app.verify_completion_proposal(request), timeout=30)
+        assert decision == await store.load_completion_decision(request.decision_id)
+        assert store.renewals == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["live", "expired"])
+@pytest.mark.parametrize(
+    ("renewal", "reported"),
+    [
+        ("answered", None),
+        ("refused", None),
+        ("unanswered", None),
+        ("store-error", ConnectionError),
+        ("cancelled", RuntimeError),
+    ],
+)
+def test_only_the_end_of_the_claim_is_ignored_after_the_decision(
+    renewal: str, reported: type[Exception] | None, expired: bool
+) -> None:
+    """The decision is stored while a renewal is out; how that renewal ends varies.
+
+    ``live`` settles the heartbeat inside the lease, which cancels the renewal, and
+    ``expired`` after its local deadline, where the renewal is waited for.
+    """
+
+    class RenewalAroundDecisionStore(InMemoryTaskStore):
+        verified_work_mutations_are_cancellation_quiescent = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.renewals = 0
+            self.renewing = asyncio.Event()
+            self.settling = asyncio.Event()
+
+        async def renew_completion_verification_claim(self, request):
+            self.renewals += 1
+            if self.renewals == 1:
+                return await super().renew_completion_verification_claim(request)
+            answer = None
+            if renewal == "answered":
+                answer = await super().renew_completion_verification_claim(request)
+            self.renewing.set()
+            try:
+                await self.settling.wait()
+            except asyncio.CancelledError:
+                if renewal == "unanswered":
+                    raise
+            if renewal == "store-error":
+                raise ConnectionError("the connection dropped")
+            if renewal == "cancelled":
+                raise asyncio.CancelledError("the store stopped its own work")
+            return answer or await super().renew_completion_verification_claim(request)
+
+        async def record_completion_decision(self, request):
+            await self.renewing.wait()
+            decision = await super().record_completion_decision(request)
+            if expired:
+                # One second is the shortest lease; its local deadline passes here.
+                await asyncio.sleep(1.1)
+                if renewal != "unanswered":
+                    self.settling.set()
+                else:
+                    asyncio.get_running_loop().call_later(0.2, self.settling.set)
+            return decision
+
+    async def scenario() -> None:
+        store = RenewalAroundDecisionStore()
+        contract = _contract()
+        proposal_id = await _proposal(store, contract)
+        app = CayuApp(task_store=store, enable_logging=False)
+        app.register_completion_verifier(contract.verifier, RecordingVerifier(_accepted_decision()))
+        request = _execution_request(
+            proposal_id, lease_seconds=1 if expired else 4, timeout_seconds=0.9
+        )
+        verification = asyncio.wait_for(app.verify_completion_proposal(request), timeout=30)
+        if reported is None:
+            decision = await verification
+            assert decision == await store.load_completion_decision(request.decision_id)
+        else:
+            with pytest.raises((CompletionVerificationClaimLost, BaseExceptionGroup)) as captured:
+                await verification
+            if expired:
+                assert reported.__name__ in str(captured.value.__cause__)
+            else:
+                assert _exception_leaf_types(captured.value) == (reported,)
+            assert await store.load_completion_decision(request.decision_id) is not None
+        assert store.renewals == 2
+
+    asyncio.run(scenario())
+
+
 def test_grouped_adapter_failure_prunes_only_heartbeat_cancellation() -> None:
     class RenewalFailureStore(InMemoryTaskStore):
         verified_work_mutations_are_cancellation_quiescent = True

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from time import monotonic
 from typing import Any, ClassVar, NoReturn, TypeVar, cast
@@ -262,6 +262,8 @@ class _TaskStoreOwner:
 class _ClaimHeartbeatState:
     ownership_lost: asyncio.Future[BaseException]
     late_settlement_failure: BaseException | None = None
+    # The late failure was the store refusing the claim, not failing to answer.
+    late_refusal: bool = False
 
 
 @dataclass(slots=True)
@@ -310,6 +312,8 @@ class _ClaimLeaseHeartbeat:
     def raise_late_failure(self, expiry: BaseException, failure: BaseException) -> NoReturn:
         detached = _detached_verifier_failure(failure, redactor=self.coordinator._secret_redactor)
         self.state.late_settlement_failure = detached
+        # Detaching turns every type into a general verifier error, so keep it here.
+        self.state.late_refusal = isinstance(failure, CompletionVerificationClaimLost)
         raise expiry from detached
 
     def raise_cancellation(self, cancellation: asyncio.CancelledError) -> NoReturn:
@@ -590,6 +594,22 @@ def _is_claim_heartbeat_cancellation(
     """Recognize only the cancellation minted for one exact heartbeat failure."""
 
     return isinstance(error, asyncio.CancelledError) and _is_exception_marker(error, marker)
+
+
+def _only_the_claim_ended(failure: BaseException | None, state: _ClaimHeartbeatState) -> bool:
+    """Whether a heartbeat failure says that the claim ended and nothing else.
+
+    A renewal that failed for another reason after the deadline is chained to the
+    expiry, and one that was cancelled is grouped with it. Both are still failures.
+    """
+
+    if failure is None or (state.late_settlement_failure is not None and not state.late_refusal):
+        return False
+    remaining = _prune_exception_graph(
+        failure,
+        should_prune=lambda leaf: isinstance(leaf, CompletionVerificationClaimLost),
+    )
+    return remaining is None
 
 
 def _is_exception_marker(error: BaseException, marker: object) -> bool:
@@ -1717,6 +1737,11 @@ class CompletionVerifierCoordinator:
             raise_task_store_operation_failure(propagated)
         if heartbeat is not None:
             settlement = await self._settle_claim_heartbeat(heartbeat)
+            if _only_the_claim_ended(settlement.failure, heartbeat.state):
+                # The store recorded the decision under the live claim, which ends the
+                # claim. A renewal that was already waiting is then refused, or its
+                # deadline passes; neither says anything about the stored decision.
+                settlement = replace(settlement, failure=None)
             propagated = self._failure_after_heartbeat_settlement(
                 None,
                 settlement,
