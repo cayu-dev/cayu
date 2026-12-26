@@ -65,6 +65,7 @@ from cayu.sessions import _checkpoint_preservation as checkpoint_preservation
 from cayu.sessions import _interaction_receipts as interaction_receipts
 from cayu.sessions import _invocation_scope as invocation_scope
 from cayu.sessions import _model_stage_rules as model_stage_rules
+from cayu.sessions import _numbered_ids
 from cayu.sessions import _page_reads as page_reads
 from cayu.sessions import _runtime_publication as publication_contracts
 from cayu.sessions import _runtime_publication_rules as publication_rules
@@ -5584,6 +5585,39 @@ class SessionStore(ABC):
         """Load several sessions by ID; IDs with no session are absent from the result."""
 
         return await page_reads.load_sessions_one_by_one(self, session_ids)
+
+    async def load_last_numbered_session(
+        self, prefix: str, *, before: int | None = None
+    ) -> Session | None:
+        """The session with the greatest number under ``prefix``, or ``None``.
+
+        Reads only IDs of the form ``{prefix}n{digits}{number}``, where ``digits`` counts the
+        number's digits: ``job-n19`` is 9 and ``job-n210`` is 10. Any other ID is passed
+        over, so every store gives the same answer whatever its collation. ``before``
+        leaves out that number and those above it. ``prefix`` is ASCII letters, digits and
+        hyphens, and ends in a hyphen.
+
+        Under scoped data access a session the caller may not read raises
+        ``SessionAccessDenied``: skipping it would present an older session as the last.
+        """
+
+        bounds = _numbered_ids.bounds(prefix, before)
+        while (session_id := await self._last_numbered_session_id(prefix, *bounds)) is not None:
+            session = await self.load(session_id)
+            if session is not None:
+                return session
+            if await page_reads.page_reads_are_bounded():
+                from cayu.sessions.access import SessionAccessDenied
+
+                raise SessionAccessDenied()
+            # It was deleted since its ID was read.
+        return None
+
+    async def _last_numbered_session_id(self, prefix: str, after: str, before: str) -> str | None:
+        raise NotImplementedError(
+            f"{type(self).__name__} can't look up the last numbered session. "
+            "Implement load_last_numbered_session."
+        )
 
     async def load_session_lineages(self, session_ids: Sequence[str]) -> dict[str, SessionLineage]:
         """Which session each session runs under, without the rest of its row.

@@ -180,6 +180,7 @@ from cayu.runtime._session_abandonment import (
     STRANDED_APPROVAL_DENIAL_REASON,
     abandoned_session_from_checkpoint,
     abandoned_session_record,
+    held_work,
     stranded_approval_denial,
     stranded_approval_failure_event,
 )
@@ -6294,6 +6295,7 @@ class IncompleteSessionRecovery:
         metadata: dict[str, Any],
         waiting_on: str | None = None,
         check_only: bool = False,
+        unanswered_at_run_epoch: int | None = None,
     ) -> Session:
         """Fail a pending or interrupted session that nothing will continue.
 
@@ -6314,6 +6316,10 @@ class IncompleteSessionRecovery:
         session is refused; its interruption cancels the wake. Raises
         ``SessionStatusConflict`` otherwise. ``check_only`` runs these checks and
         returns the session without changing it.
+
+        ``unanswered_at_run_epoch`` closes only what nobody answered and nothing can
+        continue: the session is still interrupted at that run epoch, no decision has been
+        claimed, and it holds nothing except the approval ``waiting_on`` names.
         """
 
         from cayu.sessions import _foreground_child_checkpoint as foreground_child_checkpoint
@@ -6328,6 +6334,24 @@ class IncompleteSessionRecovery:
                 f"{session.status.value}."
             )
         checkpoint = await self._session_store.load_checkpoint(session.id)
+
+        def require_unanswered(session: Session, checkpoint: dict[str, Any] | None) -> None:
+            if unanswered_at_run_epoch is None:
+                return
+            held = held_work(checkpoint)
+            if waiting_on is not None:
+                held -= {
+                    pending_approval_reader.PENDING_TOOL_APPROVAL_CHECKPOINT_KEY,
+                    pending_rounds.PENDING_TOOL_ROUND_CHECKPOINT_KEY,
+                }
+            if (
+                held
+                or session.status is not SessionStatus.INTERRUPTED
+                or session.run_epoch != unanswered_at_run_epoch
+            ):
+                raise SessionStatusConflict("Session was answered or continued.")
+
+        require_unanswered(session, checkpoint)
         if ABANDONED_SESSION_CHECKPOINT_KEY in (checkpoint or {}):
             raise SessionStatusConflict("Session was already abandoned.")
         if PENDING_WAKE_CHECKPOINT_KEY in (checkpoint or {}):
@@ -6396,6 +6420,7 @@ class IncompleteSessionRecovery:
         def close(current_session: Session, current: dict[str, Any] | None) -> dict[str, Any]:
             if current_session.run_epoch != session.run_epoch:
                 raise SessionStatusConflict("Session changed before it was closed.")
+            require_unanswered(current_session, current)
             if pending_user_input is not None:
                 copied, durable_round = self._checkpoint_without_pending_user_input_round(
                     current_session, current, pending_user_input

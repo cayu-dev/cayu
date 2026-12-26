@@ -1743,6 +1743,10 @@ class PostgresSessionStore(
         async with self._connection() as conn, conn.cursor() as cur:
             return await page_read_ops.load_sessions(cur, page)
 
+    async def _last_numbered_session_id(self, prefix: str, after: str, before: str) -> str | None:
+        async with self._checked_read_cursor() as cur:
+            return await page_read_ops.last_numbered_session_id(cur, prefix, after, before)
+
     async def load_session_lineages(self, session_ids: Sequence[str]) -> dict[str, SessionLineage]:
         page = page_reads.page_session_ids(session_ids)
         if await page_reads.page_reads_are_bounded():

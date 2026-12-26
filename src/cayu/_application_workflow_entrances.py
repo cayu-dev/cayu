@@ -203,6 +203,51 @@ class WorkflowEntrances:
             self, agent_name, tool_name, arguments, session_id=session_id, fields=request_fields
         )
 
+    @_admitted_entrance
+    async def propose_tool_call_once(
+        self: CayuApp,
+        agent_name: str,
+        tool_name: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        subject: str,
+        ask_again: Callable[[ToolCallProposalOutcome], bool] | None = None,
+        **request_fields: Any,
+    ) -> ToolCallProposalOutcome:
+        """The current proposal about ``subject``, asking only when there is none.
+
+        For work that comes to the same question on every pass. ``subject`` names what
+        the question is about, such as ``f"pay-{invoice_id}"``, for this agent and tool.
+        The proposals are sessions with IDs of their own, titled with the subject: read
+        ``session_id`` from the outcome. The session store must implement ``load_last_numbered_session``.
+
+        - Nobody asked yet: ``propose_tool_call`` asks, with the same ``request_fields``.
+        - It waits, is being asked or carried out, ran, or was denied: it is returned. That
+          holds when ``arguments`` differ from the ones it was asked with: they are used
+          the next time the subject is asked about.
+        - It waits, but approving it here would be refused (``approval_refusal``): it is
+          closed with that reason and asked again. A person who answers first wins.
+        - It ended otherwise (failed, blocked, expired, closed, abandoned, or stopped
+          before anyone answered): ``ask_again`` gets that outcome and says whether to
+          ask again. Left out, everything is asked again except what a person had
+          approved and a call that may have had its effect.
+
+        Two callers at once raise one proposal; the other may read it as ``unsettled``
+        with no ``approval_id`` until it was asked. ``docs/runtime-contracts.md`` has the
+        table of every status. Attach a call to a task with ``propose_tool_call``.
+        """
+        from cayu.runtime._tool_call_subjects import propose_tool_call_once
+
+        return await propose_tool_call_once(
+            self,
+            agent_name,
+            tool_name,
+            arguments,
+            subject=subject,
+            ask_again=ask_again,
+            fields=request_fields,
+        )
+
     @_tracked_entrance
     async def read_tool_call_proposal(
         self: CayuApp, session_id: str

@@ -3488,6 +3488,7 @@ def test_agents_md_maps_user_requests_to_cayu_features(tmp_path: Path, capsys) -
         assert name in importlib.import_module(module_name).__all__, (module_name, name)
     for method in (
         "propose_tool_call",
+        "propose_tool_call_once",
         "read_tool_call_proposal",
         "run_tool_call_once",
         "raise_notice",

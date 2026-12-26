@@ -13,6 +13,7 @@ from typing import Any, LiteralString, cast
 from cayu._validation import DurableValueError
 from cayu.events import EventType
 from cayu.messages import MessageRole
+from cayu.sessions._numbered_ids import NUMBER_PATTERN
 from cayu.sessions._page_reads import count_child_runs_from
 from cayu.sessions.records import (
     EventRecord,
@@ -89,6 +90,27 @@ async def load_session_instance_ids(cur: Any, session_ids: Sequence[str]) -> dic
     )
     found = {row[0]: row[1] for row in await cur.fetchall()}
     return {session_id: found[session_id] for session_id in session_ids if session_id in found}
+
+
+# The primary key is in the database's collation, so only the plain comparisons and order let
+# it serve the read. Every collation orders the numbered IDs of one prefix alike, between
+# these bounds. Under one, another ID can sort in between too, such as one that differs in
+# case or punctuation: the exact prefix and the pattern keep it out.
+LAST_NUMBERED_SESSION_ID = """
+    SELECT id FROM cayu_sessions
+    WHERE id > %(after)s AND id < %(before)s AND starts_with(id, %(prefix)s)
+        AND substr(id, length(%(prefix)s) + 1) COLLATE "C" ~ %(pattern)s
+    ORDER BY id DESC LIMIT 1
+"""
+
+
+async def last_numbered_session_id(cur: Any, prefix: str, after: str, before: str) -> str | None:
+    await cur.execute(
+        LAST_NUMBERED_SESSION_ID,
+        {"prefix": prefix, "after": after, "before": before, "pattern": NUMBER_PATTERN},
+    )
+    row = await cur.fetchone()
+    return None if row is None else row[0]
 
 
 async def load_session_lineages(cur: Any, session_ids: Sequence[str]) -> dict[str, SessionLineage]:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 from contextlib import aclosing
 from datetime import timedelta
@@ -1022,57 +1021,6 @@ def test_session_abandoned_after_its_failure_reads_as_abandoned() -> None:
     assert before.status is after.status is ToolCallProposalStatus.UNSETTLED
     assert before.reason == after.reason == "Worker stopped."
     assert (before.abandoned, after.abandoned) == (False, True)
-
-
-def test_stranded_proposal_is_raised_again_once(tmp_path: Path) -> None:
-    """The guide's recipe, with two workers and one that died after its close."""
-
-    guide = Path(cayu.__file__).parent / "guides" / "long-running.md"
-    [recipe] = [
-        block
-        for block in re.findall(r"```python\n(.*?)```", guide.read_text("utf-8"), re.DOTALL)
-        if "async def current_proposal" in block
-    ]
-    namespace: dict = {}
-    exec(compile(recipe, "long-running", "exec"), namespace)
-    current_proposal = namespace["current_proposal"]
-
-    async def scenario():
-        path = tmp_path / "sessions.sqlite"
-        first = _approving(SQLiteSessionStore(path), FileIssue())
-        for session_id in ("shared", "died"):
-            await first.propose_tool_call(
-                "researcher", "file_issue", {"title": "Issue"}, session_id=session_id
-            )
-        await first.aclose()
-        app = _approving(SQLiteSessionStore(path), FileIssueV2())
-
-        async def propose(session_id):
-            return await app.propose_tool_call(
-                "researcher", "file_issue", {"title": "Issue"}, session_id=session_id
-            )
-
-        async def dies(session_id):
-            raise RuntimeError("worker died")
-
-        raced = await asyncio.gather(
-            *(current_proposal(app, "shared", propose) for _ in range(2)), return_exceptions=True
-        )
-        with pytest.raises(RuntimeError, match="worker died"):
-            await current_proposal(app, "died", dies)
-        recovered = await current_proposal(app, "died", propose)
-        again = await current_proposal(app, "shared", propose)
-        waiting = await app.session_store.query_pending_actions(PendingActionQuery())
-        await app.aclose()
-        return raced, recovered, again, waiting
-
-    raced, recovered, again, waiting = asyncio.run(scenario())
-    assert any(isinstance(item, ToolCallProposalOutcome) for item in raced)
-    assert recovered.session_id == "died-again" and again.session_id == "shared-again"
-    for outcome in (recovered, again):
-        assert outcome.status is ToolCallProposalStatus.PENDING_APPROVAL
-        assert outcome.approval_refusal is None
-    assert sorted(action.session.id for action in waiting.actions) == ["died-again", "shared-again"]
 
 
 class AdoptWhenAsked(ExecutionProfilePolicy):

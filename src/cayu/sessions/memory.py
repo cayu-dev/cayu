@@ -94,6 +94,7 @@ from cayu.sessions import _memory_transcripts as memory_transcripts
 from cayu.sessions import _model_failover_rules as model_failover_rules
 from cayu.sessions import _model_stage_publication as model_stage_publication
 from cayu.sessions import _model_stage_rules as model_stage_rules
+from cayu.sessions import _numbered_ids
 from cayu.sessions import _operation_records as operation_record_rules
 from cayu.sessions import _page_reads as page_reads
 from cayu.sessions import _paired_writes as paired_writes
@@ -2273,6 +2274,18 @@ class InMemorySessionStore(
             if session is None:
                 return None
             return session.model_copy(deep=True)
+
+    async def _last_numbered_session_id(self, prefix: str, after: str, before: str) -> str | None:
+        async with self._lock:
+            return max(
+                (
+                    session_id
+                    for session_id in self._sessions
+                    if after < session_id < before
+                    and _numbered_ids.session_number(prefix, session_id) is not None
+                ),
+                default=None,
+            )
 
     async def load_state(self, session_id: str) -> SessionStateSnapshot | None:
         session_id = require_clean_nonblank(session_id, "session_id")

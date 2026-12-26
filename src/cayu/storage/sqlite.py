@@ -2274,6 +2274,13 @@ class SQLiteSessionStore(
             lambda connection: page_read_ops.load_sessions(connection, page)
         )
 
+    async def _last_numbered_session_id(self, prefix: str, after: str, before: str) -> str | None:
+        return await self._run_read(
+            lambda connection: page_read_ops.last_numbered_session_id(
+                connection, prefix, after, before
+            )
+        )
+
     async def load_session_lineages(self, session_ids: Sequence[str]) -> dict[str, SessionLineage]:
         page = page_reads.page_session_ids(session_ids)
         if await page_reads.page_reads_are_bounded():

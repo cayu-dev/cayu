@@ -14,6 +14,7 @@ from typing import Any
 from cayu._validation import DurableValueError
 from cayu.events import EventType
 from cayu.messages import MessageRole
+from cayu.sessions._numbered_ids import NUMBER_GLOBS
 from cayu.sessions._page_reads import count_child_runs_from
 from cayu.sessions.checkpoints import INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY
 from cayu.sessions.records import (
@@ -119,6 +120,18 @@ def load_session_instance_ids(
     ).fetchall()
     found = {row["id"]: row["instance_id"] for row in rows}
     return {session_id: found[session_id] for session_id in session_ids if session_id in found}
+
+
+def last_numbered_session_id(
+    connection: sqlite3.Connection, prefix: str, after: str, before: str
+) -> str | None:
+    numbered = " OR ".join("substr(id, ?) GLOB ?" for _ in NUMBER_GLOBS)
+    row = connection.execute(
+        f"SELECT id FROM cayu_sessions WHERE id > ? AND id < ? AND ({numbered}) "
+        "ORDER BY id DESC LIMIT 1",
+        (after, before, *(value for glob in NUMBER_GLOBS for value in (len(prefix) + 1, glob))),
+    ).fetchone()
+    return None if row is None else row["id"]
 
 
 def load_session_lineages(

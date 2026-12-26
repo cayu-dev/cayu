@@ -448,6 +448,125 @@ _GATE_CHECKPOINT_KEYS = (
 )
 
 
+# Every key the runtime keeps in a session's checkpoint is in one of the next three tables.
+# At rest: a stopped session keeps it although nobody answers, stops or continues it.
+_AT_REST_CHECKPOINT_KEYS = frozenset(
+    {
+        "checkpoint_schema_version",
+        # Which build, settings and models the last run used, and how it was released.
+        "active_invocation_execution_profile",
+        "invocation_configuration",
+        "invocation_lifecycle_receipt",
+        "model_failover",
+        # How the last run ended, and its last published model step.
+        "settled_invocation_terminal_decision",
+        "last_model_step_publication",
+        "provider_operation_fallback_dispatch_ordinals",
+        # It stopped before its first input reached the transcript.
+        "initial_transcript_pending",
+        # What the context was built from, for a later run.
+        "automatic_recall",
+        "automatic_recall_history",
+        "before_stop_continuations",
+        "context_compaction",
+        "runtime_authored_user_message",
+        "usage_triggered_context",
+        # What one approval rests on and what its decision covered. Each names its approval,
+        # so readers ignore it once that is gone. Beside a waiting or claimed approval, the
+        # approval's own keys are the work.
+        "pending_tool_approval_knowledge",
+        "approval_resolution_knowledge",
+        # Its environments. Recovery cleans up after an ended session too.
+        "environment_factory_allocation_generations",
+        "environment_factory_allocation_identity",
+        "environment_factory_allocation_identity_binding",
+        "environment_factory_allocation_intents",
+        "environment_factory_allocation_owner",
+        "environment_factory_allocation_receipts",
+        "environment_factory_pending_disposals",
+        "environment_factory_reconnect",
+        "environment_factory_retired_disposals",
+        "shared_environment_allocations",
+    }
+)
+
+
+def _workspace_revisions_are_durable(value: Any) -> bool:
+    # A baseline is recorded before any call; a call that changes files moves the phase.
+    return type(value) is dict and all(
+        type(record) is dict and record.get("phase") == "durable" for record in value.values()
+    )
+
+
+def _no_operation_is_active(value: Any) -> bool:
+    # Finished operations stay as records.
+    return type(value) is dict and value.get("active_operation_id", value) is None
+
+
+# At rest or not by what the record says.
+_AT_REST_WHEN: dict[str, Callable[[Any], bool]] = {
+    "session_operations": _no_operation_is_active,
+    "workspace_checkpoints": _workspace_revisions_are_durable,
+}
+# Work: somebody may still answer, stop, publish, settle or continue something. ``held_work``
+# counts a key that is in no table as work too; this one says that it was considered.
+_WORK_CHECKPOINT_KEYS = frozenset(
+    {
+        # Waits for a person, a timer or a child session, or was just answered.
+        "ambiguous_pending_user_input",
+        "approval_resolution_intent",
+        "foreground_child_post_action_continuation",
+        "foreground_child_terminal",
+        "foreground_child_wait",
+        "foreground_parent_continuation",
+        "pending_tool_approval",
+        "pending_tool_round",
+        "pending_user_input",
+        "pending_wake",
+        "user_input_resolution_intent",
+        # Is being stopped, recovered or ended. An ending's events can still be owed.
+        "abandoned_session",
+        "incomplete_session_recovery_claim",
+        "invocation_terminal_decision",
+        "pending_interruption_cascade",
+        "pending_session_interrupt",
+        "recovery_plan_execution",
+        "work_attempt_recovery_authority",
+        # Its calls may have taken effect, or its files may not be copied back.
+        "abandoned_unreplayable_tool_round",
+        "pending_completion_finalization",
+        "workspace_observations",
+        # A provider, a queue or a publisher hasn't finished with it.
+        "__cayu_provider_operation_cancellation_claim_v1__",
+        "completion_result_event_publications",
+        "provider_operation_pending_resolution_disposition",
+        "queued_dispatch_terminal_receipts",
+        "session_run_operation",
+        # Other sessions, services or a person can still act through it.
+        "browser_controls",
+        "cayu:egress_authority_transition",
+        "durable_subagent_submission_seeds",
+        "durable_subagent_submissions",
+        "execution_snapshots",
+        "producer_output_owner",
+        "prompt_anatomy_transition_intents",
+        "session_continuations",
+        "session_exports",
+    }
+)
+
+
+def held_work(checkpoint: dict[str, Any] | None) -> set[str]:
+    """The checkpoint keys that may mean somebody still answers or continues the session."""
+
+    return {
+        key
+        for key, value in (checkpoint or {}).items()
+        if key not in _AT_REST_CHECKPOINT_KEYS
+        and not (key in _AT_REST_WHEN and _AT_REST_WHEN[key](value))
+    }
+
+
 def _retains_failed_round(session: Session, checkpoint: dict[str, Any] | None) -> bool:
     """Whether a failed session still holds a plain round, gated by nothing a person answers.
 
@@ -1162,6 +1281,33 @@ class SessionAbandonment:
                 )
             )
         return await self._finish(session, metadata=metadata, passes=passes)
+
+    async def close_unanswered(
+        self,
+        session: Session,
+        *,
+        reason: str,
+        closed_by: ResolutionActor,
+        waiting_on: str | None,
+    ) -> None:
+        """Close ``session`` as it was read, if nobody answered it and nothing continues it.
+
+        ``waiting_on`` names the approval it still waits on; without one it must hold
+        nothing. Unlike ``close`` this never takes a session over from a lost owner. Raises
+        ``SessionStatusConflict`` otherwise.
+        """
+
+        metadata = {"reason": reason, "resolved_by": resolution_actor_payload(closed_by)}
+        if waiting_on is not None:
+            waiting_on = await self._private_waiting_on(session.id, waiting_on)
+        await self._incomplete_recovery.close_waiting_session(
+            session.id,
+            reason=SESSION_CLOSED_REASON,
+            metadata=metadata,
+            waiting_on=waiting_on,
+            unanswered_at_run_epoch=session.run_epoch,
+        )
+        await self._finish(session, metadata=metadata, passes=[])
 
     async def _close_remaining_children(self, session_id: str, record: dict[str, Any]) -> None:
         """Close the open children a closed session left, as its own close would have.

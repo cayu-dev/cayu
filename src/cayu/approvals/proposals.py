@@ -352,6 +352,15 @@ def _require_secret_free_proposal(
             )
 
 
+def _require_secret_free_subject(redactor: SecretRedactor, *texts: str | None) -> None:
+    """Refuse a subject that would record a registered secret in its sessions' title."""
+
+    if any(text is not None and redactor.redact_text(text) != text for text in texts):
+        raise ValueError(
+            "The subject contains a registered secret; name what is asked about without it."
+        )
+
+
 def _require_unredacted_proposal_message(redactor: SecretRedactor, request: RunRequest) -> None:
     """Refuse a proposal whose stored message redaction would still change.
 

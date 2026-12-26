@@ -92,15 +92,32 @@ async def run_tool_call_once(
             f"Session {session_id!r} doesn't propose this call of {tool_name!r} by "
             f"{agent_name!r}. Use a different session id for a different call.",
         )
+    outcome, stopped = await read_or_continue(app, session, fields)
+    if stopped is not None:
+        raise stopped
+    return outcome
+
+
+async def read_or_continue(
+    app: CayuApp, session: Session, fields: Mapping[str, Any]
+) -> tuple[ToolCallProposalOutcome, Exception | None]:
+    """Where the session's call stands, continued first when its owner is lost.
+
+    For a call that isn't settled, the second value says why this process can't settle it:
+    ``SessionExecutionInProgress`` while another one holds the session, or the refusal to
+    continue it.
+    """
+
+    session_id = session.id
     refused = None
     if await _lost_its_owner(app, session):
         claimed = await _takeover_claimed(app, session_id)
         refused = await _take_over(app, session, fields)
         if refused is not None and claimed and not await _takeover_claimed(app, session_id):
             # That only fenced a takeover whose process died; now the call can continue.
-            session = await app.session_store.load(session_id)
-            if session is not None and await _lost_its_owner(app, session):
-                refused = await _take_over(app, session, fields)
+            released = await app.session_store.load(session_id)
+            if released is not None and await _lost_its_owner(app, released):
+                refused = await _take_over(app, released, fields)
     outcome = await app.read_tool_call_proposal(session_id)
     if outcome is None:
         raise RuntimeError(f"Session {session_id!r} was deleted while its call was read.")
@@ -109,12 +126,14 @@ async def run_tool_call_once(
         # one whose deadline passed. For any other the caller learns why it can't.
         current = await app.session_store.load(session_id)
         if current is not None and await _takeover_claimed(app, session_id):
-            raise SessionExecutionInProgress(session_id, current.status) from refused
+            held = SessionExecutionInProgress(session_id, current.status)
+            held.__cause__ = refused
+            return outcome, held
         if refused is not None:
-            raise refused
+            return outcome, refused
         if current is not None and current.status not in _SETTLED_STATUSES:
-            raise SessionExecutionInProgress(session_id, current.status)
-    return outcome
+            return outcome, SessionExecutionInProgress(session_id, current.status)
+    return outcome, None
 
 
 async def _lost_its_owner(app: CayuApp, session: Session) -> bool:

@@ -100,42 +100,30 @@ which is refused if a person answered first. It then reads `closed` with that `r
 and `closed_by`, so a withdrawal is not mistaken for a person's `denied` or for a lost
 worker's `unsettled`. After a deploy that changed the tool, a call can still wait while
 approving it would fail: `approval_refusal` then says why. Close it and propose it again
-under an ID derived from the first one.
+under another ID, or let `app.propose_tool_call_once(...)` do both.
 
-For a single proposal, `propose_payment` can return `await propose(f"pay-{invoice_id}")`
-directly. For retries, pass the same `propose(session_id)` callback to `current_proposal`:
+A worker that comes to the same question on every pass calls `app.propose_tool_call_once(...)`
+with a `subject`. It returns the current proposal about that subject, and asks only when there
+is none:
 
 ```python
-from cayu.approvals import ResolutionActor, ToolCallProposalStatus
-
-PROPOSER = ResolutionActor(subject="invoice-proposals")
-
-
 async def propose_payment(app, invoice_id):
-    async def propose(session_id):
-        return await app.propose_tool_call(  # .status is "pending_approval" until decided.
-            "invoices", "pay_invoice", {"invoice_id": invoice_id}, session_id=session_id)
-
-    return await current_proposal(app, f"pay-{invoice_id}", propose)
-
-
-async def current_proposal(app, session_id, propose):
-    """Propose once, and again under the next ID when this build can't run the last one."""
-    outcome = await app.read_tool_call_proposal(session_id)
-    if outcome is None:
-        return await propose(session_id)  # A session ID is used once, even by two workers.
-    if outcome.approval_refusal is not None:
-        await app.close_session(session_id, reason=outcome.approval_refusal,
-                                closed_by=PROPOSER, waiting_on=outcome.approval_id)
-        outcome = await app.read_tool_call_proposal(session_id)
-    if outcome.status is ToolCallProposalStatus.CLOSED and outcome.closed_by == PROPOSER:
-        return await current_proposal(app, f"{session_id}-again", propose)
-    return outcome
+    return await app.propose_tool_call_once(  # .status is "pending_approval" until decided.
+        "invoices", "pay_invoice", {"invoice_id": invoice_id}, subject=f"pay-{invoice_id}")
 ```
 
-`closed` means the call never started, so proposing it again can't repeat its effect. A
-call that had started stays `unsettled`. The derived ID lets a worker that died between the
-close and the proposal carry on, and stops two workers from each raising one.
+The outcome's `session_id` is the proposal's. What a person approved or denied is returned
+and not asked again on its own. A waiting call that `approval_refusal` names is closed with
+that reason and asked again. A call that failed or was blocked before anyone was asked,
+expired, was closed, or stopped before anyone answered is asked again too. To decide that
+yourself, pass `ask_again=`, a function that gets the ended proposal's outcome:
+`lambda outcome: False` never asks again, and `lambda outcome: outcome.status == "failed"`
+tries an approved call that failed once more. A person approves each new proposal.
+
+The proposal stays as it was asked when a later pass brings other arguments. Put what must
+be asked separately in the subject, or close the proposal to have it asked with the new ones.
+When two workers ask at once, one of them raises the proposal, and the other may read it as
+`unsettled` until it was asked. `docs/runtime-contracts.md` has the table of every status.
 
 ## React to approval outcomes
 
