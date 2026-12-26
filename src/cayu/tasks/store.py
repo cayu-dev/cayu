@@ -1371,11 +1371,15 @@ class TaskStore(ABC):
         *,
         after: tuple[datetime, str] | None = None,
         limit: int = 100,
+        query: TaskQuery | None = None,
     ) -> list[Task]:
         """List one stable page of expired attached owners using store-authoritative time.
 
         A task with no status reason or with a pending (non-retry) cancellation is
         listed; recovery hands off the first and settles the second as cancelled.
+        ``query`` keeps the tasks a worker claiming with it takes; without it every
+        such task is listed. Apply it before ``limit``, so that tasks outside it never
+        fill the page. Its ``status`` is ignored: every listed task is running.
         """
 
         raise NotImplementedError(

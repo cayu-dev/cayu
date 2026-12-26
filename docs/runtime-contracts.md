@@ -7758,7 +7758,7 @@ A task is not a PM-specific object. It is a generic work item that can represent
 - `release_interrupted_task_worker(TaskInterruptedHandoffRequest(...))`
 - `recover_interrupted_task_worker(TaskInterruptedHandoffRequest(...))`
 - `load_interrupted_task_handoff_receipt(task_id, handoff_id)`
-- `list_expired_interrupted_task_handoff_candidates(after=..., limit=...)`
+- `list_expired_interrupted_task_handoff_candidates(after=..., limit=..., query=...)`
 - `claim_interrupted_task_continuation(worker_id, query=..., handoff_id=..., task_id=..., expected=..., lease_seconds=..., after=..., scan_limit=...)`
 - `load_active_attached_task_worker(task_id, worker_id, session_id=..., session_instance_id=...)`
 - `load_direct_attached_task_resume(task_id, session_id=..., session_instance_id=...)`
@@ -8857,8 +8857,14 @@ rewriting the task as failed. The exact worker and lease remain attached until
 their store-authoritative expiry. A `run_task_worker(...)` with
 `recover_interrupted_handoffs=True` scans one stable
 `(lease_expires_at, task_id)` page and calls
-`recover_interrupted_task_worker(...)`. Shared worker pools should elect one
-scanner for a task store and leave the flag false on the other workers. Each
+`recover_interrupted_task_worker(...)`. The scan covers the tasks the worker's
+`query` matches, or every task in the store when the worker has no `query`; a
+worker neither recovers nor logs a task outside it. The store applies the query
+before the page limit, so other workers' tasks can't hide a worker's own. A
+shared pool should elect one scanner for each `query` its workers claim with and
+leave the flag false on the others. A task that no scanner's `query` matches
+stays `running` under its lost worker, and nothing recovers it on its own. See
+[Tasks no worker recovers](triggering-runs.md#tasks-no-worker-recovers). Each
 scheduler turn examines at most ten candidates, retains its cursor, and then
 yields to ordinary task claiming; it never drains an unbounded recovery backlog
 before fresh work or after the worker's stop or `max_tasks` boundary. Terminal,
@@ -9126,7 +9132,8 @@ existing interruption publication contract remains unchanged.
 
 Custom task stores opt in with `supports_interrupted_task_handoffs = True` only
 when release, receipt readback, expired-candidate discovery, and recovery have
-the same exact-operation and authoritative-time semantics. Their continuation
+the same exact-operation and authoritative-time semantics. Discovery takes the
+`query` of a worker that has one, and applies it before `limit`. Their continuation
 claim must return an exact, internally consistent
 `InterruptedTaskContinuationClaimPage`; Runtime rejects an untyped result before
 dispatching application code. Additive schema
@@ -9229,7 +9236,14 @@ from this process's first sight, on its monotonic clock), through
 `lease-expired-at:<lease expiry>`, and the declaring worker as the `SYSTEM`
 actor. `reconcile_abandoned_tasks(...)` settles, at once, every such task held
 by a worker outside caller-supplied live worker ids, with the caller's
-validator. Both settle only tasks whose fence is recorded, so a started claim
+validator. With `evidence_for=...` the caller decides each task: the function
+gets a detached copy of the task, at most once per call, and returns an
+`AbandonedTaskEvidence` or `None` to leave the task fenced. The recorded
+evidence id is `<evidence_id>:lease-expired-at:<lease expiry>`, and an outcome
+other than `quiescent` is cancelled even with `settlement="restart"`. An
+exception it raises is logged and leaves that task only. The store then checks
+the claim that was listed, so a claim that changed meanwhile is never settled.
+Both settle only tasks whose fence is recorded, so a started claim
 waits for reclamation. Rechecks after a filtered listing never override the
 store's expiry decision with the local clock.
 

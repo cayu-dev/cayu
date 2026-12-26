@@ -238,7 +238,9 @@ deployment claims the same tasks.
 A cancelled task that runs an agent session usually needs neither. Its session
 fences the old worker's run, so once the dead worker's lease expires, the next
 worker that recovers interrupted handoffs (long-running or `--until-idle`; every
-`run_task_worker` does unless it passes `recover_interrupted_handoffs=False`)
+`run_task_worker` does for the tasks its `query` matches unless it passes
+`recover_interrupted_handoffs=False`; see
+[Tasks no worker recovers](triggering-runs.md#tasks-no-worker-recovers))
 settles it as `cancelled` as soon as its session can be interrupted, whether the
 task was mid-turn, asleep in `sleep_until` or parked on an external wait. It never
 runs the model or a tool again for it. An ordinary model call left in flight is

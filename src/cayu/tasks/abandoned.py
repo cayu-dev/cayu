@@ -41,24 +41,40 @@ from hashlib import sha256
 from math import isfinite
 from time import monotonic
 
+from pydantic import BaseModel, ConfigDict, field_validator
+
 from cayu._clock import normalize_utc_datetime
 from cayu._validation import require_clean_nonblank
 from cayu.approvals.tools import ResolutionActor, ResolutionActorSource
 from cayu.tasks._cancellation import _deferrable_root
 from cayu.tasks._lease_clock import reports_lease_clock
 from cayu.tasks.cancellation import (
+    _POSITIVE_TASK_CANCELLATION_RECONCILIATION_OUTCOMES,
     _TASK_CANCELLATION_REQUESTED_REASON,
     _TASK_RETRY_CANCELLATION_REQUESTED_REASON,
+    _TASK_RETRY_RECONCILIATION_EVIDENCE_ID_MAX_BYTES,
+    _TASK_RETRY_RECONCILIATION_VERSION_MAX_BYTES,
+    TaskCancellationReconciliationOutcome,
 )
 from cayu.tasks.queries import TaskOrder, TaskQuery, copy_task_query
-from cayu.tasks.records import TASK_MAX_RESTARTS_LIMIT, Task, TaskClaimLost, TaskStatus
+from cayu.tasks.records import (
+    TASK_MAX_RESTARTS_LIMIT,
+    Task,
+    TaskClaimLost,
+    TaskStatus,
+    _validate_task_retry_reconciliation_identity,
+    copy_task,
+)
 from cayu.tasks.restart import (
     DEFAULT_MAX_ABANDONED_RESTARTS,
+    RESTART_LIMIT_EVIDENCE_PREFIX,
     TaskRestartLimitReached,
     abandoned_restarts_used,
     counted_restart,
     fenced_by_worker_loss,
+    left_by_restart,
     planned_stop_evidence,
+    require_application_evidence_id,
     restart_observed_abandoned_task,
     task_restart_limit,
 )
@@ -91,11 +107,89 @@ _WHOLE_PASS_SCAN_MAX = 100_000
 
 logger = logging.getLogger(__name__)
 
-#: The evidence id prefix of a task cancelled because it had used its restarts.
-_RESTART_LIMIT_EVIDENCE_PREFIX = "restart-limit-reached:"
-
 #: Called with each task cancelled because it had used its restarts after worker loss.
 RestartLimitHandler = Callable[[Task], Awaitable[None] | None]
+
+
+def _lease_evidence(lease_expires_at: datetime) -> str:
+    return f"lease-expired-at:{lease_expires_at.isoformat()}"
+
+
+#: What a store accepts for an evidence id, less the longest text a settlement adds to one.
+_EVIDENCE_ID_MAX_BYTES = _TASK_RETRY_RECONCILIATION_EVIDENCE_ID_MAX_BYTES - len(
+    f"{RESTART_LIMIT_EVIDENCE_PREFIX}{TASK_MAX_RESTARTS_LIMIT}:"
+    f":{_lease_evidence(datetime.max.replace(tzinfo=UTC))}"
+)
+
+
+class AbandonedTaskEvidence(BaseModel):
+    """What shows that a lost worker's task may be settled.
+
+    ``evidence_id`` identifies the fact, such as a receipt or another system's status of the
+    request. It is recorded with the expired lease after it, so the same fact can settle the
+    same task again after another worker loss. ``validator_id`` and ``validator_version`` name
+    the check that read it; left out, they are the caller's own. ``outcome`` says what became
+    of the task's effect. Only ``quiescent`` lets a restartable task run again. A task whose
+    effect completed or failed is cancelled, with the outcome recorded.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    evidence_id: str
+    outcome: TaskCancellationReconciliationOutcome = TaskCancellationReconciliationOutcome.QUIESCENT
+    validator_id: str | None = None
+    validator_version: str | None = None
+
+    @field_validator("evidence_id", "validator_id", "validator_version")
+    @classmethod
+    def validate_identity(cls, value: str | None, info) -> str | None:
+        if value is None:
+            return None
+        max_bytes = {
+            "evidence_id": _EVIDENCE_ID_MAX_BYTES,
+            "validator_id": _TASK_RETRY_RECONCILIATION_EVIDENCE_ID_MAX_BYTES,
+            "validator_version": _TASK_RETRY_RECONCILIATION_VERSION_MAX_BYTES,
+        }[info.field_name]
+        if info.field_name == "evidence_id":
+            require_application_evidence_id(value)
+        return _validate_task_retry_reconciliation_identity(
+            value, info.field_name, max_bytes=max_bytes
+        )
+
+    @field_validator("outcome")
+    @classmethod
+    def validate_outcome(
+        cls, value: TaskCancellationReconciliationOutcome
+    ) -> TaskCancellationReconciliationOutcome:
+        if value not in _POSITIVE_TASK_CANCELLATION_RECONCILIATION_OUTCOMES:
+            raise ValueError("outcome must be positive evidence; return None to leave the task.")
+        return value
+
+
+#: Returns the evidence for one task, or ``None`` to leave the task as it is.
+AbandonedTaskEvidenceProvider = Callable[
+    [Task], AbandonedTaskEvidence | None | Awaitable[AbandonedTaskEvidence | None]
+]
+
+
+async def _evidence_for(
+    provider: AbandonedTaskEvidenceProvider, task: Task
+) -> AbandonedTaskEvidence | None:
+    # One task's failure must not stop the others. Without evidence the task stays fenced.
+    try:
+        evidence = provider(copy_task(task))
+        if inspect.isawaitable(evidence):
+            evidence = await evidence
+        if evidence is not None and type(evidence) is not AbandonedTaskEvidence:
+            raise TypeError("evidence_for must return an AbandonedTaskEvidence or None.")
+        return evidence
+    except Exception:
+        logger.exception(
+            "Reading the evidence for fenced task %s (type %s) failed; it is left as it is.",
+            task.id,
+            task.type,
+        )
+        return None
 
 
 def cancelled_at_restart_limit(task: Task) -> bool:
@@ -112,7 +206,7 @@ def cancelled_at_restart_limit(task: Task) -> bool:
     reconciliation = task.status_payload.get("cancellation_reconciliation")
     evidence = reconciliation.get("evidence") if type(reconciliation) is dict else None
     evidence_id = evidence.get("evidence_id") if type(evidence) is dict else None
-    return type(evidence_id) is str and evidence_id.startswith(_RESTART_LIMIT_EVIDENCE_PREFIX)
+    return type(evidence_id) is str and evidence_id.startswith(RESTART_LIMIT_EVIDENCE_PREFIX)
 
 
 async def _notify_restart_limit(handler: RestartLimitHandler | None, task: Task) -> None:
@@ -263,6 +357,7 @@ def _fenced_task_settlement(task: Task) -> str:
         return (
             f"it is attached to session {task.session_id}, so it can't be restarted after "
             "worker loss: a task worker that recovers interrupted handoffs (the default) "
+            "and whose query matches the task "
             "settles it as cancelled once its session can be interrupted, unless the "
             "session needs a person or waits on a subagent; then settle the session first "
             "and reconcile the task with TaskStore.reconcile_task_cancellation"
@@ -451,6 +546,7 @@ async def reconcile_abandoned_tasks(
     settlement: AbandonedTaskSettlement | str = AbandonedTaskSettlement.CANCEL,
     max_restarts: int = DEFAULT_MAX_ABANDONED_RESTARTS,
     on_restart_limit_reached: RestartLimitHandler | None = None,
+    evidence_for: AbandonedTaskEvidenceProvider | None = None,
 ) -> list[Task]:
     """Settle fenced tasks held by workers the caller knows are gone; return the settled tasks.
 
@@ -489,6 +585,14 @@ async def reconcile_abandoned_tasks(
     is logged and the task stays cancelled. A process that stops between the two
     never calls it for that task; :func:`cancelled_at_restart_limit` finds such tasks
     among the cancelled ones later.
+
+    ``evidence_for`` decides each task on its own. It is called (and awaited, if it
+    returns an awaitable) with a copy of each task that would be settled, just before
+    that task's settlement and at most once per call. It returns an
+    :class:`AbandonedTaskEvidence`, or ``None`` to leave the task fenced for a later
+    call. If it raises, the error is logged, that task is left and the others go on.
+    It may take its time: the settlement names the claim that was listed, so a task
+    that was settled, restarted or claimed again meanwhile is skipped.
     """
 
     if isinstance(live_worker_ids, str):
@@ -512,6 +616,7 @@ async def reconcile_abandoned_tasks(
         settlement=settlement,
         max_restarts=max_restarts,
         on_restart_limit_reached=on_restart_limit_reached,
+        evidence_for=evidence_for,
     )
 
 
@@ -544,7 +649,7 @@ async def _settle_abandoned(
     settlement: AbandonedTaskSettlement,
     max_restarts: int,
     on_restart_limit_reached: RestartLimitHandler | None = None,
-    evidence_for: Callable[[Task], str] | None = None,
+    evidence_for: AbandonedTaskEvidenceProvider | None = None,
     planned: Callable[[Task], bool] | None = None,
     blocked: set[_FenceKey] | None = None,
 ) -> list[Task]:
@@ -552,13 +657,24 @@ async def _settle_abandoned(
     from cayu.tasks.worker_stops import forget_task_worker_stop, tasks_of_stopped_workers
 
     tasks = list(tasks)
+    if evidence_for is not None:
+        # Pages read one after another can show a task twice: ask once, about the later one.
+        tasks = list({task.id: task for task in tasks}.values())
     stopped = await tasks_of_stopped_workers(task_store, tasks)
     settled: list[Task] = []
     for task in tasks:
         assert task.lease_expires_at is not None
-        evidence_id = f"lease-expired-at:{task.lease_expires_at.isoformat()}"
+        evidence_id = _lease_evidence(task.lease_expires_at)
+        outcome = TaskCancellationReconciliationOutcome.QUIESCENT
+        check_id, check_version = validator_id, validator_version
         if evidence_for is not None:
-            evidence_id = f"{evidence_for(task)}:{evidence_id}"
+            evidence = await _evidence_for(evidence_for, task)
+            if evidence is None:
+                continue
+            evidence_id = f"{evidence.evidence_id}:{evidence_id}"
+            outcome = evidence.outcome
+            check_id = evidence.validator_id or validator_id
+            check_version = evidence.validator_version or validator_version
         # Its worker, or the platform, said it was asked to stop: the loss is no sign of a bad
         # handler, so a restart after it isn't counted.
         asked = task.id in stopped or (planned is not None and planned(task))
@@ -566,22 +682,27 @@ async def _settle_abandoned(
         try:
             if (
                 settlement is AbandonedTaskSettlement.RESTART
+                and outcome is TaskCancellationReconciliationOutcome.QUIESCENT
                 and task.restartable
                 and fenced_by_worker_loss(task)
             ):
                 try:
-                    settled.append(
-                        await restart_observed_abandoned_task(
-                            task_store,
-                            task,
-                            validator_id=validator_id,
-                            validator_version=validator_version,
-                            evidence_id=planned_stop_evidence(evidence_id)
-                            if asked
-                            else evidence_id,
-                            max_restarts=max_restarts,
-                        )
+                    restarted = await restart_observed_abandoned_task(
+                        task_store,
+                        task,
+                        validator_id=check_id,
+                        validator_version=check_version,
+                        evidence_id=planned_stop_evidence(evidence_id) if asked else evidence_id,
+                        max_restarts=max_restarts,
                     )
+                    if not left_by_restart(task, restarted):
+                        # Another pass restarted it on the same evidence, and it moved on. What
+                        # it is now, and any stop recorded since, belongs to its new worker.
+                        logger.info(
+                            "Fenced task %s was already restarted and has moved on.", task.id
+                        )
+                        continue
+                    settled.append(restarted)
                     if task.id in stopped:
                         await forget_task_worker_stop(task_store, task.id)
                     continue
@@ -593,20 +714,19 @@ async def _settle_abandoned(
                         task.type,
                         exc.restarts,
                     )
-                    evidence_id = (
-                        f"{_RESTART_LIMIT_EVIDENCE_PREFIX}{exc.max_restarts}:{evidence_id}"
-                    )
+                    evidence_id = f"{RESTART_LIMIT_EVIDENCE_PREFIX}{exc.max_restarts}:{evidence_id}"
                     at_limit = True
             # Bound to the claim that was listed, so a claim that changed since
             # (for example a replacement worker) is skipped, never cancelled.
             result = await _reconcile_observed_abandoned_task_cancellation(
                 task_store,
                 task,
-                validator_id=validator_id,
-                validator_version=validator_version,
+                validator_id=check_id,
+                validator_version=check_version,
                 evidence_id=evidence_id,
                 reconciled_by=reconciled_by,
                 automatic=True,
+                outcome=outcome,
             )
         except (TaskTerminalizationConflict, TaskClaimLost) as exc:
             if blocked is not None and isinstance(exc, _LocalExecutionAttemptBlocked):
@@ -914,6 +1034,8 @@ __all__ = [
     "RESTART_ABANDONED_ENV",
     "SINGLE_WORKER_VALIDATOR_ID",
     "SINGLE_WORKER_VALIDATOR_VERSION",
+    "AbandonedTaskEvidence",
+    "AbandonedTaskEvidenceProvider",
     "AbandonedTaskSettlement",
     "abandoned_task_settlement",
     "cancelled_at_restart_limit",

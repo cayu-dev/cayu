@@ -854,7 +854,8 @@ def _fenced_next_steps(report: dict[str, Any], *, settle: bool) -> list[str]:
     if count := ways.count("session_recovery"):
         lines.append(
             f"{_tasks(count)} attached to a session: a task worker that recovers interrupted "
-            "sessions (the default) settles it as cancelled with the session, unless the session "
+            "sessions (the default) and whose query matches the task "
+            "settles it as cancelled with the session, unless the session "
             "needs a person or waits on a subagent. `cayu inspect --fenced-tasks` gives the step "
             "for that."
         )

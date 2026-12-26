@@ -43,7 +43,7 @@ from cayu.cli.task import cancellation_summary
 from cayu.server import ServerConfig, create_server
 from cayu.server.auth import BasicAuth
 from cayu.storage import SQLiteTaskStore
-from cayu.tasks import TaskCreate, TaskStatus, reconcile_abandoned_task_cancellation, session_wakes
+from cayu.tasks import TaskCreate, TaskStatus, session_wakes
 from cayu.tasks import worker as task_worker
 from cayu.tasks.abandoned import SINGLE_WORKER_VALIDATOR_ID
 from cayu.tasks.cancellation import (
@@ -390,7 +390,10 @@ def test_show_tells_the_same_settlement_locally_through_a_server_and_from_a_clou
 def test_application_evidence_that_only_looks_like_cayus_is_read_without_its_numbers(
     evidence_id: str, kind: str, tmp_path: Path, request: Any, capsys: Any
 ) -> None:
-    """Evidence ids are the application's to choose, so a number in one may not parse."""
+    """Evidence ids are the application's to choose, so a number in one may not parse.
+
+    The settlement helpers refuse the first one; a store given it directly keeps it.
+    """
 
     async def run() -> None:
         clock = _Clock(datetime.now(UTC))
@@ -401,12 +404,13 @@ def test_application_evidence_that_only_looks_like_cayus_is_read_without_its_num
             await _die(app, _dies)
             await _expire("sqlite", clock)
             await _next_worker(app)
-            await reconcile_abandoned_task_cancellation(
+            await task_worker._reconcile_observed_abandoned_task_cancellation(
                 tasks,
-                "scan",
+                await tasks.load_task("scan"),
                 validator_id="ops.worker-registry",
                 validator_version="1",
                 evidence_id=evidence_id,
+                reconciled_by=None,
             )
         finally:
             await app.aclose()

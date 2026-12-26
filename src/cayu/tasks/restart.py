@@ -37,6 +37,18 @@ DEFAULT_MAX_ABANDONED_RESTARTS = 2
 #: every release reads, rather than as a new kind of record, which an older one would refuse.
 PLANNED_STOP_EVIDENCE_PREFIX = "planned-stop:"
 
+#: Begins the evidence of a cancellation because the task had used its restarts.
+RESTART_LIMIT_EVIDENCE_PREFIX = "restart-limit-reached:"
+
+
+def require_application_evidence_id(evidence_id: str) -> str:
+    """``evidence_id``, refused when it begins as one Runtime adds and reads as its own."""
+
+    for prefix in (PLANNED_STOP_EVIDENCE_PREFIX, RESTART_LIMIT_EVIDENCE_PREFIX):
+        if evidence_id.startswith(prefix):
+            raise ValueError(f"evidence_id must not begin with {prefix!r}, which Cayu adds itself.")
+    return evidence_id
+
 
 class TaskRestartLimitReached(Exception):
     """A restartable task already used every restart after worker loss it may have."""
@@ -387,6 +399,7 @@ async def restart_abandoned_task(
         ("evidence_id", evidence_id),
     ):
         require_clean_nonblank(value, name)
+    require_application_evidence_id(evidence_id)
     current = await task_store.load_task(task_id)
     if current is None:
         raise TaskTerminalizationConflict("Abandoned task restart lost its task.")
@@ -409,9 +422,22 @@ async def restart_abandoned_task(
         evidence_id=planned_stop_evidence(evidence_id) if stopped else evidence_id,
         max_restarts=max_restarts,
     )
-    if stopped:
+    if stopped and left_by_restart(current, restarted):
         await forget_task_worker_stop(task_store, task_id)
     return restarted
+
+
+def left_by_restart(observed: Task, restarted: Task) -> bool:
+    """Whether ``restarted`` is still as the restart of ``observed``'s lost claim left it.
+
+    A store answers a repeated restart with the task as it is now, which another worker may
+    have claimed or ended since. Every claim and release advances the claim generation.
+    """
+
+    return (
+        restarted.status is TaskStatus.PENDING
+        and restarted.claim_generation <= observed.claim_generation + 1
+    )
 
 
 async def restart_observed_abandoned_task(

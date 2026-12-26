@@ -5988,11 +5988,16 @@ class SQLiteTaskStore(TaskStore):
         *,
         after: tuple[datetime, str] | None = None,
         limit: int = 100,
+        query: TaskQuery | None = None,
     ) -> list[Task]:
         after, limit = prepare_interrupted_task_handoff_candidate_page(
             after=after,
             limit=limit,
         )
+        query = copy_task_query(query)
+        _ensure_claim_query_supported(query)
+        query_clauses, query_params = self._task_filter_clauses(query)
+        query_sql = "".join(f"AND {clause} " for clause in query_clauses)
         after_clause = ""
         after_params: tuple[str, ...] = ()
         if after is not None:
@@ -6011,12 +6016,14 @@ class SQLiteTaskStore(TaskStore):
                 "WHERE cayu_work_attempt_admissions.task_id = cayu_tasks.id"
                 ") "
                 f"{after_clause}"
+                f"{query_sql}"
                 "ORDER BY lease_expires_at ASC, id ASC LIMIT ?",
                 (
                     str(TaskStatus.RUNNING),
                     sqlite_records.format_datetime(self._ownership_clock()),
                     _TASK_CANCELLATION_REQUESTED_REASON,
                     *after_params,
+                    *query_params,
                     limit,
                 ),
             ).fetchall()

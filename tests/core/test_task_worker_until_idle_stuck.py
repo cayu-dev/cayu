@@ -397,7 +397,7 @@ def test_until_idle_retries_a_failed_recovery_pass_once_before_it_reports(
         app = CayuApp(task_store=store, enable_logging=False)
         calls = []
 
-        async def recover(_app, _store, *, worker_id, after, limit, stop):
+        async def recover(_app, _store, *, worker_id, after, limit, stop, query=None):
             calls.append(after)
             return passes[min(len(calls), len(passes)) - 1]
 

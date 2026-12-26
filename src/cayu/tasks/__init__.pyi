@@ -10,6 +10,8 @@ from cayu.tasks._terminalization import (
     settle_task_retry_attempt_with_retry as settle_task_retry_attempt_with_retry,
 )
 from cayu.tasks._terminalization import terminalize_task_with_retry as terminalize_task_with_retry
+from cayu.tasks.abandoned import AbandonedTaskEvidence as AbandonedTaskEvidence
+from cayu.tasks.abandoned import AbandonedTaskEvidenceProvider as AbandonedTaskEvidenceProvider
 from cayu.tasks.abandoned import AbandonedTaskSettlement as AbandonedTaskSettlement
 from cayu.tasks.abandoned import cancelled_at_restart_limit as cancelled_at_restart_limit
 from cayu.tasks.abandoned import is_fenced_after_worker_loss as is_fenced_after_worker_loss

@@ -102,6 +102,9 @@ await reconcile_abandoned_tasks(
 
 `reconcile_abandoned_tasks` restarts each restartable fenced task held by a
 worker outside `live_worker_ids` and cancels the others as before.
+When tasks need different proof, pass `evidence_for=`: a function, sync or async,
+that gets each task and returns an `AbandonedTaskEvidence(evidence_id=..., outcome=...)`,
+or `None` to leave that task for a later call.
 `restart_abandoned_task(task_store, task_id, validator_id=...,
 validator_version=..., evidence_id=...)` restarts one task when you have
 evidence for that task alone.
@@ -160,7 +163,7 @@ Four things can settle a fenced task, and each needs something different:
 | --- | --- | --- |
 | Cayu Cloud's exit record | A worker id from `cloud_worker_id`, and a record that its run stopped. Any number of workers | On a task worker's cadence, or now with `cayu task fenced --settle` |
 | The declared single worker | `reconcile_abandoned_after_s`, with `restart_abandoned=True` to restart | At that worker's first look once the lease has been expired that long |
-| Session recovery | A task attached to a session, and a task worker that recovers interrupted sessions (the default) | When the session can be interrupted. The task is cancelled with it; a session that needs a person or waits on a subagent is settled first |
+| Session recovery | A task attached to a session, and a task worker whose `query` matches it and that recovers interrupted sessions (the default) | When the session can be interrupted. The task is cancelled with it; a session that needs a person or waits on a subagent is settled first |
 | A person | Knowing that the old worker is gone | `cayu inspect --fenced-tasks` gives the step for each task |
 
 `cayu task fenced` (`--application NAME` for an Agent on Cayu Cloud) says for each task which

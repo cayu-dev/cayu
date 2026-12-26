@@ -3838,11 +3838,14 @@ class InMemoryTaskStore(TaskStore):
         *,
         after: tuple[datetime, str] | None = None,
         limit: int = 100,
+        query: TaskQuery | None = None,
     ) -> list[Task]:
         after, limit = prepare_interrupted_task_handoff_candidate_page(
             after=after,
             limit=limit,
         )
+        query = copy_task_query(query)
+        _ensure_claim_query_supported(query)
         async with self._lock:
             now = self._ownership_clock()
             candidates = sorted(
@@ -3858,6 +3861,7 @@ class InMemoryTaskStore(TaskStore):
                     and task.status_reason in {None, _TASK_CANCELLATION_REQUESTED_REASON}
                     and self._latest_admission_id_by_task.get(task.id) is None
                     and (after is None or (task.lease_expires_at, task.id) > after)
+                    and _task_matches_claim_filter(task, query)
                 ),
                 key=lambda task: (task.lease_expires_at, task.id),
             )

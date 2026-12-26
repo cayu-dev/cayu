@@ -203,7 +203,7 @@ from cayu.tasks.handoff import (
     new_interrupted_task_continuation_handoff_id,
     prepare_interrupted_task_handoff,
 )
-from cayu.tasks.queries import TaskQuery
+from cayu.tasks.queries import TaskQuery, _task_matches_claim_filter
 from cayu.tasks.records import (
     _HELD_TASK_STATUSES,
     _TERMINAL_TASK_STATUSES,
@@ -213,7 +213,7 @@ from cayu.tasks.records import (
     TaskStatus,
     copy_task,
 )
-from cayu.tasks.restart import fenced_by_worker_loss
+from cayu.tasks.restart import fenced_by_worker_loss, require_application_evidence_id
 from cayu.tasks.retry import (
     TaskRetryAttemptDisposition,
     TaskRetryAttemptReport,
@@ -445,6 +445,7 @@ async def reconcile_abandoned_task_cancellation(
         ("evidence_id", evidence_id),
     ):
         require_clean_nonblank(value, name)
+    require_application_evidence_id(evidence_id)
     current = await task_store.load_task(task_id)
     if current is None:
         raise TaskTerminalizationConflict("Abandoned task cancellation lost its task.")
@@ -469,6 +470,9 @@ async def _reconcile_observed_abandoned_task_cancellation(
     evidence_id: str,
     reconciled_by: ResolutionActor | None,
     automatic: bool = False,
+    outcome: TaskCancellationReconciliationOutcome = (
+        TaskCancellationReconciliationOutcome.QUIESCENT
+    ),
 ) -> Task:
     """Cancel the exact fenced claim ``current`` shows; the store refuses a changed claim."""
 
@@ -503,6 +507,11 @@ async def _reconcile_observed_abandoned_task_cancellation(
                 "validator_id": validator_id,
                 "validator_version": validator_version,
                 "evidence_id": evidence_id,
+                **(
+                    {}
+                    if outcome is TaskCancellationReconciliationOutcome.QUIESCENT
+                    else {"outcome": outcome.value}
+                ),
             },
             "abandoned_task_cancellation",
         )
@@ -518,6 +527,7 @@ async def _reconcile_observed_abandoned_task_cancellation(
         validator_version=validator_version,
         evidence_id=evidence_id,
         evidence_sha256=evidence_sha256,
+        outcome=outcome,
     )
     if automatic and _deferrable_root(current):
         result = await _retry_ambiguous_recovery(
@@ -758,8 +768,12 @@ async def run_task_worker(
       ``cloud_worker_id`` match. ``None`` (the default) turns it on there unless
       ``cayu worker --no-cloud-exit-settlement`` turned it off; ``False`` turns it off.
       It needs ``reclaim`` or ``reconcile_abandoned_after_s``, which run that cadence.
-    - ``recover_interrupted_handoffs`` owns bounded recovery of expired attached
-      task workers. Elect one such scanner for each shared task store.
+    - ``recover_interrupted_handoffs`` owns bounded recovery of attached tasks whose
+      worker's lease expired. It covers the tasks ``query`` matches, or every task in
+      the store without a ``query``. Workers with the same ``query`` need one such
+      scanner between them. A task no scanner's ``query`` matches stays held by its
+      lost worker, and no worker logs it: keep a worker for each task type until its
+      tasks have ended.
     - ``interrupted_handoff_recovery_every_s`` controls the scanner's exhausted
       rescan cadence independently of claim and expired-lease polling.
     - ``recovered_interrupted_task_handler`` makes this worker available to claim
@@ -1266,6 +1280,7 @@ async def run_task_worker(
                         after=expired_handoff_after,
                         limit=_INTERRUPTED_HANDOFF_RECOVERY_BATCH_SIZE,
                         stop=slot_stop,
+                        query=query,
                     )
                 finally:
                     _RECOVERY_TASK_STORE_OUTAGE.reset(outage_token)
@@ -4382,6 +4397,9 @@ def _owner_lost_cancellation_request(
     validator_version: str,
     evidence_id: str,
     evidence_sha256: str,
+    outcome: TaskCancellationReconciliationOutcome = (
+        TaskCancellationReconciliationOutcome.QUIESCENT
+    ),
 ) -> TaskCancellationReconciliationRequest:
     """Build the exact owner-lost reconciliation for a cancellation-fenced task's claim."""
 
@@ -4430,7 +4448,7 @@ def _owner_lost_cancellation_request(
         reconciliation_requested_at=quiescence_validated_at,
         reconciled_by=reconciled_by,
         evidence=TaskCancellationReconciliationEvidence(
-            outcome=TaskCancellationReconciliationOutcome.QUIESCENT,
+            outcome=outcome,
             validator_id=validator_id,
             validator_version=validator_version,
             evidence_id=evidence_id,
@@ -5387,8 +5405,12 @@ async def _recover_expired_interrupted_task_handoffs(
     after: tuple[datetime, str] | None,
     limit: int,
     stop: asyncio.Event | None,
+    query: TaskQuery | None = None,
 ) -> _InterruptedHandoffRecoveryPage:
-    """Recover at most one store page before yielding to ordinary task work."""
+    """Recover at most one store page before yielding to ordinary task work.
+
+    Only tasks ``query`` matches are read: another worker's are neither recovered nor logged.
+    """
 
     # A worker's outage marks a lost task store on these task-store reads only.
     store_outage = _RECOVERY_TASK_STORE_OUTAGE.get()
@@ -5397,6 +5419,7 @@ async def _recover_expired_interrupted_task_handoffs(
         lambda: task_store.list_expired_interrupted_task_handoff_candidates(
             after=after,
             limit=limit,
+            **({} if query is None else {"query": query}),
         )
     )
     recovered = 0
@@ -5436,6 +5459,8 @@ async def _recover_expired_interrupted_task_handoffs(
             or current.session_id != task.session_id
             or current.session_instance_id != task.session_instance_id
             or current.status_reason != task.status_reason
+            # Also when a custom store doesn't apply the query.
+            or (query is not None and not _task_matches_claim_filter(current, query))
         ):
             continue
         if session.status in {

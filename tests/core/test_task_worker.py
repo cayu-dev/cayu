@@ -4007,7 +4007,7 @@ def test_interrupted_handoff_recovery_yields_to_fresh_work_between_pages(
             task_store,
             handler,
             worker_id="recovery-worker",
-            query=TaskQuery(type="trigger"),
+            query=TaskQuery(types=("trigger", "job")),
             max_tasks=1,
             poll_interval_s=0.01,
             reclaim=False,
@@ -4028,7 +4028,7 @@ def test_interrupted_handoff_recovery_yields_to_fresh_work_between_pages(
                 task_store,
                 handler,
                 worker_id="recovery-worker",
-                query=TaskQuery(type="trigger"),
+                query=TaskQuery(types=("trigger", "job")),
                 poll_interval_s=0.01,
                 reclaim=False,
                 stop=stop,
@@ -4117,7 +4117,7 @@ def test_interrupted_handoff_recovery_stops_between_candidates() -> None:
             task_store,
             fresh_handler,
             worker_id="recovery-worker",
-            query=TaskQuery(type="fresh"),
+            query=TaskQuery(types=("fresh", "job")),
             poll_interval_s=0.01,
             reclaim=False,
             stop=stop,
@@ -4142,11 +4142,13 @@ def test_continuation_execution_is_independent_of_recovery_scanner_election() ->
             *,
             after: tuple[datetime, str] | None = None,
             limit: int = 100,
+            query: TaskQuery | None = None,
         ) -> list[Task]:
             self.recovery_scans += 1
             return await super().list_expired_interrupted_task_handoff_candidates(
                 after=after,
                 limit=limit,
+                query=query,
             )
 
     task_store = CountingRecoveryStore()
@@ -5268,7 +5270,7 @@ def test_interrupted_handoff_recovery_skips_new_cancellation_request() -> None:
                 task_store,
                 handler,
                 worker_id="recovery-worker",
-                query=TaskQuery(type="fresh"),
+                query=TaskQuery(types=("fresh", "job")),
                 max_tasks=1,
                 poll_interval_s=0.01,
                 reclaim=False,
@@ -5391,11 +5393,13 @@ def test_interrupted_handoff_recovery_retains_bounded_cursor_between_idle_polls(
             *,
             after: tuple[datetime, str] | None = None,
             limit: int = 100,
+            query: TaskQuery | None = None,
         ) -> list[Task]:
             self.recovery_list_calls += 1
             return await super().list_expired_interrupted_task_handoff_candidates(
                 after=after,
                 limit=limit,
+                query=query,
             )
 
     task_store = CountingRecoveryStore()
@@ -5456,7 +5460,7 @@ def test_interrupted_handoff_recovery_retains_bounded_cursor_between_idle_polls(
                 task_store,
                 unexpected_handler,
                 worker_id="recovery-worker",
-                query=TaskQuery(type="fresh"),
+                query=TaskQuery(types=("fresh", "job")),
                 max_tasks=1,
                 poll_interval_s=0.01,
                 reclaim=False,

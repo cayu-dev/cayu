@@ -541,6 +541,42 @@ tool again for it. A session that needs a person to interrupt it (a model call i
 flight) or that waits on a subagent isn't settled automatically yet: settle the
 session first, then reconcile the task with `TaskStore.reconcile_task_cancellation`.
 
+#### Tasks no worker recovers
+
+A task worker recovers only the session-attached tasks its `query` matches. A
+worker without a `query` recovers every one in the store. So workers of several
+jobs can share a store: none of them touches or logs another job's tasks. If you
+set `recover_interrupted_handoffs=False` on some workers, leave it on for one
+worker of each `query`.
+
+A task can be left with no worker to recover it, for example when you stop the
+workers of a task type while one of its tasks still runs. It then stays `running`
+under the lost worker until you act. No worker logs it. To find such tasks, list
+them without a query:
+
+```python
+stranded = await app.task_store.list_expired_interrupted_task_handoff_candidates()
+```
+
+The time between scans (`interrupted_handoff_recovery_every_s`, 30 seconds by
+default) is a delay, not a deadline: a busy worker may take longer. A task that
+stays listed has no worker for it, or its session can't be recovered yet: then the
+worker that tried logged why, or the session needs a person or waits on a subagent.
+
+`cayu recovery plan --session SESSION_ID`, with the task's `session_id`, shows its
+session and the actions it allows, with task ownership `expired`. Name the session:
+`--status` selects sessions by their own status, so it misses one that was already
+`interrupted` and takes in other jobs' sessions. `cayu recovery execute` repairs
+every session in the plan that allows it unless `--decisions` says otherwise, and
+needs no worker. A task whose cancellation is pending is in `cayu task fenced`
+instead, and needs a worker.
+
+Whoever stops a job's workers picks up its tasks. Run a worker whose `query` matches
+the type until its tasks have ended. It also claims the type's pending tasks,
+so give it that type's handler. A worker that serves only `sleep_until` wakes doesn't
+recover the tasks its wakes continue: those belong to the workers of the task's
+own type.
+
 In a deployment with one worker, a task held by another worker id whose lease
 expired minutes ago has no live owner, and that is enough evidence. Declare it
 and the worker settles such tasks itself:
@@ -578,6 +614,48 @@ live_worker_ids=..., validator_id=..., validator_version=...)` settles every
 fenced task held by a worker not in `live_worker_ids` at once, for an
 application that knows which workers are live some other way, for example from
 its platform's record of stopped containers.
+
+When tasks need different proof, pass `evidence_for`. It gets a copy of each task
+that would be settled and returns the evidence for it, or `None` to leave it for a
+later call:
+
+```python
+from cayu.tasks import AbandonedTaskEvidence, TaskCancellationReconciliationOutcome
+
+
+async def evidence_for(task):
+    build = await builds.status(task.input["build_id"])
+    if build.state == "running":
+        return None  # Nothing is proven yet.
+    return AbandonedTaskEvidence(
+        evidence_id=f"build:{build.id}:{build.state}",
+        validator_id="my-service.build-status",
+        validator_version="1",
+        outcome=(
+            TaskCancellationReconciliationOutcome.EFFECT_COMPLETED
+            if build.state == "succeeded"
+            else TaskCancellationReconciliationOutcome.EFFECT_FAILED
+        ),
+    )
+
+
+await reconcile_abandoned_tasks(
+    app.task_store,
+    live_worker_ids=live_worker_ids,
+    validator_id="my-service.worker-registry",
+    validator_version="1",
+    evidence_for=evidence_for,
+)
+```
+
+An `evidence_id` can't begin with `planned-stop:` or `restart-limit-reached:`, which
+Cayu adds itself. The function may be sync or async and is asked at most once per task and call. If it
+raises, the error is logged, that task is left and the others go on. It may take its
+time: a task that another process settled, restarted or claimed again meanwhile is
+skipped. Without a `validator_id` or `validator_version` the evidence is recorded under
+the call's own. `outcome` is `quiescent` by default. With `settlement="restart"` only a
+`quiescent` task runs again. One whose effect completed or failed is cancelled, with
+that outcome recorded.
 
 #### Restarting a restartable task after worker loss
 

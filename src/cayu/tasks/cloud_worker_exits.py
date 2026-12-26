@@ -43,6 +43,7 @@ from cayu.approvals.tools import ResolutionActor
 from cayu.human_attention_handoff import TOKEN_ENVIRONMENT
 from cayu.tasks.abandoned import (
     CLOUD_EXIT_SETTLEMENT_ENV,
+    AbandonedTaskEvidence,
     AbandonedTaskSettlement,
     RestartLimitHandler,
     _execution_checks_for_fenced_tasks,
@@ -338,7 +339,9 @@ async def reconcile_tasks_of_exited_workers(
         settlement=settlement,
         max_restarts=max_restarts,
         on_restart_limit_reached=on_restart_limit_reached,
-        evidence_for=lambda task: exited[_worker_digest(task.worker_id) or ""],
+        evidence_for=lambda task: AbandonedTaskEvidence(
+            evidence_id=exited[_worker_digest(task.worker_id) or ""]
+        ),
         planned=lambda task: _worker_digest(task.worker_id) in asked,
     )
 
@@ -466,7 +469,8 @@ async def fenced_tasks_report(
       settles it on its cadence, or :func:`settle_fenced_tasks_report` now;
     - ``single_worker``: the worker declared the only one settles it at its first look
       after ``settles_at``;
-    - ``session_recovery``: it is attached to a session, so a task worker's session recovery
+    - ``session_recovery``: it is attached to a session, so the session recovery of
+      a task worker whose query matches the task
       settles it as cancelled once the session can be interrupted, unless the session needs
       a person or waits on a subagent;
     - ``person``: automatic settlement isn't assured. Check any unresolved local
