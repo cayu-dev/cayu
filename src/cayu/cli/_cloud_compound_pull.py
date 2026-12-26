@@ -353,6 +353,25 @@ def _config(checkout: _Checkout, name: str) -> str:
 # Cloud's answer ------------------------------------------------------------------------------
 
 
+def review_rule_note(controls: Mapping[str, Any]) -> str:
+    """Explain a human review rule once, even when several candidates mention it."""
+    warnings = controls.get("warnings")
+    if isinstance(warnings, list) and any(
+        isinstance(warning, Mapping)
+        and (
+            warning.get("before_opaque_reason") == "human_reviewer"
+            or warning.get("after_opaque_reason") == "human_reviewer"
+        )
+        for warning in warnings
+    ):
+        return (
+            " The review rule is part of the Agent's code. Compound cannot prove this change "
+            "preserved it. Check the changed files for which actions require approval and who "
+            "can approve them."
+        )
+    return ""
+
+
 def _review(client: CloudApiClient, mission_id: str, change_id: str) -> Mapping[str, Any]:
     path = f"/v1/compound/missions/{quote(mission_id, safe='')}/changes/{quote(change_id, safe='')}"
     try:
@@ -398,24 +417,26 @@ def _review(client: CloudApiClient, mission_id: str, change_id: str) -> Mapping[
         )
     controls = review.get("control_review")
     if isinstance(controls, Mapping) and controls.get("status") == "unverified":
+        note = review_rule_note(controls)
         if review.get("stage_refusal") == "unverified_repository_change":
             raise ChangePullError(
                 "unverified_repository_change",
                 "Cloud cannot approve unverified review rules for a repository-built Agent. "
-                "Reject this change and request verifiable rules.",
+                "Reject this change and request verifiable rules." + note,
             )
         if state == "approving":
             raise ChangePullError(
                 "change_not_pullable",
                 "Check the ongoing approval in the portal. Wait for it to finish before pulling "
-                "this change because the Agent's mandatory review rules could not be verified.",
+                "this change because the Agent's mandatory review rules could not be verified."
+                + note,
                 details={"state": state},
             )
         if state != "approved" or diff.get("error") == "unverified_controls_consent_required":
             raise ChangePullError(
                 "unverified_controls_consent_required",
                 "Review the complete diff and approve this change in the portal before pulling it. "
-                "The Agent's mandatory review rules could not be verified.",
+                "The Agent's mandatory review rules could not be verified." + note,
             )
     if diff.get("files") is None:
         error = diff.get("error")

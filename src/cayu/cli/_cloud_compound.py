@@ -25,7 +25,7 @@ from urllib.parse import quote
 from cayu.cli._cloud_api import CloudApiClient, CloudApiError
 from cayu.cli._cloud_compass import _invalid_here
 from cayu.cli._cloud_compass_findings import DIMENSIONS
-from cayu.cli._cloud_compound_pull import pull_change
+from cayu.cli._cloud_compound_pull import pull_change, review_rule_note
 from cayu.cli._cloud_features import _reworded
 from cayu.cli._cloud_mission_cost import MISSION_COST_NOTE
 from cayu.cli._cloud_writes import (
@@ -725,7 +725,7 @@ def _warn_control_changes(review: dict[str, Any]) -> None:
             message = "Mandatory review rules could not be verified. This change was rejected."
         else:
             message = "Mandatory review rules could not be verified. Review the full diff and approve or reject this change in the portal."
-        print(f"Warning: {message}", file=sys.stderr)
+        print(f"Warning: {message}{review_rule_note(evidence)}", file=sys.stderr)
         return
     changes = evidence.get("changes")
     fingerprint = evidence.get("fingerprint")

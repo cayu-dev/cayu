@@ -1001,9 +1001,14 @@ def test_unverified_change_needs_portal_approval_before_pull(
     review = _review([])
     review["state"] = state
     review["diff"] = {"files": None, "error": "unverified_controls_consent_required"}
-    review["control_review"] = {"status": "unverified", "changes": []}
+    review["control_review"] = {
+        "status": "unverified",
+        "changes": [],
+        "warnings": [{"after_opaque_reason": "human_reviewer"}],
+    }
     code, output, _ = _pull(fake, capsys, repository, httpx.Response(200, json=review))
     assert code == 2
     assert output["error"]["category"] == category
     assert guidance in str(output["error"])
+    assert "Check the changed files" in output["error"]["message"]
     _unchanged(repository, head)

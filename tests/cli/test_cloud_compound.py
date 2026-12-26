@@ -1768,6 +1768,33 @@ def test_unverified_rules_direct_the_reviewer_to_the_portal(
     assert "--approve-controls" not in output.err
 
 
+@pytest.mark.parametrize(
+    ("warnings", "expected"),
+    [
+        ([{"before_opaque_reason": "human_reviewer"}], 1),
+        (
+            [{"after_opaque_reason": "human_reviewer"}, {"before_opaque_reason": "human_reviewer"}],
+            1,
+        ),
+        ([{"before_opaque_reason": "custom_policy"}, {"reason": "unverified_parent"}], 0),
+        ([None, {"after_opaque_reason": ["human_reviewer"]}], 0),
+        (None, 0),
+    ],
+)
+def test_review_rule_guidance_uses_only_reported_reasons(cloud, capsys, warnings, expected):
+    review = {
+        "control_review": {"status": "unverified", "warnings": warnings},
+        "state": "approved",
+    }
+    cloud({("GET", f"{_MISSION}/changes/draft"): httpx.Response(200, json=review)})
+    assert main(["cloud", "compound", "changes", "show", "mis_1", "draft"]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["result"] == review
+    assert "Check the recorded acknowledgement" in output.err
+    assert output.err.count("Compound cannot prove this change preserved it") == expected
+    assert output.err.count("which actions require approval and who can approve them") == expected
+
+
 def test_expired_question_guides_a_running_mission():
     detail = {**_detail("running"), "stuck": {"request_id": "question"}}
     assert _cloud_compound._notices(detail) == (
