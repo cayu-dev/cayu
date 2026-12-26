@@ -130,9 +130,15 @@ def _unique_paths(values: tuple[str, ...], field_name: str) -> tuple[str, ...]:
     return values
 
 
+def _key_parts(value: str) -> tuple[str, ...]:
+    return tuple(part for part in _path_key(value).split("/") if part)
+
+
 def _paths_overlap(first: str, second: str) -> bool:
-    left = PurePosixPath(_path_key(first)).parts
-    right = PurePosixPath(_path_key(second)).parts
+    return _parts_overlap(_key_parts(first), _key_parts(second))
+
+
+def _parts_overlap(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
     shorter = min(len(left), len(right))
     return left[:shorter] == right[:shorter]
 
@@ -143,6 +149,116 @@ def _path_within(path: str, directory: str) -> bool:
     inner = PurePosixPath(path).parts
     outer = PurePosixPath(directory).parts
     return inner[: len(outer)] == outer
+
+
+# What Python's file finder loads by module name, on any platform: the check may run on
+# another machine than the project. Source is .py (and .pyw on Windows), bytecode .pyc.
+_SOURCE_SUFFIXES = frozenset({"py", "pyw", "pyc"})
+# Extension modules may put any ABI tag before the last suffix (mod.abi3.so): .so on
+# Linux and macOS, .pyd on Windows, .dll on Cygwin, .fwork on iOS.
+_EXTENSION_SUFFIXES = frozenset({"so", "pyd", "dll", "fwork"})
+
+
+def _import_names(parts: tuple[str, ...]) -> set[tuple[str, ...]]:
+    """The module names a path could be imported by, from the project root or ``src/``.
+
+    A last component without a dot may be a folder, or a link to one, and so a package.
+    Any other file that Python does not import has no names. The folder ``src`` is an
+    import root as well: its empty name is the prefix of every module in it.
+    """
+    *folders, filename = parts
+    stem, dot, tags = filename.partition(".")
+    suffix = tags.rpartition(".")[2]
+    if suffix == "pyc" and folders[-1:] == ["__pycache__"]:
+        folders.pop()  # Python can run this instead of the source beside the folder.
+    elif dot and tags not in _SOURCE_SUFFIXES and suffix not in _EXTENSION_SUFFIXES:
+        return set()
+    # Debug builds on Windows load mod_d.pyd as mod.
+    stems = {stem, stem.removesuffix("_d")} if suffix == "pyd" else {stem}
+    names = {
+        tuple(folders) if dot and name == "__init__" else (*folders, name) for name in stems if name
+    }
+    return names | {
+        name[1:] for name in names if name[:1] == ("src",) and (len(name) > 1 or not dot)
+    }
+
+
+def _takes_import_of(candidate: tuple[str, ...], protected: tuple[str, ...]) -> bool:
+    """Whether Python could import ``candidate`` where it now finds ``protected``.
+
+    An extension module or a package wins over a source file of the same name, and
+    ``pkg.py`` over a folder ``pkg`` without an initializer. A folder without one never
+    wins over a module file, so files under ``mod/`` may stand beside ``mod.py``.
+    """
+    names = _import_names(candidate)
+    if not names:
+        return False
+    package = candidate[:-1] if candidate[-1].startswith("__init__.") else None
+    if package and package[-1] == "__pycache__":
+        package = package[:-1]
+    # A folder's own initializer runs before the modules in it but replaces none of them.
+    # The protected paths name the initializers that must not change.
+    initializes = package is not None and protected[: len(package)] == package
+    # Every module in a protected folder is protected, whatever its name. A file without a
+    # suffix is no module, so there it matters only where it has a protected name.
+    all_inside = "." not in protected[-1] and "." in candidate[-1]
+    for other in _import_names(protected):
+        for name in names:
+            if name == other or (all_inside and name[: len(other)] == other):
+                return True
+            if other[: len(name)] == name and not initializes:
+                return True
+    return False
+
+
+def editing_scope_allows_path(
+    path: str,
+    *,
+    scope: Literal["restricted", "whole_agent"] | None,
+    body_paths: list[str] | tuple[str, ...],
+    protected_paths: list[str] | tuple[str, ...],
+) -> bool:
+    """Whether a candidate may edit ``path``, from a declaration's sealed lists alone.
+
+    Pass ``mutable_surfaces.scope``, ``mutable_surfaces.body_paths`` and the declaration's
+    ``protected_paths``, all plain data. Nothing is read from disk, so the check can run
+    later, in another process, without the project.
+
+    It refuses a path that overlaps a protected one, a file Python could import in place
+    of a protected module, local state under an explicit scope, and any path that is not
+    a normalized project-relative POSIX path. Protection wins over ``body_paths``. Only
+    ``whole_agent`` allows a path outside ``body_paths``.
+
+    Raises ``ValueError`` when the lists cannot have come from a declaration: an unknown
+    scope, a list that is not a list or tuple of normalized paths, or a ``whole_agent``
+    scope with body paths or without protected paths.
+
+    This is a lexical test. The host must still check the proposed tree for links.
+    """
+    if scope not in (None, "restricted", "whole_agent"):
+        raise ValueError("scope must be 'restricted', 'whole_agent' or None.")
+    for field_name, values in (("body_paths", body_paths), ("protected_paths", protected_paths)):
+        for value in _ordered_sequence_input(values, field_name):
+            _project_path(value, field_name)
+    if scope == "whole_agent" and (body_paths or not protected_paths):
+        raise ValueError("whole_agent scope needs protected_paths and must omit body_paths.")
+    try:
+        _project_path(path, "candidate path")
+    except ValueError:
+        return False
+    if _has_ambiguous_suffix(path):
+        return False
+    candidate = _key_parts(path)
+    for value in protected_paths:
+        protected = _key_parts(value)
+        if _parts_overlap(candidate, protected) or _takes_import_of(candidate, protected):
+            return False
+    if scope is not None:
+        from cayu.evals._improvement_scope import local_state
+
+        if local_state(path):
+            return False
+    return scope == "whole_agent" or any(_path_within(path, body) for body in body_paths)
 
 
 class CorrectnessFloorV1(_PortableModel):
@@ -807,23 +923,14 @@ class ProjectImprovementDeclaration:
 
         This is a lexical test. The host must verify the launch and the proposed
         tree separately. A parent cannot replace a directory holding a denial.
+        ``editing_scope_allows_path`` gives the same answer from the sealed lists.
         """
-        try:
-            _project_path(path, "candidate path")
-        except ValueError:
-            return False
-        if _has_ambiguous_suffix(path):
-            return False
-        if any(_paths_overlap(path, other) for other in self.protected_paths):
-            return False
         surface = self.objectives.mutable_surfaces
-        if surface.scope is not None:
-            from cayu.evals._improvement_scope import local_state
-
-            if local_state(path):
-                return False
-        return surface.scope == "whole_agent" or any(
-            _path_within(path, body) for body in surface.body_paths
+        return editing_scope_allows_path(
+            path,
+            scope=surface.scope,
+            body_paths=surface.body_paths,
+            protected_paths=self.protected_paths,
         )
 
 
@@ -1309,6 +1416,7 @@ __all__ = [
     "ProjectImprovementError",
     "ProjectObjectivesV1",
     "discover_project_improvement",
+    "editing_scope_allows_path",
     "load_project_improvement",
     "load_project_objectives",
     "project_improvement_document",

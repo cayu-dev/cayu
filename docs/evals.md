@@ -694,6 +694,63 @@ the change. The host verifies it against the current policy, and a person
 decides on it separately. File scope grants no access to credentials, spend
 or production.
 
+A host that sealed the lists can ask the same question later, in another process
+and without the project. `editing_scope_allows_path` takes plain data and reads
+no files:
+
+```python
+from cayu.evals import editing_scope_allows_path, load_project_improvement
+
+declaration = load_project_improvement(".")
+surface = declaration.objectives.mutable_surfaces
+sealed = {
+    "scope": surface.scope,
+    "body_paths": list(surface.body_paths),
+    "protected_paths": list(declaration.protected_paths),
+}
+# Later, from the stored record alone:
+allowed = editing_scope_allows_path("prompts/system.md", **sealed)
+```
+
+`allows_body_path` calls this function, so both give one answer. A candidate path
+that is malformed (absolute, with `..`, a backslash, a colon or a trailing slash)
+is refused. Lists that cannot have come from a declaration raise `ValueError`: an
+unknown scope, a malformed path in either list, or `whole_agent` with body paths
+or without protected paths.
+
+Both also refuse a file that Python could import in place of a protected module.
+They compare names alone, for every platform and Python version. For a protected
+`agent/policy.py` they refuse:
+
+- another file for the same module: `agent/policy/__init__.py`, `agent/policy.pyc`,
+  `agent/__pycache__/policy.*.pyc`, and extension modules with any tag, such as
+  `agent/policy.so`, `agent/policy.abi3.so` or `agent/policy.pyd`;
+- a file `agent/policy` without a suffix, which could be a link to a package;
+- a file that hides the folder: `agent.py`, or an extension module `agent.so`;
+- the same names under the other import root. The project root and `src/` count
+  as one, so `src/agent/policy.py` and `src/agent/__init__.py` are refused too.
+
+A protected folder counts as a package, since a list of paths cannot say that it
+holds only data. With `policy/` protected, Python files in `src/policy/` and
+the module `policy.py` are refused. Protect the data files by name to
+keep such modules editable. Protected files that Python does not import, such as
+`policy/approved.txt`, reserve only themselves.
+
+The folder `src/` is itself an import root. With `src` protected, every file outside
+it that Python could import is refused, in subfolders too, because the list does not
+say which modules `src/` holds. Files that Python does not import stay editable. To
+keep Python files outside `src/` editable, protect the modules in `src/` by name
+(`src/policy.py`, `src/rules`) instead of the whole folder.
+
+The check does not refuse `agent/__init__.py`, which runs before `agent/policy.py`
+but does not replace it. The declaration protects the initializers of eval targets,
+and an explicit scope those of host scorers. List any other initializer
+that must not change. Other modules under `agent/policy/` are allowed, because a
+folder without an initializer never wins over `agent/policy.py`. A host that adds
+import roots other than the project root and `src/` must protect the module names
+under them as well. `cayu objectives validate` reports a body path that overlaps
+a protected path, not one refused only for its module name.
+
 `project_objectives_fingerprint(objectives)` returns the `sha256:` content
 revision of the validated document in canonical JSON, the same content
 addressing corpora and benchmark packages use. Defaults are included, and

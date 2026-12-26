@@ -986,6 +986,7 @@ from cayu.evals.objectives import ProjectImprovementDeclaration as ProjectImprov
 from cayu.evals.objectives import ProjectImprovementError as ProjectImprovementError
 from cayu.evals.objectives import ProjectObjectivesV1 as ProjectObjectivesV1
 from cayu.evals.objectives import discover_project_improvement as discover_project_improvement
+from cayu.evals.objectives import editing_scope_allows_path as editing_scope_allows_path
 from cayu.evals.objectives import load_project_improvement as load_project_improvement
 from cayu.evals.objectives import load_project_objectives as load_project_objectives
 from cayu.evals.objectives import project_improvement_document as project_improvement_document
