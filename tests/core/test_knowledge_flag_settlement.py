@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -10,10 +11,16 @@ import pytest
 from cayu.knowledge._flag_settlement import (
     KnowledgeSettlementRefused,
     confirm_knowledge_entry,
+    observed_basis,
     revise_knowledge_entry,
 )
 from cayu.knowledge.flags import current_knowledge_flags, knowledge_flag_key, raise_knowledge_flag
-from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef
+from cayu.knowledge.records import (
+    KnowledgeBasisItem,
+    KnowledgeBasisRequirement,
+    KnowledgeEntry,
+    KnowledgeRevisionRef,
+)
 from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.notices import InMemoryNoticeStore
 from cayu.storage import SQLiteKnowledgeStore
@@ -507,3 +514,623 @@ def test_an_edit_without_text_waits_for_the_open_flag_to_be_settled():
         assert (await edit(other, kind="policy"))["revision"] == 2
 
     asyncio.run(scenario())
+
+
+@pytest.mark.anyio
+async def test_a_date_or_a_basis_alone_is_an_edit_on_every_store(any_store):
+    now = datetime.now(UTC)
+    old = [KnowledgeBasisItem(kind="file", reference="a.md", fingerprint="1", observed_at=now)]
+    new = [KnowledgeBasisItem(kind="file", reference="b.md", fingerprint="2", observed_at=now)]
+    await any_store.create_entry(
+        KnowledgeEntry(
+            id="returns",
+            text="Returns within 30 days.",
+            basis=old,
+            valid_until=now - timedelta(days=1),
+            last_confirmed_at=now,
+        )
+    )
+    await any_store.confirm_entry(
+        "returns", expected_revision=1, confirmed_at=now, access_scope=SCOPE
+    )
+
+    async def edit(**kwargs) -> KnowledgeEntry:
+        seen = await any_store.get_entry("returns", access_scope=SCOPE)
+        result = await revise_knowledge_entry(
+            any_store,
+            seen,
+            expected_revision=seen.revision,
+            by="local:ada",
+            access_scope=SCOPE,
+            **kwargs,
+        )
+        assert (result["revision"], result["changed"]) == (seen.revision + 1, True), kwargs
+        return await any_store.get_entry("returns", access_scope=SCOPE)
+
+    later = now + timedelta(days=30)
+    dated = await edit(valid_until=later.astimezone(timezone(timedelta(hours=5))))
+    # Nothing was refreshed since, and the new revision has no confirmation of its own.
+    assert (dated.valid_until, dated.basis, dated.last_confirmed_at) == (later, old, now)
+    assert await any_store.read_confirmation("returns", access_scope=SCOPE) is None
+    sourced = await edit(basis=new)
+    # Nobody has checked the entry against the new sources yet.
+    assert (sourced.valid_until, sourced.basis, sourced.last_confirmed_at) == (later, new, None)
+    both = await edit(text="Returns within 60 days.", valid_until=now)
+    # New text keeps the sources without their fingerprints, whatever its date.
+    assert (both.valid_until, [item.fingerprint for item in both.basis]) == (now, [None])
+    cleared = await edit(remove_valid_until=True)
+    assert (cleared.valid_until, cleared.basis) == (None, both.basis)
+
+    history = [
+        await any_store.get_entry("returns", revision=revision, access_scope=SCOPE)
+        for revision in range(1, 6)
+    ]
+    assert [entry.valid_until for entry in history] == [
+        now - timedelta(days=1),
+        later,
+        later,
+        now,
+        None,
+    ]
+    assert [entry.basis for entry in history[:3]] == [old, old, new]
+
+
+def test_a_date_edit_that_says_two_things_or_no_timezone_is_refused():
+    async def scenario() -> None:
+        store, _, entry = await _seeded()
+        now = datetime.now(UTC)
+        naive = now.replace(tzinfo=None)
+        for kwargs in (
+            {"valid_until": now, "remove_valid_until": True},
+            {"valid_until": naive},
+            {"valid_until": datetime.max.replace(tzinfo=timezone(-timedelta(hours=5)))},
+        ):
+            with pytest.raises(KnowledgeSettlementRefused) as refused:
+                await revise_knowledge_entry(
+                    store, entry, expected_revision=1, by="p", access_scope=SCOPE, **kwargs
+                )
+            assert refused.value.kind == "invalid", kwargs
+
+    asyncio.run(scenario())
+
+
+def test_only_the_person_who_made_a_date_edit_replays_it_and_only_with_that_date():
+    async def scenario() -> None:
+        store, _, entry = await _seeded()
+        until = datetime.now(UTC) + timedelta(days=30)
+
+        def edit(seen, by="ada", **kwargs):
+            return revise_knowledge_entry(
+                store, seen, expected_revision=1, by=by, access_scope=SCOPE, **kwargs
+            )
+
+        assert (await edit(entry, valid_until=until))["replayed"] is False
+        current = await store.get_entry("returns", access_scope=SCOPE)
+        assert (await edit(current, valid_until=until))["replayed"] is True
+        sources = [KnowledgeBasisItem(kind="file", reference="a.md", observed_at=entry.created_at)]
+        for by, kwargs in (
+            ("grace", {"valid_until": until}),
+            ("ada", {"valid_until": until + timedelta(days=1)}),
+            ("ada", {"remove_valid_until": True}),
+            ("ada", {"valid_until": until, "basis": sources}),
+        ):
+            with pytest.raises(KnowledgeSettlementRefused) as refused:
+                await edit(current, by, **kwargs)
+            assert refused.value.kind == "conflict", (by, kwargs)
+
+    asyncio.run(scenario())
+
+
+def test_an_entry_moves_to_a_kind_that_needs_a_basis_when_the_edit_gives_one():
+    async def scenario() -> None:
+        rule = KnowledgeBasisRequirement(exempt_kinds=("preference",))
+        store = InMemoryKnowledgeStore(access_scope=SCOPE, basis_requirement=rule)
+        entry = await store.create_entry(
+            KnowledgeEntry(id="returns", kind="preference", text="Returns within 30 days.")
+        )
+
+        def edit(**kwargs):
+            return revise_knowledge_entry(
+                store, entry, expected_revision=1, by="p", access_scope=SCOPE, **kwargs
+            )
+
+        with pytest.raises(KnowledgeSettlementRefused) as refused:
+            await edit(kind="policy")
+        assert refused.value.kind == "invalid"
+        basis = observed_basis([{"kind": "file", "reference": "returns.md"}])
+        assert (await edit(kind="policy", basis=basis))["revision"] == 2
+
+    asyncio.run(scenario())
+
+
+def _source(fingerprint: str, at: datetime) -> KnowledgeBasisItem:
+    return KnowledgeBasisItem(
+        kind="file", reference="a.md", fingerprint=fingerprint, observed_at=at
+    )
+
+
+async def _confirmed_at_other_versions(store) -> tuple[datetime, datetime]:
+    """An entry written on version 1 of its source, then confirmed on version 2."""
+
+    now = datetime.now(UTC)
+    written = now - timedelta(days=9)
+    await store.create_entry(
+        KnowledgeEntry(
+            id="returns",
+            text="Returns within 30 days.",
+            basis=[_source("1", written)],
+            valid_until=now + timedelta(days=1),
+            last_confirmed_at=written,
+            created_at=written,
+            updated_at=written,
+        )
+    )
+    await store.confirm_entry(
+        "returns",
+        expected_revision=1,
+        confirmed_at=now,
+        basis=[_source("2", now)],
+        access_scope=SCOPE,
+    )
+    return written, now
+
+
+async def _revise(store, expected_revision: int = 1, **kwargs) -> dict[str, Any]:
+    seen = await store.get_entry("returns", access_scope=SCOPE)
+    return await revise_knowledge_entry(
+        store,
+        seen,
+        expected_revision=expected_revision,
+        by="local:ada",
+        access_scope=SCOPE,
+        **kwargs,
+    )
+
+
+@pytest.mark.anyio
+async def test_a_basis_is_compared_with_the_one_in_force_on_every_store(any_store):
+    await _confirmed_at_other_versions(any_store)
+    later = datetime.now(UTC)
+    # What `show` displays is version 2: giving it again is no change.
+    same = await _revise(any_store, basis=[_source("2", later)])
+    assert (same["changed"], same["revision"]) == (False, 1)
+    assert [item["fingerprint"] for item in same["basis"]] == ["2"]
+    # The version it was written on isn't what it rests on any more.
+    back = await _revise(any_store, basis=[_source("1", later)])
+    assert (back["changed"], back["revision"]) == (True, 2)
+    current = await any_store.get_entry("returns", access_scope=SCOPE)
+    assert ([item.fingerprint for item in current.basis], current.last_confirmed_at) == (
+        ["1"],
+        None,
+    )
+
+    # A check that confirms the new revision at other versions doesn't undo the replay.
+    await any_store.confirm_entry(
+        "returns", expected_revision=2, basis=[_source("3", later)], access_scope=SCOPE
+    )
+    again = await _revise(any_store, basis=[_source("1", later)])
+    assert (again["replayed"], again["revision"]) == (True, 2)
+    with pytest.raises(KnowledgeSettlementRefused):
+        await _revise(any_store, basis=[_source("3", later)])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"valid_until": datetime(2099, 1, 1, tzinfo=UTC)},
+        {"remove_valid_until": True},
+        {"title": "Returns"},
+        {"title": "Returns", "remove_valid_until": True},
+    ],
+    ids=["date", "no date", "title", "title and no date"],
+)
+async def test_an_edit_that_keeps_the_text_keeps_the_validity_as_written(any_store, change):
+    written, _ = await _confirmed_at_other_versions(any_store)
+    assert (await _revise(any_store, **change))["revision"] == 2
+    current = await any_store.get_entry("returns", access_scope=SCOPE)
+    # What the confirmation refreshed stays with the revision it was made on.
+    assert (current.basis, current.last_confirmed_at) == ([_source("1", written)], written)
+    assert await any_store.read_confirmation("returns", access_scope=SCOPE) is None
+
+
+@pytest.mark.parametrize("error", [NotImplementedError, PermissionError])
+def test_a_store_that_reads_no_confirmation_compares_the_basis_as_written(error):
+    class Store(InMemoryKnowledgeStore):
+        async def read_confirmation(self, *args, **kwargs):
+            raise error("no confirmations")
+
+    async def scenario() -> None:
+        store = Store(access_scope=SCOPE)
+        await _confirmed_at_other_versions(store)
+        same = await _revise(store, basis=[_source("1", datetime.now(UTC))])
+        assert (same["changed"], same["revision"]) == (False, 1)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stored", ["whole", "prefix"])
+async def test_the_text_an_entry_already_has_settles_no_flag(any_store, stored):
+    from cayu.storage.knowledge_indexer import (
+        MIN_KNOWLEDGE_TEXT_BYTES,
+        KnowledgeIndexer,
+        KnowledgeIndexRequest,
+    )
+
+    text = "Returns within 30 days of delivery, with the receipt."
+    if stored == "whole":
+        # Written without a source hash: compared by its text.
+        await any_store.create_entry(KnowledgeEntry(id="returns", text=text))
+    else:
+        await KnowledgeIndexer(any_store, access_scope=SCOPE).index_text(
+            KnowledgeIndexRequest(
+                text=text, entry_id="returns", entry_text_max_bytes=MIN_KNOWLEDGE_TEXT_BYTES
+            )
+        )
+    notices = InMemoryNoticeStore()
+    await raise_knowledge_flag(notices, REF, "user_report", "Someone says it is wrong")
+    until = datetime.now(UTC) + timedelta(days=30)
+    before = await any_store.get_entry("returns", access_scope=SCOPE)
+
+    for change in (
+        {"title": "Returns"},
+        {"kind": "policy"},
+        {"valid_until": until},
+        {"basis": [_source("1", datetime.now(UTC))]},
+    ):
+        with pytest.raises(KnowledgeSettlementRefused) as refused:
+            await _revise(any_store, text=text, **change, notices=notices)
+        assert refused.value.kind == "conflict", change
+        assert "has an open flag" in str(refused.value), change
+    assert await any_store.get_entry("returns", access_scope=SCOPE) == before
+    (flag,) = (await current_knowledge_flags(notices, [REF]))[REF]
+    assert flag.status == "open"
+
+    # A text that changes goes ahead, with a date or without.
+    other = await _revise(any_store, text="Returns within 60 days.", title="T", notices=notices)
+    assert (other["changed"], other["revision"]) == (True, 2)
+
+
+@pytest.mark.parametrize("give_text", [False, True], ids=["no text", "the same text"])
+def test_a_date_settles_only_the_flag_for_a_passed_date(give_text):
+    async def scenario() -> None:
+        store, notices = InMemoryKnowledgeStore(access_scope=SCOPE), InMemoryNoticeStore()
+        text = "Returns within 30 days."
+        await store.create_entry(KnowledgeEntry(id="returns", text=text))
+        await raise_knowledge_flag(notices, REF, "valid_until_passed", "Its date has passed")
+        change: dict[str, Any] = {"text": text} if give_text else {}
+        with pytest.raises(KnowledgeSettlementRefused) as refused:
+            await _revise(store, **change, title="Returns", notices=notices)
+        assert "removing the date settles that" in str(refused.value)
+        until = datetime.now(UTC) + timedelta(days=30)
+        dated = await _revise(store, **change, valid_until=until, notices=notices)
+        assert (dated["changed"], dated["revision"]) == (True, 2)
+
+    asyncio.run(scenario())
+
+
+def test_a_passed_date_alone_is_said_to_need_a_new_date():
+    async def scenario() -> None:
+        store, notices = InMemoryKnowledgeStore(access_scope=SCOPE), InMemoryNoticeStore()
+        await store.create_entry(KnowledgeEntry(id="returns", text="Returns within 30 days."))
+        ref = KnowledgeRevisionRef(entry_id="returns", revision=1)
+        await raise_knowledge_flag(notices, ref, "valid_until_passed", "Its date has passed")
+        source = [_source("1", datetime.now(UTC))]
+        until = datetime.now(UTC) + timedelta(days=30)
+
+        with pytest.raises(KnowledgeSettlementRefused) as refused:
+            await _revise(store, basis=source, notices=notices)
+        assert refused.value.kind == "conflict"
+        for said in ("new date or removing the date settles that", "the same edit", "basis"):
+            assert said in str(refused.value)
+
+        # Another open question is not one a date settles, and the message doesn't say so.
+        await raise_knowledge_flag(notices, ref, "rate_changed", "Wrong?")
+        for change in ({"basis": source}, {"basis": source, "valid_until": until}):
+            with pytest.raises(KnowledgeSettlementRefused) as refused:
+                await _revise(store, **change, notices=notices)
+            assert "has an open flag" in str(refused.value), change
+        await confirm_knowledge_entry(
+            store,
+            notices,
+            notices,
+            await store.get_entry("returns", access_scope=SCOPE),
+            by="local:ada",
+            expected_revision=1,
+            reason="rate_changed",
+            access_scope=SCOPE,
+        )
+        both = await _revise(store, basis=source, valid_until=until, notices=notices)
+        assert both["revision"] == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stored", ["without a hash", "whole", "prefix"])
+async def test_giving_the_text_an_entry_has_is_the_edit_without_it(any_store, stored):
+    from cayu.knowledge.records import KnowledgeChunk, KnowledgeEvidence
+    from cayu.storage.knowledge_indexer import (
+        MIN_KNOWLEDGE_TEXT_BYTES,
+        KnowledgeIndexer,
+        KnowledgeIndexRequest,
+    )
+
+    text = "Returns within 30 days of delivery, with the receipt."
+    at = datetime.now(UTC) - timedelta(days=9)
+    until = datetime.now(UTC) + timedelta(days=30)
+    seen = []
+    for entry_id, given in (("plain", {}), ("resent", {"text": text})):
+        source = {"basis": [_source("1", at)], "last_confirmed_at": at}
+        if stored == "without a hash":
+            entry = KnowledgeEntry(id=entry_id, text=text, **source)
+            chunk = KnowledgeChunk(
+                id=f"{entry_id}:own", entry_id=entry_id, text=text, chunk_index=0
+            )
+        else:
+            bound = {"entry_text_max_bytes": MIN_KNOWLEDGE_TEXT_BYTES} if stored == "prefix" else {}
+            built = KnowledgeIndexer().build(
+                KnowledgeIndexRequest(text=text, entry_id=entry_id, **source, **bound)
+            )
+            entry, (chunk,) = built.entry, built.chunks
+            assert (entry.text != text) is (stored == "prefix")
+        evidence = KnowledgeEvidence(
+            id=f"{entry_id}:evidence",
+            entry_id=entry_id,
+            chunk_id=chunk.id,
+            source_type="file",
+            source_id="a.md",
+            source_revision="1",
+        )
+        await any_store.create_entry(entry, [chunk], evidence=[evidence], access_scope=SCOPE)
+
+        def edit(current, change):
+            return revise_knowledge_entry(
+                any_store,
+                current,
+                expected_revision=1,
+                by="local:ada",
+                valid_until=until,
+                access_scope=SCOPE,
+                **change,
+            )
+
+        first = await any_store.get_entry(entry_id, access_scope=SCOPE)
+        assert (await edit(first, given))["revision"] == 2
+        after = await any_store.get_entry(entry_id, access_scope=SCOPE)
+        assert (after.basis, after.last_confirmed_at) == (source["basis"], at)
+        chunks = await any_store.read_chunks(entry_id, revision=2, access_scope=SCOPE)
+        found = await any_store.read_evidence(entry_id, revision=2, access_scope=SCOPE)
+        kept = found.evidence
+        assert len(kept) == 1
+        seen.append(
+            (
+                after.text,
+                after.source_hash,
+                after.valid_until,
+                [(item.chunk_index, item.text) for item in chunks],
+                [item.source_type for item in kept],
+            )
+        )
+        # Sent again it is a retry; with the text left out, or added, it is another request.
+        assert (await edit(after, given))["replayed"] is True
+        with pytest.raises(KnowledgeSettlementRefused) as refused:
+            await edit(after, {} if given else {"text": text})
+        assert refused.value.kind == "conflict"
+    assert seen[0] == seen[1]
+
+
+_BOTH_BASIS = [_source("2", datetime(2026, 1, 1, tzinfo=UTC))]
+_BOTH_UNTIL = datetime(2099, 1, 1, tzinfo=UTC)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("made", "others"),
+    [
+        (
+            {"basis": _BOTH_BASIS, "remove_valid_until": True},
+            [{"basis": _BOTH_BASIS}, {"remove_valid_until": True}],
+        ),
+        (
+            {"basis": _BOTH_BASIS, "valid_until": _BOTH_UNTIL},
+            [
+                {"basis": _BOTH_BASIS},
+                {"valid_until": _BOTH_UNTIL},
+                {"basis": _BOTH_BASIS, "remove_valid_until": True},
+            ],
+        ),
+        ({"basis": _BOTH_BASIS}, [{"basis": _BOTH_BASIS, "valid_until": _BOTH_UNTIL}]),
+        ({"valid_until": _BOTH_UNTIL}, [{"valid_until": _BOTH_UNTIL, "title": "T"}]),
+        (
+            {"basis": _BOTH_BASIS, "title": "T", "kind": "policy", "metadata": {"a": 1}},
+            [
+                {"basis": _BOTH_BASIS},
+                {"basis": _BOTH_BASIS, "title": "T", "kind": "policy"},
+                {"basis": _BOTH_BASIS, "title": "T", "metadata": {"a": 1}},
+                {"basis": _BOTH_BASIS, "kind": "policy", "metadata": {"a": 1}},
+            ],
+        ),
+        (
+            {"text": "Returns within 60 days.", "valid_until": _BOTH_UNTIL},
+            [
+                {"text": "Returns within 90 days.", "valid_until": _BOTH_UNTIL},
+                {"text": "Returns within 60 days."},
+            ],
+        ),
+    ],
+    ids=["basis and no date", "basis and date", "basis", "date", "basis and the rest", "text"],
+)
+async def test_only_a_request_that_gave_the_same_parts_replays_an_edit(any_store, made, others):
+    # The date the entry has, so that leaving it out and giving it leave the same revision.
+    await any_store.create_entry(
+        KnowledgeEntry(
+            id="returns",
+            text="Returns within 30 days.",
+            valid_until=_BOTH_UNTIL - timedelta(days=9),
+        )
+    )
+    assert (await _revise(any_store, 1, **made))["replayed"] is False
+    current = await any_store.get_entry("returns", access_scope=SCOPE)
+    again = await _revise(any_store, 1, **made)
+    assert (again["replayed"], again["revision"]) == (True, 2)
+    for other in others:
+        with pytest.raises(KnowledgeSettlementRefused) as refused:
+            await _revise(any_store, 1, **other)
+        assert refused.value.kind == "conflict", other
+    assert await any_store.get_entry("returns", access_scope=SCOPE) == current
+
+
+@pytest.mark.parametrize("text", [None, "Returns within 60 days."], ids=["title", "text"])
+def test_an_edit_recorded_before_its_parts_were_listed_still_replays(text):
+    async def scenario() -> None:
+        store = InMemoryKnowledgeStore(access_scope=SCOPE)
+        await store.create_entry(KnowledgeEntry(id="returns", text="Returns within 30 days."))
+        change = {"title": "Returns"} | ({} if text is None else {"text": text})
+        await _revise(store, 1, **change)
+        made = await store.get_entry("returns", access_scope=SCOPE)
+        record = dict(made.metadata["cayu:revision_edit"])
+        assert record.pop("given") == (["title"] if text is None else ["text", "title"])
+        older = made.model_copy(
+            update={"metadata": {**made.metadata, "cayu:revision_edit": record}}
+        )
+
+        def edit(**kwargs):
+            return revise_knowledge_entry(
+                store, older, expected_revision=1, by="local:ada", access_scope=SCOPE, **kwargs
+            )
+
+        assert (await edit(**change))["replayed"] is True
+        others: list[dict[str, Any]] = [
+            {**change, "basis": []},
+            {**change, "remove_valid_until": True},
+            {"title": "Returns"} if text else {**change, "text": made.text},
+        ]
+        for other in others:
+            with pytest.raises(KnowledgeSettlementRefused) as refused:
+                await edit(**other)
+            assert refused.value.kind == "conflict", other
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("hashed", [True, False], ids=["with a hash", "without"])
+def test_a_correction_that_keeps_the_text_keeps_the_validity(hashed):
+    from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
+
+    async def scenario() -> None:
+        at = datetime.now(UTC) - timedelta(days=9)
+        text = "Returns within 30 days."
+        fields: dict[str, Any] = {
+            "text": text,
+            "basis": [_source("1", at)],
+            "last_confirmed_at": at,
+        }
+        entry = (
+            KnowledgeIndexer().build(KnowledgeIndexRequest(entry_id="returns", **fields)).entry
+            if hashed
+            else KnowledgeEntry(id="returns", **fields)
+        )
+        assert (entry.source_hash is not None) is hashed
+        store = InMemoryKnowledgeStore(access_scope=SCOPE)
+        await store.create_entry(entry)
+        await _revise(store, 1, text=text, title="Returns", correction={"entry_id": "proposal"})
+        current = await store.get_entry("returns", access_scope=SCOPE)
+        assert (current.title, current.basis, current.last_confirmed_at) == (
+            "Returns",
+            fields["basis"],
+            at,
+        )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("hashed", [True, False], ids=["with a hash", "without"])
+@pytest.mark.parametrize("sent", ["{}\n", " {}", "{}\r\n"], ids=["newline", "space", "crlf"])
+def test_the_text_is_compared_exactly_as_sent(hashed, sent):
+    from cayu.storage.knowledge_indexer import KnowledgeIndexer, KnowledgeIndexRequest
+
+    async def scenario() -> None:
+        text = "Returns within 30 days."
+        entry = (
+            KnowledgeIndexer().build(KnowledgeIndexRequest(entry_id="returns", text=text)).entry
+            if hashed
+            else KnowledgeEntry(id="returns", text=text)
+        )
+        store, notices = InMemoryKnowledgeStore(access_scope=SCOPE), InMemoryNoticeStore()
+        await store.create_entry(entry)
+        await raise_knowledge_flag(notices, REF, "user_report", "Someone says it is wrong")
+        with pytest.raises(KnowledgeSettlementRefused):
+            await _revise(store, 1, text=text, title="T", notices=notices)
+        edited = await _revise(store, 1, text=sent.format(text), title="T", notices=notices)
+        assert (edited["changed"], edited["revision"]) == (True, 2)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("text", ["Returns within 60 days.", "Returns within 30 days."])
+async def test_a_repeated_correction_replays(any_store, text):
+    entry = KnowledgeEntry(id="returns", text="Returns within 30 days.")
+    await any_store.create_entry(entry)
+
+    def correct(by="check", fingerprint="1", title="Returns", text=text):
+        return revise_knowledge_entry(
+            any_store,
+            current,
+            text=text,
+            title=title,
+            basis=[_source(fingerprint, datetime.now(UTC))],
+            expected_revision=1,
+            by=by,
+            correction={"entry_id": "proposal"},
+            access_scope=SCOPE,
+        )
+
+    current = await any_store.get_entry("returns", access_scope=SCOPE)
+    first = await correct()
+    assert (first["changed"], first["replayed"], first["revision"]) == (True, False, 2)
+    current = await any_store.get_entry("returns", access_scope=SCOPE)
+    for again in (await correct(), await correct(fingerprint="2")):
+        assert (again["replayed"], again["revision"]) == (True, 2)
+    for other in ({"by": "grace"}, {"title": "T"}, {"text": "Returns within 90 days."}):
+        with pytest.raises(KnowledgeSettlementRefused) as refused:
+            await correct(**other)
+        assert refused.value.kind == "conflict", other
+    assert await any_store.get_entry("returns", access_scope=SCOPE) == current
+
+
+@pytest.mark.anyio
+async def test_a_correction_that_keeps_the_text_is_rebuilt(any_store):
+    from cayu.knowledge.records import KnowledgeChunk, KnowledgeEvidence
+
+    text = "Returns within 30 days."
+    await any_store.create_entry(
+        KnowledgeEntry(id="returns", text=text),
+        [KnowledgeChunk(id="own", entry_id="returns", text="An outdated chunk.", chunk_index=0)],
+        evidence=[
+            KnowledgeEvidence(
+                id="evidence",
+                entry_id="returns",
+                chunk_id="own",
+                source_type="file",
+                source_id="a.md",
+                source_revision="1",
+            )
+        ],
+        access_scope=SCOPE,
+    )
+
+    async def material(revision: int) -> tuple:
+        entry = await any_store.get_entry("returns", revision=revision, access_scope=SCOPE)
+        chunks = await any_store.read_chunks("returns", revision=revision, access_scope=SCOPE)
+        found = await any_store.read_evidence("returns", revision=revision, access_scope=SCOPE)
+        return entry.source_hash is not None, [item.text for item in chunks], len(found.evidence)
+
+    # A person's edit that gives the same text keeps what the entry has.
+    await _revise(any_store, 1, text=text, title="Returns")
+    assert await material(2) == (False, ["An outdated chunk."], 1)
+    # A correction is published as the rule for corrections read it: rebuilt from its text.
+    await _revise(any_store, 2, text=text, title="T", correction={"entry_id": "proposal"})
+    assert await material(3) == (True, [text], 0)

@@ -15,15 +15,19 @@ flag can be confirmed too; that records the confirmation only.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import ValidationError
 
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
-from cayu.knowledge._flag_views import PERSON_CONFIRMED_REASON, knowledge_flag_row
+from cayu.knowledge._flag_views import (
+    PERSON_CONFIRMED_REASON,
+    VALID_UNTIL_PASSED_REASON,
+    knowledge_flag_row,
+)
 from cayu.knowledge._revision_rules import (
     _complete_revision_chunks,
     _complete_revision_evidence,
@@ -41,6 +45,8 @@ from cayu.knowledge.records import (
     KnowledgeRevisionConflict,
     KnowledgeRevisionRef,
     KnowledgeStatus,
+    _aware_utc,
+    current_knowledge_validity,
     validity_for_new_text,
 )
 from cayu.notices import Notice, NoticeConflict, NoticeStore
@@ -283,6 +289,8 @@ async def revise_knowledge_entry(
     access_scope: KnowledgeAccessScope | None = None,
     redact: Callable[[Any], Any] = _same,
     basis: list[KnowledgeBasisItem] | None = None,
+    valid_until: datetime | None = None,
+    remove_valid_until: bool = False,
     correction: dict[str, Any] | None = None,
     notices: NoticeStore | None = None,
     settle: CannotTellSettlement | None = None,
@@ -291,23 +299,33 @@ async def revise_knowledge_entry(
     (each kept as it is when ``None``), fenced to ``expected_revision``. ``metadata`` sets
     the keys it names, and clears those it gives ``None``; the rest carry over, and keys
     Cayu writes (``is_runtime_knowledge_metadata_key``) are refused. An edit must name
-    something: text, title, kind or metadata. The same edit by the same person again after
-    it applied replays.
+    something: text, title, kind, metadata, basis or date. The same edit by the same person
+    again after it applied replays.
 
     An edit the current revision already holds (``_changes_nothing``) writes nothing: no
     revision, no edit record, and the revision's confirmation, checks and flags stand as
     they are, an open flag included. Its receipt has ``changed`` false and the current
     revision; every other receipt has ``changed`` true, a replay's too.
 
-    ``basis`` is what the new text rests on when the editor knows it (a kept correction
-    carries the one its check gave); without it the revision keeps the sources without
-    their fingerprints. ``correction`` records the keep of the correction the edit applies
-    (the proposal's ``entry_id``, the operation id, the decision's annotations), beside who
-    edited.
+    ``basis`` is what the revision rests on when the editor knows it (a kept correction
+    carries the one its check gave), in place of all the current sources; the revision then
+    starts unconfirmed. Without it, new text keeps the sources without their fingerprints,
+    and kept text keeps them as they were written. The sources in force
+    (``current_knowledge_validity``, what ``cayu knowledge show`` displays) at the same
+    versions, observed at another time, are no change.
+
+    ``valid_until`` is until when the revision holds, and ``remove_valid_until`` leaves it
+    without a date; without either it keeps the current one. A date that has passed is taken,
+    as it is on a new entry.
+
+    ``correction`` records the keep of the correction the edit applies (the proposal's
+    ``entry_id``, the operation id, the decision's annotations), beside who edited.
 
     An edit without text keeps the current revision's text, chunks and evidence. With
     ``notices`` it is refused while the current revision has an open flag: it would settle
-    the flag as edited though the text the flag questions is unchanged.
+    the flag as edited though the text the flag questions is unchanged. The flag for a passed
+    date (``VALID_UNTIL_PASSED_REASON``) questions the date alone, so it doesn't refuse an
+    edit that changes the date.
 
     ``settle`` (``cannot_tell_settlement``) resolves the question asked about the revision
     the edit leaves once the new one is stored, a replay's too; a failure there is logged
@@ -315,39 +333,106 @@ async def revise_knowledge_entry(
     """
 
     patch = _metadata_patch(metadata)
-    if text is None and title is None and kind is None and patch is None:
+    dated = remove_valid_until or valid_until is not None
+    if (
+        text is None
+        and title is None
+        and kind is None
+        and patch is None
+        and basis is None
+        and not dated
+    ):
         raise KnowledgeSettlementRefused(
-            "invalid", "Nothing to edit: give the text, a title, a kind or metadata."
+            "invalid",
+            "Nothing to edit: give the text, a title, a kind, metadata, a basis or a date.",
         )
+    if remove_valid_until and valid_until is not None:
+        raise KnowledgeSettlementRefused("invalid", "Give a new date or remove the date, not both.")
+    # Which parts a person's edit gave, for its record; a correction records its own keep.
+    given = (
+        None
+        if correction is not None
+        else [
+            name
+            for name, gave in (
+                ("text", text is not None),
+                ("title", title is not None),
+                ("kind", kind is not None),
+                ("metadata", patch is not None),
+                ("basis", basis is not None),
+                ("valid_until", dated),
+            )
+            if gave
+        ]
+    )
     revised = (
         _kept_text(entry, title, kind)
         if text is None
         else _build_revision(entry, text, title, kind)
     )
-    if _is_replay(entry, revised, expected_revision, by, patch):
+    if correction is None and _holds_text(entry, revised.text, revised.source_hash):
+        # Giving the text the entry already has is the same edit as leaving it out. A
+        # correction is published as its rule read it (``_text_successor``), rebuilt.
+        revised = replace(revised, text=entry.text, source_hash=entry.source_hash, chunks=None)
+    if dated:
+        try:
+            revised = replace(revised, valid_until=_aware_utc(valid_until, "valid_until"))
+        except (ValueError, OverflowError) as exc:
+            raise KnowledgeSettlementRefused("invalid", str(exc)) from None
+    if _is_replay(
+        entry,
+        revised,
+        expected_revision,
+        by,
+        patch,
+        # A correction is known by its text, title and author, whatever basis it gives.
+        basis if correction is None else None,
+        given,
+    ):
         if settle is not None:
             await settle(
                 KnowledgeRevisionRef(entry_id=entry.id, revision=expected_revision), knowledge
             )
         return _revision_response(
-            entry, previous=expected_revision, replayed=True, redact=redact, patch=patch
+            entry,
+            previous=expected_revision,
+            replayed=True,
+            redact=redact,
+            patch=patch,
+            dated=dated,
+            basis=None if basis is None else entry.basis,
         )
     _require_current(entry, expected_revision, "edited")
-    if correction is None and basis is None and _changes_nothing(entry, revised, patch):
+    in_force = entry.basis
+    if correction is None and basis is not None:
+        in_force = await _basis_in_force(knowledge, entry, access_scope)
+    if correction is None and _changes_nothing(entry, revised, patch, in_force, basis):
         return _revision_response(
             entry,
             previous=entry.revision,
             replayed=False,
             redact=redact,
             patch=patch,
+            dated=dated,
+            basis=None if basis is None else in_force,
             changed=False,
         )
-    if revised.chunks is None and notices is not None:
-        await _require_no_open_flag(await StoreFlags.of(notices, knowledge), entry)
+    if notices is not None and _holds_text(entry, revised.text, revised.source_hash):
+        await _require_no_open_flag(
+            await StoreFlags.of(notices, knowledge),
+            entry,
+            answered=(
+                {VALID_UNTIL_PASSED_REASON}
+                if revised.valid_until != entry.valid_until
+                else frozenset()
+            ),
+        )
     try:
-        successor = _successor(entry, revised, by, basis=basis, correction=correction, patch=patch)
+        successor = _successor(
+            entry, revised, by, basis=basis, correction=correction, patch=patch, given=given
+        )
     except ValidationError as exc:
-        # A kind, title or metadata the record refuses: past its bounds, or not JSON.
+        # A kind, title, metadata or basis the record refuses: past its bounds, or not JSON.
         error = exc.errors()[0]
         field = ".".join(str(part) for part in error["loc"]) or "entry"
         raise KnowledgeSettlementRefused("invalid", f"{field}: {error['msg']}") from None
@@ -391,8 +476,44 @@ async def revise_knowledge_entry(
     if settle is not None:
         await settle(KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision), knowledge)
     return _revision_response(
-        saved, previous=entry.revision, replayed=False, redact=redact, patch=patch
+        saved,
+        previous=entry.revision,
+        replayed=False,
+        redact=redact,
+        patch=patch,
+        dated=dated,
+        basis=None if basis is None else saved.basis,
     )
+
+
+async def _basis_in_force(
+    knowledge: KnowledgeStore, entry: KnowledgeEntry, access_scope: KnowledgeAccessScope | None
+) -> list[KnowledgeBasisItem]:
+    """``entry``'s basis counting its latest confirmation, as people are shown it."""
+
+    try:
+        confirmation = await knowledge.read_confirmation(
+            entry.id, revision=entry.revision, access_scope=access_scope
+        )
+    except (NotImplementedError, PermissionError):
+        confirmation = None
+    return current_knowledge_validity(entry, confirmation).basis
+
+
+def observed_basis(items: Iterable[Mapping[str, Any]]) -> list[KnowledgeBasisItem]:
+    """The basis a person's edit gives, each item observed now unless it says when."""
+
+    now = datetime.now(UTC)
+    try:
+        return [
+            KnowledgeBasisItem.model_validate(
+                {**item, "observed_at": item.get("observed_at") or now}
+            )
+            for item in items
+        ]
+    except ValidationError as exc:
+        error = exc.errors()[0]
+        raise KnowledgeSettlementRefused("invalid", f"basis: {error['msg']}") from None
 
 
 def is_runtime_knowledge_metadata_key(key: str) -> bool:
@@ -432,6 +553,7 @@ class _Revised:
     title: str | None
     kind: str
     chunks: list[Any] | None
+    valid_until: datetime | None
 
 
 def _build_revision(
@@ -465,6 +587,7 @@ def _build_revision(
         title=built.entry.title,
         kind=built.entry.kind,
         chunks=list(built.chunks),
+        valid_until=entry.valid_until,
     )
 
 
@@ -479,27 +602,39 @@ def _kept_text(entry: KnowledgeEntry, title: str | None, kind: str | None) -> _R
             title=entry.title if title is None else require_clean_nonblank(title, "title"),
             kind=entry.kind if kind is None else require_clean_nonblank(kind, "kind"),
             chunks=None,
+            valid_until=entry.valid_until,
         )
     except ValueError as exc:
         raise KnowledgeSettlementRefused("invalid", str(exc).splitlines()[0]) from None
 
 
-async def _require_no_open_flag(store_flags: StoreFlags, entry: KnowledgeEntry) -> None:
+async def _require_no_open_flag(
+    store_flags: StoreFlags, entry: KnowledgeEntry, *, answered: Collection[str]
+) -> None:
     """Refuse an edit that keeps the text while the current revision has an open flag: the
-    new revision would settle the flag as edited, though nothing it questioned changed."""
+    new revision would settle the flag as edited, though nothing it questioned changed.
+    ``answered`` are the reasons whose question the edit does answer."""
 
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
     # This store's open flags, the same ones a confirmation here answers.
     found = (await store_flags.current([ref], statuses=("open",))).get(ref, [])
-    if found:
+    reasons = {flag.reason for flag in found}
+    if reasons == {VALID_UNTIL_PASSED_REASON} and not answered:
+        raise KnowledgeSettlementRefused(
+            "conflict",
+            f"Revision {entry.revision} is flagged because its date has passed. Giving a new "
+            "date or removing the date settles that, and the same edit can change the basis, "
+            "kind, title and metadata too. If the entry still holds as it is, confirm it first.",
+        )
+    if reasons - set(answered):
         # Plain words only: a client drops a detail with an identifier-like token in it,
         # so the entry and the reason codes are left to `cayu knowledge flags show`.
         raise KnowledgeSettlementRefused(
             "conflict",
             f"Revision {entry.revision} has an open flag, which an edit that keeps the text "
             "would settle unread: settle it first (edit the text, or confirm it is still "
-            "correct), then change the kind, title or metadata. cayu knowledge flags show "
-            "lists it.",
+            "correct), then change the kind, title, metadata, basis or date. cayu knowledge "
+            "flags show lists it.",
         )
 
 
@@ -535,7 +670,7 @@ async def _kept_material(
             raise KnowledgeSettlementRefused(
                 "too_large",
                 f"Revision {entry.revision} of {entry.id!r} holds more evidence than one "
-                "edit carries over, so its kind, title and metadata can't be changed alone.",
+                "edit carries over, so it can't be changed without new text.",
             )
         if not any(item.chunk_id is not None for item in evidence):
             return None, _copy_evidence_for_revision(
@@ -562,8 +697,7 @@ async def _kept_material(
         raise KnowledgeSettlementRefused(
             "too_large",
             f"Revision {entry.revision} of {entry.id!r} has evidence tied to its chunks, "
-            "which are more than one edit reads, so its kind, title and metadata can't be "
-            "changed alone.",
+            "which are more than one edit reads, so it can't be changed without new text.",
         )
     copied = _copy_chunks_for_revision(chunks, successor)
     return copied, _copy_evidence_for_revision(
@@ -577,36 +711,72 @@ def _is_replay(
     expected_revision: int,
     by: str,
     patch: dict[str, Any] | None = None,
+    basis: list[KnowledgeBasisItem] | None = None,
+    given: list[str] | None = None,
 ) -> bool:
-    """Whether the entry's current revision is this very edit, applied before."""
+    """Whether the entry's current revision is this very edit, applied before. What the
+    request leaves out was filled in from that revision, so what it gave (``given``) is
+    compared with what the edit recorded that it gave."""
 
     edit = entry.metadata.get(KNOWLEDGE_EDIT_METADATA_KEY)
     return (
         entry.revision == expected_revision + 1
-        and entry.source_hash == revised.source_hash
+        and _holds_text(entry, revised.text, revised.source_hash)
         and entry.title == revised.title
         and entry.kind == revised.kind
+        and entry.valid_until == revised.valid_until
+        # As written: a check may have confirmed the revision at other versions since.
+        and _same_sources(entry.basis, basis)
         and _metadata_matches(entry, patch)
         and isinstance(edit, dict)
-        # A request without text means "keep the text", so it isn't an edit that gave
-        # the same text, nor the other way round.
-        and edit.get("new_text") is (revised.chunks is not None)
+        and _gave_the_same(edit, revised, given)
         and edit.get("edited_by") == by
         and edit.get("previous_revision") == expected_revision
     )
 
 
+def _gave_the_same(edit: dict[str, Any], revised: _Revised, given: list[str] | None) -> bool:
+    """Whether the recorded ``edit`` gave the parts named in ``given`` and no others. A
+    record from before an edit listed them says only whether it gave a text, and none of
+    those could give a basis or a date. A correction lists none (``given`` is ``None``): it
+    always gives a text."""
+
+    if given is None:
+        return edit.get("new_text") is (revised.chunks is not None)
+    if "given" in edit:
+        return edit["given"] == given
+    return edit.get("new_text") is ("text" in given) and not {"basis", "valid_until"} & set(given)
+
+
 def _changes_nothing(
-    entry: KnowledgeEntry, revised: _Revised, patch: dict[str, Any] | None
+    entry: KnowledgeEntry,
+    revised: _Revised,
+    patch: dict[str, Any] | None,
+    in_force: list[KnowledgeBasisItem],
+    basis: list[KnowledgeBasisItem] | None,
 ) -> bool:
-    """Whether the revision an edit would build is the current one again."""
+    """Whether the revision an edit would build is the current one again, whose basis in
+    force is ``in_force``."""
 
     return (
         _holds_text(entry, revised.text, revised.source_hash)
         and revised.title == entry.title
         and revised.kind == entry.kind
+        and revised.valid_until == entry.valid_until
+        and _same_sources(in_force, basis)
         and _metadata_matches(entry, patch)
     )
+
+
+def _same_sources(
+    current: list[KnowledgeBasisItem], basis: list[KnowledgeBasisItem] | None
+) -> bool:
+    """Whether ``current`` is already ``basis`` (``None``: the edit names none). When a
+    source was observed isn't compared: a repeat of the same edit observes it later."""
+
+    return basis is None or [(item.kind, item.reference, item.fingerprint) for item in current] == [
+        (item.kind, item.reference, item.fingerprint) for item in basis
+    ]
 
 
 def _holds_text(entry: KnowledgeEntry, text: str, source_hash: str | None) -> bool:
@@ -652,19 +822,22 @@ def _successor(
     basis: list[KnowledgeBasisItem] | None = None,
     correction: dict[str, Any] | None = None,
     patch: dict[str, Any] | None = None,
+    given: list[str] | None = None,
 ) -> KnowledgeEntry:
     """The next revision of ``entry`` with the edit's text, title, kind and metadata keys;
     every other field, labels and the other metadata included, carries over. When the text
-    changes, the revision keeps the sources it rests on and `valid_until`, without
-    fingerprints or a confirmation; a given ``basis`` takes the place of those sources."""
+    changes, the revision keeps the sources it rests on, without fingerprints or a
+    confirmation; a given ``basis`` takes the place of those sources, unconfirmed too."""
 
     now = max(datetime.now(UTC), entry.updated_at)
     edit: dict[str, Any] = {
         "edited_by": by,
         "edited_at": now.isoformat(),
         "previous_revision": entry.revision,
-        "new_text": revised.chunks is not None,
+        "new_text": revised.chunks is not None if given is None else "text" in given,
     }
+    if given is not None:
+        edit["given"] = given
     if correction is not None:
         edit["correction"] = correction
     metadata = {**entry.metadata}
@@ -674,11 +847,11 @@ def _successor(
         else:
             metadata[key] = value
     metadata[KNOWLEDGE_EDIT_METADATA_KEY] = edit
-    validity = (
-        validity_for_new_text(entry)
-        if basis is None
-        else {"basis": list(basis), "valid_until": entry.valid_until, "last_confirmed_at": None}
-    )
+    validity: dict[str, Any] = {}
+    if basis is not None:
+        validity = {"basis": list(basis), "last_confirmed_at": None}
+    elif not _holds_text(entry, revised.text, revised.source_hash):
+        validity = validity_for_new_text(entry)
     return KnowledgeEntry.model_validate(
         {
             **entry.model_dump(),
@@ -690,7 +863,8 @@ def _successor(
             "status": KnowledgeStatus.ACTIVE,
             "updated_at": now,
             "metadata": metadata,
-            **({} if revised.source_hash == entry.source_hash and basis is None else validity),
+            **validity,
+            "valid_until": revised.valid_until,
         }
     )
 
@@ -735,12 +909,15 @@ def _revision_response(
     replayed: bool,
     redact: Callable[[Any], Any],
     patch: dict[str, Any] | None = None,
+    dated: bool = False,
+    basis: list[KnowledgeBasisItem] | None = None,
     changed: bool = True,
 ) -> dict[str, Any]:
     """The edit's receipt. ``metadata`` holds the keys the edit set as they now stand, and
     ``removed_metadata`` those it removed, so a caller can tell the edit applied what it
-    sent. ``changed`` is false when the entry already held the edit and nothing was
-    written."""
+    sent; for the same reason it holds ``valid_until`` when the edit set or removed the date,
+    and ``basis`` when it gave one. ``changed`` is false when the entry already held the edit
+    and nothing was written."""
 
     from cayu.knowledge._retrieval_results import _knowledge_text_excerpt
 
@@ -763,6 +940,12 @@ def _revision_response(
             {key: entry.metadata[key] for key in patch if key in entry.metadata}
         )
         response["removed_metadata"] = [key for key in patch if key not in entry.metadata]
+    if dated:
+        response["valid_until"] = (
+            None if entry.valid_until is None else entry.valid_until.isoformat()
+        )
+    if basis is not None:
+        response["basis"] = redact([item.model_dump(mode="json") for item in basis])
     return response
 
 
@@ -776,5 +959,6 @@ __all__ = [
     "NoticeAcknowledger",
     "confirm_knowledge_entry",
     "is_runtime_knowledge_metadata_key",
+    "observed_basis",
     "revise_knowledge_entry",
 ]

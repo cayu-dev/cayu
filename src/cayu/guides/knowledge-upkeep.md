@@ -70,21 +70,32 @@ Once an entry's date has passed:
 - the agent still sees its text, marked "May be out of date: Its valid-until date has
   passed", and is told to check it before relying on it;
 - a person finds it with `cayu knowledge flags list`, when the app has a
-  [notice store](#keep-flags-where-people-can-find-them), until someone confirms or
-  archives it. Without a notice store only the agent is told.
+  [notice store](#keep-flags-where-people-can-find-them), until someone gives
+  it a new date, confirms it or archives it. Without a notice store only the agent is told.
 
 What to do about a flagged entry:
 
 - **It still holds as written:** `cayu knowledge confirm`. The flag doesn't come back for
   that revision. Confirm only once the flag is in the list: an entry confirmed before it is
   flagged is still flagged the next time it is read.
-- **Its text needs a change:** `cayu knowledge edit`, then have the agent read the entry, then
-  confirm the new revision. An edit keeps the old `valid_until`, so the flag leaves the list
-  and comes back on the new revision at that read. Confirming before the read doesn't stop it.
-- **It needs a new date:** no command changes the date of an entry you have. First add a
-  replacement with changed text and the new date (`cayu knowledge add "..." --valid-until
-  TIME`), then archive the old entry. Adding the same text with only another date is refused,
-  also after the old entry is archived.
+- **It needs a new date:** `cayu knowledge edit ENTRY_ID --revision N --valid-until TIME`, or
+  `--remove-valid-until` if it no longer needs one. The entry keeps its text, id and history.
+  The flag leaves the list without a confirmation, and the new revision isn't flagged by this
+  check until the new date passes. If the entry has another open flag too, settle that one
+  first. An earlier confirmation by a person doesn't carry over to the new revision, so if
+  your app lets the model [correct or archive entries itself](#let-the-model-flag-what-it-was-told-is-wrong),
+  confirm the new revision to protect it from that again.
+- **Its text needs a change:** `cayu knowledge edit ENTRY_ID "..." --revision N`, with
+  `--valid-until TIME` in the same command if you know the new date; then you are done. An
+  edit without a date keeps the old `valid_until`, so the flag leaves the list and comes back
+  on the new revision the next time the agent reads it: confirm it then. Confirming before
+  that read doesn't stop it.
+
+After any edit, one of the date included, each registered check that applies looks at the new
+revision once more; for an agent's recheck that is a model run. (A `last_confirmed_at` that
+your own code wrote with the entry still counts, as it did before the edit.) Until then
+`cayu knowledge show` displays the source fingerprints and confirmation time first written
+with the entry, not those a later check refreshed.
 
 What it costs: no model run. Before the agent sees an active entry, Cayu reads that entry
 again from the store, in three small reads, whether or not it has a date; a pending or
@@ -215,6 +226,7 @@ cayu knowledge flags show ENTRY_ID         # why, with the flagged text beside t
 cayu knowledge flags summary --json        # open count and the oldest one's age
 cayu knowledge confirm ENTRY_ID --revision N --reason "Checked with the source"
 cayu knowledge edit ENTRY_ID --revision N --file corrected.md
+cayu knowledge edit ENTRY_ID --revision N --valid-until 2027-06-30T00:00:00Z
 cayu knowledge archive ENTRY_ID --reason "No longer offered"
 ```
 
@@ -414,12 +426,15 @@ Check it worked: `cayu knowledge show ENTRY_ID` through the agent says whether i
 exempt the entry (on every trigger, or only at use) and which checks apply to its current
 revision. A local store has no application to ask, so there it says it can't tell.
 
-An edit must change something; one that would publish the current revision again is
-refused. An edit that keeps the text (only the kind, title or metadata) is refused while the
-revision has an open flag, since it would settle the flag without anyone checking the text:
-confirm or edit the text first, then change the kind or metadata. Moving an entry to a kind your store requires a basis for
-(`KnowledgeBasisRequirement`) is refused when the entry records none, and `edit` can't add
-one: add the entry again with `cayu knowledge add --basis`.
+An edit must name something to change; one the entry already has succeeds without a new
+revision. An edit that keeps the text (only the kind, title, metadata, basis or date
+changes, also when the edit gives the text the entry already has) is
+refused while the revision has an open flag, since it would settle the flag without anyone
+checking the text: confirm or edit the text first, then change the rest. The one exception is
+the flag `valid_until_passed`, which a new date, or removing the date, settles; the same edit
+can change the rest. Moving an entry to a kind your store
+requires a basis for (`KnowledgeBasisRequirement`) is refused when the entry records none:
+give one in the same edit with `--basis KIND REFERENCE [FINGERPRINT]`.
 
 **On a schedule.** Entries nobody uses are rechecked by the flag maintenance pass, which
 also resolves flags whose cause is gone. Run it as a worker. In a generated project, add an

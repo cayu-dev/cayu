@@ -21868,7 +21868,7 @@ export type RetryPolicy = {
 /**
  * ReviseKnowledgeRequest
  *
- * A new revision of a kept entry: new text, title or kind, or metadata keys.
+ * A new revision of a kept entry: new text, title, kind, basis or date, or metadata keys.
  *
  * ``expected_revision`` is the revision the caller read; the edit applies only while the
  * entry is still at it. ``metadata`` sets the keys it names and clears those it gives
@@ -21876,6 +21876,12 @@ export type RetryPolicy = {
  * What the request leaves out carries over, and it must name something to change.
  */
 export type ReviseKnowledgeRequest = {
+    /**
+     * Basis
+     *
+     * What the revision rests on, in place of all the sources the entry has now. Left out, it keeps them, without their fingerprints when the text is new. An item's observed_at defaults to when the edit is made; the sources and fingerprints the entry is shown with, observed at another time, are no change.
+     */
+    basis?: Array<ApiKnowledgeBasisItem> | null;
     /**
      * Expected Revision
      */
@@ -21891,6 +21897,12 @@ export type ReviseKnowledgeRequest = {
         [key: string]: JsonValue;
     } | null;
     /**
+     * Remove Valid Until
+     *
+     * True leaves the entry without a date; giving valid_until as well answers 422. False, null or left out, the entry keeps its date.
+     */
+    remove_valid_until?: boolean | null;
+    /**
      * Text
      */
     text?: string | null;
@@ -21898,6 +21910,12 @@ export type ReviseKnowledgeRequest = {
      * Title
      */
     title?: string | null;
+    /**
+     * Valid Until
+     *
+     * Until when the revision is expected to hold: an ISO 8601 time with a timezone. Left out or null, the entry keeps its date; remove_valid_until removes it. A date that has passed is accepted; an application that checks these dates flags the entry the next time it is read.
+     */
+    valid_until?: string | null;
 };
 
 /**

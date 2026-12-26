@@ -170,8 +170,8 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
         "edit",
         help="Publish a new revision of a kept knowledge entry.",
         description=(
-            "Publish a new revision of a kept entry with new text, title or kind, or with "
-            "metadata keys set or removed (an application's check exemptions can read the "
+            "Publish a new revision of a kept entry with new text, title, kind, basis or "
+            "valid-until date, or with metadata keys set or removed (an application's check exemptions can read the "
             "kind and metadata; `cayu knowledge show` says whether the entry is exempt). "
             "--revision is the revision you read (`cayu knowledge show`): the edit applies "
             "only while the entry is still at it, and running the same edit again after it "
@@ -180,6 +180,9 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
             "--postgres) as local:<your user name>. Prints the result as JSON."
             " An edit the entry already has makes no new revision and touches no flag: it "
             "succeeds with changed false, and says so on stderr."
+            " An edit that keeps the text, or gives the text the entry already has, is "
+            "refused while the revision has an open flag, except "
+            "that --valid-until or --remove-valid-until answers the flag for a passed date."
         ),
     )
     edit.add_argument("entry_id")
@@ -217,6 +220,31 @@ def add_knowledge_flag_parsers(commands: Any) -> None:
         default=[],
         metavar="KEY",
         help="Remove this metadata key; repeat for several.",
+    )
+    edit.add_argument(
+        "--basis",
+        action="append",
+        nargs="+",
+        default=[],
+        metavar=("KIND REFERENCE", "FINGERPRINT"),
+        help=(
+            "Something the entry rests on, as `cayu knowledge add --basis` takes it; repeat "
+            "for several. They replace all the sources the entry has now."
+        ),
+    )
+    date = edit.add_mutually_exclusive_group()
+    date.add_argument(
+        "--valid-until",
+        metavar="TIME",
+        help=(
+            "A new date until when the entry is expected to hold (ISO 8601 with a timezone). "
+            "Without this the entry keeps the date it has, also with new text."
+        ),
+    )
+    date.add_argument(
+        "--remove-valid-until",
+        action="store_true",
+        help="Leave the entry without a date, so it is never out of date by one.",
     )
     add_action_target_options(edit, output_format="json")
     _add_local_store_options(edit)
@@ -712,7 +740,12 @@ def _confirm_body(args: argparse.Namespace) -> dict[str, Any]:
 
 def _edit_body(args: argparse.Namespace) -> dict[str, Any]:
     from cayu._validation import require_durable_clean_nonblank
-    from cayu.cli._control_plane_actions import read_knowledge_text
+    from cayu.cli._control_plane_actions import (
+        knowledge_basis_items,
+        knowledge_valid_until,
+        read_knowledge_text,
+    )
+    from cayu.knowledge.records import MAX_KNOWLEDGE_BASIS_ITEMS
 
     body: dict[str, Any] = {"expected_revision": args.revision}
     if args.text is not None or args.file is not None:
@@ -733,10 +766,21 @@ def _edit_body(args: argparse.Namespace) -> dict[str, Any]:
         metadata[key] = None
     if metadata:
         body["metadata"] = metadata
+    basis = knowledge_basis_items(args.basis)
+    if basis:
+        if len(basis) > MAX_KNOWLEDGE_BASIS_ITEMS:
+            raise ValueError(
+                f"--basis can be given at most {MAX_KNOWLEDGE_BASIS_ITEMS} times, not {len(basis)}."
+            )
+        body["basis"] = basis
+    if args.valid_until is not None:
+        body["valid_until"] = knowledge_valid_until(args.valid_until)
+    elif args.remove_valid_until:
+        body["remove_valid_until"] = True
     if len(body) == 1:
         raise ValueError(
-            "Give what to change: the new text (or --file), --title, --kind, --metadata or "
-            "--remove-metadata."
+            "Give what to change: the new text (or --file), --title, --kind, --metadata, "
+            "--remove-metadata, --basis, --valid-until or --remove-valid-until."
         )
     return body
 
@@ -746,6 +790,7 @@ def _settle_locally(args: argparse.Namespace, body: dict[str, Any]) -> dict[str,
     the server's routes follow, as ``local:<user name>``."""
 
     import asyncio
+    from datetime import datetime
 
     from cayu.cli.session import _redact_sensitive, _safe_error
     from cayu.cli.store_targets import resolve_session_store_target
@@ -753,6 +798,7 @@ def _settle_locally(args: argparse.Namespace, body: dict[str, Any]) -> dict[str,
     from cayu.knowledge._flag_settlement import (
         KnowledgeSettlementRefused,
         confirm_knowledge_entry,
+        observed_basis,
         revise_knowledge_entry,
     )
 
@@ -778,6 +824,7 @@ def _settle_locally(args: argparse.Namespace, body: dict[str, Any]) -> dict[str,
                     access_scope=scope,
                     redact=_redact_sensitive,
                 )
+            basis, valid_until = body.get("basis"), body.get("valid_until")
             return await revise_knowledge_entry(
                 knowledge,
                 entry,
@@ -785,6 +832,9 @@ def _settle_locally(args: argparse.Namespace, body: dict[str, Any]) -> dict[str,
                 title=body.get("title"),
                 kind=body.get("kind"),
                 metadata=body.get("metadata"),
+                basis=None if basis is None else observed_basis(basis),
+                valid_until=(None if valid_until is None else datetime.fromisoformat(valid_until)),
+                remove_valid_until=body.get("remove_valid_until", False),
                 expected_revision=body["expected_revision"],
                 by=by,
                 access_scope=scope,
@@ -845,11 +895,20 @@ def _checked_result(args: argparse.Namespace, result: Any, body: dict[str, Any])
 
 
 def _edit_applied(body: dict[str, Any], result: dict[str, Any]) -> bool:
-    """Whether the receipt shows the kind and metadata the edit asked for, so a server that
-    dropped either is never taken for one that applied it."""
+    """Whether the receipt shows the kind, metadata, basis and date the edit asked for, so a
+    server that dropped one is never taken for one that applied it."""
 
     if "kind" in body and result.get("kind") != body["kind"]:
         return False
+    if "valid_until" in body and not _same_time(result.get("valid_until"), body["valid_until"]):
+        return False
+    if "remove_valid_until" in body and result.get("valid_until", "") is not None:
+        return False
+    if "basis" in body:
+        # Only how many: a reference may come back redacted.
+        basis = result.get("basis")
+        if not isinstance(basis, list) or len(basis) != len(body["basis"]):
+            return False
     if "metadata" not in body:
         return True
     metadata, removed = result.get("metadata"), result.get("removed_metadata")
@@ -862,11 +921,28 @@ def _edit_applied(body: dict[str, Any], result: dict[str, Any]) -> bool:
     )
 
 
+def _same_time(answered: object, sent: str) -> bool:
+    """Whether both are one instant, however each writes it."""
+
+    from datetime import datetime
+
+    try:
+        return datetime.fromisoformat(str(answered)) == datetime.fromisoformat(sent)
+    except ValueError:
+        return False
+
+
 def _unchanged_note(entry_id: str, body: dict[str, Any]) -> str:
     """What a person reads when the entry already had the edit: the parts the edit sent."""
 
-    parts = [name for name in ("text", "title", "kind", "metadata") if name in body]
+    parts = [name for name in ("text", "title", "kind", "metadata", "basis") if name in body]
+    if "valid_until" in body:
+        parts.append("valid-until date")
+    if not parts:
+        return f"No change: entry {entry_id} already has no date. No new revision was made."
     named = parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}"
+    if "remove_valid_until" in body:
+        named += " and no date"
     return f"No change: entry {entry_id} already has this {named}. No new revision was made."
 
 
@@ -909,7 +985,12 @@ def _run_mutation(args: argparse.Namespace) -> int:
                                 "unsupported", f"{api.description} {_OLDER_CAYU}"
                             ) from None
                         if _maybe_older_edit(exc, body):
-                            detail = f"{exc.detail} {_OLDER_EDIT}"
+                            older = (
+                                _OLDER_DATE_EDIT
+                                if not body.keys().isdisjoint(_DATE_EDIT_FIELDS)
+                                else _OLDER_EDIT
+                            )
+                            detail = f"{exc.detail} {older}"
                             raise CayuApiError(
                                 exc.category,
                                 detail,
@@ -997,22 +1078,29 @@ def _run_mutation(args: argparse.Namespace) -> int:
 # What a Cayu server answers (422) for any request body its model refuses, naming no field
 # (``invalid_request_detail`` in ``cayu.server.routes``).
 _INVALID_BODY = "Invalid control-plane request."
+# Fields an edit didn't always have.
+_DATE_EDIT_FIELDS = ("basis", "valid_until", "remove_valid_until")
+_ADDED_EDIT_FIELDS = ("kind", "metadata", *_DATE_EDIT_FIELDS)
 _OLDER_EDIT = (
     "The agent may run a Cayu whose `cayu knowledge edit` needs new text and changes only "
     "the text and title; deploy it with a newer Cayu to change the kind or metadata."
 )
+_OLDER_DATE_EDIT = (
+    "The agent may run a Cayu whose `cayu knowledge edit` can't change the basis or the "
+    "valid-until date; deploy it with a newer Cayu to change them."
+)
 
 
 def _maybe_older_edit(exc: Any, body: dict[str, Any]) -> bool:
-    """Whether a refused edit may have met a Cayu older than kind and metadata edits: one
-    that requires the text and refuses other fields. Its refusal names no field, so this
+    """Whether a refused edit may have met a Cayu older than the fields it sends: one that
+    refuses them, or that requires the text. Its refusal names no field, so this
     can't be certain; a newer Cayu answers the same for a body it refuses for another
     reason."""
 
     return (
         exc.status_code == 422
         and exc.detail == _INVALID_BODY
-        and ("kind" in body or "metadata" in body or "text" not in body)
+        and ("text" not in body or not body.keys().isdisjoint(_ADDED_EDIT_FIELDS))
     )
 
 

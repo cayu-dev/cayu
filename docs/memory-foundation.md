@@ -1144,6 +1144,7 @@ cayu knowledge confirm returns-policy --revision 3 --reason "Checked with the ca
 cayu knowledge confirm returns-policy --revision 3 --sqlite app.db
 cayu knowledge edit returns-policy --revision 3 --file returns-policy.md
 cayu knowledge edit returns-policy --revision 4 --kind policy --metadata recheck=never
+cayu knowledge edit returns-policy --revision 5 --valid-until 2027-06-30T00:00:00Z
 ```
 
 Each listed flag has a `state`: `open` needs a person; `confirmed`; `edited` or `archived`
@@ -1516,8 +1517,37 @@ A revision that replaces an entry's text keeps the sources it rests on and its
 confirmation: nobody has checked the new text against those versions yet.
 `validity_for_new_text(entry)` (`cayu.knowledge.records`) gives those fields.
 `cayu knowledge edit` (`POST /api/knowledge/{entry_id}/revise`) and the correction in a
-generated app's Knowledge area both use it; an edit that only changes the title keeps
-them as they were.
+generated app's Knowledge area both use it; an edit that only changes the title, kind or
+metadata keeps them as they were written with the revision, without what a later
+confirmation refreshed.
+
+A person can also change them on an entry they have. `cayu knowledge edit ENTRY_ID
+--revision N` takes `--valid-until TIME`, `--remove-valid-until` and `--basis KIND REFERENCE
+[FINGERPRINT]` (repeatable), with new text or without, and the route takes `valid_until`,
+`remove_valid_until: true` and `basis` (each left out or `null` keeps what the entry has).
+Either is an edit like any other: a new revision of the same entry, with the old one in its
+history, no confirmation of its own yet, and the editor recorded.
+
+- A basis replaces every source the entry had and starts without `last_confirmed_at`. One
+  equal to what `cayu knowledge show` displays is no change. An edit can't leave an entry
+  that had sources with none.
+- A change of the date alone keeps the fingerprints and `last_confirmed_at` first written with the
+  revision, as a change of the title does. What a later confirmation refreshed stays with the
+  old revision, so `cayu knowledge show` displays the first written ones until the next check
+  refreshes them.
+- A `valid_until` that has already passed is accepted, as on a new entry. An application
+  that registered `valid_until_check` flags the entry again the next time it is read.
+- What each check recorded for itself about the old revision isn't carried over, so after any
+  edit, one of the date included, each registered check that applies looks at the new revision
+  once more. For an agent's recheck that is a model run. Only a `last_confirmed_at` your own
+  code wrote with the entry, if it is recent enough for a check, spares that check on the new
+  revision, as it did on the first.
+- Who confirmed the old revision isn't carried over by any edit, one of the date included:
+  the new revision isn't one a person confirmed. An application that lets the model change or
+  archive entries directly (`FlagKnowledgeTool` with `correct_directly=True` or
+  `allow_archive=True`) should have a person confirm the new revision to protect it again.
+
+No agent tool changes the date of a kept entry: a correction the model gives has no date.
 
 `cayu knowledge show`, the knowledge detail routes and `read_knowledge` show the basis
 (with the latest confirmation's fingerprints), `valid_until` and the last confirmation.
@@ -1557,8 +1587,8 @@ Under the rule a store refuses a revision with no `basis` when:
   "What a maintenance replacement rests on"), so a merge of entries that say what they
   rest on is written;
 - it replaces a revision that had a basis: an edit can't drop it. An edit that keeps it
-  (`cayu knowledge edit` and the Knowledge area's correction keep the references and
-  `valid_until`) is written.
+  (`cayu knowledge edit` without `--basis` and the Knowledge area's correction keep the
+  references) or gives another is written.
 
 Entries kept before the rule, with no basis, are left as they are: they are read,
 recalled, edited, kept, archived and corroborated with `same_as` as before, and nothing
@@ -2224,18 +2254,25 @@ checks = KnowledgeChecks(
   with `cayu knowledge show` (`--format json` for the metadata).
   `cayu knowledge edit ENTRY_ID --revision N` changes them on an existing entry, as a new
   revision: `--kind KIND`, `--metadata KEY=VALUE` (the value is text) and
-  `--remove-metadata KEY`. New text, when given, goes right after `ENTRY_ID`, before any
-  option. Keys Cayu writes can't be set or removed this way: those
+  `--remove-metadata KEY`, besides the basis and date (see
+  [Writing them from tools, the CLI and the server](#writing-them-from-tools-the-cli-and-the-server)).
+  New text, when given, goes right after `ENTRY_ID`, before any option. Keys Cayu writes can't be set or removed this way: those
   starting with `cayu:` or `cayu_`, and `tool_name`, `session_id`, `agent_name`,
   `environment_name` and `workspace_id`, which record who wrote the entry. An edit the
-  current revision already has (the same text, title, kind, and metadata already set or
-  absent) succeeds without publishing anything: no new revision, no edit record, and its
+  current revision already has (the same text, title, kind, basis, date, and metadata
+  already set or absent) succeeds without publishing anything: no new revision, no edit record, and its
   confirmation, checks and flags stay as they are, an open flag included. Its result has
   `changed: false` and the current revision, and the command says so on stderr; any
-  other edit reports `changed: true`. An edit that changes something and keeps the text keeps the
-  revision's chunks and evidence as they are, and is refused while the revision has an
-  open flag: settle the flag first (edit the text, or confirm it is still correct). Moving an entry to a kind the store
-  requires a basis for is refused when the entry records none; `edit` can't add one.
+  other edit reports `changed: true`. An edit that gives no text, or the
+  text the entry already has, keeps the revision's chunks and evidence as they are. An edit that changes something but not the text,
+  also one that gives the text the entry already has, is refused while the revision has an
+  open flag: settle the flag first (change the text, or confirm it is still correct). The
+  text is compared exactly as sent, so one that differs only by a final newline (which editors
+  often add to a `--file`), other spacing or its Unicode form is a changed text. An edit
+  that changes or removes the date is not refused for the flag `valid_until_passed`, which it settles;
+  any other open flag, one from `valid_until_check(reason=...)` with a reason of your own
+  included, still refuses it. Moving an entry to a kind the store requires a basis for is
+  refused when the entry records none, unless the same edit gives one (`--basis`).
 - `exempt_at_use(entry)`: not checked at use, but still on a schedule and on change: for
   an entry that is costly to recheck and used constantly. `at_use=False` turns every check
   off at use instead; one check alone is kept off at use by its `applies` returning `False`

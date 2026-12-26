@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import re
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -37,6 +38,7 @@ from cayu.context.base import ContextPolicy, ContextRequest
 from cayu.environments.base import Environment, EnvironmentSpec
 from cayu.evals.testing import ScriptedModelProvider, model_facing_text
 from cayu.events import EventType
+from cayu.knowledge._flag_settlement import revise_knowledge_entry
 from cayu.knowledge.at_use import KNOWLEDGE_UNCHECKED_LINE, knowledge_use_notes
 from cayu.knowledge.checks import (
     MAX_KNOWLEDGE_CHECK_AT_USE_WAIT_SECONDS,
@@ -114,12 +116,17 @@ def _reader(*limits: BudgetLimit, session_id: str = "reader", rechecking: bool =
     )
 
 
-async def _use(checks: KnowledgeChecks, knowledge, reader: KnowledgeReader | None = None):
+async def _use(
+    checks: KnowledgeChecks,
+    knowledge,
+    reader: KnowledgeReader | None = None,
+    ref: KnowledgeRevisionRef = REF,
+):
     """What a session is told about the entry it is about to be shown."""
 
     with knowledge_reader_scope(reader):
         return await knowledge_use_notes(
-            [REF],
+            [ref],
             flags=None,
             knowledge=scoped_knowledge_reader(knowledge, SCOPE),
             session_id=None if reader is None else reader.session_id,
@@ -835,3 +842,28 @@ async def test_a_run_refused_for_provider_stream_capacity_holds_nothing() -> Non
     assert provider.requests == [] and not checks._inconclusive
     assert not (await _use(checks, knowledge, _reader(session_id="second"))).unchecked
     assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("confirmed", [True, False], ids=["confirmed", "never confirmed"])
+@pytest.mark.parametrize(
+    "change", [{"remove_valid_until": True}, {"title": "Order parsing"}], ids=["date", "title"]
+)
+async def test_the_agent_looks_once_at_the_revision_an_edit_makes(change, confirmed) -> None:
+    knowledge = InMemoryKnowledgeStore()
+    until = datetime.now(UTC) + timedelta(days=30)
+    entry = _entry().model_copy(update={"valid_until": until})
+    await knowledge.create_entry(entry, access_scope=SCOPE)
+    provider = _scripted(_answer("still_correct"), _answer("still_correct"))
+    app = _app(provider)
+    checks = KnowledgeChecks([_check(app, at_use="budget", at_use_wait_seconds=WAIT)])
+    if confirmed:
+        assert not (await _use(checks, knowledge, _reader(session_id="first"))).unchecked
+    before = len(provider.requests)
+    assert before == (1 if confirmed else 0)
+
+    await revise_knowledge_entry(
+        knowledge, entry, expected_revision=1, by="ada", access_scope=SCOPE, **change
+    )
+    edited = KnowledgeRevisionRef(entry_id=entry.id, revision=2)
+    await _use(checks, knowledge, _reader(session_id="second"), edited)
+    assert len(provider.requests) - before == 1

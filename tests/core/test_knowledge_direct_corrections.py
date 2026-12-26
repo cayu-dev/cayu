@@ -41,6 +41,7 @@ from cayu.knowledge.checks import (
 )
 from cayu.knowledge.corrections import (
     KnowledgeCorrectionApplied,
+    apply_knowledge_correction,
     knowledge_correction_applied,
     knowledge_correction_id,
 )
@@ -950,3 +951,25 @@ async def test_a_rule_slower_than_the_read_loses_nothing(seconds, timeout, outco
     # The next read shows what became of it.
     later = await env.notes(checks)
     assert later.wrong[NOTE].correction == _NEW
+
+
+async def test_a_check_that_repeats_its_correction_writes_one_revision(env) -> None:
+    judged = await env.entry()
+
+    async def publish(entry) -> bool:
+        return await apply_knowledge_correction(
+            env.reader,
+            entry,
+            _fixed(),
+            reason=REASON,
+            check_id=CHECK,
+            evidence=_EVIDENCE,
+            at=_NOW,
+        )
+
+    assert await publish(judged) is True
+    corrected = await env.entry()
+    assert (corrected.revision, corrected.text) == (2, _NEW)
+    # Repeated against the revision it judged, after a crash say: refused, nothing written.
+    assert await publish(judged) is False
+    assert await env.entry() == corrected

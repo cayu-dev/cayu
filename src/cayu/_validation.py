@@ -648,6 +648,18 @@ def require_durable_clean_nonblank(value: str, field_name: str) -> str:
     return require_clean_nonblank(require_durable_text(value, field_name), field_name)
 
 
+def require_zoned_time(value: str, field_name: str) -> datetime:
+    """``value``, an ISO 8601 time with a timezone, as a person or a client writes one."""
+
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise ValueError(f"{field_name} must be an ISO 8601 time.") from None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{field_name} must include a timezone, such as Z or +00:00.")
+    return parsed
+
+
 def require_execution_unit_id(value: str, field_name: str) -> str:
     """Return one canonical, portable Cayu execution-unit identifier."""
 

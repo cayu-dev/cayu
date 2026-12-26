@@ -1488,12 +1488,19 @@ is confirmed all the same; naming a reason the revision has no flag for answers 
 revision that moved past `expected_revision`, before or during the call, 409. Repeating it
 replays the acknowledgements and records the confirmation again.
 `POST /api/knowledge/{entry_id}/revise` with `{"text"?: "...", "expected_revision": N,
-"title"?: "...", "kind"?: "...", "metadata"?: {"key": value}}` publishes the next revision
-of a kept entry, carrying every other field over and recording the editor under
-`cayu:revision_edit` in its metadata. It must change something: text, title, kind or
-metadata; one that would publish the current revision again answers 422. Without `text`
-the revision keeps the current one's text, chunks and evidence as they are, and while
-that revision has an open flag the edit answers 409 (settle the flag first). `metadata`
+"title"?: "...", "kind"?: "...", "metadata"?: {"key": value}, "basis"?: [{"kind": "...",
+"reference": "...", "fingerprint"?: "..."}], "valid_until"?: "...", "remove_valid_until"?: true}`
+publishes the next revision of a kept entry, carrying every other field over and recording the editor under
+`cayu:revision_edit` in its metadata. It must change something: text, title, kind,
+metadata, basis or date; one the current revision already has writes nothing and answers
+`changed` false. Without `text`, or with the text the entry already has, the revision keeps the current one's text, chunks and evidence as they are. While
+that revision has an open flag, an edit that keeps the text, or gives the text the entry
+already has, answers 409 (settle the flag first), except that
+changing or removing the date settles the flag `valid_until_passed`. `valid_until` is an ISO 8601
+time with a timezone and may have passed; `null`, or leaving it out, keeps the date, and
+`remove_valid_until` `true` removes it (a date with it answers 422). `basis` replaces every source
+the entry has. The answer gives `valid_until` when the edit set or removed the date and
+`basis` when it gave one. `metadata`
 sets the keys it names and removes those given `null`; keys Cayu
 writes (`cayu:` and `cayu_` keys, and `tool_name`, `session_id`, `agent_name`,
 `environment_name` and `workspace_id`) answer 422, and a new kind the inbox access rule
@@ -1517,6 +1524,7 @@ cayu knowledge confirm ENTRY_ID --revision 3 --reason-code sku_discontinued --re
 cayu knowledge confirm ENTRY_ID --revision 3 --sqlite app.db
 cayu knowledge edit ENTRY_ID --revision 3 --file returns.md
 cayu knowledge edit ENTRY_ID --revision 4 --kind policy --remove-metadata recheck
+cayu knowledge edit ENTRY_ID --revision 5 --valid-until 2027-06-30T00:00:00Z
 ```
 
 [Knowledge outcomes](memory-foundation.md#flagging-knowledge-when-work-that-relied-on-it-is-rejected)

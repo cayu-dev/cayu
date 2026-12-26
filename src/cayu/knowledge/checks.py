@@ -141,6 +141,7 @@ from cayu.knowledge._confirmation_rules import (
     _knowledge_confirmation,
     _newer_items,
 )
+from cayu.knowledge._flag_views import VALID_UNTIL_PASSED_REASON
 from cayu.knowledge._review_wait import bind_application
 from cayu.knowledge._store_tokens import STORE_TOKENS
 from cayu.knowledge.access import intersect_scope, runtime_knowledge_operation
@@ -4806,7 +4807,7 @@ async def _scan_entry(
 
 def valid_until_check(
     *,
-    reason: str = "valid_until_passed",
+    reason: str = VALID_UNTIL_PASSED_REASON,
     id: str = "cayu.valid-until",
 ) -> KnowledgeCheck:
     """A check that flags an entry once its ``valid_until`` has passed.

@@ -45,6 +45,8 @@ KNOWLEDGE_FLAG_STATES: tuple[KnowledgeFlagState, ...] = (
 #: (``cayu.knowledge._flag_settlement``). It remembers the confirmation and asks no one
 #: anything, so the views here leave it out.
 PERSON_CONFIRMED_REASON = "person_confirmed"
+#: The reason ``valid_until_check`` flags for, unless an application gives it another.
+VALID_UNTIL_PASSED_REASON = "valid_until_passed"
 #: Most flags one review read takes in; past it the answer says it is incomplete.
 MAX_REVIEWED_KNOWLEDGE_FLAGS = 5000
 #: Most flags one listing returns.
@@ -512,6 +514,7 @@ __all__ = [
     "MAX_REVIEWED_KNOWLEDGE_FLAGS",
     "NO_KNOWLEDGE_FLAGS",
     "PERSON_CONFIRMED_REASON",
+    "VALID_UNTIL_PASSED_REASON",
     "EntryLoader",
     "KnowledgeFlagState",
     "knowledge_flag_check",

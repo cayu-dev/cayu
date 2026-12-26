@@ -837,3 +837,172 @@ def test_a_change_resolves_the_question_on_the_revision_it_leaves_through_the_ap
         assert resolved == ([] if path == "off" else [asked])
         assert status(RECHECK_CANNOT_TELL_REASON) == ("open" if path == "off" else "resolved")
         assert status("function_renamed") == "open"
+
+
+def test_revise_takes_a_date_and_a_basis():
+    source = {"kind": "file", "reference": "returns.md", "fingerprint": "3f2a"}
+    with _client(InMemoryNoticeStore()) as client:
+        entry = _add(client, "Returns within 30 days.", "Returns policy")
+
+        def revise(revision: int, **body):
+            return client.post(
+                f"/api/knowledge/{entry}/revise", json={"expected_revision": revision, **body}
+            )
+
+        def shown() -> tuple:
+            kept = client.get(f"/api/knowledge/kept/{entry}").json()
+            return kept["valid_until"], [item["reference"] for item in kept["basis"]]
+
+        dated = revise(1, valid_until="2099-01-01T02:00:00+02:00")
+        assert dated.status_code == 200, dated.text
+        assert dated.json()["valid_until"] == "2099-01-01T00:00:00+00:00"
+        assert "basis" not in dated.json()
+        sourced = revise(2, basis=[source])
+        assert sourced.status_code == 200, sourced.text
+        (item,) = sourced.json()["basis"]
+        assert {key: item[key] for key in source} == source and item["observed_at"]
+        assert "valid_until" not in sourced.json()
+        # What is left out stays; so does a null basis, as a null title does.
+        assert revise(3, title="Returns", basis=None).json()["revision"] == 4
+        assert shown() == ("2099-01-01T00:00:00+00:00", ["returns.md"])
+
+        for body in (
+            {"valid_until": "soon"},
+            {"valid_until": "2099-01-01T00:00:00"},
+            {"valid_until": ["2099-01-01T00:00:00Z"]},
+            {"valid_until": {}},
+            {"basis": []},
+            {"basis": "returns.md"},
+            {"basis": [{"kind": "file"}]},
+            {"basis": [{**source, "reference": 7}]},
+            {"basis": [{**source, "reference": " "}]},
+            {"basis": [source, source]},
+            {"basis": [{**source, "observed_at": "2099-01-01T00:00:00Z"}]},
+            {"basis": [{**source, "observed_at": "2020-01-01T00:00:00"}]},
+            {"basis": None},
+        ):
+            refused = revise(4, **body)
+            assert refused.status_code == 422, (body, refused.text)
+        assert shown() == ("2099-01-01T00:00:00+00:00", ["returns.md"])
+
+        # A null date keeps the one the entry has, as leaving it out does.
+        assert revise(4, valid_until=None).status_code == 422
+        for keeps in (None, False):
+            assert revise(4, valid_until=None, remove_valid_until=keeps).status_code == 422
+        kept = revise(4, title="Returns policy", valid_until=None, remove_valid_until=False)
+        assert kept.status_code == 200, kept.text
+        assert "valid_until" not in kept.json()
+        assert shown() == ("2099-01-01T00:00:00+00:00", ["returns.md"])
+
+        both = revise(5, valid_until="2099-02-01T00:00:00Z", remove_valid_until=True)
+        assert both.status_code == 422
+        assert both.json()["detail"] == "Give a new date or remove the date, not both."
+        for value in ("true", 1):
+            assert revise(5, remove_valid_until=value).status_code == 422, value
+        assert shown() == ("2099-01-01T00:00:00+00:00", ["returns.md"])
+
+        removed = revise(5, remove_valid_until=True)
+        assert removed.status_code == 200, removed.text
+        assert (removed.json()["revision"], removed.json()["valid_until"]) == (6, None)
+        assert shown() == (None, ["returns.md"])
+
+
+_NO_TIMEZONE = "valid_until must include a timezone, such as Z or +00:00."
+_NO_TIME = "valid_until must be an ISO 8601 time."
+
+
+@pytest.mark.parametrize(
+    ("given", "said"),
+    [
+        ("20270630", _NO_TIMEZONE),
+        (20270630, _NO_TIMEZONE),
+        ("2027-06-30", _NO_TIMEZONE),
+        ("2027-06-30T00:00:00", _NO_TIMEZONE),
+        ("1814313600", _NO_TIME),
+        (1814313600, _NO_TIME),
+        (1814313600.5, _NO_TIME),
+        ("soon", _NO_TIME),
+        ("", _NO_TIME),
+        ("2027-06-30T00:00:00Z", None),
+        ("2027-06-30T02:00:00+02:00", None),
+    ],
+)
+def test_a_date_is_read_as_the_command_reads_it(given, said):
+    from cayu.cli._control_plane_actions import knowledge_valid_until
+
+    with _client(InMemoryNoticeStore()) as client:
+        entry = _add(client, "Returns within 30 days.", "Returns policy")
+        answered = client.post(
+            f"/api/knowledge/{entry}/revise",
+            json={"expected_revision": 1, "valid_until": given},
+        )
+        shown = client.get(f"/api/knowledge/kept/{entry}").json()["valid_until"]
+    if said is None:
+        assert answered.status_code == 200, answered.text
+        assert shown == "2027-06-30T00:00:00+00:00"
+        return
+    assert (answered.status_code, answered.json()["detail"], shown) == (422, said, None)
+    with pytest.raises(ValueError) as refused:
+        knowledge_valid_until(str(given))
+    assert str(refused.value) == said.replace("valid_until", "--valid-until")
+
+
+def test_null_in_every_optional_field_leaves_it_as_it_is():
+    from cayu.server._knowledge_flags import ReviseKnowledgeRequest
+
+    optional = set(ReviseKnowledgeRequest.model_fields) - {"expected_revision", "text"}
+    with _client(InMemoryNoticeStore()) as client:
+        entry = _add(client, "Returns within 30 days.", "Returns policy")
+        source = {"kind": "file", "reference": "returns.md"}
+        full = {
+            "kind": "policy",
+            "metadata": {"team": "ops"},
+            "basis": [source],
+            "valid_until": "2099-01-01T00:00:00Z",
+        }
+        url = f"/api/knowledge/{entry}/revise"
+        assert client.post(url, json={"expected_revision": 1, **full}).status_code == 200
+
+        def shown() -> dict:
+            kept = client.get(f"/api/knowledge/kept/{entry}").json()
+            return {name: kept[name] for name in ("title", "kind", "basis", "valid_until")}
+
+        before = shown()
+        answered = client.post(
+            url,
+            json={
+                "expected_revision": 2,
+                "text": "Returns within 60 days.",
+                **dict.fromkeys(optional),
+            },
+        )
+        assert answered.status_code == 200, answered.text
+        assert answered.json()["revision"] == 3
+        assert shown() == before
+        kept = client.get(f"/api/knowledge/kept/{entry}").json()
+        assert "60 days" in str(kept) and kept["metadata"]["team"] == "ops"
+
+
+def test_a_secret_in_a_basis_is_redacted_in_the_receipt():
+    from cayu.vaults.redaction import SecretRedactor
+
+    secret = "sk-example-0123456789abcdef"
+    app = CayuApp(
+        knowledge_store=InMemoryKnowledgeStore(access_scope=_SCOPE),
+        knowledge_access_scope=_SCOPE,
+        secret_redactor=SecretRedactor(secret),
+        enable_logging=False,
+    )
+    with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+        entry = _add(client, "Returns within 30 days.", "Returns policy")
+        source = {"kind": "url", "reference": f"https://example.com/?key={secret}"}
+        for expected_revision, changed in ((1, True), (1, True), (2, False)):
+            answered = client.post(
+                f"/api/knowledge/{entry}/revise",
+                json={"expected_revision": expected_revision, "basis": [source]},
+            )
+            # Made, replayed, and asked for again.
+            assert answered.status_code == 200, answered.text
+            assert answered.json()["changed"] is changed
+            assert len(answered.json()["basis"]) == 1
+            assert secret not in answered.text

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import contextvars
 import inspect
 import json
@@ -17,6 +18,7 @@ from cayu.cli import main
 from cayu.environments import Environment, EnvironmentSpec
 from cayu.evals import ScriptedModelProvider
 from cayu.knowledge import upkeep
+from cayu.knowledge._flag_settlement import revise_knowledge_entry
 from cayu.knowledge.at_use import (
     KNOWLEDGE_UNCHECKED_LINE,
     knowledge_flags_scope,
@@ -28,10 +30,11 @@ from cayu.knowledge.checks import (
     KnowledgeCheckBinding,
     KnowledgeChecks,
     KnowledgeCheckVerdict,
+    KnowledgeContradictionEvidence,
     knowledge_checks_scope,
     valid_until_check,
 )
-from cayu.knowledge.flags import list_knowledge_flags
+from cayu.knowledge.flags import list_knowledge_flags, raise_knowledge_flag
 from cayu.knowledge.records import KnowledgeBasisItem, KnowledgeRevisionRef, KnowledgeStatus
 from cayu.knowledge.scopes import KnowledgeAccessScope
 from cayu.knowledge.search import KnowledgeListQuery, KnowledgeListResult
@@ -300,7 +303,66 @@ def test_an_edit_keeps_the_date_and_a_confirmation_clears_the_flag(tmp_path, cap
     assert not read() and listed() == []
 
 
-def test_a_new_date_takes_a_replacement_with_other_text(tmp_path, capsys, monkeypatch) -> None:
+class _Kept:
+    """One SQLite store with the upkeep on: the commands a person runs on it, directly or
+    through a server, and the agent's reads between them."""
+
+    def __init__(self, tmp_path, capsys, target: tuple[str, ...]) -> None:
+        self._tmp_path, self._capsys, self._target = tmp_path, capsys, target
+        self._local = ("--sqlite", str(tmp_path / "cayu.sqlite"))
+
+    def _run(self, step):
+        async def run():
+            store, notices = _stores("sqlite", self._tmp_path)
+            try:
+                return await step(store, notices)
+            finally:
+                await _close(store, notices)
+
+        return asyncio.run(run())
+
+    def seed(self) -> None:
+        self._run(lambda store, notices: _seed(store))
+
+    def reads_out_of_date(self, entry_id: str = "expired") -> bool:
+        app = CayuApp(enable_logging=False)
+        knowledge_upkeep(app)
+        return _MARK in self._run(lambda store, notices: _read(app, store, notices, entry_id))
+
+    def revision(self, entry_id: str, revision: int) -> KnowledgeEntry | None:
+        return self._run(lambda store, notices: store.get_entry(entry_id, revision=revision))
+
+    def flag(self, entry_id: str, revision: int, reason: str) -> None:
+        ref = KnowledgeRevisionRef(entry_id=entry_id, revision=revision)
+        self._run(lambda store, notices: raise_knowledge_flag(notices, ref, reason, "Wrong?"))
+
+    def listed(self) -> list[tuple[int, str]]:
+        self._capsys.readouterr()
+        assert main(["knowledge", "flags", "list", *self._local, "--json"]) == 0
+        flags = json.loads(self._capsys.readouterr().out)["flags"]
+        return sorted((flag["revision"], flag["reason"]) for flag in flags)
+
+    def cli(self, *arguments: str) -> tuple[int, dict, str]:
+        self._capsys.readouterr()
+        code = main(["knowledge", *arguments, *self._target, "--json"])
+        out, err = self._capsys.readouterr()
+        return code, json.loads(out), err
+
+    def edit(self, *arguments: str) -> dict:
+        code, answered, _ = self.cli("edit", *arguments)
+        assert code == 0, answered
+        return answered["result"]
+
+    def refused(self, *arguments: str) -> str:
+        code, answered, _ = self.cli("edit", *arguments)
+        assert code == 1, answered
+        return answered["error"]["message"]
+
+
+@contextlib.contextmanager
+def _serve(tmp_path, monkeypatch):
+    """A server on the store ``_Kept`` uses, which the commands without a store reach."""
+
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
@@ -315,32 +377,237 @@ def test_a_new_date_takes_a_replacement_with_other_text(tmp_path, capsys, monkey
         knowledge_access_scope=_SCOPE,
         notice_store=notices,
     )
-
-    def cli(*arguments: str) -> tuple[int, dict]:
-        capsys.readouterr()
-        code = main(["knowledge", *arguments])
-        return code, json.loads(capsys.readouterr().out)
-
-    def add(text: str, until: str) -> tuple[int, dict]:
-        return cli("add", text, "--valid-until", until)
-
-    old, new = "2020-01-01T00:00:00Z", "2099-01-01T00:00:00Z"
     with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
         monkeypatch.setattr(
             _control_plane_actions,
             "open_action_api",
             lambda args: CayuApi("http://testserver", http=client),
         )
-        code, added = add("The rate is 5.", old)
+        yield
+
+
+@pytest.fixture(params=["local", "server"])
+def kept(request, tmp_path, capsys, monkeypatch):
+    if request.param == "local":
+        found = _Kept(tmp_path, capsys, ("--sqlite", str(tmp_path / "cayu.sqlite")))
+        found.seed()
+        yield found
+        return
+    with _serve(tmp_path, monkeypatch):
+        found = _Kept(tmp_path, capsys, ())
+        found.seed()
+        yield found
+
+
+_LATER = "2099-01-01T00:00:00Z"
+_PASSED = [(1, "valid_until_passed")]
+
+
+def test_a_new_date_alone_clears_the_flag_for_good(kept) -> None:
+    assert kept.reads_out_of_date() and kept.listed() == _PASSED
+    before = kept.revision("expired", 1)
+
+    edited = kept.edit("expired", "--revision", "1", "--valid-until", _LATER)
+    assert (edited["entry_id"], edited["revision"], edited["changed"]) == ("expired", 2, True)
+    assert edited["valid_until"] == "2099-01-01T00:00:00+00:00"
+    assert kept.listed() == []
+    # The next read doesn't bring it back, and nothing was confirmed.
+    assert not kept.reads_out_of_date() and kept.listed() == []
+
+    # The same entry, with both revisions in its history.
+    assert kept.revision("expired", 1) == before
+    after = kept.revision("expired", 2)
+    assert after.valid_until == datetime(2099, 1, 1, tzinfo=UTC)
+    changed = {"revision", "updated_at", "metadata", "valid_until"}
+    assert after.model_dump(exclude=changed) == before.model_dump(exclude=changed)
+    record = after.metadata["cayu:revision_edit"]
+    assert (record["previous_revision"], record["new_text"]) == (1, False)
+
+    # Sent again it replays; asked for again it changes nothing.
+    again = kept.edit("expired", "--revision", "1", "--valid-until", _LATER)
+    assert (again["replayed"], again["revision"]) == (True, 2)
+    code, same, said = kept.cli("edit", "expired", "--revision", "2", "--valid-until", _LATER)
+    assert (code, same["result"]["changed"], same["result"]["revision"]) == (0, False, 2)
+    assert "already has this valid-until date" in said
+
+
+def test_a_removed_date_is_never_flagged(kept) -> None:
+    assert kept.reads_out_of_date() and kept.listed() == _PASSED
+    edited = kept.edit("expired", "--revision", "1", "--remove-valid-until")
+    assert (edited["revision"], edited["valid_until"]) == (2, None)
+    assert kept.revision("expired", 2).valid_until is None
+    assert not kept.reads_out_of_date() and kept.listed() == []
+    code, same, said = kept.cli("edit", "expired", "--revision", "2", "--remove-valid-until")
+    assert (code, same["result"]["changed"], same["result"]["revision"]) == (0, False, 2)
+    assert "expired already has no date" in said
+    kept.edit("expired", "--revision", "2", "--title", "Rate")
+    code, _, said = kept.cli(
+        "edit", "expired", "--revision", "3", "--title", "Rate", "--remove-valid-until"
+    )
+    assert code == 0 and "already has this title and no date" in said
+
+
+def test_a_date_that_has_passed_is_taken_and_flagged_at_the_next_read(kept) -> None:
+    edited = kept.edit("current", "--revision", "1", "--valid-until", "2020-01-01T00:00:00Z")
+    assert edited["revision"] == 2 and kept.listed() == []
+    assert kept.reads_out_of_date("current")
+    assert kept.listed() == [(2, "valid_until_passed")]
+
+
+def test_new_text_needs_a_confirmation_only_when_it_keeps_the_passed_date(kept) -> None:
+    old = kept.revision("expired", 1).valid_until
+    assert kept.reads_out_of_date() and kept.listed() == _PASSED
+    # The text alone keeps the date, so the flag comes back.
+    kept.edit("expired", "The expired rate is 6.", "--revision", "1")
+    assert kept.revision("expired", 2).valid_until == old
+    assert kept.reads_out_of_date() and kept.listed() == [(2, "valid_until_passed")]
+    # With a new date it doesn't, and there is nothing to confirm.
+    kept.edit("expired", "The rate is 7.", "--revision", "2", "--valid-until", _LATER)
+    after = kept.revision("expired", 3)
+    assert (after.text, after.valid_until.year) == ("The rate is 7.", 2099)
+    assert not kept.reads_out_of_date() and kept.listed() == []
+
+
+def test_a_basis_alone_is_set_and_keeps_the_text_and_the_date(kept) -> None:
+    before = kept.revision("current", 1)
+    sources = ("--basis", "file", "rates.csv", "3f2a", "--basis", "document", "Rate card")
+    edited = kept.edit("current", "--revision", "1", *sources)
+    assert (edited["revision"], len(edited["basis"])) == (2, 2)
+    after = kept.revision("current", 2)
+    assert [(item.kind, item.reference, item.fingerprint) for item in after.basis] == [
+        ("file", "rates.csv", "3f2a"),
+        ("document", "Rate card", None),
+    ]
+    assert (after.text, after.valid_until) == (before.text, before.valid_until)
+    again = kept.edit("current", "--revision", "1", *sources)
+    assert (again["replayed"], again["revision"]) == (True, 2)
+    same = kept.edit("current", "--revision", "2", *sources)
+    assert (same["changed"], same["revision"]) == (False, 2)
+    # Another edit with a basis replaces them all.
+    kept.edit("current", "--revision", "2", "--basis", "file", "rates.csv", "9c1d")
+    assert [item.fingerprint for item in kept.revision("current", 3).basis] == ["9c1d"]
+    assert "takes a kind, a reference" in kept.refused(
+        "current", "--revision", "3", "--basis", "file"
+    )
+    assert "more than once" in kept.refused(
+        "current", "--revision", "3", *("--basis", "file", "a.csv") * 2
+    )
+
+
+def test_a_new_date_does_not_settle_another_question(kept) -> None:
+    assert kept.reads_out_of_date() and kept.listed() == _PASSED
+    # What an entry rests on doesn't answer that its date has passed; a date would.
+    assert "removing the date settles that" in kept.refused(
+        "expired", "--revision", "1", "--basis", "file", "rates.csv"
+    )
+    kept.flag("expired", 1, "rate_changed")
+    dated = ("expired", "--revision", "1", "--valid-until", _LATER)
+    assert "has an open flag" in kept.refused(*dated)
+    # Nor does giving the text the entry already has, with a date or a title.
+    same = ("expired", "The expired rate is 5.", "--revision", "1")
+    assert "has an open flag" in kept.refused(*same, "--valid-until", _LATER)
+    assert "has an open flag" in kept.refused(*same, "--title", "Rate")
+    assert kept.revision("expired", 2) is None
+    assert kept.listed() == [(1, "rate_changed"), *_PASSED]
+    code, _, _ = kept.cli("confirm", "expired", "--revision", "1", "--reason-code", "rate_changed")
+    assert code == 0
+    assert kept.edit(*dated)["revision"] == 2
+    assert kept.listed() == []
+
+
+@pytest.mark.parametrize("give_text", [False, True], ids=["date alone", "date and the same text"])
+@pytest.mark.parametrize("holds", [True, False], ids=["still correct", "raised meanwhile"])
+def test_after_a_date_edit_a_check_looks_at_the_new_revision_once(give_text, holds) -> None:
+    looked: list[int] = []
+
+    async def run(subject):
+        looked.append(subject.entry.revision)
+        if holds or subject.entry.revision == 1:
+            return KnowledgeCheckVerdict.still_correct()
+        return KnowledgeCheckVerdict.wrong(
+            "rate_changed", KnowledgeContradictionEvidence(source="rates", summary="It is 6.")
+        )
+
+    class Store(InMemoryKnowledgeStore):
+        async def append_entry_revision(self, *args, **kwargs):
+            if not holds:
+                # Between the look for open flags and the write.
+                ref = KnowledgeRevisionRef(entry_id="expired", revision=1)
+                await raise_knowledge_flag(notices, ref, "rate_changed", "The rate changed")
+            return await super().append_entry_revision(*args, **kwargs)
+
+    notices = InMemoryNoticeStore()
+
+    async def scenario() -> None:
+        store = Store(access_scope=_SCOPE)
+        await _seed(store)
+        app = CayuApp(enable_logging=False)
+        knowledge_upkeep(app)
+        app.knowledge_checks.register(
+            KnowledgeCheck(
+                id="rates",
+                reasons=frozenset({"rate_changed"}),
+                run=run,
+                without_basis=True,
+                fresh_for=timedelta(days=30),
+            )
+        )
+        assert _MARK in await _read(app, store, notices, "expired")
+        # Confirmed just now, which doesn't spare the new revision a look.
+        await store.confirm_entry("expired", expected_revision=1, access_scope=_SCOPE)
+        looked.clear()
+        entry = await store.get_entry("expired")
+        await revise_knowledge_entry(
+            store,
+            entry,
+            text=entry.text if give_text else None,
+            valid_until=_NOW + timedelta(days=30),
+            expected_revision=1,
+            by="ada",
+            access_scope=_SCOPE,
+            notices=notices,
+        )
+        seen = [await _read(app, store, notices, "expired") for _ in range(3)]
+        assert looked == [2]
+        assert ["out of date" in content for content in seen] == [not holds] * 3
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("until", ["soon", "", "2027-13-01T00:00:00Z", "2027-01-01T00:00:00"])
+def test_a_bad_date_is_refused_as_add_refuses_it(kept, until, capsys) -> None:
+    said = kept.refused("current", "--revision", "1", "--valid-until", until)
+    # `add` reads its options before it reaches for an agent.
+    url = ("--server-url", "http://localhost:9")
+    assert main(["knowledge", "add", "A fact.", "--valid-until", until, *url, "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"]["message"] == said
+    wants = "timezone" if until.endswith("01T00:00:00") else "an ISO 8601 time"
+    assert said.startswith("--valid-until must ") and wants in said
+    assert kept.revision("current", 2) is None
+
+
+def test_a_date_is_set_or_removed_not_both(kept) -> None:
+    with pytest.raises(SystemExit) as exited:
+        kept.cli("edit", "x", "--revision", "1", "--valid-until", _LATER, "--remove-valid-until")
+    assert exited.value.code == 2
+    assert "Give what to change" in kept.refused("current", "--revision", "1")
+
+
+def test_adding_the_same_text_with_a_new_date_is_refused(tmp_path, capsys, monkeypatch) -> None:
+    with _serve(tmp_path, monkeypatch):
+        kept = _Kept(tmp_path, capsys, ())
+
+        def add(until: str) -> tuple[int, dict]:
+            return kept.cli("add", "The rate is 5.", "--valid-until", until)[:2]
+
+        code, added = add("2020-01-01T00:00:00Z")
         assert code == 0
         entry_id = added["result"]["entry_id"]
         # Only the date differs: refused while the entry is kept, and once it is archived.
-        code, refused = add("The rate is 5.", new)
+        code, refused = add(_LATER)
         assert code == 1 and refused["error"]["status_code"] == 409
-        code, replaced = add("The rate is 5, checked again.", new)
-        assert code == 0 and replaced["result"]["entry_id"] != entry_id
-        assert cli("archive", entry_id, "--reason", "Its date has passed.")[0] == 0
-        code, refused = add("The rate is 5.", new)
+        assert kept.cli("archive", entry_id, "--reason", "Its date has passed.")[0] == 0
+        code, refused = add(_LATER)
         assert code == 1 and refused["error"]["status_code"] == 409
         assert entry_id in refused["error"]["message"]
 

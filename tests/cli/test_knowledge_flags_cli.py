@@ -738,6 +738,124 @@ def test_an_older_agent_refusing_an_edit_it_cannot_make_says_it_may_be_older(
         assert current is not None and current.revision == 1
 
 
+_DATE_AND_BASIS = (
+    ("--valid-until", "2099-01-01T00:00:00Z"),
+    ("--remove-valid-until",),
+    ("New text.", "--basis", "file", "a.md"),
+)
+
+
+@pytest.mark.parametrize("change", _DATE_AND_BASIS, ids=["date", "no-date", "basis"])
+def test_an_agent_without_date_edits_is_said_to_be_older(monkeypatch, capsys, change) -> None:
+    pytest.importorskip("fastapi")
+    from pydantic import create_model
+
+    from cayu.notices import InMemoryNoticeStore
+    from cayu.server import _knowledge_flags as server_flags
+    from cayu.server.contracts import ApiBaseModel
+
+    current = server_flags.ReviseKnowledgeRequest
+    older = create_model(
+        "ReviseKnowledgeRequest",
+        __base__=ApiBaseModel,
+        **{
+            name: (field.annotation, field)
+            for name, field in current.model_fields.items()
+            if name not in {"basis", "valid_until", "remove_valid_until"}
+        },
+    )
+    monkeypatch.setattr(server_flags, "ReviseKnowledgeRequest", older)
+    with _serve(monkeypatch, InMemoryNoticeStore()):
+        entry = _json(capsys, "add", "Returns within 30 days.")[1]["result"]["entry_id"]
+        code, out = _edit(capsys, entry, 1, *change, "--server-url", "http://localhost")
+        assert code == 1
+        assert out["error"]["status_code"] == 422
+        assert "can't change the basis or the valid-until date" in out["error"]["message"]
+
+
+@pytest.mark.parametrize("change", _DATE_AND_BASIS, ids=["date", "no-date", "basis"])
+@pytest.mark.parametrize("dropped", ["left out", "another"])
+def test_a_receipt_without_the_date_or_basis_sent_is_not_taken_for_the_edit(
+    monkeypatch, capsys, change, dropped
+) -> None:
+    from cayu.cli import _control_plane_actions
+
+    class Api:
+        description = "The agent"
+
+        def mutate(self, path, body, *, resource):
+            receipt = {
+                "entry_id": "returns",
+                "revision": 2,
+                "previous_revision": 1,
+                "replayed": False,
+                "changed": True,
+            }
+            if dropped == "another":
+                receipt |= {"valid_until": "2020-01-01T00:00:00+00:00", "basis": []}
+            return receipt
+
+        def close(self) -> None: ...
+
+    monkeypatch.setattr(_control_plane_actions, "open_action_api", lambda args: Api())
+    code, out = _edit(capsys, "returns", 1, *change)
+    assert code == 1
+    assert "outcome is unknown" in out["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("answered", "taken"),
+    [
+        ("2099-01-01T00:00:00Z", True),
+        ("2099-01-01T00:00:00+00:00", True),
+        ("2099-01-01T05:00:00+05:00", True),
+        ("2099-01-01T00:00:00+05:00", False),
+        ("2099-01-01T00:00:00", False),
+        (None, False),
+    ],
+)
+def test_the_date_in_a_receipt_is_compared_as_an_instant(
+    monkeypatch, capsys, answered, taken
+) -> None:
+    from cayu.cli import _control_plane_actions
+
+    class Api:
+        description = "The agent"
+
+        def mutate(self, path, body, *, resource):
+            return {
+                "entry_id": "returns",
+                "revision": 2,
+                "previous_revision": 1,
+                "replayed": False,
+                "changed": True,
+                "valid_until": answered,
+            }
+
+        def ensure_safe_output(self, value) -> None: ...
+
+        def close(self) -> None: ...
+
+    monkeypatch.setattr(_control_plane_actions, "open_action_api", lambda args: Api())
+    code, out = _edit(capsys, "returns", 1, "--valid-until", "2099-01-01T00:00:00Z")
+    assert code == (0 if taken else 1), out
+    if not taken:
+        assert "outcome is unknown" in out["error"]["message"]
+
+
+def test_too_many_sources_are_refused_before_anything_is_sent(monkeypatch, capsys) -> None:
+    from cayu.cli import _control_plane_actions
+
+    def reached(args):
+        raise AssertionError("The command reached for the agent.")
+
+    monkeypatch.setattr(_control_plane_actions, "open_action_api", reached)
+    sources = [part for n in range(65) for part in ("--basis", "file", f"{n}.md")]
+    code, out = _edit(capsys, "returns", 1, *sources)
+    assert code == 1
+    assert out["error"]["message"] == "--basis can be given at most 64 times, not 65."
+
+
 def test_a_local_edit_resolves_the_question_on_the_revision_it_leaves(
     database: Path, capsys
 ) -> None:

@@ -7,8 +7,8 @@ revision that was edited or archived reads as settled at once, and settle them:
 - ``POST /knowledge/{entry_id}/confirm`` says the current revision is still correct: it
   records a confirmation in the caller's name and acknowledges the open flags on it;
 - ``POST /knowledge/{entry_id}/revise`` publishes a new revision of a kept entry (its text,
-  title, kind or metadata), fenced to the revision the caller saw, which leaves the flags
-  on the old one settled;
+  title, kind, metadata, basis or date), fenced to the revision the caller saw, which leaves
+  the flags on the old one settled;
 - archiving is ``POST /knowledge/{entry_id}/retire``.
 
 None of them resolves a flag's notice: whoever raised a flag resolves it, so each producer
@@ -29,21 +29,29 @@ from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import (
+    BeforeValidator,
     Field,
     JsonValue,
+    StrictBool,
     StrictInt,
     StrictStr,
     StringConstraints,
     ValidationInfo,
+    WithJsonSchema,
     field_validator,
 )
 
-from cayu._validation import require_durable_clean_nonblank, require_durable_nonblank
+from cayu._validation import (
+    require_durable_clean_nonblank,
+    require_durable_nonblank,
+    require_zoned_time,
+)
 from cayu.knowledge._cannot_tell_flags import cannot_tell_settlement
 from cayu.knowledge._flag_settlement import (
     KnowledgeSettlementRefusal,
     KnowledgeSettlementRefused,
     confirm_knowledge_entry,
+    observed_basis,
     revise_knowledge_entry,
 )
 from cayu.knowledge._flag_views import (
@@ -55,7 +63,11 @@ from cayu.knowledge._flag_views import (
 )
 from cayu.knowledge.base import KnowledgeStore
 from cayu.knowledge.flags import knowledge_flag_reason
-from cayu.knowledge.records import MAX_KNOWLEDGE_REVISION, KnowledgeEntry
+from cayu.knowledge.records import (
+    MAX_KNOWLEDGE_BASIS_ITEMS,
+    MAX_KNOWLEDGE_REVISION,
+    KnowledgeEntry,
+)
 from cayu.notices import NoticeStore
 from cayu.server._inbox_access import InboxAccessGate, has_full_access
 from cayu.server.auth import AuthContext
@@ -63,6 +75,7 @@ from cayu.server.contracts import (
     ADD_KNOWLEDGE_TEXT_MAX_BYTES,
     KNOWLEDGE_REVIEW_REASON_MAX_CHARS,
     ApiBaseModel,
+    ApiKnowledgeBasisItem,
 )
 
 if TYPE_CHECKING:
@@ -97,8 +110,23 @@ class ConfirmKnowledgeRequest(ApiBaseModel):
         return None if value is None else require_durable_nonblank(value, "reason")
 
 
+def _number_as_text(value: object) -> object:
+    """A number as the text a client meant by it, so it is refused as that text is."""
+
+    return str(value) if type(value) in (int, float) else value
+
+
+#: A time as the client wrote it. Pydantic's own reading of one takes a number, or text
+#: that holds one, for seconds since 1970; the route reads it with ``require_zoned_time``.
+_TimeText = Annotated[
+    StrictStr,
+    BeforeValidator(_number_as_text),
+    WithJsonSchema({"type": "string", "format": "date-time"}),
+]
+
+
 class ReviseKnowledgeRequest(ApiBaseModel):
-    """A new revision of a kept entry: new text, title or kind, or metadata keys.
+    """A new revision of a kept entry: new text, title, kind, basis or date, or metadata keys.
 
     ``expected_revision`` is the revision the caller read; the edit applies only while the
     entry is still at it. ``metadata`` sets the keys it names and clears those it gives
@@ -111,6 +139,34 @@ class ReviseKnowledgeRequest(ApiBaseModel):
     title: StrictStr | None = None
     kind: StrictStr | None = None
     metadata: dict[StrictStr, JsonValue] | None = None
+    basis: list[ApiKnowledgeBasisItem] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_KNOWLEDGE_BASIS_ITEMS,
+        description=(
+            "What the revision rests on, in place of all the sources the entry has now. Left "
+            "out, it keeps them, without their fingerprints when the text is new. An item's "
+            "observed_at defaults to when the edit is made; the sources and fingerprints "
+            "the entry is shown with, observed at another time, are no change."
+        ),
+    )
+    valid_until: _TimeText | None = Field(
+        default=None,
+        description=(
+            "Until when the revision is expected to hold: an ISO 8601 time with a timezone. "
+            "Left out or null, "
+            "the entry keeps its date; remove_valid_until removes it. A date that has passed "
+            "is accepted; an application that checks these dates flags the entry the next "
+            "time it is read."
+        ),
+    )
+    remove_valid_until: StrictBool | None = Field(
+        default=None,
+        description=(
+            "True leaves the entry without a date; giving valid_until as well answers 422. "
+            "False, null or left out, the entry keeps its date."
+        ),
+    )
 
     @field_validator("text")
     @classmethod
@@ -307,9 +363,13 @@ def register_knowledge_flags(
         body: ReviseKnowledgeRequest,
         auth_context: AuthContext | None = auth_default,
     ):
-        """Publish a new revision of a kept entry with new text, title, kind or metadata,
-        fenced to ``expected_revision``. Sending the same edit again after it applied
-        replays it."""
+        """Publish a new revision of a kept entry with new text, title, kind, metadata, basis
+        or ``valid_until``, fenced to ``expected_revision``. Sending the same edit again after
+        it applied replays it.
+
+        While the current revision has an open flag, an edit that keeps the text answers 409,
+        except that changing or removing the date settles the flag for a passed date.
+        """
 
         # An edit the current revision already has writes nothing and answers `changed` false.
         from cayu.server.routes import _knowledge_reviewer_attribution
@@ -327,6 +387,14 @@ def register_knowledge_flags(
             raise HTTPException(403, "Knowledge access denied for this kind.")
         identity, _ = _knowledge_reviewer_attribution(auth_context)
         try:
+            valid_until = (
+                None
+                if body.valid_until is None
+                else require_zoned_time(body.valid_until, "valid_until")
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        try:
             return await revise_knowledge_entry(
                 cast("KnowledgeStore", owner.store),
                 entry,
@@ -334,6 +402,13 @@ def register_knowledge_flags(
                 title=body.title,
                 kind=body.kind,
                 metadata=body.metadata,
+                basis=(
+                    None
+                    if body.basis is None
+                    else observed_basis(item.model_dump() for item in body.basis)
+                ),
+                valid_until=valid_until,
+                remove_valid_until=body.remove_valid_until is True,
                 expected_revision=body.expected_revision,
                 by=identity,
                 access_scope=owner.access_scope,

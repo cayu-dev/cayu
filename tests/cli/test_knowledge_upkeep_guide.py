@@ -131,12 +131,16 @@ def test_the_guide_says_what_the_ready_made_upkeep_does(capsys) -> None:
     # tests/core/test_knowledge_upkeep.py runs what these say.
     for sentence in (
         "an entry confirmed before it is flagged is still flagged the next time it is read",
-        "`cayu knowledge edit`, then have the agent read the entry, then confirm the new revision",
-        "An edit keeps the old `valid_until`",
-        "no command changes the date of an entry you have",
-        "First add a replacement with changed text and the new date",
-        "Adding the same text with only another date is refused, also after the old entry is "
-        "archived.",
+        "`cayu knowledge edit ENTRY_ID --revision N --valid-until TIME`, or `--remove-valid-until`",
+        "The flag leaves the list without a confirmation",
+        "An earlier confirmation by a person doesn't carry over to the new revision",
+        "each registered check that applies looks at the new revision once more",
+        "not those a later check refreshed",
+        "also when the edit gives the text the entry already has",
+        "If the entry has another open flag too, settle that one first.",
+        "with `--valid-until TIME` in the same command if you know the new date; then you are done",
+        "An edit without a date keeps the old `valid_until`",
+        "comes back on the new revision the next time the agent reads it: confirm it then",
         "is counted only when the scope admits expired entries (`include_expired=True`)",
         "it leaves expired entries out",
     ):
