@@ -8,6 +8,10 @@ from cayu.events import EventType
 from cayu.execution_profiles import (
     ExecutionProfileIdentity,
 )
+from cayu.runtime._completed_producer_turn import (
+    WORKSPACE_SAVE_EVENT_TYPES,
+    saved_completed_turn,
+)
 from cayu.runtime._producer_lineage import require_producer_epoch
 from cayu.sessions._checkpoint_preservation import _invocation_lifecycle_authority_read_scope
 from cayu.sessions._execution_profile_checkpoint import (
@@ -199,8 +203,10 @@ async def read_output_after_workspace(store, session, output, profile, attachmen
     Output is retained first, then its interaction settles, and then a
     completion-critical workspace is saved. Until all three happened the answer is
     unresolved (``None``), and a session that failed or was stopped on the way has
-    no answer to deliver. Without such a workspace the retained output is final, so
-    it stays readable when the worker is lost before the interaction settles.
+    no answer to deliver. Input queued behind the answer also ends the session
+    ``interrupted``, but doesn't stop the answer: the save alone decides then. Without
+    such a workspace the retained output is final, so it stays readable when the
+    worker is lost before the interaction settles.
     """
     if session.status is SessionStatus.COMPLETED or index.cleanup_receipt is not None:
         # Cleanup already fixed the completion it settled. The status can belong
@@ -243,6 +249,21 @@ async def read_output_after_workspace(store, session, output, profile, attachmen
     ):
         # The workspace was saved. The status can belong to later work.
         return output
+    # The first of these events is final: a save that a later recovery repeats
+    # can't bring back an answer that was already reported as lost.
+    ended = await store.query_events(
+        EventQuery(
+            session_id=index.session_id,
+            event_types=WORKSPACE_SAVE_EVENT_TYPES,
+            after_sequence=rows[0].sequence,
+            limit=1,
+        )
+    )
+    if ended and saved_completed_turn(ended[0].event):
+        return output
+    if session.status is SessionStatus.INTERRUPTED and not ended:
+        # The session is marked interrupted before its workspace is saved.
+        return None
     if session.status not in (SessionStatus.FAILED, SessionStatus.INTERRUPTED):
         return None
     settlement = {

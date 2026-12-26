@@ -22,9 +22,11 @@ from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.collaboration.peer_content import PeerContentReference
 from cayu.collaboration.requests import RequestControl
 from cayu.environments import Environment, EnvironmentSpec
+from cayu.environments._completed_turn_copy_back import copy_back_outcome, note_workspace_saved
 from cayu.environments.bindings import BoundWorkspace, WorkspaceBinding
 from cayu.events import EventType
 from cayu.providers.base import ModelStreamEvent
+from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 from cayu.sessions import InterruptSessionRequest
 from cayu.sessions._producer_checkpoint import attachment_operation_key, workspace_owed_key
@@ -42,6 +44,8 @@ class WorkspaceSaveBinding(WorkspaceBinding):
     def __init__(self):
         self.saves = False
         self.attempts = 0
+        self.outcomes = []
+        self.copied_back = False
         self.before_finalize = None
 
     async def bind(self, workspace, runner, **unused):
@@ -49,10 +53,15 @@ class WorkspaceSaveBinding(WorkspaceBinding):
 
     async def finalize(self, bound, *, outcome=None, metadata=None):
         self.attempts += 1
+        self.outcomes.append(outcome)
         if self.before_finalize is not None:
             await self.before_finalize()
         if not self.saves:
             raise RuntimeError("The workspace could not be published.")
+        # Like a binding that copies edits back only from a completed run.
+        self.copied_back = copy_back_outcome(outcome) == "completed"
+        if self.copied_back:
+            note_workspace_saved()
         return None
 
     def _completion_requires_successful_finalization(self, bound):
@@ -68,11 +77,23 @@ class WorkspaceSaveBinding(WorkspaceBinding):
         return BoundWorkspace(workspace=workspace, runner=runner)
 
 
+ENVIRONMENT = EnvironmentSpec(
+    name="unsaved",
+    execution_profile_identity=ExecutionProfileBehaviorIdentity(
+        name="tests:unsaved-workspace", behavior_version="1", implementation_version="1"
+    ),
+)
 ANSWER = (ModelStreamEvent.text_delta("answer"), ModelStreamEvent.completed())
 
 
 async def answering_producer(
-    native_stores, monkeypatch, binding, *, provider_events=ANSWER, tools=()
+    native_stores,
+    monkeypatch,
+    binding,
+    *,
+    provider_events=ANSWER,
+    tools=(),
+    config=None,
 ):
     (
         app,
@@ -88,7 +109,8 @@ async def answering_producer(
         with_exports=True,
         provider_events=provider_events,
         tools=tools,
-        environment=Environment(EnvironmentSpec(name="unsaved"), binding=binding),
+        config=config,
+        environment=Environment(ENVIRONMENT, binding=binding),
     )
     monkeypatch.setattr(app._request_coordinator._owners, "observation_timeout", 60)
     await app.register_producer_output(command, execution, context=resolver.recipient.context)
@@ -106,10 +128,13 @@ async def answering_producer(
     return app, resolver, session, initialized, command, execute
 
 
-async def recovering_worker(native_stores, monkeypatch, lost, session, *, saves=False):
+async def recovering_worker(
+    native_stores, monkeypatch, lost, session, *, saves=False, binding=None
+):
     """Recover the session in another worker over the same stores."""
-    binding = WorkspaceSaveBinding()
-    binding.saves = saves
+    if binding is None:
+        binding = WorkspaceSaveBinding()
+        binding.saves = saves
     worker = make_app(
         native_stores[2](),
         lost._participant_coordinator._registration,
@@ -122,9 +147,7 @@ async def recovering_worker(native_stores, monkeypatch, lost, session, *, saves=
     )
     provider = QualifiedPeerProvider((), name="provider")
     worker.register_provider(provider, default=True)
-    worker.register_environment(
-        Environment(EnvironmentSpec(name="unsaved"), binding=binding), default=True
-    )
+    worker.register_environment(Environment(ENVIRONMENT, binding=binding), default=True)
     worker.register_agent(AgentSpec(name="reviewer", model="model", system_prompt="system"))
     await worker.initialize_collaboration()
     monkeypatch.setattr(worker._request_coordinator._owners, "observation_timeout", 60)

@@ -84,6 +84,7 @@ class MemoryContextViewState(NamedTuple):
     context_publication_keys: dict[str, str]
     context_views: dict[str, _ContextViewManifest]
     external_contents: MemoryExternalContents
+    session_closure_progress: closure_records.ClosureProgressIndex
     sessions: dict[str, Session]
 
 
@@ -398,6 +399,9 @@ async def select_context_view(locked: LockedContextViews, request, *, target=Non
         source = state.sessions.get(request.source_session_id)
         if source is None or source.instance_id != request.source_session_instance_id:
             raise LookupError("Context-view source session incarnation is unavailable.")
+        # A deletion that claimed the source may already have destroyed what it can't restore.
+        for closure in state.session_closure_progress.owners((source.id,)):
+            closure_records._check_closure_lineage_owner(closure, (source.id,))
         from cayu.sessions._context_selection_fence import require_selection_source
 
         require_selection_source(

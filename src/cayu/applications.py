@@ -35,6 +35,10 @@ from cayu import external_wait_tasks as _external_wait_tasks
 from cayu._application_agent_registry import ApplicationAgentRegistry
 from cayu._application_collaboration_peer_content import PeerContentEntrances
 from cayu._application_connection_slots import ConnectionSlotEntrances
+from cayu._application_egress_parking import (
+    discard_session_parked_egress,
+    drain_application_environments,
+)
 from cayu._application_environment_maintenance import (
     SessionEnvironments,
     ensure_session_environment,
@@ -299,10 +303,7 @@ from cayu.deadlines import (
     new_run_execution_deadline,
     resumed_execution_deadline,
 )
-from cayu.egress.transitions import (
-    EgressAuthorityAdoptionHandler,
-    _drain_parked_egress_authority_allocations,
-)
+from cayu.egress.transitions import EgressAuthorityAdoptionHandler
 from cayu.environments.base import Environment, EnvironmentSpec
 from cayu.environments.factory import EnvironmentFactory
 from cayu.environments.rebuild import EnvironmentRebuilder
@@ -406,7 +407,10 @@ from cayu.runtime._durable_subagents import (
     DurableSubagentSubmissionIntent,
 )
 from cayu.runtime._durable_tool_round import DeferredInteractionInput
-from cayu.runtime._environment_lifecycle import EnvironmentLifecycle, render_initial_system_prompt
+from cayu.runtime._environment_lifecycle import (
+    EnvironmentLifecycle,
+    render_initial_system_prompt,
+)
 from cayu.runtime._event_projection import (
     PUBLIC_EVENT_ID_PREFIX,
     project_persisted_runtime_event,
@@ -440,11 +444,7 @@ from cayu.runtime._incomplete_session_recovery import IncompleteSessionRecovery
 from cayu.runtime._interruption_coordinator import (
     BackgroundInterruptionCoordinator,
 )
-from cayu.runtime._isolated_tool_process import (
-    retained_isolated_tool_cleanups_unresolved,
-    retry_retained_isolated_tool_cleanups,
-    wait_for_retained_isolated_tool_cleanups,
-)
+from cayu.runtime._isolated_tool_process import retained_isolated_tool_cleanups_unresolved
 from cayu.runtime._local_execution_attempt_owner import retained_local_execution_tasks
 from cayu.runtime._manual_model_completion_recovery import ManualModelCompletionRecovery
 from cayu.runtime._model_completion_recovery import ModelCompletionRecovery
@@ -4861,6 +4861,10 @@ class CayuApp(
 
         By default only completed or failed sessions qualify. Running sessions or
         incomplete cleanup raise ValueError. Missing sessions return None.
+        With an egress adoption handler, each call first retries a failed cleanup of the
+        sessions it would delete once, and discards their parked sandboxes. If a discard
+        fails, nothing is erased, but the deletion keeps its claim: repeat the same call
+        to finish it, or give it up with ``release_session_closure``.
         A session with child sessions is refused unless ``child_policy`` says what
         the closure does with them (``RECURSIVE`` deletes them first, under the
         closure's own bounds and checks).
@@ -5877,6 +5881,10 @@ class CayuApp(
         So it does for interactive processes a tool left open and whose stop the
         runner hasn't confirmed: it returns False while one may still run.
 
+        It retries each cleanup that failed once, then discards parked egress sandboxes.
+        It returns False while a finalization still runs, or failed again and so kept its
+        environment; a turn that still runs isn't counted.
+
         This is not a durable allocation census. After restart, use
         ``recover_incomplete_session`` (including for terminal sessions) to
         reconcile pending allocation intents before treating cleanup as closed.
@@ -5886,36 +5894,6 @@ class CayuApp(
             raise ValueError("timeout_s must be a finite positive number.")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + float(timeout_s)
-
-        async def environment_cleanups() -> bool:
-            # Retry failed isolated tool cleanups first, so a slow cleanup below
-            # cannot use up the budget before this attempt retried them.
-            retry_retained_isolated_tool_cleanups(self._admission)
-            handler = self._egress_authority_adoption_handler
-            parked_drained = True
-            if handler is not None:
-                parked_drained = await _drain_parked_egress_authority_allocations(
-                    handler,
-                    timeout_s=float(timeout_s),
-                )
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return False
-            retained_drained = await self._environment_lifecycle.drain_retained_cleanups(
-                timeout_s=remaining,
-            )
-            idle_released = await release_idle_environment_resources(
-                self._environment_registry,
-                self._idle_resource_releases,
-                close=False,
-                deadline=deadline,
-            )
-            # Isolated tool processes whose cleanup outlived their call. An
-            # exhausted budget still reports settled when none is pending.
-            isolated_drained = await wait_for_retained_isolated_tool_cleanups(
-                self._admission, timeout_s=max(0.0, deadline - loop.time())
-            )
-            return retained_drained and parked_drained and idle_released and isolated_drained
 
         process_stops = self._tool_round_executor.invocation.resources
         process_stops.retry_unconfirmed_process_stops()
@@ -5928,7 +5906,9 @@ class CayuApp(
         try:
             cleanup: bool | BaseException
             try:
-                cleanup = await environment_cleanups()
+                cleanup = await drain_application_environments(
+                    self, timeout_s=float(timeout_s), deadline=deadline
+                )
             except Exception as error:
                 cleanup = error
             await asyncio.wait((detached_work,))
@@ -6009,20 +5989,19 @@ class CayuApp(
         *,
         timeout_s: float = 10.0,
     ) -> bool:
-        """Discard parked external allocations before abandoning one session."""
+        """Discard parked external allocations before abandoning one session.
 
-        handler = self._egress_authority_adoption_handler
-        if handler is None:
-            return True
-        drained = await _drain_parked_egress_authority_allocations(
-            handler,
-            timeout_s=timeout_s,
-            session_id=require_durable_clean_nonblank(session_id, "session_id"),
-        )
-        # A failed handoff restore holding this session's run fence settles
-        # once its allocation is no longer parked.
-        self._environment_lifecycle.retire_settled_environment_handoff_restores()
-        return drained
+        Returns True only if this process has no sandbox of the session left that is
+        parked or that could still be. A finalization that is about to park one finishes
+        first, and one that failed, for example to copy files back, is tried once more.
+        Returns False if the session's turn still runs, or if any of this outlasts
+        ``timeout_s`` or fails again. A failed save is never given up: fix what it needs
+        and call again.
+        An environment that another application with the same handler keeps is only
+        reported; that application's ``drain_environment_cleanups`` retries it.
+        """
+
+        return await discard_session_parked_egress(self, session_id, timeout_s=timeout_s)
 
     @_admitted_entrance
     async def resume_pending_interruption_cascades(

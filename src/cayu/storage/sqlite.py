@@ -2021,6 +2021,7 @@ class SQLiteSessionStore(
             target=target,
             lock=self._lock,
             store_now=self._ownership_clock,
+            closure_owners=self._closure_lineage_owners_unlocked,
         )
 
     async def lookup_context_view_selection(self, selection_key):

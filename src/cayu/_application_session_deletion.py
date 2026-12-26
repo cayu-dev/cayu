@@ -6,12 +6,14 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from cayu._validation import require_durable_clean_nonblank
+from cayu.runtime._environment_egress_parking import settle_egress_parking
 from cayu.runtime._session_closure_projection import (
     project_closure_export,
     project_closure_manifest,
     project_closure_report,
 )
 from cayu.runtime.session_closure import (
+    BeforeErase,
     SessionClosureChildPolicy,
     SessionClosureExport,
     SessionClosureExportIncomplete,
@@ -67,6 +69,46 @@ async def delete_app_session(
         raise
 
 
+async def _settle_egress_parking(self: CayuApp, session_ids: Sequence[str]) -> bool:
+    """Retry a failed cleanup of these sessions' environments; whether none is left.
+
+    Its environment's run fence would refuse the deletion, so a failed copy-back would
+    block every deletion until something else retried it. This deletes nothing: it saves
+    files and at most parks the sandbox. So the sessions may be stale here.
+    """
+
+    if self._egress_authority_adoption_handler is None:
+        return True
+    settled = True
+    for session_id in session_ids:
+        settled &= await settle_egress_parking(
+            self._environment_lifecycle, session_id, timeout_s=10.0
+        )
+    return settled
+
+
+def _discard_parked_egress(self: CayuApp) -> BeforeErase | None:
+    """Discard the parked sandboxes of the sessions that the closure has claimed."""
+
+    if self._egress_authority_adoption_handler is None:
+        return None
+
+    async def discard(session_ids: tuple[str, ...]) -> None:
+        for session_id in session_ids:
+            failure = None
+            try:
+                discarded = await self.discard_parked_egress_allocations(session_id)
+            except Exception as error:
+                discarded, failure = False, error
+            if not discarded:
+                raise ValueError(
+                    "Session has a parked egress allocation whose cleanup remains in flight. "
+                    "Delete the session again to finish."
+                ) from failure
+
+    return discard
+
+
 async def _erase_app_session(
     self: CayuApp,
     session_id: str,
@@ -74,16 +116,27 @@ async def _erase_app_session(
     *,
     finished_only: bool,
 ) -> SessionClosureReport:
+    descendants: tuple[str, ...] | None = ()
+    if (
+        self._egress_authority_adoption_handler is not None
+        and policy is not None
+        and policy.child_policy is SessionClosureChildPolicy.RECURSIVE
+    ):
+        # None is a tree that this walk couldn't prove. Then no descendant gets a retry
+        # here. Validation walks again, and refuses the tree or an unsettled session in it.
+        descendants = await self.session_descendant_ids(session_id)
+    await _settle_egress_parking(self, (session_id, *(descendants or ())))
     inspection = await self.validate_session_closure(session_id, policy=policy)
     if not inspection.complete:
         raise ValueError(
             "Session closure inventory is incomplete; no destructive work was started."
         )
-    if not await self.discard_parked_egress_allocations(session_id):
-        raise ValueError("Session has a parked egress allocation whose cleanup remains in flight.")
     report = project_closure_report(
         await self._environment_registry.session_closure.erase(
-            session_id, policy=policy, finished_only=finished_only
+            session_id,
+            policy=policy,
+            finished_only=finished_only,
+            before_erase=_discard_parked_egress(self),
         ),
         redactor=self._secret_redactor,
         project_session_id=self.project_session_id_for_exposure,
@@ -124,9 +177,11 @@ async def delete_finished_app_session_set(
     admitted = [
         plan
         for plan in await closure.plan_set(candidates, policy=policy)
-        if await self.discard_parked_egress_allocations(plan.session_id)
+        if await _settle_egress_parking(self, plan.targets)
     ]
-    erased = await closure.erase_set(admitted, policy=policy)
+    erased = await closure.erase_set(
+        admitted, policy=policy, before_erase=_discard_parked_egress(self)
+    )
     if erased:
         await self._session_fork.fork_workspaces.discard_deleted(self.session_store)
     return erased

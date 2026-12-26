@@ -1095,6 +1095,13 @@ class TaskSessionClosureStore:
         }
 
 
+#: Called with the claimed sessions that an erase takes, the root first, once their checks
+#: passed and before anything of theirs is erased. The claim proved their lineage, and it
+#: keeps others from adding a child, detaching one or starting a turn. Raising stops the
+#: erase and keeps the claim, as any later failure does.
+BeforeErase = Callable[[tuple[str, ...]], Awaitable[None]]
+
+
 class SessionClosureCoordinator:
     """Coordinate independent closure adapters without pretending atomicity."""
 
@@ -1469,6 +1476,21 @@ class SessionClosureCoordinator:
                     "Session store cannot prove context-view retention safety."
                 ) from exc
 
+    async def _run_before_erase(
+        self, before_erase: BeforeErase | None, session_ids: tuple[str, ...]
+    ) -> None:
+        """Check the one deletion guard that no earlier check covers, then call the hook.
+
+        The stores refuse to delete a session whose context view another one still uses.
+        What the hook destroys must not go for a deletion that is refused after it.
+        """
+
+        if before_erase is None:
+            return
+        for session_id in session_ids:
+            await self._require_context_view_closure(session_id)
+        await before_erase(session_ids)
+
     async def _require_quiescent_session(self, session_id: str) -> Any:
         session = await self._session_store.load(session_id)
         if session is None:
@@ -1811,6 +1833,7 @@ class SessionClosureCoordinator:
         policy: SessionClosurePolicy | None = None,
         expected_plan_id: str | None = None,
         finished_only: bool = False,
+        before_erase: BeforeErase | None = None,
     ) -> SessionClosureReport:
         async with self._session_lock(session_id):
             return await self._erase(
@@ -1818,6 +1841,7 @@ class SessionClosureCoordinator:
                 policy=policy,
                 expected_plan_id=expected_plan_id,
                 finished_only=finished_only,
+                before_erase=before_erase,
             )
 
     async def release(self, session_id: str, *, policy: SessionClosurePolicy | None = None) -> bool:
@@ -1953,7 +1977,11 @@ class SessionClosureCoordinator:
         )
 
     async def erase_set(
-        self, plans: Iterable[SessionClosureSetPlan], *, policy: SessionClosurePolicy
+        self,
+        plans: Iterable[SessionClosureSetPlan],
+        *,
+        policy: SessionClosurePolicy,
+        before_erase: BeforeErase | None = None,
     ) -> tuple[str, ...]:
         """Erase planned trees together and return the roots erased.
 
@@ -1961,7 +1989,7 @@ class SessionClosureCoordinator:
         store deletes them, in transactions bounded as one recursive closure's claim
         is. A tree that fails a step after its claim keeps the claim, which the
         per-session ``erase`` of the same root resumes; one that fails before is
-        left untouched.
+        left untouched. A tree that ``before_erase`` refuses keeps its claim too.
         """
 
         plans = tuple(plans)
@@ -1975,11 +2003,14 @@ class SessionClosureCoordinator:
                 # The roots' own erases wait for the batch; one order, so no deadlock.
                 for session_id in sorted(plan.session_id for plan in batch):
                     await locks.enter_async_context(self._session_lock(session_id))
-                erased.extend(await self._erase_set_batch(batch, policy))
+                erased.extend(await self._erase_set_batch(batch, policy, before_erase))
         return tuple(erased)
 
     async def _erase_set_batch(
-        self, batch: list[SessionClosureSetPlan], policy: SessionClosurePolicy
+        self,
+        batch: list[SessionClosureSetPlan],
+        policy: SessionClosurePolicy,
+        before_erase: BeforeErase | None = None,
     ) -> list[str]:
         started = perf_counter()
         claimed = await self._claim_set(batch, policy)
@@ -1995,6 +2026,7 @@ class SessionClosureCoordinator:
         for plan in claimed:
             work = (plan.work or _ClosureWork()).detached()
             try:
+                await self._run_before_erase(before_erase, plan.targets)
                 ready.append((plan, await self._settle_set_dependents(plan, policy, work)))
             except Exception:
                 continue
@@ -2200,6 +2232,7 @@ class SessionClosureCoordinator:
             else:
                 for child_id, _parent_id in descendants:
                     await self._require_native_admission(child_id, policy)
+                    await self._require_context_view_closure(child_id)
                     await self._require_quiescent_session(child_id)
                     await self._require_dependent_admission(child_id, policy)
         await self._require_quiescent_session(session_id)
@@ -2212,6 +2245,7 @@ class SessionClosureCoordinator:
         policy: SessionClosurePolicy | None = None,
         expected_plan_id: str | None = None,
         finished_only: bool = False,
+        before_erase: BeforeErase | None = None,
     ) -> SessionClosureReport:
         """Erase dependents first and the session-store row last."""
 
@@ -2318,6 +2352,8 @@ class SessionClosureCoordinator:
                 if policy.child_policy is SessionClosureChildPolicy.REJECT
                 else "target",
             )
+            # Only the session itself goes: a detached child keeps what it has.
+            await self._run_before_erase(before_erase, (session_id,))
             await self._claim_dependent_sets(session_id, policy, plan_id, admitted)
         if (
             (child_record is not None and child_record.count)
@@ -2399,20 +2435,34 @@ class SessionClosureCoordinator:
                     (item["session_id"], item["parent_session_id"])
                     for item in validated_progress.descendants
                 )
+                remaining = tuple(
+                    child_id for child_id, _ in planned_descendants if child_id not in completed
+                )
+                stopped = SessionClosureReport(
+                    session_id=session_id,
+                    plan_id=plan_id,
+                    operation=SessionClosureOperation.ERASE,
+                    complete=False,
+                    manifest=inspection,
+                    error="Recursive closure stopped before durable completion.",
+                )
                 try:
-                    for child_id, _parent_id in planned_descendants:
-                        if child_id not in completed:
-                            await self._require_quiescent_session(child_id)
-                            await self._require_dependent_admission(child_id, policy, work=admitted)
+                    for child_id in remaining:
+                        await self._require_quiescent_session(child_id)
+                        await self._require_dependent_admission(child_id, policy, work=admitted)
+                except Exception:
+                    return stopped
+                # A refusal here says what to do about it, so it isn't reported as a stop.
+                await self._run_before_erase(before_erase, (session_id, *remaining))
+                try:
                     await self._claim_dependent_sets(session_id, policy, plan_id, admitted)
-                    for child_id, _parent_id in planned_descendants:
-                        if child_id not in completed:
-                            await self._claim_dependent_sets(
-                                child_id,
-                                policy,
-                                session_closure_target_plan_id(plan_id, child_id),
-                                admitted,
-                            )
+                    for child_id in remaining:
+                        await self._claim_dependent_sets(
+                            child_id,
+                            policy,
+                            session_closure_target_plan_id(plan_id, child_id),
+                            admitted,
+                        )
                     for child_id, _parent_id in reversed(planned_descendants):
                         if child_id in completed:
                             continue
@@ -2457,14 +2507,7 @@ class SessionClosureCoordinator:
                     # descendants authenticated from receipts on an earlier attempt.
                     completed_descendants = planned_descendants
                 except Exception:
-                    return SessionClosureReport(
-                        session_id=session_id,
-                        plan_id=plan_id,
-                        operation=SessionClosureOperation.ERASE,
-                        complete=False,
-                        manifest=inspection,
-                        error="Recursive closure stopped before durable completion.",
-                    )
+                    return stopped
         load_stage = getattr(self._session_store, "load_active_model_completion_stage", None)
         if load_stage is not None:
             try:

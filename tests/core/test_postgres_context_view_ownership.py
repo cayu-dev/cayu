@@ -93,6 +93,7 @@ def test_postgres_context_view_owner_composes_with_direct_connection(postgres_ds
                 "store_now": now,
                 "load_session": partial(PostgresSessionStore._load, readers),
                 "load_for_update": partial(PostgresSessionStore._load_for_update, readers),
+                "closure_owners": partial(PostgresSessionStore._closure_lineage_owners, readers),
                 "jsonb": Jsonb,
                 "unique_violation": UniqueViolation,
             },

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import weakref
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from hashlib import sha256
 from math import isfinite
 from typing import Any, Literal
@@ -103,6 +104,7 @@ class _ParkedEgressAllocation:
     """One runtime-deposited live allocation awaiting exact profile adoption."""
 
     __slots__ = (
+        "attempt",
         "draining",
         "environment_name",
         "factory_result",
@@ -127,6 +129,44 @@ class _ParkedEgressAllocation:
         self.ready = False
         self.draining = False
         self.release_task: asyncio.Task[None] | None = None
+        #: Pending while a finalization that will park this sandbox is running.
+        self.attempt: asyncio.Future[None] | None = None
+
+    @property
+    def attempt_in_flight(self) -> bool:
+        """Whether a running finalization still needs the sandbox, so nothing may discard it.
+
+        One that found a discard already running only waits for that.
+        """
+        return self.attempt is not None and self.release_task is None
+
+    @property
+    def discardable(self) -> bool:
+        """Whether the sandbox is this entry's. If not, its session's cleanup has it."""
+        return (
+            self.ready
+            or self.draining
+            or self.runner_is("is_parked_for_authority_adoption")
+            or self.runner_is("is_closed")
+        )
+
+    def runner_is(self, state: str) -> bool:
+        return getattr(self.factory_result.environment.runner, state, False) is True
+
+    @contextlib.contextmanager
+    def parking_attempt(self) -> Iterator[None]:
+        """Keep every discard away from the sandbox while its finalization runs."""
+        if self.attempt is not None:
+            raise EgressAuthorityTransitionConflict(
+                "Another finalization is already parking this egress allocation."
+            )
+        self.attempt = attempt = asyncio.get_running_loop().create_future()
+        try:
+            yield
+        finally:
+            self.attempt = None
+            if not attempt.done():
+                attempt.set_result(None)
 
 
 _PARKED_EGRESS_ALLOCATIONS: dict[
@@ -235,15 +275,8 @@ def _discard_egress_authority_allocation_parking_reservation(
 ) -> None:
     """Release an unused reservation only while no parked allocation depends on it."""
 
-    if reservation.ready:
-        return
-    allocations = _parked_egress_allocations_for_handler(handler, create=False)
-    key = (reservation.session_id, reservation.environment_name)
-    if allocations is None or allocations.get(key) is not reservation:
-        return
-    del allocations[key]
-    if not allocations:
-        del _PARKED_EGRESS_ALLOCATIONS[id(handler)]
+    if not reservation.ready:
+        _remove_parked_egress_allocation(handler, reservation)
 
 
 def _park_egress_authority_allocation(
@@ -369,8 +402,16 @@ async def _drain_parked_egress_authority_allocations(
     *,
     timeout_s: float,
     session_id: str | None = None,
+    ready_only: bool = False,
 ) -> bool:
-    """Discard selected parked allocations while retaining uncertain cleanup ownership."""
+    """Discard selected parked allocations while retaining uncertain cleanup ownership.
+
+    A finalization that is still running needs its sandbox, for example to copy files
+    back. This waits for it, up to the timeout, and then discards what it parked. It
+    returns False if the finalization is still running, or failed and left the sandbox
+    to its session's cleanup. ``ready_only`` leaves a sandbox alone whose finalization is
+    running or failed after parking it, and returns False for it without waiting.
+    """
 
     if not isinstance(handler, EgressAuthorityAdoptionHandler):
         raise TypeError("Parked egress cleanup requires an adoption handler.")
@@ -382,78 +423,145 @@ async def _drain_parked_egress_authority_allocations(
     allocations = _parked_egress_allocations_for_handler(handler, create=False)
     if not allocations:
         return True
-    selected = tuple(
+    pending = [
         allocation
         for allocation in allocations.values()
         if selected_session_id is None or allocation.session_id == selected_session_id
-    )
-    if not selected:
-        return True
+    ]
     if any(
         allocation.factory_result.release is None and allocation.release_task is None
-        for allocation in selected
+        for allocation in pending
     ):
         raise RuntimeError(
             "A parked egress allocation has no provider cleanup owner and cannot be discarded."
         )
-    for allocation in selected:
-        allocation.draining = True
-        release = allocation.factory_result.release
-        if release is not None and allocation.release_task is None:
-
-            async def discard(
-                release=release,
-            ) -> None:
-                await release(EnvironmentFactoryReleaseAction.DISCARD)
-
-            allocation.release_task = asyncio.create_task(
-                discard(),
-                name=(
-                    "cayu-egress-parked-allocation-discard-"
-                    f"{allocation.session_id}-{allocation.environment_name}"
-                ),
-            )
-
     loop = asyncio.get_running_loop()
     deadline = loop.time() + float(timeout_s)
-    for allocation in selected:
-        task = allocation.release_task
-        if task is not None:
+    drained = True
+    while pending:
+        idle = [
+            allocation
+            for allocation in pending
+            if not allocation.attempt_in_flight
+            and (allocation.ready or allocation.draining or not ready_only)
+        ]
+        if not idle:
             remaining = deadline - loop.time()
-            if remaining <= 0:
+            if ready_only or remaining <= 0:
                 return False
-            outcome = await await_shielded_task_outcome(task, timeout_s=remaining)
-            if outcome.timed_out:
-                if outcome.cancellation is not None:
-                    restore_task_cancellation_requests(
-                        outcome.cancellation_requests_consumed,
-                        cancellation=outcome.cancellation,
-                    )
-                    raise outcome.cancellation from TimeoutError(
-                        "Parked egress allocation cleanup remains in flight."
-                    )
+            attempts = {
+                allocation.attempt for allocation in pending if allocation.attempt is not None
+            }
+            # Waiting only observes: neither a timeout nor a cancellation stops an attempt.
+            settled, _ = await asyncio.wait(
+                attempts, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not settled:
                 return False
-            if outcome.error is not None:
-                allocation.release_task = None
-                if outcome.cancellation is not None:
-                    restore_task_cancellation_requests(
-                        outcome.cancellation_requests_consumed,
-                        cancellation=outcome.cancellation,
-                    )
-                    raise outcome.cancellation from outcome.error
-                raise outcome.error
-        current = _parked_egress_allocations_for_handler(handler, create=False)
-        key = (allocation.session_id, allocation.environment_name)
-        if current is not None and current.get(key) is allocation:
-            del current[key]
-            if not current:
-                del _PARKED_EGRESS_ALLOCATIONS[id(handler)]
-        if task is not None and outcome.cancellation is not None:
+            continue
+        pending = [allocation for allocation in pending if allocation not in idle]
+        discarding = []
+        for allocation in idle:
+            if not _parked_egress_allocation_registered(handler, allocation):
+                # A later turn adopted the sandbox, or another drain discarded it, or
+                # the attempt failed. Only then does the sandbox still await a retry.
+                drained = drained and (allocation.ready or allocation.runner_is("is_closed"))
+            elif allocation.discardable:
+                _start_parked_egress_allocation_discard(allocation)
+                discarding.append(allocation)
+            else:
+                _remove_parked_egress_allocation(handler, allocation)
+        for allocation in discarding:
+            if not await _parked_egress_allocation_discarded(
+                handler, allocation, deadline=deadline
+            ):
+                return False
+    return drained
+
+
+def _parked_egress_allocation_registered(
+    handler: EgressAuthorityAdoptionHandler, allocation: _ParkedEgressAllocation
+) -> bool:
+    allocations = _parked_egress_allocations_for_handler(handler, create=False)
+    key = (allocation.session_id, allocation.environment_name)
+    return allocations is not None and allocations.get(key) is allocation
+
+
+def _remove_parked_egress_allocation(
+    handler: EgressAuthorityAdoptionHandler, allocation: _ParkedEgressAllocation
+) -> None:
+    """Remove this exact entry, if the registry still has it."""
+
+    allocations = _parked_egress_allocations_for_handler(handler, create=False)
+    key = (allocation.session_id, allocation.environment_name)
+    if allocations is None or allocations.get(key) is not allocation:
+        return
+    del allocations[key]
+    if not allocations:
+        del _PARKED_EGRESS_ALLOCATIONS[id(handler)]
+
+
+def _start_parked_egress_allocation_discard(allocation: _ParkedEgressAllocation) -> None:
+    allocation.draining = True
+    release = allocation.factory_result.release
+    if release is None or allocation.release_task is not None:
+        return
+
+    async def discard() -> None:
+        await release(EnvironmentFactoryReleaseAction.DISCARD)
+
+    allocation.release_task = asyncio.create_task(
+        discard(),
+        name=(
+            "cayu-egress-parked-allocation-discard-"
+            f"{allocation.session_id}-{allocation.environment_name}"
+        ),
+    )
+
+
+async def _parked_egress_allocation_discarded(
+    handler: EgressAuthorityAdoptionHandler,
+    allocation: _ParkedEgressAllocation,
+    *,
+    deadline: float,
+) -> bool:
+    """Wait until a started discard has settled, and remove its entry if it succeeded."""
+
+    task = allocation.release_task
+    if task is None:
+        _remove_parked_egress_allocation(handler, allocation)
+        return True
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        return False
+    outcome = await await_shielded_task_outcome(task, timeout_s=remaining)
+    if outcome.timed_out:
+        if outcome.cancellation is not None:
             restore_task_cancellation_requests(
                 outcome.cancellation_requests_consumed,
                 cancellation=outcome.cancellation,
             )
-            raise outcome.cancellation
+            raise outcome.cancellation from TimeoutError(
+                "Parked egress allocation cleanup remains in flight."
+            )
+        return False
+    if outcome.error is not None:
+        if allocation.release_task is task:
+            allocation.release_task = None
+        if outcome.cancellation is not None:
+            restore_task_cancellation_requests(
+                outcome.cancellation_requests_consumed,
+                cancellation=outcome.cancellation,
+            )
+            raise outcome.cancellation from outcome.error
+        raise outcome.error
+    _remove_parked_egress_allocation(handler, allocation)
+    if outcome.cancellation is not None:
+        restore_task_cancellation_requests(
+            outcome.cancellation_requests_consumed,
+            cancellation=outcome.cancellation,
+        )
+        raise outcome.cancellation
     return True
 
 

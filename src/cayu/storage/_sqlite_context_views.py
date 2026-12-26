@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from asyncio import Lock
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from hashlib import sha256
@@ -17,6 +17,7 @@ from typing import Any
 
 from cayu._validation import canonical_bounded_durable_json_bytes
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
+from cayu.sessions._closure_records import _check_closure_lineage_owner
 from cayu.storage import _external_content_sql as external_content_ops
 from cayu.storage import _sqlite_records as sqlite_records
 
@@ -169,6 +170,7 @@ async def select_context_view(
     target=None,
     lock: Lock,
     store_now: Callable[[], datetime],
+    closure_owners: Callable[[Iterable[str]], tuple[dict[str, Any], ...]],
 ):
     from cayu.sessions._context_selection_fence import (
         require_not_excluded,
@@ -313,6 +315,9 @@ async def select_context_view(
         source = sqlite_records.load_session(connection, request.source_session_id)
         if source is None or source.instance_id != request.source_session_instance_id:
             raise LookupError("Context-view source session incarnation is unavailable.")
+        # A deletion that claimed the source may already have destroyed what it can't restore.
+        for closure in closure_owners((source.id,)):
+            _check_closure_lineage_owner(closure, (source.id,))
         if target is not None:
             from cayu.sessions._context_selection_fence import require_selection_source
             from cayu.storage._participant_session_records import reconstruct

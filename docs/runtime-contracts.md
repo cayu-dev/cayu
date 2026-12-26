@@ -21840,7 +21840,17 @@ Session-scoped artifacts are matched by
 both scope and exact session ID. Budget records currently support retention
 only; no destructive or pseudonymizing budget disposition is available.
 `CayuApp.delete_session()` composes validation, parked-egress discard and
-erasure, and is what `DELETE /api/sessions/{id}` calls. By default it refuses
+erasure, and is what `DELETE /api/sessions/{id}` calls. With an egress adoption
+handler it first retries a failed environment cleanup of each session it would
+delete, once per call, and refuses while one still fails.
+`erase_session_closure()` doesn't discard parked egress sandboxes: call
+`discard_parked_egress_allocations()` for the session and its descendants first.
+The sandboxes are discarded only once the closure has claimed the sessions it erases,
+and only theirs: a child that was detached, or that `DETACH` detaches, keeps its own.
+If a discard fails, nothing is erased and `delete_session()` raises `ValueError`. The
+deletion keeps its claim, as after any other stop: repeat the same call to finish it, or
+give it up with `release_session_closure()`. Meanwhile no new context-view pin can be
+taken on a claimed session. By default it refuses
 any session that is not `completed` or `failed`; `finished_only=False` admits
 every status the closure itself admits. A session with child sessions is refused unless
 `child_policy=SessionClosureChildPolicy.RECURSIVE` (or `DETACH`) says what the closure does

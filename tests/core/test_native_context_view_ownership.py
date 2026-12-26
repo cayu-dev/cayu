@@ -169,7 +169,16 @@ def test_sqlite_context_view_owner_composes_with_direct_connection(tmp_path):
             assert lock.locked() and connection.in_transaction
             return datetime(2026, 1, 1, tzinfo=UTC)
 
-        ops = compose(owner, connection, {"lock": lock, "store_now": now})
+        # The transaction-local closure reader needs only the connection, not a store.
+        closure_owners = partial(
+            SQLiteSessionStore._closure_lineage_owners_unlocked,
+            SimpleNamespace(_connection=connection),
+        )
+        ops = compose(
+            owner,
+            connection,
+            {"lock": lock, "store_now": now, "closure_owners": closure_owners},
+        )
 
         async def snapshot():
             assert not lock.locked() and not connection.in_transaction

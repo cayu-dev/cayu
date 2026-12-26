@@ -929,10 +929,20 @@ The session then ends `interrupted`, and its `session.interrupted` event has the
 `RunOutcome.interruption` carry the same reason. It means that the turn completed
 and its output was retained, not that work was cut off. If the run has also used its
 last model step, the type is `limit_reached` with the `limit` `model_steps` instead.
-An operator interruption keeps its own type and reason. Events written before this reason existed don't have it, and neither
-does the event that recovery writes when the worker was lost after retaining the
-output. So decide what a producer did by its retained output, not by its session
-status.
+An operator interruption keeps its own type and reason. Events written before this
+reason existed don't have it. The event that recovery writes after a lost worker has
+it only if recovery saved the workspace of that completed turn. So decide what a producer did by its retained output, not by its
+session status.
+A workspace that must be saved before completion is saved as for a completed turn, so
+`sync_back="on_success"` copies the edits back. The environment itself follows the
+session: its binding gets the outcome `interrupted`, and a Lambda MicroVM is suspended
+for the queued input instead of terminated. Once the edits are copied back, or the
+binding has none to copy, the `environment.binding.finalize_completed` event has the
+`outcome` `completed` and the `terminal_outcome` `interrupted`. The answer is
+unresolved until that save ends. It is deliverable once the workspace is saved, by the run or by recovery, and
+the disposition is `stopped` if the save fails. A later successful retry keeps the
+edits but doesn't bring the answer back. If the worker is lost before it recorded how
+to finish the save, there is no answer to deliver either.
 After authenticated cleanup settlement, a separately authorized new interaction
 may resume the session and consume queued input. The native cleanup receipt
 releases only the original producer's ownership; it does not grant execution or
@@ -949,7 +959,8 @@ These states are distinct:
   When completion requires saving a workspace, the answer stays unresolved until
   that save ends. If the session then fails or is interrupted instead of
   completing, retention records `failed` or `stopped` and the answer is not
-  delivered.
+  delivered. A session that is interrupted only because input is queued behind the
+  answer keeps it, as described above.
 - `export_producer_output()` authorizes one registered destination's projection.
   Private reasoning and provider state are not answer content.
   An answer can be up to 128 KiB of UTF-8 text, within the registered `output_bytes`.

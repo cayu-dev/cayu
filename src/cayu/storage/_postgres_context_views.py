@@ -6,13 +6,14 @@ in one native transaction. Store composition supplies explicit capabilities.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
 from hashlib import sha256
 from typing import Any
 
 from cayu._validation import canonical_bounded_durable_json_bytes, require_nonblank
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
+from cayu.sessions._closure_records import _check_closure_lineage_owner
 from cayu.sessions.records import Session
 from cayu.storage import _external_content_sql as external_content_ops
 from cayu.storage._participant_bindings_schema import PARTICIPANT_BINDING_PROJECTION
@@ -237,6 +238,7 @@ async def select_context_view(
     ensure_ready: Callable[[], Awaitable[None]],
     store_now: Callable[[], datetime],
     load_for_update: Callable[[Any, str], Awaitable[Session | None]],
+    closure_owners: Callable[[Any, Iterable[str]], Awaitable[tuple[dict[str, Any], ...]]],
     jsonb: Callable[[Any], Any],
 ):
     from cayu.sessions._context_selection_fence import (
@@ -400,6 +402,10 @@ async def select_context_view(
         source = await load_for_update(cur, request.source_session_id)
         if source is None or source.instance_id != request.source_session_instance_id:
             raise LookupError("Context-view source session incarnation is unavailable.")
+        # A deletion that claimed the source may already have destroyed what it can't restore.
+        # Its claim locks the same row, so it is either visible here or follows this pin.
+        for closure in await closure_owners(cur, (source.id,)):
+            _check_closure_lineage_owner(closure, (source.id,))
         if target is not None:
             from cayu.sessions._context_selection_fence import require_selection_source
             from cayu.storage._participant_session_records import reconstruct, row_mapping

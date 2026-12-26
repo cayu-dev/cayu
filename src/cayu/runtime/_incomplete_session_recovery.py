@@ -89,6 +89,7 @@ from cayu.runtime._abandoned_tool_result_publication import (
     AbandonedToolResults,
     publish_abandoned_tool_results,
 )
+from cayu.runtime._completed_producer_turn import recovery_saved_completed_turn
 from cayu.runtime._continuation_task_failure import (
     ApprovalTaskFailureIdentity,
     approval_task_failure_payload,
@@ -117,6 +118,7 @@ from cayu.runtime._durable_tool_round import (
     DeferredInteractionInput,
 )
 from cayu.runtime._environment_lifecycle import (
+    EnvironmentBindingFinalizeResult,
     EnvironmentLifecycle,
 )
 from cayu.runtime._event_writer import (
@@ -288,6 +290,7 @@ from cayu.sessions._terminal_evidence import (
     _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
     _INTERRUPTION_TYPE_TOOL_APPROVAL_REQUIRED,
     _INTERRUPTION_TYPE_USER_INPUT_REQUIRED,
+    INTERRUPTION_REASON_PRODUCER_COMPLETED,
     _session_run_operation_from_checkpoint,
 )
 from cayu.sessions.authority import SessionRunFenced
@@ -4255,6 +4258,7 @@ class IncompleteSessionRecovery:
         resolved_environment = registered_environment
         resolved_context = invocation_context
         authoritative_error: BaseException | None = None
+        finalized: EnvironmentBindingFinalizeResult | None = None
         try:
             disposal_recovered = await self._environment_lifecycle.recover_completion_disposal(
                 session=session,
@@ -4375,6 +4379,13 @@ class IncompleteSessionRecovery:
                 terminal_timestamp=session_before_fence.updated_at,
                 previous_status=previous_status,
                 claim_id=claim_id,
+                # A completed producer turn is delivered only if this says that its
+                # workspace was saved.
+                interruption_reason=(
+                    INTERRUPTION_REASON_PRODUCER_COMPLETED
+                    if recovery_saved_completed_turn(marker, finalized)
+                    else None
+                ),
             )
             events.extend(terminal_repair.events)
             await self._environment_lifecycle.clear_completion_finalization(

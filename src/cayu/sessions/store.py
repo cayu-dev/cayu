@@ -679,6 +679,12 @@ class SessionStore(ABC):
     async def select_context_view(
         self, request: _ContextViewSelectionRequest
     ) -> _ContextViewSelectionReceipt:
+        """Pin one published view of a source session.
+
+        Refuse a new pin on a source that an unfinished closure has claimed, in the
+        selection's own transaction. An earlier selection is still returned as it is.
+        """
+
         raise NotImplementedError("This SessionStore does not support context-view selection.")
 
     async def _exclude_context_view_selection(self, request, *, authority):

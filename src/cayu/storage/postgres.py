@@ -1471,6 +1471,7 @@ class PostgresSessionStore(
             ensure_ready=self._ensure_ready,
             store_now=self._clock,
             load_for_update=self._load_for_update,
+            closure_owners=self._closure_lineage_owners,
             jsonb=Jsonb,
         )
 

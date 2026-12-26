@@ -1326,6 +1326,7 @@ class InMemorySessionStore(
                 context_publication_keys=self._context_publication_keys,
                 context_views=self._context_views,
                 external_contents=self._external_contents,
+                session_closure_progress=self._session_closure_progress,
                 sessions=self._sessions,
             )
 

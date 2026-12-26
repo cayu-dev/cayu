@@ -24,10 +24,16 @@ from cayu.egress.transitions import (
     authorized_egress_authority_transition,
     egress_authority_owner_fingerprint,
 )
+from cayu.environments._completed_turn_copy_back import (
+    CompletedTurnCopyBack,
+    completed_turn_copy_back,
+)
+from cayu.environments.bindings import SyncBinding
 from cayu.environments.factory import EnvironmentFactoryRequest
 from cayu.events import Event, EventType
 from cayu.sessions._invocation_scope import _activate_session_interaction
 from cayu.sessions.memory import InMemorySessionStore
+from cayu.workspaces import LocalWorkspace
 
 
 def _record_request(broker) -> None:
@@ -245,5 +251,39 @@ def test_renewal_keeps_draining_the_live_broker_audit_bridge(
         assert request_events[0].session_id == "audit-session"
         assert request_events[0].agent_name == "renewed-agent"
         assert request_events[0].interaction_id == interaction_id
+
+    asyncio.run(run())
+
+
+def test_a_completed_turn_is_copied_back_while_its_sandbox_is_parked(tmp_path) -> None:
+    async def run() -> None:
+        factory = _adoption_handoff_factory(
+            adapter=_AdoptionHandoffAdapter(), generation=1, allow_post=False
+        )
+        result = await factory.create(
+            EnvironmentFactoryRequest(
+                session_id=_SESSION, agent_name="assistant", environment_name=_ENVIRONMENT
+            )
+        )
+        binding, runner = result.environment.binding, result.environment.runner
+        source, target = tmp_path / "source", tmp_path / "target"
+        source.mkdir()
+        target.mkdir()
+        binding._inner = SyncBinding(
+            target_workspace=LocalWorkspace(target, workspace_id="target"),
+            sync_back="on_success",
+        )
+        bound = await binding.bind(
+            LocalWorkspace(source, workspace_id="source"), runner, session_id=_SESSION
+        )
+        (target / "edit.txt").write_text("edited")
+        turn = CompletedTurnCopyBack()
+        token = completed_turn_copy_back.set(turn)
+        try:
+            await binding.finalize(bound, outcome=_EGRESS_AUTHORITY_PARKED_OUTCOME)
+        finally:
+            completed_turn_copy_back.reset(token)
+        assert (source / "edit.txt").read_text() == "edited" and turn.saved
+        assert not runner.is_closed
 
     asyncio.run(run())

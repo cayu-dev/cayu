@@ -353,10 +353,10 @@ def test_a_session_that_turns_active_before_the_claim_is_refused_alone(
             await _session(store, f"leaf-{index}")
         original = SessionClosureCoordinator.erase_set
 
-        async def erase_set(self, plans, *, policy):
+        async def erase_set(self, plans, **options):
             # Planned finished, then a new run starts before the claim.
             await store.update_status("leaf-1", SessionStatus.RUNNING)
-            return await original(self, plans, policy=policy)
+            return await original(self, plans, **options)
 
         monkeypatch.setattr(SessionClosureCoordinator, "erase_set", erase_set)
         async with _app(store) as app:

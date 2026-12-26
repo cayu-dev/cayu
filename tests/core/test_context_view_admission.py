@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from tests.core.test_context_views import _manifest_for_store, _replace_manifest
 
+from cayu.runtime.session_closure import SessionClosurePolicy, _progress_document
 from cayu.sessions.context_views import (
     ContextViewLimits,
     ContextViewOwnershipRequest,
@@ -67,6 +68,40 @@ def _ownership(receipt, key, operation="release"):
         operation=operation,
         operation_key=f"{receipt.view.view_id}:{key}",
     )
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+def test_a_source_that_a_closure_claimed_takes_no_new_pin(backend, tmp_path, request):
+    async def run():
+        store = _factory(backend, tmp_path, request, [datetime.now(UTC)])()
+        try:
+            manifest = await _new_manifest(store)
+            await store.publish_context_view(
+                manifest, publication_key=f"{manifest.view_id}:publish"
+            )
+            earlier = _selection(manifest, "earlier")
+            selected = await store.select_context_view(earlier)
+            source, plan_id = manifest.source_session_id, "a" * 64
+            await store.claim_session_closure_progress(
+                _progress_document(source, plan_id, SessionClosurePolicy(), (), "target")
+            )
+            later = _selection(manifest, "later")
+            with pytest.raises(ValueError, match="unfinished recursive closure"):
+                await store.select_context_view(later)
+            # What it already granted stays readable, and can be given back.
+            assert await store.select_context_view(earlier) == selected
+            released = await store.transition_context_view_ownership(
+                _ownership(selected, "release")
+            )
+            assert released.state == "released"
+            await store.validate_context_view_source_closure(source)
+            # Giving the deletion up lets the source take pins again.
+            assert await store.release_session_closure_progress(source, plan_id)
+            assert (await store.select_context_view(later)).state == "selected"
+        finally:
+            await _close(store)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])

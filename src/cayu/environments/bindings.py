@@ -39,6 +39,7 @@ from cayu._validation import (
     require_durable_clean_nonblank,
     require_durable_nonblank,
 )
+from cayu.environments._completed_turn_copy_back import copy_back_outcome, note_workspace_saved
 from cayu.environments._phase_timing import observe_environment_phase
 from cayu.environments._sync_staging import (
     DEFAULT_SYNC_BINDING_STAGING_CAPACITY,
@@ -2335,7 +2336,9 @@ class SyncBinding(WorkspaceBinding):
                 target_baseline_paths=state.target_baseline_paths,
                 source_revisions=state.source_revisions,
             )
+            note_workspace_saved()
             return None
+        outcome = copy_back_outcome(outcome)
         if bound.source_workspace is None:
             raise ValueError("SyncBinding finalize requires a source workspace.")
         if bound.workspace is None:
@@ -2503,6 +2506,7 @@ class SyncBinding(WorkspaceBinding):
             target_baseline_paths=target_paths,
             source_revisions=source_revisions,
         )
+        note_workspace_saved()
         return final_snapshot
 
     async def _unchanged_target_paths(
@@ -5332,7 +5336,7 @@ def _should_sync_back(policy: SyncBackPolicy, outcome: str | None) -> bool:
         return False
     if policy == "always":
         return True
-    return outcome == "completed"
+    return copy_back_outcome(outcome) == "completed"
 
 
 def _binding_copies_back(binding: WorkspaceBinding, outcome: str | None) -> bool:

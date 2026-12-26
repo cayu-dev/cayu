@@ -22,6 +22,8 @@ from cayu.sessions._execution_profile_checkpoint import (
 from cayu.sessions.authority import SessionRunFenced
 
 PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY = "pending_completion_finalization"
+#: Set for a completed producer turn, so that recovery copies its edits back.
+TURN_COMPLETED_KEY = "turn_completed"
 _MAX_COMPLETION_FINALIZATION_CHECKPOINT_BYTES = 4 * 1024 * 1024
 
 
@@ -61,6 +63,8 @@ def pending_completion_finalization_from_checkpoint(
         if type(task_id) is not str:
             raise ValueError("Pending completion finalization task_id must be a string.")
         require_clean_nonblank(task_id, "task_id")
+    if type(marker.get(TURN_COMPLETED_KEY, False)) is not bool:
+        raise ValueError("Pending completion finalization turn_completed must be a boolean.")
     if type(marker.get("binding_state")) is not dict:
         raise ValueError("Pending completion finalization binding state must be an object.")
     if (
@@ -74,6 +78,16 @@ def pending_completion_finalization_from_checkpoint(
     ):
         raise ValueError("Pending completion finalization checkpoint exceeds its byte limit.")
     return marker
+
+
+def same_completion_marker(left: dict[str, Any] | None, right: dict[str, Any]) -> bool:
+    if left is None:
+        return False
+    if "disposal_state" in right and left.get("disposal_state") != right["disposal_state"]:
+        return False
+    return {key: value for key, value in left.items() if key != "disposal_state"} == {
+        key: value for key, value in right.items() if key != "disposal_state"
+    }
 
 
 def _validate_completion_finalization_mutation_shape(value: dict[str, Any]) -> None:

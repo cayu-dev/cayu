@@ -2726,7 +2726,8 @@ The built-in bindings live in `src/cayu/environments/bindings.py`:
 | `GitRepositoryBinding` | Ensures the workspace has a checked-out repo at a ref and provides bounded read-only HEAD/branch/index/worktree observation (never commits or pushes). | Any runner for code-on-a-branch workflows. |
 
 `SyncBinding` is policy-driven: `sync_back` (`always`/`on_success`/`never`) controls when changed files
-are copied back, while `clean_target`, `delete_missing`, `pattern`, `max_files`, `max_file_bytes`,
+are copied back (`on_success` includes a producer whose turn completed with input still queued,
+although its session ends `interrupted` and `finalize` gets that outcome), while `clean_target`, `delete_missing`, `pattern`, `max_files`, `max_file_bytes`,
 `max_total_bytes`, `max_archive_bytes`, and `preserve_git_modes` control each copy. The per-transfer
 defaults are 100,000 files, 4 GiB of logical file data and 8 GiB for the complete raw tar, including
 framing and path metadata. They are ceilings: a transfer measures the files it is about to stage

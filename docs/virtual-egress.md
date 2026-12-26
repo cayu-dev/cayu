@@ -1031,7 +1031,28 @@ Parked allocations remain owned until an exact resume claims them or an explicit
 settles provider deletion. `CayuApp.drain_environment_cleanups()` drains them during
 application shutdown, while `discard_parked_egress_allocations(session_id)` handles
 session abandonment. A cleanup timeout retains the exact owner for a later retry; it
-does not silently forget a potentially billable allocation.
+does not silently forget a potentially billable allocation. Both calls leave a sandbox
+alone while its session's environment is still being finalized, for example while files
+are copied back, and discard it once that has parked it.
+
+If such a finalization failed, the session's environment waits for a retry and keeps the
+sandbox. Each call retries it once and then discards what the retry parked. The result
+says what is left:
+
+| Sandbox of the session | `discard_parked_egress_allocations(session_id)` | `drain_environment_cleanups()` |
+| --- | --- | --- |
+| None, or it was discarded | `True` | `True` |
+| Its turn still runs and will park it | `False` at once | not counted |
+| Its finalization or discard outlasts `timeout_s` | `False` | `False` |
+| Its save failed again | `False` | `False` |
+| Kept for a retry by another application with the same handler | `False`, without a retry | not counted; drain that application |
+
+A failed save is never given up, so `False` repeats until a retry succeeds. Restore what
+the save needs, for example the source workspace, and call again. A custom binding that
+must save can fail after its sandbox was parked. That sandbox is discarded, but the call
+keeps returning `False` while the binding's save fails. `delete_session()` uses the same
+check for the sessions that its closure has claimed, and raises `ValueError` while one
+is left. A child that it detaches keeps its sandbox.
 
 ### Durable reconnect
 

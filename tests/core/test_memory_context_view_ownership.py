@@ -68,6 +68,7 @@ class _Composition:
             restore_selection=self.restore,
             context_publication_keys={},
             context_views={},
+            session_closure_progress=ClosureProgressIndex(),
             sessions={session.id: session},
         )
 

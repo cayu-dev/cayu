@@ -86,6 +86,7 @@ _ALLOWED: dict[tuple[str, str], int] = {
     ("environments/snapshot_lifecycle.py", "ExecutionSnapshots.delete"): 1,
     ("runtime/_environment_lifecycle.py", "EnvironmentLifecycle.drain_retained_cleanups"): 1,
     ("runtime/_environment_lifecycle.py", "EnvironmentLifecycle.release_settled_invocation"): 1,
+    ("runtime/_environment_egress_parking.py", "settle_egress_parking"): 1,
     # The failure is kept and raised, or its owners transferred, after the
     # step (egress phase failures and cancellations carry theirs onto what is
     # kept); or the owner that failed stays retained and is retried.

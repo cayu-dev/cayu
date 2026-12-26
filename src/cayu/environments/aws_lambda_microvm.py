@@ -41,6 +41,7 @@ from hashlib import sha256
 from typing import Any
 
 from cayu._validation import canonical_durable_json_bytes
+from cayu.environments._completed_turn_copy_back import note_workspace_saved
 from cayu.environments._finalization_disposal import checkpoint_finalization_disposal
 from cayu.environments.base import Environment, EnvironmentSpec
 from cayu.environments.bindings import BoundWorkspace, NativeBinding, WorkspaceBinding
@@ -202,6 +203,8 @@ class LambdaMicroVMLifecycleBinding(WorkspaceBinding):
             self.runner.close_action = "terminate" if terminate else "suspend"
             await self.runner.close()
             self._finalized = True
+        # The MicroVM's own disk is the workspace, so there is nothing to copy back.
+        note_workspace_saved()
         return None
 
     def _completion_requires_successful_finalization(self, bound: BoundWorkspace) -> bool:
