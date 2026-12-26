@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Literal
@@ -639,6 +640,9 @@ def _runner_revision_manifest_capture(
     Native runner workspaces hash in the guest, so no per-file RPC or content
     transfer is necessary. Only an exact ``RunnerWorkspace`` qualifies: the guest
     program would bypass a subclass's own list/read semantics. An exact
+    ``BrokeredSandboxWorkspace`` qualifies too: it changes how archives move,
+    not how files are listed or read, and reading each file through its broker
+    would cap a file at what one command's output carries. An exact
     invocation handle answers for its delegate, because an observation carries
     hashes, sizes and modes but no file content for the handle to redact.
     """
@@ -646,6 +650,15 @@ def _runner_revision_manifest_capture(
     from cayu.workspaces.runner import RunnerWorkspace
 
     if type(workspace) is RunnerWorkspace:
+        return workspace._capture_revision_manifest
+    # Loaded only by an application that uses the broker; no workspace is of
+    # its type before then.
+    brokered = sys.modules.get("cayu.sandbox_broker.runner")
+    if (
+        isinstance(workspace, RunnerWorkspace)
+        and brokered is not None
+        and type(workspace) is getattr(brokered, "BrokeredSandboxWorkspace", None)
+    ):
         return workspace._capture_revision_manifest
     if type(workspace) is InvocationWorkspaceHandle:
         return workspace._runner_revision_manifest_capture()

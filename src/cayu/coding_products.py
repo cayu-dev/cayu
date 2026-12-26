@@ -126,6 +126,39 @@ _TRUSTED_DOCKER_WARNING = (
     "Docker execution is for application-classified trusted repositories; it is not "
     "hostile-code isolation."
 )
+_TRUSTED_BROKERED_SANDBOX_WARNING = (
+    "Brokered-sandbox execution is admitted for application-classified trusted "
+    "repositories; the sandbox image and its no-network boundary are reported by the "
+    "sandbox broker, not verified by this application."
+)
+_ExecutionKind = Literal["trusted_repository_docker", "trusted_repository_brokered_sandbox"]
+# What each admitted execution kind must say in its results and contract. The
+# Docker entries are the ones every result carried before the brokered kind.
+_EXECUTION_KIND_WARNINGS: dict[str, str] = {
+    "trusted_repository_docker": _TRUSTED_DOCKER_WARNING,
+    "trusted_repository_brokered_sandbox": _TRUSTED_BROKERED_SANDBOX_WARNING,
+}
+_EXECUTION_KIND_CONSTRAINTS: dict[str, tuple[str, str, str]] = {
+    "trusted_repository_docker": (
+        "trusted_docker_boundary",
+        "Execution remains in the admitted no-network trusted-repository Docker "
+        "profile without credentials.",
+        "coding.trusted_docker",
+    ),
+    "trusted_repository_brokered_sandbox": (
+        "trusted_brokered_sandbox_boundary",
+        "Execution remains in the admitted trusted-repository brokered sandbox, which "
+        "its broker reports as started from the admitted image inputs with no network, "
+        "without credentials.",
+        "coding.trusted_brokered_sandbox",
+    ),
+}
+# A Docker binding always copies back; a brokered one may copy back only on
+# success, which a completed publication receipt is.
+_EXECUTION_KIND_SYNC_BACK: dict[str, frozenset[str]] = {
+    "trusted_repository_docker": frozenset({"always"}),
+    "trusted_repository_brokered_sandbox": frozenset({"always", "on_success"}),
+}
 
 
 class CodingProductAdmissionError(ValueError):
@@ -278,16 +311,33 @@ class CodingTaskAuthority(_FrozenCodingModel):
 
 
 class CodingRuntimeAuthority(_FrozenCodingModel):
-    """Exact admitted Docker, tool, policy, approval, and redaction identity."""
+    """Exact admitted execution, tool, policy, approval, and redaction identity.
 
-    execution_kind: Literal["trusted_repository_docker"] = "trusted_repository_docker"
+    ``execution_kind`` says where the run executes and which image authority is
+    admitted with it. ``trusted_repository_docker`` binds ``image_fingerprint``,
+    the exact local image the Docker backend verifies before it starts a
+    container. ``trusted_repository_brokered_sandbox`` binds
+    ``sandbox_trusted_build_context_sha256`` instead: the digest of the reviewed
+    image build inputs that the sandbox broker must report for the image each
+    sandbox starts from. That is the broker's statement, not this process's
+    observation, so a brokered run has no ``image_fingerprint``. A field that
+    does not apply is left out of the serialized authority, so a Docker
+    authority keeps the form and fingerprint it always had.
+    """
+
+    execution_kind: _ExecutionKind = "trusted_repository_docker"
     environment_name: str = "coding"
     network: Literal["none"] = "none"
     credential_visibility: Literal["non_possession"] = "non_possession"
     toolchain_profile_id: str
     toolchain_profile_revision: str
     toolchain_profile_fingerprint: str
-    image_fingerprint: str
+    image_fingerprint: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    sandbox_trusted_build_context_sha256: str | None = Field(
+        default=None,
+        pattern=r"^sha256:[0-9a-f]{64}$",
+        exclude_if=lambda value: value is None,
+    )
     dependency_identity: str
     execution_profile_fingerprint: str
     tool_manifest_fingerprint: str
@@ -315,8 +365,32 @@ class CodingRuntimeAuthority(_FrozenCodingModel):
         "redaction_profile_fingerprint",
     )
     @classmethod
-    def validate_fingerprint(cls, value: str, info) -> str:
-        return _validated_fingerprint(value, info.field_name)
+    def validate_fingerprint(cls, value: str | None, info) -> str | None:
+        if value is None and info.field_name == "image_fingerprint":
+            return None
+        return _validated_fingerprint(cast("str", value), info.field_name)
+
+    @model_validator(mode="after")
+    def validate_image_authority(self) -> CodingRuntimeAuthority:
+        if self.execution_kind == "trusted_repository_docker":
+            if self.image_fingerprint is None:
+                raise ValueError("Docker coding-product authority requires image_fingerprint.")
+            if self.sandbox_trusted_build_context_sha256 is not None:
+                raise ValueError(
+                    "Docker coding-product authority binds a verified image, not a "
+                    "broker-reported build context."
+                )
+        elif self.sandbox_trusted_build_context_sha256 is None:
+            raise ValueError(
+                "Brokered-sandbox coding-product authority requires "
+                "sandbox_trusted_build_context_sha256."
+            )
+        elif self.image_fingerprint is not None:
+            raise ValueError(
+                "Brokered-sandbox coding-product authority has no locally verified "
+                "image_fingerprint."
+            )
+        return self
 
 
 class CodingSettlementPolicy(_FrozenCodingModel):
@@ -748,7 +822,7 @@ class CodingPublicationEvidence(_FrozenCodingModel):
     destination_workspace_id: str | None = None
     workload_workspace_id: str | None = None
     source_conflict_policy: Literal["require_revision"] | None = None
-    sync_back: Literal["always"] | None = None
+    sync_back: Literal["always", "on_success"] | None = None
     delete_missing: StrictBool | None = None
     copied_files: StrictInt | None = Field(default=None, ge=0)
     copied_bytes: StrictInt | None = Field(default=None, ge=0)
@@ -794,7 +868,7 @@ class CodingPublicationEvidence(_FrozenCodingModel):
             and self.workload_workspace_id != "workspace-authority-unavailable"
             and self.workload_workspace_id != self.destination_workspace_id
             and self.source_conflict_policy == "require_revision"
-            and self.sync_back == "always"
+            and self.sync_back is not None
             and self.delete_missing is True
             and self.copied_files is not None
             and self.copied_bytes is not None
@@ -820,7 +894,7 @@ class CodingPublicationEvidence(_FrozenCodingModel):
             }
             or self.workload_workspace_id == self.destination_workspace_id
             or self.source_conflict_policy != "require_revision"
-            or self.sync_back != "always"
+            or self.sync_back is None
             or self.delete_missing is not True
             or self.copied_files is None
             or self.copied_bytes is None
@@ -974,8 +1048,22 @@ class CodingProductCandidate(_FrozenCodingModel):
     def validate_patch_ready_claim(self) -> CodingProductCandidate:
         if self.external_delivery_performed:
             raise ValueError("The core coding product cannot claim an external delivery effect.")
-        if self.warnings != (_TRUSTED_DOCKER_WARNING,):
-            raise ValueError("Coding-product results require the exact trusted-Docker warning.")
+        if self.runtime.execution_kind == "trusted_repository_docker":
+            if self.warnings != (_TRUSTED_DOCKER_WARNING,):
+                raise ValueError("Coding-product results require the exact trusted-Docker warning.")
+        elif self.warnings != (_EXECUTION_KIND_WARNINGS[self.runtime.execution_kind],):
+            raise ValueError(
+                "Coding-product results require the exact warning of their execution kind."
+            )
+        if (
+            self.publication.sync_back is not None
+            and self.publication.sync_back
+            not in _EXECUTION_KIND_SYNC_BACK[self.runtime.execution_kind]
+        ):
+            raise ValueError(
+                "Publication evidence conflicts with the copy-back policy of the admitted "
+                "execution kind."
+            )
         if self.publication.baseline_revision != self.initial_revision:
             raise ValueError("Publication evidence conflicts with the admitted source baseline.")
         if self.publication.destination_id != self.source_destination_id:
@@ -2075,11 +2163,8 @@ def coding_product_work_contract(
                     description="Core coding performs no commit, push, PR, CI, or merge effect.",
                 ),
                 WorkConstraint(
-                    constraint_id="trusted_docker_boundary",
-                    description=(
-                        "Execution remains in the admitted no-network trusted-repository Docker "
-                        "profile without credentials."
-                    ),
+                    constraint_id=_EXECUTION_KIND_CONSTRAINTS[request.runtime.execution_kind][0],
+                    description=_EXECUTION_KIND_CONSTRAINTS[request.runtime.execution_kind][1],
                 ),
             ),
             evidence_requirements=requirements,
@@ -2244,8 +2329,11 @@ def coding_product_completion_decision(
         and all(command.settled for command in candidate.commands)
         and all(mutation.settled for mutation in candidate.mutations)
     )
+    boundary_constraint_id, _, boundary_reason = _EXECUTION_KIND_CONSTRAINTS[
+        request.runtime.execution_kind
+    ]
     trusted_boundary = (
-        candidate.runtime.execution_kind == "trusted_repository_docker"
+        candidate.runtime.execution_kind == request.runtime.execution_kind
         and candidate.runtime.network == "none"
         and candidate.runtime.credential_visibility == "non_possession"
     )
@@ -2266,9 +2354,9 @@ def coding_product_completion_decision(
         ),
         (
             "constraint",
-            "trusted_docker_boundary",
+            boundary_constraint_id,
             trusted_boundary,
-            "coding.trusted_docker" if trusted_boundary else "coding.runtime_drift",
+            boundary_reason if trusted_boundary else "coding.runtime_drift",
         ),
     )
     criterion_outcomes = tuple(
@@ -2835,6 +2923,7 @@ def _publication_evidence(
     public_authority_alias_codec: PublicAuthorityAliasCodec | None,
     initial_revision: str,
     final_revision: str | None,
+    allowed_sync_back: frozenset[str],
 ) -> CodingPublicationEvidence:
     completed = next(
         (
@@ -2916,7 +3005,7 @@ def _publication_evidence(
             and workload_workspace_id not in {None, "workspace-authority-unavailable"}
             and workload_workspace_id != receipt_destination_workspace_id
             and source_conflict_policy == "require_revision"
-            and sync_back == "always"
+            and sync_back in allowed_sync_back
             and delete_missing is True
             and copied is not None
             and copied_bytes is not None
@@ -2945,7 +3034,7 @@ def _publication_evidence(
             destination_workspace_id=receipt_destination_workspace_id,
             workload_workspace_id=workload_workspace_id,
             source_conflict_policy="require_revision",
-            sync_back="always",
+            sync_back=cast("Literal['always', 'on_success']", sync_back),
             delete_missing=True,
             copied_files=copied,
             copied_bytes=copied_bytes,
@@ -3331,6 +3420,7 @@ async def compile_coding_product_candidate(
         public_authority_alias_codec=public_authority_alias_codec,
         initial_revision=request.source.baseline_revision,
         final_revision=final_revision,
+        allowed_sync_back=_EXECUTION_KIND_SYNC_BACK[request.runtime.execution_kind],
     )
     state = _candidate_state(
         request=request,
@@ -3438,6 +3528,7 @@ async def compile_coding_product_candidate(
         review=review,
         publication=publication,
         lifecycle_receipt_ids=lifecycle_receipt_ids,
+        warnings=(_EXECUTION_KIND_WARNINGS[request.runtime.execution_kind],),
     )
     if len(_canonical_model_bytes(candidate, "coding_product_candidate")) > (
         request.settlement.max_result_bytes

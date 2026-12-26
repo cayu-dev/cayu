@@ -54,6 +54,7 @@ def _digest(value: str) -> str:
 def _publication_receipt(
     *,
     destination_workspace_id: str = "source-workspace",
+    sync_back: str = "always",
 ) -> dict[str, object]:
     snapshot_material: dict[str, object] = {
         "schema": "cayu.source_publication_snapshot.v1",
@@ -62,7 +63,7 @@ def _publication_receipt(
         "source": "sync",
         "outcome": "completed",
         "source_conflict_policy": "require_revision",
-        "sync_back": "always",
+        "sync_back": sync_back,
         "delete_missing": True,
         "copied_files": 1,
         "copied_bytes": 16,
@@ -81,7 +82,7 @@ def _publication_receipt(
         "workload_workspace_id": "docker-workspace",
         "outcome": "completed",
         "source_conflict_policy": "require_revision",
-        "sync_back": "always",
+        "sync_back": sync_back,
         "delete_missing": True,
         "copied_files": 1,
         "copied_bytes": 16,
@@ -324,6 +325,7 @@ def _terminal_events(
     request: CodingProductRequest,
     workspace_revision: str,
     changed: bool = False,
+    sync_back: str = "always",
 ) -> tuple[Event, Event]:
     final_git_receipt = _final_git_receipt(
         request=request,
@@ -340,7 +342,7 @@ def _terminal_events(
             environment_name="coding",
             payload={
                 "execution_profile_fingerprint": _digest("execution").removeprefix("sha256:"),
-                "source_publication_receipt": _publication_receipt(),
+                "source_publication_receipt": _publication_receipt(sync_back=sync_back),
                 "final_git_receipt": final_git_receipt,
                 "final_snapshot": {
                     "snapshot_id": "snapshot-1",
@@ -469,6 +471,195 @@ def test_compile_patch_ready_candidate_and_verify_exact_evidence(tmp_path) -> No
     alias = asyncio.run(publish_noncanonical_alias())
     with pytest.raises(ValueError, match="content-addressed"):
         asyncio.run(repository.read_candidate(alias))
+
+
+def _brokered_request(*, baseline: str) -> CodingProductRequest:
+    docker = _request(baseline=baseline)
+    runtime = docker.runtime.model_dump(mode="python")
+    del runtime["image_fingerprint"]
+    return CodingProductRequest.model_validate(
+        {
+            **docker.model_dump(mode="python"),
+            "runtime": {
+                **runtime,
+                "execution_kind": "trusted_repository_brokered_sandbox",
+                "sandbox_trusted_build_context_sha256": _digest("build-context"),
+            },
+        }
+    )
+
+
+def test_runtime_authority_binds_one_image_authority_per_execution_kind() -> None:
+    docker = _request(baseline=_digest("baseline")).runtime
+    brokered = _brokered_request(baseline=_digest("baseline")).runtime
+
+    # A Docker authority serializes as it did before the brokered kind existed,
+    # so requests admitted then keep their fingerprint.
+    serialized = docker.model_dump(mode="json")
+    assert serialized["execution_kind"] == "trusted_repository_docker"
+    assert serialized["image_fingerprint"] == _digest("image")
+    assert "sandbox_trusted_build_context_sha256" not in serialized
+    assert CodingRuntimeAuthority.model_validate(serialized) == docker
+    assert "image_fingerprint" not in brokered.model_dump(mode="json")
+    assert CodingRuntimeAuthority.model_validate(brokered.model_dump(mode="json")) == brokered
+
+    fields = docker.model_dump(mode="python")
+    for changed, message in (
+        ({"image_fingerprint": None}, "requires image_fingerprint"),
+        (
+            {"sandbox_trusted_build_context_sha256": _digest("build-context")},
+            "not a broker-reported build context",
+        ),
+        (
+            {"execution_kind": "trusted_repository_brokered_sandbox"},
+            "requires sandbox_trusted_build_context_sha256",
+        ),
+        (
+            {
+                "execution_kind": "trusted_repository_brokered_sandbox",
+                "sandbox_trusted_build_context_sha256": _digest("build-context"),
+            },
+            "no locally verified image_fingerprint",
+        ),
+        ({"execution_kind": "trusted_repository_other"}, "execution_kind"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            CodingRuntimeAuthority.model_validate({**fields, **changed})
+
+
+def _compile_changed_source(
+    tmp_path, *, brokered: bool, sync_back: str
+) -> tuple[CodingProductRequest, coding_products.CodingProductCandidate]:
+    source = tmp_path / "source"
+    source.mkdir(parents=True)
+    (source / "example.py").write_text("before\n", encoding="utf-8")
+    workspace = LocalWorkspace(source, workspace_id="source-workspace")
+    limits = WorkspaceRevisionObservationLimits()
+    initial = asyncio.run(
+        observe_deterministic_workspace(
+            workspace, observer="cayu-coding-product-source", limits=limits
+        )
+    )
+    assert initial.revision is not None
+    request = (_brokered_request if brokered else _request)(baseline=initial.revision)
+    (source / "example.py").write_text("after\n", encoding="utf-8")
+    final = asyncio.run(
+        observe_deterministic_workspace(
+            workspace, observer="cayu-coding-product-source", limits=limits
+        )
+    )
+    assert final.revision is not None
+    candidate = asyncio.run(
+        compile_coding_product_candidate(
+            request,
+            (
+                *(
+                    _check_event(name, workspace_revision=final.revision)
+                    for name in request.settlement.required_checks
+                ),
+                *_terminal_events(
+                    request=request,
+                    workspace_revision=final.revision,
+                    changed=True,
+                    sync_back=sync_back,
+                ),
+            ),
+            initial_observation=initial,
+            final_observation=final,
+            repository=CodingProductArtifactRepository(
+                LocalArtifactStore(tmp_path / "artifacts", store_id="coding-product-test")
+            ),
+        )
+    )
+    return request, candidate
+
+
+@pytest.mark.parametrize("sync_back", ["always", "on_success"])
+def test_brokered_sandbox_result_carries_its_own_warning_and_constraint(
+    tmp_path, sync_back: str
+) -> None:
+    request, candidate = _compile_changed_source(tmp_path, brokered=True, sync_back=sync_back)
+
+    assert candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY
+    assert candidate.runtime.execution_kind == "trusted_repository_brokered_sandbox"
+    assert candidate.publication.sync_back == sync_back
+    assert candidate.publication.settled
+    assert candidate.warnings == (
+        "Brokered-sandbox execution is admitted for application-classified trusted "
+        "repositories; the sandbox image and its no-network boundary are reported by the "
+        "sandbox broker, not verified by this application.",
+    )
+    docker_warning = _compile_docker_warning()
+    with pytest.raises(ValueError, match="exact warning of their execution kind"):
+        type(candidate).model_validate(
+            {**candidate.model_dump(mode="python"), "warnings": docker_warning}
+        )
+    decision = coding_product_completion_decision(
+        request,
+        candidate,
+        evidence=WorkEvidenceReference(
+            kind=CODING_PRODUCT_EVIDENCE_KIND,
+            reference_id="art_11111111111111111111111111111111",
+            version="v1",
+            digest=candidate.digest,
+            available=True,
+        ),
+    )
+    assert decision.verdict is CompletionVerdict.ACCEPTED
+    assert {
+        (outcome.constraint_id, outcome.reason_code) for outcome in decision.constraint_outcomes
+    } == {
+        ("delivery_boundary", "coding.delivery_absent"),
+        ("trusted_brokered_sandbox_boundary", "coding.trusted_brokered_sandbox"),
+    }
+    contract = coding_products.coding_product_work_contract(
+        request,
+        CodingProductArtifactRepository(
+            LocalArtifactStore(tmp_path / "contract", store_id="coding-product-test")
+        ),
+    )
+    assert [constraint.constraint_id for constraint in contract.constraints] == [
+        "delivery_boundary",
+        "trusted_brokered_sandbox_boundary",
+    ]
+
+
+def _compile_docker_warning() -> tuple[str, ...]:
+    return (
+        "Docker execution is for application-classified trusted repositories; it is not "
+        "hostile-code isolation.",
+    )
+
+
+def test_docker_result_still_requires_copy_back_always(tmp_path) -> None:
+    request, candidate = _compile_changed_source(tmp_path, brokered=False, sync_back="on_success")
+
+    assert candidate.runtime.execution_kind == "trusted_repository_docker"
+    assert candidate.state is not CodingProductState.PATCH_READY_FOR_DELIVERY
+    assert candidate.publication.outcome == "ambiguous"
+    assert candidate.publication.detail_code == "source_publication_receipt_invalid"
+    assert candidate.warnings == _compile_docker_warning()
+    contract = coding_products.coding_product_work_contract(
+        request,
+        CodingProductArtifactRepository(
+            LocalArtifactStore(tmp_path / "contract", store_id="coding-product-test")
+        ),
+    )
+    assert [constraint.constraint_id for constraint in contract.constraints] == [
+        "delivery_boundary",
+        "trusted_docker_boundary",
+    ]
+    # A settled Docker publication can't be restated as an on-success one either.
+    _, settled = _compile_changed_source(tmp_path / "settled", brokered=False, sync_back="always")
+    assert settled.state is CodingProductState.PATCH_READY_FOR_DELIVERY
+    publication = settled.publication.model_dump(mode="python")
+    with pytest.raises(ValueError):
+        type(settled).model_validate(
+            {
+                **settled.model_dump(mode="python"),
+                "publication": {**publication, "sync_back": "on_success"},
+            }
+        )
 
 
 def test_missing_check_duration_cannot_be_patch_ready(tmp_path) -> None:

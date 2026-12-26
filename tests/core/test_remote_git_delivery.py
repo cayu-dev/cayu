@@ -373,6 +373,7 @@ async def _coding_publication(
     task_id: str = "coding-task",
     instruction: str = "repair source",
     store: LocalArtifactStore | None = None,
+    brokered_sandbox: bool = False,
 ):
     workspace = LocalWorkspace(source, workspace_id="source-workspace")
     limits = WorkspaceRevisionObservationLimits()
@@ -420,7 +421,15 @@ async def _coding_publication(
             toolchain_profile_id="python",
             toolchain_profile_revision="1",
             toolchain_profile_fingerprint=_digest("toolchain"),
-            image_fingerprint=_digest("image"),
+            # Delivery reads the product result, whichever backend produced it.
+            **(
+                {
+                    "execution_kind": "trusted_repository_brokered_sandbox",
+                    "sandbox_trusted_build_context_sha256": _digest("build-context"),
+                }
+                if brokered_sandbox
+                else {"image_fingerprint": _digest("image")}
+            ),
             dependency_identity=_digest("dependencies"),
             execution_profile_fingerprint=_digest("execution"),
             tool_manifest_fingerprint=_digest("tools"),
@@ -521,13 +530,19 @@ def _request(publication, base: str):
     )
 
 
-def test_broker_prepares_approves_pushes_and_recovers_exact_commit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("brokered_sandbox", [False, True])
+def test_broker_prepares_approves_pushes_and_recovers_exact_commit(
+    tmp_path: Path, brokered_sandbox: bool
+) -> None:
     remote, base = _remote_fixture(tmp_path)
     source = tmp_path / "source"
     source.mkdir()
     (source / "app.py").write_text("VALUE = 'before'\n", encoding="utf-8")
     workspace, product, coding_repository, store = asyncio.run(
-        _coding_publication(tmp_path, source)
+        _coding_publication(tmp_path, source, brokered_sandbox=brokered_sandbox)
+    )
+    assert product.candidate.runtime.execution_kind == (
+        "trusted_repository_brokered_sandbox" if brokered_sandbox else "trusted_repository_docker"
     )
     broker = _broker(tmp_path, remote, coding_repository, store)
     request = _request(product, base)

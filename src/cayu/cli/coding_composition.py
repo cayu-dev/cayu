@@ -1043,11 +1043,41 @@ def _observe_coding_product_git_control(root: Path) -> tuple[str, str, str]:
     )
 
 
+def _require_coding_product_git_checkout(
+    git: str, root: Path, environment: dict[str, str]
+) -> None:
+    """Require ``root`` itself to be a Git checkout, never a directory inside one.
+
+    The Docker composition already checked this when it was built. On another
+    backend the source may be a plain directory (an Agent's source uploaded to
+    Cayu Cloud has no .git): a product run is refused there, because its result
+    binds the commit a delivery starts from. Clone the repository the product
+    should change and pass that checkout as workspace_root.
+    """
+
+    message = (
+        "a coding-product run requires its source workspace to be the root of a "
+        f"Git checkout: {root}"
+    )
+    try:
+        git_root = _run_dependency_probe(
+            _safe_git_probe_argv(git, "rev-parse", "--show-toplevel"),
+            cwd=root,
+            environment=environment,
+        )
+        resolved_git_root = Path(git_root.strip()).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise RuntimeError(message) from None
+    if resolved_git_root != root.resolve():
+        raise RuntimeError(message)
+
+
 def observe_clean_coding_product_git_baseline(root: Path) -> CodingGitBaselineAuthority:
     """Bind a clean committed Git baseline before a new product run is admitted."""
 
     git = _configured_command("git")
     environment = _git_command_environment(root)
+    _require_coding_product_git_checkout(git, root, environment)
     head_revision, staged_entries_sha256, tracked_flags_sha256 = (
         _observe_coding_product_git_control(root)
     )
@@ -2163,6 +2193,10 @@ from operations.coding import (
 )
 
 
+DOCKER_EXECUTION_KIND = "trusted_repository_docker"
+BROKERED_SANDBOX_EXECUTION_KIND = "trusted_repository_brokered_sandbox"
+
+
 def _fingerprint(label: str, value: object) -> str:
     encoded = json.dumps(
         {"label": label, "value": value},
@@ -2186,18 +2220,45 @@ class CodingProductApplication:
         agent_name: str,
         project_root: str | Path,
         image_fingerprint: str | None = None,
+        execution_kind: str = DOCKER_EXECUTION_KIND,
     ) -> None:
-        if image_fingerprint is None and isinstance(
-            toolchain_profile, DockerCodingToolchainProfile
-        ):
-            image_fingerprint = toolchain_profile.image_identity.fingerprint
-        if image_fingerprint is None:
-            # Product receipts bind one exact trusted-repository Docker image.
-            raise RuntimeError(
-                "The coding-product front door runs on the docker coding backend; "
-                "use build_app() for agents in a Cloud-brokered sandbox."
+        sandbox_trusted_build_context_sha256 = None
+        if execution_kind == DOCKER_EXECUTION_KIND:
+            if image_fingerprint is None and isinstance(
+                toolchain_profile, DockerCodingToolchainProfile
+            ):
+                image_fingerprint = toolchain_profile.image_identity.fingerprint
+            if image_fingerprint is None:
+                # Docker product receipts bind the exact image verified locally.
+                raise RuntimeError(
+                    "The coding-product front door on the docker coding backend needs "
+                    "the exact Docker image; pass image_fingerprint."
+                )
+        elif execution_kind == BROKERED_SANDBOX_EXECUTION_KIND:
+            if image_fingerprint is not None:
+                raise RuntimeError(
+                    "A Cloud-brokered sandbox has no locally verified Docker image; "
+                    "leave image_fingerprint unset."
+                )
+            # The broker reports what each sandbox image was built from. The
+            # environment factory refuses a sandbox that does not report this.
+            sandbox_trusted_build_context_sha256 = (
+                toolchain_profile.trusted_build_context_sha256
             )
+            if sandbox_trusted_build_context_sha256 is None:
+                raise RuntimeError(
+                    "The coding-product front door in a Cloud-brokered sandbox binds "
+                    "the trusted build context the broker reports for the sandbox "
+                    "image; the toolchain profile names none."
+                )
+        else:
+            raise RuntimeError(
+                "The coding-product front door has no admitted execution kind "
+                f"{execution_kind!r}; it runs on the docker and cayu-cloud backends."
+            )
+        self.execution_kind = execution_kind
         self.image_fingerprint = image_fingerprint
+        self.sandbox_trusted_build_context_sha256 = sandbox_trusted_build_context_sha256
         self.app = app
         self.source_workspace = source_workspace
         self.artifact_store = artifact_store
@@ -2281,10 +2342,14 @@ class CodingProductApplication:
             for _, tool in sorted(primary.tools.items())
         ]
         runtime = CodingRuntimeAuthority(
+            execution_kind=self.execution_kind,
             toolchain_profile_id=self.toolchain_profile.profile_id,
             toolchain_profile_revision=self.toolchain_profile.revision,
             toolchain_profile_fingerprint=self.toolchain_profile.fingerprint,
             image_fingerprint=self.image_fingerprint,
+            sandbox_trusted_build_context_sha256=(
+                self.sandbox_trusted_build_context_sha256
+            ),
             dependency_identity=self.toolchain_profile.dependency_identity,
             execution_profile_fingerprint=execution_profile,
             tool_manifest_fingerprint=_fingerprint("coding-tools-v1", tool_manifest),
@@ -2665,6 +2730,7 @@ def build_coding_product_application(
             artifact_store=composition.artifact_store,
             toolchain_profile=composition.toolchain_profile,
             image_fingerprint=composition.image_fingerprint,
+            execution_kind=composition.execution_kind,
             agent_name=AGENT.name,
             project_root=composition.project_root,
         )
@@ -3783,6 +3849,9 @@ class CodingComposition:
     project_root: Path
     # The exact Docker image on the docker backend; None elsewhere.
     image_fingerprint: str | None
+    # What the backend says its sandboxes are, which the coding product admits:
+    # "trusted_repository_docker" or "trusted_repository_brokered_sandbox".
+    execution_kind: str
 
 
 def _read_bounded_json(path: Path, *, label: str) -> tuple[bytes, object]:
@@ -4159,7 +4228,9 @@ def build_coding_composition(
     backend = _coding_backend(toolchain_profile, receipt)
     # Docker reads the host checkout with host git and rg. Other backends build
     # their own Git baseline in the sandbox, and a source uploaded to Cayu Cloud
-    # has no .git, so they only need the source directory.
+    # has no .git, so their agents only need the source directory. A
+    # coding-product run still requires a clean Git checkout on every backend:
+    # observe_clean_coding_product_git_baseline checks it at admission.
     root = (
         configured_workspace_root(workspace_root)
         if backend.name == DOCKER_CODING_BACKEND
@@ -4363,6 +4434,7 @@ __CODING_KNOWLEDGE_UPKEEP_CALL__        selected_provider = provider if provider
                 if backend.name == DOCKER_CODING_BACKEND
                 else None
             ),
+            execution_kind=str(backend.metadata.get("execution_kind", backend.name)),
         )
 
 
@@ -4504,8 +4576,37 @@ Cloud). A Cloud sandbox must start from an image built from this project's
 `Dockerfile.coding` inputs: the sandbox image has to report the same
 `trusted_build_context_sha256`, otherwise the session fails admission with
 `toolchain_image_unverified` (catalog images don't carry the project's
-dependencies). `CAYU_CLOUD_SANDBOX_IMAGE` names the image. The coding-product
-front door records an exact Docker image and runs on the Docker backend only.
+dependencies). `CAYU_CLOUD_SANDBOX_IMAGE` names the image.
+
+The coding-product front door runs on both backends and records which one in
+`runtime.execution_kind`. On Docker (`trusted_repository_docker`) the result
+binds the exact image this process verified on the local daemon. In a
+Cloud-brokered sandbox (`trusted_repository_brokered_sandbox`) no process of
+this application can inspect the image, so the result binds the
+`trusted_build_context_sha256` the broker must report for it, and its warning
+says that the image and the no-network boundary are the broker's statement.
+Docker also checks that the container's root filesystem is read-only; a
+brokered sandbox's files outside `/workspace` are not proved read-only. The
+rest is proved the same way on both: the copied tree is the admitted source
+revision, required checks ran against the final revision, and the sandbox's
+own binding captured the final Git status, summary and diff. A sandbox is
+destroyed when its session ends, so a product run interrupted
+before finalization cannot be resumed there; `recover_settled(task)` recovers a
+settled one.
+
+A product run needs its source workspace to be the root of a clean committed
+Git checkout on either backend, and `git` on the application's `PATH`. The
+source Cayu Cloud deploys has no `.git`, so on Cloud clone the repository the
+product should change at runtime and pass that checkout as `workspace_root`
+(or `CAYU_WORKSPACE_ROOT`); admission fails for a plain directory
+before any sandbox is allocated. `build_app()` sessions need no checkout there.
+As on Docker, the checkout must hold the toolchain profile's dependency inputs
+exactly as the image was built from them (`.dockerignore`, `Dockerfile.coding`,
+`docker-coding-build.json`, `pyproject.toml` and `uv.lock` for the generated
+profile), or the session fails before a sandbox is allocated. So the generated
+profile fits a clone of this project's own repository; to change another
+repository, give `_python_toolchain_profile` that repository's dependency inputs
+and an image built for it.
 
 To let parallel workers edit separate clones, register one environment per
 clone with `register_workspace_environment(composition, name="slot-1",
@@ -4705,6 +4806,11 @@ reviewer. Never add shell, arbitrary executable authority, runtime installation,
 or network tools to the primary agent. Do not describe this Docker profile as
 untrusted isolation; that work belongs to Lambda MicroVM.
 
+The coding product records its backend in `runtime.execution_kind`. Pass the
+composition's `execution_kind` through unchanged: it decides which image
+authority a result binds and which warning it carries, and a brokered-sandbox
+result must never claim the locally verified Docker image.
+
 Advance the check, command-policy, environment, binding, and primary-agent
 identities with their documented behavior, rebuild the pinned image, and run
 `uv run --no-sync cayu check --json` plus
@@ -4848,6 +4954,8 @@ from cayu.providers import ModelProvider, ModelRequest, ModelStreamEvent
 from cayu.storage import KnowledgeChunk, KnowledgeEntry, SQLiteKnowledgeStore
 from cayu.workspaces import RunnerWorkspace
 from cayu.evals import ScriptedModelProvider
+from cayu.sandbox_broker import BrokeredCodingBackendOptions
+from cayu.testing.sandbox_broker import FakeSandboxBroker
 from knowledge.coding import coding_knowledge_scope
 
 _IMAGE_ID = "sha256:" + ("a" * 64)
@@ -5263,13 +5371,32 @@ def test_cloud_variables_select_the_brokered_backend_with_the_same_tools(
     assert primary.execution_requirements.code_trust == "trusted"
     run_command = primary.tools["run_command"].tool
     assert run_command.toolchain_profile == factory.toolchain_profile
-    with pytest.raises(RuntimeError, match="docker coding backend"):
-        build_coding_product_application(
-            provider=ScriptedModelProvider([]),
-            session_store=InMemorySessionStore(),
-            task_store=InMemoryTaskStore(),
-            workspace_root=source,
+    product = build_coding_product_application(
+        provider=ScriptedModelProvider([]),
+        session_store=InMemorySessionStore(),
+        task_store=InMemoryTaskStore(),
+        workspace_root=source,
+    )
+    assert product.execution_kind == "trusted_repository_brokered_sandbox"
+    assert product.image_fingerprint is None
+    assert (
+        product.sandbox_trusted_build_context_sha256
+        == _TEST_RECEIPT.trusted_build_context_sha256
+    )
+    # The uploaded source is no Git checkout, so a product run is refused at
+    # admission, before the broker is asked for anything.
+    with pytest.raises(RuntimeError, match="root of a Git checkout"):
+        asyncio.run(
+            product.run(
+                CodingProductTask(
+                    product_run_id="uploaded-source-product",
+                    session_id="uploaded-source-session",
+                    task_id="uploaded-source-task",
+                    instruction="Change the uploaded source.",
+                )
+            )
         )
+    asyncio.run(product.app.aclose())
 
 
 def test_more_workspaces_register_on_the_same_backend(
@@ -6076,6 +6203,124 @@ def test_public_coding_product_path_reaches_patch_ready_and_recovers(
     assert validated_git_threads
     assert all(thread_id != event_loop_thread for thread_id in observed_git_threads)
     assert all(thread_id != event_loop_thread for thread_id in validated_git_threads)
+
+
+def _brokered_toolchain(root: Path) -> Path:
+    """The image's /opt/cayu-project as the fake broker's guest sees it."""
+
+    executables = root / ".venv" / "bin"
+    executables.mkdir(parents=True)
+    scripts = {
+        "python": "#!/bin/sh\necho 'Python 3.13.0'\n",
+        "ruff": "#!/bin/sh\necho 'check complete'\n",
+        "pytest": (
+            "#!/bin/sh\n"
+            "if grep -q 'return a + b' calc.py; then echo '1 passed'; "
+            "else echo '1 failed'; exit 1; fi\n"
+        ),
+    }
+    for name, script in scripts.items():
+        (executables / name).write_text(script, encoding="utf-8")
+        (executables / name).chmod(0o755)
+    return root
+
+
+def test_public_coding_product_path_reaches_patch_ready_in_a_brokered_sandbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = FakeSandboxBroker(tmp_path / "cloud")
+    broker.catalog.add("release")
+    broker.guest_paths["/opt/cayu-project"] = _brokered_toolchain(tmp_path / "toolchain")
+    # What Cayu Cloud reports for the image it built from this project's inputs.
+    broker.image_identities["release"] = {
+        "name": "release",
+        "content_digest": "sha256:" + ("d" * 64),
+        "trusted_build_context_sha256": _TEST_RECEIPT.trusted_build_context_sha256,
+        "platform_architecture": "amd64",
+    }
+    monkeypatch.setattr(composition, "TEST_IMAGE_RECEIPT", _TEST_RECEIPT)
+    monkeypatch.setattr(
+        composition,
+        "_coding_backend",
+        lambda profile, receipt: composition.select_coding_backend(
+            toolchain_profile=profile,
+            options={
+                "cayu-cloud": BrokeredCodingBackendOptions(
+                    broker=broker.client(), image="release"
+                )
+            },
+            environ=_CLOUD_ENVIRONMENT,
+        ),
+    )
+
+    def host_git_forbidden(root: Path) -> None:
+        raise AssertionError("the brokered composition must not need host rg")
+
+    monkeypatch.setattr(composition, "_verify_coding_dependencies", host_git_forbidden)
+    # On Cloud the application clones the repository it changes; this is that clone.
+    source = _repository(tmp_path / "cloud-product-source")
+    original = b"def add(a, b):\n    raise NotImplementedError\n"
+    failing = b"def add(a, b):\n    return a - b\n"
+    repaired = b"def add(a, b):\n    return a + b\n"
+    (source / "calc.py").write_bytes(original)
+    (source / "legacy.txt").write_text("legacy\n", encoding="utf-8")
+    (source / "obsolete.txt").write_text("obsolete\n", encoding="utf-8")
+    _commit_repository(source, "coding product baseline")
+    provider = _RepairProvider(original, failing)
+    product = build_coding_product_application(
+        provider=provider,
+        session_store=InMemorySessionStore(),
+        task_store=InMemoryTaskStore(),
+        workspace_root=source,
+        artifact_store=LocalArtifactStore(
+            tmp_path / "cloud-product-artifacts",
+            store_id="cloud-product-artifacts",
+        ),
+    )
+    task = CodingProductTask(
+        product_run_id="generated-cloud-product",
+        session_id="generated-cloud-product-session",
+        task_id="generated-cloud-product-task",
+        instruction="Repair the generated example and retain final evidence.",
+    )
+
+    publication = asyncio.run(product.run(task))
+    provider_request_count = len(provider.requests)
+    recovered = asyncio.run(product.recover_settled(task))
+    assert asyncio.run(product.app.drain_environment_cleanups()) is True
+
+    candidate = publication.candidate
+    assert (
+        candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY
+    ), candidate.model_dump_json(indent=2)
+    assert candidate.runtime.execution_kind == "trusted_repository_brokered_sandbox"
+    assert candidate.runtime.image_fingerprint is None
+    assert (
+        candidate.runtime.sandbox_trusted_build_context_sha256
+        == _TEST_RECEIPT.trusted_build_context_sha256
+    )
+    assert "reported by the sandbox broker" in candidate.warnings[0]
+    assert candidate.external_delivery_performed is False
+    assert candidate.git_status is not None
+    assert candidate.git_summary is not None
+    assert candidate.git is not None
+    retained_diff = asyncio.run(
+        product.artifact_store.read_bytes(candidate.git.artifact.artifact_id)
+    )
+    assert b"+created by coherent patch" in retained_diff.content
+    assert candidate.publication.outcome == "copied"
+    assert candidate.initial_git.clean is True
+    assert {check.check for check in candidate.checks} == {"format", "lint", "test"}
+    assert recovered == publication
+    assert len(provider.requests) == provider_request_count
+    assert (source / "calc.py").read_bytes() == repaired
+    assert (source / "created.txt").is_file()
+    assert (source / "current.txt").is_file()
+    assert not (source / "obsolete.txt").exists()
+    # The sandbox is gone once the session's binding finalized.
+    assert broker.live() == []
+    asyncio.run(product.app.aclose())
 
 
 async def _collect(events):

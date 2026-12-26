@@ -6,6 +6,7 @@ workspace revision, snapshot, source publication and final Git receipt.
 
 from __future__ import annotations
 
+import sys
 from hashlib import sha256
 from typing import Any
 
@@ -231,6 +232,22 @@ def _source_publication_receipt_payload(
     }
 
 
+def _binding_captures_final_git_evidence(binding: WorkspaceBinding) -> bool:
+    """Whether ``binding`` is exactly one of Cayu's coding bindings that capture it.
+
+    A subclass or an application's own binding is not: what it puts in its
+    snapshot is not sealed. The brokered module loads only for an application
+    that uses it, and no binding can be of its type before it has.
+    """
+
+    if type(binding) is DockerCodingWorkspaceBinding:
+        return True
+    brokered = sys.modules.get("cayu.sandbox_broker.coding")
+    return brokered is not None and type(binding) is getattr(
+        brokered, "BrokeredSandboxCodingBinding", None
+    )
+
+
 def _final_git_receipt_payload(
     snapshot: WorkspaceSnapshot | None,
     *,
@@ -241,7 +258,7 @@ def _final_git_receipt_payload(
     expected_workload_workspace_id: str | None,
     registered_environment: runtime_records.RegisteredEnvironment | None = None,
 ) -> dict[str, object] | None:
-    """Publish digest-bound final Git evidence from the Docker sync boundary."""
+    """Publish digest-bound final Git evidence from a Cayu coding binding's sync boundary."""
 
     if (
         invocation_secrets.registered_environment_secret_resolution_scope(registered_environment)
@@ -251,7 +268,7 @@ def _final_git_receipt_payload(
         # snapshot quarantine after invocation-local secret scopes are discarded.
         return None
     if (
-        type(binding) is not DockerCodingWorkspaceBinding
+        not _binding_captures_final_git_evidence(binding)
         or snapshot is None
         or snapshot.source != "sync"
         or expected_destination_workspace_id is None

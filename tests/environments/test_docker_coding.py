@@ -23,6 +23,7 @@ from cayu._coding_product_authority import (
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
 from cayu.artifacts.local import LocalArtifactStore
+from cayu.environments._coding_product_evidence import git_paths_with_transformed_bytes
 from cayu.environments.admission import (
     ExecutionRequirements,
     ExecutionToolRequirement,
@@ -2640,7 +2641,7 @@ def test_docker_coding_rejects_included_filter_before_filter_execution(
         source_file_in_guest = target_root / "code.py"
         source_file_in_guest.write_text("value = 2\n", encoding="utf-8")
 
-        transformed = await docker_coding_module._git_paths_with_transformed_bytes(
+        transformed = await git_paths_with_transformed_bytes(
             runner,
             paths=("code.py",),
         )

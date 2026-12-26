@@ -16138,8 +16138,8 @@ these obligations. A terminal session alone is not proof that cleanup succeeded.
 
 ### Maintained coding-product settlement
 
-`CodingProductRunner` is the product layer above an ordinary Cayu app and the
-Docker coding composition. `admit_coding_product_request(...)` observes a
+`CodingProductRunner` is the product layer above an ordinary Cayu app and a
+Docker or brokered-sandbox coding composition. `admit_coding_product_request(...)` observes a
 complete bounded source baseline and returns exact `CodingProductRequest`
 authority over source, task input, runtime identity, and settlement policy. The
 artifact repository publishes that authority immutably before lifecycle work.
@@ -16166,14 +16166,23 @@ settlement. Model text and successful tool dispatch are not approval
 authority. Core candidates always assert that external delivery was not
 performed.
 
-The Docker binding re-observes the completed copy-in against the admitted source
-revision, closing the observation-to-copy race. At finalization it rejects
+`CodingRuntimeAuthority.execution_kind` names the admitted backend and its image
+authority: `trusted_repository_docker` binds `image_fingerprint`, the exact
+local image the Docker backend verifies; `trusted_repository_brokered_sandbox`
+binds `sandbox_trusted_build_context_sha256`, the image build inputs the sandbox
+broker must report. Each kind has its own result warning and work-contract
+constraint, and a field that does not apply is left out of the serialized
+authority.
+
+The backend's coding binding (`DockerCodingWorkspaceBinding` or
+`BrokeredSandboxCodingBinding`) re-observes the completed copy-in against the
+admitted source revision, closing the observation-to-copy race. At finalization it rejects
 mutated ephemeral Git `HEAD`, index entries, or tracked-file flags and captures
 bounded status, summary, and exact textual diff bytes itself. It compares that
 evidence with the exact byte-level workspace delta and marks the result partial
 when Git attributes or another projection leaves a copied path unrepresented.
 The runtime seals that evidence and its digest into the finalization receipt only
-for the exact Docker coding binding. Model-invoked Git events cannot replace it;
+for those two exact binding types. Model-invoked Git events cannot replace it;
 public-event redaction invalidates the retained digest and forces reconstruction
 rather than silently changing patch evidence.
 

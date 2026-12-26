@@ -14,6 +14,12 @@ trusted. It is not hostile-code isolation. The runtime has no network or
 workload credentials and the core product never commits, pushes, opens a pull
 request, waits for CI, or merges.
 
+The same generated application runs the product in a Cayu Cloud brokered
+sandbox when it is deployed there: `select_coding_backend` picks the backend
+(Docker locally, the broker when the `CAYU_CLOUD_*` sandbox variables are set),
+and the product admits one execution kind for each. See
+[What each backend proves](#what-each-backend-proves).
+
 ## Generated ownership
 
 The scaffold deliberately gives coding agents an architecture before they edit:
@@ -90,7 +96,9 @@ Admission observes a complete bounded source manifest and binds:
 - task identity and the digest of the exact input messages;
 - explicit parent-session and causal-budget IDs, when supplied; these are bound
   into admission and replay, not inferred from an enclosing Python workflow;
-- Docker image, toolchain profile, dependency inputs, and no-network boundary;
+- the execution kind and its image authority (the exact Docker image, or for a
+  brokered sandbox the trusted build context its broker must report), toolchain
+  profile, dependency inputs, and no-network boundary;
 - the exact Cayu execution-profile fingerprint for the requested run;
 - tool-manifest, tool-policy, approval-policy, and redaction identities; and
 - the finite required-check, reviewer, human-approval, and evidence bounds.
@@ -111,9 +119,19 @@ source projection. Any other existing Git-ignored path fails admission, and a
 newly created ignored path outside that policy blocks publication instead of
 disappearing from final Git evidence. The bounded index observer supports the
 complete admitted source-path envelope; Git submodules are rejected because the
-flat Docker source projection cannot preserve gitlink semantics.
-After copy-in, the Docker binding re-observes the projected guest tree against
-the admitted source revision, including each regular file's Git executable mode.
+flat source projection cannot preserve gitlink semantics.
+The source workspace must itself be the root of that Git checkout on every
+backend. An Agent's source as Cayu Cloud deploys it has no `.git`, so on Cloud
+the application clones the repository the product should change at runtime and
+passes that checkout as the workspace; a plain directory, or a directory inside
+some other checkout, fails admission before a sandbox is allocated.
+The checkout must also hold the toolchain profile's dependency inputs as the
+image was built from them, on either backend, so the generated profile fits a
+clone of the application's own repository; another repository needs a profile
+with that repository's dependency inputs and an image built for it.
+After copy-in, the coding binding (Docker's or the brokered sandbox's)
+re-observes the projected guest tree against the admitted source revision,
+including each regular file's Git executable mode.
 The transfer preserves `100644` and `100755` in both directions, and
 revision-checked copy-back rejects concurrent host content or mode drift. A
 source change between admission and copy-in therefore fails before provider or
@@ -146,12 +164,13 @@ This state is accepted only when all of the following are true:
    authenticates the destination/workload identities, conflict policy,
    copy/delete counts, and secret-free settlement snapshot digest.
 5. Complete bounded final Git status, summary, and diff evidence was retained.
-   The Docker binding captures this evidence at finalization, verifies that its
-   ephemeral Git `HEAD`, index entries, tracked-file flags, and effective
-   configuration were not changed,
+   The backend's coding binding captures this evidence at finalization, verifies
+   that its ephemeral Git `HEAD`, index entries, tracked-file flags, and
+   effective configuration were not changed,
    proves that the retained Git entries and counts cover every byte-level path
    change in the copied workspace, and seals the result into the runtime
-   finalization receipt only for the exact Docker coding binding. Model-invoked
+   finalization receipt only for the exact Docker coding binding or the exact
+   brokered-sandbox coding binding, which share this code. Model-invoked
    Git output is not settlement authority. The diff includes untracked-file
    contents and preserves exact textual whitespace. The binding compares raw and
    Git-filtered object identities at the baseline and final state; any actual
@@ -172,6 +191,31 @@ metadata. Missing, substituted, redacted, or truncated artifacts fail closed.
 
 The result says the patch is ready for an optional delivery layer. It does not
 say that delivery happened.
+
+## What each backend proves
+
+`runtime.execution_kind` in the admitted request and in every result names the
+backend, and each kind has its own warning and work-contract constraint.
+
+| | Docker (`trusted_repository_docker`) | Cayu Cloud brokered sandbox (`trusted_repository_brokered_sandbox`) |
+| --- | --- | --- |
+| Image authority | `runtime.image_fingerprint`: the exact local image, which this process verifies on the Docker daemon before a container starts. | `runtime.sandbox_trusted_build_context_sha256`: the reviewed image build inputs. The broker reports them for the image each sandbox starts from, and a sandbox that reports anything else fails toolchain admission. No process of the application inspects the image. |
+| No network, no credentials | Observed live on the container. | The broker's reported guarantees for a sandbox created with egress `none`. |
+| Toolchain executables and admission probes | Probed live in the container. | Probed live in the sandbox. |
+| Files outside the workspace, including the image's `git` and toolchain | A read-only root filesystem, checked on the container. | As the sandbox provides them: the profile's support paths are checked to exist, not to be read-only, so a trusted workload could change them during a session. |
+| Copied tree is the admitted source revision | Re-observed by the binding after copy-in. | The same. |
+| Final Git status, summary and diff | Captured and sealed by the binding. | The same, by the same code. |
+| Source copy-back | Always, revision-checked (`sync_back: always`). | On a completed session, revision-checked (`sync_back: on_success`); the result records which. |
+| Constraint | `trusted_docker_boundary` | `trusted_brokered_sandbox_boundary` |
+
+Neither kind is hostile-code isolation as far as the product is concerned: it
+admits repositories the application classified as trusted. A brokered sandbox
+is destroyed when its session's binding finalizes and cannot be reattached, so
+an invocation that died before finalization is not finished there; a settled
+one is recovered with `recover_settled(task)` as on Docker. A broker bounds the
+output of one command (2 MiB as encoded in its answer), and the binding reads
+its ephemeral Git index in one command, so a checkout whose index listing is
+larger fails the run instead of passing with partial evidence.
 
 ## Non-success and recovery states
 
@@ -215,7 +259,7 @@ selection. Malformed published evidence is rejected rather than overwritten.
 
 This entrance does not resume unfinished work or accept a later resumed or
 recreated invocation as the original execution. It can reconstruct a non-success
-result and does not manufacture Docker publication or check evidence. A recovered
+result and does not manufacture publication or check evidence. A recovered
 result is historical evidence, not permission to execute or deliver; delivery
 retains its separate current-source and destination checks.
 
@@ -246,16 +290,20 @@ invocations are rejected even when a product publication already exists.
 ## Extending the product
 
 Keep product policy in the generated domain and workflow files. Custom language
-profiles remain public Cayu `DockerCodingToolchainProfile` values with finite
-named checks and structured command authorities; pass the selected profile into
-`CodingProductApplication`. Preserve the exact-profile inspection and all
+profiles remain public Cayu `CodingToolchainProfile` values (or
+`DockerCodingToolchainProfile` for an application that only runs on Docker) with
+finite named checks and structured command authorities; pass the selected
+profile into `CodingProductApplication`, with the `execution_kind` of the
+backend it runs on. A brokered-sandbox product needs a profile with
+`trusted_build_context_sha256`. Preserve the exact-profile inspection and all
 evidence gates when replacing the generated Python composition.
 
 Application-owned environment adapters must preserve the request-bound source
 copy authority through
-`DockerCodingEnvironmentFactory.create_workspace_binding(...)`. Generated
-projects must not parse Cayu's private authority metadata or import private
-`cayu._*` modules.
+`DockerCodingEnvironmentFactory.create_workspace_binding(...)`;
+`BrokeredSandboxCodingEnvironmentFactory` passes it to its own binding.
+Generated projects must not parse Cayu's private authority metadata or import
+private `cayu._*` modules.
 
 External delivery is a separate optional composition. It should consume only an
 accepted immutable coding-product artifact, establish its own credentials,

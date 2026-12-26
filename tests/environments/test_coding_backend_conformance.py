@@ -4,6 +4,10 @@ The brokered run uses the fake broker and always runs. The Docker run builds a
 small image and runs only with ``CAYU_RUN_DOCKER_TOOLCHAIN_LIVE=1``. Both must
 produce ``_EXPECTED``; backend evidence (fingerprints, image identity, timing)
 is left out of the comparison and stays backend-specific.
+
+The coding product runs on both the same way: one scripted change reaches
+``patch_ready_for_delivery`` with the same checks, Git evidence and published
+source, under each backend's own execution kind and warning.
 """
 
 from __future__ import annotations
@@ -13,29 +17,57 @@ import hashlib
 import os
 import shutil
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
 
 import pytest
 
-from cayu import ToolContext
+from cayu import AgentSpec, CayuApp, Message, RunRequest, ToolContext
+from cayu.artifacts import LocalArtifactStore
+from cayu.coding_products import (
+    CodingGitBaselineAuthority,
+    CodingProductArtifactRepository,
+    CodingProductPublication,
+    CodingProductRunner,
+    CodingProductState,
+    CodingRuntimeAuthority,
+    CodingSettlementPolicy,
+    admit_or_recover_coding_product_request,
+    register_coding_product_contract,
+)
 from cayu.environments import (
+    DOCKER_CODING_BACKEND,
     CodingAdmissionProbe,
+    CodingBackend,
     CodingCommandAuthority,
     CodingDependencyInput,
     CodingToolchainProfile,
+    DockerCodingBackendOptions,
     DockerCodingEnvironmentFactory,
     EnvironmentFactory,
     EnvironmentFactoryReleaseAction,
     EnvironmentFactoryRequest,
+    register_coding_environment,
+    select_coding_backend,
 )
+from cayu.providers.base import ModelProvider, ModelRequest, ModelStreamEvent
 from cayu.runners import DockerImageIdentity
-from cayu.sandbox_broker import BrokeredSandboxCodingEnvironmentFactory
+from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
+from cayu.sandbox_broker import (
+    BrokeredCodingBackendOptions,
+    BrokeredSandboxCodingEnvironmentFactory,
+)
+from cayu.sessions import InMemorySessionStore
+from cayu.tasks import InMemoryTaskStore
+from cayu.testing.sandbox_broker import API_URL, APPLICATION, TOKEN
 from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.tools import (
     EditFileTool,
     ExactNamedCheckCommandPolicy,
+    GitChangesTool,
     ReadFileTool,
     RunCheckTool,
     RunCommandTool,
@@ -285,7 +317,10 @@ def _require_live_docker() -> str:
     return docker
 
 
-def test_docker_runs_the_conformance_scenario(tmp_path: Path) -> None:
+@contextmanager
+def _live_docker_image(tmp_path: Path) -> Iterator[tuple[str, DockerImageIdentity, str]]:
+    """Build the conformance image; yields the Docker CLI, the image and its architecture."""
+
     docker = _require_live_docker()
     context = tmp_path / "image"
     context.mkdir()
@@ -316,16 +351,7 @@ def test_docker_runs_the_conformance_scenario(tmp_path: Path) -> None:
             check=True,
         )
         digest, architecture = inspected.stdout.decode().split()
-        profile = _profile()
-        factory = DockerCodingEnvironmentFactory(
-            source_workspace=_source(tmp_path),
-            toolchain_profile=profile,
-            image_identity=DockerImageIdentity(reference=tag, content_digest=digest),
-            platform_architecture=cast("Literal['amd64', 'arm64']", architecture),
-            docker_path=docker,
-        )
-
-        assert asyncio.run(_scenario(factory, profile)) == _EXPECTED
+        yield docker, DockerImageIdentity(reference=tag, content_digest=digest), architecture
     finally:
         subprocess.run(
             [docker, "image", "rm", "--force", tag],
@@ -333,4 +359,317 @@ def test_docker_runs_the_conformance_scenario(tmp_path: Path) -> None:
             capture_output=True,
             timeout=60,
             check=False,
+        )
+
+
+def test_docker_runs_the_conformance_scenario(tmp_path: Path) -> None:
+    with _live_docker_image(tmp_path) as (docker, image, architecture):
+        profile = _profile()
+        factory = DockerCodingEnvironmentFactory(
+            source_workspace=_source(tmp_path),
+            toolchain_profile=profile,
+            image_identity=image,
+            platform_architecture=cast("Literal['amd64', 'arm64']", architecture),
+            docker_path=docker,
+        )
+
+        assert asyncio.run(_scenario(factory, profile)) == _EXPECTED
+
+
+_PRODUCT_IDENTITY = ExecutionProfileBehaviorIdentity(
+    name="conformance.coding_product", behavior_version="1", implementation_version="1"
+)
+_PRODUCT_DIFF = "--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n"
+
+
+class _ProductProvider(ModelProvider):
+    """Reads calc.py, fixes it, and runs the required check."""
+
+    name = "conformance-product"
+    execution_profile_identity = _PRODUCT_IDENTITY
+
+    def __init__(self) -> None:
+        self.requests = 0
+        self._calls: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("read_file", {"path": "calc.py"}),
+            (
+                "edit_file",
+                {
+                    "path": "calc.py",
+                    "expected_revision": "sha256:" + hashlib.sha256(b"VALUE = 1\n").hexdigest(),
+                    "edits": [{"old_text": "VALUE = 1", "new_text": "VALUE = 2"}],
+                },
+            ),
+            ("run_command", {"selector": "show"}),
+            ("run_check", {"check": "check"}),
+        )
+
+    async def stream(self, request: ModelRequest):
+        del request
+        step = self.requests
+        self.requests += 1
+        if step < len(self._calls):
+            name, arguments = self._calls[step]
+            yield ModelStreamEvent.tool_call(id=f"call_{step}", name=name, arguments=arguments)
+            yield ModelStreamEvent.completed({"finish_reason": "tool_calls"})
+            return
+        yield ModelStreamEvent.text_delta("calc.py holds the fixed value and the check passes.")
+        yield ModelStreamEvent.completed({"finish_reason": "stop"})
+
+
+def _git(root: Path, *arguments: str) -> bytes:
+    completed = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=conformance",
+            "-c",
+            "user.email=conformance@example.test",
+            *arguments,
+        ],
+        cwd=root,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=60,
+        check=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+    )
+    return completed.stdout
+
+
+def _product_source(tmp_path: Path) -> LocalWorkspace:
+    """A clean committed Git checkout, as product admission requires on every backend."""
+
+    workspace = _source(tmp_path)
+    root = Path(workspace.root)
+    _git(root, "init", "--quiet", "--initial-branch=main")
+    _git(root, "add", "--all")
+    _git(root, "commit", "--quiet", "--message", "baseline")
+    return LocalWorkspace(
+        root, workspace_id="project", excluded_directory_names=(".cayu", ".git", ".runtime")
+    )
+
+
+def _git_control(root: Path) -> tuple[str, str, str]:
+    return (
+        _git(root, "rev-parse", "--verify", "HEAD").decode().strip(),
+        "sha256:" + hashlib.sha256(_git(root, "ls-files", "--stage", "-z", "--")).hexdigest(),
+        "sha256:" + hashlib.sha256(_git(root, "ls-files", "-v", "-z", "--")).hexdigest(),
+    )
+
+
+async def _run_product(
+    backend: CodingBackend,
+    source: LocalWorkspace,
+    artifacts: Path,
+    *,
+    image_authority: dict[str, str],
+) -> tuple[CodingProductPublication, CodingProductPublication, bytes]:
+    """Run one product task on ``backend``, then ask for it again: the second is a recovery."""
+
+    profile = backend.toolchain_profile
+    root = Path(source.root)
+    artifact_store = LocalArtifactStore(artifacts, store_id="conformance-artifacts")
+    provider = _ProductProvider()
+    app = CayuApp(
+        enable_logging=False,
+        session_store=InMemorySessionStore(),
+        task_store=InMemoryTaskStore(),
+    )
+    app.register_provider(provider, default=True)
+    register_coding_environment(
+        app,
+        name="coding",
+        backend=backend,
+        source_workspace=source,
+        artifact_store=artifact_store,
+        default=True,
+        execution_profile_identity=_PRODUCT_IDENTITY,
+    )
+    checks = named_checks_from_toolchain(profile)
+    app.register_agent(
+        AgentSpec(name="coder", model="scripted-model"),
+        tools=[
+            ReadFileTool(),
+            EditFileTool(),
+            GitChangesTool(),
+            RunCheckTool(
+                checks=checks,
+                command_policy=ExactNamedCheckCommandPolicy(checks),
+                toolchain_profile=profile,
+            ),
+            RunCommandTool(toolchain_profile=profile),
+        ],
+        execution_requirements=backend.execution_requirements(),
+    )
+    run_request = RunRequest(
+        agent_name="coder",
+        messages=[Message.text("user", "Make calc.py hold the fixed value.")],
+        session_id="conformance-product-session",
+        environment_name="coding",
+    )
+    head, staged, flags = _git_control(root)
+    baseline = CodingGitBaselineAuthority(
+        head_revision=head,
+        staged_entries_sha256=staged,
+        tracked_flags_sha256=flags,
+        status_sha256="sha256:" + hashlib.sha256(b"").hexdigest(),
+        diff_sha256="sha256:" + hashlib.sha256(b"\0").hexdigest(),
+    )
+    execution_profile = await app.inspect_run_execution_profile(run_request)
+    repository = CodingProductArtifactRepository(artifact_store)
+    request = await admit_or_recover_coding_product_request(
+        repository=repository,
+        product_run_id="conformance-product",
+        session_id=run_request.session_id or "",
+        agent_name="coder",
+        task_id="conformance-product-task",
+        messages=run_request.messages,
+        source_workspace=source,
+        source_origin_id="conformance-origin",
+        source_destination_id="conformance-destination",
+        source_git_baseline=baseline,
+        runtime=CodingRuntimeAuthority(
+            toolchain_profile_id=profile.profile_id,
+            toolchain_profile_revision=profile.revision,
+            toolchain_profile_fingerprint=profile.fingerprint,
+            dependency_identity=profile.dependency_identity,
+            execution_profile_fingerprint=execution_profile,
+            tool_manifest_fingerprint=execution_profile,
+            tool_policy_fingerprint=execution_profile,
+            approval_policy_fingerprint=execution_profile,
+            redaction_profile_fingerprint=execution_profile,
+            **cast("dict[str, Any]", image_authority),
+        ),
+        settlement=CodingSettlementPolicy(required_checks=("check",), reviewer_required=False),
+    )
+    await register_coding_product_contract(app, request, repository)
+
+    async def git_control_unchanged(expected: CodingGitBaselineAuthority) -> None:
+        assert _git_control(root) == (
+            expected.head_revision,
+            expected.staged_entries_sha256,
+            expected.tracked_flags_sha256,
+        )
+
+    runner = CodingProductRunner(
+        app,
+        source_workspace=source,
+        repository=repository,
+        source_git_authority_validator=git_control_unchanged,
+    )
+    try:
+        publication = await runner.run(request, run_request)
+        dispatched = provider.requests
+        recovered = await runner.run(request, run_request)
+        assert provider.requests == dispatched
+        assert await app.drain_environment_cleanups() is True
+        git = publication.candidate.git
+        # Empty when the run retained no diff; the state assertion then says why.
+        diff = b"" if git is None else (await artifact_store.read_bytes(git.artifact.artifact_id))
+        return publication, recovered, diff if isinstance(diff, bytes) else diff.content
+    finally:
+        await app.aclose()
+
+
+def _assert_patch_ready(
+    published: tuple[CodingProductPublication, CodingProductPublication, bytes], source: Path
+) -> CodingProductPublication:
+    publication, recovered, diff = published
+    candidate = publication.candidate
+    assert candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY, (
+        candidate.model_dump_json(indent=2)
+    )
+    assert recovered == publication
+    assert [(check.check, check.settled_pass) for check in candidate.checks] == [("check", True)]
+    assert [command.settled for command in candidate.commands] == [True]
+    assert [(mutation.tool_name, mutation.settled) for mutation in candidate.mutations] == [
+        ("edit_file", True)
+    ]
+    assert candidate.git_status is not None and candidate.git_summary is not None
+    assert [
+        (entry.path, entry.index, entry.worktree) for entry in candidate.git_status.entries
+    ] == [("calc.py", " ", "M")]
+    assert _PRODUCT_DIFF.encode() in diff
+    assert candidate.publication.outcome == "copied"
+    assert candidate.publication.settled
+    assert candidate.external_delivery_performed is False
+    assert (source / "calc.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+    return publication
+
+
+def test_brokered_sandbox_runs_the_product_to_patch_ready(tmp_path: Path) -> None:
+    broker = FakeBroker(tmp_path / "cloud")
+    broker.catalog.add("release")
+    broker.guest_paths["/opt/tools"] = _tools(tmp_path)
+    broker.image_identities["release"] = {
+        "name": "release",
+        "content_digest": "sha256:" + "d" * 64,
+        "trusted_build_context_sha256": _CONTEXT,
+        "platform_architecture": "arm64",
+    }
+    source = _product_source(tmp_path)
+    backend = select_coding_backend(
+        toolchain_profile=_profile(),
+        options={
+            "cayu-cloud": BrokeredCodingBackendOptions(broker=broker.client(), image="release")
+        },
+        environ={
+            "CAYU_CLOUD_API_URL": API_URL,
+            "CAYU_CLOUD_APPLICATION_ID": APPLICATION,
+            "CAYU_CLOUD_SANDBOX_TOKEN": TOKEN,
+        },
+    )
+
+    published = asyncio.run(
+        _run_product(
+            backend,
+            source,
+            tmp_path / "artifacts",
+            image_authority={
+                "execution_kind": "trusted_repository_brokered_sandbox",
+                "sandbox_trusted_build_context_sha256": _CONTEXT,
+            },
+        )
+    )
+
+    candidate = _assert_patch_ready(published, Path(source.root)).candidate
+    assert candidate.runtime.execution_kind == "trusted_repository_brokered_sandbox"
+    assert candidate.runtime.image_fingerprint is None
+    assert candidate.publication.sync_back == "on_success"
+    assert "reported by the sandbox broker" in candidate.warnings[0]
+    assert broker.live() == []
+
+
+def test_docker_runs_the_product_to_patch_ready(tmp_path: Path) -> None:
+    with _live_docker_image(tmp_path) as (docker, image, architecture):
+        source = _product_source(tmp_path)
+        backend = select_coding_backend(
+            toolchain_profile=_profile(),
+            options={
+                DOCKER_CODING_BACKEND: DockerCodingBackendOptions(
+                    image_identity=image,
+                    platform_architecture=cast("Literal['amd64', 'arm64']", architecture),
+                    docker_path=docker,
+                )
+            },
+            environ={},
+        )
+
+        published = asyncio.run(
+            _run_product(
+                backend,
+                source,
+                tmp_path / "artifacts",
+                image_authority={"image_fingerprint": image.fingerprint},
+            )
+        )
+
+        candidate = _assert_patch_ready(published, Path(source.root)).candidate
+        assert candidate.runtime.execution_kind == "trusted_repository_docker"
+        assert candidate.runtime.sandbox_trusted_build_context_sha256 is None
+        assert candidate.publication.sync_back == "always"
+        assert candidate.warnings == (
+            "Docker execution is for application-classified trusted repositories; it is not "
+            "hostile-code isolation.",
         )

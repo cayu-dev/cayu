@@ -23,14 +23,19 @@ import json
 import logging
 import os
 import secrets
+import threading
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from uuid import uuid4
 
+from cayu._coding_product_authority import (
+    CodingProductSourceCopyAuthority,
+    source_copy_authority_from_metadata,
+)
 from cayu._validation import canonical_durable_json_bytes
 from cayu.egress.sandbox_coding import SandboxWorkspaceTransferLimits
 from cayu.environments import (
@@ -42,7 +47,15 @@ from cayu.environments import (
     EnvironmentFactoryResult,
     EnvironmentSpec,
 )
+from cayu.environments._coding_product_evidence import (
+    capture_final_git_evidence,
+    git_transformed_baseline_paths,
+    observe_admitted_copy_in,
+    require_no_publishable_ignored_paths,
+)
 from cayu.environments._ephemeral_git import (
+    EphemeralGitBaseline,
+    ephemeral_git_baseline,
     initialize_ephemeral_git_baseline,
     sync_bound_tree_size,
 )
@@ -69,6 +82,7 @@ from cayu.environments.bindings import (
     SyncTargetWorkspacePlan,
     SyncTargetWorkspaceProvisioner,
     WorkspaceSnapshot,
+    _should_sync_back,
 )
 from cayu.environments.coding_toolchains import (
     CodingToolchainError,
@@ -118,6 +132,7 @@ from cayu.sandbox_broker.runner import (
 )
 from cayu.workspaces import LocalWorkspace, RunnerWorkspace, Workspace
 from cayu.workspaces._workspace_origin import metadata_with_workspace_origin
+from cayu.workspaces.revisions import WorkspaceRevisionObservation
 from cayu.workspaces.sources import _source_name
 
 if TYPE_CHECKING:
@@ -231,6 +246,18 @@ clear("")
 print(json.dumps({"removed": removed, "kept": kept}))
 """
 _T = TypeVar("_T")
+_LABEL = "Brokered coding"
+
+
+@dataclass(frozen=True, slots=True)
+class _BrokeredProductBindAuthority:
+    """What one bind proved for a coding-product run, kept until its finalize."""
+
+    session_id: str
+    source: CodingProductSourceCopyAuthority
+    workspace_baseline: WorkspaceRevisionObservation
+    git: EphemeralGitBaseline
+    git_transformed_baseline_paths: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -419,6 +446,15 @@ class BrokeredSandboxCodingBinding(SyncBinding):
     command, protected and excluded directories included, except the files
     that ``copy_in_scope="changed"`` found it already holds as the source
     does; copy-in then sends only the rest.
+
+    ``source_copy_authority`` (which the factory takes from a coding-product
+    run's request) makes the binding prove what Docker's coding binding proves
+    for the product: at bind, that the tree copied into the sandbox is the
+    admitted source revision and that Git would hide none of it; at
+    finalization, that the ephemeral Git baseline is the one made at bind, and
+    the final Git status, summary and diff, which the runtime seals into the
+    finalization receipt. It needs ``git_baseline`` and refuses
+    ``workspace_setup_commands``, which would change the admitted baseline.
     """
 
     def __init__(
@@ -430,10 +466,21 @@ class BrokeredSandboxCodingBinding(SyncBinding):
         workspace_repository: str | None = None,
         release_sandbox: Callable[[BrokeredSandboxRunner], Awaitable[None]] | None = None,
         reset_sandbox_workspace: bool = False,
+        source_copy_authority: CodingProductSourceCopyAuthority | None = None,
         **options: Any,
     ) -> None:
         if type(git_baseline) is not bool:
             raise TypeError("git_baseline must be a bool.")
+        if source_copy_authority is not None and type(source_copy_authority) is not (
+            CodingProductSourceCopyAuthority
+        ):
+            raise TypeError(
+                "source_copy_authority must be CodingProductSourceCopyAuthority or None."
+            )
+        if source_copy_authority is not None and not git_baseline:
+            raise ValueError(
+                "Coding product source-copy authority requires the sandbox Git baseline."
+            )
         if type(reset_sandbox_workspace) is not bool:
             raise TypeError("reset_sandbox_workspace must be a bool.")
         if release_sandbox is not None and not callable(release_sandbox):
@@ -449,6 +496,14 @@ class BrokeredSandboxCodingBinding(SyncBinding):
         self._workspace_setup_commands = validated_setup_commands(
             workspace_setup_commands, field_name="workspace_setup_commands"
         )
+        if source_copy_authority is not None and self._workspace_setup_commands:
+            raise ValueError(
+                "Coding product source-copy authority can't be combined with "
+                "workspace_setup_commands, which would change its admitted baseline."
+            )
+        self._source_copy_authority = source_copy_authority
+        self._product_authority_lock = threading.Lock()
+        self._product_authorities: dict[str, _BrokeredProductBindAuthority] = {}
 
     async def bind(
         self,
@@ -485,6 +540,17 @@ class BrokeredSandboxCodingBinding(SyncBinding):
                 bound.runner, BrokeredSandboxRunner
             ):
                 raise RuntimeError("Brokered coding binding lost its sandbox target.")
+            authority = self._source_copy_authority
+            copied: WorkspaceRevisionObservation | None = None
+            if authority is not None:
+                if workspace is None or target.runner_cwd != bound.runner.resolve_cwd():
+                    raise RuntimeError(
+                        "Brokered coding product authority needs the sandbox's own workspace."
+                    )
+                # Before the baseline commit: what Git records must be the admitted tree.
+                copied = await observe_admitted_copy_in(
+                    target, authority, source_workspace_id=workspace.id, label=_LABEL
+                )
             if self._git_baseline:
                 tree_bytes, tree_files = sync_bound_tree_size(bound.metadata)
                 with environment_phase_step("git_baseline"):
@@ -504,10 +570,81 @@ class BrokeredSandboxCodingBinding(SyncBinding):
                     timeout_s=self._setup_command_timeout_s,
                     cwd=target.runner_cwd,
                 )
+            if authority is not None and copied is not None:
+                git_baseline = await ephemeral_git_baseline(bound.runner)
+                if self.sync_back != "never":
+                    # Fail before the first model call: copy-in already holds
+                    # every source path Git ignores.
+                    await require_no_publishable_ignored_paths(bound.runner, target, label=_LABEL)
+                transformed = await git_transformed_baseline_paths(
+                    bound.runner, copied, label=_LABEL
+                )
+                state_key = bound.state_key
+                if state_key is None:
+                    raise RuntimeError("Brokered coding binding lost its sync generation.")
+                with self._product_authority_lock:
+                    self._product_authorities[state_key] = _BrokeredProductBindAuthority(
+                        session_id=session_id,
+                        source=authority,
+                        workspace_baseline=copied,
+                        git=git_baseline,
+                        git_transformed_baseline_paths=transformed,
+                    )
         except BaseException:
             self.abandon(bound)
             raise
         return bound
+
+    def abandon(self, bound: BoundWorkspace) -> bool:
+        abandoned = super().abandon(bound)
+        if abandoned and bound.state_key is not None:
+            with self._product_authority_lock:
+                self._product_authorities.pop(bound.state_key, None)
+        return abandoned
+
+    async def _final_git_evidence(
+        self, bound: BoundWorkspace, runner: BrokeredSandboxRunner, outcome: str | None
+    ) -> dict[str, object] | None:
+        """The product's final Git evidence, when this bind carries its authority.
+
+        Taken only for an outcome that publishes: without a copy-back there is
+        no publication for the runtime to seal it to.
+        """
+
+        with self._product_authority_lock:
+            authority = self._product_authorities.get(bound.state_key or "")
+        if self._source_copy_authority is None or not _should_sync_back(self.sync_back, outcome):
+            return None
+        target = bound.workspace
+        if authority is None or not isinstance(target, RunnerWorkspace):
+            raise RuntimeError("Brokered coding finalization lost its admitted authority.")
+        evidence = await capture_final_git_evidence(
+            runner=runner,
+            workspace=target,
+            session_id=authority.session_id,
+            source=authority.source,
+            workspace_baseline=authority.workspace_baseline,
+            git=authority.git,
+            transformed_baseline_paths=authority.git_transformed_baseline_paths,
+            label=_LABEL,
+        )
+        # A path the session created that Git ignores would be published
+        # without appearing in that evidence.
+        await require_no_publishable_ignored_paths(runner, target, label=_LABEL)
+        return evidence
+
+    async def _copy_back_while_bound(
+        self, bound: BoundWorkspace, *, outcome: str = "completed"
+    ) -> WorkspaceSnapshot | None:
+        # A copy-back that keeps the sandbox publishes too, so a product run's
+        # ignored paths are refused here as they are at finalization.
+        if self._source_copy_authority is not None and _should_sync_back(self.sync_back, outcome):
+            if not isinstance(bound.runner, BrokeredSandboxRunner) or not isinstance(
+                bound.workspace, RunnerWorkspace
+            ):
+                raise RuntimeError("Brokered coding copy-back lost its sandbox workspace.")
+            await require_no_publishable_ignored_paths(bound.runner, bound.workspace, label=_LABEL)
+        return await super()._copy_back_while_bound(bound, outcome=outcome)
 
     async def _target_workspace(
         self, context: SyncBindingContext
@@ -551,12 +688,21 @@ class BrokeredSandboxCodingBinding(SyncBinding):
         if not isinstance(runner, BrokeredSandboxRunner):
             raise ValueError("Brokered coding cleanup requires its BrokeredSandboxRunner.")
         try:
+            final_git_evidence = await self._final_git_evidence(bound, runner, outcome)
             snapshot = await super().finalize(bound, outcome=outcome, metadata=metadata)
         except BaseException:
             if runner.lease_keeper is not None:
                 with contextlib.suppress(Exception):
                     await runner.lease_keeper.stop()
             raise
+        if bound.state_key is not None:
+            with self._product_authority_lock:
+                self._product_authorities.pop(bound.state_key, None)
+        if snapshot is not None and final_git_evidence is not None:
+            snapshot = replace(
+                snapshot,
+                metadata={**snapshot.metadata, "final_git_evidence": final_git_evidence},
+            )
         try:
             with environment_phase_step("sandbox_release"):
                 if self._release_sandbox is None:
@@ -1130,6 +1276,8 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         # A RECONNECT without metadata is a follow-up turn: it gets a fresh
         # sandbox, which binding fills from the source. Completion recovery
         # against that sandbox is refused by the binding.
+        # A coding-product run this factory can't prove fails before any allocation.
+        source_copy_authority = self._source_copy_authority(request)
         profile = self.toolchain_profile
         if profile is not None:
             # Like Docker: a stale source fails before any sandbox is allocated.
@@ -1186,7 +1334,10 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
                 workspace=self._protected_source,
                 runner=runner,
                 binding=self._binding(
-                    sandbox, reset_workspace=reused is not None, reuse_key=reuse_key
+                    sandbox,
+                    reset_workspace=reused is not None,
+                    reuse_key=reuse_key,
+                    source_copy_authority=source_copy_authority,
                 ),
                 knowledge_store=self._knowledge_store,
                 knowledge_access_scope=self._knowledge_access_scope,
@@ -1584,12 +1735,37 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         staged = require_staged_copies(sandbox)
         return min(staged.max_bytes - STAGED_FILE_OVERHEAD_BYTES, limits.max_total_bytes)
 
+    def _source_copy_authority(
+        self, request: EnvironmentFactoryRequest
+    ) -> CodingProductSourceCopyAuthority | None:
+        """The coding-product authority a run's request carries, checked against this factory."""
+
+        authority = source_copy_authority_from_metadata(request.metadata)
+        if authority is None:
+            return None
+        if authority.source_workspace_id != self.source_workspace.id:
+            raise RuntimeError(
+                "Brokered coding source-copy authority names another source workspace."
+            )
+        if not self.git_baseline:
+            raise RuntimeError(
+                "A coding-product run needs the sandbox Git baseline; this factory has "
+                "git_baseline=False."
+            )
+        if self.workspace_setup_commands:
+            raise RuntimeError(
+                "A coding-product run can't be combined with workspace_setup_commands, "
+                "which would change its admitted baseline."
+            )
+        return authority
+
     def _binding(
         self,
         sandbox: SandboxRecord,
         *,
         reset_workspace: bool = False,
         reuse_key: tuple[str, str, str] | None = None,
+        source_copy_authority: CodingProductSourceCopyAuthority | None = None,
     ) -> BrokeredSandboxCodingBinding:
         limits = self.transfer_limits
         excluded = self._excluded
@@ -1628,6 +1804,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             # A reused sandbox already holds an earlier copy; send only what differs.
             copy_in_scope="changed" if reset_workspace else "all",
             reset_sandbox_workspace=reset_workspace,
+            source_copy_authority=source_copy_authority,
         )
 
 

@@ -73,7 +73,7 @@
     "configuration/coding_storage.py": "5758f1dd7e9227060dcf103c4988fb69c8a09f5a68cb466ff38fc6e0dc77d41b",
     "environments/command_probe.py": "beadabc653965f4fa0d11209fce3a7e0497bd2ba68738e77e0925cd8ba611b66",
     "environments/coding.py": "b4af0e761df51485a74ecbd8754dfcffd4d23e60abded713b88f1697a27fa5f2",
-    "operations/coding.py": "95c02fdace9012d69997ae59dd61c5262c9e5d44f4a058b0cbeb28ac1ce13a05",
+    "operations/coding.py": "b89ab3217425b2368a33883071328c57de74622400aca04a1ed81b71a31ba89a",
     "operations/delegation.py": "9df082088a9ec86ec0b66e0331d8fe89c923a1b7891a0736be034f2d1b92cd83",
     "knowledge/coding.py": "62acf221ccc17fb0d9c08207d8a3e3c8b666aebb0e37aa68c661f4888185aefe",
     "policies/coding.py": "8ccaef3ff14d7e571d75467383b62894bc1a9b5cf3b1ce2b50d4107ea18eef09",
