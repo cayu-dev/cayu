@@ -2,7 +2,8 @@
 
 Every setting the application declares (`CayuApp.managed_settings()`: Cayu's own run
 limits and retries, budget limits, and the Agent's `app.*` settings) with its value, where
-the value comes from (set in Cayu Cloud, or the release's default), when a change applies,
+the value comes from (set in Cayu Cloud, the setting's environment variable, or the
+release's default), when a change applies,
 and the `cayu cloud settings` commands that change it. A change is made in Cayu Cloud,
 which checks the person's role and keeps who changed what; the web app shows the settings
 and can't change them itself yet.
@@ -30,6 +31,7 @@ from integrations.http.generated.whoami import PersonDependency
 
 Value = bool | int | float | str | None
 Kind = Literal["bool", "int", "number", "choice", "text"]
+Source = Literal["managed", "environment", "default"]
 
 # Where a setting is listed, by the start of its key; the first match wins.
 GROUPS = (
@@ -88,9 +90,11 @@ class LiveSettingRow(BaseModel):
     maximum: int | float | None
     blankOk: bool  # noqa: N815 (the web app's field name)
     # None when the setting has no value (an unset limit).
+    # A list or map is its text, as Cayu Cloud keeps it: a,b or KEY=VALUE,KEY=VALUE.
     value: Value
-    # managed (set in Cayu Cloud) or default (the release's value).
-    source: Literal["managed", "default"]
+    # managed (set in Cayu Cloud), environment (from env_var) or default (the
+    # release's value).
+    source: Source
     environment: str | None
     default: Value
     note: str
@@ -183,22 +187,26 @@ def _live(
             if setting.applies == "restart"
             else controller.snapshot
         )
-    value = app.managed_setting_value(setting.key)
-    error = None
-    source: Literal["managed", "default"] = "default"
-    if snapshot is not None:
+    reading = app.read_managed_setting(setting.key)
+    source: Source = "managed" if reading.source == "cloud" else reading.source
+    # A list reads as a tuple and a map as a dict; `validate_value` gives their
+    # text, the form `default` already has. An unset one reads as empty: its
+    # default says it is unset.
+    value = (
+        setting.default
+        if source == "default"
+        else setting.validate_value(reading.value)
+    )
+    errors = []
+    if snapshot is not None and snapshot.values.get(setting.key) is None:
         # A refused value can be missing from `values`: Cloud reports it only as a conflict.
-        reason = next(
-            (item.reason for item in snapshot.conflicts if item.key == setting.key),
-            None,
-        )
-        if reason is not None:
-            error = f"The value set in Cayu Cloud is refused: {reason}."
-        elif setting.key in snapshot.values:
-            if snapshot.values[setting.key] == value:
-                source = "managed"
-            else:
-                error = "The value set in Cayu Cloud is refused."
+        errors += [
+            f"The value set in Cayu Cloud is refused: {item.reason}."
+            for item in snapshot.conflicts
+            if item.key == setting.key
+        ]
+    if reading.refused is not None:
+        errors.append(f"Refused: {reading.refused}.")
     quoted = shlex.quote(application)
     shown = (
         "VALUE"
@@ -208,7 +216,7 @@ def _live(
     return LiveSettingRow(
         name=setting.key,
         key=setting.key,
-        env_var=None,
+        env_var=setting.env,
         group=next(
             (label for prefix, label in GROUPS if setting.key.startswith(prefix)),
             "Other",
@@ -226,7 +234,7 @@ def _live(
         environment=None,
         default=setting.default,
         note=_note(setting, source, cloud),
-        error=error,
+        error=" ".join(errors) or None,
         change=f"cayu cloud settings set --application {quoted} "
         + shlex.quote(f"{setting.key}={shown}"),
         reset=f"cayu cloud settings unset --application {quoted} {shlex.quote(setting.key)}",
@@ -234,6 +242,12 @@ def _live(
 
 
 def _note(setting: ManagedSetting, source: str, cloud: CloudState) -> str:
+    if source == "environment":
+        # The same whether or not Cloud answers; the view's `cloud` says that.
+        return (
+            f"From {setting.env} in the Agent's environment; a value set in "
+            f"Cayu Cloud as {setting.key} takes its place."
+        )
     if cloud.state == "unreported":
         why = (
             " (Cloud has no schema for this release yet)"

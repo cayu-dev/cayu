@@ -20,6 +20,9 @@ from cayu.managed_settings import (
     ManagedSettingsChannel,
     ManagedSettingsConflict,
     ManagedSettingsSnapshot,
+    ManagedSettingsUnavailable,
+    list_setting,
+    map_setting,
 )
 from cayu.server import ServerConfig, create_server
 from cayu.server.auth import AuthContext
@@ -201,10 +204,94 @@ def test_settings_say_which_values_come_from_cayu_cloud_and_which_it_refused() -
     assert rows["config.run.max_steps"]["source"] == "managed"
     attempts = rows["config.run.retry_policy.max_attempts"]
     assert attempts["value"] == 5 and attempts["source"] == "default"
-    assert attempts["error"] == "The value set in Cayu Cloud is refused: too many."
+    assert attempts["error"].startswith("Refused: Cayu Cloud's value: ")
     tool_calls = rows["config.run.limits.max_tool_calls"]
     assert tool_calls["source"] == "default"
     assert tool_calls["error"] == "The value set in Cayu Cloud is refused: out of range."
+
+
+def test_settings_show_lists_and_maps_as_text_and_name_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TEST_REPOSITORIES", "example/a, example/b")
+    monkeypatch.setenv("TEST_MODES", "example/a")
+    app = _app(
+        managed_settings=ManagedSettings(_Cloud({"app.owners": "example/a=ann"}))
+    )
+    app.declare_settings(
+        [
+            list_setting("repositories", label="Repositories", env="TEST_REPOSITORIES"),
+            list_setting("unset", label="Unset"),
+            map_setting(
+                "holds", label="Holds", default={"example/a": "x", "example/b": "y"}
+            ),
+            map_setting(
+                "modes", label="Modes", default={"example/a": "auto"}, env="TEST_MODES"
+            ),
+            map_setting("owners", label="Owners"),
+        ]
+    )
+    with _client(app) as client:
+        response = client.get("/app/settings", headers={"x-person": "bob"})
+    assert response.status_code == 200
+    rows = {row["key"]: row for row in response.json()["settings"]}
+    holds = rows["app.holds"]
+    assert holds["value"] == holds["default"] == "example/a=x,example/b=y"
+    assert (
+        holds["source"] == "default"
+        and holds["env_var"] is None
+        and holds["error"] is None
+    )
+    assert (
+        holds["kind"] == "text"
+        and 'app.holds="example/a=x,example/b=y"' in holds["change"]
+    )
+    assert rows["app.unset"]["value"] is None
+    owners = rows["app.owners"]
+    assert owners["value"] == "example/a=ann" and owners["source"] == "managed"
+    assert owners["error"] is None
+    repositories = rows["app.repositories"]
+    assert repositories["value"] == "example/a,example/b"
+    assert repositories["source"] == "environment"
+    assert (
+        repositories["env_var"] == "TEST_REPOSITORIES" and repositories["error"] is None
+    )
+    assert repositories["note"].startswith(
+        "From TEST_REPOSITORIES in the Agent's environment"
+    )
+    # The variable's text isn't KEY=VALUE: the default applies, and the row says why.
+    modes = rows["app.modes"]
+    assert modes["value"] == "example/a=auto" and modes["source"] == "default"
+    assert modes["error"] == "Refused: TEST_MODES: 'example/a' isn't KEY=VALUE."
+
+
+class _SilentCloud(_Cloud):
+    """Cayu Cloud when it has never answered."""
+
+    def read_at_build(self) -> ManagedSettingsSnapshot:
+        raise ManagedSettingsUnavailable("no answer")
+
+
+@pytest.mark.parametrize("state", ["stale", "unreported"])
+def test_a_value_from_the_environment_says_so_when_cayu_cloud_is_silent(
+    state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TEST_REPOSITORIES", "example/a")
+    cloud = _Cloud({}) if state == "stale" else _SilentCloud({})
+    later = datetime.now(UTC) + timedelta(days=1)
+    app = _app(managed_settings=ManagedSettings(cloud, clock=lambda: later))
+    app.declare_settings(
+        [list_setting("repositories", label="Repositories", env="TEST_REPOSITORIES")]
+    )
+    with _client(app) as client:
+        view = client.get("/app/settings", headers={"x-person": "bob"}).json()
+    assert view["cloud"]["state"] == state
+    row = next(row for row in view["settings"] if row["key"] == "app.repositories")
+    assert row["value"] == "example/a" and row["source"] == "environment"
+    assert row["note"] == (
+        "From TEST_REPOSITORIES in the Agent's environment; "
+        "a value set in Cayu Cloud as app.repositories takes its place."
+    )
 
 
 def test_the_overview_has_the_agents_metrics_and_cayus_inbox_counts() -> None:
