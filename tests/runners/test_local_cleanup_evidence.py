@@ -85,6 +85,7 @@ def test_child_reaped_does_not_prove_owned_group_gone(monkeypatch, group_gone):
 
     monkeypatch.setattr(subprocess_module, "_kill_process", kill)
     monkeypatch.setattr(subprocess_module.os, "killpg", probe_group)
+    monkeypatch.setattr(subprocess_module, "_DRAIN_AFTER_KILL_S", 0.1)
 
     async def run():
         async def waited():

@@ -13,6 +13,7 @@ from typing import BinaryIO, TypeVar
 from cayu._validation import require_durable_clean_nonblank, require_durable_text
 from cayu.runners._cleanup import _cleanup_artifact
 from cayu.runners._diagnostics import SubprocessLaunchRefused, tag_runner_failure_phase
+from cayu.runners._process_groups import _group_can_execute, _group_exists
 from cayu.runners._redacted_output import RedactedOutputCapture
 from cayu.runners.base import ExecResult, attach_cancellation_artifacts
 from cayu.vaults import SecretRedactor
@@ -774,6 +775,7 @@ async def _kill_process_and_wait(
     wait_task: asyncio.Task[int],
 ) -> bool:
     tree_killed = await _kill_process(process, process_group=process_group)
+    started = asyncio.get_running_loop().time()
     # Bounded (see _await_process_exit): a pending process.wait() can wait for
     # captured pipe EOF, so a pipe-holding descendant must not hang this.
     await _await_process_exit(wait_task)
@@ -784,13 +786,44 @@ async def _kill_process_and_wait(
         return False
     # Killing the leader alone is insufficient. Require the owned POSIX group
     # to be gone and the wait to have completed. I/O EOF is checked separately.
+    return await _await_group_stopped(process.pid, started=started)
+
+
+async def _await_group_stopped(group: int, *, started: float) -> bool:
+    """Wait for a killed group to stop, in what is left of the cleanup's time.
+
+    SIGKILL returns before its targets are gone. A descendant closes its pipes
+    first, then finishes exiting, then stays a zombie until its new parent
+    reaps it, and the group answers signal 0 all that time. So the leader's
+    exit and pipe EOF can both come before the group is empty.
+
+    ``started`` is when the kill returned. The wait for the leader and this
+    one share ``_DRAIN_AFTER_KILL_S`` from there.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = started + _DRAIN_AFTER_KILL_S
+    paused = False
     try:
-        os.killpg(process.pid, 0)
-    except ProcessLookupError:
-        return True
+        while _group_exists(group):
+            remaining = deadline - loop.time()
+            # A zombie nobody reaps must not use up the time, but finding it
+            # walks the whole process table. Do that only after one pause or
+            # when the time is over, off the event loop.
+            if (paused or remaining <= 0) and not await asyncio.to_thread(
+                _group_can_execute, group
+            ):
+                return True
+            if remaining <= 0:
+                return False
+            # Pause as long as the wait so far. The first pause is then the
+            # time the leader took to exit on this machine, and a group that
+            # stays costs a few checks, not a steady poll.
+            now = loop.time()
+            await asyncio.sleep(max(0.0, min(now - started, deadline - now)))
+            paused = True
     except OSError:
         return False
-    return False
+    return True
 
 
 def _local_cleanup_artifact(complete: bool) -> dict:

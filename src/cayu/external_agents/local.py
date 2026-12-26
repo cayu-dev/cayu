@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from cayu.external_agents._cleanup import close_external_guest
 from cayu.external_agents.base import ExternalAgentLaunch
 from cayu.external_agents.environment import _guest_secret_values, _validated_environment
+from cayu.runners._process_groups import _group_alive
 from cayu.runners.local import _safe_host_env
 
 # A live supervisor anchors each group until cleanup. Only that supervisor
@@ -92,44 +93,6 @@ _, status = os.waitpid(child, 0)
 code = os.waitstatus_to_exitcode(status)
 os._exit(code if code >= 0 else 128 - code)
 """
-
-
-def _group_alive(group: int) -> bool:
-    # PID 1 and subreapers adopt orphaned CLI descendants. Reap only children
-    # in this launch's recorded group; zombies cannot be stopped with signals.
-    while True:
-        try:
-            pid, _status = os.waitpid(-group, os.WNOHANG)
-        except ChildProcessError:
-            break
-        if pid == 0:
-            break
-    try:
-        os.killpg(group, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    if sys.platform == "linux":
-        # A container's PID 1 may never reap orphaned zombies. They cannot
-        # execute, hold files or receive signals, so do not report them as a
-        # running guest. Any unavailable observation remains unconfirmed.
-        try:
-            for entry in Path("/proc").iterdir():
-                if not entry.name.isdecimal():
-                    continue
-                try:
-                    fields = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
-                except FileNotFoundError:
-                    continue
-                # A leader may exit while its other threads still execute.
-                # Only a single-thread zombie proves this process is stopped.
-                if int(fields[2]) == group and (fields[0] not in {"Z", "X"} or int(fields[17]) > 1):
-                    return True
-            return False
-        except (OSError, ValueError, IndexError):
-            return True
-    return True
 
 
 async def _request_group_stop(writer: asyncio.StreamWriter) -> bool:

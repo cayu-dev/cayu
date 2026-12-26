@@ -16984,6 +16984,16 @@ the default mode, local commands run as the host user and may read absolute
 paths permitted by the operating system, so Cayu reports only environment
 minimization—not provider-credential or filesystem isolation—for `LocalRunner`.
 
+On POSIX, a cancelled or timed-out `LocalRunner` command reports its cleanup as
+`completed` once nothing in the command's process group can run any more. The
+check waits for killed processes to finish exiting, within the cleanup's
+`timeout_s`. A zombie that no parent reaps, common in a container whose main
+process reaps nothing, counts as stopped: it cannot run code or hold a file.
+Recognizing one needs Linux's `/proc`; elsewhere the cleanup is `failed` when a
+zombie outlasts that time. A process that is still alive in the group, or that
+left it and holds the command's output open, makes the cleanup `failed`. A
+process that left the group and closed those outputs is not noticed.
+
 `LaunchedRunner(runner, launcher)` sends every command of any runner through a
 caller-chosen launcher: an argv prefix, or a function from `ExecCommand` to
 `ExecCommand`. `exec`, `exec_redacted`, `exec_stream`, interactive processes,
