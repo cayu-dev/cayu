@@ -70,6 +70,9 @@ doesn't take a managed schedule, because a managed schedule needs an explicit
 `task_id` and the helper chooses the IDs itself. To retry a managed scheduled task
 that failed, create the retry yourself with a new task ID and its own schedule.
 
+To queue a task on each tick of a schedule of your own unless the last one is still queued
+or running, use [`create_task_unless_active`](triggering-runs.md#queue-a-task-unless-one-is-active).
+
 An expired lease alone is not proof that an old worker or its external mutation
 has stopped. Follow [worker-loss recovery](triggering-runs.md#when-a-worker-dies-mid-task)
 before allowing replacement work.

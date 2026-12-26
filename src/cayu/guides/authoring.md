@@ -860,6 +860,11 @@ hand-built resume checks, outbox, attempt counters or flags. Use the part:
 - Admit an event once with a retry budget: `create_task_once(task_store,
   TaskCreate(..., retry_key=KEY), attempts=N)`, not a lookup before
   `create_task` (`cayu guide lost-worker#restart-the-task-after-the-worker-is-lost`).
+- Queue work unless it is already queued or running, such as a "check now" button or
+  a schedule tick: `create_task_unless_active(task_store, TaskCreate(...), key=KEY)`,
+  not a list of active tasks before `create_task`. It queues again once that task
+  ended; `create_task_once` never does after a success
+  ([which one to use](../../../docs/triggering-runs.md#queue-a-task-unless-one-is-active)).
 - Operator cancel: `current_task_cancellation()`, not an application flag
   polled between units (`cayu guide long-running#time-limit-for-worker-runs`).
 - A time limit for a run: `RunRequest(execution_deadline=ExecutionDeadline.after(s))`

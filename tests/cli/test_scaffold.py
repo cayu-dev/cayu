@@ -3470,6 +3470,8 @@ def test_agents_md_maps_user_requests_to_cayu_features(tmp_path: Path, capsys) -
         ("cayu.connectors.github", "Marker"),
         ("cayu.connectors.github", "GitHubClient"),
         ("cayu.tasks", "task_steps"),
+        ("cayu.tasks", "create_task_unless_active"),
+        ("cayu.tasks", "create_task_once"),
         ("cayu.tasks", "TaskSeries"),
         ("cayu.tasks", "series_task_handler"),
         ("cayu.tasks", "TaskQuery"),

@@ -288,6 +288,73 @@ if queued.created:
     ...
 ```
 
+### Queue a task unless one is active
+
+`create_task_once` is for one event: once its task completed, the key returns that task
+for good. For work that is asked for again and again, such as a "check now" button or a
+schedule tick, use `create_task_unless_active`. It returns the key's queued or running
+task, or queues one when there is none:
+
+```python
+from cayu.tasks import TaskCreate, create_task_unless_active
+
+check = await create_task_unless_active(
+    task_store, TaskCreate(type="cost-check"), key="cost-check-now"
+)
+return {"task_id": check.task.id, "started": check.created}
+```
+
+| You want | Use |
+| --- | --- |
+| One task per event, day or delivery, never a second one after it completed | `create_task_once` with a `retry_key` that names the event |
+| At most one unfinished task, and a new one after it ended | `create_task_unless_active` with a `key` that names the work |
+| Every request queued, but run one at a time | `create_task` with a `concurrency_key` |
+
+The store decides in the transaction that inserts the task, so callers that race, also
+from several processes, get one task. When a task is already active, the call is one read.
+`task_store.load_active_task(key)` is that read alone, for a page that shows whether a
+check is running.
+
+| The key's task | The key |
+| --- | --- |
+| `pending`, also when it waits for its `available_at` or a restart put it back | held |
+| `claimed` or `running`, whatever its lease says, also when it was asked to cancel and hasn't stopped | held |
+| `claimed` or `running` with a lost worker | held until the task is restarted or settled |
+| `paused`, `blocked`, `needs_attention` | held until it is resumed and ends, or is cancelled |
+| `waiting_dependencies`, `waiting_group` | held |
+| `failed`, and its `retry_policy` queued the next attempt | held by that attempt |
+| `completed`, `failed`, `cancelled`, `dependency_skipped` | free |
+| deleted, which only a finished task can be | free |
+
+- A finished task never becomes active again. Running it again means a new task: one queued
+  with this call takes the key, and one queued without the key, such as a replay, runs
+  beside the key's task.
+- A lost worker's task holds its key because its handler may still be running. A worker with
+  recovery turned on, or your own call to `reconcile_abandoned_tasks`, restarts or settles it
+  ([when a worker dies](#when-a-worker-dies-mid-task)). While no worker runs at all, nothing
+  does, and the key stays held.
+- `check.task.status` says what the work waits for: `pending` for a worker or its time,
+  `paused`, `blocked` or `needs_attention` for a person, with the reason in `status_reason`.
+  Show it beside a "check now" button.
+- `created` is about this call. A caller that lost the answer and asks again gets its own task
+  with `created=False`, or a second task when the first one has already ended.
+- The active task comes back as it is, also when it has another type or input than the
+  request, whose input is not used. Compare `check.task.input` when that matters, or put
+  what makes the work different in the key, such as `f"scan-{repository}"`.
+- The key shares nothing with `retry_key`. The same string in both names two keys, and
+  neither call sees the other's task. The request can't set `retry_key`, `event_id`,
+  `schedule_policy`, `session_id` or `work_contract`. An `event_id` inside `input` is
+  only input here.
+- Leave `task_id` unset, or give a new one each time. A `task_id` that was used raises
+  `ValueError` once the key is free.
+- The key is store-wide, like a retry key, and at most 256 UTF-8 bytes. The store keeps
+  one small row per key, so name the work, not each request for it.
+- A schedule that calls your code, such as a cron job or a Cloud schedule, can use this call on
+  each tick. A [recurring series](task-scheduling.md#recurring-series) doesn't take the key:
+  its next occurrence is always queued ahead, so it would hold the key all the time. A call
+  with a key therefore doesn't see a scheduled run either. Give the series' task and the
+  "now" task one `concurrency_key` to keep them from running together.
+
 To build a key or a digest from JSON, such as a hash of a task's input, encode it
 with `canonical_durable_json_bytes(value, "input")` from `cayu.storage` rather
 than `json.dumps`. A PostgreSQL store may give a number back in another

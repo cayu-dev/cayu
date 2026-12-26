@@ -1,4 +1,4 @@
-"""Queue a task once per key: one call, no exceptions to catch for a key already used."""
+"""Queue a task once per key, or unless the key's task is active: one call, nothing to catch."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from cayu.tasks._active_keys import TaskKeyActive, validate_active_key
 from cayu.tasks.creation import TaskCreate
 from cayu.tasks.records import Task
 from cayu.tasks.retry_budgets import (
@@ -112,6 +113,61 @@ async def create_task_once(
     return TaskOnce(task=task, created=True, key=await task_store.load_task_retry_key(key))
 
 
+@dataclass(frozen=True)
+class TaskUnlessActive:
+    """What ``create_task_unless_active`` did.
+
+    ``task`` is the task this call created (``created``), or the one already queued or
+    running for the key, which may have another type or input than the request.
+    """
+
+    task: Task
+    created: bool
+
+
+async def create_task_unless_active(
+    task_store: TaskStore, request: TaskCreate, *, key: str
+) -> TaskUnlessActive:
+    """Queue ``request`` unless a task queued for ``key`` hasn't finished; return the task.
+
+    For work asked for again and again, such as a "check now" button or a schedule tick.
+    ``create_task_once`` is for one event: its key keeps the completed task. Here the key
+    is free again once its task completed, failed or was cancelled, and the next call
+    queues a new one. The store decides in one transaction, so of several callers that
+    race, also from several processes, one creates.
+
+    Every other status holds the key: a task that waits for its ``available_at``, is
+    paused or blocked, or is being cancelled is still the key's task. So is one whose
+    worker was lost, until it is restarted or settled. With a ``retry_policy`` the key
+    passes from a failed attempt to the next in the transaction that queues it. The
+    active task is returned as it is, whatever its type and input; nothing of the
+    request is added to it.
+
+    ``key`` is at most 256 UTF-8 bytes and store-wide, so callers bound to one
+    resource can't use it. It shares nothing with ``retry_key``: the same string in both
+    names two keys. The request can't set ``retry_key``, ``event_id``, ``schedule_policy``,
+    ``session_id`` or ``work_contract``, and an ``input["event_id"]`` is only input. Leave
+    ``task_id`` unset, or give a new one each time: one that was used raises ``ValueError``
+    when the key is free. ``TaskStore.load_active_task(key)`` reads the key's task.
+    """
+
+    key = validate_active_key(key)
+    for name in ("retry_key", "event_id", "schedule_policy", "session_id", "work_contract"):
+        if getattr(request, name) is not None:
+            raise ValueError(f"create_task_unless_active can't queue a task with {name} set.")
+    # The common answer, a task that is still active, costs this one read and no lock.
+    active = await task_store.load_active_task(key)
+    if active is not None:
+        return TaskUnlessActive(task=active, created=False)
+    keyed = request.model_copy()
+    keyed._active_key = key
+    try:
+        task = await task_store.create_task(keyed)
+    except TaskKeyActive as exc:
+        return TaskUnlessActive(task=exc.task, created=False)
+    return TaskUnlessActive(task=task, created=True)
+
+
 def _admits_another(state: TaskRetryKeyState, holder: Task | None) -> bool:
     if state.status is not TaskRetryKeyStatus.ACTIVE or holder is None:
         return False
@@ -141,4 +197,4 @@ def _attempt_task_id(key: str, attempt: int) -> str:
     return base if attempt == 1 else f"{base}-{attempt}"
 
 
-__all__ = ["TaskOnce", "create_task_once"]
+__all__ = ["TaskOnce", "TaskUnlessActive", "create_task_once", "create_task_unless_active"]

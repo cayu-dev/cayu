@@ -106,6 +106,13 @@ from cayu.storage._sqlite_connection import _run_off_thread_with_connection_owne
 from cayu.storage._task_first_start_schema import TASK_FIRST_START_REVISION
 from cayu.storage.targets import require_sqlite_store_allowed
 from cayu.tasks import _verified_work_policy as verified_work_support
+from cayu.tasks._active_keys import (
+    TaskKeyActive,
+    active_key_pointer,
+    active_key_row,
+    key_holder,
+    unscoped_active_key,
+)
 from cayu.tasks._cancellation import (
     _accepts_cancellation_request,
     _deferrable_root,
@@ -471,6 +478,27 @@ def _append_label_clauses(query: TaskQuery, clauses: list[str], params: list[obj
             "WHERE task_label.key = ? AND task_label.value = ?)"
         )
         params.extend([key, value])
+
+
+def _load_active_task(connection: sqlite3.Connection, key: str) -> Task | None:
+    row = connection.execute(
+        "SELECT event.retry_key AS event_key, event.state_json AS event_state_json, task.* "
+        "FROM cayu_task_retry_keys AS held LEFT JOIN cayu_task_retry_keys AS event "
+        "ON event.retry_key = json_extract(held.state_json, '$.event_key') "
+        "LEFT JOIN cayu_tasks AS task "
+        "ON task.id = json_extract(event.state_json, '$.latest_task_id') "
+        "WHERE held.retry_key = ?",
+        (active_key_row(key),),
+    ).fetchone()
+    if row is None:
+        return None
+    return key_holder(
+        key,
+        None
+        if row["event_key"] is None
+        else stored_task_retry_key_state(row["event_state_json"], row["event_key"]),
+        None if row["id"] is None else sqlite_records.task_from_row(row),
+    )
 
 
 @model_store_surface("tasks")
@@ -3790,6 +3818,10 @@ class SQLiteTaskStore(TaskStore):
         refused: TaskRetryKeyState | None = None
         async with self._lock:
             with self._verified_transaction_unlocked():
+                if request._active_key is not None:
+                    active = _load_active_task(self._connection, request._active_key)
+                    if active is not None:
+                        raise TaskKeyActive(active)
                 task_id = request.task_id or str(uuid4())
                 retained = self._connection.execute(
                     "SELECT request_sha256 FROM cayu_task_creation_operations WHERE task_id = ?",
@@ -3844,6 +3876,13 @@ class SQLiteTaskStore(TaskStore):
                 if refused is None:
                     self._insert_task_unlocked(task)
                     self._record_task_transition_unlocked(None, task)
+                    if request._active_key is not None:
+                        self._connection.execute(
+                            "INSERT INTO cayu_task_retry_keys (retry_key, state_json) "
+                            "VALUES (?, ?) ON CONFLICT (retry_key) "
+                            "DO UPDATE SET state_json = excluded.state_json",
+                            (active_key_row(request._active_key), active_key_pointer(task)),
+                        )
                     if operation is not None:
                         self._connection.execute(
                             "INSERT INTO cayu_task_creation_operations (task_id, request_sha256) "
@@ -3970,6 +4009,10 @@ class SQLiteTaskStore(TaskStore):
         retry_key = await unscoped_task_retry_key(retry_key)
         async with self._lock:
             return self._load_task_retry_key_unlocked(retry_key)
+
+    async def load_active_task(self, key: str) -> Task | None:
+        key = await unscoped_active_key(key)
+        return await self._task_readers.run(lambda connection: _load_active_task(connection, key))
 
     def _record_task_transition_unlocked(
         self,

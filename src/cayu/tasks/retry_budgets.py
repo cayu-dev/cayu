@@ -352,6 +352,9 @@ def stored_task_retry_key_state(document: str, retry_key: str) -> TaskRetryKeySt
 
 
 def task_event_applies(request: Any) -> bool:
+    if request._active_key is not None:
+        # The key finds its task's retries through the event, a child task's included.
+        return True
     return request.retry_key is not None or all(
         value is None
         for value in (
@@ -370,7 +373,8 @@ def task_event_key(request: Any, *, task_id: str, invocation: Any) -> str | None
     if not task_event_applies(request):
         return None
     event_id = request.event_id
-    if event_id is None:
+    # A key that admits a task after each finished one makes every task its own event.
+    if event_id is None and request._active_key is None:
         supplied = request.input.get("event_id")
         event_id = supplied if isinstance(supplied, str) and supplied.strip() else None
     identity = {

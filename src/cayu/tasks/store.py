@@ -1524,6 +1524,17 @@ class TaskStore(ABC):
 
         raise NotImplementedError("This TaskStore does not support task retry keys.")
 
+    async def load_active_task(self, key: str) -> Task | None:
+        """The queued or running task ``create_task_unless_active`` made for ``key``, or ``None``.
+
+        One read; it says nothing about a task created without the key. A store that
+        implements it must also, in the transaction that inserts a task whose request
+        carries the key, raise ``TaskKeyActive`` when another task holds it, and point the
+        key at the new task otherwise.
+        """
+
+        raise NotImplementedError("This TaskStore does not support keys for active tasks.")
+
     async def save_task_series(
         self, series: TaskSeries, *, requeue: bool = False
     ) -> TaskSeriesState:

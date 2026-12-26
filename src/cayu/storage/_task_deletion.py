@@ -9,6 +9,7 @@ from cayu.storage._session_closure_sql import (
     TASK_CLOSURE_DEPENDENCIES,
     task_closure_deletion_steps,
 )
+from cayu.tasks._active_keys import ACTIVE_KEY_ROWS
 from cayu.tasks.deletion import (
     attempt_chain,
     child_refusal,
@@ -191,6 +192,12 @@ def delete_task_sqlite(
         store._connection.execute(
             "DELETE FROM cayu_task_retry_keys WHERE retry_key = ?", (retry_key,)
         )
+        # The task ended, so a key of create_task_unless_active that points at it is free.
+        store._connection.execute(
+            "DELETE FROM cayu_task_retry_keys WHERE retry_key >= ? AND retry_key < ? "
+            "AND json_extract(state_json, '$.event_key') = ?",
+            (*ACTIVE_KEY_ROWS, retry_key),
+        )
     elif retry_key is not None:
         closed = closed_retry_key(store._load_task_retry_key_unlocked(retry_key), now=now)
         if closed is not None:
@@ -286,6 +293,12 @@ async def delete_task_postgres(
         )
     if retry_key is not None and allow_repeat:
         await cur.execute("DELETE FROM cayu_task_retry_keys WHERE retry_key = %s", (retry_key,))
+        # The task ended, so a key of create_task_unless_active that points at it is free.
+        await cur.execute(
+            "DELETE FROM cayu_task_retry_keys WHERE retry_key >= %s AND retry_key < %s "
+            "AND state_json::jsonb->>'event_key' = %s",
+            (*ACTIVE_KEY_ROWS, retry_key),
+        )
     elif retry_key is not None:
         closed = closed_retry_key(await store._load_task_retry_key_row(cur, retry_key), now=now)
         if closed is not None:

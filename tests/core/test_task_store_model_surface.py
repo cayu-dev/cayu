@@ -20,6 +20,7 @@ from cayu.sessions._access_rules import SessionAccessScope
 from cayu.storage.sqlite import SQLiteTaskStore
 from cayu.tasks.creation import TaskCreate
 from cayu.tasks.memory import InMemoryTaskStore
+from cayu.tasks.once import create_task_unless_active
 from cayu.tasks.queries import TaskQuery
 from cayu.tasks.terminalization import TaskTerminalizationRequest, TaskTerminalKind
 
@@ -51,6 +52,7 @@ _OPERATOR_CALLS = {
     ),
     "restart_task": lambda store: store.restart_task("guarded", "model-worker", claim_generation=1),
     "reclaim_expired": lambda store: store.reclaim_expired(),
+    "load_active_task": lambda store: store.load_active_task("guarded-key"),
 }
 
 
@@ -110,8 +112,15 @@ def test_operator_task_methods_fail_closed_during_model_tool_execution(backend, 
                         NotImplementedError, match=f"{name} requires the trusted operator"
                     ):
                         await call(store)
+                # Its first step is the store's operator-only read, so it stops there.
+                with pytest.raises(NotImplementedError, match="load_active_task requires"):
+                    await create_task_unless_active(
+                        store, TaskCreate(type="keyed"), key="guarded-key"
+                    )
                 # The model surface still answers, bounded by the execution's access.
                 assert await store.list_tasks(TaskQuery()) == []
+            assert [task.id for task in await store.list_tasks(TaskQuery())] == ["guarded"]
+            assert await store.load_active_task("guarded-key") is None
             claimed = await store.claim_task("operator-worker")
             assert claimed is not None and claimed.id == "guarded"
         finally:

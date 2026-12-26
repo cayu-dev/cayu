@@ -94,6 +94,7 @@ from cayu.runtime.work_attempt_lifecycle import (
     work_attempt_preparation_hold_sha256,
 )
 from cayu.sessions.invocation import SessionInvocationBinding
+from cayu.tasks._active_keys import TaskKeyActive, key_holder, unscoped_active_key
 from cayu.tasks._cancellation import (
     _accepts_cancellation_request,
     _deferrable_root,
@@ -585,6 +586,8 @@ class InMemoryTaskStore(TaskStore):
         self._ownership_clock = utc_clock(ownership_clock)
         self._creation_operation_receipts: dict[str, str] = {}
         self._task_retry_keys: dict[str, TaskRetryKeyState] = {}
+        # The event of the last task queued for each key of create_task_unless_active.
+        self._active_key_events: dict[str, str] = {}
         self._task_series: dict[str, TaskSeriesState] = {}
         self._single_workers: dict[str, SingleWorkerDeclaration] = {}
         self._task_worker_stops: dict[str, TaskWorkerStop] = {}
@@ -2361,6 +2364,10 @@ class InMemoryTaskStore(TaskStore):
         request = copy_task_create(request)
         digest = None if operation is None else creation_operation_digest(request, operation)
         async with self._lock:
+            if request._active_key is not None:
+                active = self._active_task(request._active_key)
+                if active is not None:
+                    raise TaskKeyActive(active.model_copy(deep=True))
             task_id = request.task_id or str(uuid4())
             retained = self._creation_operation_receipts.get(task_id)
             if retained is not None:
@@ -2427,6 +2434,9 @@ class InMemoryTaskStore(TaskStore):
             if key_state is not None:
                 self._task_retry_keys[key_state.retry_key] = key_state
             self._publish_prepared_task_write(prepared, event_now=admission_now)
+            if request._active_key is not None:
+                assert key_state is not None
+                self._active_key_events[request._active_key] = key_state.retry_key
             if operation is not None:
                 assert digest is not None
                 self._creation_operation_receipts[task_id] = digest
@@ -2502,6 +2512,21 @@ class InMemoryTaskStore(TaskStore):
         async with self._lock:
             state = self._task_retry_keys.get(retry_key)
             return None if state is None else state.model_copy(deep=True)
+
+    async def load_active_task(self, key: str) -> Task | None:
+        key = await unscoped_active_key(key)
+        async with self._lock:
+            task = self._active_task(key)
+            return None if task is None else task.model_copy(deep=True)
+
+    def _active_task(self, key: str) -> Task | None:
+        event_key = self._active_key_events.get(key)
+        if event_key is None:
+            return None
+        event = self._task_retry_keys.get(event_key)
+        return key_holder(
+            key, event, None if event is None else self._tasks.get(event.latest_task_id)
+        )
 
     async def reschedule_task(self, request: TaskRescheduleRequest) -> TaskScheduleReceipt:
         if type(request) is not TaskRescheduleRequest:
@@ -3182,6 +3207,11 @@ class InMemoryTaskStore(TaskStore):
                     self._creation_operation_receipts[deleted] = receipt
             if retry_key is not None and allow_repeat:
                 self._task_retry_keys.pop(retry_key, None)
+                self._active_key_events = {
+                    key: event
+                    for key, event in self._active_key_events.items()
+                    if event != retry_key
+                }
             elif retry_key is not None:
                 closed = closed_retry_key(self._task_retry_keys.get(retry_key), now=now)
                 if closed is not None:
