@@ -358,6 +358,22 @@ async def test_maximum_graph_transitive_skip_is_bounded(store: TaskStore) -> Non
     assert await store.claim_task("never") is None
 
 
+async def test_a_graph_at_the_node_limit_loads_and_replays(store: TaskStore) -> None:
+    from cayu.tasks._graph_identity import TASK_GRAPH_MAX_NODES
+
+    request = TaskGraphCreate(
+        graph_id="node-limit",
+        nodes=tuple(
+            TaskGraphNode(task=TaskCreate(task_id=f"limit-{index:04}", type="test"))
+            for index in range(TASK_GRAPH_MAX_NODES)
+        ),
+    )
+    receipt = await store.create_task_graph(request)
+    snapshot = await store.load_task_graph("node-limit")
+    assert snapshot is not None and len(snapshot.members) == TASK_GRAPH_MAX_NODES
+    assert await store.create_task_graph(request) == receipt
+
+
 async def test_graph_aggregate_bounds_do_not_accept_individually_valid_members() -> None:
     from cayu.tasks._graph_identity import (
         TASK_GRAPH_MAX_BYTES,

@@ -23,6 +23,7 @@ from cayu.tasks._graphs import (
 from cayu.tasks._groups import prepare_group_admission
 from cayu.tasks.creation import TaskCreate
 from cayu.tasks.graphs import (
+    TASK_GRAPH_MAX_NODES,
     TaskGraphConflict,
     TaskGraphCreate,
     TaskGraphCreationReceipt,
@@ -372,8 +373,8 @@ async def load_graph(store: SQLiteTaskStore, graph_id: str) -> TaskGraphSnapshot
             require_collection(receipt)
             rows = store._connection.execute(
                 "SELECT task_id, prerequisites_json, terminal_json FROM cayu_task_graph_members "
-                "WHERE graph_id = ? ORDER BY task_id LIMIT 129",
-                (graph_id,),
+                "WHERE graph_id = ? ORDER BY task_id LIMIT ?",
+                (graph_id, TASK_GRAPH_MAX_NODES + 1),
             ).fetchall()
             prerequisites = {row[0]: tuple(json.loads(row[1])) for row in rows}
             retained = {row[0]: row[2] for row in rows}
