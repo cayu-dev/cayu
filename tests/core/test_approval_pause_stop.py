@@ -142,13 +142,13 @@ def _stop_at(
 
     stops: list[asyncio.Task] = []
     caller = contextvars.copy_context()
+    cut_off: list[str] = []
     run_cancelled = asyncio.Event()
     stopping = asyncio.Event()
     pause_refused = asyncio.Event()
     cancel_active_runs = app._session_control.cancel_active_runs
     pause_for_approval = ToolInvocationAdmission.pause_for_approval
     publish = SessionFinalization.publish_interaction_transition
-    finalize_abandoned = SessionFinalization.finalize_abandoned_session_run
     prepare_dispatch = InterruptionFinalization.prepare_dispatch
     settle = type(app.session_store).settle_session_invocation
 
@@ -194,21 +194,23 @@ def _stop_at(
         finally:
             pause_refused.set()
 
-    async def cancel_the_write(self, **options):
-        # Something other than a stop (a shutdown, a timeout) cancels the run.
-        if options.get("owed_outcome") is not None and not stops:
+    async def stop_during_the_cleanup(self, **options):
+        if options.get("owed_outcome") is None or stops:
+            return await publish(self, **options)
+        if not cut_off:
+            # Something other than a stop (a shutdown, a timeout) cancels the run.
+            cut_off.append(session_id)
             current = asyncio.current_task()
             assert current is not None
             current.cancel()
             await asyncio.sleep(0)
-        return await publish(self, **options)
-
-    async def stop_during_the_cleanup(self, recovery):
-        if not stops:
+        # The run's cleanup publishes its pause again, and the stop lands before that.
+        start_stop(app)
+        await stopping.wait()
+        try:
+            return await publish(self, **options)
+        finally:
             pause_refused.set()
-            start_stop(app)
-            await stopping.wait()
-        return await finalize_abandoned(self, recovery)
 
     async def stop_during_the_store_call(self, command):
         if command.transition.to_status is SessionStatus.INTERRUPTED and not stops:
@@ -244,15 +246,11 @@ def _stop_at(
         "cancels_the_write": stop_cancels_the_write,
         "wins_the_write": stop_wins_the_write,
         "wins_the_write_from_another_app": stop_wins_the_write,
-        "lands_in_the_cleanup": cancel_the_write,
+        "lands_in_the_cleanup": stop_during_the_cleanup,
     }[where]
     monkeypatch.setattr(SessionFinalization, "publish_interaction_transition", replacement)
     if where != "cancels_the_write":
         monkeypatch.setattr(InterruptionFinalization, "prepare_dispatch", note_stopping)
-    if where == "lands_in_the_cleanup":
-        monkeypatch.setattr(
-            SessionFinalization, "finalize_abandoned_session_run", stop_during_the_cleanup
-        )
     return stops
 
 
@@ -598,8 +596,13 @@ def test_a_stop_inside_an_approval_pause_write_ends_as_a_stop_at_any_other_await
             fault=fault,
             resume_from=resume_from,
         )
+        unread = set()
+        if where == "lands_in_the_cleanup":
+            # The run's caller had already cancelled it, so the stream ends with that.
+            assert "CancelledError" in pausing.pop("run")
+            unread = {"run"}
         assert pausing == {name: seen for name, seen in ordinary.items() if name in pausing}
-        assert ordinary.keys() - pausing.keys() == (set() if resume_from else {"resumed"})
+        assert ordinary.keys() - pausing.keys() - unread == (set() if resume_from else {"resumed"})
         if (start, fault) == ("second_approval", "publication_fails"):
             # No stop ends well here: resolving an approval fails the session itself.
             assert ordinary["status"] is SessionStatus.FAILED
@@ -751,7 +754,8 @@ def test_a_stop_inside_a_child_pause_write_does_not_depend_on_the_consumer(
     ("where", "status"),
     [
         ("write_fails", SessionStatus.RUNNING),
-        ("cancelled_before_the_write_and_the_stop_check_fails", SessionStatus.RUNNING),
+        # The run's cleanup publishes the pause that the cancellation kept from starting.
+        ("cancelled_before_the_write_and_the_stop_check_fails", SessionStatus.INTERRUPTED),
         ("cancelled_after_the_commit", SessionStatus.INTERRUPTED),
         ("commit_never_acknowledged", SessionStatus.INTERRUPTED),
     ],
@@ -793,7 +797,7 @@ def test_an_approval_whose_pause_write_goes_wrong_without_a_stop_can_still_be_re
         )
         try:
             with monkeypatch.context() as patch:
-                if status is SessionStatus.RUNNING and where != "write_fails":
+                if where == "cancelled_before_the_write_and_the_stop_check_fails":
                     patch.setattr(
                         _session_outcome_publication, "prepared_outcome", cancel_before_the_write
                     )

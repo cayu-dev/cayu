@@ -740,6 +740,25 @@ class SessionWakeCheckpointPending(RuntimeError):
     """
 
 
+class SessionToolEffectPending(RuntimeError):
+    """A new message was refused because a tool call's outside effect is unknown.
+
+    The call may have happened, so its round stays open and nothing runs it again.
+    ``tool_name`` and ``tool_call_id`` name it. The message was not stored: the caller
+    still has it, even if recovering an abandoned run updated the session first.
+    """
+
+    def __init__(self, *, tool_name: str, tool_call_id: str) -> None:
+        super().__init__(
+            f"Tool call {tool_call_id} ({tool_name}) may have taken effect, and its outcome is "
+            "unknown, so the session can't take a new message. Settle the call first with "
+            "reconcile_tool_effect(...) or `cayu inbox recover`. To keep the message for the "
+            "next turn, queue it with EnqueueSessionMessageRequest(admit_idle=True)."
+        )
+        self.tool_name = tool_name
+        self.tool_call_id = tool_call_id
+
+
 CheckpointTransform = Callable[
     [Session, dict[str, Any] | None],
     dict[str, Any] | None,

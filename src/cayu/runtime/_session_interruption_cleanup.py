@@ -41,7 +41,9 @@ from cayu.runtime._session_control import (
 from cayu.runtime._session_finalization import SessionFinalization
 from cayu.runtime._session_steering import has_promoted_safe_stop
 from cayu.runtime._tool_effect_state import ToolEffectReconciliationRequired
+from cayu.runtime._tool_invocation.admission import ToolApprovalRequired
 from cayu.runtime._tool_round_executor import InterruptedToolRoundRequest
+from cayu.sessions import _pending_approval_reader as pending_approval_reader
 from cayu.sessions import _pending_tool_round as pending_rounds
 from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions._invocation_scope import _mark_session_invocation_terminal_event
@@ -632,6 +634,48 @@ class SessionInterruptionCleanup:
             ledger.withdraw_uncommitted()
         return found[0]
 
+    async def publish_approval_pause_of_cut_off_run(
+        self,
+        *,
+        session: Session,
+        pause: Callable[[ToolApprovalRequired], AsyncGenerator[Event, None]],
+        settle_stop: Callable[[BaseException, list[Event]], Awaitable[None]],
+        on_published: Callable[[], None],
+    ) -> Event | None:
+        """Publish the pause of an approval that a cut-off run had already asked for.
+
+        The approval is stored before its pause is. A run that is cut off between the
+        two would leave an approval whose answer fails the session, or a session that
+        nobody finishes. A stop that reaches the store first is published instead.
+        Returns the terminal event, or ``None`` when no unanswered approval waits.
+        """
+
+        current = await self.session_store.load(session.id)
+        if (
+            current is None
+            or current.run_epoch != session.run_epoch
+            or current.status not in {SessionStatus.RUNNING, SessionStatus.INTERRUPTING}
+        ):
+            return None
+        checkpoint = await self.session_store.load_checkpoint(session.id)
+        approval = pending_approval_reader.pending_approval_from_checkpoint(checkpoint)
+        if (
+            approval is None
+            or pending_approval_reader.approval_resolution_intent_from_checkpoint(checkpoint)
+            is not None
+        ):
+            return None
+        published: list[Event] = []
+        try:
+            async for event in pause(ToolApprovalRequired(approval)):
+                published.append(event)
+            on_published()
+        except (SessionStatusConflict, SessionRunFenced) as refused:
+            await settle_stop(refused, published)
+        return next(
+            (event for event in published if event.type is EventType.SESSION_INTERRUPTED), None
+        )
+
     async def publish_failure(
         self,
         failure: AsyncGenerator[Event, None],
@@ -688,12 +732,19 @@ class SessionInterruptionCleanup:
         execution_profile: ExecutionProfileIdentity | None = None,
         invocation_context: InvocationContext | None = None,
     ) -> AsyncGenerator[Event, None]:
-        """Close a round when interruption precedes creation of its live runner."""
-        _checkpoint, pending_round = await pending_round_reader.load_pending_tool_round(
+        """Close a round when interruption precedes creation of its live runner.
+
+        A round whose approval still waits stays open, because the answer needs it. A
+        stop retires that approval before it closes the round.
+        """
+        checkpoint, pending_round = await pending_round_reader.load_pending_tool_round(
             self.session_store,
             session.id,
         )
-        if pending_round is None:
+        if (
+            pending_round is None
+            or pending_approval_reader.pending_approval_from_checkpoint(checkpoint) is not None
+        ):
             return
         messages = await self.session_store.load_transcript(session.id)
         request = InterruptedToolRoundRequest(

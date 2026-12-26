@@ -39,9 +39,9 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from cayu._exception_groups import (
+    every_failure_is,
     exception_cause,
     exception_tree_contains,
-    exception_tree_leaves,
     iter_exception_tree,
     set_exception_cause,
 )
@@ -125,7 +125,7 @@ from cayu.sessions._paired_writes import OWED_OUTCOME_STATUSES
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.event_queries import EventOrder, EventQuery
 from cayu.sessions.pending_action_contracts import PendingActionQuery
-from cayu.sessions.records import Session, SessionStatus
+from cayu.sessions.records import Session, SessionStatus, SessionToolEffectPending
 from cayu.tasks._cancellation import (
     _cancellation_drain_holds,
     _deferrable_root,
@@ -2320,6 +2320,15 @@ async def _handle_with_heartbeat_owned(
                 )
                 handler_error = None
                 await settle
+            elif (
+                handler_error is not None
+                and task.interrupted_handoff_id is not None
+                and every_failure_is(handler_error, (SessionToolEffectPending,))
+            ):
+                # The session still waits for a person to settle the call, and so does
+                # its task: the same handoff as a handler that reports the interruption.
+                handler_error = None
+                await _handoff_interrupted_session(app, task_store, lease_authority)
             elif handler_error is not None:
                 failure_payload = _task_failure_payload(app, handler_error)
                 handler_error = None
@@ -7256,20 +7265,12 @@ def _is_stopped(stop: asyncio.Event | None) -> bool:
     return worker_stop_requested(stop)
 
 
-def _every_failure_is(
-    error: BaseException, exception_types: tuple[type[BaseException], ...]
-) -> bool:
-    # A group that also holds any other handler or cleanup failure is that failure.
-    failures = exception_tree_leaves(error)
-    return bool(failures) and all(isinstance(failure, exception_types) for failure in failures)
-
-
 def _is_authority_loss(error: BaseException) -> bool:
-    return _every_failure_is(error, (SessionRunFenced, TaskClaimLost))
+    return every_failure_is(error, (SessionRunFenced, TaskClaimLost))
 
 
 def _is_shutdown_refusal(error: BaseException) -> bool:
-    return _every_failure_is(error, (ApplicationAdmissionsSealed,))
+    return every_failure_is(error, (ApplicationAdmissionsSealed,))
 
 
 async def _settle_task_refused_by_shutdown(

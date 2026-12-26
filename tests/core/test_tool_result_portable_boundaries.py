@@ -49,6 +49,11 @@ from cayu.providers.retry_policy import RetryPolicy
 from cayu.proxies.base import CredentialProxy, ProxyAuthorizationResult
 from cayu.proxies.passthrough import PassthroughProxy
 from cayu.sessions.memory import InMemorySessionStore
+from cayu.sessions.records import SessionToolEffectPending
+from cayu.sessions.recovery import (
+    IncompleteSessionRecoveryAction,
+    IncompleteSessionRecoveryRequest,
+)
 from cayu.sessions.requests import InterruptSessionRequest, ResumeRequest, RunRequest
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.vaults.base import ResolvedSecret, SecretRef
@@ -60,13 +65,13 @@ _HOSTILE_DURABLE_ERROR_SECRET = "workload-secret-durable-error-accessor"
 
 def _assert_unknown_external_call_retained(app, provider, session_id, events):
     assert events[-1].type is EventType.SESSION_INTERRUPTED
-    resumed = asyncio.run(
-        collect_resume_events(
-            app,
-            ResumeRequest(session_id=session_id, messages=[Message.text("user", "continue")]),
+    with pytest.raises(SessionToolEffectPending):
+        asyncio.run(
+            collect_resume_events(
+                app,
+                ResumeRequest(session_id=session_id, messages=[Message.text("user", "continue")]),
+            )
         )
-    )
-    assert resumed[-1].type is EventType.SESSION_INTERRUPTED
     durable = asyncio.run(app.session_store.load_events(session_id))
     for kind in (EventType.TOOL_CALL_STARTED, EventType.TOOL_EFFECT_OUTCOME_UNKNOWN):
         assert sum(event.type is kind for event in durable) == 1
@@ -2159,11 +2164,13 @@ def test_external_invalid_tool_output_is_durable_without_entering_blocking_after
         try:
             events = await asyncio.wait_for(run_task, timeout=10)
             assert not hook.started.is_set()
-            resumed = await collect_resume_events(
-                app,
-                ResumeRequest(session_id=session_id, messages=[Message.text("user", "continue")]),
-            )
-            assert resumed[-1].type is EventType.SESSION_INTERRUPTED
+            with pytest.raises(SessionToolEffectPending):
+                await collect_resume_events(
+                    app,
+                    ResumeRequest(
+                        session_id=session_id, messages=[Message.text("user", "continue")]
+                    ),
+                )
             assert not hook.started.is_set()
         finally:
             hook.release.set()
@@ -2246,13 +2253,14 @@ def test_external_invalid_tool_output_survives_swallowed_interruption_without_re
             )
         ]
         run_events = await run_task
-        resumed_events = await collect_resume_events(
-            app,
-            ResumeRequest(
-                session_id=session_id,
-                messages=[Message.text("user", "continue")],
-            ),
-        )
+        with pytest.raises(SessionToolEffectPending):
+            await collect_resume_events(
+                app,
+                ResumeRequest(
+                    session_id=session_id,
+                    messages=[Message.text("user", "continue")],
+                ),
+            )
         assert len(provider.requests) == 1
         checkpoint = await store.load_checkpoint(session_id)
         assert checkpoint is not None and "pending_tool_round" in checkpoint
@@ -2261,10 +2269,9 @@ def test_external_invalid_tool_output_survives_swallowed_interruption_without_re
             interrupt_events,
             run_events,
             await store.load_events(session_id),
-            resumed_events,
         )
 
-    tool, interrupt_events, run_events, stored_events, resumed_events = asyncio.run(scenario())
+    tool, interrupt_events, run_events, stored_events = asyncio.run(scenario())
 
     assert tool.external_effects == 1
     assert interrupt_events[-1].type == EventType.SESSION_INTERRUPTED
@@ -2276,8 +2283,6 @@ def test_external_invalid_tool_output_survives_swallowed_interruption_without_re
     assert sum(event.type is EventType.TOOL_EFFECT_OUTCOME_UNKNOWN for event in stored_events) == 1
     assert sum(event.type is EventType.TOOL_CALL_STARTED for event in stored_events) == 1
     assert "receipt-after-cancellation" not in repr(stored_events)
-    assert resumed_events[-1].type is EventType.SESSION_INTERRUPTED
-    assert tool.external_effects == 1
 
 
 def test_external_invalid_tool_output_precedes_proxy_telemetry_failure_and_replays_once():
@@ -2362,17 +2367,22 @@ def test_external_invalid_tool_output_precedes_proxy_telemetry_failure_and_repla
     )
     assert tool.external_effects == 1
 
-    resumed_events = asyncio.run(
-        collect_resume_events(
-            app,
-            ResumeRequest(
-                session_id=session_id,
-                messages=[Message.text("user", "continue")],
-            ),
+    with pytest.raises(SessionToolEffectPending):
+        asyncio.run(
+            collect_resume_events(
+                app,
+                ResumeRequest(
+                    session_id=session_id,
+                    messages=[Message.text("user", "continue")],
+                ),
+            )
         )
-    )
 
-    assert resumed_events[-1].type is EventType.SESSION_INTERRUPTED
+    # The run failed before it recorded the unknown outcome. Recovery records it.
+    recovered = asyncio.run(
+        app.recover_incomplete_session(IncompleteSessionRecoveryRequest(session_id=session_id))
+    )
+    assert IncompleteSessionRecoveryAction.PENDING_TOOL_EFFECT in recovered.actions
     assert tool.external_effects == 1
     stored_events = asyncio.run(store.load_events(session_id))
     assert sum(event.type == EventType.TOOL_CALL_STARTED for event in stored_events) == 1

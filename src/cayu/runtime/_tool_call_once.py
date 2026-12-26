@@ -35,6 +35,7 @@ from cayu.sessions.records import (
     SessionApprovalCheckpointPending,
     SessionStatus,
     SessionStatusConflict,
+    SessionToolEffectPending,
 )
 from cayu.sessions.recovery import (
     IncompleteSessionRecoveryRequest,
@@ -166,7 +167,12 @@ async def _take_over(app: CayuApp, session: Session, fields: Mapping[str, Any]) 
         async with aclosing(app.resume(request)) as stream:
             async for _ in stream:
                 pass
-    except (SessionApprovalCheckpointPending, SessionRunFenced, SessionStatusConflict):
+    except (
+        SessionApprovalCheckpointPending,
+        SessionRunFenced,
+        SessionStatusConflict,
+        SessionToolEffectPending,
+    ):
         # It waits for a person, or another process has it; its session says which.
         return None
     except Exception as exc:

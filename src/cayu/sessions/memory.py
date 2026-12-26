@@ -3125,6 +3125,7 @@ class InMemorySessionStore(
         require_no_active_model_completion_dispatch: bool = False,
         temporary_service_admission: TemporaryServiceAdmission | None = None,
         deadline_admission: deadline_replacement.ExecutionDeadlineAdmission | None = None,
+        materialize_deferred_input: bool = False,
     ) -> Session:
         from cayu.sessions._temporary_continuation_scope import prepare_temporary_transition
 
@@ -3507,6 +3508,12 @@ class InMemorySessionStore(
                         [interaction_id] * len(source_messages),
                     )
                 updated = self._sessions[session_id]
+            elif materialize_deferred_input:
+                memory_transcripts.append_deferred_input(
+                    self._transcript_indexes_unlocked(),
+                    self._deferred_interaction_inputs,
+                    session_id,
+                )
             result = updated.model_copy(deep=True)
             if to_status == SessionStatus.RUNNING:
                 invocation_scope._activate_session_run_fence(result)

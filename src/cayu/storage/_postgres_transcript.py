@@ -308,6 +308,41 @@ async def replace_initial_transcript_messages(
             raise
 
 
+async def append_deferred_input(cur: Any, session_id: str) -> None:
+    """Move a session's deferred input into its transcript, inside the caller's transaction."""
+
+    await cur.execute(
+        "SELECT interaction_id, source_messages FROM cayu_deferred_interaction_inputs "
+        "WHERE session_id = %s FOR UPDATE",
+        (session_id,),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        return
+    deferred = deferred_interaction_input_from_storage_payload(
+        row[0],
+        pg_support._json_obj(row[1]),
+    )
+    await cur.executemany(
+        "INSERT INTO cayu_transcript_messages "
+        "(session_id, interaction_id, message, "
+        "transcript_search_document) VALUES (%s, %s, %s, %s)",
+        [
+            (
+                session_id,
+                deferred.interaction_id,
+                pg_support._dumps(message.model_dump(mode="json")),
+                index_document(session_id, message),
+            )
+            for message in deferred.source_messages
+        ],
+    )
+    await cur.execute(
+        "DELETE FROM cayu_deferred_interaction_inputs WHERE session_id = %s",
+        (session_id,),
+    )
+
+
 async def materialize_deferred_interaction_input(
     connect: PostgresConnection,
     session_id: str,
@@ -329,8 +364,7 @@ async def materialize_deferred_interaction_input(
                     raise KeyError(f"Session not found: {session_id}")
                 _assert_session_run_epoch(session_id, session)
                 await cur.execute(
-                    "SELECT interaction_id, source_messages "
-                    "FROM cayu_deferred_interaction_inputs "
+                    "SELECT interaction_id FROM cayu_deferred_interaction_inputs "
                     "WHERE session_id = %s FOR UPDATE",
                     (session_id,),
                 )
@@ -342,35 +376,13 @@ async def materialize_deferred_interaction_input(
                     raise RuntimeError("Deferred interaction input belongs to another interaction.")
                 for owner in await closure_owners(cur, (session_id,)):
                     _check_closure_lineage_owner(owner, (session_id,))
-                deferred = deferred_interaction_input_from_storage_payload(
-                    row[0],
-                    pg_support._json_obj(row[1]),
-                )
-                messages = deferred.source_messages
                 if interaction_id is not None:
                     await register_authorities(
                         cur,
                         session_id,
                         interaction_ids=(interaction_id,),
                     )
-                await cur.executemany(
-                    "INSERT INTO cayu_transcript_messages "
-                    "(session_id, interaction_id, message, "
-                    "transcript_search_document) VALUES (%s, %s, %s, %s)",
-                    [
-                        (
-                            session_id,
-                            interaction_id,
-                            pg_support._dumps(message.model_dump(mode="json")),
-                            index_document(session_id, message),
-                        )
-                        for message in messages
-                    ],
-                )
-                await cur.execute(
-                    "DELETE FROM cayu_deferred_interaction_inputs WHERE session_id = %s",
-                    (session_id,),
-                )
+                await append_deferred_input(cur, session_id)
                 await touch_activity(
                     cur,
                     session_id,

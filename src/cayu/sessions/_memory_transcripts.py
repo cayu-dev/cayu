@@ -717,6 +717,22 @@ async def replace_initial_transcript_messages(
         )
 
 
+def append_deferred_input(
+    indexes: MemoryTranscriptIndexes,
+    deferred_inputs: dict[str, DeferredInteractionInput],
+    session_id: str,
+) -> None:
+    """Move a session's deferred input into its transcript, inside the caller's write."""
+
+    deferred = deferred_inputs.pop(session_id, None)
+    if deferred is None:
+        return
+    messages = deferred.source_messages
+    indexes.messages[session_id].extend(messages)
+    extend_search(indexes, session_id, messages)
+    extend_attribution(indexes, session_id, [deferred.interaction_id] * len(messages))
+
+
 async def materialize_deferred_interaction_input(
     write: LockedTranscriptWrite,
     session_id: str,
@@ -737,15 +753,7 @@ async def materialize_deferred_interaction_input(
             raise RuntimeError("Deferred interaction input belongs to another interaction.")
         for owner in state.session_closure_progress.owners((session_id,)):
             closure_records._check_closure_lineage_owner(owner, (session_id,))
-        messages = deferred.source_messages
-        state.indexes.messages[session_id].extend(messages)
-        extend_search(state.indexes, session_id, messages)
-        extend_attribution(
-            state.indexes,
-            session_id,
-            [interaction_id] * len(messages),
-        )
-        state.deferred_interaction_inputs.pop(session_id, None)
+        append_deferred_input(state.indexes, state.deferred_interaction_inputs, session_id)
         state.sessions[session_id] = session.model_copy(
             update={"last_activity_at": state.ownership_clock()}
         )

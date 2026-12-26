@@ -1551,7 +1551,13 @@ class ModelCompletionRecovery:
         interruption_records = await self._session_store.query_events(
             EventQuery(
                 session_id=session.id,
-                event_type=EventType.SESSION_INTERRUPTED,
+                # An approval's request is stored in the write that stores the approval,
+                # with the same content as its pause. It proves the origin of a pause
+                # that its run did not live to publish.
+                event_types=(
+                    EventType.SESSION_INTERRUPTED,
+                    EventType.TOOL_CALL_APPROVAL_REQUESTED,
+                ),
                 limit=RUNTIME_PUBLICATION_MAX_EVENT_BINDINGS + 1,
                 order_by=EventOrder.SEQUENCE_DESC,
             )
@@ -1701,7 +1707,10 @@ class ModelCompletionRecovery:
         ]
         origin_sequences: list[int] = []
         for sequence, event in interruption_evidence:
-            if event.payload.get("interruption_type") != expected_interruption_type:
+            if event.type is EventType.TOOL_CALL_APPROVAL_REQUESTED:
+                if pause_kind != "approval" or event.payload.get("approval_id") != pause_id:
+                    continue
+            elif event.payload.get("interruption_type") != expected_interruption_type:
                 continue
             if (
                 event.session_id != session.id

@@ -708,6 +708,16 @@ class SessionInterruption:
                 latest_interaction_event_id,
             )
 
+        # Input held behind a paused round enters the transcript in the write that
+        # retires the round. A run that is still alive closes its round itself.
+        deliver_held_input: dict[str, Any] = {}
+        if (
+            interrupted_pending_approval is not None
+            or interrupted_pending_user_input is not None
+            or interrupted_ambiguous_user_input is not None
+        ) and await self.session_store.load_deferred_interaction_input(loaded_session.id):
+            deliver_held_input = {"materialize_deferred_input": True}
+
         interrupt_terminal_decision: InvocationTerminalDecision | None = None
         interrupt_latest_interaction_event_id: str | None = None
         cascade_suppressed = interruption_cascade_suppressed()
@@ -780,6 +790,7 @@ class SessionInterruption:
                                     )
                                 ),
                                 **transition_kwargs,
+                                **deliver_held_input,
                             )
                         break
                     except SessionModelCompletionDispatchAlreadyAuthorized:
@@ -818,6 +829,7 @@ class SessionInterruption:
                                     expected_latest_interaction_event_id=(
                                         interrupt_latest_interaction_event_id
                                     ),
+                                    **deliver_held_input,
                                 )
                         except SessionRunFenced:
                             concurrent_session = await self.session_store.load(loaded_session.id)

@@ -1190,8 +1190,14 @@ class SessionStore(ABC):
         require_no_active_model_completion_dispatch: bool = False,
         temporary_service_admission: TemporaryServiceAdmission | None = None,
         deadline_admission: ExecutionDeadlineAdmission | None = None,
+        materialize_deferred_input: bool = False,
     ) -> Session:
         """Atomically persist status, checkpoint, interaction, target, and profile admission.
+
+        ``materialize_deferred_input`` moves the deferred interaction input, if any,
+        into the transcript in the same transaction, under the interaction it was
+        admitted with. A stop passes it when this write retires the tool round that
+        the input was held behind.
 
         Entering ``RUNNING`` must reject an incomplete-recovery claim whose
         lease has expired at the store's authoritative transaction time.

@@ -461,6 +461,7 @@ from cayu.sessions.records import SessionInvocationSnapshot as SessionInvocation
 from cayu.sessions.records import SessionStateSnapshot as SessionStateSnapshot
 from cayu.sessions.records import SessionStatus as SessionStatus
 from cayu.sessions.records import SessionStatusConflict as SessionStatusConflict
+from cayu.sessions.records import SessionToolEffectPending as SessionToolEffectPending
 from cayu.sessions.records import SessionWakeCheckpointPending as SessionWakeCheckpointPending
 from cayu.sessions.records import StoreTimeCheckpointTransform as StoreTimeCheckpointTransform
 from cayu.sessions.records import TranscriptRecord as TranscriptRecord
@@ -922,6 +923,7 @@ __all__ = [
     "SessionStatusConflict",
     "SessionStatusCounts",
     "SessionStore",
+    "SessionToolEffectPending",
     "SessionTopologyBranch",
     "SessionTopologyCycle",
     "SessionTopologyDepthExceeded",

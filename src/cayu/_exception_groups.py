@@ -148,6 +148,18 @@ def exception_tree_leaves(error: BaseException) -> tuple[BaseException, ...]:
     )
 
 
+def every_failure_is(
+    error: BaseException, exception_types: tuple[type[BaseException], ...]
+) -> bool:
+    """Whether one exception, or all that a group holds, are of these types.
+
+    A group that also holds any other failure is that failure.
+    """
+
+    failures = exception_tree_leaves(error)
+    return bool(failures) and all(isinstance(failure, exception_types) for failure in failures)
+
+
 def failure_control_cause(
     errors: list[BaseException],
     signal: BaseException,

@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, m
 from pydantic.json_schema import SkipJsonSchema  # noqa: TC002 - Pydantic needs this at runtime.
 
 from cayu._exception_groups import (
+    every_failure_is,
     exception_cause,
     exception_context,
     exception_group_children,
@@ -113,7 +114,7 @@ from cayu.sessions.invocation import (
     TaskExecutionSource,
     copy_session_invocation_binding,
 )
-from cayu.sessions.records import SessionStatusConflict
+from cayu.sessions.records import SessionStatusConflict, SessionToolEffectPending
 from cayu.sessions.recovery import IncompleteSessionRecoveryAction, IncompleteSessionRecoveryRequest
 from cayu.sessions.requests import ResumeRequest
 from cayu.tasks._cancellation import (
@@ -1820,7 +1821,11 @@ class TaskStoreDispatcher(Dispatcher):
                 if settlement.state is _QueuedDispatchSettlementState.NOT_ADMITTED:
                     # Includes prepared-subagent worker incompatibility: it can
                     # requeue only after the same positive nondispatch proof.
-                    if is_durable_subagent_authority_rejected(exc):
+                    # A call with an unknown outside effect waits for a person. Released,
+                    # this dispatch would be claimed first again and hold up the queue.
+                    if is_durable_subagent_authority_rejected(exc) or every_failure_is(
+                        exc, (SessionToolEffectPending,)
+                    ):
                         return await self._reject_claimed_dispatch(
                             durable_runtime,
                             task=task,

@@ -20,6 +20,7 @@ from cayu.runners.base import ExecCommand
 from cayu.runners.local import LocalRunner
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.memory import InMemorySessionStore
+from cayu.sessions.records import SessionToolEffectPending
 from cayu.sessions.requests import ResumeRequest, RunRequest
 from cayu.tools.base import Tool, ToolEffect, ToolResult, ToolSpec
 from cayu.workspaces.local import LocalWorkspace
@@ -240,16 +241,14 @@ def test_native_local_runner_cleanup_preserves_mutation_authority(tmp_path, mode
                         await runner.exec(ExecCommand.process(sys.executable, "-c", "pass"))
                 else:
                     assert probe.cleanup_error is None
-                    resumed = [
-                        event
-                        async for event in app.resume(
+                    with pytest.raises(SessionToolEffectPending):
+                        async for _event in app.resume(
                             ResumeRequest(
                                 session_id="cleanup-test",
                                 messages=[Message.text("user", "Continue after cleanup")],
                             )
-                        )
-                    ]
-                    assert str(resumed[-1].type) == "session.interrupted"
+                        ):
+                            pass
                     durable = await store.load_events("cleanup-test")
                     for kind in (
                         "tool.call.started",

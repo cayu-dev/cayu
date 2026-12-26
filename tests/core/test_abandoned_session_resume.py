@@ -33,12 +33,12 @@ from cayu.budgets.run_limits import RunLimits
 from cayu.observability.hooks import BeforeToolCallDecision, RuntimeHook
 from cayu.providers import ModelStreamEvent
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
-from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 from cayu.sessions import (
     IncompleteSessionRecoveryRequest,
     ModelTarget,
     SessionExecutionConfig,
     SessionExecutionInProgress,
+    SessionToolEffectPending,
 )
 from cayu.storage import PostgresSessionStore, SQLiteSessionStore
 from cayu.storage.migrations import SchemaMode
@@ -333,6 +333,19 @@ def _child(
     )
 
 
+async def _refused_after_takeover(app, session_id, resume):
+    """Take a lost run over, and have the message refused because its call's effect is unknown."""
+
+    with pytest.raises(SessionToolEffectPending) as refused:
+        await _consume(resume)
+    assert refused.value.tool_call_id == "proposal"
+    # The caller still has the message: neither the transcript nor the open round holds it.
+    assert await app.session_store.load_deferred_interaction_input(session_id) is None
+    transcript = await app.session_store.load_transcript(session_id)
+    assert not any("Any update?" in message.model_dump_json() for message in transcript)
+    return await app.session_store.load_events(session_id)
+
+
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 @pytest.mark.parametrize("effect", [ToolEffect.NONE, ToolEffect.IDEMPOTENT, ToolEffect.EXTERNAL])
 @pytest.mark.parametrize("publish_arguments", [True, False])
@@ -379,11 +392,13 @@ def test_resume_recovers_process_death_without_repeating_tool(
             execution = await app.inspect_session_execution(sid)
             assert execution.state == "owner_lost"
             assert execution.lease_expires_at > datetime.now(UTC)
-            events = await _consume(
-                app.resume(
-                    ResumeRequest(session_id=sid, messages=[Message.text("user", "Any update?")])
-                )
+            resume = app.resume(
+                ResumeRequest(session_id=sid, messages=[Message.text("user", "Any update?")])
             )
+            if effect is ToolEffect.EXTERNAL:
+                events = await _refused_after_takeover(app, sid, resume)
+            else:
+                events = await _consume(resume)
             current = await observer_store.load(sid)
             assert current.run_epoch > original.run_epoch
             assert receipt.read_text() == "committed\n"
@@ -586,11 +601,13 @@ def test_resume_replays_interrupted_tool_call_once(
                 provider,
                 lease_seconds=1.5,
             )
-            events = await _consume(
-                app.resume(
-                    ResumeRequest(session_id=sid, messages=[Message.text("user", "Any update?")])
-                )
+            resume = app.resume(
+                ResumeRequest(session_id=sid, messages=[Message.text("user", "Any update?")])
             )
+            if effect is ToolEffect.EXTERNAL:
+                events = await _refused_after_takeover(app, sid, resume)
+            else:
+                events = await _consume(resume)
             calls = receipt.with_suffix(".calls").read_text().splitlines()
             current = await app.session_store.load(sid)
             if effect is ToolEffect.EXTERNAL:
@@ -1117,11 +1134,9 @@ def test_tool_call_lost_across_an_upgrade_is_closed_without_replay(
                 ResumeRequest(session_id=sid, messages=[Message.text("user", "Any update?")])
             )
             if effect is ToolEffect.EXTERNAL:
-                # An external effect keeps its explicit reconciliation, which continues
-                # the original invocation and so needs the build that started it. The
-                # takeover still fences the run and records the unknown outcome.
-                with pytest.raises(ExecutionProfileMismatchError):
-                    await _consume(resume)
+                # An external effect keeps its explicit reconciliation. The takeover still
+                # fences the run and records the unknown outcome.
+                await _refused_after_takeover(app, sid, resume)
             else:
                 await _consume(resume)
             # Another build never re-runs the call: it gets the unknown-outcome result.

@@ -64,7 +64,7 @@ from cayu.runtime.public_authority import PublicAuthorityAliasKeyring
 from cayu.runtime.tool_effects import ToolEffectConflict
 from cayu.server import ServerConfig, create_server
 from cayu.sessions.memory import InMemorySessionStore
-from cayu.sessions.records import SessionStatus
+from cayu.sessions.records import SessionStatus, SessionToolEffectPending
 from cayu.sessions.requests import InterruptSessionRequest, ResumeRequest, RunRequest
 from cayu.tasks.creation import TaskCreate
 from cayu.tasks.memory import InMemoryTaskStore
@@ -4410,8 +4410,8 @@ def test_public_hard_timeout_preserves_external_effect_uncertainty_and_no_replay
     unknown = next(event for event in events if event.type is EventType.TOOL_EFFECT_OUTCOME_UNKNOWN)
     assert unknown.payload["failure_evidence"]["classification"] == "timeout"
     assert "result" not in unknown.payload
-    resumed = asyncio.run(_resume_public(app, session_id=session_id))
-    assert resumed[-1].type is EventType.SESSION_INTERRUPTED
+    with pytest.raises(SessionToolEffectPending):
+        asyncio.run(_resume_public(app, session_id=session_id))
     durable = asyncio.run(app.session_store.load_events(session_id))
     checkpoint = asyncio.run(app.session_store.load_checkpoint(session_id))
     assert checkpoint is not None and "pending_tool_round" in checkpoint
@@ -4898,20 +4898,18 @@ def test_public_runtime_interruption_fences_one_child_without_provider_continuat
         ]
         run_events = await asyncio.wait_for(run_task, timeout=5)
         interrupted_session = await store.load(session_id)
-        resumed_events = await _resume_public(app, session_id=session_id)
+        with pytest.raises(SessionToolEffectPending):
+            await _resume_public(app, session_id=session_id)
         durable_events = await store.load_events(session_id)
-        return run_events, interrupt_events, interrupted_session, resumed_events, durable_events
+        return run_events, interrupt_events, interrupted_session, durable_events
 
-    run_events, interrupt_events, interrupted_session, resumed_events, durable_events = asyncio.run(
-        scenario()
-    )
+    run_events, interrupt_events, interrupted_session, durable_events = asyncio.run(scenario())
 
     assert count_path.read_text(encoding="utf-8").splitlines() == ["started"]
     assert interrupted_session is not None
     assert interrupted_session.status is SessionStatus.INTERRUPTED
     assert run_events[-1].type is EventType.SESSION_INTERRUPTED
     assert [event.type for event in interrupt_events] == [EventType.SESSION_INTERRUPTED]
-    assert resumed_events[-1].type is EventType.SESSION_INTERRUPTED
     terminal_events = [
         event
         for event in durable_events

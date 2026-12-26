@@ -671,8 +671,9 @@ class SessionOutcomePublication:
                     from_statuses=(
                         {SessionStatus.RUNNING} if foreground_child or run_publishes_stop else None
                     ),
-                    # The engine settles a stop that cancels the child pause's write.
-                    finalize_unsettled_cancellation=not foreground_child,
+                    # The engine settles a stop that cancels the child pause's write, and
+                    # publishes again an approval pause that a plain cancellation ended.
+                    finalize_unsettled_cancellation=not (foreground_child or run_publishes_stop),
                     run_publishes_stop=run_publishes_stop,
                     execution_profile=context.execution_profile,
                     owed_outcome=await prepared_outcome(

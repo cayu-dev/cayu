@@ -57,7 +57,7 @@ from cayu.sessions import _pending_tool_round_reader as pending_round_reader
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.pending_action_contracts import PendingActionQuery
-from cayu.sessions.records import SessionStatus
+from cayu.sessions.records import SessionStatus, SessionToolEffectPending
 from cayu.sessions.recovery import IncompleteSessionRecoveryRequest
 from cayu.sessions.requests import InterruptSessionRequest, ResumeRequest, RunRequest
 from cayu.storage.jsonl_export import export_sessions
@@ -813,7 +813,7 @@ def test_restart_blocks_started_call_without_durable_secret_scope(
             tools=[recovery_tool],
         )
 
-        with pytest.raises(ExecutionProfileMismatchError) as exc_info:
+        with pytest.raises(SessionToolEffectPending) as exc_info:
             _ = [
                 event
                 async for event in recovery_app.resume(
@@ -824,10 +824,7 @@ def test_restart_blocks_started_call_without_durable_secret_scope(
                 )
             ]
 
-        assert exc_info.value.changed_component_classes == (
-            ExecutionProfileComponentClass.EFFECT_AUTHORITY,
-            ExecutionProfileComponentClass.TOOL_IMPLEMENTATIONS,
-        )
+        assert exc_info.value.tool_name == "resolve_after_start"
         assert recovery_tool.arguments == []
         assert len(provider.requests) == 1
         durable_events = await recovery_store.load_events(session_id)
@@ -2114,13 +2111,11 @@ async def _run_failed_execution_scenario(*, timed_out: bool) -> None:
     )
     assert "result" not in unknown.payload
     assert "arguments" not in unknown.payload
-    resumed = [
-        event
-        async for event in app.resume(
+    with pytest.raises(SessionToolEffectPending) as refused:
+        async for _ in app.resume(
             ResumeRequest(session_id=session_id, messages=[Message.text("user", "continue")])
-        )
-    ]
-    assert resumed[-1].type is EventType.SESSION_INTERRUPTED
+        ):
+            pass
     assert tool.arguments == [arguments]
     assert len(provider.requests) == 1
     durable = await store.load_events(session_id)
@@ -2141,7 +2136,7 @@ async def _run_failed_execution_scenario(*, timed_out: bool) -> None:
     assert started[0].payload["arguments_state"] == "quarantined"
     assert "arguments" not in started[0].payload
     assert secret not in repr(events)
-    assert secret not in repr(resumed)
+    assert secret not in str(refused.value)
     assert secret not in repr(durable)
     assert secret not in repr(transcript)
     assert secret not in repr(provider.requests)

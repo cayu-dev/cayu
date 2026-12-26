@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import suppress
 from datetime import UTC, datetime
 from hashlib import sha256
 
@@ -27,6 +26,7 @@ from cayu.runtime._tool_effect_state import (
 from cayu.sessions._pending_tool_round_reader import pending_tool_round_from_checkpoint
 from cayu.sessions.interactions import INTERACTION_LIFECYCLE_EVENT_TYPES
 from cayu.sessions.memory import InMemorySessionStore
+from cayu.sessions.records import SessionToolEffectPending
 from cayu.sessions.recovery import IncompleteSessionRecoveryRequest
 from cayu.sessions.requests import ResumeRequest, RunRequest
 from cayu.storage.sqlite import SQLiteSessionStore
@@ -673,7 +673,7 @@ def test_runtime_unknown_external_effect_preserves_round_and_prevents_resume_dis
                 event.type.value in {"tool.call.completed", "tool.call.failed"}
                 for event in await store.load_events("effect-unknown")
             )
-        with suppress(ToolEffectReconciliationRequired):
+        with pytest.raises(SessionToolEffectPending):
             _ = [
                 event
                 async for event in app.resume(

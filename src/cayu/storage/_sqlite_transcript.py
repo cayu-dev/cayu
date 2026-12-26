@@ -390,6 +390,35 @@ async def replace_initial_transcript_messages(
     await run_write(statement)
 
 
+def append_deferred_input(connection: sqlite3.Connection, session_id: str) -> None:
+    """Move a session's deferred input into its transcript, inside the caller's transaction."""
+
+    row = connection.execute(
+        "SELECT interaction_id, source_messages_json "
+        "FROM cayu_deferred_interaction_inputs WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    if row is None:
+        return
+    deferred = deferred_interaction_input_from_storage_payload(
+        row["interaction_id"],
+        json.loads(row["source_messages_json"]),
+    )
+    connection.executemany(
+        "INSERT INTO cayu_transcript_messages "
+        "(session_id, role, interaction_id, message_json, "
+        "transcript_search_document, message_bytes) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            sqlite_records.transcript_row(session_id, deferred.interaction_id, message)
+            for message in deferred.source_messages
+        ],
+    )
+    connection.execute(
+        "DELETE FROM cayu_deferred_interaction_inputs WHERE session_id = ?",
+        (session_id,),
+    )
+
+
 async def materialize_deferred_interaction_input(
     run_write: SQLiteOperationRunner,
     session_id: str,
@@ -411,8 +440,7 @@ async def materialize_deferred_interaction_input(
                 raise KeyError(f"Session not found: {session_id}")
             _assert_session_run_epoch(session_id, session)
             row = connection.execute(
-                "SELECT interaction_id, source_messages_json "
-                "FROM cayu_deferred_interaction_inputs WHERE session_id = ?",
+                "SELECT interaction_id FROM cayu_deferred_interaction_inputs WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
             if row is None:
@@ -422,24 +450,7 @@ async def materialize_deferred_interaction_input(
                 raise RuntimeError("Deferred interaction input belongs to another interaction.")
             for owner in closure_owners((session_id,), connection=connection):
                 _check_closure_lineage_owner(owner, (session_id,))
-            deferred = deferred_interaction_input_from_storage_payload(
-                row["interaction_id"],
-                json.loads(row["source_messages_json"]),
-            )
-            messages = deferred.source_messages
-            connection.executemany(
-                "INSERT INTO cayu_transcript_messages "
-                "(session_id, role, interaction_id, message_json, "
-                "transcript_search_document, message_bytes) VALUES (?, ?, ?, ?, ?, ?)",
-                [
-                    sqlite_records.transcript_row(session_id, interaction_id, message)
-                    for message in messages
-                ],
-            )
-            connection.execute(
-                "DELETE FROM cayu_deferred_interaction_inputs WHERE session_id = ?",
-                (session_id,),
-            )
+            append_deferred_input(connection, session_id)
             touch_activity(connection, session_id, ownership_clock())
             connection.commit()
             return True

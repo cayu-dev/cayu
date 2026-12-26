@@ -878,12 +878,9 @@ def test_a_late_failure_leaves_a_recovered_approval_that_can_be_retired(
     stores, backend, retire, monkeypatch
 ) -> None:
     failed = asyncio.run(_fail_beside_a_recovered_approval(stores, monkeypatch, retire=retire))
-    # Only a close also takes up the message that waited behind the round.
-    retired = (
-        {"status": SessionStatus.INTERRUPTED, "pending": [], "message": True}
-        if retire == "stop"
-        else {"status": SessionStatus.FAILED, "pending": [], "message": False}
-    )
+    # Neither leaves the message behind: a stop delivers it, and a close ends the session.
+    ended = SessionStatus.INTERRUPTED if retire == "stop" else SessionStatus.FAILED
+    retired = {"status": ended, "pending": [], "message": False}
     assert failed == {
         "events": [
             EventType.INTERACTION_RESUMED,

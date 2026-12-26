@@ -16,6 +16,7 @@ from cayu.messages import Message
 from cayu.providers.base import ModelStreamEvent
 from cayu.runners._diagnostics import tag_runner_failure_phase
 from cayu.runners.base import ExecCommand, Runner
+from cayu.sessions.records import SessionToolEffectPending
 from cayu.sessions.requests import ResumeRequest, RunRequest
 from cayu.storage.sqlite import SQLiteSessionStore
 from cayu.tools.base import Tool, ToolContext, ToolResult, ToolSpec
@@ -98,16 +99,16 @@ def verify_durable_failure(tmp_path, runner, command, number, phase, *, abandon_
     )
     checkpoint = asyncio.run(app.session_store.load_checkpoint("failure-evidence"))
     assert checkpoint is not None and "pending_tool_round" in checkpoint
-    resumed = asyncio.run(
-        collect_resume_events(
-            app,
-            ResumeRequest(
-                session_id="failure-evidence",
-                messages=[Message.text("user", "continue")],
-            ),
+    with pytest.raises(SessionToolEffectPending):
+        asyncio.run(
+            collect_resume_events(
+                app,
+                ResumeRequest(
+                    session_id="failure-evidence",
+                    messages=[Message.text("user", "continue")],
+                ),
+            )
         )
-    )
-    assert resumed[-1].type is EventType.SESSION_INTERRUPTED
     durable = asyncio.run(app.session_store.load_events("failure-evidence"))
     for kind in (
         EventType.RUNNER_EXEC_STARTED,

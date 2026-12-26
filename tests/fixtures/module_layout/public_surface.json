@@ -4157,6 +4157,7 @@
           "SessionStateSnapshot",
           "SessionStatus",
           "SessionStatusConflict",
+          "SessionToolEffectPending",
           "SessionWakeCheckpointPending",
           "TranscriptRecord",
           "copy_session_user_metadata",

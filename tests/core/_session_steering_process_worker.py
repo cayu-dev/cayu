@@ -16,7 +16,7 @@ from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.execution_profiles import active_invocation_execution_profile_from_checkpoint
 from cayu.runtime.session_steering import StopAfterCurrentToolRoundRequest
 from cayu.sessions.messaging import EnqueueSessionMessageRequest
-from cayu.sessions.records import SessionStatus
+from cayu.sessions.records import SessionStatus, SessionToolEffectPending
 from cayu.sessions.recovery import IncompleteSessionRecoveryRequest
 from cayu.sessions.requests import ResumeRequest, RunRequest
 from cayu.storage.postgres import PostgresSessionStore
@@ -171,8 +171,12 @@ async def execute(mode: str, backend: str, directory: Path) -> None:
                 )
             )
         )
-        async for _ in stream:
-            pass
+        try:
+            async for _ in stream:
+                pass
+        except SessionToolEffectPending:
+            # The previous owner died inside the call: a new message is refused.
+            assert mode == "resume"
         session = await store.load(SESSION_ID)
         assert session is not None
         print(json.dumps({"status": session.status.value}), flush=True)

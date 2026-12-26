@@ -65,8 +65,8 @@ def _respond(request: ModelRequest) -> list[ModelStreamEvent]:
     return [ModelStreamEvent.text_delta("done"), ModelStreamEvent.completed()]
 
 
-def _app(store, tool: SideEffectTool, *, asks: bool) -> CayuApp:
-    app = CayuApp(session_store=store, enable_logging=False)
+def _app(store, tool: SideEffectTool, *, asks: bool, **options: Any) -> CayuApp:
+    app = CayuApp(session_store=store, enable_logging=False, **options)
     app.register_provider(_StableScriptedProvider(response_factory=_respond), default=True)
     policy = {"tool_policy": _StableApprovalPolicy()} if asks else {}
     app.register_agent(AgentSpec(name="worker", model="scripted-model"), tools=[tool], **policy)

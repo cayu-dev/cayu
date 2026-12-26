@@ -16,6 +16,7 @@ from cayu.runtime import _prompt_transition, _session_operation_state
 from cayu.runtime._interruption_coordinator import (
     _PENDING_INTERRUPTION_CASCADE_CHECKPOINT_KEY,
 )
+from cayu.runtime._tool_effect_state import ToolEffectStateOwner
 from cayu.runtime.provider_operations import (
     pending_provider_operation_disposition_from_checkpoint,
 )
@@ -27,6 +28,7 @@ from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
     active_invocation_execution_profile_is_released,
 )
+from cayu.sessions._foreground_child_checkpoint import foreground_child_state_from_checkpoint
 from cayu.sessions._invocation_lifecycle import invocation_lifecycle_receipt_history_present
 from cayu.sessions._terminal_evidence import _session_run_operation_from_checkpoint
 from cayu.sessions.authority import SessionRunFenced
@@ -35,6 +37,7 @@ from cayu.sessions.records import (
     SessionApprovalCheckpointPending,
     SessionInputCheckpointPending,
     SessionStatus,
+    SessionToolEffectPending,
     SessionWakeCheckpointPending,
 )
 from cayu.vaults.redaction import SecretRedactor
@@ -43,8 +46,10 @@ if TYPE_CHECKING:
     from cayu.egress.transitions import EgressAuthorityTransitionRecord
     from cayu.events import Event
     from cayu.execution_profiles import ExecutionProfileIdentity
+    from cayu.runtime._runtime_records import RegisteredAgentState
     from cayu.runtime._session_engine import SessionEngine
     from cayu.runtime._session_run.resume_preparation import _ResumePreparation
+    from cayu.sessions.store import SessionStore
 
 
 class _ExpiredIncompleteRecoveryClaim(Exception):
@@ -139,6 +144,36 @@ async def _replay_after_conflict(
         expected_run_epoch=current.run_epoch if newer is not None else None,
         participant_context=preparation.participant_context,
     )
+
+
+async def _refuse_message_behind_unknown_effect(
+    store: SessionStore,
+    session: Session,
+    checkpoint: dict[str, Any] | None,
+    registered_agent: RegisteredAgentState,
+) -> None:
+    """Refuse a message that no turn could read while a call's outside effect is unknown.
+
+    A call that recovers its own outcome, or that waits for a child session, is left to
+    the run: it may confirm the outcome and then read the message.
+    """
+    pending_round = pending_round_reader.pending_tool_round_from_checkpoint(checkpoint)
+    if pending_round is None or foreground_child_state_from_checkpoint(checkpoint)[0] is not None:
+        return
+    effects = ToolEffectStateOwner(store)
+    for call in pending_round.tool_calls:
+        tool = registered_agent.executable_tool(call.tool_name)
+        if (
+            tool is None
+            or tool.durable_tool_recovery is not None
+            or tool.child_session_recovery is not None
+        ):
+            continue
+        effect = await effects.resolve_call(
+            session, tool_round_id=pending_round.tool_round_id, tool_call_id=call.tool_call_id
+        )
+        if effect is not None and effect.state in {"executing", "outcome_unknown"}:
+            raise SessionToolEffectPending(tool_name=call.tool_name, tool_call_id=call.tool_call_id)
 
 
 def _reject_pending_provider_operation_disposition(

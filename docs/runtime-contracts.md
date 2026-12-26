@@ -32,9 +32,18 @@ recovered it. Calls that finished keep their results and the others get an inter
 result. An approval that the round was waiting for is retired with it, and a message
 that was held behind the round enters the transcript after the results. The one
 exception is a call whose outside effect is unknown: its round stays open until that
-effect is settled. A stop during the setup of the `resume` that was to recover the round
-closes it too, unless the transcript can't be read then: the next run recovers the round. A consumer that closes the stream without a stop only cuts the run
-off, and leaves the round to the next run.
+effect is settled, and until then `resume` refuses a new message with
+`SessionToolEffectPending`. A stop during the setup of the `resume` that was to recover
+the round closes it too, unless the transcript can't be read then: the next run recovers
+the round. A consumer that closes the stream without a stop only cuts the run off, and
+leaves the round to the next run. A run that is closed or cancelled after it asked for an
+approval still pauses for that approval, so it can be answered.
+
+However the run that asked for an approval ends, a stop retires the approval with its
+round, and any other ending leaves both, so the approval can still be answered. That
+includes a run whose execution deadline passes before the pause is stored: it ends as
+that limit, and the approval waits. After a failure or a lost worker, call
+`recover_incomplete_session` first.
 
 ## Public imports and optional dependencies
 
@@ -2209,6 +2218,18 @@ except (
     # as unresolved rather than inferring authority from the exception alone.
 ```
 
+`resume` and `send_turn` raise a fourth subclass, `SessionToolEffectPending`, when a
+tool call of the session's open round may have taken effect outside and its outcome is
+unknown. Its `tool_name` and `tool_call_id` name the call. The message is not stored, so
+it is still the caller's, even if `resume` first recovered an abandoned run and updated
+the session. Settle the call with `reconcile_tool_effect(...)` and send the message
+again, or queue the message with `EnqueueSessionMessageRequest(admit_idle=True)`. A
+queued dispatch to such a session fails with this reason, so it doesn't hold up the
+queue. When a recovered task's handler raises it, the task worker hands the task back
+and leaves it open. A tool that recovers its own outcome,
+and a call that waits for a child session, do not refuse the message: the run looks for
+the outcome first, and stops again if it is still unknown.
+
 `CayuApp.reconcile_orphaned_sessions(inactive_for_seconds=3600)` ends the runs a lost
 worker left holding sessions `running`, such as one a deploy replaced mid-run. Each
 `running` or `interrupting` session inactive for the window whose owner is provably
@@ -3812,6 +3833,12 @@ to lease-bearing checkpoint/event publications without creating a terminal
 operation record.
 
 Custom `SessionStore` implementations must also implement the interaction-admission transaction. `create(...)` and `transition_status_and_checkpoint(...)` accept optional interaction admission data and must persist the run-epoch claim, `interaction.started` side-effect handoff, and either attributed transcript messages or a private deferred source batch as one commit. First-interaction creation must persist the pending initial-authority marker in that same commit; when runtime-authenticated initial-transcript authority is present, its complete initial projection must be retained in the same private deferred record. The transition can instead name an existing open interaction when crash recovery must precede the admitted source batch. `replace_initial_transcript_messages(...)` materializes the ordered initial transcript and clears its authority marker without an externally visible intermediate form; its bounded `runtime_suffix_count` places runtime-owned acquisition markers after the exact admitted source segment while attributing both segments to the interaction, and a retained authenticated projection must match the complete replacement exactly. `materialize_deferred_interaction_input(...)` appends the source-only fallback used before terminalization while retaining that marker, and `load_deferred_interaction_input(...)` exposes a detached snapshot for complete export. These methods are required; a store that cannot provide their atomicity is not interaction-safe. Prerelease pending model/tool recovery state without an open interaction is rejected rather than migrated into the new lifecycle.
+
+`transition_status_and_checkpoint(...)` also accepts `materialize_deferred_input`. With it,
+the store appends the session's deferred interaction input to the transcript, under the
+interaction that the input was admitted with, and clears it in the same transaction as the
+status and the checkpoint. The runtime passes it only when an operator stop retires a
+paused round that input was held behind.
 
 Branch-local runtime authority may require operation records to exist before a
 session becomes visible. Stores that implement this boundary set
@@ -8954,9 +8981,9 @@ failure publishes `task.failed`, `interaction.paused`, `turn.completed`, and
   approval can't be approved or denied, because its task has failed.
   `recover_incomplete_session` returns the session to `interrupted` with the approval
   pending, and `interrupt_session` or `close_session` then retires the approval and its
-  round. After `interrupt_session`, the input kept behind the round still blocks every
-  later run of the session. `close_session` clears that input too and ends the session
-  for good.
+  round. `interrupt_session` also moves the input kept behind the round into the
+  transcript, so the next run reads it. `close_session` clears that input and ends the
+  session for good.
 
 Nothing moves a failed session on from an external-event wait, a question or a sleep,
 so a failure beside one of those elects its decision as usual.

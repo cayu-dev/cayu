@@ -3770,6 +3770,7 @@ class SQLiteSessionStore(
         require_no_active_model_completion_dispatch: bool = False,
         temporary_service_admission: TemporaryServiceAdmission | None = None,
         deadline_admission: deadline_replacement.ExecutionDeadlineAdmission | None = None,
+        materialize_deferred_input: bool = False,
     ) -> Session:
         from cayu.sessions._temporary_continuation_scope import prepare_temporary_transition
         from cayu.sessions.pending_actions import pending_action_event_storage_values
@@ -4260,6 +4261,8 @@ class SQLiteSessionStore(
                             self._connection, session_id, transformed_checkpoint, updated_at
                         ),
                     )
+                if admission is None and materialize_deferred_input:
+                    transcript_ops.append_deferred_input(self._connection, session_id)
                 if admission is not None:
                     started_event = admission.started_event
                     interaction_id = admission.interaction_id

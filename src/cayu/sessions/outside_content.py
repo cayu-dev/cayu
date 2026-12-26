@@ -52,6 +52,7 @@ from cayu.sessions.records import (
     SessionApprovalCheckpointPending,
     SessionInputCheckpointPending,
     SessionStatus,
+    SessionToolEffectPending,
     SessionWakeCheckpointPending,
 )
 from cayu.sessions.requests import ResumeRequest, resume_for_later_content
@@ -81,6 +82,7 @@ _HOLDING_REASONS = frozenset(
 _WAITS_FOR_A_DECISION = (
     SessionApprovalCheckpointPending,
     SessionInputCheckpointPending,
+    SessionToolEffectPending,
     SessionWakeCheckpointPending,
 )
 

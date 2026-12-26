@@ -3420,6 +3420,7 @@ class PostgresSessionStore(
         require_no_active_model_completion_dispatch: bool = False,
         temporary_service_admission: TemporaryServiceAdmission | None = None,
         deadline_admission: deadline_replacement.ExecutionDeadlineAdmission | None = None,
+        materialize_deferred_input: bool = False,
     ) -> Session:
         from cayu.sessions._temporary_continuation_scope import prepare_temporary_transition
         from cayu.sessions.pending_actions import pending_action_event_storage_values
@@ -3894,6 +3895,8 @@ class PostgresSessionStore(
                         await self._upsert_checkpoint(
                             cur, session_id, transformed_checkpoint, updated_at
                         )
+                    if admission is None and materialize_deferred_input:
+                        await transcript_ops.append_deferred_input(cur, session_id)
                     if admission is not None:
                         interaction_id = admission.interaction_id
                         source_messages = list(admission.source_messages)

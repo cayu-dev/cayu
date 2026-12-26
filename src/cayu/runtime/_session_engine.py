@@ -4371,6 +4371,10 @@ class SessionEngine(BeforeStopPolicies):
         checkpoint = await reconcile_prompts(checkpoint, persist=False)
         validate_resumable_checkpoint(loaded_session, checkpoint)
         _session_checkpoint_admission._require_released_predecessor(loaded_session, checkpoint)
+        if required_foreground_continuation is None:
+            await _session_checkpoint_admission._refuse_message_behind_unknown_effect(
+                self.session_store, loaded_session, checkpoint, registered_agent
+            )
         # An in-flight provider dispatch has an ambiguous external outcome and
         # must reject resume without mutating the session. Check that boundary
         # before terminal-evidence reconciliation, which may perform a fenced
@@ -6746,11 +6750,16 @@ class SessionEngine(BeforeStopPolicies):
             deadline_expired = expired_execution_deadline() is not None
 
             async def close_cancelled_tool_round() -> None:
-                if close_new_pending_round_on_interrupt:
+                nonlocal terminal_event
+                if not deadline_expired:
+                    terminal_event = await publish_approval_pause_of_cut_off_run()
+                if terminal_event is None and close_new_pending_round_on_interrupt:
                     await close_open_tool_round()
 
             async def finalize_cancelled_session() -> None:
                 nonlocal terminal_event
+                if terminal_event is not None:
+                    return
                 await materialize_deferred_messages_after_failure()
                 terminal_event = await finalize_abandoned_run(
                     deadline_expired,
@@ -6832,6 +6841,23 @@ class SessionEngine(BeforeStopPolicies):
             settled.extend(await close_round_of_stopped_run())
             await publish_stop()
             settled.extend(stop_events)
+
+        def pause_for_approval(required: ToolApprovalRequired) -> AsyncGenerator[Event, None]:
+            nonlocal decided_outcome
+            decided_outcome = self._session_outcomes.pause_for_tool_approval(
+                outcome_context(),
+                exc=required,
+                materialize_deferred_messages_after_failure=materialize_deferred_messages_after_failure,
+            )
+            return decided_outcome
+
+        async def publish_approval_pause_of_cut_off_run() -> Event | None:
+            return await self._interruption_cleanup.publish_approval_pause_of_cut_off_run(
+                session=outcome_state.session,
+                pause=pause_for_approval,
+                settle_stop=settle_stop_that_ended_pause,
+                on_published=decided_outcome_published,
+            )
 
         async def publish_pause(pause: AsyncGenerator[Event, None]) -> AsyncGenerator[Event, None]:
             """Publish a pause, or the stop that cancelled its write or beat it to the store."""
@@ -9205,16 +9231,30 @@ class SessionEngine(BeforeStopPolicies):
                 async for event in completion_stream:
                     yield event
         except ToolApprovalRequired as exc:
-            decided_outcome = self._session_outcomes.pause_for_tool_approval(
-                outcome_context(),
-                exc=exc,
-                materialize_deferred_messages_after_failure=materialize_deferred_messages_after_failure,
-            )
-            # An approval pause has always been settled by its own publication,
-            # even when the run ends before its transition commits. Only a stop that
-            # lands first withdraws this.
+            approval_pause = pause_for_approval(exc)
+            # An approval pause is settled by its own publication, even when the run
+            # ends before its transition commits: settlement then publishes it again.
+            # Only a stop that lands first withdraws this.
             retain_decided_outcome()
-            async with contextlib.aclosing(publish_pause(decided_outcome)) as pause_events:
+            assert run_ledger is not None
+
+            async def finish_approval_pause() -> bool:
+                if await drain_event_stream(approval_pause):
+                    return True
+                live = await self.session_store.load(outcome_state.session.id)
+                if (
+                    expired_execution_deadline() is None
+                    or live is None
+                    or live.status is not SessionStatus.RUNNING
+                ):
+                    # Also when a stop came before the deadline, or the deadline's own
+                    # settlement has ended the session already.
+                    return await publish_approval_pause_of_cut_off_run() is not None
+                await materialize_deferred_messages_after_failure()
+                return await finalize_abandoned_run(True) is not None
+
+            run_ledger.decided(finish_approval_pause)
+            async with contextlib.aclosing(publish_pause(approval_pause)) as pause_events:
                 async for event in pause_events:
                     yield event
         except SessionWakeScheduled as exc:
@@ -9621,7 +9661,9 @@ class SessionEngine(BeforeStopPolicies):
             await materialize_deferred_messages_after_failure()
 
             async def finalize_closed_session() -> None:
-                await finalize_abandoned_run(expired_execution_deadline() is not None)
+                deadline_expired = expired_execution_deadline() is not None
+                if deadline_expired or await publish_approval_pause_of_cut_off_run() is None:
+                    await finalize_abandoned_run(deadline_expired)
 
             try:
                 await self._recovery_ownership.run_cleanup_steps(

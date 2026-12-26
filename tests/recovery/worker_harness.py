@@ -40,7 +40,7 @@ from cayu.runtime.public_authority import (
     PublicAuthorityAliasKeyring,
 )
 from cayu.sessions.queries import SessionQuery
-from cayu.sessions.records import Session, SessionStatus
+from cayu.sessions.records import Session, SessionStatus, SessionToolEffectPending
 from cayu.sessions.recovery import (
     IncompleteSessionRecoveryAction,
     IncompleteSessionRecoveryRequest,
@@ -998,6 +998,20 @@ def _terminal_race_app(
     return app, provider
 
 
+async def _require_refused_resume(app: CayuApp, session_id: str) -> None:
+    """A new message is refused while the killed worker's call has an unknown outcome."""
+
+    request = ResumeRequest(
+        session_id=session_id, messages=[Message.text("user", "Continue after recovery.")]
+    )
+    try:
+        async for _ in app.resume(request):
+            pass
+    except SessionToolEffectPending:
+        return
+    raise AssertionError("a message was accepted behind an unknown external effect")
+
+
 async def _run_ordinary_tool(config: dict[str, Any]) -> dict[str, Any]:
     action = config["action"]
     session_id = config["session_id"]
@@ -1021,13 +1035,7 @@ async def _run_ordinary_tool(config: dict[str, Any]) -> dict[str, Any]:
             recovery = await app.recover_incomplete_session(
                 IncompleteSessionRecoveryRequest(session_id=session_id)
             )
-            async for _ in app.resume(
-                ResumeRequest(
-                    session_id=session_id,
-                    messages=[Message.text("user", "Continue after recovery.")],
-                )
-            ):
-                pass
+            await _require_refused_resume(app, session_id)
             return {"actions": [str(item) for item in recovery.actions]}
 
         if action == "manual":
@@ -1058,13 +1066,7 @@ async def _run_ordinary_tool(config: dict[str, Any]) -> dict[str, Any]:
             await app.recover_incomplete_session(
                 IncompleteSessionRecoveryRequest(session_id=session_id)
             )
-            async for _ in app.resume(
-                ResumeRequest(
-                    session_id=session_id,
-                    messages=[Message.text("user", "Continue after rejected manual recovery.")],
-                )
-            ):
-                pass
+            await _require_refused_resume(app, session_id)
             return {"manual_recovery_rejected": True}
         if action == "plan_manual":
             plan = await app.plan_recovery(
