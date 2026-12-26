@@ -49,6 +49,13 @@ Checks run at two moments, both off until a check is registered: at use, just be
 entries reach the model (``cayu.knowledge.at_use.knowledge_use_notes``), and on a schedule
 through the flag maintenance pass (:func:`knowledge_check_producer`).
 
+What is kept: a wrong verdict's flag and evidence text (read with
+``cayu.knowledge.flags.list_knowledge_flags``), its proposed correction, and the latest
+confirmation of a revision (``KnowledgeStore.read_confirmation``), which replaces the one
+before it. There is no history of check runs. Checks look at kept (active) entries only; to
+check a note before it is kept, such as a quote against its source, use a
+``KnowledgeActivationPolicy`` (``cayu.knowledge.governance``).
+
 How long "still correct" lasts is each check's freshness (``fresh_for``). By default a
 plain check is cheap, comparing what the revision rests on with the source, so it runs on
 every use (``EVERY_USE``), but not again while the revision was confirmed within

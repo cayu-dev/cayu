@@ -295,7 +295,21 @@ def _remember_lifecycle_timeout(value: float) -> float:
 
 
 class RememberKnowledgePolicy(BaseModel):
-    """Application policy for model-authored knowledge writes."""
+    """Application policy for model-authored knowledge writes.
+
+    ``RememberKnowledgeTool`` stores the note, its session, ``basis`` and review status in the
+    knowledge store, so an application needs no notes table and no structured output to save
+    notes from. By default a note waits for a person: list, keep and drop those with
+    ``cayu.storage.KnowledgeReviewWorkflow``.
+
+    To run your own check first, such as whether a quote is in its source, set
+    ``governance`` to a ``KnowledgeGovernanceConfig`` with ``mode="policy_automatic"``, a
+    ``policy_identity`` and a ``policy_version``. Pass this policy as the tool's ``policy``
+    and your check as its ``activation_policy``
+    (``cayu.knowledge.governance.KnowledgeActivationPolicy``, which says what it is shown and
+    what is kept). It is asked about notes that would be written, not about a ``same_as``
+    source or a note already known.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 

@@ -9282,6 +9282,11 @@ class CayuApp(
         *,
         context: CollaborationAccessContext | None = None,
     ) -> AsyncIterator[Event]:
+        """Record a person's decision on a waiting call, then run or deny the call.
+
+        The session keeps the decision, who made it and any edited arguments; what an
+        application need not store, and when to keep the request, is under ``ToolApprovalRequest``.
+        """
         request = copy_public_tool_approval_request(request)
         session_id = await self._resolve_public_session_id(request.session_id)
         await self._recovery_coordinator.require_human_review_resolution_authority(

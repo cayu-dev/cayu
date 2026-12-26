@@ -15,6 +15,12 @@ occurrence as its own item. Resolving a resolved or unknown notice changes nothi
 person acknowledges an open occurrence from the inbox (``cayu inbox acknowledge``), which
 takes it out of the inbox until the application resolves it and raises it again.
 
+So the notice is itself the record that something was already raised: an application needs
+no "already told them" flag. The store keeps one record per key, with who acknowledged it,
+when and why, and never deletes it; read it with ``app.notice_store.get_notice(key)``. It
+keeps the current occurrence only: raising a resolved notice again replaces the previous
+occurrence's text and acknowledgement, so keep a history yourself if you need one.
+
 The parts stand alone. :class:`NoticeStore` is the storage contract,
 :class:`InMemoryNoticeStore` is a process-local store for tests, and
 ``SQLiteNoticeStore`` (``cayu.storage.notices_sqlite``) and ``PostgresNoticeStore``

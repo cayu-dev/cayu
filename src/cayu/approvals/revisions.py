@@ -1,14 +1,20 @@
 """Content-free declaration of the revision a person approved.
 
-The runtime approval primitive is a binary decision on the call the model
-proposed; it cannot see that a person changed the proposal before approving it.
-An application that lets reviewers edit records the change in its own store and
-declares it on the approval with two digests: the version the agent proposed and
-the version the person approved. The runtime validates the declaration on the
-request and publishes it as the approval event's own ``approval_revision`` field,
-outside the bounded audit metadata, so unrelated metadata cannot drop it.
-Supervision queries classify an approval whose digests differ as an edit. Only
-digests cross this boundary, never the content they identify.
+An edit sent as ``ToolApprovalRequest.arguments`` needs no declaration: Cayu stores the
+edited arguments with the decision, runs them, and publishes ``ApprovalArgumentsRevision``
+on the approval event. That names the changed fields, not their values;
+``ToolCallProposalOutcome`` says when the values can be read after the call settled. The
+declaration below is for an edit made outside the call's arguments.
+
+The runtime cannot see a change a person made in the application's own store
+before approving the call. An application that lets reviewers edit there
+records the change in that store and declares it on the approval with two
+digests: the version the agent proposed and the version the person approved.
+The runtime validates the declaration on the request and publishes it as the
+approval event's own ``approval_revision`` field, outside the bounded audit
+metadata, so unrelated metadata cannot drop it. Supervision queries classify an
+approval whose digests differ as an edit. Only digests cross this boundary,
+never the content they identify.
 """
 
 from __future__ import annotations

@@ -4,6 +4,11 @@ The proposal session is the whole record. It says whether the call was raised, w
 of it, and which process owns it, so a repeat of the request only has to read it, or to
 continue it when its owner is lost. Continuing goes through ``app.resume``, which fences
 the lost owner and decides whether an interrupted call may run again.
+
+The record lasts as long as the session: across restarts in a durable session store, and
+until the session is deleted. An application stores only the session id, or what it builds
+the id from, and reads the outcome back by asking again or with
+``CayuApp.read_tool_call_proposal``.
 """
 
 from __future__ import annotations

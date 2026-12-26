@@ -3,6 +3,9 @@
 This module decides whether an exact generated knowledge candidate may become
 active.  It never schedules work and never persists data; the knowledge store
 atomically records validated authority beside the resulting revision.
+
+``KnowledgeActivationPolicy`` is where an application's own check of a new note goes, such
+as looking up a quote in its source, instead of saving notes with code of its own.
 """
 
 from __future__ import annotations
@@ -33,7 +36,16 @@ _RETAINED_ACTIVATION_POLICY_TASKS_LOCK = Lock()
 
 
 class KnowledgeActivationPolicy(Protocol):
-    """Application authority for one copied, bounded activation request."""
+    """Application authority for one copied, bounded activation request.
+
+    Give it to ``RememberKnowledgeTool(activation_policy=...)`` to check each new note before
+    it is stored: ``activate`` keeps it, ``route_to_review`` stores it for a person and
+    ``reject`` stores nothing. The decision's ``code`` and ``annotations`` are kept with the
+    revision; read them with ``KnowledgeStore.load_entry_activation_receipt``. A rejection
+    leaves no receipt. The request holds the note's text and its session
+    (``candidate_entry.source_id``) but not its ``basis`` or ``valid_until``; a tool policy
+    guard (``cayu.tools.policy.GuardedToolPolicy``) sees those in the call's arguments.
+    """
 
     async def decide_activation(
         self,

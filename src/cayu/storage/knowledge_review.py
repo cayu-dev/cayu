@@ -1,3 +1,9 @@
+"""Reviewing knowledge that waits for a person: list it, keep it, drop it, archive it.
+
+The knowledge store keeps each decision with the revision it made, until the entry is
+deleted; ``KnowledgeReviewWorkflow`` says how to read it back.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -278,6 +284,13 @@ class KnowledgeReviewWorkflow:
     entries) can show what it archived and replay its decisions, while the agent's
     search and recall still see no archived entry. Pass ``review_access_scope`` to read
     through another scope, such as ``access_scope`` itself to show no archived entries.
+
+    Cayu keeps who decided and the ``annotations`` given: ``load_review_approval`` reads an
+    approval by its ``operation_id``, and ``archived_decision`` who dropped or archived an
+    entry and why. So store no copy of the decision. Drop with ``reject_reviewed``; plain
+    ``reject`` records no reviewer. The workflow calls no check of yours: run one on what
+    ``get_pending`` returns before ``approve``, or before the note is stored, with a
+    ``KnowledgeActivationPolicy`` (``cayu.knowledge.governance``).
     """
 
     def __init__(

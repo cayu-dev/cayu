@@ -110,6 +110,12 @@ class WorkflowEntrances:
         A proposal with a registered secret anywhere in its tool name, call ID,
         argument keys or values is refused, because it is recorded in the
         session transcript.
+
+        The session keeps the exact call, its approval and its result until the session is
+        deleted; with a durable session store they survive a restart. Pass your own
+        ``session_id``, store only that, and read the rest back with
+        ``read_tool_call_proposal``. A second proposal under the same id raises
+        ``ValueError``; ``run_tool_call_once`` reads the first one back instead.
         """
         from cayu.approvals.proposals import (
             ToolCallProposalOutcome,
@@ -163,6 +169,12 @@ class WorkflowEntrances:
 
         A session created for another agent, tool or arguments raises
         ``RunOnceMismatch``. Attach a call to a task with ``propose_tool_call``.
+
+        The session is the record that the call was made and what it returned, kept until
+        the session is deleted, so an application needs no "sent" column of its own. An
+        approval cut off before the tool started can read ``pending_approval`` or
+        ``unsettled``. This method doesn't finish it: repeat the same
+        ``resolve_tool_approval`` request.
         """
         from cayu.runtime._tool_call_once import run_tool_call_once
 

@@ -8,6 +8,13 @@ person's reason mean something to it (``duplicate: #12``). Before proposing, ask
 
 A denial holds while the fingerprint is exactly the one denied. Any other rule (a cost
 that moved, evidence of a new kind, a similar title) is the application's own callable.
+
+The entry holds who denied it, when, the reason the outcome had, the subject and the
+fingerprint. It has no expiry: it holds until someone archives or deletes it, also after
+the proposal's session is deleted, and across a restart when the knowledge store is
+durable. So an application needs no table of rejected proposals. The proposed arguments
+aren't kept in it. Where the outcome has no reason (``ToolApprovalRequest`` says in which
+environments), every denial there gets the ``default_kind``.
 """
 
 from __future__ import annotations
@@ -88,6 +95,10 @@ class DenialMemory:
     ``kinds`` are the reason prefixes the application acts on and ``default_kind`` is what
     a reason without one means. ``namespace``, ``labels``, ``visibility`` and
     ``access_scope`` say where the entries live and who shares them, as for any knowledge.
+
+    Read what is kept with ``denials_for`` (every active denial of a subject) or
+    ``standing``. Nothing is written here until ``record`` is called, which can happen any
+    time while the proposal's session exists, since that session has the denial.
     """
 
     def __init__(

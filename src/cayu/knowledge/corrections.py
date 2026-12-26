@@ -24,6 +24,12 @@ same audience and retention as the revision it corrects. A proposal is written a
 through the access scope of whoever found the revision wrong: a reader whose scope admits
 no pending entries can't write one or see it.
 
+The knowledge store keeps the proposal and what became of it, until the entry is
+deleted: ``KnowledgeReviewWorkflow.kept_correction`` reads who kept it, when and why,
+and ``KnowledgeReviewWorkflow.archived_decision`` who dropped it with
+``reject_reviewed`` and why. An application needs no table of suggested fixes or of the
+decisions on them.
+
 With ``KnowledgeChecks(wrong="correct")``, or where the application's rule for new
 knowledge keeps it without review, the correction skips the proposal: it is published at
 once as the entry's next revision, the same edit a keep makes, in the check's name

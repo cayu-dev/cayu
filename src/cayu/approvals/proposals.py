@@ -14,6 +14,12 @@ the same as for a model-raised call. No model provider is called.
 ``CayuApp.propose_tool_call`` runs that request and summarizes the outcome. Run
 the request yourself instead to attach it to a durable task (pass ``task_id``,
 ``task_worker_id`` and ``task_lease_expires_at``) or to stream its events.
+
+The session keeps the exact call, the wait, the decision and the result until the
+session is deleted, across a restart when the application uses a durable session store
+(SQLite or PostgreSQL). ``CayuApp.read_tool_call_proposal`` reads where the call stands
+from its session id, so an application needs no approval table of its own. What it may
+still have to keep is under ``ToolApprovalRequest``.
 """
 
 from __future__ import annotations
@@ -133,6 +139,17 @@ class ToolCallProposalOutcome(BaseModel):
     may have had its effect. ``abandoned`` says that the session ended without its work
     finished and Cayu will never continue it, so an ``unsettled`` call stays unsettled;
     without it, the session can still be recovered.
+
+    Cayu keeps all of this with the session: store the session id and read the outcome again
+    with ``CayuApp.read_tool_call_proposal``. The outcome holds neither the call's arguments
+    nor the reason given with an approval. After the tool ran,
+    ``RunOutcome.from_events(await app.session_store.load_events(session_id)).tool_calls``
+    has the proposed (``requested_arguments``) and run (``effective_arguments``) arguments,
+    with secrets redacted. They are ``None`` for a denied call, a call settled with
+    ``recover_tool_approval``, a tool that keeps its arguments private, and an approval in a
+    round of several calls, so keep a copy if you must show those later. The ``reason`` of
+    an approval is on its ``tool.call.approved`` event. In some environments neither an
+    approval nor a denial has its reason (``ToolApprovalRequest`` says which).
 
     ``approval_refusal`` says why approving a ``pending_approval`` call would be
     refused by the application that read it, for example after a deploy changed the

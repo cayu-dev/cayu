@@ -492,9 +492,14 @@ async def knowledge_use_notes(
     A flag's text, and a proposed correction's in place of its revision, are given only
     when the reader's own knowledge scope covers the audience recorded with them
     (``knowledge_evidence_shown``); otherwise the flag shows with its title and reason
-    alone. The reader's scope is ``reader_scope``, or ``knowledge``'s, as its reads are
-    narrowed where it reads (``resolve_read_scope``), worked out only when such a flag
-    or correction is about to be shown, within ``timeout_seconds``.
+    alone. The notes themselves are worked out on each call and not stored. What lasts
+    is what they are read from: the flags
+    (``cayu.knowledge.flags.list_knowledge_flags``) and the confirmations the checks
+    record (``KnowledgeStore.read_confirmation``), so an application showing knowledge
+    itself calls this instead of keeping its own marks. The reader's scope is
+    ``reader_scope``, or ``knowledge``'s, as its reads are narrowed where it reads
+    (``resolve_read_scope``), worked out only when such a flag or correction is about to
+    be shown, within ``timeout_seconds``.
     """
 
     wanted = list(dict.fromkeys(refs))

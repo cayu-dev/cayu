@@ -57,6 +57,10 @@ class NoticeEntrances:
         ``reopen`` while the notice is still that acknowledged occurrence. Title and text
         pass through the app's secret redactor before the store sees them, so a cut to
         fit the record never keeps part of a secret the redactor would have hidden.
+
+        The notice store remembers that ``key`` was raised, across a restart when it is
+        durable, so call this on every pass instead of storing that you already did.
+        ``notice_store.get_notice(key)`` reads the notice and who acknowledged it.
         """
 
         notice = await self._require_notice_store().raise_notice(

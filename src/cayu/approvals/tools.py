@@ -1,3 +1,11 @@
+"""Requests that decide a waiting tool call, and the records of one that waits.
+
+A waiting call and its exact arguments are kept in its session's checkpoint, and the
+decision in the session too, so both survive a restart when the session store is durable.
+``ToolApprovalRequest`` says how to read a decision back and what an application may still
+have to keep.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
@@ -122,6 +130,31 @@ class ToolApprovalRequest(BaseModel):
     adopted without it when no policy is configured. Either way the paused calls
     are first checked again against the current tools and tool policy, and the
     approval still covers only the exact call and arguments it was requested for.
+    An adoption is kept with its ``reason``, actor and policy in the session's
+    ``session.execution_profile.decided`` event, so it needs no record of your own.
+
+    What Cayu keeps: the exact arguments of the waiting call until it settles, with edited
+    ``arguments`` stored beside them before the tool runs; and the decision and
+    ``resolved_by`` (without ``claims``) in the session's events until the session is
+    deleted. ``CayuApp.read_tool_call_proposal`` returns who decided a proposed call and
+    when; for any call, read its ``tool.call.approved`` or ``tool.call.approval_denied``
+    event with ``app.session_store.load_events``. So don't copy the call or the decision
+    into a table so that a restart can replay it.
+
+    What it may not keep: the event has the redacted ``reason`` and bounded ``metadata``
+    only when the call's environment has a static secret scope. With a vault, a credential
+    proxy or an environment factory that doesn't declare that scope it has neither. The
+    arguments can be missing after the call settled (see ``ToolCallProposalOutcome``). Keep
+    your own copy of any of these you must show later.
+
+    Sending an equal request again after the call settled runs nothing, and a different
+    one is refused. The limit: when work stops after the decision is stored but
+    before the tool starts, only an equal request (decision, ``arguments``, ``reason``,
+    ``metadata``, ``resolved_by`` with its claims, ``review_reference``) finishes the call.
+    Cayu keeps a digest of the request, not a copy to send again. Unless whoever sent it can
+    repeat it, keep the request until ``resolve_tool_approval`` yields a
+    ``session.checkpointed`` event with ``cleared`` true. The stream can end with
+    ``session.interrupted`` before that, and the same request is then still needed.
     """
 
     model_config = ConfigDict(

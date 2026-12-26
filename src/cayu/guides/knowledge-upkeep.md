@@ -203,6 +203,16 @@ asks it of the model's new notes only. A note without one is refused before your
 sees the call, so nobody is asked to approve a note that can't be kept; the model is told
 what is missing. Passing `same_as` to add a source to an existing entry needs no basis.
 
+To check a note with your own code before it is kept, such as whether its quote is in the
+source, still let the model use `remember_knowledge`. Give `RememberKnowledgeTool` a
+`KnowledgeActivationPolicy` as `activation_policy=`, and a `RememberKnowledgePolicy` as
+`policy=` whose `governance` is `KnowledgeGovernanceConfig(mode="policy_automatic",
+policy_identity=..., policy_version=...)`. The activation policy answers `activate`,
+`route_to_review` or `reject` for each new note, and Cayu keeps its
+code and annotations with a note it stored (`load_entry_activation_receipt`). It is shown
+the note's text and session but not its `basis`; a guard in the agent's `GuardedToolPolicy`
+sees the call's arguments, `basis` included.
+
 ## Keep flags where people can find them
 
 A flag says one exact revision may no longer hold, and why. It is an inbox notice, so it
@@ -233,6 +243,11 @@ cayu knowledge archive ENTRY_ID --reason "No longer offered"
 Confirming records that the revision is still correct and acknowledges its flags; editing
 publishes a new revision, and archiving retires the entry, which settles the flag on the
 old one. Check it worked: `cayu knowledge flags list` no longer lists it.
+
+The notice store keeps each flag with who confirmed it and their reason, so you need no
+table of your own: read them in code with `list_knowledge_flags(app.notice_store,
+statuses=("open", "acknowledged"))` from `cayu.knowledge.flags`. It keeps the latest round
+only. When a resolved flag is raised again, its earlier text and confirmation are replaced.
 
 `cayu knowledge show ENTRY_ID` says when the entry was last confirmed and, as
 `last_confirmed_by`, who or what did: a person, or the registered checks with the ids of

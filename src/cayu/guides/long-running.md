@@ -41,6 +41,21 @@ Pending page resolves it; resolving after the expiry denies the call.
 a crash, so pass it to your provider. Deep guides: `cayu guide durable-operations`
 and `cayu guide tool-effects`.
 
+Cayu keeps the exact arguments of a waiting call, edited ones included, until it settles,
+and the decision and who made it until you delete the session. With SQLite or PostgreSQL
+stores all of it survives a restart, so don't copy it into a table of your own. Read a
+decision from the session's `tool.call.approved` or `tool.call.approval_denied` event.
+
+Two things can be missing there. The event has the person's reason and metadata only
+when the call's environment has a static secret scope: not with a vault, a credential
+proxy, or an environment factory that doesn't declare one. A denied call's event doesn't
+have its arguments. Keep your own copy of either if you must show it later.
+
+Also keep the `ToolApprovalRequest` until `app.resolve_tool_approval(...)` yields a
+`session.checkpointed` event whose payload has `cleared` true. If work stops after the
+decision is stored and before the tool starts, only an equal request finishes the call.
+The stream can end with `session.interrupted` in that state.
+
 ## Approval without a model turn
 
 When your workflow already knows the exact call, use `app.propose_tool_call(...)`.
@@ -74,8 +89,13 @@ A worker that may restart calls `app.run_tool_call_once(...)` with a `session_id
 it proposes the call once, reads it back after that, and finishes one whose worker died
 (`cayu guide lost-worker#send-something-once-from-a-worker`).
 
-The outcome names who answered (`decided_by`, `decided_at`). To withdraw a proposal,
-call `app.close_session(session_id, reason=..., closed_by=..., waiting_on=approval_id)`,
+The outcome names who answered (`decided_by`, `decided_at`), so you can read the
+decision back with only the `session_id`. It leaves out the arguments: once the tool
+ran, `requested_arguments` and `effective_arguments` in
+`RunOutcome.from_events(...).tool_calls` have what was proposed and what ran, with
+secrets redacted. They are `None` when the tool keeps its arguments private or the call
+was settled with `app.recover_tool_approval(...)`. To withdraw a proposal, call
+`app.close_session(session_id, reason=..., closed_by=..., waiting_on=approval_id)`,
 which is refused if a person answered first. It then reads `closed` with that `reason`
 and `closed_by`, so a withdrawal is not mistaken for a person's `denied` or for a lost
 worker's `unsettled`. After a deploy that changed the tool, a call can still wait while
@@ -191,9 +211,10 @@ Call `record` from a watcher of `tool.call.approval_denied` (above) or from the 
 It writes one entry per denied proposal however often it runs, so a worker that dies
 first loses nothing: the denial is still in the session's events. It records only a
 person's denial. An expiry, and a request your application withdrew with
-`app.close_session(...)`, record nothing. People see the entries with `cayu knowledge list
---namespace denials`, and archiving one lets the agent propose that subject again. The
-knowledge scope must allow the namespace.
+`app.close_session(...)`, record nothing. People see the entries with `cayu knowledge
+list --namespace denials`. An entry doesn't expire and outlives the proposal's session,
+and archiving one lets the agent propose that subject again. The knowledge scope must
+allow the namespace.
 
 ## Remembered approvals
 
