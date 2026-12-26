@@ -58,6 +58,7 @@ from cayu.cli._cloud_auth import (
     fresh_cloud_credentials,
     switch_cloud_organization,
 )
+from cayu.cli._cloud_bundle import add_bundle_parser, bundle_command
 from cayu.cli._cloud_case_state import SignedIn
 from cayu.cli._cloud_case_writes import forget_command as cases_forget
 from cayu.cli._cloud_cases import CHANGES as CASES_CHANGES
@@ -1461,6 +1462,7 @@ def _configure_parser(parser: argparse.ArgumentParser) -> None:
         ),
     )
 
+    add_bundle_parser(commands)
     deploy = commands.add_parser(
         "deploy",
         help="Publish an immutable Agent release.",
@@ -2770,7 +2772,7 @@ def _requested_storage_acknowledgement(publication_error: dict[str, Any]) -> tup
 # `organizations tool-guards` are the exceptions among `organizations`: they read and set the
 # acting Organization's own.
 _COMMANDS_OUTSIDE_AN_ORGANIZATION = frozenset(
-    {"context", "evidence", "init", "login", "logout", "organizations"}
+    {"bundle", "context", "evidence", "init", "login", "logout", "organizations"}
 )
 
 
@@ -2824,6 +2826,14 @@ def _execute(arguments: argparse.Namespace) -> dict[str, Any]:
     )
     if arguments.command == "init" and arguments.check:
         return _check_manifest(arguments)
+    if arguments.command == "bundle":
+        # Before anything reads a login, a context or the evidence directory.
+        return bundle_command(
+            arguments,
+            deploy_check=lambda project: _deploy_check(
+                project, skip=arguments.skip_deploy_check, bundling=True
+            ),
+        )
     if arguments.command == "init":
         initialized = initialize_project(
             arguments.path,
@@ -4112,8 +4122,11 @@ def _clear_active_context() -> dict[str, Any]:
     }
 
 
-def _deploy_check(project: ResolvedCloudProject, *, skip: bool) -> dict[str, Any] | None:
-    """Run the local deploy check before anything is uploaded; refuse on blocking findings."""
+def _deploy_check(
+    project: ResolvedCloudProject, *, skip: bool, bundling: bool = False
+) -> dict[str, Any] | None:
+    """Run the local deploy check before anything is uploaded, or, ``bundling``, written;
+    refuse on blocking findings."""
 
     if project.root is None:
         # A repository source is built from its remote revision, not this checkout.
@@ -4142,7 +4155,7 @@ def _deploy_check(project: ResolvedCloudProject, *, skip: bool) -> dict[str, Any
         return None
     if check.status == "failed":
         raise _CloudDeployCheckError(
-            deploy_check_refusal(check),
+            deploy_check_refusal(check, bundling=bundling),
             details={
                 "deploy_check": check.public_dict(),
                 "hint": deploy_check_hint(check),

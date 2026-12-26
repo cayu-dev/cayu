@@ -16,7 +16,7 @@ import subprocess
 import tarfile
 import tempfile
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TypeGuard, cast
@@ -1714,10 +1714,12 @@ def resolve_project(
     manifest_path: Path | None,
     revision: str | None,
     git_provenance: bool = False,
+    files: tuple[Path, ...] | None = None,
 ) -> ResolvedCloudProject:
     """The deployment source. A local directory is archived into its bundle; with
     ``git_provenance``, where that bundle came from in git is read with it, from the files the
-    bundle holds, and carried as ``git_source``."""
+    bundle holds, and carried as ``git_source``. ``files`` names the directory's files to
+    pack, by path relative to it, instead of the ones Git lists there."""
 
     candidate = Path(source).expanduser()
     if candidate.exists():
@@ -1746,7 +1748,9 @@ def resolve_project(
         manifest = CloudProjectManifest.load(selected_manifest)
         relative_manifest = selected_manifest.relative_to(project_root)
         _validate_source_manifest_path(manifest, relative_manifest)
-        bundle, uploaded = _archive_project(project_root, required_file=selected_manifest)
+        bundle, uploaded = _archive_project(
+            project_root, required_file=selected_manifest, files=files
+        )
         git_source = None
         if git_provenance:
             from cayu.cli._cloud_git_source import read_git_source
@@ -2078,11 +2082,14 @@ def _validate_python_build_inputs(root: Path, bundle: bytes) -> None:
             raise CloudSourceInputsError(name, "not a usable file in the upload")
 
 
-def _archive_project(root: Path, *, required_file: Path) -> tuple[bytes, dict[str, UploadedFile]]:
+def _archive_project(
+    root: Path, *, required_file: Path, files: Iterable[Path] | None = None
+) -> tuple[bytes, dict[str, UploadedFile]]:
     """The bundle, and each file it holds by its path relative to ``root``: the files Git
-    doesn't ignore, and ``required_file`` (the selected manifest) even when Git ignores it."""
+    doesn't ignore, and ``required_file`` (the selected manifest) even when Git ignores it.
+    ``files``, when given, are packed instead of the ones Git lists."""
 
-    files = set(_listed_project_files(root))
+    files = set(_listed_project_files(root) if files is None else files)
     files.add(required_file.relative_to(root))
     uploaded: dict[str, UploadedFile] = {}
     buffer = io.BytesIO()

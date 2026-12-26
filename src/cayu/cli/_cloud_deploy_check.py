@@ -37,6 +37,7 @@ from cayu.cli._targets import TargetResolutionError, load_target
 from cayu.cli._worker_process_check import is_cayu_worker_command, worker_command_findings
 from cayu.cli.check import check_project, serve_identity_proxy_findings
 from cayu.cli.project import (
+    CayuProjectConfiguration,
     ProjectError,
     _project_import_roots,
     discover_cayu_project_configuration,
@@ -234,17 +235,39 @@ def _is_own_project(root: Path) -> bool:
     return configuration is not None and configuration.root == root
 
 
+def deploy_check_imports_project(root: Path, *, serves_web: bool, web_command: str | None) -> bool:
+    """Whether `run_cloud_deploy_check` may import the project: only its web check does, the
+    others read files."""
+
+    try:
+        return _checked_web_project(root, serves_web, web_command) is not None
+    except ProjectError:
+        return False
+
+
+def _checked_web_project(
+    root: Path, serves_web: bool, web_command: str | None
+) -> CayuProjectConfiguration | None:
+    """The project whose web process is checked; None when there is nothing to check."""
+
+    if not serves_web:
+        return None
+    configuration = discover_cayu_project_configuration(discovery_keys=("factory",), start=root)
+    # Only the uploaded directory's own project is served; a parent project is not.
+    if configuration is None or configuration.root != root:
+        return None
+    checked = is_cayu_serve_command(web_command) or "service_factory" in configuration.config
+    return configuration if checked else None
+
+
 def _web_check(
     root: Path, *, serves_web: bool, web_command: str | None, boot_service: bool
 ) -> CloudDeployCheck:
-    if not serves_web:
-        return CloudDeployCheck(status="not_applicable")
     try:
-        configuration = discover_cayu_project_configuration(discovery_keys=("factory",), start=root)
+        configuration = _checked_web_project(root, serves_web, web_command)
     except ProjectError as exc:
         return CloudDeployCheck(status="unavailable", reason=str(exc))
-    # Only the uploaded directory's own project is served; a parent project is not.
-    if configuration is None or configuration.root != root:
+    if configuration is None:
         return CloudDeployCheck(status="not_applicable")
     serve_blocking: tuple[ProjectDiagnostic, ...] = ()
     serve_reason: str | None = None
@@ -255,8 +278,6 @@ def _web_check(
         # Every `cayu serve` reads [tool.cayu.serve.identity_proxy] and refuses a bad one.
         serve_blocking += serve_identity_proxy_findings(root)
     if "service_factory" not in configuration.config:
-        if not checks_serve:
-            return CloudDeployCheck(status="not_applicable")
         if serve_blocking:
             return CloudDeployCheck(status="failed", blocking=serve_blocking)
         if serve_reason is not None:
@@ -605,8 +626,9 @@ def _serve_diagnostic(code: str, *, path: str, message: str, hint: str) -> Proje
     )
 
 
-def deploy_check_refusal(check: CloudDeployCheck) -> str:
-    """The refusal `cayu cloud deploy` reports for a failed check."""
+def deploy_check_refusal(check: CloudDeployCheck, *, bundling: bool = False) -> str:
+    """The refusal `cayu cloud deploy` (or, ``bundling``, `cayu cloud bundle`) reports for a
+    failed check."""
 
     serve, worker, service = _split_blocking(check)
     reasons: list[str] = []
@@ -635,7 +657,11 @@ def deploy_check_refusal(check: CloudDeployCheck) -> str:
     return (
         "This Agent would not start on Cayu Cloud: "
         + "; and ".join(reasons)
-        + f". Nothing was uploaded. Pass {SKIP_DEPLOY_CHECK_FLAG} to upload anyway."
+        + (
+            f". Nothing was written. Pass {SKIP_DEPLOY_CHECK_FLAG} to write the bundle anyway."
+            if bundling
+            else f". Nothing was uploaded. Pass {SKIP_DEPLOY_CHECK_FLAG} to upload anyway."
+        )
     )
 
 

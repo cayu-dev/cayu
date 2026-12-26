@@ -100,6 +100,10 @@ cayu cloud init --check .        # is cayu-cloud.toml valid, without a login or 
 cayu cloud --context PATH deploy . --organization ORG_ID
 ```
 
+To get the bundle a deploy would upload as a file, with its SHA-256 and no login, use
+`cayu cloud bundle --output FILE`; add `--revision COMMIT` to pack a commit instead of the
+working tree.
+
 `deploy` runs the deploy check, uploads the project, waits for the release to build, pass its
 smoke test and go live, and reports the release. A GitHub repository also works as
 the source, at an exact commit: `deploy https://github.com/example/app.git --revision SHA`.

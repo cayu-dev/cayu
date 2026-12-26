@@ -40,6 +40,7 @@ top-level commands are:
   [the hosts to allow behind a proxy or a sandbox allowlist](#hosts-to-allow);
 - `init` and `deploy` for local project setup and publication, and for
   [deploying from a repository](#deploying-from-a-repository);
+- `bundle` for [writing a deploy's source bundle to a file](#writing-the-bundle-to-a-file);
 - `deployment list|logs|status|timeline|wait|source|promote|discard|retry|cancel|resume|destroy`
   and `rollback` for immutable releases, including [candidate releases](#candidate-releases),
   [downloading a release's source](#downloading-a-releases-source) and
@@ -936,6 +937,73 @@ upload may be at most 250 MiB; the CLI refuses a larger one with
 be at the root of the upload, and Git must not ignore an untracked `uv.lock`.
 Files listed in `[tool.cayu.improvement] evaluator_only_paths` are uploaded for
 evaluation but kept out of the image the Agent runs.
+
+### Writing the bundle to a file
+
+`cayu cloud bundle` writes exactly the bundle `cayu cloud deploy` would upload, for a release
+that is published and pinned by its checksum. It needs no login and contacts nothing:
+
+```bash
+cayu cloud bundle --output ../my-agent.tar.gz                  # the working tree
+cayu cloud bundle --revision v1.4.0 --output ../my-agent.tar.gz  # what Git holds at a commit
+cayu cloud bundle agents/desk --output ../desk.tar.gz          # a project in a subdirectory
+```
+
+It makes the checks the deploy makes before uploading: the manifest, the build inputs, the
+size limit and the [deploy check](#local-deploy-check), which
+`--skip-deploy-check` leaves out and which boots a public service, as in a deploy.
+`--manifest` selects the manifest as it does for a deploy. The JSON `result` has
+`content_digest` (`sha256:` and the file's SHA-256), `size_bytes`, `output`, the manifest's
+`application` and `version`, `manifest`, `deploy_check`, and with `--revision` the full
+`commit`. A refusal exits `2` with the deploy's own `error.category` and writes nothing.
+
+The bundle depends only on the files: their paths, contents, executable bits and link
+targets. File times, owners and the folder's location don't change it. The same files give the
+same bytes with the same Python (and the zlib it uses), so pin the Python that makes a release.
+
+`--revision` takes any name Git resolves to a commit and reads that commit from Git's objects.
+Packing it neither reads nor changes the working tree or the index, and the manifest, build input
+and size checks are made on the commit's own files:
+
+- What a deploy never uploads is left out of the commit too, a committed `.env` included. The
+  checks don't see those files either.
+- Files hold what Git stores. No checkout filter, line-ending conversion or `export-ignore` and
+  `export-subst` attribute applies, so a deploy from a checkout that converts files can differ.
+- A Git LFS file is its pointer, not its content, and `result.warnings` names it. To bundle the
+  content, check the commit out with Git LFS and bundle that folder.
+- A submodule's files are left out, as a deploy leaves them out, and `result.warnings` names it.
+- A symbolic link stays a link with the target Git holds.
+- For a project in a subdirectory, only that directory at the commit is packed. A folder reached
+  through a link in the repository is refused; name the folder itself. A link elsewhere, such as a
+  shortcut to the repository or to a folder in it, is followed.
+- `--manifest` is looked up in the commit, where a link on its path below the project folder leads
+  where the commit has it. An absolute path to it follows the rule for the folder above.
+- A commit the repository doesn't hold is refused with `source_revision_invalid`, and a file a
+  partial clone lacks with `source_unavailable`. Nothing is fetched.
+
+The deploy check promises what a deploy's check promises. With `--revision`, a check that only
+reads files (`uv.lock`, a `cayu worker` command) reads the commit's, whatever is checked out. For a
+commit with a `cayu serve` web process or a public service the check can import the project, so it
+runs on the checkout, in place. The checkout then has to give the same bundle as the commit, which
+a clean checkout of it does. Otherwise the command refuses with `deploy_check_not_on_commit` before
+it runs any code, and names the first files that are changed, missing or extra. Check the commit
+out (`git worktree add <dir> COMMIT`, then `uv sync` there) and bundle that folder, or pass `--skip-deploy-check`; the
+result then says `skipped`. A checkout whose files Git converts (line endings, a filter, Git LFS)
+doesn't equal the commit: bundle it without `--revision`, or skip the check. The checkout is
+compared again after the check, so an edit to the commit's files meanwhile is refused too.
+
+A commit with paths Git wouldn't check out, such as `../x` or a `.git` folder, is refused with
+`source_invalid`.
+
+The command reads the repository that holds the source folder; it ignores `GIT_DIR` and the other
+variables that name another.
+
+`--output` names a new file: an existing one is refused with `output_exists`. Where the file
+system supports hard links, the file appears under its name only once it is complete. Elsewhere,
+such as exFAT and some network shares, it is copied into place: a reader can see it incomplete,
+and a process killed during the copy leaves a partial file. A bundle never holds itself, but one
+written inside the project where Git doesn't ignore it would be part of the next deploy, and
+`result.warnings` says so; `dist/` and `build/` are always left out.
 
 ### Where an uploaded release came from in git
 

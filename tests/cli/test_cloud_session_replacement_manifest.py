@@ -226,8 +226,8 @@ def test_custom_manifest_checks_archived_consent_not_later_tree(
     _source(tmp_path, _BASE, "deploy.toml")
     archive = project._archive_project
 
-    def archive_then_edit(root: Path, *, required_file: Path) -> tuple[bytes, Any]:
-        archived = archive(root, required_file=required_file)
+    def archive_then_edit(root: Path, **options: Any) -> tuple[bytes, Any]:
+        archived = archive(root, **options)
         (root / "cayu-cloud.toml").write_text(_BASE)
         return archived
 
