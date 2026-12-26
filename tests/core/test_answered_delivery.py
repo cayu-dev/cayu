@@ -637,6 +637,271 @@ def test_original_answered_delivery(backend, action, tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("cut", ["paused", "interrupted", "summary", "hook", "released"])
+def test_retained_wake_handover(cut, tmp_path):
+    from cayu.runtime._session_wake_publication import close_pending_wake
+    from cayu.sessions.authority import _canonical_runtime_publication_digest
+
+    async def scenario():
+        clock = _Clock()
+        owner = _Owner()
+
+        class Summarize(RuntimeHook):
+            execution_profile_identity = ExecutionProfileBehaviorIdentity(
+                name="tests:summarize", behavior_version="1", implementation_version="1"
+            )
+
+            async def after_session_interrupted(self, context):
+                await close()
+                await app.session_store.set_summary("sample", "Waiting for the timer")
+
+        hooks = [Summarize()] if cut == "hook" else None
+        async with _app(["sleep_until"], clock, tmp_path, hooks=hooks) as app:
+            store = app._runtime_session_store
+            emit = app._event_writer.emit
+            release = store.release_session_invocation
+
+            async def close():
+                # Run the real handover outside the store lock, then leave resolution
+                # to the next delivery, as after a lost acknowledgement.
+                clock.now += timedelta(seconds=30)
+                session = await store.load("sample")
+                assert session.status is SessionStatus.INTERRUPTED
+                pending = await close_pending_wake(
+                    session_store=app.session_store,
+                    event_writer=app._event_writer,
+                    session=session,
+                    transition="woke",
+                )
+                assert pending is not None
+
+            async def after_pause(event):
+                if cut == "paused" and event.type is EventType.TURN_COMPLETED:
+                    await close()
+                return await emit(event)
+
+            async def before_release(command):
+                if cut in ("interrupted", "summary"):
+                    await close()
+                    if cut == "summary":
+                        await app.session_store.set_summary("sample", "Waiting for the timer")
+                return await release(command)
+
+            with (
+                patch.object(app._event_writer, "emit", after_pause),
+                patch.object(store, "release_session_invocation", before_release),
+            ):
+                assert await _deliver_first_text_run(app, owner, pin=_PIN) is None
+            if cut == "released":
+                await close()
+            checkpoint = await store.load_checkpoint("sample")
+            pending = checkpoint["pending_user_input"]
+            action = pending["input_id"]
+            epoch = pending["source_run_epoch"]
+            handover = await store.load_runtime_publication_receipt(
+                "sample", f"wake-close:{action}"
+            )
+            assert handover.source_run_epoch == epoch + (cut == "released")
+            ledger = _InvocationLifecycleReceiptLedger.model_validate(
+                checkpoint[INVOCATION_LIFECYCLE_RECEIPT_CHECKPOINT_KEY]
+            )
+            (released,) = [
+                r.result_session
+                for r in ledger.receipts
+                if r.kind == InvocationLifecycleCommandKind.RELEASE
+            ]
+            if cut == "summary":
+                assert released.last_activity_at == handover.published_at
+                assert released.updated_at != handover.published_at
+            events = await store.load_events("sample")
+            boundary = next(e for e in events if e.type is EventType.SESSION_INTERRUPTED)
+            woke = next(e for e in events if e.id == handover.appended_event_ids[0])
+            assert (events.index(woke) < events.index(boundary)) == (cut == "paused")
+            if cut == "hook":
+                outcome = next(
+                    e
+                    for e in events
+                    if e.type == EventType.HOOK_COMPLETED
+                    and e.payload.get("phase") == "after_session_interrupted"
+                )
+                assert events.index(woke) < events.index(outcome)
+                assert handover.published_at not in (released.updated_at, released.last_activity_at)
+            await deliver_session_wake(app, session_id="sample", wake_id=action)
+            completed = await _snapshot(store)
+            assert completed[0].status is SessionStatus.COMPLETED
+
+        async with _app([], clock, tmp_path, hooks=hooks) as reopened:
+            store = reopened._runtime_session_store
+            proof = await _completion(reopened, owner)
+            assert proof is not None and proof.admitted_run_epoch == epoch
+            assert proof.released_run_epoch == epoch + 3
+            assert proof.completion_event_id == next(
+                e.id for e in completed[2] if e.type == EventType.INTERACTION_COMPLETED
+            )
+
+            read = store.load_runtime_publication_receipt
+
+            def rehashed(**fields):
+                receipt = handover.model_copy(update=fields)
+                material = receipt.model_dump(mode="json", exclude={"publication_digest"})
+                return receipt.model_copy(
+                    update={"publication_digest": _canonical_runtime_publication_digest(material)}
+                )
+
+            changes = [rehashed(source_run_epoch=epoch + 2)]
+            if cut == "paused":
+                # Release cannot yet have run, even with a consistent digest.
+                changes.extend(
+                    [
+                        rehashed(source_run_epoch=epoch + 1),
+                        rehashed(transcript_start_cursor=0, transcript_end_cursor=0),
+                    ]
+                )
+            if cut == "summary":
+                changes.append(handover.model_copy(update={"published_at": released.updated_at}))
+            if cut == "interrupted":
+                alternate = rehashed(source_run_epoch=epoch + 1)
+                changes.append(handover.model_copy(update={"source_run_epoch": epoch + 1}))
+                load = _first_delivery.load_runtime_session_checkpoint_snapshot
+
+                async def inconsistent(sid, publication_id):
+                    if snapshots.await_count == 2 and publication_id == handover.publication_id:
+                        return alternate
+                    return await read(sid, publication_id)
+
+                # Each epoch is possible here, but the two authorized scans must agree.
+                with (
+                    patch.object(
+                        _first_delivery, "load_runtime_session_checkpoint_snapshot", wraps=load
+                    ) as snapshots,
+                    patch.object(store, "load_runtime_publication_receipt", inconsistent),
+                ):
+                    assert await _completion(reopened, owner) is None
+                    assert snapshots.await_count == 2
+            for replacement in changes:
+
+                async def changed(sid, publication_id, *, receipt=replacement):
+                    if publication_id == handover.publication_id:
+                        return receipt
+                    return await read(sid, publication_id)
+
+                with patch.object(store, "load_runtime_publication_receipt", changed):
+                    assert await _completion(reopened, owner) is None
+            if cut == "paused":
+                await _reject_incomplete_wake(reopened, owner, boundary.id)
+            assert await _snapshot(store) == completed
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["continuation", "wake", "epoch_type", "extra"])
+def test_wake_interruption_must_preserve_decision_payload(change):
+    from cayu.sessions._interaction_receipts import _load_invocation_terminal_event_receipt
+    from cayu.sessions._paired_writes import owed_decision_from_install_mutation
+
+    async def scenario():
+        clock, owner = _Clock(), _Owner()
+        async with _app(["sleep_until"], clock) as app:
+            store = app._runtime_session_store
+            emit = app._event_writer.emit
+
+            async def write(event):
+                if event.type == EventType.SESSION_INTERRUPTED:
+                    # Alter the prepared event before the real append, so both
+                    # the terminal receipt and the release cover the stored event.
+                    if change == "continuation":
+                        event.payload["continuation"]["input_id"] = "other-input"
+                    elif change == "wake":
+                        event.payload["wake"]["wake_id"] = "other-wake"
+                    elif change == "epoch_type":
+                        event.payload["continuation"]["source_run_epoch"] = True
+                    else:
+                        event.payload["finalization_note"] = "finished"
+                return await emit(event)
+
+            with patch.object(app._event_writer, "emit", write):
+                assert await _deliver_first_text_run(app, owner, pin=_PIN) is None
+            await _resolve(app, clock, "sleep_until")
+            completed = await _snapshot(store)
+            session, _, events, _ = completed
+            assert session.status == SessionStatus.COMPLETED
+            boundary = next(e for e in events if e.type == EventType.SESSION_INTERRUPTED)
+            terminal = _load_invocation_terminal_event_receipt(
+                await store._load_historical_interaction_settlement_record(
+                    "sample", boundary.id, terminal=True
+                )
+            )
+            assert terminal.event == boundary
+            pause = next(e for e in events if e.type == EventType.INTERACTION_PAUSED)
+            receipt = await store._load_historical_interaction_settlement_receipt(
+                "sample",
+                expected_session_instance_id=session.instance_id,
+                expected_event=pause,
+                expected_profile=terminal.active_profile.profile,
+            )
+            decision = owed_decision_from_install_mutation(
+                receipt.checkpoint_mutation, event=pause, to_status=receipt.to_status
+            )
+            frozen = decision.terminal_payload
+            assert decision.terminal_event_id == boundary.id
+            assert (
+                frozen["wake"]["wake_id"] == frozen["continuation"]["input_id"] == frozen["wake_id"]
+            )
+            if change == "extra":
+                assert boundary.payload == {**frozen, "finalization_note": "finished"}
+                assert await _completion(app, owner) is not None
+            else:
+                if change == "epoch_type":
+                    assert type(frozen["continuation"]["source_run_epoch"]) is int
+                    assert boundary.payload["continuation"]["source_run_epoch"] is True
+                else:
+                    assert boundary.payload[change] != frozen[change]
+                assert await _completion(app, owner) is None
+            assert await _snapshot(store) == completed
+
+    asyncio.run(scenario())
+
+
+async def _reject_incomplete_wake(app, owner, event_id):
+    store = app._runtime_session_store
+    load = store._load_historical_interaction_settlement_receipt
+
+    async def no_decision(*args, **kwargs):
+        receipt = await load(*args, **kwargs)
+        if receipt.event.type is EventType.INTERACTION_PAUSED:
+            return receipt.model_copy(update={"checkpoint_mutation": None})
+        return receipt
+
+    with patch.object(store, "_load_historical_interaction_settlement_receipt", no_decision):
+        assert await _completion(app, owner) is None
+
+    query = store.query_events
+
+    async def reordered(request):
+        rows = await query(request)
+        if request.event_id == event_id:
+            return [rows[0].model_copy(update={"sequence": 1})]
+        return rows
+
+    with patch.object(store, "query_events", reordered):
+        assert await _completion(app, owner) is None
+
+    record = store._load_historical_interaction_settlement_record
+    reads = 0
+
+    async def pruned(sid, key, *, terminal=False):
+        nonlocal reads
+        if terminal and key == event_id:
+            reads += 1
+            if reads == 2:
+                return None
+        return await record(sid, key, terminal=terminal)
+
+    with patch.object(store, "_load_historical_interaction_settlement_record", pruned):
+        assert await _completion(app, owner) is None
+        assert reads == 2
+
+
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 def test_settled_delivery_after_successive_pauses(backend, tmp_path):
     async def scenario():
@@ -1362,12 +1627,16 @@ async def _check_denial_conflicts(store, snapshot, block):
         _check_planned_denial(conflict, CommandDenialCode.UNKNOWN_SELECTOR)
 
 
-def test_last_authorized_snapshot_requires_retained_rebind():
+@pytest.mark.parametrize(
+    ("action", "missing"),
+    [("ask_user", "rebind"), ("sleep_until", "rebind"), ("sleep_until", "release")],
+)
+def test_last_authorized_snapshot_requires_retained_hop(action, missing):
     async def scenario():
         clock, owner = _Clock(), _Owner()
-        async with _app(["ask_user"], clock) as app:
+        async with _app([action], clock) as app:
             await _deliver_first_text_run(app, owner, pin=_PIN)
-            await _resolve(app, clock, "ask_user")
+            await _resolve(app, clock, action)
             load = _first_delivery.load_runtime_session_checkpoint_snapshot
             reads = 0
 
@@ -1382,7 +1651,8 @@ def test_last_authorized_snapshot_requires_retained_rebind():
                     retained = tuple(
                         r
                         for r in ledger.receipts
-                        if r.kind != InvocationLifecycleCommandKind.REBIND
+                        if r.kind != InvocationLifecycleCommandKind(missing)
+                        or r.result_session.status is SessionStatus.COMPLETED
                     )
                     assert len(retained) == len(ledger.receipts) - 1
                     checkpoint = {

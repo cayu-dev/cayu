@@ -38,10 +38,16 @@ from cayu.sessions._checkpoint_mutations import (
     runtime_publication_checkpoint_value_digest as digest,
 )
 from cayu.sessions._execution_profile_checkpoint import ActiveInvocationExecutionProfile as Profile
+from cayu.sessions._interaction_receipts import (
+    _interaction_transition_spec_from_receipt,
+    _load_invocation_terminal_event_receipt,
+)
 from cayu.sessions._invocation_lifecycle import (
     InvocationLifecycleCommandKind as Command,
 )
 from cayu.sessions._invocation_lifecycle import (
+    ReleaseInvocationCommand,
+    _invocation_lifecycle_command_sha256,
     _invocation_lifecycle_receipt_ledger_from_checkpoint,
     _InvocationLifecycleCommandReceipt,
     require_invocation_rebind_lineage,
@@ -52,8 +58,10 @@ from cayu.sessions._invocation_terminal_decision import (
 from cayu.sessions._paired_writes import owed_decision_from_install_mutation
 from cayu.sessions._runtime_publication import (
     RuntimePublicationReceipt,
+    _runtime_publication_event_digest,
     runtime_publication_event_reference,
 )
+from cayu.sessions.authority import _runtime_publication_json_equal
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.interactions import INTERACTION_LIFECYCLE_EVENT_TYPES, InteractionSummaryEvidence
 from cayu.sessions.records import Session, SessionStatus
@@ -162,7 +170,7 @@ def _check_hook(start: Event, hooks: list[Event], terminal: Event) -> None:
 
 async def _history(
     store: SessionStore, session: Session, origin: Profile, commitments: list[str]
-) -> deque[Event]:
+) -> tuple[deque[Event], dict[str, int]]:
     query = EventQuery(
         session_id=origin.session_id,
         interaction_id=origin.interaction_id,
@@ -186,7 +194,7 @@ async def _history(
     hooks: dict[str, list[Event]] = {}
     sequence = 0
     start = None
-    seen: set[str] = set()
+    seen: dict[str, int] = {}
     while True:
         page = await store.query_events(query)
         for record in page:
@@ -200,7 +208,7 @@ async def _history(
             )
             sequence = record.sequence
             _require(event.id not in seen)
-            seen.add(event.id)
+            seen[event.id] = sequence
             if event.type in _HOOKS:
                 if event.payload.get("phase") == "before_tool_call":
                     anchor = event.payload.get("terminal_event_id")
@@ -252,16 +260,26 @@ async def _history(
                 events.append(event)
                 commitments.append(digest(record.model_dump(mode="json")))
         if len(page) < query.limit:
-            return events
+            return events, seen
         query = query.model_copy(update={"after_sequence": sequence})
 
 
 async def _publication(
     store: SessionStore, events: list[Event], kind: str, action: str, epoch: int
 ) -> RuntimePublicationReceipt:
+    receipt = await store.load_runtime_publication_receipt(events[0].session_id, f"{kind}:{action}")
+    return _check_publication(receipt, events, kind, action, epoch)
+
+
+def _check_publication(
+    receipt: RuntimePublicationReceipt | None,
+    events: list[Event],
+    kind: str,
+    action: str,
+    epoch: int,
+) -> RuntimePublicationReceipt:
     first = events[0]
     appended = [] if kind == "tool-round" else events
-    receipt = await store.load_runtime_publication_receipt(first.session_id, f"{kind}:{action}")
     if receipt is None:
         raise ValueError("Missing action publication.")
     status = SessionStatus.INTERRUPTED if kind == "wake-close" else SessionStatus.RUNNING
@@ -660,10 +678,18 @@ async def _ordinary_rounds(
     return commitments
 
 
-def _wake_continuation(
-    proof: _InteractionTransitionReceipt, source: Profile, start: dict[str, Any], woke: Event
-) -> dict[str, Any]:
-    """Read the parked round only from the decision installed by this pause."""
+async def _wake_handover(
+    store: SessionStore,
+    proof: _InteractionTransitionReceipt,
+    release: _InvocationLifecycleCommandReceipt,
+    opened: RuntimePublicationReceipt,
+    woke: Event,
+    resumed: Event,
+    order: dict[str, int],
+) -> tuple[RuntimePublicationReceipt, dict[str, Any], str]:
+    """Authenticate the installed wake and the interrupted state that handed it over."""
+    source = release.active_profile
+    start = opened.intent
     if proof.checkpoint_mutation is None:
         raise ValueError("Missing wake decision.")
     decision = owed_decision_from_install_mutation(
@@ -685,20 +711,98 @@ def _wake_continuation(
         payload["interruption_type"] == WAKE_SCHEDULED_INTERRUPTION_TYPE
         and all(payload[k] == start[k] for k in keys)
     )
-    continuation = payload["continuation"]
+    wake, continuation = payload["wake"], payload["continuation"]
     _require(
-        continuation["input_id"] == start["wake_id"]
+        wake["wake_id"] == continuation["input_id"] == start["wake_id"]
+        and wake["tool_call_id"] == start["tool_call_id"]
+        and wake["tool_name"] == woke.tool_name
         and all(continuation[k] == start[k] for k in (*_ROUND, "source_run_epoch"))
         and continuation["tool_name"] == woke.tool_name
         and continuation["agent_name"] == woke.agent_name
         and continuation["environment_name"] == woke.environment_name
     )
-    return continuation
+    # The owed session interruption has no interaction ID, so it is outside _history.
+    sid = source.session_id
+    event_id = decision.terminal_event_id
+    [record] = await store.query_events(EventQuery(session_id=sid, event_id=event_id, limit=2))
+    event = record.event
+    terminal = _load_invocation_terminal_event_receipt(
+        await store._load_historical_interaction_settlement_record(sid, event_id, terminal=True)
+    )
+    released = release.result_session
+    _require(
+        event.id == event_id
+        and event.type is E.SESSION_INTERRUPTED
+        and event.session_id == terminal.session_id == sid
+        and event.interaction_id is None
+        and event.timestamp == decision.observed_at
+        and terminal.session_instance_id == released.instance_id == proof.session.instance_id
+        and terminal.active_profile == source
+        and _runtime_publication_event_digest(terminal.event)
+        == _runtime_publication_event_digest(event)
+        # Finalization may add fields, but every field frozen by the decision
+        # must survive unchanged, including both nested wake descriptors.
+        and _runtime_publication_json_equal({k: event.payload[k] for k in payload}, payload)
+        and order[proof.event.id] < record.sequence < order[resumed.id]
+        and record.sequence != order[woke.id]
+        and proof.session.run_epoch == source.run_epoch
+        and released.run_epoch == source.run_epoch + 1
+    )
+    transition = _interaction_transition_spec_from_receipt(proof)
+    for publication, settlement in ((event, None), (None, transition)):
+        command = ReleaseInvocationCommand(
+            session_id=sid,
+            expected_session_instance_id=released.instance_id,
+            expected_run_epoch=source.run_epoch,
+            expected_active_profile=source,
+            terminal_session_event=publication,
+            settlement_transition=settlement,
+        )
+        if _invocation_lifecycle_command_sha256(command) == release.command_sha256:
+            break
+    else:
+        raise ValueError("Wake release has no matching settlement.")
+
+    action = start["wake_id"]
+    handover = await store.load_runtime_publication_receipt(sid, f"wake-close:{action}")
+    if handover is None:
+        raise ValueError("Missing wake handover.")
+    _require(
+        handover.publication_digest
+        == digest(handover.model_dump(mode="json", exclude={"publication_digest"}))
+    )
+    # The store captured the source epoch under the session lock. Release
+    # requires the owed interruption, but can race the wake after that event.
+    epoch = handover.source_run_epoch
+    _require(
+        type(epoch) is int
+        and (
+            epoch == source.run_epoch
+            or (record.sequence < order[woke.id] and epoch == released.run_epoch)
+        )
+    )
+    _check_publication(handover, [woke], "wake-close", action, epoch)
+    _require(
+        handover.transcript_start_cursor == opened.transcript_end_cursor
+        and handover.intent["source_run_epoch"]
+        == woke.payload["source_run_epoch"]
+        == source.run_epoch
+        and handover.intent["session_instance_id"] == released.instance_id
+        and handover.intent["source_interaction_id"] == source.interaction_id
+        and handover.intent["execution_profile_fingerprint"] == source.profile.fingerprint
+    )
+    return handover, continuation, digest([record.sequence, terminal.record_digest])
 
 
 async def _action(
-    app: CayuApp, session: Session, source: Profile, events: deque[Event], start_id: str
+    app: CayuApp,
+    session: Session,
+    release: _InvocationLifecycleCommandReceipt,
+    events: deque[Event],
+    start_id: str,
+    order: dict[str, int],
 ) -> list[str]:
+    source = release.active_profile
     store = app._runtime_session_store
     epoch = source.run_epoch
     # A wake hands over to user input between pause and resume.
@@ -750,7 +854,7 @@ async def _action(
         outcomes.append(events.popleft())
     cleared = events.popleft()
     _require(first.type == E.SESSION_CHECKPOINTED)
-    handover = []
+    wake_evidence = []
     if wake:
         _require(
             second.type == E.SESSION_CHECKPOINTED
@@ -759,7 +863,6 @@ async def _action(
             and second.payload["transition"] == "woke"
             and first.payload["wake_id"] == second.payload["wake_id"] == action
         )
-        handover.append(await _publication(store, [second], "wake-close", action, epoch + 1))
     else:
         request = E.TOOL_CALL_APPROVAL_REQUESTED if approval else E.SESSION_AWAITING_USER_INPUT
         _require(
@@ -768,7 +871,7 @@ async def _action(
             and second.payload["execution_profile_fingerprint"] == fingerprint
         )
     opened = await _publication(
-        store, [first] if handover else [first, second], opening + "-open", action, epoch
+        store, [first] if wake else [first, second], opening + "-open", action, epoch
     )
     closed = await _publication(
         store, [cleared], "approval-close" if approval else "user-input-close", action, epoch + 2
@@ -835,10 +938,14 @@ async def _action(
             == end["execution_profile_fingerprint"]
             == fingerprint
             and data["interruption_type"]
-            == (WAKE_SCHEDULED_INTERRUPTION_TYPE if handover else "user_input_required")
+            == (WAKE_SCHEDULED_INTERRUPTION_TYPE if wake else "user_input_required")
         )
-        if handover:
-            link = handover[0].intent
+        if wake:
+            handover, continuation, interruption = await _wake_handover(
+                store, proof, release, opened, second, resumed, order
+            )
+            wake_evidence = [handover.publication_digest, interruption]
+            link = handover.intent
             _require(call.items() <= link.items() and link["input_id"] == action)
             _require(
                 link["transition"] == "woke"
@@ -853,7 +960,7 @@ async def _action(
                 == end["pause_digest"]
             )
             if len(end["tool_call_ids"]) > 1:
-                input_plan = second, _wake_continuation(proof, source, start, second)
+                input_plan = second, continuation
         else:
             input_plan = second, second.payload
     del call["tool_call_id"]
@@ -866,7 +973,7 @@ async def _action(
     return [
         proof.record_digest,
         opened.publication_digest,
-        *(r.publication_digest for r in handover),
+        *wake_evidence,
         *await _outcomes(store, session, closed, outcomes, view, input_plan, expired=expired),
     ]
 
@@ -915,7 +1022,7 @@ async def _answered_chain(
     commitments: list[str] = []
     store = app._runtime_session_store
     # A later admission can change the tool ceiling used to verify exposure.
-    events = await _history(store, chain[0].result_session, original, commitments)
+    events, order = await _history(store, chain[0].result_session, original, commitments)
     started = events.popleft()
     _require(
         started.type == E.INTERACTION_STARTED and terminal.payload["start_event_id"] == started.id
@@ -937,7 +1044,7 @@ async def _answered_chain(
             and rebound.active_profile.run_epoch == original.run_epoch + i + 2
         )
         commitments.extend(await _ordinary_rounds(app, session, entry.active_profile, events))
-        commitments.extend(await _action(app, session, entry.active_profile, events, started.id))
+        commitments.extend(await _action(app, session, released, events, started.id, order))
     commitments.extend(await _ordinary_rounds(app, session, endpoint, events))
     _require(list(events) == [terminal])
     return tuple(r.record_sha256 for r in chain), commitments
