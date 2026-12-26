@@ -1946,6 +1946,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "score_promotion_candidate": ("cayu.evals.promotion", "score_promotion_candidate"),
     "score_workflow_eval_capture": ("cayu.evals.workflow_recovery", "score_workflow_eval_capture"),
     "scripted_structured_output": ("cayu.evals.testing", "scripted_structured_output"),
+    "source_files_revision": ("cayu.evals.revisions", "source_files_revision"),
     "standard_eval_memory_attribution_bounds": (
         "cayu.evals.memory_attribution",
         "standard_eval_memory_attribution_bounds",
@@ -2947,6 +2948,7 @@ PUBLIC_NAMES = [
     "score_promotion_candidate",
     "score_workflow_eval_capture",
     "scripted_structured_output",
+    "source_files_revision",
     "standard_eval_memory_attribution_bounds",
     "trajectory_from_session",
     "trajectory_to_json",

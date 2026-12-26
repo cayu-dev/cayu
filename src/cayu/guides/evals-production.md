@@ -203,6 +203,28 @@ Prefer the narrowest truthful assertion:
 - Usage and cost checks depend on complete runtime evidence and an applicable
   price book. Unpriced cost remains unavailable rather than zero.
 
+## State the revision of the code you evaluate
+
+A `WorkflowEvalTarget` or `ApplicationEvaluator` states an `implementation_revision`,
+and results are comparable only while it stays the same. Compute it from the sources:
+
+```python
+from pathlib import Path
+
+from cayu.evals import source_files_revision
+
+ROOT = Path(__file__).resolve().parent.parent
+revision = source_files_revision(
+    ROOT, [Path(__file__), "app.py", "uv.lock", "agents", "prompts", "workflows"]
+)
+```
+
+For a workflow target, include the Agent's own code, not only the eval file: list every
+file and package that changes what the Agent does. Otherwise a changed prompt or tool
+keeps the old revision, and results of different code look comparable. A directory counts
+all its files except caches and hidden files. A missing path is an error. Leave out files
+that trials can't read, such as `evals/private`, by naming the eval files one by one.
+
 ## Portable trials
 
 A portable trial asks one self-contained question and records what the agent

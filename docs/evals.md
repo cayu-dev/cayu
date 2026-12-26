@@ -2312,6 +2312,9 @@ observations, and field pointers and values plus 1 KiB per observation, times
 the suite's trials, may not exceed 12 MiB of compact UTF-8 JSON, or the corpus is
 rejected when it is built, before anything runs. Tool-argument and tool-result
 subsets are not counted toward it.
+`source_files_revision(root, include)` computes `implementation_revision` from the
+evaluator's source files; see
+[Application-owned workflow targets](#application-owned-workflow-targets).
 A graded result keeps its score and threshold; without a threshold, only a score
 of 1.0 passes. An exception, an oversized observation, or an invalid result is
 an `error` that still records the evaluator identity. Comparisons treat a
@@ -2710,6 +2713,43 @@ workflow_target = WorkflowEvalTarget(
 # Add suite=direct_suite for direct Python/CLI execution, or omit it and pass a corpus.
 eval_plan = EvalPlan(workflow_target=workflow_target)
 ```
+
+The three `sha256:` revisions say which code produced a result. Compute one from the
+sources with `source_files_revision` and pass it for each:
+
+```python
+from pathlib import Path
+
+from cayu.evals import source_files_revision
+
+ROOT = Path(__file__).resolve().parent.parent
+
+revision = source_files_revision(
+    ROOT,
+    [
+        Path(__file__),
+        "evals/cases.json",
+        "app.py",
+        "pyproject.toml",
+        "uv.lock",
+        "agents",
+        "prompts",
+        "workflows",
+    ],
+)
+```
+
+Include the Agent's own code, not only the eval file. A revision of the eval file alone
+stays the same when a prompt or a tool changes, so results of different code look
+comparable. The lockfile covers the installed packages, Cayu among them.
+
+A directory counts every file below it, prompts and other data as well as Python, except
+`__pycache__`, compiled Python files and hidden files. Paths are relative to the root, so
+another checkout of the same sources gives the same revision, and the order of the list
+makes no difference. A missing path, a path outside the root, a symbolic link and a
+directory with no files are errors. When some eval files are withheld from trials, such
+as a host scorer's `evals/private`, name the eval files one by one instead of including
+`evals`: a revision that covers a withheld file differs where the file is absent.
 
 `close` brings a trial's work to rest, and the runner reads the application again
 afterwards to check that nothing changed. To shut down an application built for one

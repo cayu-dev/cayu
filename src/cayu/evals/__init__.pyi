@@ -1236,6 +1236,7 @@ from cayu.evals.results import eval_result_projection as eval_result_projection
 from cayu.evals.results import (
     validate_captured_result_for_corpus as validate_captured_result_for_corpus,
 )
+from cayu.evals.revisions import source_files_revision as source_files_revision
 from cayu.evals.run_cost import EvalCostDifference as EvalCostDifference
 from cayu.evals.run_cost import EvalRunCost as EvalRunCost
 from cayu.evals.run_cost import EvalTrialCost as EvalTrialCost
