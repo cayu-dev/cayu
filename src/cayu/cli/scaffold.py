@@ -3397,7 +3397,7 @@ def _rendered_preset_files(
                 files["configuration/settings.py"].rstrip() + _SERVICE_SETTINGS_APPEND
             ),
             "service.py": render(_SERVICE_PY),
-            "tests/test_public_service_security.py": _SERVICE_SECURITY_TEST_PY,
+            "tests/test_public_service_security.py": render(_SERVICE_SECURITY_TEST_PY),
             "README.md": files["README.md"] + _SERVICE_GUIDANCE,
             "AGENTS.md": files["AGENTS.md"] + _SERVICE_AGENTS_GUIDANCE,
         }

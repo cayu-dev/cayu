@@ -344,7 +344,7 @@ _DEFAULT_MODELS = {
 def configured_provider_choice() -> str | None:
     """Return explicit project or environment selection, never credential inference."""
 
-    selected = os.environ.get("CAYU_PROVIDER", _SCAFFOLDED_PROVIDER)
+    selected = (os.environ.get("CAYU_PROVIDER") or "").strip() or _SCAFFOLDED_PROVIDER
     if selected is None:
         return None
     if selected not in _SUPPORTED_PROVIDERS:
@@ -2729,7 +2729,7 @@ def convention_files(
             "app.py": app,
             "configuration/__init__.py": _CONFIGURATION_INIT_PY,
             "configuration/settings.py": settings,
-            "configuration/providers.py": _PROVIDERS_PY,
+            "configuration/providers.py": configured(_PROVIDERS_PY),
             "configuration/storage.py": configured(_STORAGE_PY),
             "configuration/runtime.py": configured(_RUNTIME_PY),
             "agents/agent.py": configured(_AGENT_PY),

@@ -25,6 +25,7 @@ from cayu.cli import main
 from cayu.cli._bounded_command import BoundedCommandResult
 from cayu.cli.project import project_context
 from cayu.cli.scaffold_check import check_declared_scaffold_source
+from cayu.cli.scaffold_plan import PRESETS, normalize_application_plan
 from cayu.environments import (
     CodingDependencyInput,
     CodingToolchainError,
@@ -259,7 +260,7 @@ def test_cayu_new_creates_a_valid_importable_project(tmp_path: Path, capsys) -> 
     assert "OpenAISubscriptionProvider" in provider_source
     assert "CAYU_OPENAI_SUBSCRIPTION" not in provider_source
     assert "_SCAFFOLDED_PROVIDER = None" in configuration_source
-    assert 'os.environ.get("CAYU_PROVIDER", _SCAFFOLDED_PROVIDER)' in configuration_source
+    assert 'os.environ.get("CAYU_PROVIDER")' in configuration_source
     pyproject = (proj / "pyproject.toml").read_text(encoding="utf-8")
     assert f'dependencies = ["cayu[otel,postgres,server]=={cayu_version}"]' in pyproject
     assert 'console = ["cayu[console]"]' not in pyproject
@@ -2571,6 +2572,24 @@ def test_scaffold_provider_env_explicitly_overrides_scaffold_default(
     assert agent.model == "claude-sonnet-4-6"
 
 
+@pytest.mark.parametrize("blank", ["", "  "])
+@pytest.mark.parametrize(
+    ("scaffolded", "expected"), [("neutral", None), ("anthropic", "anthropic")]
+)
+def test_scaffold_treats_a_blank_provider_env_as_unset(
+    tmp_path: Path, monkeypatch, scaffolded: str, expected: str | None, blank: str
+) -> None:
+    assert main(["new", "myproj", "--dir", str(tmp_path), "--provider", scaffolded]) == 0
+    monkeypatch.setenv("CAYU_PROVIDER", blank)
+    with project_context(tmp_path / "myproj"):
+        settings = importlib.import_module("configuration.settings")
+        assert settings.configured_provider_choice() == expected
+        importlib.import_module("app").build_app(
+            session_store=InMemorySessionStore(),
+            task_store=InMemoryTaskStore(),
+        )
+
+
 @pytest.mark.parametrize("selection", ["cayu-gateway", "neutral"])
 def test_scaffold_gateway_uses_explicit_configuration(tmp_path, monkeypatch, selection):
     from cayu.providers.gateway import GatewayProvider
@@ -3233,6 +3252,27 @@ def test_cayu_new_uses_an_explicit_agent_name_across_the_generated_contract(
     )
     assert eval_result.returncode == 0, eval_result.stdout + eval_result.stderr
     assert json.loads(eval_result.stdout)["status"] == "passed"
+
+
+@pytest.mark.parametrize(
+    ("preset", "execution"),
+    [(spec.name, "none") for spec in PRESETS] + [("agent", "docker"), ("coding", "docker")],
+)
+def test_generated_files_keep_no_template_tokens(preset: str, execution: str) -> None:
+    from cayu.cli.scaffold import project_files
+
+    plan = normalize_application_plan(
+        name="example-app", agent_name="example-agent", preset=preset, execution=execution
+    )
+    files = project_files("example-app", application_plan=plan)
+
+    leftovers = {
+        relative: tokens
+        for relative, content in files.items()
+        if (tokens := [token for token in _RESERVED_TEMPLATE_TOKENS if token in content])
+    }
+    assert leftovers == {}
+    assert 'name="example-app.provider.setup-required"' in files["configuration/providers.py"]
 
 
 @pytest.mark.parametrize("preset", ("agent", "service", "coding"))
