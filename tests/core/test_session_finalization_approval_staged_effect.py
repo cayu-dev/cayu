@@ -144,6 +144,10 @@ async def test_approval_limit_preserves_staged_executed_result(
             f"staged result and replaced it with: {results[0].content!r}"
         )
         assert not results[0].is_error
+        if not limit_expired:
+            # The second effect was also settled, but publication had not started.
+            assert results[1].content == "recorded"
+            assert not results[1].is_error
         durable = await store.load_events(request.session_id)
         assert any(event.id == staged_event["id"] for event in durable)
         assert not any(

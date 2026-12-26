@@ -22,7 +22,10 @@ from cayu.knowledge.access import runtime_knowledge_operation
 from cayu.storage import _knowledge_order_schema as knowledge_order_schema
 from cayu.storage import _postgres_base as postgres_base
 from cayu.storage import _postgres_support as pg_support
-from cayu.storage._knowledge_validity_schema import KNOWLEDGE_CHECK_RENEWALS_REVISION
+from cayu.storage._knowledge_validity_schema import (
+    KNOWLEDGE_CHECK_RENEWALS_REVISION,
+    KNOWLEDGE_VALIDITY_REVISION,
+)
 
 if TYPE_CHECKING:
     from cayu.knowledge.maintenance_governance import (
@@ -6497,6 +6500,8 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         entry_id: str,
         revision: int,
     ) -> dict[str, Any] | None:
+        if self._min_required_revision < KNOWLEDGE_VALIDITY_REVISION:
+            return None
         await cur.execute(
             """
             SELECT basis_json, valid_until, last_confirmed_at
@@ -6513,7 +6518,7 @@ class PostgresKnowledgeStore(postgres_base._PostgresStoreBase, KnowledgeStore):
         cur: Any,
         entry_ids: list[str],
     ) -> dict[str, dict[str, Any]]:
-        if not entry_ids:
+        if not entry_ids or self._min_required_revision < KNOWLEDGE_VALIDITY_REVISION:
             return {}
         await cur.execute(
             """

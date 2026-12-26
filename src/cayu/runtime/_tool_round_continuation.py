@@ -269,11 +269,14 @@ class ToolRoundContinuation:
         staged_ids = {item.tool_call_id for item in stages}
         # An approval stage can still say "pending" when no after-tool hook
         # exists. Once all scopes are sealed, publication needs no lost hook
-        # redactor for these results. Keep effect and workspace recovery separate.
+        # redactor for these results. Staging settles external effects atomically;
+        # with static scope their results need only publication, not recovery.
+        publication = owner.assistant_publication
+        static_scope = publication is not None and publication.secret_resolution_scope == "static"
         hook_free_approval = (
             "approval_id" in self._pause_authority
-            and owner.assistant_publication is not None
-            and owner.assistant_publication.state == "ready"
+            and publication is not None
+            and publication.state == "ready"
             and self._invocation_context is not None
             and not any(
                 _runtime_hook_supports_phase(hook=item.hook, phase=RuntimeHookPhase.AFTER_TOOL_CALL)
@@ -294,8 +297,8 @@ class ToolRoundContinuation:
                     tool = self._registered_agent.executable_tool(staged.event.tool_name)
                     if (
                         tool is not None
-                        and tool.effect is not ToolEffect.EXTERNAL
                         and not tool.workspace_mutation
+                        and (tool.effect is not ToolEffect.EXTERNAL or static_scope)
                     ):
                         continue
             unavailable = tool_round_recovery.hook_scope_unavailable_recovery_event(staged.event)

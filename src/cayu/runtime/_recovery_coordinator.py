@@ -5283,7 +5283,8 @@ class RecoveryCoordinator:
                 answered_by_runtime=simulated_in(session, registered_agent),
                 started_again=approval_started_again,
             )
-            terminal_outcomes_cover_round = set(recorded_outcomes) == {
+            staged_ids = {stage.tool_call_id for stage in publication_round.staged_terminals}
+            terminal_outcomes_cover_round = {*recorded_outcomes, *staged_ids} == {
                 pending_call.tool_call_id
                 for pending_call in approval_support.pending_round_tool_calls(pending_approval)
             }
@@ -5397,7 +5398,6 @@ class RecoveryCoordinator:
                 )
                 request_budget_notify_events: list[Event] = []
                 recorded_tool_outcomes = list(recorded_outcomes.values())
-                staged_ids = {stage.tool_call_id for stage in publication_round.staged_terminals}
                 pending_tool_calls: list[runtime_records.ToolCallRequest] = []
                 executable_pending_tool_calls = 0
                 for pending_tool_call in approval_support.pending_round_tool_calls(
