@@ -796,6 +796,40 @@ def test_exec_failure_records_missing_container_before_sandbox_cleanup(monkeypat
     assert runner.loss_reason == "container_missing"
 
 
+@pytest.mark.parametrize(
+    ("action", "finish", "command"),
+    [("remove", "close", "rm -f"), ("stop", "close", "stop"), ("remove", "kill", "rm -f")],
+)
+def test_a_close_past_its_deadline_names_the_docker_command(
+    monkeypatch, action, finish, command
+) -> None:
+    issued: list[str] = []
+
+    async def scenario() -> None:
+        daemon_done = asyncio.Event()
+
+        async def busy_daemon(subprocess_command, **kwargs):
+            del kwargs
+            issued.append(" ".join(subprocess_command.argv[1:]))
+            await daemon_done.wait()
+            return ExecResult()
+
+        monkeypatch.setattr("cayu.runners.docker.run_subprocess", busy_daemon)
+        runner = DockerRunner(
+            "a1", docker_path="/usr/bin/docker", close_action=action, cancel_timeout_s=0.01
+        )
+        with pytest.raises(TimeoutError, match=f"still waiting for: `docker {command}`"):
+            await getattr(runner, finish)()
+        daemon_done.set()
+        runner.cancel_timeout_s = 5
+        await getattr(runner, finish)()
+        assert runner.lifecycle_state == "closed"
+
+    asyncio.run(scenario())
+    # The second call waited for the first command instead of sending another.
+    assert issued == [f"{command} a1"]
+
+
 def test_loss_probe_keeps_failed_runner_fenced_until_cleanup(monkeypatch) -> None:
     probe_started = asyncio.Event()
     release_probe = asyncio.Event()

@@ -94,6 +94,30 @@ async def test_cleanup_deadline_reports_the_selected_boundary(policy, action):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("step", "named"), [(None, "waiting for: remove."), ("`rm`", "waiting for: `rm`.")]
+)
+async def test_a_finalization_past_its_deadline_names_what_it_waits_for(step, named):
+    runner = StubRunner()
+    release = asyncio.Event()
+
+    async def finalize():
+        await release.wait()
+
+    with pytest.raises(TimeoutError, match="not settled within its deadline") as raised:
+        await runner._settle_terminal_lifecycle(
+            finalize, action="remove", timeout_s=0.01, waiting_for=step
+        )
+    assert str(raised.value).endswith(f"After 0.01 s it is still {named}")
+    # The work stays owned: closing again joins it instead of starting it twice.
+    release.set()
+    await runner._settle_terminal_lifecycle(
+        finalize, action="remove", timeout_s=1, waiting_for=step
+    )
+    assert runner.lifecycle_state == "closed"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("terminal", [False, True])
 @pytest.mark.parametrize("fatal", [False, True])
 async def test_cleanup_group_preserves_current_cancellation_and_fatal_leaves(terminal, fatal):

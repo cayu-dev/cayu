@@ -127,6 +127,13 @@ _DOCKER_LIFECYCLE_DIAGNOSTIC_MAX_BYTES = 300
 DOCKER_PROCESS_LOCAL_OWNER_LABEL = "io.cayu.process-local-owner"
 # Bounds the one blocking `docker rm -f` an interpreter-exit hook may run.
 _DOCKER_EXIT_REMOVE_TIMEOUT_S = 15.0
+# What closing waits for, by close action. Both end with the daemon unmounting the
+# container's filesystem. On overlay storage that first writes out everything unwritten
+# on the daemon's disk, whoever wrote it, so a busy disk makes either one slow.
+_DOCKER_CLOSE_STEPS = {
+    "remove": "`docker rm -f` (slow while the Docker daemon's disk is busy)",
+    "stop": "`docker stop` (slow while the Docker daemon's disk is busy)",
+}
 _DOCKER_CONTAINER_ID_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _DOCKER_IMAGE_ID_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 _DOCKER_EGRESS_CUTOVER_FENCE_SCRIPT = r"""
@@ -4408,7 +4415,10 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
     async def close(self) -> None:
         action = self.close_action
         await self._settle_terminal_lifecycle(
-            lambda: self._close_owned(action), action=action, timeout_s=self.cancel_timeout_s
+            lambda: self._close_owned(action),
+            action=action,
+            timeout_s=self.cancel_timeout_s,
+            waiting_for=_DOCKER_CLOSE_STEPS.get(action),
         )
 
     @classmethod
@@ -4490,7 +4500,10 @@ class DockerRunner(Runner, RunnerBinaryStreamCapability, DurableCommandRunner):
         """Remove the Docker container for shared runner cleanup diagnostics."""
 
         await self._settle_terminal_lifecycle(
-            self._remove_container, action="remove", timeout_s=self.cancel_timeout_s
+            self._remove_container,
+            action="remove",
+            timeout_s=self.cancel_timeout_s,
+            waiting_for=_DOCKER_CLOSE_STEPS["remove"],
         )
         if self._container_removed:
             # Command cleanup, not session finalization, removed the sandbox.

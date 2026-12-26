@@ -1869,8 +1869,12 @@ class Runner(ABC):
         action: str,
         timeout_s: float | None,
         progress: RunnerFailureProgress | None = None,
+        waiting_for: str | None = None,
     ) -> None:
-        """Single-flight terminal cleanup; interruption never abandons ownership."""
+        """Single-flight terminal cleanup; interruption never abandons ownership.
+
+        ``waiting_for`` names what the operation waits for in the deadline's error.
+        """
 
         if self._closed:
             return
@@ -1900,7 +1904,8 @@ class Runner(ABC):
         if outcome.timed_out:
             self._poison_exec()
             failure = (owned_progress or RunnerFailureProgress()).with_timeout(
-                "Runner finalization has not settled within its deadline."
+                "Runner finalization has not settled within its deadline. "
+                f"After {timeout_s:g} s it is still waiting for: {waiting_for or action}."
             )
         elif captured is not None:
             self._record_terminal_lifecycle(task)

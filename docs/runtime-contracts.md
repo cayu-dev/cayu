@@ -16751,6 +16751,16 @@ dispatch. Trusted execution is not exposed through agent tools or
 
 Remote runner command cleanup is bounded. `DockerRunner` and `E2BRunner` expose `cancel_timeout_s`, defaulting to 5 seconds, `cancellation_cleanup`, defaulting to `"command"`, and `timeout_cleanup`, defaulting to `"command"`. Built-in runners re-raise the original `asyncio.CancelledError` with cleanup diagnostics attached so asyncio's cancellation bookkeeping is preserved. E2B delayed-start cleanup may continue briefly in the background after the foreground interruption or timeout cleanup wait; if it cannot resolve the command start, the runner exec path is closed while the sandbox is preserved. Command timeouts return `ExecResult(timed_out=True)`.
 
+`DockerRunner.close()` waits up to `cancel_timeout_s` for `docker rm -f` with
+`close_action="remove"`, or for `docker stop` with `close_action="stop"`. With
+`close_action="none"` it leaves the container alone. `kill()` always removes it.
+On overlay storage Docker unmounts the container's filesystem then, and the kernel first
+writes out all unwritten data on the Docker daemon's disk, whichever process wrote it.
+So on a host that writes gigabytes beside its containers either command can take longer.
+The wait then raises `TimeoutError`, whose text names the Docker command. The runner
+still owns the operation: call the same method again to wait for the same one. Set a
+longer `cancel_timeout_s` there, or keep the bulk data on another disk.
+
 Both cleanup fields accept the same modes. `DockerRunner` also accepts `"command_or_sandbox"`; other built-in runners refuse it.
 
 - `"sandbox"`: call the sandbox provider's kill/terminate operation and close the runner. This is the strongest generic cleanup boundary for shells, child processes, and background work.
