@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
@@ -445,6 +445,7 @@ async def list_queued_dispatch_terminal_receipts(
         )
     else:
         query = QueuedDispatchTerminalReceiptQuery(
+            session_ids=query.session_ids,
             after_session_id=query.after_session_id,
             after_operation_id=query.after_operation_id,
             limit=query.limit,
@@ -459,7 +460,20 @@ async def list_queued_dispatch_terminal_receipts(
             if cursor is None
             else bisect_right(state.queued_dispatch_terminal_receipt_keys, cursor)
         )
-        keys = state.queued_dispatch_terminal_receipt_keys[start : start + query.limit]
+        keys = state.queued_dispatch_terminal_receipt_keys
+        if query.session_ids is None:
+            keys = keys[start : start + query.limit]
+        else:
+            # A session's keys run from its own id to the next possible one.
+            keys = [
+                key
+                for session_id in sorted(set(query.session_ids))
+                for key in keys[
+                    bisect_left(keys, (session_id, ""), lo=start) : bisect_left(
+                        keys, (f"{session_id}\0", ""), lo=start
+                    )
+                ]
+            ][: query.limit]
         return [state.queued_dispatch_terminal_receipts[key].model_copy(deep=True) for key in keys]
 
 

@@ -3133,6 +3133,15 @@ stores remove untrusted origin linkage before persistence and reconstruct the
 provenance of retained trusted fields when SQL evidence is decoded. Custom
 terminal-evidence readers must preserve or reconstruct equivalent provenance.
 
+`list_queued_dispatch_terminal_receipts(QueuedDispatchTerminalReceiptQuery(session_ids=...))`
+lists the queued-dispatch receipts of those sessions only, which a session must have
+acknowledged before it can be erased. An empty list, or ids that don't exist, give nothing;
+leaving `session_ids` out reads every session's. The cursor (`after_session_id` and
+`after_operation_id`) is a position, not tied to a filter: used with other session ids it
+gives those sessions' receipts after that position. A custom store sets
+`supports_queued_dispatch_receipt_sessions = True` once it applies the filter; without the
+flag, its answer may hold other sessions' receipts.
+
 Supervision events are a separate optional capability.
 `SessionStore.query_supervision_events(SupervisionEventQuery)` returns one
 bounded `SupervisionEventPage` of settled human or operator touches across
@@ -20938,6 +20947,15 @@ protection before provider verification/effects and releases it only after the
 final materialization has been recovered and verified. A failed or crashed
 attempt therefore remains protected until an authorized recovery or operator
 decision resolves it.
+
+`list_snapshot_pins(AgentSnapshotPinQuery(owner=..., authority_scope_fingerprint=...))`
+returns one page of an owner's pins in one authority scope, ordered by pin id: each pin's
+receipt, whether it was released, and the `AgentSnapshotAccess` that releasing it takes.
+Pass the last pin id as `after_pin_id` for the next page. The scope is required and matched
+exactly, as everywhere in the snapshot stores. A caller that holds another fingerprint gets
+only what was pinned under it, with nothing that says other pins exist. Pins of a collected
+snapshot are not listed. The read goes through the stored pins in id order, whatever their
+scope. A custom store that doesn't implement it raises `NotImplementedError`.
 
 GC is an explicit two-step contract. `plan_snapshot_gc()` accepts at most 1,024
 principal-derived candidate accesses, partitions protected and collectable

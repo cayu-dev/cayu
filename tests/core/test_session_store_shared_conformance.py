@@ -38,8 +38,11 @@ from tests.core.session_store_conformance.tool_authority import (
 from tests.core.session_store_conformance.queries import (
     test_session_store_transcript_search_conformance,
     test_session_store_conformance_lists_queued_dispatch_terminal_receipts,
+    test_session_store_conformance_lists_terminal_receipts_of_the_named_sessions,
     test_session_store_conformance_receipt_query_does_not_serialize_mutated_input,
     test_in_memory_queued_dispatch_receipt_query_uses_live_index,
+    test_receipt_query_refuses_session_ids_that_cannot_exist,
+    test_sqlite_finds_the_receipts_of_named_sessions_by_their_key,
 )
 
 from tests.core.session_store_conformance.tool_authority import (

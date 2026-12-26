@@ -24,12 +24,14 @@ from cayu.snapshots import (
     AgentSnapshotMaterialization,
     AgentSnapshotMaterializationProgress,
     AgentSnapshotMaterializationRequest,
+    AgentSnapshotPinQuery,
     AgentSnapshotPinRequest,
     AgentSnapshotProtection,
     AgentSnapshotProtectionKind,
     AgentSnapshotReleaseRequest,
     AgentSnapshotResultBinding,
     AgentSnapshotRetentionClass,
+    AgentSnapshotStore,
     AgentSnapshotStoreConflict,
     AgentSnapshotTerminalDisposition,
     AgentSnapshotTrialStateMode,
@@ -245,6 +247,184 @@ async def test_exact_lifecycle_operations_converge_and_gc_collects(backend) -> N
     assert await stores[1].load_snapshot(snapshot.snapshot_root) is None
     assert await stores[1].pin_snapshot(pin_request) == pins[0]
     assert await stores[1].release_snapshot_pin(release_request) == releases[0]
+
+
+async def test_pins_are_listed_by_owner_within_one_scope(backend) -> None:
+    store = backend.open()
+    mine, theirs = _digest("tenant-scope"), _digest("other-scope")
+    pins: dict[str, list[str]] = {}
+    for scope, agent in ((mine, "one"), (mine, "two"), (theirs, "one")):
+        snapshot = _snapshot(agent_id=agent, authority_scope=scope, capture_request_id=agent)
+        await store.put_snapshot(snapshot, snapshot.identity_binding)
+        for owner in ("operator", "someone-else"):
+            receipt = await store.pin_snapshot(
+                AgentSnapshotPinRequest(
+                    operation_id=f"{owner}-{agent}-{scope}",
+                    access=_access(snapshot),
+                    owner=owner,
+                    reason="candidate",
+                    retention_class=AgentSnapshotRetentionClass.CANDIDATE,
+                )
+            )
+            pins.setdefault(f"{owner}-{scope}", []).append(receipt.pin_id)
+
+    async def listed(owner: str, scope: str, **page):
+        query = AgentSnapshotPinQuery(owner=owner, authority_scope_fingerprint=scope, **page)
+        return await store.list_snapshot_pins(query)
+
+    records = await listed("operator", mine)
+    own = [record.pin.pin_id for record in records]
+    assert own == sorted(pins[f"operator-{mine}"])
+    assert not any(record.released for record in records)
+    # What a caller of another scope, owner, or neither gets: its own pins, or nothing.
+    [foreign] = await listed("operator", theirs)
+    assert foreign.pin.pin_id not in own
+    assert await listed("operator", _digest("unknown-scope")) == []
+    assert await listed("operato", mine) == []
+    for missing in ("owner", "authority_scope_fingerprint"):
+        both = {"owner": "operator", "authority_scope_fingerprint": mine}
+        with pytest.raises(ValueError, match=missing):
+            AgentSnapshotPinQuery(**{key: both[key] for key in both if key != missing})
+
+    [first] = await listed("operator", mine, limit=1)
+    assert [r.pin.pin_id for r in await listed("operator", mine, after_pin_id=own[0])] == own[1:]
+    assert await listed("operator", mine, after_pin_id=own[1]) == []
+    # Another query's cursor is only a position: it shows nothing of that query.
+    after = await listed("operator", theirs, after_pin_id=own[0])
+    assert {record.pin.pin_id for record in after} <= {foreign.pin.pin_id}
+
+    # A record holds what releasing the pin and collecting its snapshot take.
+    await store.release_snapshot_pin(
+        AgentSnapshotReleaseRequest(
+            operation_id="release-listed",
+            access=first.access,
+            pin_id=first.pin.pin_id,
+            owner=first.pin.owner,
+            reason="done",
+        )
+    )
+    records = await backend.open().list_snapshot_pins(
+        AgentSnapshotPinQuery(owner="operator", authority_scope_fingerprint=mine)
+    )
+    assert [record.released for record in records] == [True, False]
+    [other] = [
+        record
+        for record in await listed("someone-else", mine)
+        if record.access.binding_id == first.access.binding_id
+    ]
+    await store.release_snapshot_pin(
+        AgentSnapshotReleaseRequest(
+            operation_id="release-other",
+            access=other.access,
+            pin_id=other.pin.pin_id,
+            owner=other.pin.owner,
+            reason="done",
+        )
+    )
+    plan = await store.plan_snapshot_gc(
+        AgentSnapshotGCRequest(operation_id="collect-listed", candidates=(first.access,))
+    )
+    if plan.collectable_roots:
+        await store.execute_snapshot_gc(plan)
+        assert [record.pin.pin_id for record in await listed("operator", mine)] == own[1:]
+
+
+async def test_postgres_pages_pins_in_the_same_order_under_a_language_collation(
+    _postgres_server_dsn,
+) -> None:
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    from cayu.storage import PostgresAgentSnapshotStore
+
+    name = "cayu_test_pin_order"
+    drop = sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name))
+    # Compares runs of digits as numbers, so that "2a" comes before "10".
+    create = sql.SQL(
+        "CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8' "
+        "LOCALE_PROVIDER icu ICU_LOCALE 'en-u-kn-true' LOCALE 'en_US.utf8'"
+    ).format(sql.Identifier(name))
+    snapshot = _snapshot()
+    with psycopg.connect(_postgres_server_dsn, autocommit=True) as server:
+        server.execute(drop)
+        try:
+            server.execute(create)
+        except (psycopg.errors.FeatureNotSupported, psycopg.errors.WrongObjectType) as error:
+            pytest.skip(f"The server lacks this locale: {error}")
+        store = PostgresAgentSnapshotStore(
+            make_conninfo(_postgres_server_dsn, dbname=name), schema_mode=SchemaMode.CREATE
+        )
+        try:
+            await store.put_snapshot(snapshot, snapshot.identity_binding)
+            pins = []
+            for index in range(12):
+                receipt = await store.pin_snapshot(
+                    AgentSnapshotPinRequest(
+                        operation_id=f"pin-{index}",
+                        access=_access(snapshot),
+                        owner="operator",
+                        reason="candidate",
+                        retention_class=AgentSnapshotRetentionClass.CANDIDATE,
+                    )
+                )
+                pins.append(receipt.pin_id)
+            listed: list[str] = []
+            while True:
+                page = await store.list_snapshot_pins(
+                    AgentSnapshotPinQuery(
+                        owner="operator",
+                        authority_scope_fingerprint=_access(snapshot).authority_scope_fingerprint,
+                        after_pin_id=listed[-1] if listed else None,
+                        limit=5,
+                    )
+                )
+                if not page:
+                    break
+                listed.extend(record.pin.pin_id for record in page)
+            assert listed == sorted(pins)
+        finally:
+            await store.close()
+            server.execute(drop)
+
+
+async def test_a_pin_another_scope_corrupted_is_neither_read_nor_reported(backend) -> None:
+    if not backend.durable:
+        pytest.skip("The in-memory store has no rows to corrupt.")
+    store = backend.open()
+    for scope in ("tenant-scope", "other-scope"):
+        snapshot = _snapshot(authority_scope=_digest(scope), capture_request_id=scope)
+        await store.put_snapshot(snapshot, snapshot.identity_binding)
+        await store.pin_snapshot(
+            AgentSnapshotPinRequest(
+                operation_id=scope,
+                access=_access(snapshot),
+                owner="operator",
+                reason="candidate",
+                retention_class=AgentSnapshotRetentionClass.CANDIDATE,
+            )
+        )
+    mine = AgentSnapshotPinQuery(
+        owner="operator", authority_scope_fingerprint=_digest("tenant-scope")
+    )
+    [record] = await store.list_snapshot_pins(mine)
+    await backend.sql(
+        "UPDATE cayu_agent_snapshot_pins SET document = 'not json' WHERE pin_id <> ?",
+        (record.pin.pin_id,),
+    )
+    assert await store.list_snapshot_pins(mine) == [record]
+    await backend.sql(
+        "UPDATE cayu_agent_snapshot_pins SET snapshot_root = ? WHERE pin_id = ?",
+        (_digest("another-root"), record.pin.pin_id),
+    )
+    with pytest.raises(AgentSnapshotStoreConflict, match="columns"):
+        await store.list_snapshot_pins(mine)
+
+
+async def test_a_store_without_the_pin_listing_says_so() -> None:
+    query = AgentSnapshotPinQuery(owner="operator", authority_scope_fingerprint=_digest("scope"))
+    with pytest.raises(NotImplementedError, match="does not list pins"):
+        await AgentSnapshotStore.list_snapshot_pins(InMemoryAgentSnapshotStore(), query)
 
 
 async def test_gc_keeps_held_roots_and_shared_nodes(backend) -> None:

@@ -19,6 +19,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
@@ -1045,6 +1046,37 @@ class AgentSnapshotPinReceipt(_SnapshotModel):
             reason=request.reason,
             retention_class=request.retention_class,
         )
+
+
+class AgentSnapshotPinQuery(_SnapshotModel):
+    """One owner's pins in one authority scope, in the order of their ids.
+
+    Both are required and match exactly: a scope fingerprint has no wider or narrower
+    form. ``after_pin_id`` continues after the last pin of a page.
+    """
+
+    owner: StrictStr = Field(max_length=256)
+    authority_scope_fingerprint: StrictStr
+    after_pin_id: StrictStr | None = None
+    limit: StrictInt = Field(default=100, ge=1, le=1000)
+
+    @field_validator("owner")
+    @classmethod
+    def validate_owner(cls, value: str) -> str:
+        return _clean(value, "owner", max_chars=256)
+
+    @field_validator("authority_scope_fingerprint", "after_pin_id")
+    @classmethod
+    def validate_digests(cls, value: str | None, info) -> str | None:
+        return None if value is None else _sha256_hex(value, info.field_name)
+
+
+class AgentSnapshotPinRecord(_SnapshotModel):
+    """A stored pin, whether it was released, and the access that releasing it takes."""
+
+    pin: AgentSnapshotPinReceipt
+    access: AgentSnapshotAccess
+    released: StrictBool
 
 
 class AgentSnapshotReleaseRequest(_SnapshotModel):
@@ -2864,6 +2896,17 @@ class AgentSnapshotStore(ABC):
     async def pin_snapshot(self, request: AgentSnapshotPinRequest) -> AgentSnapshotPinReceipt:
         pass
 
+    async def list_snapshot_pins(
+        self, query: AgentSnapshotPinQuery
+    ) -> list[AgentSnapshotPinRecord]:
+        """One page of an owner's pins in one authority scope, released ones included.
+
+        A pin whose snapshot was collected is not listed: its binding, which held its
+        scope, is gone.
+        """
+
+        raise NotImplementedError("This snapshot store does not list pins.")
+
     @abstractmethod
     async def release_snapshot_pin(
         self, request: AgentSnapshotReleaseRequest
@@ -3762,6 +3805,58 @@ def _require_stored_pin(row: _StoreRow | None, receipt: AgentSnapshotPinReceipt)
         raise AgentSnapshotStoreConflict("Snapshot pin identity conflicts.")
 
 
+def _snapshot_pins_sql(*, owner: str, pin_id: str, placeholder: str) -> str:
+    """One page of pins; ``owner`` reads the pin document's owner, and ``pin_id`` the id as
+    it is ordered, byte by byte in every store. Takes the scope, the owner, the last pin id
+    seen (or an empty string) and the limit.
+
+    The document is read only once the scope matched, so another scope's never decides
+    or fails the read.
+    """
+
+    return (
+        "SELECT pin.pin_id, pin.snapshot_root, pin.binding_id, pin.document, pin.released "
+        "FROM cayu_agent_snapshot_pins AS pin "
+        "JOIN cayu_agent_snapshot_bindings AS binding ON binding.binding_id = pin.binding_id "
+        f"WHERE CASE WHEN binding.authority_scope_fingerprint = {placeholder} THEN {owner} END "
+        f"= {placeholder} AND {pin_id} > {placeholder} "
+        f"ORDER BY {pin_id} LIMIT {placeholder}"
+    )
+
+
+def _snapshot_pins_params(query: AgentSnapshotPinQuery) -> tuple[str, str, str, int]:
+    validated = AgentSnapshotPinQuery.model_validate(query.model_dump(mode="json"))
+    return (
+        validated.authority_scope_fingerprint,
+        validated.owner,
+        validated.after_pin_id or "",
+        validated.limit,
+    )
+
+
+def _listed_pin(row: _StoreRow, scope: str) -> AgentSnapshotPinRecord:
+    try:
+        pin = AgentSnapshotPinReceipt.model_validate_json(cast("str", row["document"]))
+    except Exception as error:
+        raise AgentSnapshotStoreConflict("Stored snapshot pin is invalid.") from error
+    if (pin.pin_id, pin.snapshot.snapshot_root, pin.binding_id) != (
+        row["pin_id"],
+        row["snapshot_root"],
+        row["binding_id"],
+    ):
+        raise AgentSnapshotStoreConflict("Snapshot pin columns contradict its document.")
+    return _pin_record(pin, scope, released=bool(row["released"]))
+
+
+def _pin_record(
+    pin: AgentSnapshotPinReceipt, scope: str, *, released: bool
+) -> AgentSnapshotPinRecord:
+    access = AgentSnapshotAccess(
+        snapshot=pin.snapshot, binding_id=pin.binding_id, authority_scope_fingerprint=scope
+    )
+    return AgentSnapshotPinRecord(pin=pin, access=access, released=released)
+
+
 def _releasable_pin(
     row: _StoreRow | None,
     request: AgentSnapshotReleaseRequest,
@@ -4098,6 +4193,21 @@ class InMemoryAgentSnapshotStore(AgentSnapshotStore):
                 "pin", validated.operation_id, validated.identity_material(), receipt
             )
             return receipt
+
+    async def list_snapshot_pins(
+        self, query: AgentSnapshotPinQuery
+    ) -> list[AgentSnapshotPinRecord]:
+        scope, owner, after, limit = _snapshot_pins_params(query)
+        with self._snapshot_lock:
+            found = (
+                _pin_record(pin, scope, released=pin_id in self._snapshot_released_pins)
+                for pin_id, pin in sorted(self._snapshot_pins.items())
+                if pin_id > after
+                and pin.owner == owner
+                and (binding := self._snapshot_bindings.get(pin.binding_id)) is not None
+                and binding.authority_scope_fingerprint == scope
+            )
+            return list(islice(found, limit))
 
     async def release_snapshot_pin(
         self, request: AgentSnapshotReleaseRequest
@@ -5168,6 +5278,22 @@ class SQLiteAgentSnapshotStore(AgentSnapshotStore):
         return AgentSnapshotPinReceipt.model_validate_json(
             await asyncio.to_thread(self._pin_snapshot_sync, request)
         )
+
+    async def list_snapshot_pins(
+        self, query: AgentSnapshotPinQuery
+    ) -> list[AgentSnapshotPinRecord]:
+        params = _snapshot_pins_params(query)
+
+        def read() -> list[AgentSnapshotPinRecord]:
+            sql = _snapshot_pins_sql(
+                owner="json_extract(pin.document, '$.owner')",
+                pin_id="pin.pin_id",
+                placeholder="?",
+            )
+            with self._connection() as connection:
+                return [_listed_pin(row, params[0]) for row in connection.execute(sql, params)]
+
+        return await asyncio.to_thread(read)
 
     def _release_snapshot_pin_sync(self, request: AgentSnapshotReleaseRequest) -> str:
         validated = AgentSnapshotReleaseRequest.model_validate(request.model_dump(mode="json"))
@@ -6921,7 +7047,9 @@ __all__ = [
     "AgentSnapshotNodeKind",
     "AgentSnapshotOverlayKind",
     "AgentSnapshotOverlayRef",
+    "AgentSnapshotPinQuery",
     "AgentSnapshotPinReceipt",
+    "AgentSnapshotPinRecord",
     "AgentSnapshotPinRequest",
     "AgentSnapshotProtection",
     "AgentSnapshotProtectionKind",

@@ -28,7 +28,9 @@ from cayu.snapshots.base import (
     AgentSnapshotMaterializationRequest,
     AgentSnapshotMaterializedComponent,
     AgentSnapshotNode,
+    AgentSnapshotPinQuery,
     AgentSnapshotPinReceipt,
+    AgentSnapshotPinRecord,
     AgentSnapshotPinRequest,
     AgentSnapshotProtection,
     AgentSnapshotPutReceipt,
@@ -47,6 +49,7 @@ from cayu.snapshots.base import (
     _create_gc_receipt,
     _final_progress,
     _gc_deletable_nodes,
+    _listed_pin,
     _PreparedSnapshotPut,
     _releasable_pin,
     _releasable_protection,
@@ -62,6 +65,8 @@ from cayu.snapshots.base import (
     _snapshot_accesses_by_root,
     _snapshot_model_bytes,
     _snapshot_model_json,
+    _snapshot_pins_params,
+    _snapshot_pins_sql,
     _snapshot_unresolved_bindings,
     _validate_snapshot_binding,
     _validate_store_record,
@@ -445,6 +450,19 @@ class PostgresAgentSnapshotStore(_PostgresStoreBase, AgentSnapshotStore):
         async with self._transaction(write=True) as cur:
             document = await self._pin(cur, request)
         return AgentSnapshotPinReceipt.model_validate_json(document)
+
+    async def list_snapshot_pins(
+        self, query: AgentSnapshotPinQuery
+    ) -> list[AgentSnapshotPinRecord]:
+        params = _snapshot_pins_params(query)
+        sql = _snapshot_pins_sql(
+            owner="pin.document::jsonb ->> 'owner'",
+            pin_id='pin.pin_id COLLATE "C"',
+            placeholder="%s",
+        )
+        async with self._transaction(write=False) as cur:
+            await cur.execute(sql, params)
+            return [_listed_pin(row, params[0]) for row in await cur.fetchall()]
 
     async def release_snapshot_pin(
         self, request: AgentSnapshotReleaseRequest

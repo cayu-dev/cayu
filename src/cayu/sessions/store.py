@@ -504,6 +504,9 @@ class SessionStore(ABC):
     external_wait_version: ClassVar[int] = 0
     _producer_attachment_version: ClassVar[int] = 0
     supports_session_titles: ClassVar[bool] = False
+    # Whether QueuedDispatchTerminalReceiptQuery.session_ids is applied. A store written
+    # before that field ignores it and returns other sessions' receipts too.
+    supports_queued_dispatch_receipt_sessions: ClassVar[bool] = False
     supports_artifact_index: ClassVar[bool] = False
     supports_environment_activity: ClassVar[bool] = False
     supports_usage_series: ClassVar[bool] = False

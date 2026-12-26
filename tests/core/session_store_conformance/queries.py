@@ -34,6 +34,7 @@ from cayu.sessions.requests import (
     RunRequest,
 )
 from cayu.sessions.transcript_queries import TranscriptQuery
+from cayu.storage.sqlite import SQLiteSessionStore
 
 pytestmark = pytest.mark.postgres
 
@@ -140,6 +141,124 @@ def test_session_store_conformance_lists_queued_dispatch_terminal_receipts(
             ]
         finally:
             await _close_store(store)
+
+    asyncio.run(run())
+
+
+def test_session_store_conformance_lists_terminal_receipts_of_the_named_sessions(
+    session_store_case,
+) -> None:
+    async def run() -> None:
+        store = await _open_store(session_store_case)
+
+        async def listed(**query) -> list[str]:
+            receipts = await store.list_queued_dispatch_terminal_receipts(
+                QueuedDispatchTerminalReceiptQuery(**query)
+            )
+            assert all(item.operation_id.startswith(f"{item.session_id}:") for item in receipts)
+            return [item.operation_id for item in receipts]
+
+        try:
+            # "b" begins two other ids: a filter matches whole ids.
+            for session_id in ("a", "b", "b!", "bb", "none-held"):
+                await store.create(
+                    RunRequest(agent_name="assistant", session_id=session_id, messages=[]),
+                    identity=_identity(),
+                )
+                receipts = {
+                    f"{session_id}:{index}": {
+                        "queue_task_id": f"queue-{session_id}-{index}",
+                        "terminal_event_id": f"terminal-{session_id}-{index}",
+                        "run_epoch": 1,
+                    }
+                    for index in (1, 2)
+                }
+                if session_id != "none-held":
+                    checkpoint = {"version": 1, "receipts": receipts}
+                    await store.checkpoint(
+                        session_id, {"queued_dispatch_terminal_receipts": checkpoint}
+                    )
+            # A finished run that still holds its operation counts too.
+            await store.append_event(
+                "none-held",
+                Event(
+                    id="terminal-run",
+                    type=EventType.SESSION_COMPLETED,
+                    session_id="none-held",
+                    payload={"session_run_operation_id": "none-held:run"},
+                ),
+            )
+            operation = {
+                "version": 1,
+                "operation_id": "none-held:run",
+                "run_epoch": 1,
+                "terminal_event_id": "terminal-run",
+                "queue_task_id": "queue-run",
+            }
+            await store.checkpoint("none-held", {"session_run_operation": operation})
+
+            assert store.supports_queued_dispatch_receipt_sessions is True
+            assert len(await listed()) == len(await listed(session_ids=None)) == 9
+            assert await listed(session_ids=()) == []
+            assert await listed(session_ids=("missing",)) == []
+            assert await listed(session_ids=("b",)) == ["b:1", "b:2"]
+            assert await listed(session_ids=("none-held",)) == ["none-held:run"]
+            wanted = ("bb", "missing", "a", "bb")
+            assert await listed(session_ids=wanted) == ["a:1", "a:2", "bb:1", "bb:2"]
+            assert await listed(session_ids=wanted, limit=3) == ["a:1", "a:2", "bb:1"]
+            after = {"after_session_id": "bb", "after_operation_id": "bb:1"}
+            assert await listed(session_ids=wanted, **after) == ["bb:2"]
+            # The cursor of another filter is only a position: nothing outside this one shows.
+            assert await listed(session_ids=("a", "b!"), **after) == []
+            after = {"after_session_id": "a", "after_operation_id": "a:1"}
+            assert await listed(session_ids=("b", "none-held"), **after) == [
+                "b:1",
+                "b:2",
+                "none-held:run",
+            ]
+        finally:
+            await _close_store(store)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("session_ids", ["one", ("",), (" padded",), (1,)])
+def test_receipt_query_refuses_session_ids_that_cannot_exist(session_ids) -> None:
+    with pytest.raises(ValueError):
+        QueuedDispatchTerminalReceiptQuery(session_ids=session_ids)
+
+
+def test_sqlite_finds_the_receipts_of_named_sessions_by_their_key(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        store = SQLiteSessionStore(tmp_path / "sessions.sqlite")
+        run_read = store._run_read
+        plan: list[str] = []
+
+        async def explained(read):
+            def explain(connection):
+                statements: list[str] = []
+                connection.set_trace_callback(statements.append)
+                result = read(connection)
+                connection.set_trace_callback(None)
+                [sql] = [item for item in statements if "queued_dispatch_receipts" in item]
+                plan.extend(
+                    row["detail"] for row in connection.execute(f"EXPLAIN QUERY PLAN {sql}")
+                )
+                return result
+
+            return await run_read(explain)
+
+        monkeypatch.setattr(store, "_run_read", explained)
+        try:
+            query = QueuedDispatchTerminalReceiptQuery(session_ids=("one", "two"))
+            assert await store.list_queued_dispatch_terminal_receipts(query) == []
+        finally:
+            await store.close()
+        reads = [step for step in plan if " checkpoint " in step]
+        assert len(reads) == 2, plan
+        assert all(step.startswith("SEARCH") and "(session_id=?)" in step for step in reads), plan
 
     asyncio.run(run())
 

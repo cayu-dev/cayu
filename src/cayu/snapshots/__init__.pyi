@@ -59,7 +59,9 @@ from cayu.snapshots.base import AgentSnapshotNodeChild as AgentSnapshotNodeChild
 from cayu.snapshots.base import AgentSnapshotNodeKind as AgentSnapshotNodeKind
 from cayu.snapshots.base import AgentSnapshotOverlayKind as AgentSnapshotOverlayKind
 from cayu.snapshots.base import AgentSnapshotOverlayRef as AgentSnapshotOverlayRef
+from cayu.snapshots.base import AgentSnapshotPinQuery as AgentSnapshotPinQuery
 from cayu.snapshots.base import AgentSnapshotPinReceipt as AgentSnapshotPinReceipt
+from cayu.snapshots.base import AgentSnapshotPinRecord as AgentSnapshotPinRecord
 from cayu.snapshots.base import AgentSnapshotPinRequest as AgentSnapshotPinRequest
 from cayu.snapshots.base import AgentSnapshotProtection as AgentSnapshotProtection
 from cayu.snapshots.base import AgentSnapshotProtectionKind as AgentSnapshotProtectionKind

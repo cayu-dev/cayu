@@ -1188,6 +1188,7 @@ class SQLiteSessionStore(
         return await self._run_read(snapshot)
 
     supports_session_titles: ClassVar[bool] = True
+    supports_queued_dispatch_receipt_sessions: ClassVar[bool] = True
     supports_artifact_index: ClassVar[bool] = True
     supports_environment_activity: ClassVar[bool] = True
     supports_usage_series: ClassVar[bool] = True
@@ -7882,12 +7883,17 @@ class SQLiteSessionStore(
             )
         else:
             query = QueuedDispatchTerminalReceiptQuery(
+                session_ids=query.session_ids,
                 after_session_id=query.after_session_id,
                 after_operation_id=query.after_operation_id,
                 limit=query.limit,
             )
         cursor_sql = ""
+        sessions_sql = ""
         params: list[Any] = []
+        if query.session_ids is not None:
+            sessions_sql = "AND checkpoint.session_id IN (SELECT value FROM json_each(?))"
+            params.extend([json.dumps(query.session_ids)] * 2)
         if query.after_session_id is not None:
             assert query.after_operation_id is not None
             cursor_sql = "WHERE session_id > ? OR (session_id = ? AND operation_id > ?)"
@@ -7929,6 +7935,7 @@ class SQLiteSessionStore(
                         checkpoint.state_json,
                         '$.session_run_operation.queue_task_id'
                     ) IS NOT NULL
+                    {sessions_sql}
 
                     UNION
 
@@ -7949,6 +7956,7 @@ class SQLiteSessionStore(
                         checkpoint.state_json,
                         '$.queued_dispatch_terminal_receipts.receipts'
                     ) IS NOT NULL
+                    {sessions_sql}
                 )
                 SELECT session_id, queue_task_id, operation_id, terminal_event_id
                 FROM queued_dispatch_receipts

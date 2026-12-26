@@ -796,6 +796,7 @@ class InMemorySessionStore(
             return tuple(tombstones)
 
     supports_session_titles: ClassVar[bool] = True
+    supports_queued_dispatch_receipt_sessions: ClassVar[bool] = True
     supports_environment_activity: ClassVar[bool] = True
     supports_usage_series: ClassVar[bool] = True
     supports_usage_cost_details: ClassVar[bool] = True

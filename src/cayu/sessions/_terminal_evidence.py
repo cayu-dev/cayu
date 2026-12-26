@@ -281,13 +281,26 @@ class QueuedDispatchTerminalReceipt(BaseModel):
 
 
 class QueuedDispatchTerminalReceiptQuery(BaseModel):
-    """Bounded keyset query for live queued-dispatch handoffs."""
+    """Bounded keyset query for live queued-dispatch handoffs.
+
+    ``session_ids`` reads only those sessions' receipts, and none when it is empty; ``None``
+    reads every session's. The cursor is a position in the order of session and operation
+    id, so it means the same under any ``session_ids``.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
+    session_ids: tuple[str, ...] | None = None
     after_session_id: str | None = None
     after_operation_id: str | None = None
     limit: StrictInt = Field(default=100, ge=1, le=1000)
+
+    @field_validator("session_ids")
+    @classmethod
+    def validate_session_ids(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        return tuple(require_durable_clean_nonblank(item, "session_ids") for item in value)
 
     @field_validator("after_session_id", "after_operation_id")
     @classmethod
