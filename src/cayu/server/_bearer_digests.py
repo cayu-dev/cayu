@@ -1,17 +1,22 @@
 """Bearer credentials that a host checks against SHA-256 digests of its tokens.
 
-The fork-controller entrance and Cayu Cloud's reader both accept exactly the
-same ``Authorization`` headers and digest the same way, from these rules.
+Every authenticator that stores only digests accepts exactly the same
+``Authorization`` headers, digests the same way and compares the same way, from
+these rules. ``BearerTokenAuth`` is the public one.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import re
-from typing import TYPE_CHECKING
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
-    from fastapi import Request
+    from starlette.requests import HTTPConnection
+
+_ValueT = TypeVar("_ValueT")
 
 # RFC 6750 b64token: the only credential syntax a bearer header may carry.
 BEARER_CREDENTIAL = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
@@ -25,7 +30,29 @@ def token_digest(token: str) -> bytes:
     return hashlib.sha256(token.encode("ascii")).digest()
 
 
-def presented_bearer_digest(request: Request) -> bytes | None:
+def configured_digest(value: object) -> bytes | None:
+    """The digest a host configured as 64 lowercase hex characters, or ``None`` for anything else."""
+
+    if type(value) is not str or TOKEN_SHA256_HEX.fullmatch(value) is None:
+        return None
+    return bytes.fromhex(value)
+
+
+def matching_value(presented: bytes, entries: Iterable[tuple[bytes, _ValueT]]) -> _ValueT | None:
+    """The value configured for the presented digest, or ``None``.
+
+    Compares with every entry in constant time, without an early exit, so timing
+    does not reveal which entry matched.
+    """
+
+    matched = None
+    for digest, value in entries:
+        if hmac.compare_digest(presented, digest):
+            matched = value
+    return matched
+
+
+def presented_bearer_digest(request: HTTPConnection) -> bytes | None:
     """The digest of the request's bearer credential, or ``None`` without exactly one.
 
     A missing, repeated or malformed ``Authorization`` header, or another

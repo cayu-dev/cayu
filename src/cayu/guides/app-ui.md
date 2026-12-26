@@ -667,6 +667,13 @@ def build_router(app, *, development, auth=None):  # [tool.cayu.serve] routers
   `operator_context_dependency` gives the verified `AuthContext` alone, without a role
   rule. An app whose people are its customers signs them in with
   `ProxyIdentityAuth.product_dependency()` instead (`cayu guide b2b`).
+- **A machine.** A monitor or another service that calls a few routes gets a token of its own:
+  put `Depends(BearerTokenAuth.from_environment("REPORT_READER_SHA256",
+  subject="report-reader"))` from `cayu.server` on just those routes. The variable holds the
+  token's SHA-256, or two separated by a comma while you replace it. `fallback=` names the auth
+  for people on the same route, such as
+  `operator_context_dependency(auth, development=development)`. Don't pass a
+  `BearerTokenAuth` as `auth` above: a caller without a role is an `admin` there.
 
 ## Answer exceptions as API errors
 

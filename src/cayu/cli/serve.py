@@ -389,9 +389,13 @@ def _build_serve_app(
     else:
         auth = None if args.dev else _load_auth(auth_target)
         if identity_proxy is not None:
+            from cayu.server.bearer_token import BearerTokenAuth
             from cayu.server.proxy_identity import ProxyIdentityAuth
 
-            if not isinstance(auth, ProxyIdentityAuth):
+            signs_in = auth
+            while isinstance(signs_in, BearerTokenAuth):
+                signs_in = signs_in.fallback
+            if not isinstance(signs_in, ProxyIdentityAuth):
                 print(
                     f"warning: --identity-proxy changes nothing for /api: its auth target "
                     f"{auth_target} isn't a ProxyIdentityAuth. Use "

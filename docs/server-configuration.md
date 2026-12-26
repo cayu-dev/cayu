@@ -48,6 +48,10 @@ config = ServerConfig.protected(auth, deployment_name="production-eu")
 It verifies bearer tokens that clients already hold; browser sign-in flows are
 not provided.
 
+For a token you issued to a machine yourself, `BearerTokenAuth` checks it against its stored
+SHA-256 digest. Put it on your own routes; as the server's auth it is a full operator login. See
+[Check a bearer token you issued](project-server.md#check-a-bearer-token-you-issued).
+
 Session-cookie, gateway, or other custom authentication keeps using the
 callable dependency contract:
 

@@ -249,6 +249,84 @@ discovery and key cache and can be shared by verifiers with different
 requirements. Pass `http_client=` (an `httpx.AsyncClient`) to send key fetches
 through your own proxy or transport.
 
+### Check a bearer token you issued
+
+When a machine calls a few of your own routes, such as a monitor that reads one report, give
+it a token and store only the token's SHA-256. `BearerTokenAuth` is a FastAPI dependency that
+checks it:
+
+```python
+from fastapi import APIRouter, Depends
+
+from cayu.server import AuthContext, BearerTokenAuth
+
+report_reader = BearerTokenAuth.from_environment(
+    "REPORT_READER_SHA256",
+    subject="report-reader",
+)
+router = APIRouter(prefix="/reports")
+
+
+@router.get("/latest")
+async def latest(caller: AuthContext = Depends(report_reader)):
+    return {"read_by": caller.subject}
+```
+
+Make the token and its digest without printing the token or typing it into a command, so it
+stays out of the shell's history:
+
+```bash
+(umask 077 && python3 -c 'import secrets; print(secrets.token_urlsafe(32), end="")' > reader-token)
+python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read().strip()).hexdigest())' < reader-token
+```
+
+The second command prints the digest: set `REPORT_READER_SHA256` to it. Move `reader-token` to
+the caller's secret store and delete the file. The caller sends
+`Authorization: Bearer <token>`. A token made this way doesn't look like a digest, so pasting
+it into the variable by mistake is refused at startup. A token of 64 hexadecimal characters
+would be taken for a digest that nothing matches.
+
+- **Replacing a token.** The variable is read once, when `from_environment` is called. Add the
+  new digest after a comma and restart, move the caller to the new token, then remove the old
+  digest and restart again. Each entry is the 64 hexadecimal characters of a SHA-256, in either
+  case and without a prefix. A malformed, empty or repeated entry raises
+  `AuthConfigurationError` with the variable and the entry's position, never its value.
+- **No digest.** When the variable is unset or blank, no token is accepted, and a warning in the
+  log at startup names the variable. `token_count` is 0 then.
+- **Refusals.** A missing, repeated or malformed `Authorization` header, another scheme or an
+  unknown token gets 401 with `WWW-Authenticate: Bearer realm="Cayu"`, plus
+  `error="invalid_token"` when a token was sent.
+- **A route people read too.** `fallback=` names another auth dependency, such as
+  `BasicAuth.from_environment()`. It answers every request that carries no accepted token.
+- **Digests from elsewhere.** `BearerTokenAuth(digests, subject=...)` takes the digests
+  themselves.
+
+The token can do whatever the routes behind the dependency do, so put it only on the routes the
+caller needs. It isn't a read-only login for Cayu's own API: as the server's auth, or passed to
+`operator_person_dependency`, it is a full operator login that can also write.
+
+To let a machine use Cayu's own API beside people a sign-in proxy signs in, wrap the proxy's
+auth and give the token a role:
+
+```python
+from cayu.server import BasicAuth, BearerTokenAuth, ProxyIdentityAuth
+
+AUTH = BearerTokenAuth.from_environment(
+    "MONITOR_TOKEN_SHA256",
+    subject="monitor",
+    claims={"role": "member"},
+    fallback=ProxyIdentityAuth.from_environment(fallback=BasicAuth.from_environment()),
+)
+```
+
+The proxy's role rules hold for its people as before, and for the token: `member` reads and
+decides what waits in the inbox, `admin` and `developer` do everything. No role is read-only.
+Without a role the rules know, this raises `AuthConfigurationError` at start. Give a role only
+here, or when your own code reads it: an auth without role rules ignores it on Cayu's API. In
+the other order, `ProxyIdentityAuth(fallback=BearerTokenAuth(...))`, the token gets the proxy's
+`fallback_role`, which is `admin` unless you change it. On your own routes, use
+`operator_context_dependency(auth)` as the `fallback`; the token needs no role there.
+
 ### Trust a sign-in proxy
 
 When a sign-in proxy in front of the server signs people in (Cayu Cloud's router

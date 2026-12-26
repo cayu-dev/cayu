@@ -9,7 +9,6 @@ action or call any other route.
 
 from __future__ import annotations
 
-import hmac
 import os
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Annotated
@@ -31,7 +30,11 @@ from cayu.cloud_reporting import (
     read_cloud_contract,
     read_cloud_schedule,
 )
-from cayu.server._bearer_digests import TOKEN_SHA256_HEX, presented_bearer_digest
+from cayu.server._bearer_digests import (
+    configured_digest,
+    matching_value,
+    presented_bearer_digest,
+)
 from cayu.server.auth import AuthConfigurationError
 
 CLOUD_READER_TOKEN_SHA256_VARIABLE = "CAYU_CLOUD_READER_TOKEN_SHA256"
@@ -49,7 +52,7 @@ class CloudReaderBearerAuth:
     or ``repr``.
     """
 
-    __slots__ = ("_digests",)
+    __slots__ = ("_entries",)
 
     def __init__(self, digests: Iterable[str]) -> None:
         if isinstance(digests, str | bytes):
@@ -61,15 +64,18 @@ class CloudReaderBearerAuth:
             raise AuthConfigurationError(
                 f"At most {CLOUD_READER_MAX_TOKENS} Cayu Cloud reader token digests are allowed."
             )
-        for index, digest in enumerate(values):
-            if type(digest) is not str or TOKEN_SHA256_HEX.fullmatch(digest) is None:
+        entries: list[tuple[bytes, bool]] = []
+        for index, value in enumerate(values):
+            digest = configured_digest(value)
+            if digest is None:
                 raise AuthConfigurationError(
                     f"Cayu Cloud reader token digest {index} must be a lowercase hex SHA-256 "
                     "digest."
                 )
+            entries.append((digest, True))
         if len(set(values)) != len(values):
             raise AuthConfigurationError("The Cayu Cloud reader token digests repeat a digest.")
-        self._digests = tuple(bytes.fromhex(digest) for digest in values)
+        self._entries = tuple(entries)
 
     @classmethod
     def from_environment(
@@ -95,15 +101,10 @@ class CloudReaderBearerAuth:
         presented = presented_bearer_digest(request)
         if presented is None:
             return False
-        matched = False
-        # Compare with every digest, without an early exit, so timing does not
-        # reveal which one matched.
-        for digest in self._digests:
-            matched = hmac.compare_digest(presented, digest) or matched
-        return matched
+        return matching_value(presented, self._entries) is True
 
     def __repr__(self) -> str:
-        return f"CloudReaderBearerAuth(tokens={len(self._digests)})"
+        return f"CloudReaderBearerAuth(tokens={len(self._entries)})"
 
 
 def create_cloud_reporting_router(

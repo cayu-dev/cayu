@@ -294,6 +294,28 @@ def test_an_auth_target_that_isnt_proxy_identity_is_reported(
     assert "--identity-proxy changes nothing for /api" in err
 
 
+def test_a_token_wrapped_around_proxy_identity_isnt_reported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    launched: dict[str, Any],
+) -> None:
+    from cayu.server import BearerTokenAuth
+
+    def wrapped(target: str):
+        people = proxy_identity.ProxyIdentityAuth.from_environment()
+        return BearerTokenAuth([], subject="monitor", claims={"role": "member"}, fallback=people)
+
+    monkeypatch.chdir(_project(tmp_path))
+    monkeypatch.setattr("cayu.cli.serve._load_auth", wrapped)
+
+    assert main(["serve", "--identity-proxy", "--as", "alice"]) == 0
+
+    assert "--identity-proxy changes nothing" not in capsys.readouterr().err
+    client = TestClient(launched["server"], base_url=LOCAL)
+    assert client.get("/api/inbox").status_code == 200
+
+
 def test_an_invalid_people_table_stops_serve_and_is_a_check_finding(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

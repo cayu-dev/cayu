@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -100,6 +101,26 @@ def operator_routes(app, *, development, auth):
     @router.get("/app/me")
     async def me(signed_in=Depends(person)):
         return {"subject": signed_in.subject, "role": signed_in.role}
+
+    return router
+
+
+def monitored(app, *, development, auth=None):
+    from fastapi import Depends
+
+    from cayu.server import BearerTokenAuth
+    from cayu.server.operator_sign_in import operator_context_dependency
+
+    reader = BearerTokenAuth.from_environment(
+        "REPORT_READER_SHA256",
+        subject="report-reader",
+        fallback=operator_context_dependency(auth, development=development),
+    )
+    router = APIRouter()
+
+    @router.get("/app/report")
+    async def report(caller=Depends(reader)):
+        return {"subject": caller.subject}
 
     return router
 
@@ -261,8 +282,10 @@ def test_the_operator_sign_in_part_signs_in_cloud_members_under_cayu_serve(
     try:
         project = _project(
             tmp_path,
-            'routers = ["project_routes:operator_routes"]\nauth = "project_proxy_auth:AUTH"\n',
+            'routers = ["project_routes:operator_routes", "project_routes:monitored"]\n'
+            'auth = "project_proxy_auth:AUTH"\n',
         )
+        monkeypatch.setenv("REPORT_READER_SHA256", hashlib.sha256(b"fake-reader-token").hexdigest())
         (project / "project_proxy_auth.py").write_text(_PROXY_AUTH, encoding="utf-8")
         monkeypatch.delitem(sys.modules, "project_proxy_auth", raising=False)
         monkeypatch.chdir(project)
@@ -272,6 +295,12 @@ def test_the_operator_sign_in_part_signs_in_cloud_members_under_cayu_serve(
         client = TestClient(
             launched["server"], base_url="http://127.0.0.1", client=("127.0.0.1", 50000)
         )
+        token = {"Authorization": "Bearer fake-reader-token"}
+        assert client.get("/app/report", headers=token).json() == {"subject": "report-reader"}
+        person = {} if development else proxy.headers("mel", role="member")
+        assert client.get("/app/report", headers=person).json() == {
+            "subject": f"dev:{getpass.getuser()}" if development else "mel"
+        }
         if development:
             # `auth` is None under --dev: the person running it, as admin.
             assert client.get("/app/me").json() == {

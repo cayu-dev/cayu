@@ -632,6 +632,8 @@ applies the same rule on `/api`; `cayu inbox list --as alice` shows what alice s
 `[tool.cayu.serve.identity_proxy]` lists the people and the default, and
 `cayu.server.development_identity.DevelopmentIdentityProxy` mints the same tokens in
 tests.
+`BearerTokenAuth` checks a bearer token you issued to a machine against its SHA-256 digest, for
+your own routes; as the server's auth target it is a full operator login, not a read-only one.
 
 ## advanced-runtime
 

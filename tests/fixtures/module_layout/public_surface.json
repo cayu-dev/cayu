@@ -7166,6 +7166,9 @@
           "AuthContext",
           "BasicAuth"
         ],
+        "cayu.server.bearer_token": [
+          "BearerTokenAuth"
+        ],
         "cayu.server.config": [
           "AuthenticatedAccess",
           "DashboardConfig",

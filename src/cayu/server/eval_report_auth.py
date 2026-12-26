@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hmac
 import json
 import os
 from collections.abc import Awaitable, Callable, Mapping
@@ -16,7 +15,11 @@ from starlette.requests import (
 )
 
 from cayu.evals.reported import _ReportModel
-from cayu.server._bearer_digests import TOKEN_SHA256_HEX, presented_bearer_digest
+from cayu.server._bearer_digests import (
+    configured_digest,
+    matching_value,
+    presented_bearer_digest,
+)
 from cayu.server.auth import AuthConfigurationError
 
 EVAL_REPORTERS_VARIABLE = "CAYU_EVAL_REPORTERS"
@@ -82,8 +85,8 @@ class EvalReporterBearerAuth:
                 }:
                     raise ValueError("Invalid grant fields.")
                 entry = cast("dict[str, object]", entry)
-                digest = entry["token_sha256"]
-                if type(digest) is not str or TOKEN_SHA256_HEX.fullmatch(digest) is None:
+                digest = configured_digest(entry["token_sha256"])
+                if digest is None:
                     raise ValueError("Invalid digest.")
                 if digest in seen:
                     raise ValueError("Duplicate digest.")
@@ -91,7 +94,7 @@ class EvalReporterBearerAuth:
                 principal = EvalReportPrincipal.model_validate(
                     {"publisher_id": entry["publisher_id"], "target_keys": entry["target_keys"]}
                 )
-                prepared.append((bytes.fromhex(digest), principal))
+                prepared.append((digest, principal))
         except (TypeError, ValueError):
             valid = False
         # No exception chain may retain the secret-bearing configuration input.
@@ -119,11 +122,7 @@ class EvalReporterBearerAuth:
         digest = presented_bearer_digest(request)
         if digest is None:
             return None
-        principal = None
-        for expected, candidate in self._entries:
-            if hmac.compare_digest(expected, digest):
-                principal = candidate
-        return principal
+        return matching_value(digest, self._entries)
 
     def __repr__(self):
         return f"EvalReporterBearerAuth(grants={len(self._entries)})"

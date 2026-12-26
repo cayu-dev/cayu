@@ -10,7 +10,6 @@ controller's read limit to every read.
 
 from __future__ import annotations
 
-import hmac
 import json
 import os
 from collections.abc import Awaitable, Callable, Mapping
@@ -56,7 +55,8 @@ from cayu.runtime.execution_profiles import (
 )
 from cayu.server._bearer_digests import (
     BEARER_CREDENTIAL,
-    TOKEN_SHA256_HEX,
+    configured_digest,
+    matching_value,
     presented_bearer_digest,
     token_digest,
 )
@@ -146,11 +146,12 @@ class ForkControllerBearerAuth:
         _require_token_count(len(digests))
         entries: list[tuple[bytes, str]] = []
         for index, (digest, subject) in enumerate(digests.items()):
-            if type(digest) is not str or TOKEN_SHA256_HEX.fullmatch(digest) is None:
+            configured = configured_digest(digest)
+            if configured is None:
                 raise AuthConfigurationError(
                     f"Fork-controller token digest {index} must be a lowercase hex SHA-256 digest."
                 )
-            entries.append((bytes.fromhex(digest), _entry_subject(subject, index)))
+            entries.append((configured, _entry_subject(subject, index)))
         auth = cls.__new__(cls)
         auth._entries = tuple(entries)
         return auth
@@ -192,13 +193,7 @@ class ForkControllerBearerAuth:
         presented = presented_bearer_digest(request)
         if presented is None:
             return ""
-        subject = ""
-        # Compare with every entry, without an early exit, so timing does not
-        # reveal which entry matched.
-        for digest, entry_subject in self._entries:
-            if hmac.compare_digest(presented, digest):
-                subject = entry_subject
-        return subject
+        return matching_value(presented, self._entries) or ""
 
     def __repr__(self) -> str:
         return f"ForkControllerBearerAuth(tokens={len(self._entries)})"

@@ -429,6 +429,17 @@ class ControlPlaneRoles:
         return None
 
 
+async def require_control_plane_role(
+    roles: ControlPlaneRoles, request: HTTPConnection, context: AuthContext
+) -> None:
+    """Raise 403 unless ``roles`` let ``context`` make this request, its decision body included."""
+
+    roles.require(request, context)
+    role = context.claims.get(roles.role_claim)
+    if role not in roles.full_access and await has_decision_overrides(request):
+        raise _role_forbidden()
+
+
 class ProxyIdentityAuth:
     """Server auth dependency trusting a sign-in proxy's signed identity header.
 
@@ -655,12 +666,7 @@ class ProxyIdentityAuth:
         """Authenticate, then apply ``control_plane_roles`` to the matched route."""
 
         context = await self.authenticate(request)
-        self.control_plane_roles.require(request, context)
-        role = context.claims.get(self.control_plane_roles.role_claim)
-        if role not in self.control_plane_roles.full_access and await has_decision_overrides(
-            request
-        ):
-            raise _role_forbidden()
+        await require_control_plane_role(self.control_plane_roles, request, context)
         return context
 
     async def authenticate(self, request: HTTPConnection) -> AuthContext:

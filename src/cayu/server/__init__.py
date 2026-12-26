@@ -85,6 +85,7 @@ try:
     from cayu.server._heavy_reads import ClientDisconnectMiddleware
     from cayu.server._request_timing import RequestTimingMiddleware, RequestTimingRecorder
     from cayu.server.auth import AuthConfigurationError, AuthContext, AuthDependency, BasicAuth
+    from cayu.server.bearer_token import BearerTokenAuth
     from cayu.server.config import (
         DEFAULT_EVENT_SIDE_EFFECT_STARTUP_TIMEOUT_SECONDS,
         DEFAULT_INTERRUPTION_SHUTDOWN_GRACE_SECONDS,
@@ -167,6 +168,7 @@ __all__ = [
     "AuthenticatedAccess",
     "AuthenticatedProductAccess",
     "BasicAuth",
+    "BearerTokenAuth",
     "BrowserControlServerConfig",
     "CayuService",
     "ControlPlaneRoles",
