@@ -56,6 +56,7 @@ from cayu.workspaces.base import (
     WorkspaceMoveResult,
     WorkspaceMoveUnsupportedError,
     WorkspaceMutationResult,
+    WorkspacePathExcludedError,
     WorkspacePreconditionUnsupportedError,
     WorkspaceReadResult,
     WorkspaceRevisionMismatchError,
@@ -636,6 +637,12 @@ class ApplyPatchTool(Tool):
             except FileExistsError as exc:
                 raise _PatchPreflightError(
                     "destination_exists",
+                    operation_index=intent.index,
+                    path=intent.destination_path,
+                ) from exc
+            except WorkspacePathExcludedError as exc:
+                raise _PatchPreflightError(
+                    "path_excluded",
                     operation_index=intent.index,
                     path=intent.destination_path,
                 ) from exc
@@ -1356,6 +1363,7 @@ def _journal_failure_result(*, mutated: bool) -> ToolResult:
             "failure_category": "durable_journal_unavailable",
             "workspace_may_have_changed": mutated,
             "requires_fresh_read": mutated,
+            **({} if mutated else {"mutated": False}),
         },
         is_error=True,
     )
@@ -2185,6 +2193,12 @@ async def _read_preflight_source(
     except FileNotFoundError as exc:
         raise _PatchPreflightError(
             "source_not_found",
+            operation_index=intent.index,
+            path=intent.source_path,
+        ) from exc
+    except WorkspacePathExcludedError as exc:
+        raise _PatchPreflightError(
+            "path_excluded",
             operation_index=intent.index,
             path=intent.source_path,
         ) from exc

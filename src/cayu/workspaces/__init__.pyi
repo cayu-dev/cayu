@@ -37,6 +37,7 @@ from cayu.workspaces.base import WorkspaceMoveFidelity as WorkspaceMoveFidelity
 from cayu.workspaces.base import WorkspaceMoveResult as WorkspaceMoveResult
 from cayu.workspaces.base import WorkspaceMoveUnsupportedError as WorkspaceMoveUnsupportedError
 from cayu.workspaces.base import WorkspaceMutationResult as WorkspaceMutationResult
+from cayu.workspaces.base import WorkspacePathExcludedError as WorkspacePathExcludedError
 from cayu.workspaces.base import (
     WorkspacePreconditionUnsupportedError as WorkspacePreconditionUnsupportedError,
 )

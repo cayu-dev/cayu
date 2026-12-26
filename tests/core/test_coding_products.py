@@ -15,6 +15,7 @@ from cayu.coding_products import (
     CodingLifecycleReceipt,
     CodingProductAdmissionError,
     CodingProductArtifactRepository,
+    CodingProductCandidate,
     CodingProductEvidenceError,
     CodingProductReconstructionRequiredError,
     CodingProductRequest,
@@ -2454,6 +2455,305 @@ def test_product_failure_evidence_never_becomes_patch_ready(
     )
 
     assert candidate.state is expected
+
+
+def _refused_event(
+    tool_name: str,
+    structured: dict[str, object] | None,
+    *,
+    kind: EventType = EventType.TOOL_CALL_FAILED,
+    **payload: object,
+) -> Event:
+    event = _tool_event(tool_name, structured or {}, event_id="refused-call")
+    return event.model_copy(
+        update={
+            "type": kind,
+            "payload": {
+                **event.payload,
+                "result": {"content": "refused", "structured": structured, "is_error": True},
+                **payload,
+            },
+        },
+        deep=True,
+    )
+
+
+def _failed_command(**changes: object) -> Event:
+    structured: dict[str, object] = {
+        **_command_event().payload["result"]["structured"],
+        "status": "timed_out",
+        "timed_out": True,
+        "cleanup_uncertain": False,
+        "workspace_mutation_evidence": {
+            "complete": True,
+            "before_manifest_fingerprint": _digest("manifest"),
+            "after_manifest_fingerprint": _digest("manifest"),
+            "changed_path_count": 0,
+        },
+    }
+    return _refused_event("run_command", {**structured, **changes})
+
+
+_REFUSED_BY_TOOL = {"path": "calc.py", "reason": "stale_content", "mutated": False}
+_RECORDED_CHANGE = Event(
+    id="recorded-change",
+    type=EventType.WORKSPACE_MUTATION_RECORDED,
+    session_id="session-1",
+    interaction_id="interaction-1",
+    agent_name="coder",
+    environment_name="coding",
+    tool_name="edit_file",
+    payload={"status": "changed"},
+)
+_BLOCKED = EventType.TOOL_CALL_BLOCKED
+
+
+@pytest.mark.parametrize(
+    ("event", "basis", "reason"),
+    [
+        (_refused_event("edit_file", _REFUSED_BY_TOOL), "refused_by_tool", "stale_content"),
+        (
+            _refused_event(
+                "apply_patch",
+                {
+                    "outcome": "precondition_failed",
+                    "category": "stale_source_revision",
+                    "mutated": False,
+                },
+            ),
+            "refused_by_tool",
+            "stale_source_revision",
+        ),
+        (
+            _refused_event("delete_file", {"error": "invalid_arguments"}),
+            "refused_by_tool",
+            "invalid_arguments",
+        ),
+        (
+            _refused_event(
+                "write_file",
+                {"decision": "deny"},
+                kind=_BLOCKED,
+                denied_by="tool_policy",
+                decision="deny",
+                metadata={"reason": "invalid_arguments"},
+            ),
+            "refused_before_run",
+            "invalid_arguments",
+        ),
+        # A safety policy's refusal, for any tool.
+        (
+            _refused_event(
+                "send_email", None, kind=_BLOCKED, denied_by="tool_policy", decision="deny"
+            ),
+            "refused_before_run",
+            "tool_policy",
+        ),
+        (
+            _refused_event("edit_file", None, kind=_BLOCKED, blocked_by="before_tool_call_hook"),
+            "refused_before_run",
+            "before_tool_call_hook",
+        ),
+        (
+            _refused_event(
+                "run_command",
+                {"error": "command_denied"},
+                kind=_BLOCKED,
+                denied_by="command_policy",
+                decision="deny",
+            ),
+            "refused_before_run",
+            "command_policy",
+        ),
+        (_failed_command(), "workspace_unchanged", "timed_out"),
+    ],
+)
+def test_a_call_that_changed_nothing_is_kept_and_does_not_decide_the_state(
+    tmp_path, event: Event, basis: str, reason: str
+) -> None:
+    candidate = _compile_with_first_events(tmp_path, event)
+
+    assert candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY
+    assert candidate.mutations == () and candidate.commands == ()
+    [call] = candidate.no_effect_calls
+    assert (call.event_id, call.tool_name) == ("refused-call", event.tool_name)
+    assert (call.basis, call.reason) == (basis, reason)
+
+
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        # The tool doesn't say what it did, or says the effect is not known.
+        (
+            [_refused_event("edit_file", {"path": "calc.py", "reason": "stale_content"})],
+            CodingProductState.PARTIAL,
+        ),
+        (
+            [_refused_event("apply_patch", {"outcome": "partial", "requires_fresh_read": True})],
+            CodingProductState.PARTIAL,
+        ),
+        (
+            [
+                _refused_event(
+                    "apply_patch", {"outcome": "ambiguous", "workspace_may_have_changed": True}
+                )
+            ],
+            CodingProductState.PARTIAL,
+        ),
+        ([_refused_event("write_file", None)], CodingProductState.RECONSTRUCTION_REQUIRED),
+        # The runtime saw another revision after the call than before it.
+        (
+            [_RECORDED_CHANGE, _refused_event("edit_file", _REFUSED_BY_TOOL)],
+            CodingProductState.PARTIAL,
+        ),
+        # A tool may have run a command before the one its policy refused.
+        (
+            [
+                _refused_event(
+                    "deploy", None, kind=_BLOCKED, denied_by="command_policy", decision="deny"
+                )
+            ],
+            CodingProductState.BLOCKED,
+        ),
+        (
+            [_refused_event("edit_file", None, kind=_BLOCKED, blocked_by="another_source")],
+            CodingProductState.BLOCKED,
+        ),
+        (
+            [
+                _refused_event(
+                    "edit_file",
+                    None,
+                    kind=_BLOCKED,
+                    blocked_by="policy_evaluation_ambiguous",
+                    decision="ambiguous",
+                    requested_decision="deny",
+                )
+            ],
+            CodingProductState.DENIED,
+        ),
+        (
+            [
+                _refused_event(
+                    "edit_file", _REFUSED_BY_TOOL, kind=EventType.TOOL_CALL_APPROVAL_DENIED
+                )
+            ],
+            CodingProductState.DENIED,
+        ),
+        # A command whose record doesn't show the same workspace before and after.
+        ([_failed_command(workspace_mutation_evidence=None)], CodingProductState.FAILED),
+        (
+            [
+                _failed_command(
+                    workspace_mutation_evidence={
+                        "complete": True,
+                        "before_manifest_fingerprint": _digest("manifest"),
+                        "after_manifest_fingerprint": _digest("changed"),
+                        "changed_path_count": 1,
+                    }
+                )
+            ],
+            CodingProductState.FAILED,
+        ),
+        (
+            [_failed_command(workspace_mutation_settlement="uncertain", cleanup_uncertain=True)],
+            CodingProductState.FAILED,
+        ),
+        ([_failed_command(status="partial")], CodingProductState.FAILED),
+        ([_failed_command(status="ambiguous")], CodingProductState.FAILED),
+    ],
+)
+def test_a_call_whose_effect_is_not_settled_still_decides_the_state(
+    tmp_path, events: list[Event], expected: CodingProductState
+) -> None:
+    candidate = _compile_with_first_events(tmp_path, *events)
+
+    assert candidate.state is expected
+    assert candidate.no_effect_calls == ()
+
+
+@pytest.mark.parametrize("changed", ["first", "second", "unmatched"])
+def test_a_recorded_change_counts_for_its_own_call_of_the_round(tmp_path, changed: str) -> None:
+    """The two edits of one round: their receipts come first, then their terminals."""
+
+    captured = {"workspace_mutation_capture_status": "recorded"}
+    receipts = [
+        _RECORDED_CHANGE.model_copy(
+            update={
+                "id": f"receipt-{name}",
+                "payload": {"status": "changed" if name == changed else "no_change"},
+            }
+        )
+        for name in ("first", "second")
+    ]
+    if changed == "unmatched":
+        receipts = [_RECORDED_CHANGE]
+    fixed = _tool_event("edit_file", {"path": "other.py"}, event_id="fixed-call")
+    candidate = _compile_with_first_events(
+        tmp_path,
+        *receipts,
+        _refused_event("edit_file", _REFUSED_BY_TOOL, **captured),
+        fixed.model_copy(update={"payload": {**fixed.payload, **captured}}),
+    )
+
+    if changed == "second":
+        assert candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY
+        assert [call.event_id for call in candidate.no_effect_calls] == ["refused-call"]
+    else:
+        assert candidate.state is CodingProductState.PARTIAL
+        assert candidate.no_effect_calls == ()
+
+
+@pytest.mark.parametrize(
+    ("interruption_type", "expected"),
+    [
+        ("user_input_required", CodingProductState.HUMAN_INPUT_REQUIRED),
+        ("operator_requested", CodingProductState.CANCELLED),
+    ],
+)
+def test_only_the_interruption_a_question_causes_waits_for_the_user(
+    tmp_path, interruption_type: str, expected: CodingProductState
+) -> None:
+    question, interruption = (
+        _refused_event("ask_user", None, kind=kind, interruption_type=interruption_type)
+        for kind in (EventType.SESSION_AWAITING_USER_INPUT, EventType.SESSION_INTERRUPTED)
+    )
+    interruption = interruption.model_copy(update={"id": "interrupted"})
+
+    assert _compile_with_first_events(tmp_path, question, terminal=interruption).state is expected
+
+
+def _compile_with_first_events(
+    tmp_path, *first: Event, terminal: Event | None = None
+) -> CodingProductCandidate:
+    """Compile an unchanged source whose checks pass after ``first``."""
+
+    source = tmp_path / "source"
+    source.mkdir()
+    observation = asyncio.run(
+        observe_deterministic_workspace(
+            LocalWorkspace(source, workspace_id="source-workspace"),
+            observer="cayu-coding-product-source",
+            limits=WorkspaceRevisionObservationLimits(),
+        )
+    )
+    assert observation.revision is not None
+    request = _request(baseline=observation.revision)
+    settled = _terminal_events(request=request, workspace_revision=observation.revision)
+    return asyncio.run(
+        compile_coding_product_candidate(
+            request,
+            [
+                *first,
+                *(_check_event(name) for name in request.settlement.required_checks),
+                *_git_events(changed=False),
+                *(settled if terminal is None else (terminal,)),
+            ],
+            initial_observation=observation,
+            final_observation=observation,
+            repository=CodingProductArtifactRepository(LocalArtifactStore(tmp_path / "artifacts")),
+        )
+    )
 
 
 def test_projection_truncation_with_stored_output_artifact_can_settle(tmp_path) -> None:

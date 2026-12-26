@@ -271,7 +271,11 @@ def test_file_tools_refuse_content_that_was_cut_in_transit(tmp_path: Path, opera
         f"{verb} refused: the content for a.txt did not reach the workspace intact. "
         "Nothing was changed; the same call can be retried."
     )
-    assert result.structured == {"path": "a.txt", "reason": "content_transfer_failed"}
+    assert result.structured == {
+        "path": "a.txt",
+        "reason": "content_transfer_failed",
+        "mutated": False,
+    }
     if operation == "create":
         assert list(tmp_path.iterdir()) == []
     else:

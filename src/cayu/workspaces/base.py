@@ -393,6 +393,10 @@ class WorkspacePreconditionUnsupportedError(RuntimeError):
     """A workspace cannot authoritatively evaluate a required precondition."""
 
 
+class WorkspacePathExcludedError(ValueError):
+    """The workspace leaves this path out, so it refused before reading or writing it."""
+
+
 class WorkspaceContentTransferError(RuntimeError):
     """File content did not reach the workspace intact, so nothing was changed.
 

@@ -105,6 +105,7 @@ from cayu.tools.files import (
     ReadFileTool,
     WriteFileTool,
 )
+from cayu.tools.patches import ApplyPatchTool
 from cayu.vaults.base import ResolvedSecret, SecretRef
 from cayu.vaults.redaction import REDACTED_SECRET, SecretRedactor
 from cayu.vaults.static import StaticVault
@@ -987,6 +988,7 @@ def test_edit_file_rolls_back_all_replacements_when_one_precondition_fails(tmp_p
         "edit_index": 1,
         "expected_replacements": 1,
         "actual_replacements": 0,
+        "mutated": False,
     }
     assert path.read_bytes() == original
 
@@ -1157,6 +1159,45 @@ def test_delete_file_requires_the_current_content_digest(tmp_path):
         "deleted_revision": f"sha256:{hashlib.sha256(content).hexdigest()}",
     }
     assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        (WriteFileTool(), {"path": ".npmrc", "content": "x", "mode": "create"}),
+        (
+            WriteFileTool(),
+            {"path": ".npmrc", "content": "x", "mode": "overwrite", "expected_revision": "r"},
+        ),
+        (
+            EditFileTool(),
+            {
+                "path": ".npmrc",
+                "expected_revision": "r",
+                "edits": [{"old_text": "a", "new_text": "b"}],
+            },
+        ),
+        (DeleteFileTool(), {"path": ".npmrc", "expected_revision": "r"}),
+        (
+            ApplyPatchTool(),
+            {"operations": [{"type": "create", "path": ".npmrc", "content": "x"}]},
+        ),
+        (
+            ApplyPatchTool(),
+            {"operations": [{"type": "delete", "path": ".npmrc", "expected_revision": "r"}]},
+        ),
+    ],
+)
+def test_file_tools_refuse_an_excluded_path(tmp_path, tool, arguments):
+    (tmp_path / ".npmrc").write_text("a")
+    workspace = LocalWorkspace(tmp_path, workspace_id="local", excluded_path_patterns=(".npmrc",))
+
+    result = asyncio.run(tool.run(ToolContext(session_id="sess_1", workspace=workspace), arguments))
+
+    assert result.is_error is True
+    assert "path_excluded" in {result.structured.get("reason"), result.structured.get("category")}
+    assert result.structured["mutated"] is False
+    assert (tmp_path / ".npmrc").read_text() == "a"
 
 
 def test_write_file_create_and_overwrite_are_conditional(tmp_path):
@@ -4986,6 +5027,7 @@ def test_write_file_tool_refuses_oversized_content(tmp_path):
         "bytes": 6,
         "max_bytes": 3,
         "encoding": "utf-8",
+        "mutated": False,
     }
     assert not (tmp_path / "large.txt").exists()
 

@@ -6599,6 +6599,8 @@ class _CloneProvider(_RepairProvider):
         super().__init__(b"", b"")
         self.responses = (
             ("read_file", {"path": "calc.py"}),
+            # Fails: the fix isn't written yet.
+            ("run_check", {"check": "pytest"}),
             (
                 "edit_file",
                 {
@@ -6619,8 +6621,8 @@ def test_public_coding_product_path_works_on_a_clone_of_another_repository(
     uv = tmp_path / "uv"
     uv.write_text(
         "#!/bin/sh\n"
-        'case "$*" in *sync*) mkdir -p .venv && touch .venv/installed;;\n'
-        "*pytest*) test -e .venv/installed && grep -q 'VALUE = 2' calc.py;; esac\n",
+        'case " $* " in *" sync "*) mkdir -p .venv && touch .venv/installed;;\n'
+        "*\" run \"*pytest*) test -e .venv/installed && grep -q 'VALUE = 2' calc.py;; esac\n",
         encoding="utf-8",
     )
     uv.chmod(0o755)
@@ -6689,6 +6691,13 @@ def test_public_coding_product_path_works_on_a_clone_of_another_repository(
         candidate.model_dump_json(indent=2)
     )
     assert "Required checks" in provider.requests[0].model_dump_json()
+    checks = [
+        event.payload["result"]["structured"]["status"]
+        for event in asyncio.run(session_store.load_events(task.session_id))
+        if event.tool_name == "run_check"
+        and event.type in {EventType.TOOL_CALL_COMPLETED, EventType.TOOL_CALL_FAILED}
+    ]
+    assert checks == ["failed", "passed"]
     assert candidate.runtime.execution_kind == "trusted_repository_registry_sandbox"
     assert candidate.runtime.network == "package_registries"
     assert candidate.runtime.sandbox_image == "coding-python"

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -25,16 +26,21 @@ from cayu.coding_products import (
 from cayu.environments import (
     PACKAGE_REGISTRY_HOSTS,
     CodingRepository,
+    CodingToolchainError,
     CodingToolchainProfile,
     DockerCodingBackendOptions,
+    EnvironmentFactoryReleaseAction,
+    EnvironmentFactoryRequest,
     inspect_coding_repository,
     select_coding_backend,
 )
+from cayu.environments._dependency_install import prepare_toolchain_dependencies
 from cayu.providers.base import ModelProvider, ModelRequest, ModelStreamEvent
 from cayu.runners import DockerImageIdentity
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.sandbox_broker import (
     BrokeredCodingBackendOptions,
+    BrokeredSandboxCodingBinding,
     BrokeredSandboxCodingEnvironmentFactory,
 )
 from cayu.testing.sandbox_broker import API_URL, APPLICATION, TOKEN, FakeSandboxBroker
@@ -106,10 +112,11 @@ class _Scripted(ModelProvider):
 
     def __init__(self, *calls: tuple[str, dict[str, Any]]) -> None:
         self.requests = 0
+        self.last_request = ""
         self._calls = calls
 
     async def stream(self, request: ModelRequest):
-        del request
+        self.last_request = request.model_dump_json()
         step = self.requests
         self.requests += 1
         if step < len(self._calls):
@@ -409,11 +416,13 @@ def test_a_repository_without_locks_installs_nothing(tmp_path: Path) -> None:
 
 
 def test_a_check_may_write_what_the_repository_ignores(tmp_path: Path) -> None:
-    root = _python_clone(tmp_path, **{".gitignore": "/data/\n*.log\n!keep.log\n"})
+    root = _python_clone(tmp_path, **{".gitignore": "/data/\n*.log\n*.tmp\n!keep.tmp\n"})
     # The check writes a file under a path the repository ignores.
     provider = _Scripted(*_FIX, _check("pytest"))
     clone = inspect_coding_repository(root)
     assert {"data", "*.log", "**/*.log"} <= set(clone.excluded_path_patterns)
+    # Git would let the patch hold keep.tmp.
+    assert "*.tmp" not in clone.excluded_path_patterns
     writes_database = _UV.replace(
         'print("1 passed")',
         '(root / "data").mkdir(); (root / "data" / "app.db").write_text("x"); print("1 passed")',
@@ -691,6 +700,43 @@ def test_the_authority_cannot_mix_boundaries(tmp_path: Path) -> None:
             CodingRuntimeAuthority.model_validate({**valid, **change})
 
 
+@pytest.mark.parametrize(
+    ("ignored", "allowed", "excluded"),
+    [
+        ("*.json\n!schema.json\n", ("schema.json", "web/schema.json"), ()),
+        ("*.json\n*.tmp\n!*.schema.json\n", ("a.schema.json",), ("a.tmp",)),
+        ("out-*\n!*-kept\n", ("out-kept",), ()),
+        ("logs/*\n!logs/keep\\ me\n", ("logs/keep me",), ()),
+        # Only a later rule is an exception, and only to what it can match.
+        ("!schema.json\n*.json\n*.tmp\n!*.md\n", (), ("schema.json", "a.tmp")),
+        # Names that only end alike are different names.
+        ("local/\n!nonlocal\n!a/*/local-x\n", (), ("local/app.db", "a/local/app.db")),
+        ("tmp-*/x\n!a/**/tmp-1/x\n", (), ("tmp-1/x",)),
+        ("**/tmp-*/x\n!a/**/tmp-1/x\n", ("a/b/tmp-1/x",), ()),
+        # Git doesn't look inside an ignored directory for one.
+        ("/cache-files/\n!/cache-files/keep\n", (), ("cache-files/keep",)),
+    ],
+)
+def test_a_path_gitignore_makes_an_exception_for_is_source(
+    tmp_path: Path, ignored: str, allowed: tuple[str, ...], excluded: tuple[str, ...]
+) -> None:
+    root = _clone(tmp_path, {".gitignore": ignored})
+    clone = inspect_coding_repository(root)
+
+    for path in (*allowed, *excluded):
+        git = subprocess.run(["git", "check-ignore", "-q", path], cwd=root, check=False)
+        assert (git.returncode == 0) is (path in excluded)
+        assert clone.excludes(path) is (path in excluded)
+
+
+def test_a_deeper_gitignore_can_make_the_exception(tmp_path: Path) -> None:
+    root = _clone(tmp_path, {".gitignore": "*.json\n*.tmp\n", "web/.gitignore": "!schema.json\n"})
+    clone = inspect_coding_repository(root)
+
+    assert clone.excludes("web/schema.json") is False
+    assert clone.excludes("a.tmp") is True
+
+
 def test_tracked_directories_and_a_tracked_npmrc_are_source(tmp_path: Path) -> None:
     root = _clone(
         tmp_path,
@@ -813,3 +859,132 @@ def test_many_projects_keep_their_lock_commands(tmp_path: Path) -> None:
         profile.command_authority(f"apps-a{number:02}-npm-lock") is not None for number in range(16)
     )
     assert "git-diff-check" in clone.check_names
+
+
+#: Once ``leftpad`` is locked, an install also does this to the repository.
+_LEAKS = {
+    "new_file": '(root / "_version.py").write_text("x = 1")',
+    "mode": '(root / "calc.py").chmod(0o755)',
+    "link": '(root / "calc.py").unlink(); (root / "calc.py").symlink_to("pyproject.toml")',
+    "removed": '(root / "calc.py").unlink()',
+}
+_LOCKED_PYPROJECT = _PYPROJECT.replace('["pytest"]', '["pytest", "leftpad"]')
+_LOCK_LEFTPAD = (
+    _read("pyproject.toml"),
+    _edit("pyproject.toml", _PYPROJECT, '["pytest"]', '["pytest", "leftpad"]'),
+    ("run_command", {"selector": "uv-lock"}),
+)
+
+
+def _leaking_uv(leak: str) -> str:
+    return _UV.replace(
+        '    (root / ".venv" / "installed").write_text',
+        f'    if "leftpad" in locked(): {_LEAKS[leak]}\n'
+        '    (root / ".venv" / "installed").write_text',
+    )
+
+
+def test_an_edit_of_a_file_an_install_changed_does_not_undo_the_change(tmp_path: Path) -> None:
+    """The edit keeps the mode the install set, so it would be delivered with it."""
+
+    root = _python_clone(tmp_path)
+    provider = _Scripted(
+        *_FIX,
+        *_LOCK_LEFTPAD,
+        _check("pytest"),
+        _edit("calc.py", "VALUE = 2\n", "VALUE = 2", "VALUE = 2  # edited"),
+        _check("pytest"),
+    )
+
+    publication, broker, _ = _run(tmp_path, root, provider, "pytest", uv=_leaking_uv("mode"))
+
+    assert _state(publication) is CodingProductState.DEPENDENCY_INSTALL_FAILED
+    assert _installs(broker, "run") == 0
+    assert "would put them in the patch: calc.py." in provider.last_request
+    assert (root / "calc.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_a_check_runs_once_what_an_install_wrote_is_gone(tmp_path: Path) -> None:
+    root = _python_clone(tmp_path)
+    provider = _Scripted(
+        *_FIX,
+        *_LOCK_LEFTPAD,
+        _check("pytest"),
+        _delete("_version.py", "x = 1"),
+        _check("pytest"),
+    )
+
+    publication, _, diff = _run(tmp_path, root, provider, "pytest", uv=_leaking_uv("new_file"))
+
+    assert _state(publication) is CodingProductState.PATCH_READY_FOR_DELIVERY
+    assert "_version.py" not in diff
+    assert not (root / "_version.py").exists()
+
+
+def test_a_session_that_ends_after_an_install_changed_files_publishes_nothing(
+    tmp_path: Path,
+) -> None:
+    root = _python_clone(tmp_path)
+    provider = _Scripted(*_FIX, *_LOCK_LEFTPAD, _check("pytest"))
+
+    publication, _, _ = _run(tmp_path, root, provider, "pytest", uv=_leaking_uv("new_file"))
+
+    assert _state(publication) is CodingProductState.DEPENDENCY_INSTALL_FAILED
+    assert _git(root, "status", "--porcelain") == b""
+
+
+@pytest.mark.parametrize("leak", sorted(_LEAKS))
+@pytest.mark.parametrize("ends", ["completed", "failed", "interrupted", "kept"])
+def test_no_copy_back_publishes_what_an_install_changed(
+    tmp_path: Path, leak: str, ends: str
+) -> None:
+    root = _python_clone(tmp_path)
+    clone = inspect_coding_repository(root)
+    broker = _broker(tmp_path, uv=_leaking_uv(leak))
+    factory = BrokeredSandboxCodingEnvironmentFactory(
+        broker=broker.client(),
+        source_workspace=clone.source_workspace(workspace_id="project"),
+        egress="allowlist",
+        egress_hosts=clone.toolchain_profile.registry_hosts,
+        image="coding-generic",
+        toolchain_profile=clone.toolchain_profile,
+        sync_back="always",
+    )
+
+    session = f"leak-{ends}-{leak}"
+
+    async def scenario() -> None:
+        created = await factory.create(
+            EnvironmentFactoryRequest(
+                session_id=session, agent_name="coder", environment_name="coding"
+            )
+        )
+        runner, binding = created.environment.runner, created.environment.binding
+        assert isinstance(binding, BrokeredSandboxCodingBinding) and runner is not None
+        try:
+            bound = await binding.bind(created.environment.workspace, runner, session_id=session)
+            target = bound.workspace
+            assert target is not None
+            await target.write_bytes("pyproject.toml", _LOCKED_PYPROJECT.encode())
+            await target.write_bytes(
+                "uv.lock", (_LOCK + '[[package]]\nname = "leftpad"\n').encode()
+            )
+            with pytest.raises(CodingToolchainError):
+                await prepare_toolchain_dependencies(clone.toolchain_profile, target, runner)
+            with pytest.raises(CodingToolchainError) as refused:
+                if ends == "kept":
+                    await binding._copy_back_while_bound(bound)
+                else:
+                    await binding.finalize(bound, outcome=ends)
+            assert refused.value.code == "dependency_install_changed_workspace"
+            assert ("_version.py" if leak == "new_file" else "calc.py") in str(refused.value)
+            # A sandbox that is kept stays; one whose session ended doesn't.
+            assert len(broker.live()) == (1 if ends == "kept" else 0)
+            binding.abandon(bound)
+        finally:
+            assert created.release is not None
+            await created.release(EnvironmentFactoryReleaseAction.DISCARD)
+
+    asyncio.run(scenario())
+
+    assert _git(root, "status", "--porcelain") == b""

@@ -47,6 +47,7 @@ from cayu.environments import (
     EnvironmentFactoryResult,
     EnvironmentSpec,
 )
+from cayu.environments._cleanup_handoff import keep_cleanup_owners
 from cayu.environments._coding_product_evidence import (
     capture_final_git_evidence,
     git_transformed_baseline_paths,
@@ -620,6 +621,19 @@ class BrokeredSandboxCodingBinding(SyncBinding):
                 self._product_authorities.pop(bound.state_key, None)
         return abandoned
 
+    async def _require_no_install_changes(self, bound: BoundWorkspace, outcome: str | None) -> None:
+        """Refuse to publish what a dependency install changed in the repository.
+
+        An install inside a check fails that check, not the session, so a
+        session can end in any way with the change still in its workspace.
+        """
+
+        if self._dependency_installer is None or not _should_sync_back(self.sync_back, outcome):
+            return
+        if bound.workspace is None:
+            raise RuntimeError("Brokered coding copy-back lost its sandbox workspace.")
+        await self._dependency_installer.require_restored(bound.workspace)
+
     async def _final_git_evidence(
         self, bound: BoundWorkspace, runner: BrokeredSandboxRunner, outcome: str | None
     ) -> dict[str, object] | None:
@@ -654,6 +668,7 @@ class BrokeredSandboxCodingBinding(SyncBinding):
     async def _copy_back_while_bound(
         self, bound: BoundWorkspace, *, outcome: str = "completed"
     ) -> WorkspaceSnapshot | None:
+        await self._require_no_install_changes(bound, outcome)
         # A copy-back that keeps the sandbox publishes too, so a product run's
         # ignored paths are refused here as they are at finalization.
         if self._source_copy_authority is not None and _should_sync_back(self.sync_back, outcome):
@@ -706,6 +721,17 @@ class BrokeredSandboxCodingBinding(SyncBinding):
         if not isinstance(runner, BrokeredSandboxRunner):
             raise ValueError("Brokered coding cleanup requires its BrokeredSandboxRunner.")
         try:
+            try:
+                await self._require_no_install_changes(bound, outcome)
+            except CodingToolchainError as refusal:
+                # No retry can publish this workspace. Its sandbox ends here, not
+                # with its lease, and so does the release the runtime retains
+                # for a retry (see ``_retained_release_end``).
+                try:
+                    await runner.close()
+                except Exception as close_error:
+                    keep_cleanup_owners(close_error, into=refusal)
+                raise
             final_git_evidence = await self._final_git_evidence(bound, runner, outcome)
             snapshot = await super().finalize(bound, outcome=outcome, metadata=metadata)
         except BaseException:

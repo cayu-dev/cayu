@@ -188,6 +188,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
         "WorkspaceMutationAttributionConfidence",
     ),
     "WorkspaceMutationResult": ("cayu.workspaces.base", "WorkspaceMutationResult"),
+    "WorkspacePathExcludedError": ("cayu.workspaces.base", "WorkspacePathExcludedError"),
     "WorkspacePathRevision": ("cayu.workspaces._revision_records", "WorkspacePathRevision"),
     "WorkspacePathRevisionDelta": (
         "cayu.workspaces._revision_records",
@@ -330,6 +331,7 @@ PUBLIC_NAMES = [
     "WorkspaceMutationAttribution",
     "WorkspaceMutationAttributionConfidence",
     "WorkspaceMutationResult",
+    "WorkspacePathExcludedError",
     "WorkspacePathRevision",
     "WorkspacePathRevisionDelta",
     "WorkspacePreconditionUnsupportedError",

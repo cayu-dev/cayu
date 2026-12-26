@@ -16299,7 +16299,8 @@ resolved before this claim and still returns the existing publication.
 the matching `WorkContract` and registers a deterministic verifier and result
 resolver. The verifier accepts only `patch_ready_for_delivery` with exact
 request/runtime authority, one passing settled receipt for every required named
-check against the final workspace revision, settled mutations, an integrity-linked
+check against the final workspace revision, settled mutations (a call the record
+proves changed nothing is kept in `no_effect_calls` instead), an integrity-linked
 runtime-owned revision-aware source-publication receipt, complete final source
 identity, complete non-omitted Git evidence, and configured reviewer and human
 settlement. Model text and successful tool dispatch are not approval
@@ -17634,6 +17635,14 @@ was cut or altered on its way in is refused. A mismatch raises
 `WorkspaceContentTransferError`; nothing was changed, and the call can be retried.
 Cayu does not retry it. The `write_file` and `edit_file` tools return it as a refusal
 with reason `content_transfer_failed`.
+
+`LocalWorkspace` and `RunnerWorkspace` raise `WorkspacePathExcludedError`, a
+`ValueError`, for a path they leave out, before they read or write anything.
+`write_file`, `edit_file` and `delete_file` return it as a refusal with reason
+`path_excluded`, and `apply_patch` as the category `path_excluded`, so the session
+goes on. Every refusal of these four tools that certainly came before a change
+records `mutated: false`, except refused arguments (`error: invalid_arguments`).
+
 `RunnerWorkspace.write_bytes` raises an ordinary `RuntimeError` for cut content: each
 command carries its content inside one JSON document, which does not parse when cut.
 Only a file sent in parts is also checked whole by its SHA-256; a write that fits one

@@ -19,6 +19,7 @@ from cayu.workspaces import (
     RunnerWorkspace,
     WorkspaceFileReadRequest,
     WorkspaceLineRead,
+    WorkspacePathExcludedError,
     WorkspaceReadOffsetError,
     WorkspaceReadResult,
 )
@@ -276,7 +277,7 @@ def test_batch_reader_returns_each_outcome(tmp_path) -> None:
     assert (page.content, page.truncated, page.revision) == (b"prin", True, None)
     assert type(missing) is FileNotFoundError
     assert type(offset) is WorkspaceReadOffsetError and offset.offset == 10_000
-    assert type(refused) is ValueError
+    assert type(refused) is WorkspacePathExcludedError
     assert type(lines) is WorkspaceLineRead
     assert lines.window.content == b"a = 2\na = 3\n"
     assert lines.head is not None and lines.head.content == b"a = 1\na "

@@ -10,6 +10,7 @@ sandbox; the workspace's own files are the only thing read back from it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -137,9 +138,14 @@ class CodingDependencyInstaller:
         self._timeout_s = timeout_s
         self._lock = asyncio.Lock()
         self._installed: dict[tuple[str, str], _Installed] = {}
-        #: What installs wrote into the repository, as they left it: nothing runs
-        #: until each path is changed back, or it would be in the patch.
+        #: Each path of the repository an install changed, with its state before
+        #: that install (None when it didn't exist). Nothing runs and nothing is
+        #: published until each is in exactly that state again. A later edit of
+        #: the path doesn't settle it: the edit may keep a part of the change.
         self._leaked: dict[str, _PathState | None] = {}
+        #: The whole repository before an install that could not be observed
+        #: afterwards; any path that differs from it then counts as changed.
+        self._before_install: dict[str, _PathState] | None = None
         #: Every lock this session has seen: a project never stops needing its own.
         self._locked: set[str] = set()
 
@@ -159,7 +165,7 @@ class CodingDependencyInstaller:
         """
 
         async with self._lock:
-            before = await self._observe(workspace)
+            before = await self._observe_restored(workspace)
             files = observed_files(before)
             self._locked.update(
                 project.lock_path
@@ -174,7 +180,6 @@ class CodingDependencyInstaller:
                     "dependency_inputs_changed",
                     "The repository's locks are not the ones the toolchain profile was made from.",
                 )
-            self._require_no_leaks(_states(before))
             for project in self._profile.dependency_projects:
                 if project.manager == "npm":
                     await self._require_admitted_scripts(project, workspace, files)
@@ -184,33 +189,74 @@ class CodingDependencyInstaller:
                 if not await self._is_installed(project, files, runner)
             ]
             if pending:
+                self._before_install = _states(before)
                 try:
                     for project in pending:
                         await self._install(project, files, runner)
                 finally:
                     # A failed install can have written into the repository too.
-                    was, after = _states(before), _states(await self._observe(workspace))
-                    self._leaked = {
-                        path: after.get(path)
-                        for path in was.keys() | after.keys()
-                        if was.get(path) != after.get(path)
-                    }
-                self._require_no_leaks(after)
+                    with contextlib.suppress(CodingToolchainError):
+                        self._record_leaks(_states(await self._observe(workspace)))
+                await self._require_no_leaks(workspace)
             return self.identity(files)
 
-    def _require_no_leaks(self, states: Mapping[str, _PathState]) -> None:
-        self._leaked = {
-            path: state for path, state in self._leaked.items() if states.get(path) == state
-        }
-        if self._leaked:
-            paths = sorted(self._leaked)
-            raise CodingToolchainError(
-                "dependency_install_changed_workspace",
-                "Installing the locked dependencies changed files of the repository, which would "
-                f"put them in the patch{_named_paths(paths)}. Nothing runs until they are "
-                "changed back.",
-                paths=tuple(paths),
+    async def require_restored(self, workspace: Workspace) -> None:
+        """Raise when the repository still holds what an install changed in it.
+
+        For the binding, before it publishes the workspace.
+        """
+
+        async with self._lock:
+            if self._leaked or self._before_install is not None:
+                await self._observe_restored(workspace)
+
+    async def _observe_restored(self, workspace: Workspace) -> WorkspaceRevisionObservation:
+        try:
+            observed = await self._observe(workspace)
+        except CodingToolchainError:
+            # What an install left, such as a link, can be why.
+            await self._require_no_leaks(workspace)
+            raise
+        self._record_leaks(_states(observed))
+        await self._require_no_leaks(workspace)
+        return observed
+
+    def _record_leaks(self, states: Mapping[str, _PathState]) -> None:
+        before = self._leaked
+        if (whole := self._before_install) is not None:
+            before = {path: whole.get(path) for path in whole.keys() | states.keys()}
+            self._before_install = None
+        self._leaked = {path: state for path, state in before.items() if states.get(path) != state}
+
+    async def _require_no_leaks(self, workspace: Workspace) -> None:
+        if not self._leaked and self._before_install is None:
+            return
+        paths = sorted(self._leaked)
+        if self._before_install is not None:
+            paths = await self._unobservable_paths(workspace, self._before_install)
+        raise CodingToolchainError(
+            "dependency_install_changed_workspace",
+            "Installing the locked dependencies changed files of the repository, which would "
+            f"put them in the patch{_named_paths(paths)}. Nothing runs and nothing is published "
+            "until each is exactly as it was before the install.",
+            paths=tuple(paths),
+        )
+
+    @staticmethod
+    async def _unobservable_paths(
+        workspace: Workspace, before: Mapping[str, _PathState]
+    ) -> list[str]:
+        """The links, and the paths gone since ``before``, that an observation can't name."""
+
+        try:
+            listed = await workspace.list_git_entries(
+                limit=WorkspaceRevisionObservationLimits().max_paths
             )
+        except Exception:
+            return []
+        links = {entry.path for entry in listed.entries if entry.git_mode == "120000"}
+        gone = set() if listed.truncated else before.keys() - {e.path for e in listed.entries}
+        return sorted(links | gone)
 
     def identity(self, files: Mapping[str, str]) -> str:
         """One digest of every lock and manifest the installed dependencies came from."""

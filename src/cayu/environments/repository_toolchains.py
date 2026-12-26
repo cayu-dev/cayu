@@ -19,7 +19,7 @@ import os
 import re
 import subprocess
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -714,8 +714,9 @@ def _gitignore_patterns(tracked: tuple[str, ...], read: Any) -> tuple[str, ...]:
 
     A check may write what the repository ignores, such as a local database. Git
     would leave that out of the patch, so the workspace does too. A rule that
-    covers a tracked path, or has no equal here, is left out; a path only it
-    ignores then blocks publication instead of disappearing.
+    covers a tracked path, has a later ``!`` exception, or has no equal here, is
+    left out; a path only it ignores then blocks publication instead of
+    disappearing.
     """
 
     paths = {
@@ -723,20 +724,24 @@ def _gitignore_patterns(tracked: tuple[str, ...], read: Any) -> tuple[str, ...]:
         for parts in (path.split("/") for path in tracked)
         for end in range(1, len(parts) + 1)
     }
-    found: list[str] = []
-    for source in sorted(tracked):
+    # Shallower files first: a rule in a deeper one overrides theirs.
+    rules: list[tuple[str, tuple[str, ...]]] = []
+    exceptions: list[tuple[int, str, tuple[str, ...]]] = []
+    for source in sorted(tracked, key=lambda path: (path.count("/"), path)):
         parsed = PurePosixPath(source)
         if parsed.name != ".gitignore" or len(parsed.parts) > _MAX_PROJECT_DEPTH + 1:
             continue
         base = "" if len(parsed.parts) == 1 else f"{parsed.parent}/"
         for line in read(source).decode("utf-8", "replace").splitlines():
             rule = line.strip()
-            if not rule or rule[0] in "#!" or "\\" in rule or "\ufffd" in rule:
+            if rule.startswith("!"):
+                # An escaped character counts as any: at worst a rule too many is left out.
+                forms = _rule_forms(base, re.sub(r"\\.", "?", rule[1:]).casefold())
+                exceptions.append((len(rules), base, forms))
                 continue
-            rule = rule.rstrip("/")
-            anchored = "/" in rule
-            rule = rule.removeprefix("/")
-            forms = (base + rule,) if anchored else (base + rule, f"{base}**/{rule}")
+            if not rule or rule[0] == "#" or "\\" in rule or "\ufffd" in rule:
+                continue
+            forms = _rule_forms(base, rule)
             try:
                 forms = tuple(validate_list_pattern(form) for form in forms)
                 for form in forms:
@@ -746,8 +751,71 @@ def _gitignore_patterns(tracked: tuple[str, ...], read: Any) -> tuple[str, ...]:
             if not any(
                 matches_list_pattern(path, form.casefold()) for form in forms for path in paths
             ):
-                found.extend(forms)
-    return tuple(found)
+                rules.append((base, forms))
+    return tuple(
+        form
+        for index, (base, forms) in enumerate(rules)
+        if not any(
+            after > index and below.startswith(base) and _globs_overlap(form.casefold(), exception)
+            for after, below, excepted in exceptions
+            for form in forms
+            for exception in excepted
+        )
+        for form in forms
+    )
+
+
+def _rule_forms(base: str, rule: str) -> tuple[str, ...]:
+    """A .gitignore rule as workspace patterns from the repository's root."""
+
+    rule = rule.rstrip("/")
+    anchored = "/" in rule
+    rule = rule.removeprefix("/")
+    return (base + rule,) if anchored else (base + rule, f"{base}**/{rule}")
+
+
+def _globs_overlap(left: str, right: str) -> bool:
+    """Whether some path can match both patterns; a character class counts as any character."""
+
+    def names_overlap(a: str, b: str) -> bool:
+        token = re.compile(r"\*+|\[[^\]]*\]|.", re.DOTALL)
+        return _sequences_overlap(
+            token.findall(a),
+            token.findall(b),
+            any_number=lambda item: item[0] == "*",
+            same=lambda x, y: x == y or x[0] in "?[" or y[0] in "?[",
+        )
+
+    return _sequences_overlap(
+        left.split("/"),
+        right.split("/"),
+        any_number=lambda item: item == "**",
+        same=names_overlap,
+    )
+
+
+def _sequences_overlap(
+    a: Sequence[str],
+    b: Sequence[str],
+    *,
+    any_number: Callable[[str], bool],
+    same: Callable[[str, str], bool],
+) -> bool:
+    """Whether one sequence can match both; an ``any_number`` item matches any run of items."""
+
+    # reach[j]: whether a[i:] and b[j:] can match one sequence, from the end back.
+    reach = [False] * len(b) + [True]
+    for j in range(len(b) - 1, -1, -1):
+        reach[j] = any_number(b[j]) and reach[j + 1]
+    for item in reversed(a):
+        below, reach = reach, [False] * (len(b) + 1)
+        reach[-1] = any_number(item) and below[-1]
+        for j in range(len(b) - 1, -1, -1):
+            if any_number(item) or any_number(b[j]):
+                reach[j] = below[j] or reach[j + 1]
+            else:
+                reach[j] = same(item, b[j]) and below[j + 1]
+    return reach[0]
 
 
 def _holds_npm_credential(content: bytes) -> bool:

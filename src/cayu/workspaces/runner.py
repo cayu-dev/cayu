@@ -64,6 +64,7 @@ from cayu.workspaces.base import (
     WorkspaceManifestLimits,
     WorkspaceMoveResult,
     WorkspaceMutationResult,
+    WorkspacePathExcludedError,
     WorkspaceReadResult,
     WorkspaceTextEditor,
     WorkspaceTextEditResult,
@@ -2028,9 +2029,9 @@ class RunnerWorkspace(
 
     def _require_path_allowed(self, path: str) -> None:
         if _path_has_excluded_directory(path, self._excluded_directory_keys):
-            raise ValueError("Workspace path is inside an excluded directory.")
+            raise WorkspacePathExcludedError("Workspace path is inside an excluded directory.")
         if _path_matches_excluded_pattern(path, self._excluded_path_pattern_keys):
-            raise ValueError("Workspace path matches an excluded path pattern.")
+            raise WorkspacePathExcludedError("Workspace path matches an excluded path pattern.")
 
     def tar_copy_policy_identity(self) -> tuple[object, ...]:
         return (

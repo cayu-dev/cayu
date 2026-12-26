@@ -54,6 +54,7 @@ from cayu.workspaces.base import (
     WorkspaceListResult,
     WorkspaceMoveResult,
     WorkspaceMutationResult,
+    WorkspacePathExcludedError,
     WorkspaceReadOffsetError,
     WorkspaceReadResult,
     _local_resource_key,
@@ -618,9 +619,9 @@ class LocalWorkspace(Workspace, WorkspaceGitModeMutator, WorkspaceDirectoryPrune
 
     def _require_path_allowed(self, relative_path: str) -> None:
         if _path_has_excluded_directory(relative_path, self._excluded_directory_keys):
-            raise ValueError("Workspace path is inside an excluded directory.")
+            raise WorkspacePathExcludedError("Workspace path is inside an excluded directory.")
         if _path_matches_excluded_pattern(relative_path, self._excluded_path_pattern_keys):
-            raise ValueError("Workspace path matches an excluded path pattern.")
+            raise WorkspacePathExcludedError("Workspace path matches an excluded path pattern.")
 
     @property
     def _has_path_exclusions(self) -> bool:

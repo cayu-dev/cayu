@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -127,6 +128,16 @@ _TERMINAL_EVENT_TYPES = frozenset(
     }
 )
 _MUTATION_TOOL_NAMES = frozenset({"apply_patch", "write_file", "edit_file", "delete_file"})
+_COMMAND_TOOL_NAMES = frozenset({"run_check", "run_command"})
+#: ``tool.call.blocked`` sources, other than ``denied_by="tool_policy"``, that
+#: answer a call the runtime never handed to its tool.
+_NEVER_RAN_BLOCKED_BY = frozenset(
+    {"before_tool_call_hook", "policy_evaluation_ambiguous", "tool_exposure"}
+)
+#: Tools that run at most one command. A command policy's refusal comes before
+#: that command, so nothing ran. Another tool may have run a command before the
+#: refused one.
+_SINGLE_COMMAND_TOOL_NAMES = _COMMAND_TOOL_NAMES | {"exec_command"}
 _TRUSTED_DOCKER_WARNING = (
     "Docker execution is for application-classified trusted repositories; it is not "
     "hostile-code isolation."
@@ -798,6 +809,32 @@ class CodingMutationEvidence(_FrozenCodingModel):
         return self.outcome in {"applied", "completed"} and not self.requires_fresh_read
 
 
+class CodingNoEffectCallEvidence(_FrozenCodingModel):
+    """One call that certainly left the workspace unchanged; it never decides the state."""
+
+    tool_name: str
+    event_id: str
+    #: ``refused_before_run``: the runtime never ran the tool, or its command.
+    #: ``refused_by_tool``: the tool recorded that it returned before any change.
+    #: ``workspace_unchanged``: a failed command settled, with the same complete
+    #: workspace manifest before and after it.
+    basis: Literal["refused_before_run", "refused_by_tool", "workspace_unchanged"]
+    reason: str | None = None
+    evidence_sha256: str
+
+    @field_validator("tool_name", "event_id", "reason")
+    @classmethod
+    def validate_optional_identity(cls, value: str | None, info) -> str | None:
+        if value is None:
+            return None
+        return _validated_identifier(value, info.field_name, maximum=1024)
+
+    @field_validator("evidence_sha256")
+    @classmethod
+    def validate_evidence_sha256(cls, value: str) -> str:
+        return _validated_fingerprint(value, "evidence_sha256")
+
+
 class CodingGitEntry(_FrozenCodingModel):
     path: str
     index: str
@@ -1086,6 +1123,11 @@ class CodingProductCandidate(_FrozenCodingModel):
     checks: tuple[CodingCheckEvidence, ...] = ()
     commands: tuple[CodingCommandEvidence, ...] = ()
     mutations: tuple[CodingMutationEvidence, ...] = ()
+    #: Left out of the serialized result when empty, so a result recorded before
+    #: this field existed keeps its digest.
+    no_effect_calls: tuple[CodingNoEffectCallEvidence, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     git_status: CodingGitStatusEvidence | None = None
     git_summary: CodingGitSummaryEvidence | None = None
     git: CodingGitEvidence | None = None
@@ -2937,6 +2979,154 @@ def _mutation_evidence(event: Event, structured: dict[str, Any]) -> CodingMutati
     )
 
 
+def _single_reason_code(*values: object) -> str | None:
+    """The first of ``values`` that is a fixed code, never free text."""
+
+    return next(
+        (
+            value
+            for value in values
+            if type(value) is str and re.fullmatch(r"[a-z][a-z0-9_]{0,127}", value) is not None
+        ),
+        None,
+    )
+
+
+def _blocked_before_run(event: Event) -> bool:
+    """Whether a ``tool.call.blocked`` event proves that nothing of the call ran."""
+
+    if event.payload.get("requested_decision") == "deny":
+        return False
+    denied_by = event.payload.get("denied_by")
+    if denied_by == "command_policy":
+        return event.tool_name in _SINGLE_COMMAND_TOOL_NAMES
+    if denied_by is not None:
+        return denied_by == "tool_policy"
+    return event.payload.get("blocked_by") in _NEVER_RAN_BLOCKED_BY
+
+
+def _command_left_workspace_unchanged(structured: dict[str, Any]) -> bool:
+    """Whether a failed command settled between two identical, complete manifests."""
+
+    mutation = structured.get("workspace_mutation_evidence")
+    if type(mutation) is not dict:
+        return False
+    before = _optional_text(mutation.get("before_manifest_fingerprint"))
+    return (
+        structured.get("status") in {"failed", "nonzero", "timed_out"}
+        and structured.get("workspace_mutation_settlement") in {"complete", "runner_quiescent"}
+        and structured.get("cleanup_uncertain") is False
+        and not structured.get("reconstruction_required")
+        and mutation.get("complete") is True
+        and before is not None
+        and before == mutation.get("after_manifest_fingerprint")
+        and type(mutation.get("changed_path_count")) is int
+        and mutation["changed_path_count"] == 0
+    )
+
+
+def _calls_with_recorded_change(events: Sequence[Event]) -> frozenset[str]:
+    """Terminal events of calls after which the runtime saw another workspace revision.
+
+    Public events don't name the call a receipt belongs to. Calls that can change
+    the workspace run one at a time, so the receipts and the terminals of one tool
+    in one model step are in the same order, also when the terminals are published
+    together after the last call. If their numbers differ, a change counts for
+    every call of that tool in the step.
+    """
+
+    changed: set[str] = set()
+    receipts: dict[str | None, list[bool]] = {}
+    terminals: dict[str | None, list[Event]] = {}
+
+    def settle_step() -> None:
+        for tool_name, recorded in receipts.items():
+            calls = terminals.get(tool_name, [])
+            observed = [
+                event for event in calls if "workspace_mutation_capture_status" in event.payload
+            ]
+            if len(observed) == len(recorded):
+                changed.update(
+                    event.id for event, change in zip(observed, recorded, strict=True) if change
+                )
+            elif any(recorded):
+                changed.update(event.id for event in calls)
+        receipts.clear()
+        terminals.clear()
+
+    for event in events:
+        if event.type is EventType.MODEL_STARTED:
+            settle_step()
+        elif event.type is EventType.WORKSPACE_MUTATION_RECORDED:
+            receipts.setdefault(event.tool_name, []).append(
+                event.payload.get("status") == "changed"
+            )
+        elif event.type in {
+            EventType.TOOL_CALL_COMPLETED,
+            EventType.TOOL_CALL_FAILED,
+            EventType.TOOL_CALL_BLOCKED,
+        }:
+            terminals.setdefault(event.tool_name, []).append(event)
+    settle_step()
+    return frozenset(changed)
+
+
+def _no_effect_evidence(
+    event: Event, *, recorded_change: bool
+) -> CodingNoEffectCallEvidence | None:
+    """Evidence that a call changed nothing, or None when the record doesn't settle it.
+
+    It reads what the runtime and the tool recorded, never what the model said.
+    ``recorded_change`` is whether the runtime observed another workspace
+    revision after the call than before it, which overrides the tool's record.
+    """
+
+    if recorded_change:
+        return None
+    structured = _structured_result(event)
+    basis: Literal["refused_before_run", "refused_by_tool", "workspace_unchanged"]
+    if event.type is EventType.TOOL_CALL_BLOCKED:
+        if not _blocked_before_run(event):
+            return None
+        metadata = event.payload.get("metadata")
+        basis = "refused_before_run"
+        reason = _single_reason_code(
+            metadata.get("reason") if type(metadata) is dict else None,
+            event.payload.get("blocked_by"),
+            event.payload.get("denied_by"),
+        )
+    elif event.type is EventType.TOOL_CALL_FAILED and structured is not None:
+        reason = _single_reason_code(
+            structured.get("reason"), structured.get("category"), structured.get("error")
+        )
+        if (
+            event.tool_name in _MUTATION_TOOL_NAMES | _COMMAND_TOOL_NAMES
+            and structured.get("error") == "invalid_arguments"
+            and "status" not in structured
+        ) or (event.tool_name in _MUTATION_TOOL_NAMES and structured.get("mutated") is False):
+            basis = "refused_by_tool"
+        elif event.tool_name == "run_command" and _command_left_workspace_unchanged(structured):
+            basis = "workspace_unchanged"
+            reason = _single_reason_code(structured.get("error"), structured.get("status"))
+        else:
+            return None
+    else:
+        return None
+    result = event.payload.get("result")
+    return CodingNoEffectCallEvidence(
+        tool_name=event.tool_name or "unknown_tool",
+        event_id=event.id,
+        basis=basis,
+        reason=reason,
+        evidence_sha256="sha256:"
+        + sha256(
+            canonical_durable_json_bytes(
+                result if type(result) is dict else {}, "coding_product_no_effect_evidence"
+            )
+        ).hexdigest(),
+    )
+
+
 def _review_settlement(
     events: Sequence[Event],
     policy: CodingSettlementPolicy,
@@ -3217,7 +3407,7 @@ def _dependency_install_failed(events: Sequence[Event]) -> bool:
         refusal = event.payload.get("toolchain_error")
         if type(refusal) is dict and refusal.get("code") in DEPENDENCY_INSTALL_ERROR_CODES:
             failed = True
-        if event.tool_name not in {"run_check", "run_command"}:
+        if event.tool_name not in _COMMAND_TOOL_NAMES:
             continue
         structured = _structured_result(event)
         if structured is None:
@@ -3236,6 +3426,8 @@ def _candidate_state(
     checks: Sequence[CodingCheckEvidence],
     commands: Sequence[CodingCommandEvidence],
     mutations: Sequence[CodingMutationEvidence],
+    no_effect_event_ids: frozenset[str],
+    original_call_rule: bool,
     git_status: CodingGitStatusEvidence | None,
     git_summary: CodingGitSummaryEvidence | None,
     git: CodingGitEvidence | None,
@@ -3251,13 +3443,32 @@ def _candidate_state(
     if terminal.type == EventType.SESSION_AWAITING_USER_INPUT:
         return CodingProductState.HUMAN_INPUT_REQUIRED
     if terminal.type == EventType.SESSION_INTERRUPTED:
+        # A question ends its session with two events: the question, then the
+        # interruption that names it.
+        if (
+            not original_call_rule
+            and terminal.payload.get("interruption_type") == "user_input_required"
+            and any(event.type == EventType.SESSION_AWAITING_USER_INPUT for event in events)
+        ):
+            return CodingProductState.HUMAN_INPUT_REQUIRED
         return CodingProductState.CANCELLED
-    if any(event.type == EventType.TOOL_CALL_APPROVAL_DENIED for event in events):
+    if any(
+        event.type == EventType.TOOL_CALL_APPROVAL_DENIED
+        or (
+            not original_call_rule
+            and event.type == EventType.TOOL_CALL_BLOCKED
+            and event.payload.get("requested_decision") == "deny"
+        )
+        for event in events
+    ):
         return CodingProductState.DENIED
-    if any(event.type == EventType.TOOL_CALL_BLOCKED for event in events):
+    if any(
+        event.type == EventType.TOOL_CALL_BLOCKED and event.id not in no_effect_event_ids
+        for event in events
+    ):
         return CodingProductState.BLOCKED
     if any(
-        event.tool_name in {"run_check", "run_command"}
+        event.tool_name in _COMMAND_TOOL_NAMES
         and (
             (structured := _structured_result(event)) is not None
             and (
@@ -3347,6 +3558,38 @@ async def compile_coding_product_candidate(
     public_authority_alias_codec: PublicAuthorityAliasCodec | None = None,
 ) -> CodingProductCandidate:
     """Compile bounded public runtime events into verifier-ready product evidence."""
+
+    return await _compile_candidate(
+        request,
+        events,
+        initial_observation=initial_observation,
+        final_observation=final_observation,
+        repository=repository,
+        lifecycle_receipt_ids=lifecycle_receipt_ids,
+        review_settlement=review_settlement,
+        public_authority_alias_codec=public_authority_alias_codec,
+    )
+
+
+async def _compile_candidate(
+    request: CodingProductRequest,
+    events: Sequence[Event],
+    *,
+    initial_observation: WorkspaceRevisionObservation,
+    final_observation: WorkspaceRevisionObservation,
+    repository: CodingProductArtifactRepository,
+    lifecycle_receipt_ids: tuple[str, ...] = (),
+    review_settlement: CodingReviewSettlement | None = None,
+    public_authority_alias_codec: PublicAuthorityAliasCodec | None = None,
+    original_call_rule: bool = False,
+) -> CodingProductCandidate:
+    """Compile a candidate.
+
+    ``original_call_rule`` compiles as releases before ``no_effect_calls`` did:
+    any blocked call or failed mutation decides the state, and a session that
+    stopped on a question is cancelled. Only the recovery of a result such a
+    release selected but didn't publish uses it.
+    """
 
     if type(request) is not CodingProductRequest:
         raise TypeError("request must be CodingProductRequest.")
@@ -3440,6 +3683,8 @@ async def compile_coding_product_candidate(
     check_map: dict[str, CodingCheckEvidence] = {}
     commands: list[CodingCommandEvidence] = []
     mutations: list[CodingMutationEvidence] = []
+    no_effect_calls: list[CodingNoEffectCallEvidence] = []
+    recorded_changes = _calls_with_recorded_change(copied_events)
     last_workspace_effect_index = -1
     for event_index, event in enumerate(copied_events):
         if event.type not in {
@@ -3448,11 +3693,16 @@ async def compile_coding_product_candidate(
             EventType.TOOL_CALL_BLOCKED,
         }:
             continue
-        if event.tool_name in _MUTATION_TOOL_NAMES | {"run_check", "run_command"}:
+        if event.tool_name in _MUTATION_TOOL_NAMES | _COMMAND_TOOL_NAMES:
             last_workspace_effect_index = event_index
+        if not original_call_rule:
+            no_effect = _no_effect_evidence(event, recorded_change=event.id in recorded_changes)
+            if no_effect is not None:
+                no_effect_calls.append(no_effect)
+                continue
         structured = _structured_result(event)
         if structured is None:
-            if event.tool_name in _MUTATION_TOOL_NAMES | {"run_check", "run_command"}:
+            if event.tool_name in _MUTATION_TOOL_NAMES | _COMMAND_TOOL_NAMES:
                 evidence_sequence_complete = False
             continue
         completed = event.type is EventType.TOOL_CALL_COMPLETED
@@ -3574,6 +3824,8 @@ async def compile_coding_product_candidate(
         checks=checks,
         commands=commands,
         mutations=mutations,
+        no_effect_event_ids=frozenset(call.event_id for call in no_effect_calls),
+        original_call_rule=original_call_rule,
         git_status=git_status,
         git_summary=git_summary,
         git=git,
@@ -3594,6 +3846,7 @@ async def compile_coding_product_candidate(
         *(check.event_id for check in checks),
         *(command.event_id for command in commands),
         *(mutation.event_id for mutation in mutations),
+        *(call.event_id for call in no_effect_calls),
         publication.event_id,
         *(event.id for event in copied_events if event.type in _TERMINAL_EVENT_TYPES),
     }
@@ -3669,6 +3922,7 @@ async def compile_coding_product_candidate(
         checks=checks,
         commands=tuple(commands),
         mutations=tuple(mutations),
+        no_effect_calls=tuple(no_effect_calls),
         git_status=git_status,
         git_summary=git_summary,
         git=git,
@@ -4363,19 +4617,26 @@ class CodingProductRunner:
             observer="cayu-coding-product-source",
             limits=self.observation_limits,
         )
-        candidate = await compile_coding_product_candidate(
-            request,
-            events,
-            initial_observation=initial,
-            final_observation=final,
-            repository=self.repository,
-            lifecycle_receipt_ids=tuple(candidate_receipt_ids),
-            review_settlement=review_settlement,
-            public_authority_alias_codec=(self.app.session_store.public_authority_alias_codec),
+        selected_digest = (
+            None if pending_index is None else receipt_list[pending_index].evidence_sha256
         )
-        if pending_index is not None and (
-            receipt_list[pending_index].evidence_sha256 != "sha256:" + candidate.digest
-        ):
+        # A release before ``no_effect_calls`` may have selected the pending
+        # result: its rule then rebuilds exactly that result, never another.
+        for original_call_rule in (False, True):
+            candidate = await _compile_candidate(
+                request,
+                events,
+                initial_observation=initial,
+                final_observation=final,
+                repository=self.repository,
+                lifecycle_receipt_ids=tuple(candidate_receipt_ids),
+                review_settlement=review_settlement,
+                public_authority_alias_codec=(self.app.session_store.public_authority_alias_codec),
+                original_call_rule=original_call_rule,
+            )
+            if pending_index is None or selected_digest == "sha256:" + candidate.digest:
+                break
+        else:
             raise CodingProductReconstructionRequiredError(
                 "Reconstructed candidate conflicts with the selected publication."
             )
@@ -4637,6 +4898,7 @@ __all__ = [
     "CodingGitSummaryEvidence",
     "CodingLifecycleReceipt",
     "CodingMutationEvidence",
+    "CodingNoEffectCallEvidence",
     "CodingProductAdmissionError",
     "CodingProductArtifactRepository",
     "CodingProductCandidate",

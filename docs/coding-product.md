@@ -187,9 +187,13 @@ installed dependencies.
 What installs and checks generate (`.venv`, `node_modules`, caches, `*.egg-info`,
 and `build`, `dist` or `target` unless the repository tracks one) is outside the
 source projection and the sandbox's Git status, so it can't reach the patch. An
-install that changes any other file fails, and nothing runs until that file is
-changed back. What the committed `.gitignore` files
-ignore, such as a local database a check writes, is outside it too. `.env`,
+install that changes any other file fails. Nothing runs, and nothing is copied
+back to the clone however the session ends, until each such file is exactly as it
+was before the install: its content, its executable mode, its kind, or its
+absence. Editing the file further doesn't count as that, and the run then ends as
+`dependency_install_failed` with the file named in the check's result. What the committed `.gitignore` files
+ignore, such as a local database a check writes, is outside it too, except by a rule
+that a later `!` rule makes an exception to. `.env`,
 `.netrc` and `.pypirc` are left out even when tracked, and so is an `.npmrc` that
 holds a secret rather than a `${VARIABLE}`; `*.pem`, `*.key`, `credentials.*` and
 the like only when the repository tracks none.
@@ -234,10 +238,11 @@ This state is accepted only when all of the following are true:
 2. Every retained structured command has a complete collected and published
    result, an admitted exit code, bounded output identity, measured duration,
    and settled workspace effect. A complete admitted nonzero diagnostic may be
-   retained; partial, ambiguous, timed-out, cancelled, or unadmitted command
-   evidence does not pass.
+   retained; partial, ambiguous, or cancelled command evidence does not pass. A
+   timed-out command, or one with an unadmitted exit code, passes only as one of
+   the [calls that changed nothing](#calls-that-changed-nothing).
 3. All retained mutations are settled; partial, stale, or ambiguous effects do
-   not pass.
+   not pass. A call that certainly changed nothing is not a mutation.
 4. Revision-aware source publication completed or proved the source unchanged,
    a complete final source revision is known, and the runtime-owned receipt
    authenticates the destination/workload identities, conflict policy,
@@ -270,6 +275,34 @@ metadata. Missing, substituted, redacted, or truncated artifacts fail closed.
 
 The result says the patch is ready for an optional delivery layer. It does not
 say that delivery happened.
+
+### Calls that changed nothing
+
+A model often gets a call wrong and then corrects it: an edit against a stale
+revision, a missing argument, an unknown command. Such a call is in the result's
+`no_effect_calls`, with its event, and doesn't decide the state. It counts as one
+only when the record proves that it left the workspace unchanged, which its
+`basis` names:
+
+- `refused_before_run`: a `tool.call.blocked` event whose recorded source refuses
+  a call before its tool runs. The sources are the tool policy (invalid
+  arguments, or a rule of the application), a `before_tool_call` hook, a tool the
+  request didn't expose, and a policy evaluation that never finished. A command
+  policy's refusal counts for `run_check`, `run_command` and `exec_command`,
+  which run one command each.
+- `refused_by_tool`: a failed `edit_file`, `write_file`, `delete_file` or
+  `apply_patch` whose result records `mutated: false`, or one of these,
+  `run_check` or `run_command` that refused its arguments as
+  `invalid_arguments`.
+- `workspace_unchanged`: a failed `run_command` that settled, with the same
+  complete workspace manifest before and after it.
+
+Everything else fails closed as before: a mutation or command that failed without
+that record, a partial or ambiguous outcome, a blocked call from another source,
+and a call after which the runtime observed another workspace revision than before
+it. A person's denial always ends the run as `denied`. What the model says about a
+call is never read. The other conditions above still apply, so the required checks
+must pass on the final revision.
 
 ## What each backend proves
 
@@ -320,6 +353,10 @@ change to a lock), `review_required`,
 `ambiguous`, and `reconstruction_required`. These are product results or
 fail-closed recovery signals, not alternate spellings of success.
 
+A session that stops on `ask_user` ends as `human_input_required`; any other
+interruption ends as `cancelled`. `blocked` means a call was blocked and the record
+doesn't prove that nothing of it ran.
+
 Lifecycle receipts and product artifacts are append-only and content-addressed.
 Before publishing any terminal candidate, including a non-success result, the
 runner records ready-to-publish and publishing receipts bound to the exact
@@ -351,6 +388,9 @@ recompiled with the original lifecycle prefix and must match the already-selecte
 candidate digest; changed evidence cannot select a replacement candidate. An
 ordinary retry's `result_publication_unsettled` diagnostic does not discard that
 selection. Malformed published evidence is rejected rather than overwritten.
+A published result keeps its state, whatever rule it was compiled under. If a
+release that had no `no_effect_calls` selected a result and stopped before it
+published it, recovery compiles that result again under that release's rule.
 
 This entrance does not resume unfinished work or accept a later resumed or
 recreated invocation as the original execution. It can reconstruct a non-success

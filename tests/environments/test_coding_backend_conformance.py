@@ -25,12 +25,15 @@ from uuid import uuid4
 
 import pytest
 
+import cayu.coding_products as coding_products
 from cayu import AgentSpec, CayuApp, Message, RunRequest, ToolContext
 from cayu.artifacts import LocalArtifactStore
 from cayu.coding_products import (
     CodingGitBaselineAuthority,
     CodingProductArtifactRepository,
+    CodingProductCandidate,
     CodingProductPublication,
+    CodingProductRequest,
     CodingProductRunner,
     CodingProductState,
     CodingRuntimeAuthority,
@@ -72,7 +75,9 @@ from cayu.tools import (
     ReadFileTool,
     RunCheckTool,
     RunCommandTool,
+    Tool,
     ToolResult,
+    UserInputTool,
     WriteFileTool,
     named_checks_from_toolchain,
 )
@@ -389,10 +394,11 @@ class _ProductProvider(ModelProvider):
     name = "conformance-product"
     execution_profile_identity = _PRODUCT_IDENTITY
 
-    def __init__(self) -> None:
+    def __init__(self, first: tuple[tuple[str, dict[str, Any]], ...] = ()) -> None:
         self.requests = 0
-        self._calls: tuple[tuple[str, dict[str, Any]], ...] = (
+        calls: tuple[tuple[str, dict[str, Any]], ...] = (
             ("read_file", {"path": "calc.py"}),
+            *first,
             (
                 "edit_file",
                 {
@@ -405,17 +411,94 @@ class _ProductProvider(ModelProvider):
             ("run_check", {"check": "check"}),
         )
 
+        self._rounds = [[call] for call in calls]
+        if first and first[-1][0] == "edit_file":
+            # The last wrong edit and the edit that corrects it, sent together.
+            self._rounds[len(first)] += self._rounds.pop(len(first) + 1)
+
     async def stream(self, request: ModelRequest):
         del request
         step = self.requests
         self.requests += 1
-        if step < len(self._calls):
-            name, arguments = self._calls[step]
-            yield ModelStreamEvent.tool_call(id=f"call_{step}", name=name, arguments=arguments)
+        if step < len(self._rounds):
+            for index, (name, arguments) in enumerate(self._rounds[step]):
+                yield ModelStreamEvent.tool_call(
+                    id=f"call_{step}_{index}", name=name, arguments=arguments
+                )
             yield ModelStreamEvent.completed({"finish_reason": "tool_calls"})
             return
         yield ModelStreamEvent.text_delta("calc.py holds the fixed value and the check passes.")
         yield ModelStreamEvent.completed({"finish_reason": "stop"})
+
+
+_CALC_REVISION = "sha256:" + hashlib.sha256(b"VALUE = 1\n").hexdigest()
+_FIX = [{"old_text": "VALUE = 1", "new_text": "VALUE = 2"}]
+#: Calls a model gets wrong, each with the evidence a corrected run keeps of it.
+_REFUSED_CALLS: tuple[tuple[str, dict[str, Any], str, str | None], ...] = (
+    (
+        "edit_file",
+        {
+            "path": "calc.py",
+            "expected_revision": _CALC_REVISION,
+            "edits": [{"old_text": "VALUE = 9", "new_text": "VALUE = 2"}],
+        },
+        "refused_by_tool",
+        None,
+    ),
+    (
+        "edit_file",
+        {"path": "gone.py", "expected_revision": _CALC_REVISION, "edits": _FIX},
+        "refused_by_tool",
+        "not_found",
+    ),
+    (
+        "write_file",
+        {"path": "calc.py", "content": "VALUE = 2\n"},
+        "refused_before_run",
+        "invalid_arguments",
+    ),
+    (
+        "write_file",
+        {"path": "calc.py", "content": "VALUE = 2\n", "mode": "create"},
+        "refused_by_tool",
+        "already_exists",
+    ),
+    (
+        "write_file",
+        {
+            "path": "calc.py",
+            "content": "VALUE = 2\n",
+            "mode": "overwrite",
+            "expected_revision": "sha256:" + "0" * 64,
+        },
+        "refused_by_tool",
+        "stale_content",
+    ),
+    (
+        "write_file",
+        {"path": ".npmrc", "content": "fund=false\n", "mode": "create"},
+        "refused_by_tool",
+        "path_excluded",
+    ),
+    ("run_command", {"selector": "unknown"}, "refused_by_tool", "invalid_arguments"),
+    ("run_check", {"check": "unknown"}, "refused_before_run", "invalid_arguments"),
+    (
+        "edit_file",
+        {"path": "calc.py", "expected_revision": "sha256:" + "0" * 64, "edits": _FIX},
+        "refused_by_tool",
+        "stale_content",
+    ),
+)
+
+
+def _refused_then_fixed() -> _ProductProvider:
+    return _ProductProvider(tuple((name, arguments) for name, arguments, _, _ in _REFUSED_CALLS))
+
+
+def _assert_refusals_kept(publication: CodingProductPublication) -> None:
+    assert [
+        (call.tool_name, call.basis, call.reason) for call in publication.candidate.no_effect_calls
+    ] == [(name, basis, reason) for name, _, basis, reason in _REFUSED_CALLS]
 
 
 def _git(root: Path, *arguments: str) -> bytes:
@@ -447,7 +530,10 @@ def _product_source(tmp_path: Path) -> LocalWorkspace:
     _git(root, "add", "--all")
     _git(root, "commit", "--quiet", "--message", "baseline")
     return LocalWorkspace(
-        root, workspace_id="project", excluded_directory_names=(".cayu", ".git", ".runtime")
+        root,
+        workspace_id="project",
+        excluded_directory_names=(".cayu", ".git", ".runtime"),
+        excluded_path_patterns=(".npmrc",),
     )
 
 
@@ -467,6 +553,7 @@ async def _run_product(
     image_authority: dict[str, Any],
     provider: Any = None,
     required_checks: tuple[str, ...] = ("check",),
+    extra_tools: tuple[Tool, ...] = (),
 ) -> tuple[CodingProductPublication, CodingProductPublication, bytes]:
     """Run one product task on ``backend``, then ask for it again: the second is a recovery."""
 
@@ -504,6 +591,7 @@ async def _run_product(
                 toolchain_profile=profile,
             ),
             RunCommandTool(toolchain_profile=profile),
+            *extra_tools,
         ],
         execution_requirements=backend.execution_requirements(),
     )
@@ -603,7 +691,9 @@ def _assert_patch_ready(
     return publication
 
 
-def test_brokered_sandbox_runs_the_product_to_patch_ready(tmp_path: Path) -> None:
+def _run_brokered_product(
+    tmp_path: Path, **options: Any
+) -> tuple[tuple[CodingProductPublication, CodingProductPublication, bytes], Path]:
     broker = FakeBroker(tmp_path / "cloud")
     broker.catalog.add("release")
     broker.guest_paths["/opt/tools"] = _tools(tmp_path)
@@ -625,7 +715,6 @@ def test_brokered_sandbox_runs_the_product_to_patch_ready(tmp_path: Path) -> Non
             "CAYU_CLOUD_SANDBOX_TOKEN": TOKEN,
         },
     )
-
     published = asyncio.run(
         _run_product(
             backend,
@@ -635,18 +724,85 @@ def test_brokered_sandbox_runs_the_product_to_patch_ready(tmp_path: Path) -> Non
                 "execution_kind": "trusted_repository_brokered_sandbox",
                 "sandbox_trusted_build_context_sha256": _CONTEXT,
             },
+            **options,
         )
     )
+    assert broker.live() == []
+    return published, Path(source.root)
 
-    candidate = _assert_patch_ready(published, Path(source.root)).candidate
+
+def test_brokered_sandbox_runs_the_product_to_patch_ready(tmp_path: Path) -> None:
+    published, root = _run_brokered_product(tmp_path)
+
+    candidate = _assert_patch_ready(published, root).candidate
     assert candidate.runtime.execution_kind == "trusted_repository_brokered_sandbox"
     assert candidate.runtime.image_fingerprint is None
     assert candidate.publication.sync_back == "on_success"
     assert "reported by the sandbox broker" in candidate.warnings[0]
-    assert broker.live() == []
+    assert "no_effect_calls" not in candidate.model_dump()
 
 
-def test_docker_runs_the_product_to_patch_ready(tmp_path: Path) -> None:
+def test_brokered_sandbox_delivers_after_corrected_refused_calls(tmp_path: Path) -> None:
+    published, root = _run_brokered_product(tmp_path, provider=_refused_then_fixed())
+
+    _assert_refusals_kept(_assert_patch_ready(published, root))
+
+
+def test_a_question_to_the_user_ends_as_human_input_required(tmp_path: Path) -> None:
+    published, _ = _run_brokered_product(
+        tmp_path,
+        provider=_ProductProvider((("ask_user", {"question": "Which value?"}),)),
+        extra_tools=(UserInputTool(),),
+    )
+
+    publication, recovered, _ = published
+    assert publication.candidate.state is CodingProductState.HUMAN_INPUT_REQUIRED
+    assert recovered == publication
+
+
+def test_a_result_selected_under_the_original_call_rule_is_recovered_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker of an earlier release stopped between selecting its result and publishing it."""
+
+    run = CodingProductRunner.run
+    compile_candidate = coding_products._compile_candidate
+    selected: list[CodingProductCandidate] = []
+
+    async def compile_as_before(*args: Any, **kwargs: Any) -> CodingProductCandidate:
+        return await compile_candidate(*args, **{**kwargs, "original_call_rule": True})
+
+    async def lose_publication(self: Any, candidate: CodingProductCandidate) -> None:
+        selected.append(candidate)
+        raise RuntimeError("publication process lost")
+
+    async def run_and_recover(
+        self: CodingProductRunner, request: CodingProductRequest, run_request: RunRequest
+    ) -> CodingProductPublication:
+        if selected:
+            return await run(self, request, run_request)
+        with monkeypatch.context() as earlier_release:
+            earlier_release.setattr(coding_products, "_compile_candidate", compile_as_before)
+            earlier_release.setattr(
+                CodingProductArtifactRepository, "publish_candidate", lose_publication
+            )
+            with pytest.raises(RuntimeError, match="publication process lost"):
+                await run(self, request, run_request)
+        return await self.recover_settled_execution(request)
+
+    monkeypatch.setattr(CodingProductRunner, "run", run_and_recover)
+    published, _ = _run_brokered_product(tmp_path, provider=_refused_then_fixed())
+
+    publication, recovered, _ = published
+    assert publication.candidate == selected[0]
+    assert publication.candidate.state is CodingProductState.BLOCKED
+    assert publication.candidate.no_effect_calls == ()
+    assert recovered == publication
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_docker_runs_the_product_to_patch_ready(tmp_path: Path, refused: bool) -> None:
+    provider = _refused_then_fixed() if refused else _ProductProvider()
     with _live_docker_image(tmp_path) as (docker, image, architecture):
         source = _product_source(tmp_path)
         backend = select_coding_backend(
@@ -667,10 +823,16 @@ def test_docker_runs_the_product_to_patch_ready(tmp_path: Path) -> None:
                 source,
                 tmp_path / "artifacts",
                 image_authority={"image_fingerprint": image.fingerprint},
+                provider=provider,
             )
         )
 
-        candidate = _assert_patch_ready(published, Path(source.root)).candidate
+        publication = _assert_patch_ready(published, Path(source.root))
+        candidate = publication.candidate
+        if refused:
+            _assert_refusals_kept(publication)
+        else:
+            assert candidate.no_effect_calls == ()
         assert candidate.runtime.execution_kind == "trusted_repository_docker"
         assert candidate.runtime.sandbox_trusted_build_context_sha256 is None
         assert candidate.publication.sync_back == "always"
