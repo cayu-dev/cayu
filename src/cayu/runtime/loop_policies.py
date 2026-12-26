@@ -1,22 +1,32 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from enum import StrEnum
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any
+from sys import maxsize
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cayu._validation import copy_durable_metadata, copy_json_value, require_clean_nonblank
+from cayu._validation import (
+    canonical_durable_json_bytes,
+    copy_durable_metadata,
+    copy_json_value,
+    require_clean_nonblank,
+)
 from cayu.messages import (
     Message,
     MessageRole,
+    ToolCallPart,
     ToolResultPart,
     copy_message,
     detach_message,
 )
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.plans import UPDATE_PLAN_TOOL_NAME, Plan, current_plan, render_plan_as_data
+from cayu.vaults import contains_redacted_secret
 
 if TYPE_CHECKING:
     from cayu.runtime.model_steps import AssistantStepResult, StepClassification
@@ -212,6 +222,98 @@ class BeforeStopContext:
         return self._continuation_message_indices
 
 
+class BeforeToolRoundDecision(BaseModel):
+    """What a loop policy decides about the tool calls the model just asked for."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    action: Literal["proceed", "answer", "interrupt"] = "proceed"
+    reason: str = "proceed"
+    message: str | None = None
+    tool_call_ids: tuple[str, ...] = ()
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @classmethod
+    def proceed(cls) -> BeforeToolRoundDecision:
+        """Run the calls."""
+
+        return cls()
+
+    @classmethod
+    def answer(
+        cls,
+        message: str,
+        *,
+        tool_call_ids: Iterable[str] = (),
+        reason: str = "answered",
+        metadata: dict[str, Any] | None = None,
+    ) -> BeforeToolRoundDecision:
+        """Answer the calls with ``message`` instead of running them; the run goes on.
+
+        With ``tool_call_ids``, ``message`` answers only those. The others don't
+        run either: the model reads that they didn't fail and can be asked for again.
+        """
+
+        return cls(
+            action="answer",
+            reason=reason,
+            message=message,
+            tool_call_ids=tuple(tool_call_ids),
+            metadata=metadata or {},
+        )
+
+    @classmethod
+    def interrupt(
+        cls, reason: str, *, metadata: dict[str, Any] | None = None
+    ) -> BeforeToolRoundDecision:
+        """End the run without running any of the calls."""
+
+        return cls(action="interrupt", reason=reason, metadata=metadata or {})
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def copy_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return copy_durable_metadata(value, "metadata")
+
+    @model_validator(mode="after")
+    def validate_decision(self) -> BeforeToolRoundDecision:
+        require_clean_nonblank(self.reason, "reason")
+        if self.message is not None:
+            require_clean_nonblank(self.message, "message")
+        if (self.message is not None) != (self.action == "answer"):
+            raise ValueError("An answer, and only an answer, needs a message.")
+        if self.tool_call_ids and self.message is None:
+            raise ValueError("Only an answer names tool calls.")
+        return self
+
+
+@dataclass(frozen=True, kw_only=True)
+class BeforeToolRoundContext:
+    """What a loop policy sees before a response's tool calls run: its own copies."""
+
+    session: Session
+    #: Every call of the model's response, in the order the model wrote them.
+    tool_calls: tuple[ToolCallPart, ...]
+    step: int
+    max_steps: int | None
+    metadata: dict[str, Any]
+    _messages: tuple[Message, ...] = field(default=(), repr=False)
+    #: What the run remembers of its latest responses, this one last: a key per tool call id.
+    _asked: tuple[Mapping[str, object], ...] = field(default=(), repr=False)
+    #: How many responses before this one are known to follow each other.
+    _consecutive: int = field(default=maxsize, repr=False)
+
+    @property
+    def messages(self) -> tuple[Message, ...]:
+        """The current turn's messages before this response, oldest first.
+
+        A turn that was interrupted or failed goes on when the session is
+        resumed. It is over once it completed or a policy ended the run.
+        """
+
+        return tuple(detach_message(message) for message in self._messages)
+
+
 class LoopPolicy:
     @property
     def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity | None:
@@ -240,6 +342,14 @@ class LoopPolicy:
         """Run when the model step has no tool calls and Cayu is about to complete."""
 
         return BeforeStopDecision.complete()
+
+    async def before_tool_round(self, context: BeforeToolRoundContext) -> BeforeToolRoundDecision:
+        """Run when the model asked for tool calls and none of them has started.
+
+        An exception fails the run, and none of the calls runs.
+        """
+
+        return BeforeToolRoundDecision.proceed()
 
 
 class RequireFinalTool(LoopPolicy):
@@ -499,6 +609,138 @@ class RequirePlanDone(LoopPolicy):
             middle = (low + high) // 2
             low, high = (middle, high) if fits(middle) is not None else (low, middle)
         return build(low), low
+
+
+LOOP_POLICY_ANSWERED = "loop_policy_answered"
+REPEATED_TOOL_CALL_REASON = "repeated_tool_call"
+
+
+class RepeatedToolCallPolicy(LoopPolicy):
+    """End a run whose model keeps asking for the same tool call.
+
+    Two calls are the same when they name the same tool with equal arguments. The
+    count of a call is how often the model asked for it in a row, whatever became
+    of it: a call that failed, was denied or was answered by this policy counts
+    like one that ran. A response continues the row when it asks for the same calls
+    as the response before it, in any order and number. A response with another
+    call, or with none, starts a new row, and so does a new turn. Only calls that are
+    known to be the same, in responses known to follow each other, are counted.
+
+    The first response of a row that brings a call to ``warn_at`` is answered with
+    ``warning`` instead of run. The one that brings a call to ``stop_at`` ends the
+    run with ``REPEATED_TOOL_CALL_REASON``. Every other response runs.
+
+    Calls to ``ignore_tools``, such as a tool that polls, are never counted.
+    """
+
+    def __init__(
+        self,
+        *,
+        warn_at: int,
+        stop_at: int,
+        ignore_tools: Iterable[str] = (),
+        warning: str | None = None,
+    ) -> None:
+        if type(warn_at) is not int or warn_at < 2:
+            raise ValueError("warn_at must be an integer of at least 2.")
+        if type(stop_at) is not int or stop_at <= warn_at:
+            raise ValueError("stop_at must be an integer greater than warn_at.")
+        if isinstance(ignore_tools, (str, bytes)):
+            raise TypeError("ignore_tools must be an iterable of tool names.")
+        self._warn_at = warn_at
+        self._stop_at = stop_at
+        self._ignore_tools = frozenset(
+            require_clean_nonblank(name, "ignore_tools") for name in ignore_tools
+        )
+        self._warning = None if warning is None else require_clean_nonblank(warning, "warning")
+        material = canonical_durable_json_bytes(
+            [warn_at, stop_at, sorted(self._ignore_tools), self._warning], "repeated_tool_call"
+        )
+        self._digest = sha256(material).hexdigest()
+
+    @property
+    def execution_profile_identity(self) -> ExecutionProfileBehaviorIdentity:
+        return ExecutionProfileBehaviorIdentity(
+            name="cayu.loop.repeated_tool_call",
+            behavior_version="1",
+            implementation_version=f"sha256:{self._digest}",
+        )
+
+    @property
+    def adoption_replay_identity(self) -> str:
+        return f"cayu.loop.repeated_tool_call:1:sha256:{self._digest}"
+
+    async def before_tool_round(self, context: BeforeToolRoundContext) -> BeforeToolRoundDecision:
+        remembered = list(context._asked)
+        keys = remembered.pop() if remembered else {}
+        asked = [
+            (keys.get(call.tool_call_id) or _transcript_key(call), call)
+            for call in context.tool_calls
+        ]
+        watched = [(key, call) for key, call in asked if call.tool_name not in self._ignore_tools]
+        if not watched:
+            return BeforeToolRoundDecision.proceed()
+        counts = Counter(key for key, _ in asked)
+        warned = answered = False
+        consecutive = context._consecutive
+        # Back over the row only, however long the turn is.
+        for message in reversed(context._messages):
+            if message.role == MessageRole.TOOL:
+                answered = any(
+                    type(part) is ToolResultPart
+                    and (part.structured or {}).get("reason") == LOOP_POLICY_ANSWERED
+                    and (part.structured or {}).get("policy_reason") == REPEATED_TOOL_CALL_REASON
+                    for part in message.content
+                )
+            elif message.role == MessageRole.ASSISTANT:
+                if consecutive == 0:
+                    break
+                consecutive -= 1
+                keys = remembered.pop() if remembered else {}
+                before = Counter(
+                    keys.get(part.tool_call_id) or _transcript_key(part)
+                    for part in message.content
+                    if type(part) is ToolCallPart
+                )
+                if before.keys() != counts.keys():
+                    break
+                counts += before
+                warned = warned or answered
+        most, call = max(watched, key=lambda item: counts[item[0]])
+        count = counts[most]
+        metadata = {"tool_name": call.tool_name, "count": count, "stop_at": self._stop_at}
+        if count >= self._stop_at:
+            return BeforeToolRoundDecision.interrupt(REPEATED_TOOL_CALL_REASON, metadata=metadata)
+        if count < self._warn_at or warned:
+            return BeforeToolRoundDecision.proceed()
+        return BeforeToolRoundDecision.answer(
+            self._warning
+            or f"This call was not run. You have asked for {call.tool_name} with the same "
+            f"arguments {count} times in a row. Use the results you already have, change the "
+            f"arguments, use another tool, or finish. The run ends at {self._stop_at} times.",
+            tool_call_ids=[call.tool_call_id for key, call in asked if key == most],
+            reason=REPEATED_TOOL_CALL_REASON,
+            metadata=metadata,
+        )
+
+
+def tool_call_key(tool_name: str, arguments: dict[str, Any]) -> object:
+    """Equal for two calls of one tool with the same arguments, which it doesn't hold.
+
+    Redacted arguments get a key that equals no other: different secrets, or different
+    tools behind a gateway, look the same.
+    """
+
+    if contains_redacted_secret(arguments):
+        return object()
+    material = canonical_durable_json_bytes(arguments, "tool_call.arguments")
+    return tool_name, sha256(material).hexdigest()
+
+
+def _transcript_key(call: ToolCallPart) -> object:
+    if call.arguments_state != "finalized":
+        return object()
+    return tool_call_key(call.tool_name, call.arguments)
 
 
 def copy_before_stop_decision(decision: BeforeStopDecision) -> BeforeStopDecision:

@@ -3593,6 +3593,8 @@ def _recognize_policy_block_controls(
         "tool_policy_reauthorization",
         # A fork controller's lineage refusing a tool its allowance no longer holds.
         "fork_controller_allowance",
+        # A loop policy that closed the round before any of its calls ran.
+        "loop_policy",
     }:
         if decision is not None or requested_decision is not None:
             raise ValueError("Hook-origin tool blocks cannot assert a policy decision.")

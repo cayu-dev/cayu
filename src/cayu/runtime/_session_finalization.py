@@ -159,6 +159,7 @@ from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
 )
 from cayu.runtime._live_model_attempt import _provider_failure_proves_no_model_effect
+from cayu.runtime._loop_policy_closure import PolicyClosure
 from cayu.runtime._memory_evidence import (
     close_context_exposure_without_provider_effect,
     close_unrecoverable_context_exposure,
@@ -4160,7 +4161,7 @@ class SessionFinalization:
         messages: list[Message],
         tool_calls: list[runtime_records.ToolCallRequest],
         completed_tool_outcomes: list[runtime_records.ToolCallOutcome],
-        decision: StopDecision,
+        decision: StopDecision | PolicyClosure,
         pending_approval_to_clear: PendingToolApproval | None = None,
         deferred_messages: list[Message] | None = None,
         requested_approval_decision: ToolApprovalDecision | None = None,
@@ -4178,6 +4179,8 @@ class SessionFinalization:
         if tool_round_identity is None:
             raise RuntimeError("Closing a tool round requires its durable identity.")
         if pending_approval_to_clear is not None:
+            if type(decision) is not StopDecision:
+                raise RuntimeError("Only a run limit can close a pending approval's round.")
             if (
                 type(requested_approval_decision) is not ToolApprovalDecision
                 or type(approval_resolution_request_digest) is not str

@@ -10705,6 +10705,129 @@ semantics. Combining it with `structured_output` is rejected before dispatch.
 Use it alongside `RequireFinalTool` when both premature model stops and unused
 post-tool replies must be avoided. See `cayu guide order-support` for an example.
 
+## Before-Tool-Round Loop Policies
+
+`LoopPolicy.before_tool_round(context)` runs when a model response asks for tool
+calls and none of them has started: no tool policy has judged them, no approval
+is asked, and the run's limits still allow them. It is asked once per response,
+for app, agent and request policies in that order, and only for policies that
+override it. A run without such a policy reads and stores nothing for it. Rounds
+that submit structured output don't ask, and neither does a round that waited for
+a person and is resumed.
+
+The `BeforeToolRoundContext` holds the `session`, the response's `tool_calls`,
+`step`, `max_steps`, the request `metadata`, and `messages`, the current turn's
+messages before the response. A policy returns one of:
+
+- `BeforeToolRoundDecision.proceed()`: the calls go on to the tool policy.
+- `BeforeToolRoundDecision.answer(message, tool_call_ids=(), reason=..., metadata=...)`:
+  no call of the response runs, and the run goes on. The model reads `message` as
+  the result of the calls in `tool_call_ids`, or of all of them. Any other call's
+  result says that it did not run, did not fail, and can be asked for again.
+- `BeforeToolRoundDecision.interrupt(reason, metadata=...)`: no call of the response
+  runs, and the run ends.
+
+The first policy that ends the run wins, then the first that answers.
+
+```python
+from cayu.runtime import BeforeToolRoundDecision, LoopPolicy
+
+
+class StopWithoutProgress(LoopPolicy):
+    async def before_tool_round(self, context):
+        if made_progress(context.messages):
+            return BeforeToolRoundDecision.proceed()
+        return BeforeToolRoundDecision.interrupt("no_progress")
+```
+
+**What a turn is.** `messages` goes back over earlier runs of the session only while
+the stored ending of each says it was interrupted or failed: a step limit, an
+approval, a stop, a dead worker that recovery closed. A run that completed ends the turn, with or without
+a text answer, and so does a run that a policy ended. An earlier run with no
+stored ending also starts a new turn. A fork has its source's messages and not its endings, so it starts one too.
+Without evidence a policy therefore sees fewer messages, never another turn's.
+
+**What a closed call looks like.** It gets one `tool.call.blocked` event with
+`blocked_by: "loop_policy"` and no `tool.call.started`. The `reason` there and in the
+result is `loop_policy_answered`, `loop_policy_skipped` (another call of the
+response was answered) or `loop_policy_stopped`. No tool hook runs for it and no person is asked, as for
+other calls refused before they could run. It isn't counted as a use or a
+failure of the tool, although the model reads its result as an error. Its arguments are published only
+if the tool publishes them and the environment resolves no secret while tools run.
+
+**How the run ends.** The session ends `interrupted` with interruption type
+`runtime_interrupted`. `RunOutcome.interruption.reason` is the policy's reason and
+its `kind` is `unclassified`; the `session.interrupted` payload carries the
+decision's metadata as `policy_metadata`. `run_once` returns that outcome, and
+returns it again for the same request. A parent agent sees the reason in the
+subagent call's result and goes on.
+
+**What wins.** A run or budget limit reached at the same response ends the run
+before policies are asked. A stop request or a cancelled caller wins while a
+policy is still deciding. A policy that raises, returns something else, or answers a call
+of another response fails the run: the round is closed, no call runs, and the
+next message continues from a valid transcript.
+
+**After a crash.** A decision isn't stored on its own. If the process dies before
+the round is closed, recovery waits for a person's approval, as it does at a run
+limit; no call runs before that, and approving lets the calls run. If it dies after the round is closed
+and before the ending is stored, the session ends with recovery's reason instead of
+the policy's. The calls' results still name the policy, and the next message starts a new turn.
+
+Workload secrets in a reason, message or metadata are redacted.
+`custom.loop.before_tool_round.selected` is emitted for a decision that answers or
+ends the run, and `custom.loop.before_tool_round.failed` for a policy that raised.
+
+### Repeated tool calls
+
+`RepeatedToolCallPolicy(warn_at=..., stop_at=..., ignore_tools=(), warning=None)`
+ends a run whose model keeps asking for the same tool call. Both numbers are
+required, because how often a call may repeat depends on the tools. `warn_at` is at
+least 2 and `stop_at` is greater. With `warn_at=3, stop_at=5`:
+
+| The same call, in a row | What happens |
+| --- | --- |
+| 1st, 2nd | It runs. |
+| 3rd | It is answered with the warning and doesn't run. |
+| 4th | It runs: a row gets one warning. |
+| 5th | It doesn't run. The run ends with the reason `"repeated_tool_call"`. |
+
+- Calls are the same when the tool name and the canonical JSON of the arguments
+  are. Key order and number spelling (`1` or `1.0`) don't matter.
+- Every call the model asks for counts, whatever became of it: it ran, failed, was
+  denied, named an unknown tool, or was answered by this policy.
+- A response continues the row when it asks for the same calls as the response before it,
+  in any order. Copies in one response count each, so a single response with
+  `stop_at` copies ends the run without a warning. A response with any other call, or with
+  none, starts a new row, and so does a new turn.
+- Calls to `ignore_tools`, such as a tool that polls, are never counted. One still
+  separates the calls before and after it.
+- `warning` replaces the default text. The ending's metadata is
+  `{"tool_name", "count", "stop_at"}`; `REPEATED_TOOL_CALL_REASON` is the reason.
+
+Nothing is stored for the count. A run remembers a digest of each call of the current row,
+taken from the arguments as the model wrote them. A resume, an approval or a recovery is
+another run. It counts from the turn's messages, and only what they prove:
+
+- Two calls are compared only when the messages show the arguments of both. They don't show
+  the arguments of a call that was refused before it reached the tool, of a tool that doesn't
+  publish them, or of an event that was too large. A redacted secret, or the tool reference of
+  a `call_tool`, is no evidence either.
+- Two responses are consecutive only when the session's `model.completed` events name no
+  other response between them. A response without calls may leave no message, but it leaves
+  this event.
+
+Where that proof is missing the count starts again, so the model gets more tries, never fewer.
+What can stand between two of the same calls:
+
+| Between them | The row |
+| --- | --- |
+| A resume, an approval, a wake or a recovery in the same turn | goes on, if proven as above |
+| A retry or failover to another model | goes on |
+| Compaction | goes on, but a compaction by a model is a response of its own to a later run, which starts again |
+| A response without calls, also an empty one; a queued message, which only follows such a response | starts again |
+| A fork, a new turn, or an ending by a loop policy | starts again |
+
 ## Structured Output
 
 `StructuredOutputSpec` is the contract for final JSON output. Its `strategy`

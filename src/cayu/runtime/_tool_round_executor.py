@@ -134,6 +134,7 @@ from cayu.runtime._interruption_coordinator import (
     _PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY,
 )
 from cayu.runtime._invocation_lifecycle import InvocationContext
+from cayu.runtime._loop_policy_closure import PolicyClosure
 from cayu.runtime._phase_timing import timed_phase, timed_tool_round
 from cayu.runtime._proposal_only_tools import proposal_call_refusal
 from cayu.runtime._run_exit import classify_run_exit
@@ -268,9 +269,12 @@ LimitEventStream = Callable[[ToolRoundLimitRequest], AsyncIterator[Event]]
 
 @dataclass(frozen=True)
 class ToolRoundFinishCutoffRequest:
-    """Skip a round's undispatched calls so the run keeps its finishing reserve."""
+    """Skip a round's undispatched calls so the run keeps its finishing reserve.
 
-    decision: StopDecision
+    A round that a loop policy closes before it starts is closed the same way.
+    """
+
+    decision: StopDecision | PolicyClosure
     session: Session
     registered_agent: runtime_records.RegisteredAgentState
     registered_environment: runtime_records.RegisteredEnvironment | None

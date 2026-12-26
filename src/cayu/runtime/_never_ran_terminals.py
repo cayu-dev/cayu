@@ -10,9 +10,12 @@ from __future__ import annotations
 from cayu.events import Event, EventType
 from cayu.runtime._fork_refusals import FORK_ALLOWANCE_BLOCKED_BY
 from cayu.runtime._fork_simulation import is_simulated_terminal
+from cayu.runtime._loop_policy_closure import LOOP_POLICY_BLOCKED_BY
 
 #: ``tool.call.blocked`` sources that refuse a call before it runs.
-_NEVER_RAN_BLOCKED_BY = frozenset({"tool_exposure", FORK_ALLOWANCE_BLOCKED_BY})
+_NEVER_RAN_BLOCKED_BY = frozenset(
+    {"tool_exposure", FORK_ALLOWANCE_BLOCKED_BY, LOOP_POLICY_BLOCKED_BY}
+)
 #: ``tool.call.failed`` sources that reject a call before it is dispatched.
 _NEVER_RAN_FAILED_BLOCKED_BY = frozenset(
     {"mcp_catalogue_authority", "targeted_tool_gateway", "targeted_tool_native"}

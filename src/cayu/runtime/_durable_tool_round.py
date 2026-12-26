@@ -78,6 +78,7 @@ from cayu.runtime._fork_tool_call_limit import recovered_limit_refusal
 from cayu.runtime._invocation_lifecycle import (
     InvocationContext,
 )
+from cayu.runtime._loop_policy_closure import PolicyClosure, policy_blocked_event
 from cayu.runtime._message_redaction import redact_runtime_message_for_boundary
 from cayu.runtime._never_ran_terminals import terminal_never_ran
 from cayu.runtime._phase_timing import (
@@ -1021,7 +1022,7 @@ class DurableToolRound:
         messages: list[Message],
         tool_calls: list[runtime_records.ToolCallRequest],
         completed_tool_outcomes: list[runtime_records.ToolCallOutcome],
-        decision: StopDecision,
+        decision: StopDecision | PolicyClosure,
         registered_agent: runtime_records.RegisteredAgentState,
         registered_environment: runtime_records.RegisteredEnvironment | None,
         execution_profile: ExecutionProfileIdentity | None,
@@ -1059,11 +1060,16 @@ class DurableToolRound:
         remaining_tool_calls = [
             tool_call for tool_call in tool_calls if tool_call.id not in completed_ids
         ]
-        skipped_outcomes = _limit_reached_tool_round_results(
-            tool_calls=remaining_tool_calls,
-            decision=decision,
-            tool_round_identity=tool_round_identity,
-        )
+        if isinstance(decision, PolicyClosure):
+            skipped_outcomes = [
+                decision.outcome(call, tool_round_identity) for call in remaining_tool_calls
+            ]
+        else:
+            skipped_outcomes = _limit_reached_tool_round_results(
+                tool_calls=remaining_tool_calls,
+                decision=decision,
+                tool_round_identity=tool_round_identity,
+            )
         completed_tool_outcomes = tool_results.redact_tool_call_outcomes(
             completed_tool_outcomes,
             redactor,
@@ -1090,8 +1096,20 @@ class DurableToolRound:
                     )
                 ),
             )
-            yield await self._event_writer.emit(
-                _limit_reached_tool_call_event(
+            if isinstance(decision, PolicyClosure):
+                skipped_event = event_with_execution_profile_authority(
+                    policy_blocked_event(
+                        skipped_outcome,
+                        session=session,
+                        registered_agent=registered_agent,
+                        registered_environment=registered_environment,
+                        identity=tool_round_identity,
+                        redactor=base_round_redactor,
+                    ),
+                    execution_profile,
+                )
+            else:
+                skipped_event = _limit_reached_tool_call_event(
                     session=session,
                     registered_agent=registered_agent,
                     registered_environment=registered_environment,
@@ -1100,7 +1118,7 @@ class DurableToolRound:
                     tool_round_identity=tool_round_identity,
                     execution_profile=execution_profile,
                 )
-            )
+            yield await self._event_writer.emit(skipped_event)
 
         source_checkpoint, pending_round = await self._load_pending_round(
             "Limited tool round lost its durable pending marker."

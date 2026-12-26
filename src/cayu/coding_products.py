@@ -132,7 +132,7 @@ _COMMAND_TOOL_NAMES = frozenset({"run_check", "run_command"})
 #: ``tool.call.blocked`` sources, other than ``denied_by="tool_policy"``, that
 #: answer a call the runtime never handed to its tool.
 _NEVER_RAN_BLOCKED_BY = frozenset(
-    {"before_tool_call_hook", "policy_evaluation_ambiguous", "tool_exposure"}
+    {"before_tool_call_hook", "loop_policy", "policy_evaluation_ambiguous", "tool_exposure"}
 )
 #: Tools that run at most one command. A command policy's refusal comes before
 #: that command, so nothing ran. Another tool may have run a command before the

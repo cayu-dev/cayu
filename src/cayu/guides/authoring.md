@@ -655,6 +655,35 @@ each run and resume. When the model stops before one of those tools has
 returned without error, it gets a reminder instead of the turn silently
 completing with nothing to show. See `cayu guide order-support`.
 
+### End a run that makes no progress
+
+For a model that keeps asking for the same tool call, pass `RepeatedToolCallPolicy`
+in `loop_policies` on each run and resume. You choose both numbers. Leave out
+tools that poll:
+
+```python
+from cayu.runtime import RepeatedToolCallPolicy
+
+request = RunRequest(
+    ...,
+    loop_policies=(
+        RepeatedToolCallPolicy(warn_at=3, stop_at=5, ignore_tools=["job_status"]),
+    ),
+)
+```
+
+Here the first two identical calls in a row run, the third is answered with a
+warning instead, the fourth runs, and the fifth ends the run.
+`RunOutcome.interruption.reason` is then `"repeated_tool_call"`.
+
+For a rule of your own, subclass `LoopPolicy` and override
+`before_tool_round(context)`. It is asked before a response's tool calls start and
+sees the turn so far in `context.messages`. Return
+`BeforeToolRoundDecision.proceed()` to let the calls run, `.answer("...")` to tell
+the model something instead of running them, or `.interrupt("no_progress")` to end
+the run with your reason. Declare an `execution_profile_identity`, as for any policy
+of your own.
+
 ### Keep a plan the agent cannot lose
 
 For work nobody wrote a workflow for, let the model keep its own checklist.

@@ -208,10 +208,14 @@ from cayu.runtime.local_execution_attempts import (
 from cayu.runtime.local_execution_attempts import (
     local_execution_parent_death_containment_platform_candidate as local_execution_parent_death_containment_platform_candidate,
 )
+from cayu.runtime.loop_policies import REPEATED_TOOL_CALL_REASON as REPEATED_TOOL_CALL_REASON
 from cayu.runtime.loop_policies import BeforeStopAction as BeforeStopAction
 from cayu.runtime.loop_policies import BeforeStopContext as BeforeStopContext
 from cayu.runtime.loop_policies import BeforeStopDecision as BeforeStopDecision
+from cayu.runtime.loop_policies import BeforeToolRoundContext as BeforeToolRoundContext
+from cayu.runtime.loop_policies import BeforeToolRoundDecision as BeforeToolRoundDecision
 from cayu.runtime.loop_policies import LoopPolicy as LoopPolicy
+from cayu.runtime.loop_policies import RepeatedToolCallPolicy as RepeatedToolCallPolicy
 from cayu.runtime.loop_policies import RequireFinalTool as RequireFinalTool
 from cayu.runtime.loop_policies import RequirePlanDone as RequirePlanDone
 from cayu.runtime.manifest import APP_MANIFEST_SCHEMA_VERSION as APP_MANIFEST_SCHEMA_VERSION
@@ -392,6 +396,7 @@ __all__ = [
     "PUBLIC_AUTHORITY_ALIAS_MAX_KEYS",
     "PUBLIC_AUTHORITY_ALIAS_PREFIX",
     "PUBLIC_AUTHORITY_ALIAS_VERSION",
+    "REPEATED_TOOL_CALL_REASON",
     "RUNTIME_EVIDENCE_SCHEMA_VERSION",
     "AgentManifest",
     "AppManifest",
@@ -408,6 +413,8 @@ __all__ = [
     "BeforeStopAction",
     "BeforeStopContext",
     "BeforeStopDecision",
+    "BeforeToolRoundContext",
+    "BeforeToolRoundDecision",
     "CandidateExecutionProfile",
     "CapabilityManifest",
     "ConfigurationFieldProvenanceManifest",
@@ -487,6 +494,7 @@ __all__ = [
     "PublicServiceManifest",
     "RecoveryCleanupPolicyManifest",
     "RegistrationProvenance",
+    "RepeatedToolCallPolicy",
     "RequestFootprintConfigManifest",
     "RequireFinalTool",
     "RequirePlanDone",

@@ -421,6 +421,7 @@ from cayu.runtime._session_control import (
     clear_current_task_cancellation,
 )
 from cayu.runtime._session_run.before_stop import BeforeStopPolicies
+from cayu.runtime._session_run.before_tool_round import ToolRoundPolicyRun
 from cayu.runtime._session_run.checkpoint_replacement import (
     _replace_checkpoint_preserving_runtime_state,
 )
@@ -476,6 +477,7 @@ from cayu.runtime._tool_invocation.admission import ToolApprovalRequired
 from cayu.runtime._tool_round_executor import (
     SessionWakeScheduled,
     ToolRoundExecutor,
+    ToolRoundFinishCutoffRequest,
     UserInputRequired,
 )
 from cayu.runtime._work_attempt_session_mutation import (
@@ -7822,6 +7824,13 @@ class SessionEngine(BeforeStopPolicies):
                 task_worker_id=task_worker_id,
             )
             tool_round_runner.projection_cursor = model_projection_cursor
+            tool_round_policies = ToolRoundPolicyRun(
+                self.session_store,
+                self._event_writer,
+                self._secret_redactor,
+                invocation_context,
+                request_metadata,
+            )
 
             def model_completion_recovery_context(
                 billing_identity: BillingIdentity | None,
@@ -9082,6 +9091,59 @@ class SessionEngine(BeforeStopPolicies):
 
                 if tool_round_identity is None:
                     raise RuntimeError("Ordinary tool calls require a tool-round identity.")
+                if tool_round_policies.policies:
+                    async for event in tool_round_policies.before_tool_round(
+                        outcome_state.session,
+                        tool_calls,
+                        messages,
+                        end=len(messages) - (messages[-1] is assistant_message),
+                        step=step,
+                        max_steps=max_steps,
+                        identity=tool_round_identity,
+                        environment_name=environment_name,
+                    ):
+                        yield event
+                    policy_closure = tool_round_policies.closure
+                    if policy_closure is not None:
+                        # None of the round's calls ran: close them as a limit does.
+                        closing = self._session_finalization.close_tool_round_at_finish_cutoff(
+                            ToolRoundFinishCutoffRequest(
+                                decision=policy_closure,
+                                session=outcome_state.session,
+                                registered_agent=registered_agent,
+                                registered_environment=registered_environment,
+                                messages=messages,
+                                tool_calls=tool_calls,
+                                completed_tool_outcomes=[],
+                                tool_round_identity=tool_round_identity,
+                                execution_profile=execution_profile,
+                                projection_cursor=model_projection_cursor,
+                            )
+                        )
+                        async with contextlib.aclosing(closing) as closing_events:
+                            async for event in closing_events:
+                                yield event
+                        close_new_pending_round_on_interrupt = False
+                        if tool_round_policies.failure is not None:
+                            raise tool_round_policies.failure
+                        if policy_closure.answers:
+                            await self._session_finalization.stop_at_requested_tool_round_boundary(
+                                outcome_state.session
+                            )
+                            continue
+                        decided_outcome = self._session_outcomes.publish_stop_interruption(
+                            outcome_context(),
+                            BeforeStopDecision.interrupt(
+                                policy_closure.reason, metadata=policy_closure.metadata
+                            ),
+                        )
+                        try:
+                            async for event in decided_outcome:
+                                yield event
+                            decided_outcome_published()
+                        finally:
+                            await close_undecided_outcome(decided_outcome)
+                        return
                 # The round may yield interruption evidence after cancellation.
                 # Observe its close before session cleanup releases the run fence;
                 # otherwise async-generator finalization can orphan its failure.
