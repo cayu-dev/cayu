@@ -184,6 +184,45 @@ def test_model_text_mentions_no_one_and_hides_nothing_in_comments() -> None:
         github.plain_text("abc", limit=0)
 
 
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "&#64;",
+        "&#0064;",
+        "&#x40;",
+        "&#X0040;",
+        "&commat;",
+        # GitHub reads these in an HTML block, where the semicolon is optional.
+        "&#64",
+        "&#x40",
+        "&#000000000064",
+    ],
+)
+def test_model_text_mentions_no_one_through_a_character_reference(reference: str) -> None:
+    zws = "\u200b"
+    assert github.plain_text(f"Ask {reference}team now") == f"Ask {reference}{zws}team now"
+    assert github.plain_text(f"<p>{reference}team</p>") == f"<p>{reference}{zws}team</p>"
+    # Removing a comment delimiter can join a reference's two halves.
+    split = f"{reference[:2]}<!--{reference[2:]}team"
+    assert github.plain_text(split) == f"{reference}{zws}team"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Fish &amp; chips, R&D, a && b &#38; c",
+        # Other characters: 640, U+0400, U+040B and U+0164.
+        "&#640; &#x400; &#x40b; &#x164;",
+        # Read as text, not as references to an at sign.
+        "&amp;#64;team &commat &COMMAT; &#; &#x;",
+        # Delimiters written as references show as text and hide nothing.
+        "a &lt;!-- b --&gt; c &#60;!&#45;- d",
+    ],
+)
+def test_model_text_without_an_at_sign_is_unchanged(text: str) -> None:
+    assert github.plain_text(text) == text
+
+
 # Reading back, and trust.
 
 

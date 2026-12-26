@@ -58,6 +58,9 @@ _CUT_NOTE = "\n\n(cut short: too long for one comment)"
 _ELLIPSIS = "…"
 #: Follows each ``@`` of model text: GitHub links no mention through it, and it shows nothing.
 _ZERO_WIDTH_SPACE = "\u200b"
+#: An ``@``, or a character reference GitHub renders as one: decimal, hexadecimal or named. In
+#: an HTML block a numeric one needs no semicolon and may have any number of leading zeros.
+_AT_SIGN = re.compile(r"@|&#0*64(?![0-9]);?|&#[xX]0*40(?![0-9A-Fa-f]);?|&commat;")
 #: What ``open_pull_request_once``'s writes ask their token for: the branch's commit, and the
 #: pull request.
 _PULL_PERMISSIONS = {"contents": "write", "pull_requests": "write"}
@@ -241,14 +244,19 @@ def plain_text(text: str, *, limit: int | None = None) -> str:
     mentions no one (a mention can start a bot's command) while an address or ``@dataclass``
     still reads as written; the HTML comment delimiters ``<!--`` and ``-->`` are removed, so
     nothing is hidden and what a comment held shows as text; it is cut to ``limit`` characters
-    with ``…``. Other HTML, such as ``<details>``, is left as it is."""
+    with ``…``. Other HTML, such as ``<details>``, is left as it is.
+
+    A character reference to ``@``, such as ``&#64;``, is followed by the same space, as GitHub
+    links a mention written with one. References to the characters of a comment delimiter are
+    left: they show as text and never open a comment."""
 
     if limit is not None and limit < 1:
         raise ValueError("limit is at least 1.")
     cleaned = text
     while "<!--" in cleaned or "-->" in cleaned:
         cleaned = cleaned.replace("<!--", "").replace("-->", "")
-    cleaned = cleaned.strip().replace("@", "@" + _ZERO_WIDTH_SPACE)
+    # After the delimiters are gone: removing one can join the two halves of a reference.
+    cleaned = _AT_SIGN.sub(lambda found: found.group(0) + _ZERO_WIDTH_SPACE, cleaned.strip())
     if limit is None or len(cleaned) <= limit:
         return cleaned
     return cleaned[: limit - 1].rstrip() + _ELLIPSIS

@@ -868,6 +868,8 @@ written = await github.comment_once(gh, repo, 42, text, marker, login=await gh.l
   a zero-width space after each `@`, so it mentions no one (a mention can start a bot's
   command) while an address still reads as written, and removes the HTML comment delimiters
   `<!--` and `-->`, so a comment's text shows instead of hiding. Other HTML is left as it is.
+  A character reference to `@`, numeric or named (`&commat;`), gets the same space, since
+  GitHub renders it as a live mention.
 
 #### A pull request once
 
