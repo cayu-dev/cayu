@@ -170,6 +170,39 @@ def retry(app):
     return app._environment_lifecycle.drain_retained_cleanups(timeout_s=20)
 
 
+async def adopt(sandbox, store):
+    """Resume the session in the next generation, which adopts its parked sandbox."""
+    candidate = application(
+        sandbox,
+        store,
+        sandbox.next,
+        _completed_provider(),
+        execution_profile_policy=RecordingExecutionProfilePolicy(
+            ExecutionProfilePolicyResult(
+                action=ExecutionProfilePolicyAction.ADOPT,
+                reason="Authorize generation two on the retained allocation.",
+                authority_decision=ExecutionProfileAuthorityDecision.AUTHORIZED,
+            )
+        ),
+    )
+    events = await _collect(
+        candidate.resume(
+            ResumeRequest(
+                session_id=SESSION,
+                messages=[Message.text("user", "use generation two")],
+                profile_adoption=ExecutionProfileAdoptionIntent(
+                    idempotency_key="adopt-after-retry",
+                    reason="Adopt the exact retained allocation.",
+                    requested_by=ResolutionActor(
+                        subject="deployment-controller", source=ResolutionActorSource.SYSTEM
+                    ),
+                ),
+            )
+        )
+    )
+    return candidate, events
+
+
 def test_retry_parks_the_sandbox_for_the_next_adoption(tmp_path):
     async def run():
         sandbox = Sandbox(tmp_path, sync_back="always")
@@ -180,34 +213,7 @@ def test_retry_parks_the_sandbox_for_the_next_adoption(tmp_path):
         (allocation,) = sandbox.parked().values()
         assert allocation.ready and not sandbox.runners[0].closed
 
-        candidate = application(
-            sandbox,
-            store,
-            sandbox.next,
-            _completed_provider(),
-            execution_profile_policy=RecordingExecutionProfilePolicy(
-                ExecutionProfilePolicyResult(
-                    action=ExecutionProfilePolicyAction.ADOPT,
-                    reason="Authorize generation two on the retained allocation.",
-                    authority_decision=ExecutionProfileAuthorityDecision.AUTHORIZED,
-                )
-            ),
-        )
-        events = await _collect(
-            candidate.resume(
-                ResumeRequest(
-                    session_id=SESSION,
-                    messages=[Message.text("user", "use generation two")],
-                    profile_adoption=ExecutionProfileAdoptionIntent(
-                        idempotency_key="adopt-after-retry",
-                        reason="Adopt the exact retained allocation.",
-                        requested_by=ResolutionActor(
-                            subject="deployment-controller", source=ResolutionActorSource.SYSTEM
-                        ),
-                    ),
-                )
-            )
-        )
+        candidate, events = await adopt(sandbox, store)
         assert EventType.SESSION_COMPLETED in {event.type for event in events}
         assert sandbox.adapter.create_calls == sandbox.adapter.cutover_calls == 1
         # That turn parked the same sandbox again, and discarding it ends it.
@@ -813,14 +819,11 @@ def test_a_discard_during_a_turn_reports_the_sandbox_it_will_park(tmp_path):
     asyncio.run(run())
 
 
-class RequiredSave(WorkspaceBinding):
-    """An app's own binding that must save, but doesn't ask for a quiet sandbox to do it."""
+class OptionalSave(WorkspaceBinding):
+    """An app's own binding with the defaults: a failed save is reported and not retried."""
 
     def __init__(self, failures):
         self.failures = failures
-
-    def _completion_requires_successful_finalization(self, bound):
-        return True
 
     async def bind(self, workspace, runner, **unused):
         return BoundWorkspace(workspace=workspace, runner=runner)
@@ -829,6 +832,78 @@ class RequiredSave(WorkspaceBinding):
         if self.failures:
             self.failures -= 1
             raise OSError("The binding could not save.")
+
+
+@pytest.mark.parametrize("end", ["adopt", "discard"])
+def test_a_sandbox_outlives_a_failed_save_that_is_not_retried(tmp_path, end):
+    async def run():
+        sandbox = Sandbox(tmp_path, sync_back="always", failures=0)
+        sandbox.current._inner_binding = sandbox.next._inner_binding = binding = OptionalSave(1)
+        store = InMemorySessionStore()
+        app, session = edited_session(sandbox, store)
+        types = [event.type for event in await session]
+        assert types[-1] == EventType.SESSION_COMPLETED and binding.failures == 0
+        assert EventType.ENVIRONMENT_BINDING_FINALIZE_FAILED in types
+        # Nothing will finalize the binding again, so the handler has the sandbox by now.
+        assert not app._environment_lifecycle._active_environment_setups
+        (allocation,) = sandbox.parked().values()
+        assert allocation.ready and not sandbox.runners[0].closed
+        if end == "adopt":
+            app, events = await adopt(sandbox, store)
+            assert events[-1].type == EventType.SESSION_COMPLETED
+            assert sandbox.adapter.create_calls == sandbox.adapter.cutover_calls == 1
+        assert await app.discard_parked_egress_allocations(SESSION)
+        assert_released(app, sandbox)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("state", ["parked", "draining", "discarded", "handed over", "not parked"])
+def test_a_released_binding_hands_over_only_a_parked_sandbox(tmp_path, state):
+    async def run():
+        sandbox = Sandbox(tmp_path, sync_back="always", failures=0)
+        binding, runner, bound, parking = await parking_of(sandbox)
+
+        async def fail():
+            if state != "not parked":
+                await binding.finalize(bound, outcome=transitions._EGRESS_AUTHORITY_PARKED_OUTCOME)
+                runner._retain_authority_parking_cancellation(asyncio.CancelledError(), 1)
+            if state != "handed over":
+                raise RuntimeError("The attempt failed.")
+
+        await asyncio.gather(parking.finalize(fail), return_exceptions=True)
+        if state == "not parked":
+            parking.binding_released()
+            assert sandbox.parked() == {}
+            await binding.finalize(bound, outcome="completed")
+            return
+        (reservation,) = sandbox.parked().values()
+        assert reservation.ready is (state == "handed over")
+        reservation.draining = state == "draining"
+        if state == "discarded":
+            assert await transitions._drain_parked_egress_authority_allocations(
+                sandbox.handler, timeout_s=5
+            )
+        parking.binding_released()
+        assert reservation.ready is (state in ("parked", "handed over"))
+        assert len(sandbox.parked()) == (state != "discarded")
+        if state == "parked":
+            # The next turn's caller must not get this turn's cancellation.
+            assert runner._take_authority_parking_cancellation() == (None, 0)
+        reservation.draining = False
+        assert await transitions._drain_parked_egress_authority_allocations(
+            sandbox.handler, timeout_s=5
+        )
+        assert runner.is_closed and sandbox.parked() == {}
+
+    asyncio.run(run())
+
+
+class RequiredSave(OptionalSave):
+    """One that must save, but doesn't ask for a quiet sandbox to do it."""
+
+    def _completion_requires_successful_finalization(self, bound):
+        return True
 
 
 @pytest.mark.parametrize("call", ["drain", "discard"])

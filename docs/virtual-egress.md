@@ -1051,7 +1051,12 @@ says what is left:
 | Its save failed again | `False` | `False` |
 | Kept for a retry by another application with the same handler | `False`, without a retry | not counted; drain that application |
 
-A failed save is never given up, so `False` repeats until a retry succeeds. Restore what
+If the save of a custom binding that doesn't have to save fails, Cayu reports it in
+`environment.binding.finalize_failed`. If the binding then releases the workspace, the
+save isn't retried, and the sandbox, if it was parked, is available for adoption. If its
+`abandon()` returns `False`, cleanup keeps the binding and finalizes it again.
+
+A save that a binding must make is never given up, so `False` repeats until a retry succeeds. Restore what
 the save needs, for example the source workspace, and call again. A custom binding that
 must save can fail after its sandbox was parked. That sandbox is discarded, but the call
 keeps returning `False` while the binding's save fails. `delete_session()` uses the same

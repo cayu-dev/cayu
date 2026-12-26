@@ -58,6 +58,7 @@ class EgressAllocationParking:
             take_cancellation
         )
         self._finalized = False
+        self._reservation: _ParkedEgressAllocation | None = None
 
     async def finalize(
         self, finalize_binding: Callable[[], Awaitable[WorkspaceSnapshot | None]]
@@ -81,6 +82,7 @@ class EgressAllocationParking:
             factory_result=self._factory_result,
             max_parked_allocations=self._max_parked_allocations,
         )
+        self._reservation = reservation
         with reservation.parking_attempt():
             # One held back by an earlier attempt belonged to that attempt's caller.
             self._take_cancellation()
@@ -103,6 +105,27 @@ class EgressAllocationParking:
                     self._handler, reservation=reservation
                 )
             return snapshot, *self._take_cancellation()
+
+    def binding_released(self) -> None:
+        """Hand over a sandbox whose binding failed after parking and won't be retried.
+
+        The sandbox itself reached its verified boundary, and a binding that is released
+        after a failure doesn't need its finalization to succeed. No later attempt will
+        complete the reservation, so without this no adoption could ever use it.
+        """
+        reservation = self._reservation
+        if (
+            self._finalized
+            or reservation is None
+            or reservation.draining
+            or self._closed
+            or not self._parked
+        ):
+            return
+        # It belonged to the caller of the failed attempt, not to the adopting one.
+        self._take_cancellation()
+        self._finalized = True
+        _complete_egress_authority_allocation_parking(self._handler, reservation=reservation)
 
     @property
     def _closed(self) -> bool:

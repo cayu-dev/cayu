@@ -7913,6 +7913,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                             registered_environment,
                             binding,
                             bound_workspace,
+                            egress_parking=setup_owner.egress_parking,
                         )
                         if released is _BINDING_ABANDON_BLOCKED_BY_MUTATION_FENCE:
                             setup_owner.cleanup_settlement_started = False
@@ -8078,6 +8079,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                         registered_environment,
                         binding,
                         bound_workspace,
+                        egress_parking=setup_owner.egress_parking,
                     )
                     if released is _BINDING_ABANDON_BLOCKED_BY_MUTATION_FENCE:
                         setup_owner.cleanup_settlement_started = False
@@ -8099,6 +8101,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                                 registered_environment,
                                 binding,
                                 bound_workspace,
+                                egress_parking=setup_owner.egress_parking,
                             )
                             if released is _BINDING_ABANDON_BLOCKED_BY_MUTATION_FENCE:
                                 setup_owner.cleanup_settlement_started = False
@@ -9034,6 +9037,8 @@ def _abandon_binding_after_mutation_quiescence(
     registered_environment: runtime_records.RegisteredEnvironment,
     binding: WorkspaceBinding,
     bound_workspace: BoundWorkspace,
+    *,
+    egress_parking: EgressAllocationParking | None = None,
 ) -> bool | None | _BindingAbandonBlockedByMutationFence:
     try:
         registered_environment.workspace_mutation_fence.require_available_nowait()
@@ -9041,7 +9046,10 @@ def _abandon_binding_after_mutation_quiescence(
         # Keep the runtime-owned guard state structurally separate from an
         # extension binding that happens to raise the same public exception.
         return _BINDING_ABANDON_BLOCKED_BY_MUTATION_FENCE
-    return binding.abandon(bound_workspace)
+    released = binding.abandon(bound_workspace)
+    if released is not False and egress_parking is not None:
+        egress_parking.binding_released()
+    return released
 
 
 def _binding_finalize_error_payload(
