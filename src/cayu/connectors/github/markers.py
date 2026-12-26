@@ -157,7 +157,8 @@ class WrittenOnce:
     ``keep_issue_current`` alone sets the rest: ``state`` is then the issue's (open or closed),
     ``duplicates`` are the other open issues, a ``REFUSED`` edit names its issue, ``would`` is
     what a read-only client refused to do, and ``comment_id`` the comment that told of the
-    edit."""
+    edit. ``commit_to_pull_request_once`` sets ``would`` too, and ``commit``: the sha of the
+    commit it added or found, or of the head that needed none."""
 
     outcome: WriteOutcome
     id: int | None
@@ -171,6 +172,7 @@ class WrittenOnce:
     draft: bool | None = None
     would: WriteOutcome | None = None
     comment_id: int | None = None
+    commit: str | None = None
 
 
 #: Reads an application's earlier marker format from a body, while it moves to this one.
@@ -732,10 +734,11 @@ def _same(item: Mapping[str, Any], text: str) -> bool:
     """Whether an item's body is ``text``: one edited on GitHub's site can come back with CRLF
     line endings, and a body keeps the trailing whitespace it was sent with."""
 
-    def plain(body: str) -> str:
-        return body.replace("\r\n", "\n").rstrip()
+    return _same_text(item.get("body") or "", text)
 
-    return plain(item.get("body") or "") == plain(text)
+
+def _same_text(one: str, other: str) -> bool:
+    return one.replace("\r\n", "\n").rstrip() == other.replace("\r\n", "\n").rstrip()
 
 
 def _revision(marker: Marker) -> int:
@@ -817,17 +820,9 @@ async def open_pull_request_once(
         raise ValueError("A pull request's branch is another than its base.")
     if not title.strip():
         raise ValueError("A pull request has a title.")
-    if not files:
-        raise ValueError("files holds at least one path to set or delete.")
+    given = _checked_modes(files, modes)
     if leftover not in _LEFTOVER:
         raise ValueError(f"leftover is one of {sorted(_LEFTOVER)}, not {leftover!r}.")
-    given = dict(modes or {})
-    unknown = sorted(path for path, mode in given.items() if mode not in _BLOB_MODES)
-    if unknown:
-        raise ValueError(f"A path's mode is one of {sorted(_BLOB_MODES)}: {unknown}.")
-    stray = set(given) - {path for path, text in files.items() if text is not None}
-    if stray:
-        raise ValueError(f"Modes are given only to text files in files: {sorted(stray)}.")
     writer = gh if gh.permissions is not None else gh.with_permissions(_PULL_PERMISSIONS)
     path = f"/repos/{repository}/pulls"
     git = f"/repos/{repository}/git"
@@ -856,18 +851,12 @@ async def open_pull_request_once(
         kept = await _modes_in(gh, git, based, unnamed) if keep_modes and unnamed else {}
         deleted = [name for name, text in files.items() if text is None]
         there = await _entries_in(gh, git, based, deleted) if gone_is_deleted else {}
-        entries = [
-            {"path": name, "mode": _FILE_MODE, "type": "blob", "sha": None}
-            if text is None
-            else {
-                "path": name,
-                "mode": given.get(name) or kept.get(name, _FILE_MODE),
-                "type": "blob",
-                "content": text,
-            }
+        put = {
+            name: text
             for name, text in files.items()
             if text is not None or not gone_is_deleted or name in there
-        ]
+        }
+        entries = _tree_entries(put, {**kept, **given})
         if not entries:
             return based, based
         made = await writer.post(f"{git}/trees", json={"base_tree": based, "tree": entries})
@@ -891,22 +880,8 @@ async def open_pull_request_once(
         """Whether ``head`` holds the parent ``on``, after checking every commit it has beyond
         ``on`` is by this client's login: else ``GitHubConflict``."""
 
-        compare = f"/repos/{repository}/compare/{on}...{head}"
-        compared = await gh.get(compare)
-        commits = list(compared.get("commits") or [])
-        if (compared.get("total_commits") or 0) > len(commits):
-            page = await gh.list(compare, item_key="commits")
-            if not page.complete:
-                raise GitHubLookupIncomplete(
-                    f"The commits of {branch} beyond its parent were read up to the page "
-                    "limit; it was not reset and no pull request was opened.",
-                    method="GET",
-                    path=compare,
-                )
-            commits = list(page.items)
-        login = _login(await gh.login())
-        others = sorted({who for item in commits for who in _by(item)} - {login})
-        if others:
+        commits, compared = await _commits_beyond(gh, repository, on, head)
+        if others := await _other_logins(gh, commits):
             raise conflict(f"has commits by {', '.join(others)}")
         return not compared.get("behind_by")
 
@@ -999,6 +974,65 @@ async def open_pull_request_once(
             outcome = WriteOutcome.CREATED if error.ambiguous else WriteOutcome.FOUND
             return _pull_written(outcome, found[0], found[1:])
     return _pull_written(WriteOutcome.CREATED, written, ())
+
+
+def _checked_modes(
+    files: Mapping[str, str | None], modes: Mapping[str, str] | None
+) -> dict[str, str]:
+    """``modes``, each a mode a file can have, for a path ``files`` sets."""
+
+    if not files:
+        raise ValueError("files holds at least one path to set or delete.")
+    given = dict(modes or {})
+    unknown = sorted(path for path, mode in given.items() if mode not in _BLOB_MODES)
+    if unknown:
+        raise ValueError(f"A path's mode is one of {sorted(_BLOB_MODES)}: {unknown}.")
+    stray = set(given) - {path for path, text in files.items() if text is not None}
+    if stray:
+        raise ValueError(f"Modes are given only to text files in files: {sorted(stray)}.")
+    return given
+
+
+def _tree_entries(
+    files: Mapping[str, str | None], modes: Mapping[str, str]
+) -> list[dict[str, str | None]]:
+    """``files`` as a new tree's entries, a path without a mode in ``modes`` as ``100644``.
+    Deletions come first, so a file can give its place to a directory."""
+
+    entry = {"mode": _FILE_MODE, "type": "blob"}
+    gone = [{**entry, "path": path, "sha": None} for path, text in files.items() if text is None]
+    return gone + [
+        {**entry, "path": path, "mode": modes.get(path, _FILE_MODE), "content": text}
+        for path, text in files.items()
+        if text is not None
+    ]
+
+
+async def _commits_beyond(
+    gh: GitHubClient, repository: str, on: str, head: str
+) -> tuple[list[Mapping[str, Any]], Mapping[str, Any]]:
+    """Every commit ``head`` has and ``on`` lacks, and GitHub's comparison of the two."""
+
+    compare = f"/repos/{repository}/compare/{on}...{head}"
+    compared = await gh.get(compare)
+    commits = list(compared.get("commits") or [])
+    if (compared.get("total_commits") or 0) > len(commits):
+        page = await gh.list(compare, item_key="commits")
+        if not page.complete:
+            raise GitHubLookupIncomplete(
+                f"The commits from {on} to {head} were read up to the page limit; no branch "
+                "was moved and no pull request was opened.",
+                method="GET",
+                path=compare,
+            )
+        commits = list(page.items)
+    return commits, compared
+
+
+async def _other_logins(gh: GitHubClient, commits: Iterable[Mapping[str, Any]]) -> list[str]:
+    """Who made ``commits``, besides this client's login."""
+
+    return sorted({who for item in commits for who in _by(item)} - {_login(await gh.login())})
 
 
 async def _modes_in(gh: GitHubClient, git: str, tree: str, paths: Iterable[str]) -> dict[str, str]:

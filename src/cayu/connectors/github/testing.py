@@ -3144,7 +3144,10 @@ def _tree_body(repository: Repository, sha: str, *, recursive: bool) -> dict[str
     items = [
         (path, _DIRECTORY, "tree", _tree_sha(_under(entries, path)))
         for path in _directories(entries)
-    ] + [(path, mode, "blob", blob) for path, (mode, blob) in entries.items()]
+    ] + [
+        (path, mode, "commit" if mode == _SUBMODULE else "blob", blob)
+        for path, (mode, blob) in entries.items()
+    ]
 
     def order(item: tuple[str, str, str, str]) -> tuple[str, ...]:
         # Git sorts a directory's name as if it ended in "/".

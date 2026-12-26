@@ -16,6 +16,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "GitHubConnectionRefused": ("cayu.connectors.github._errors", "GitHubConnectionRefused"),
     "GitHubError": ("cayu.connectors.github._errors", "GitHubError"),
     "GitHubGraphQLFailed": ("cayu.connectors.github._errors", "GitHubGraphQLFailed"),
+    "GitHubHeadMoved": ("cayu.connectors.github._errors", "GitHubHeadMoved"),
     "GitHubLookupIncomplete": ("cayu.connectors.github._errors", "GitHubLookupIncomplete"),
     "GitHubNotFound": ("cayu.connectors.github._errors", "GitHubNotFound"),
     "GitHubPermissionDenied": ("cayu.connectors.github._errors", "GitHubPermissionDenied"),
@@ -52,6 +53,10 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "app_connections": ("cayu.connectors.github.credentials", "app_connections"),
     "approval_policy": ("cayu.connectors.github.toolkit", "approval_policy"),
     "comment_once": ("cayu.connectors.github.markers", "comment_once"),
+    "commit_to_pull_request_once": (
+        "cayu.connectors.github.commits",
+        "commit_to_pull_request_once",
+    ),
     "connections_from_environment": (
         "cayu.connectors.github.credentials",
         "connections_from_environment",

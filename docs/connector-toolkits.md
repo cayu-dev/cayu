@@ -1020,6 +1020,58 @@ opened = await github.open_pull_request_once(
   need `workflows: write` as well, and GitHub refuses them without it. A read-only client looks
   up and answers `refused`, with the first write in `refused`.
 
+#### A commit on an open pull request
+
+`commit_to_pull_request_once(gh, repository, number, head=..., files=..., message=...)` adds one
+commit to an open pull request's branch once, for an application that has the changed files in
+hand:
+
+```python
+try:
+    pushed = await github.commit_to_pull_request_once(
+        gh, repo, 42, head=head_sha, files={"src/sync.py": fixed}, message="Fix the retry",
+        keep_modes=True, only_own_commits=True,
+    )
+except github.GitHubHeadMoved as moved:
+    ...  # Someone else pushed: make the change again for moved.head.
+```
+
+- **The change.** `head` is the full sha of the head the change was made for: the commit goes on
+  it and on nothing else. `files`, `modes` and `keep_modes` are `open_pull_request_once`'s, but
+  a path to delete that isn't there counts as deleted. A file gives its place to a directory
+  when it is deleted (None) in the same call, and a deleted directory holds only the paths
+  `files` puts under it, those that didn't change included. A directory GitHub can't list whole
+  (over 100,000 entries or 7 MB) raises `GitHubLookupIncomplete`. The answer's `commit` is the commit's sha.
+- **Answers.** `created`; `found` when an earlier run's commit is on the branch; `unchanged`,
+  with nothing written, when `head` has every file as asked, mode included; `refused` from a
+  read-only client, with `would`.
+- **A moved branch.** The branch itself is read, as a pull request can show a push late, and
+  moved by a fast-forward, never forced, so a push made meanwhile is never lost. One thing isn't covered: someone who
+  resets the branch to a commit below `head` between that read and the move has it undone. The
+  commits they dropped are back under the new one, and the answer is `created`, as GitHub's REST
+  API only checks that the branch's commit is below the new one. When the branch isn't at
+  `head`, the call looks through the commits from `head` to it for one whose only parent is
+  `head`, with this `message` and holding `files` as asked. That is this change, even when
+  others pushed on top of it, undid it later, or the pull request was merged since. It looks no
+  further back, as the commit can only be on `head`. With none, it raises `GitHubHeadMoved`,
+  whose `head` is where the branch is now.
+- **Running it again.** Keep `head`, `files` and `message`, and pass the same ones: a text made
+  anew for each run isn't recognised. When GitHub refuses the move, or its answer is lost, the
+  branch is read again: with the commit on it the call answers `created`, elsewhere it raises
+  `GitHubHeadMoved`, and still at `head` it raises GitHub's own error, such as a branch rule's.
+  A lost answer is looked for for about 20 seconds, never resent, and its `ambiguous` error
+  raised when the commit isn't found. A lost tree or commit is raised at once; nothing on GitHub
+  names it yet.
+- **Refused before any write,** with `GitHubConflict`: a pull request that is closed or merged,
+  comes from a fork, or whose branch is gone. With `only_own_commits=True`, also one whose head
+  has a commit the base branch lacks by anyone but the client's login (GitHub's `web-flow` may
+  have committed it). A merge of the base branch counts as its author's, so one a person made
+  with the update button is refused; the base's own commits don't count. A pull request merged
+  or closed between that read and the push still gets the commit on its branch.
+- **Permissions.** The writes ask for `contents: write` only, and files under
+  `.github/workflows/` need a client narrowed to `workflows: write` as well. Drafts, labels and
+  checks of what the files held before are the caller's: read them at `head`.
+
 #### Labels and sub-issues
 
 Filing an issue often needs a label that exists, as GitHub drops one the writer can't create,

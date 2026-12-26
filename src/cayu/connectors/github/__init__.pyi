@@ -5,6 +5,7 @@ from cayu.connectors.github._errors import GitHubConflict as GitHubConflict
 from cayu.connectors.github._errors import GitHubConnectionRefused as GitHubConnectionRefused
 from cayu.connectors.github._errors import GitHubError as GitHubError
 from cayu.connectors.github._errors import GitHubGraphQLFailed as GitHubGraphQLFailed
+from cayu.connectors.github._errors import GitHubHeadMoved as GitHubHeadMoved
 from cayu.connectors.github._errors import GitHubLookupIncomplete as GitHubLookupIncomplete
 from cayu.connectors.github._errors import GitHubNotFound as GitHubNotFound
 from cayu.connectors.github._errors import GitHubPermissionDenied as GitHubPermissionDenied
@@ -27,6 +28,9 @@ from cayu.connectors.github.client import GitHubClient as GitHubClient
 from cayu.connectors.github.client import GitHubResponse as GitHubResponse
 from cayu.connectors.github.client import Page as Page
 from cayu.connectors.github.client import RefusedWrite as RefusedWrite
+from cayu.connectors.github.commits import (
+    commit_to_pull_request_once as commit_to_pull_request_once,
+)
 from cayu.connectors.github.credentials import GitHubAppConnections as GitHubAppConnections
 from cayu.connectors.github.credentials import app_connections as app_connections
 from cayu.connectors.github.credentials import (
