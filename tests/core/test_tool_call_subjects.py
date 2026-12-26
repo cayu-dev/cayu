@@ -325,6 +325,8 @@ async def _waits_on_a_child(tool: Pay) -> CayuApp:
 
 async def _stop(app: CayuApp) -> None:
     await _drain(app.interrupt_session(InterruptSessionRequest(session_id=FIRST, reason="Stop.")))
+    # The stop is still open until the stopping process has looked for the session's children.
+    assert await app.drain_background_interruptions()
 
 
 async def _stopped_while_waiting(tool: Pay) -> CayuApp:
@@ -791,6 +793,40 @@ def test_what_the_knowledge_store_adds_to_an_approval_does_not_hold_it(
     first, asked, again, waiting, done = asyncio.run(scenario())
     assert first.status is Status.CLOSED and asked.session_id == SECOND
     assert again == asked and waiting == [SECOND] and done.status is Status.COMPLETED
+
+
+def test_a_stop_that_is_not_finished_is_not_asked_again(monkeypatch, tmp_path: Path) -> None:
+    async def scenario():
+        looked, finish = asyncio.Event(), asyncio.Event()
+        store = SQLiteSessionStore(tmp_path / "sessions.sqlite")
+        old, app = _app(Pay(), store), _app(Pay(), store)
+        stopper = old._background_interruption_coordinator
+        complete = stopper.complete_pending_interruption_cascade
+
+        async def held(*args, **kwargs):
+            looked.set()
+            await finish.wait()
+            return await complete(*args, **kwargs)
+
+        monkeypatch.setattr(stopper, "complete_pending_interruption_cascade", held)
+        await _ask(old)
+        stopping = asyncio.create_task(_stop(old))
+        # Generous for a busy machine: it only has to end when the stop fails.
+        await asyncio.wait_for(looked.wait(), timeout=60)
+        early, nothing = await _ask(app), await _open(app)
+        finish.set()
+        await stopping
+        asked, waiting = await _ask(app), await _open(app)
+        await _decide(app, asked, "approve")
+        done = await _ask(app)
+        await old.aclose()
+        await app.aclose()
+        return early, nothing, asked, waiting, done
+
+    early, nothing, asked, waiting, done = asyncio.run(scenario())
+    assert (early.session_id, early.status, nothing) == (FIRST, Status.UNSETTLED, [])
+    assert asked.session_id == SECOND and waiting == [SECOND]
+    assert (done.session_id, done.status) == (SECOND, Status.COMPLETED)
 
 
 def _asks_in_its_own_process(case, stranded, ready, answers) -> None:
