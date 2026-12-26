@@ -238,14 +238,14 @@ def test_a_retry_gets_what_is_left_and_a_wait_gives_it_back(
             HandlerTimeLimit(600, grace_s=10, source="task_worker"),
             active_time_limit(store, 100, sessions=query),
         ):
-            await _run(app, "second", "approval", labels={"job": "retry"})
-        paused = await store.load("second")
+            await _run(app, "retry-second", "approval", labels={"job": "retry"})
+        paused = await store.load("retry-second")
         assert paused.execution_deadline.origin == "run_default"
         assert paused.execution_deadline.source == "active_time_limit"
         assert 50 < paused.execution_deadline.remaining_seconds() <= 60
         skip_ahead(3600)
-        await _settle(app, "second", "approval")
-        done = await store.load("second")
+        await _settle(app, "retry-second", "approval")
+        done = await store.load("retry-second")
         assert done.status is SessionStatus.COMPLETED
         assert 40 < done.execution_deadline.remaining_seconds() <= 60
 

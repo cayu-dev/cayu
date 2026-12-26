@@ -1,5 +1,241 @@
 # Release notes
 
+## v0.35.0
+
+Upgrade: Run `cayu storage migrate`: storage moves from revision 173 to 175.
+Both new revisions only add a column and a table, and the compatibility floor
+stays at 161. Stop the 0.34.0 processes before starting 0.35.0 ones if an
+application budget reserves spend, because the two versions don't count each
+other's reservations (Breaking changes). A stored execution profile names the
+Runtime version, so before upgrading or rolling back, let turns queued through
+`TaskStoreDispatcher` and parents waiting in the foreground for a subagent
+finish on the version that started them; with an `ExecutionProfilePolicy`, also
+let sessions that sleep or wait for an answer finish. After that, a deploy can
+be rolled back to 0.34.0 by redeploying it. 0.34.0 can't read some records that
+agents working together make on 0.35.0, so read Rolling back first if you use
+`cayu.collaboration` or fork from context views. Server contract stays 95 and
+app manifest schema stays 20. Read Breaking changes also if a task series uses
+`FIRE_ONCE`, if you use `cayu cloud runtimes`, or if you deploy schedules to
+Cayu Cloud. Read them too if your code reads the text of a collaboration
+request.
+
+### Breaking changes
+
+- The ledger's count for a `BudgetPolicy` limit with a `reservation` starts over
+  once, when the application upgrades, and again if it rolls back: each version
+  counts only the reservations and charges it recorded itself. Cayu still checks
+  the spend in stored session events, but those leave out calls charged in full
+  because their usage is unknown, such as timeouts, and sessions deleted since.
+  Even a used-up budget can become available again. For a cap that must hold,
+  stop the old processes, work out what is left before switching versions and
+  lower the cap to it for the rest of the window, or stop dispatching if nothing
+  is left.
+- A task series with `misfire_policy=FIRE_ONCE` catches up with one run after an
+  outage. It used to run twice: the occurrence already queued, and then the
+  latest one missed. An application that needs one run per occurrence reads
+  `metadata["cayu_series"]["missed"]` and does that work itself.
+- `RunCommandTool` shows the model the redacted arguments of its own earlier
+  calls, within the existing size limits. Events and the transcript still hide
+  them. Requests of an agent that runs commands get somewhat longer. A subclass
+  can return `False` from `retain_arguments_for_model` to keep the old behavior.
+  Other tools that already kept their arguments for the model now also do so
+  after an approval or a question.
+- `cayu cloud runtimes hold`, `release-hold` and `retire` are removed. Instead of
+  `retire`, destroy the Releases that run the artifact with
+  `cayu cloud deployment destroy DEPLOYMENT_ID --application AGENT --wait`; Cloud
+  retires the runtime with the last one. A hold has no replacement: to keep a
+  Release you can roll back to, don't destroy it.
+- `cayu cloud deploy` and `cayu cloud init` check every field of a schedule and
+  refuse values that Kubernetes would refuse, such as `cron(0 25 * * ? *)`. A
+  `TZ=` or `CRON_TZ=` prefix is refused in favor of `timezone`, and `@every` in
+  favor of `rate()`.
+- `drain_environment_cleanups()` and `aclose()` retry a failing workspace save
+  once per call instead of until their deadline. Call the drain again, or
+  recover the session, to retry.
+- A wait's `WaitEvidence.commitment` is a SHA-256 when the outcome's commitment
+  was other text. The original stays on the request's outcome receipt.
+- A collaboration request keeps text longer than about 2,500 characters beside
+  the request, so `receipt.expected.intent.request.content` can be an
+  `ExternalContentRef` where it was always a string. Read the text with
+  `await app.read_collaboration_request_text(receipt.expected, context=context)`,
+  which returns it in either form. A plan keeps a long recipient request the
+  same way.
+
+### Added
+
+- `await app.delete_task(task_id)` deletes a finished task and what is stored
+  with it: input, result, receipts, saved steps, progress and every attempt of
+  its `retry_policy`. `POST /api/tasks/{task_id}/delete` and `cayu task delete
+  TASK_ID` do the same. The deleted work isn't queued again unless you pass
+  `allow_repeat`. See `docs/control-plane.md`.
+- `Task.first_started_at` keeps when a restarted or deferred task first started.
+  `task.first_started_at or task.started_at` is when the whole run began. The
+  API, `cayu task show` and the task page show it.
+- `cayu.tools.background.background_tool`: a standing agent queues an approved
+  command, keeps answering while a separate worker runs it, and gets the outcome
+  as a later message. With a `BackgroundStream` it can also get the command's
+  output while it runs. See `docs/standing-agents.md`.
+- Hosted web search works under a strict spend cap when the number of searches
+  is limited and priced: `AnthropicWebSearch(max_uses=...)`, and
+  `OpenAIWebSearch(max_uses=...)`, which is new and is sent as `max_tool_calls`.
+  The budget holds that many searches for each model call. A search without a
+  limit, or a model without a search price, is still refused. See
+  `docs/web-fetch.md`.
+- `cayu.knowledge.upkeep`: `knowledge_upkeep(app)` registers the check that flags
+  an entry past its date, `KNOWLEDGE_UPKEEP_PROMPT` asks the agent to record what
+  a note rests on and until when it holds, and `count_knowledge_upkeep(store)`
+  counts the entries that do. New projects with the `knowledge` capability have
+  the first two. To add them to an earlier project, see
+  `cayu guide knowledge-upkeep`; the agent also needs `current_time_tool(app)`.
+- A context view can hold the source session's whole history: publish it with
+  `CONTEXT_VIEW_WHOLE_HISTORY`, and a session forked from it knows what the
+  source read, not only its last answer. Views of up to 8 MiB can be selected
+  and forked. See `docs/context-views.md`.
+- Agents can send each other answers and text of up to 128 KiB. A long text is
+  passed as `append_peer_content(..., text=...)` and named by a
+  `PeerContentReference`. See `docs/session-exports.md` and
+  `docs/peer-content.md`.
+- A recipient that was forked from another session can answer its request
+  through retained producer output, and `CollaborationHost` can run it. Give its
+  execution request the complete first input.
+- The selected recipient can decline a collaboration request before admitting
+  it. The sender sees `declined`.
+- `CollaborationRegistration` and `SessionExportRegistration` take
+  `observation_timeout_s`, how long a store operation or an export is waited for.
+  It stays 10 seconds when unset.
+- `CayuApp(allow_unaccounted_external_tools=True)` lets agents run external tools
+  under common-root budget binding. What such a tool spends isn't counted.
+- `memory_mib` on `SandboxBrokerClient.create`, `open_brokered_sandbox`,
+  `BrokeredSandboxCodingEnvironmentFactory` and `BrokeredCodingBackendOptions`
+  asks for a sandbox's memory. It needs a Cayu Cloud that supports sandbox
+  memory.
+- `cayu cloud` schedules take what a Kubernetes CronJob takes: five-field cron
+  and `@yearly` to `@hourly`, besides `rate(...)` and `cron(...)`. The new forms
+  need a Cayu Cloud that supports them; an older one refuses the Release and
+  names the forms it takes.
+- `cayu cloud organizations limits show` lists every quota that Cayu Cloud
+  reports, with what is used of it and where its value comes from.
+- A collaboration request takes up to 16,384 characters of text, and every
+  accepted request leaves room to plan, answer, cancel and expire it. See
+  `docs/collaboration-requests.md`.
+- An edit of a knowledge entry can set or remove its valid-until date and set
+  its basis, with or without new text: `cayu knowledge` and the API take them.
+  A changed date settles the flag for a passed date, so an entry keeps its id
+  and history. See `docs/memory-foundation.md`.
+- The coding product runs in a brokered sandbox as well as in Docker. It binds
+  the image build inputs the broker reports and takes the same final Git
+  evidence. A product run needs a clean Git checkout on both. See
+  `docs/coding-product.md`.
+- `cayu.sessions.active_time_limit(store, seconds, sessions=SessionQuery(...))`
+  gives the sessions that retry one item a shared limit on the time they are at
+  work: each new run gets what the earlier ones left, pauses don't count, and
+  entering raises `ExecutionDeadlineExceeded` once the limit has ended a run.
+  `active_seconds(store, query)` returns the time used. See the long-running
+  guide, which also gains "Cancel a whole job": cancel a job's tasks by label
+  and close the sessions that wait for a person.
+
+### Changed
+
+- Changing the amount of a `BudgetPolicy` limit that reserves spend no longer
+  makes it a new budget: what was reserved and spent counts against the new cap.
+  A session paused under the old cap still needs the change adopted.
+- A streamed request that the provider refused with HTTP 400, 401, 402, 403, 404
+  or 429 releases its budget reservation. Server errors, broken streams and
+  deadlines are still charged in full, because work may have started.
+- Collaboration operations check each contract and stored record once, which
+  takes much less CPU time.
+- A collaboration wait covers about five or six short requests, where three were
+  refused, and one that is too large says how many targets it has.
+- Failures of collaboration and session exports say why: `CollaborationStoreBusy`
+  and `SessionExportStoreBusy` for a locked database, `SessionExportContended`
+  for a lost race, `RequestExportCapacityExceeded` with a `reason` for a limit,
+  and `HostInspection.failures` for a host pass. Each extends the type that
+  callers catch today.
+- An agent that finished its answer while messages were still queued ends
+  `interrupted` with the reason `producer_completed_with_queued_messages`.
+- Failed model attempts record whether the provider refused the request or sent
+  an error in an open stream, and whether the request was streamed.
+- With `command_cleanup="command_or_sandbox"`, `run_command` and `run_check`
+  keep their Docker container after a timeout or cancellation once the whole
+  process tree is proved gone. The timeout is reported about two seconds later.
+- `cayu cloud` commands show Cloud's own reason for a refusal instead of saying
+  that an Organization admin is required.
+- Sending a knowledge entry the text it already has no longer settles its other
+  open flags.
+- Docstrings of the approval, proposal and knowledge calls, and the long-running
+  and knowledge-upkeep guides, say what Cayu keeps and what an application
+  still has to store itself.
+- The bundled model catalog and price book carry provenance dated 2026-12-26.
+  The models, their capabilities and the prices are unchanged.
+
+### Fixed
+
+- A stop that lands while a run publishes its own failure leaves one outcome, and
+  `resume` works afterwards.
+- Recovery finishes a stop that was decided while a model call was unanswered,
+  without calling the model again. When the budget ledger can't settle the call,
+  it changes nothing, and a ledger restored from a backup no longer keeps the
+  server from starting.
+- Recovery settles a lost auxiliary model call when the tool's environment is
+  gone, keeps a woken tool in manual recovery after an inconclusive receipt
+  lookup, and doesn't fail a continuation as stalled when its session just took
+  new input.
+- A due wake resumes a run that has request loop policies.
+- A linked task that fails before it starts, while an external wait is being
+  armed, ends its session as failed.
+- A producer that answered but can't save its workspace settles as failed or
+  stopped, so its request can be closed and the application shuts down.
+- A Docker command that fills `/tmp` keeps its result and its container. If the
+  receipt can't be saved at all, `loss_reason` is `sandbox_disk_full`.
+- After a worker is lost, recovery verifies that a timed-out Docker command has
+  stopped before it keeps the container, and saves the result before it removes
+  one.
+- `SyncBinding` can replace a directory with a file at the same path, and a file
+  with a directory.
+- `CayuApp.propose_tool_call` and `CayuToolBridge` work under a budget binding
+  that names a provider or a model.
+- An interaction's result no longer includes answers that were part of the
+  session's first input.
+- Deleting a session also deletes the copies of its tasks that SQLite and
+  PostgreSQL kept in receipts. Copies left by earlier deletions stay.
+- The sandbox watchdog never reports more memory for a command than its sandbox
+  uses.
+- Python's garbage collection can no longer deadlock every provider stream in
+  the process by collecting an abandoned stream on a thread that holds the
+  deadline lock.
+- A budget stop publishes the rest of the turn's and the session's events when
+  the caller closes the stream at that point.
+- Recovery closes an approval round whose other calls already have a staged
+  result, without another approval retry.
+- A collaboration host frees a maintenance slot when an election's deadline has
+  passed or a cleanup's write was lost. Before, the slot stayed taken.
+
+### Known issues
+
+- An agent that answers another agent's request loses the answer when a message
+  was queued behind it and its session has a workspace that must be saved
+  first. The session ends `interrupted` with the reason
+  `producer_completed_with_queued_messages`, the request fails, and a
+  `SyncBinding` with `sync_back="on_success"` doesn't copy that turn's edits
+  back. Without such a workspace the answer is delivered.
+
+### Rolling back
+
+0.34.0 can't read these records, and works with everything else:
+
+- an exported answer or peer text stored beside its record because it was too
+  long for it, and a context view stored that way. It can't delete a session that
+  holds such an export either;
+- an export refusal kept with the reason `record_too_large` or
+  `retained_capacity`;
+- the output records of a producer that was forked;
+- a collaboration wait that only the new size limit admits;
+- a collaboration request or a plan whose long text is kept beside it.
+
+Finish a rolling upgrade before you create any of them. During one, a 0.34.0
+worker leaves a Docker command that timed out on 0.35.0 unresolved, and one whose
+receipt went to `/dev/shm` with an unknown outcome.
+
 ## v0.34.0
 
 Upgrade: Storage stays at revision 173 with compatibility floor 161, so an

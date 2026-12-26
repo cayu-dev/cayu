@@ -906,7 +906,7 @@ REVISIONS: tuple[Revision, ...] = (
 #: change that raises the floor sooner moves them itself, and the next release is
 #: then a minor), and ``scripts/verify_release_state.py`` checks the line against
 #: the release version.
-ROLLBACK_RELEASE = "0.33"
+ROLLBACK_RELEASE = "0.34"
 ROLLBACK_REVISION = 173
 
 #: The revision an empty database is initialized to.
