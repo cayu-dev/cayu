@@ -719,6 +719,13 @@ async def stores(request, tmp_path):
     address = str(tmp_path / "participants.sqlite") if backend == "sqlite" else None
     if backend == "postgres":
         address = request.getfixturevalue("postgres_dsn")
+        # Create the schema first. A store waits 10 seconds for an operation, and on a
+        # busy machine creating it inside the first one can take longer.
+        prepared = PostgresCollaborationStore(address, schema_mode=SchemaMode.CREATE)
+        try:
+            await prepared._ensure_ready()
+        finally:
+            await prepared.close()
 
     def factory():
         if backend == "memory":

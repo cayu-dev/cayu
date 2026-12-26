@@ -81,6 +81,8 @@ async def _lookup_producer(
         ):
             return ExactConflict()
         async with store._transaction(initialized.owner.application_scope, write=False) as tx:
+            # inspect_record needs the clock from before the first read.
+            now_ms = await tx.now_ms() if inspection else None
             raw = await tx.get("operations", operation_key(operation))
             if raw is None:
                 return ExactNotFound()
@@ -123,7 +125,7 @@ async def _lookup_producer(
 
                 try:
                     projected = await inspect_record(
-                        tx, store, initialized, retained, redactor=redactor
+                        tx, store, initialized, retained, now_ms=now_ms, redactor=redactor
                     )
                 except CollaborationConflict:
                     return ExactConflict()

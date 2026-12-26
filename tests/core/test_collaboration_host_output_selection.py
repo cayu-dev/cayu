@@ -18,7 +18,13 @@ def operation(key):
 
 
 def snapshot(
-    *, request_state="open", disposition="answer", export=None, delivery=None, cleanup=None
+    *,
+    request_state="open",
+    disposition="answer",
+    export=None,
+    delivery=None,
+    cleanup=None,
+    election_ended=False,
 ):
     return ProducerOutputInspection(
         recovery=ProducerOutputRecovery(
@@ -41,6 +47,7 @@ def snapshot(
                 export=export,
                 delivery=delivery,
                 export_cleanup=cleanup,
+                election_ended=election_ended,
             ),
         ),
     )
@@ -115,6 +122,46 @@ def test_one_finished_destination_does_not_settle_the_broadcast():
     selected = select_producer_output(observed)
     assert selected.intent.action == "export"
     assert selected.intent.destination == operation("second")
+
+
+def test_an_election_past_its_deadline_is_not_chosen_again():
+    observed = snapshot(export="published", election_ended=True)
+    assert select_producer_output(observed).blocked == "destination"
+    second = ProducerDestinationInspection(
+        destination=operation("second"), export="published", delivery=None
+    )
+    observed = observed.model_copy(update={"destinations": (*observed.destinations, second)})
+    selected = select_producer_output(observed)
+    assert selected.intent.action == "publish_answer"
+    assert selected.intent.destination == operation("second")
+
+
+@pytest.mark.parametrize("expired_first", [True, False])
+def test_an_expired_publication_is_cleared_before_another_export(expired_first):
+    other = ProducerDestinationInspection(
+        destination=operation("second"), export=None, delivery=None
+    )
+
+    def selected(**values):
+        observed = snapshot(export="published", election_ended=True, **values)
+        order = (*observed.destinations, other)[:: 1 if expired_first else -1]
+        intent = select_producer_output(observed.model_copy(update={"destinations": order})).intent
+        return intent.action, intent.destination
+
+    assert selected() == ("exclude", operation("destination"))
+    assert selected(delivery="excluded") == ("retire", operation("destination"))
+    assert selected(delivery="excluded", cleanup="retired") == ("export", operation("second"))
+
+
+@pytest.mark.parametrize("values", [{"export": "rejected"}, {"disposition": "failed"}])
+def test_a_failure_past_the_deadline_waits_for_the_request_to_close(values):
+    observed = snapshot(**values)
+    assert select_producer_output(observed).intent.action == "publish_failure"
+    # A destination's own deadline doesn't limit a failure.
+    observed = snapshot(**values, election_ended=True)
+    assert select_producer_output(observed).intent.action == "publish_failure"
+    observed = observed.model_copy(update={"election_ended": True})
+    assert select_producer_output(observed).blocked == "closure"
 
 
 def test_closure_and_missing_completion_do_not_manufacture_an_answer():

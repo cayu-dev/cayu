@@ -1,5 +1,6 @@
 """Retained native producer-maintenance tasks shared by host service modes."""
 
+import asyncio
 from hashlib import sha256
 from math import isfinite
 
@@ -60,6 +61,8 @@ def start_producer_maintenance(
         commitment=sha256(material).hexdigest(),
     )
 
+    dispatched = asyncio.Event()
+
     async def action(stop):
         async def dispatch_window():
             return await ownership.wait_for_dispatch_window(
@@ -74,9 +77,14 @@ def start_producer_maintenance(
             observation_deadline=observation_deadline,
             stop=stop,
             dispatch_window=dispatch_window,
+            dispatched=dispatched,
         )
 
     async def reconcile():
+        if not dispatched.is_set():
+            # Cancelled before it could write, so there is no effect to look for, and
+            # looking for one may finish it: the host may have stopped dispatching.
+            return HostMaintenanceResult(False)
         from cayu.collaboration._host_producer_reconciliation import reconcile_maintenance
 
         retained = await reconcile_maintenance(

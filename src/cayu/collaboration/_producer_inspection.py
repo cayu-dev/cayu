@@ -19,6 +19,8 @@ class ProducerDestinationInspection(ContractValue):
     export: Literal["prepared", "published", "rejected"] | None
     delivery: Literal["pending", "appended", "excluded"] | None
     export_cleanup: Literal["released", "retired", "excluded"] | None = None
+    # The store's clock has passed a deadline that a first answer here must meet.
+    election_ended: bool = False
 
 
 class ProducerOutputInspection(ContractValue):
@@ -38,10 +40,17 @@ class ProducerOutputInspection(ContractValue):
     destinations: tuple[ProducerDestinationInspection, ...] = Field(
         min_length=1, max_length=MAX_OUTPUT_DESTINATIONS
     )
+    # The same for the producer's own deadline, which a first failure must meet.
+    election_ended: bool = False
 
 
-async def inspect_record(tx, store, initialized, record, *, redactor):
-    """Project one authenticated source snapshot, never call a foreign owner."""
+async def inspect_record(tx, store, initialized, record, *, now_ms, redactor):
+    """Project one authenticated source snapshot, never call a foreign owner.
+
+    Read ``now_ms`` before anything else in this transaction. SQLite fixes the snapshot at
+    the first read, and an election compares the clock with its deadline in its own
+    transaction. So an election that won before ``now_ms`` is always in the snapshot.
+    """
     from hashlib import sha256
 
     from cayu.collaboration._preparation import contract_bytes, prepare_contract
@@ -95,6 +104,8 @@ async def inspect_record(tx, store, initialized, record, *, redactor):
                 else "pending"
                 if delivered.receipt is None
                 else delivered.receipt.status,
+                election_ended=now_ms
+                >= min(command.limits.deadline_at_ms, destination.attempt.deadline_at_ms),
             )
         )
     return ProducerOutputInspection(
@@ -114,6 +125,7 @@ async def inspect_record(tx, store, initialized, record, *, redactor):
         completion_disposition=None if completed is None else completed.output.disposition,
         answer_destination=answer_destination,
         destinations=tuple(destinations),
+        election_ended=now_ms >= command.limits.deadline_at_ms,
     )
 
 

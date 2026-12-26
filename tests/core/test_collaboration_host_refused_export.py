@@ -1,18 +1,21 @@
-"""A refused export turn leaves its host slot once the export can never happen."""
+"""A refused turn leaves its host slot once its effect can never happen."""
 
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
 import pytest
+from tests.core import producer_export_scenario as producers
 from tests.core import test_prepared_admission_public as preparations
 from tests.core.producer_export_scenario import completed_export_scenario
 from tests.core.test_participant_identity import CONTEXT, registration
 from tests.core.test_prepared_admission_public import native_stores as native_stores
 from tests.core.test_producer_output_broadcast import (
+    completed_broadcast,
     exclude_destination,
     reach_deadline,
     retained_export,
+    set_clock,
 )
 
 from cayu.budgets import InMemoryBudgetLedger
@@ -25,12 +28,15 @@ from cayu.collaboration import (
     HostProducerOutputRule,
     HostProducerSource,
     HostRegistration,
+    HostRequestMaintenanceSource,
 )
 from cayu.collaboration import _host_producer_maintenance as maintenance
 from cayu.collaboration import _host_producer_reconciliation as reconciliation
+from cayu.collaboration import _producer_readback as readback
 from cayu.collaboration._contracts import CollaborationConflict, ExactMatch
 from cayu.collaboration._producer_export import _export_caller_key
-from cayu.collaboration._session_export_store import operation_key, read_scope
+from cayu.collaboration._session_export_store import digest, operation_key, read_scope
+from cayu.collaboration.exports import SessionExportCapacityExceeded
 from cayu.collaboration.requests import RequestControl
 
 pytestmark = pytest.mark.anyio
@@ -70,7 +76,7 @@ async def inspected(app, recovery):
     return found.receipt if isinstance(found, ExactMatch) else None
 
 
-def one_slot_host(app, participant, *, output_rules=(), rules=()):
+def one_slot_host(app, participant, *, output_rules=(), rules=(), requests=()):
     return CollaborationHost(
         app,
         HostRegistration(
@@ -78,6 +84,7 @@ def one_slot_host(app, participant, *, output_rules=(), rules=()):
             producer_sources=(HostProducerSource(participant, CONTEXT),),
             producer_rules=rules,
             producer_output_rules=output_rules,
+            request_maintenance_sources=requests,
             observation_timeout_s=5,
             shutdown_timeout_s=5,
         ),
@@ -165,6 +172,38 @@ async def end_interest(values, monkeypatch, ending):
             ),
             context=resolver.sender.context,
         )
+
+
+async def answer(app, command, destination, access):
+    """Elect the exported answer, and admit its delivery."""
+    await app.publish_producer_outcome(command, destination=destination.operation, context=access)
+    await admit_delivery(app, command, destination, access)
+
+
+async def admit_delivery(app, command, destination, access):
+    exported = await retained_export(app, command, destination)
+    source = await app.lookup_session_export(exported.request, context=access)
+    policy = app._session_export_coordinator.registration.policy
+    policy.register_export(
+        source.receipt,
+        payload_sha256=digest({"text": "retained answer", "artifact_commitments": []}),
+        consumer_id=destination.recipient.participant_id,
+    )
+    policy.allowed_receipts.add(command.operation.caller_key)
+
+
+def allow_release(resolver):
+    resolution = resolver.recipient.resolution
+    actions = tuple(dict.fromkeys((*resolution.principal.actions, "release")))
+    entries = tuple(
+        entry.model_copy(update={"actions": actions}) for entry in resolution.chain.entries
+    )
+    resolver.recipient.resolution = resolution.model_copy(
+        update={
+            "principal": resolution.principal.model_copy(update={"actions": actions}),
+            "chain": resolution.chain.model_copy(update={"entries": entries}),
+        }
+    )
 
 
 async def native_record(app, intent):
@@ -311,3 +350,261 @@ async def test_refused_delivery_turn_frees_the_only_slot(native_stores, monkeypa
     await close_host(host)
     snapshot = await inspected(app, recovery)
     assert snapshot.destinations[0].delivery == "excluded"
+
+
+def hold_first_election(monkeypatch):
+    """Stop the first election before it reads the clock, and record every one."""
+    publish = maintenance.publish_producer_outcome
+    chosen, resume = [], asyncio.Event()
+
+    async def held(*args, destination_operation, **kwargs):
+        chosen.append(destination_operation)
+        if len(chosen) == 1:
+            await resume.wait()
+        return await publish(*args, destination_operation=destination_operation, **kwargs)
+
+    monkeypatch.setattr(maintenance, "publish_producer_outcome", held)
+
+    async def waiting():
+        return bool(chosen)
+
+    return chosen, waiting, resume
+
+
+async def test_expired_election_frees_the_only_slot_for_the_request_expiry(
+    native_stores, monkeypatch
+):
+    build = producers.output_scenario
+
+    async def earlier_deadline(*args, **kwargs):
+        """The destination's deadline comes 30 s before the request's own expiry."""
+        values = list(await build(*args, **kwargs))
+        item = values[6].destinations[0]
+        attempt = item.attempt.model_copy(
+            update={"deadline_at_ms": item.attempt.deadline_at_ms - 30_000}
+        )
+        values[6] = values[6].model_copy(
+            update={"destinations": (item.model_copy(update={"attempt": attempt}),)}
+        )
+        return tuple(values)
+
+    monkeypatch.setattr(producers, "output_scenario", earlier_deadline)
+    (values, access), (other, _) = await two_producers(native_stores, monkeypatch)
+    app, resolver, admission, _, _, _, command, _ = values
+    destination, other_command = command.destinations[0], other[6]
+    await app.export_producer_output(command, destination.operation, context=access)
+    recovery, other_recovery = [await recovery_for(app, item) for item in (command, other_command)]
+    chosen, waiting, resume = hold_first_election(monkeypatch)
+    host = one_slot_host(
+        app,
+        command.admission.prepared.recipient,
+        output_rules=(
+            HostProducerOutputRule(
+                recovery, CONTEXT, access, (HostProducerDisclosure(destination.operation, access),)
+            ),
+        ),
+        rules=(
+            HostProducerMaintenanceRule(
+                HostProducerMaintenance(
+                    recovery=other_recovery,
+                    action="exclude",
+                    destination=other_command.destinations[0].operation,
+                ),
+                CONTEXT,
+            ),
+        ),
+        requests=(HostRequestMaintenanceSource(resolver.sender.context),),
+    )
+
+    async def request_state():
+        request = await app.inspect_collaboration_request(
+            admission.expected, context=resolver.sender.context
+        )
+        return request.state
+
+    async def other_served():
+        snapshot = await inspected(app, other_recovery)
+        return snapshot is not None and snapshot.destinations[0].delivery == "excluded"
+
+    async def expired():
+        return await request_state() == "expired"
+
+    try:
+        await service_until(host, waiting)
+        reach_deadline(monkeypatch, destination)
+    finally:
+        resume.set()
+    errors = await service_until(host, other_served)
+    assert any(isinstance(error, CollaborationConflict) for error in errors), errors
+    for _ in range(5):
+        await host.service_once()
+    assert chosen == [destination.operation]
+    assert await request_state() == "open"
+    set_clock(monkeypatch, admission.expected.intent.selection.expires_at_ms + 1)
+    await service_until(host, expired)
+    await close_host(host)
+    assert chosen == [destination.operation]
+
+
+async def test_expired_election_leaves_the_answer_to_the_next_destination(
+    native_stores, monkeypatch
+):
+    """The session may have one pending export, so the first one has to be cleared."""
+    app, _, _, _, command, _, _, access = await completed_broadcast(
+        native_stores, monkeypatch, answer="retained answer", earliest_first=True, max_pending=1
+    )
+    first, second = command.destinations
+    await app.export_producer_output(command, first.operation, context=access)
+    recovery = await recovery_for(app, command)
+    chosen, waiting, resume = hold_first_election(monkeypatch)
+    host = one_slot_host(
+        app,
+        command.admission.prepared.recipient,
+        output_rules=(
+            HostProducerOutputRule(
+                recovery,
+                CONTEXT,
+                access,
+                tuple(HostProducerDisclosure(item.operation, access) for item in (first, second)),
+            ),
+        ),
+    )
+
+    async def second_exported():
+        return (await inspected(app, recovery)).destinations[1].export == "published"
+
+    async def answered():
+        return (await inspected(app, recovery)).request_state == "answered"
+
+    try:
+        await service_until(host, waiting)
+        reach_deadline(monkeypatch, first)
+    finally:
+        resume.set()
+    await service_until(host, second_exported)
+    await service_until(host, answered)
+    assert chosen == [first.operation, second.operation]
+    assert (await inspected(app, recovery)).answer_destination == second.operation
+    await close_host(host)
+
+
+async def test_export_without_room_leaves_the_slot_to_the_turn_that_makes_room(
+    native_stores, monkeypatch
+):
+    app, _, _, _, command, _, _, access = await completed_broadcast(
+        native_stores, monkeypatch, answer="retained answer", max_pending=1
+    )
+    first, second = command.destinations
+    await app.export_producer_output(command, first.operation, context=access)
+    await exclude_destination(app, command, first)
+    recovery = await recovery_for(app, command)
+
+    def rule(action, destination, disclosure=None):
+        return HostProducerMaintenanceRule(
+            HostProducerMaintenance(
+                recovery=recovery, action=action, destination=destination.operation
+            ),
+            CONTEXT,
+            disclosure,
+        )
+
+    host = one_slot_host(
+        app,
+        command.admission.prepared.recipient,
+        rules=(rule("export", second, access), rule("retire", first)),
+    )
+
+    async def second_exported():
+        return (await inspected(app, recovery)).destinations[1].export == "published"
+
+    errors = await service_until(host, second_exported)
+    assert any(isinstance(error, SessionExportCapacityExceeded) for error in errors), errors
+    await close_host(host)
+
+
+async def test_release_that_never_reached_its_owner_is_not_started_after_close(
+    native_stores, monkeypatch
+):
+    values, access = await completed_export_scenario(native_stores, monkeypatch)
+    app, resolver, command = values[0], values[1], values[6]
+    destination = command.destinations[0]
+    await app.export_producer_output(command, destination.operation, context=access)
+    await answer(app, command, destination, access)
+    await app.deliver_producer_output(command, destination.operation, context=access)
+    allow_release(resolver)
+    recovery = await recovery_for(app, command)
+    receiver = app._request_coordinator._registration.receiving_owner
+    exports = app._session_export_coordinator
+    read, settle = receiver._read_producer_export_settlement, exports.settle
+    reading, closing, settled = asyncio.Event(), asyncio.Event(), []
+
+    async def lost_read(*args, **kwargs):
+        if not reading.is_set():
+            reading.set()
+            await closing.wait()
+            raise ConnectionError("read lost")
+        return await read(*args, **kwargs)
+
+    async def tracked_settle(*args, **kwargs):
+        settled.append(True)
+        return await settle(*args, **kwargs)
+
+    monkeypatch.setattr(receiver, "_read_producer_export_settlement", lost_read)
+    monkeypatch.setattr(exports, "settle", tracked_settle)
+    host = one_slot_host(
+        app,
+        command.admission.prepared.recipient,
+        rules=(
+            HostProducerMaintenanceRule(
+                HostProducerMaintenance(
+                    recovery=recovery, action="release_export", destination=destination.operation
+                ),
+                CONTEXT,
+                access,
+            ),
+        ),
+    )
+
+    async def is_reading():
+        return reading.is_set()
+
+    await service_until(host, is_reading)
+    host._owned.request_close()
+    closing.set()
+    await close_host(host)
+    assert not settled
+    assert (await inspected(app, recovery)).destinations[0].export_cleanup is None
+
+
+@pytest.mark.parametrize("native_stores", ["sqlite"], indirect=True)
+async def test_inspection_past_the_deadline_sees_an_election_that_won_in_time(
+    native_stores, monkeypatch
+):
+    """Another process elects the answer after the first read of an inspection's snapshot."""
+    values, access = await completed_export_scenario(native_stores, monkeypatch)
+    app, command = values[0], values[6]
+    destination = command.destinations[0]
+    await app.export_producer_output(command, destination.operation, context=access)
+    recovery = await recovery_for(app, command)
+    participants, other = app._participant_coordinator, native_stores[2]()
+    initialized = participants._ready()[1]
+    read = readback.read_output_registration
+    elected = []
+
+    async def elect_meanwhile(*args, **kwargs):
+        if not elected:
+            elected.append(True)
+            with monkeypatch.context() as other_process:
+                other_process.setattr(participants, "_ready", lambda: (other, initialized))
+                await app.publish_producer_outcome(
+                    command, destination=destination.operation, context=access
+                )
+            reach_deadline(monkeypatch, destination)
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(readback, "read_output_registration", elect_meanwhile)
+    snapshot = await inspected(app, recovery)
+    assert elected
+    assert snapshot.request_state == "answered" or not snapshot.destinations[0].election_ended
+    snapshot = await inspected(app, recovery)
+    assert (snapshot.request_state, snapshot.destinations[0].election_ended) == ("answered", True)

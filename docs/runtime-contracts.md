@@ -22100,6 +22100,29 @@ failure. These writes need `request_control` in the context of the source or rul
 the export policy must admit the peer exclusion of a prepared delivery. While access or
 a store is missing, the turn stays retained and the host tries again.
 
+The other turns end like this:
+
+- `publish_answer` and `publish_failure` are elections, and only the source decides them.
+  A written election or a closed request frees the turn. Without either, it stays retained
+  until the store's own clock has passed the deadline that a first election must meet: for
+  an answer the earlier of the producer's and the destination's, for a failure the
+  producer's. An output rule doesn't choose that election again. It goes on to another
+  destination, or leaves the request to expire. Before it exports for another
+  destination, it excludes the expired one and retires its published answer, because that
+  answer still counts as a pending export of the session.
+- `exclude`, `retire`, `release_export` and `settle` disclose nothing, and their owners
+  replay them. After a failure the host asks the owner for the same operation again, with
+  the access of the rule, until the owner returns its final record. This needs no
+  deadline.
+
+A turn that failed or was stopped before it called an owner has changed nothing. It ends
+at once, and `aclose()` never starts its work. An export that is refused because the
+session has no room for it (`SessionExportCapacityExceeded`) also gives its slot back.
+Its intent stays at the source, and a later pass asks again.
+
+`ProducerOutputInspection.election_ended`, and the same field of each destination, say
+that this deadline has passed.
+
 `host.inspect()`, `service_once()` and `aclose()` return `HostInspection`.
 Its counts describe local active/uncertain work, retained failures, pending reads,
 and observed blocked work; they are not global pending totals. `serviced` counts

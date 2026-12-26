@@ -42,7 +42,14 @@ from cayu.storage import _collaboration_repository
 
 
 async def completed_broadcast(
-    native_stores, monkeypatch, *, answer, max_retained_bytes=None, max_pending=None, third=False
+    native_stores,
+    monkeypatch,
+    *,
+    answer,
+    max_retained_bytes=None,
+    max_pending=None,
+    third=False,
+    earliest_first=False,
 ):
     """A completed producer that owes its answer to two recipients, or three sessions."""
     exports = scenarios.output_exports
@@ -163,6 +170,8 @@ async def completed_broadcast(
                 }
             ),
         )
+    if earliest_first:
+        destinations = destinations[::-1]
     proposal = ProducerOutputRegistration.model_validate(
         proposal.model_copy(
             update={
@@ -614,12 +623,16 @@ async def test_long_answer_leaves_room_only_for_a_sibling_that_can_still_export(
     assert (await retained_export(app, proposal, live)).rejection is not None
 
 
-def reach_deadline(monkeypatch, destination):
-    async def deadline(_tx):
-        return destination.attempt.deadline_at_ms
+def set_clock(monkeypatch, now):
+    async def now_ms(_tx):
+        return now
 
     for repository in (memory._MemoryRepository, _collaboration_repository._SQLRepository):
-        monkeypatch.setattr(repository, "now_ms", deadline)
+        monkeypatch.setattr(repository, "now_ms", now_ms)
+
+
+def reach_deadline(monkeypatch, destination):
+    set_clock(monkeypatch, destination.attempt.deadline_at_ms)
 
 
 # A publishes a long answer and B a short one. C's export call has passed its last check

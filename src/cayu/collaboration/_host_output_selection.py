@@ -41,17 +41,34 @@ def select_producer_output(snapshot: ProducerOutputInspection) -> HostOutputSele
             return choose("retain_completion")
         return HostOutputSelection(None, "completion")
     if snapshot.request_state == "open":
+        # Past its deadline an election is refused for good. Another destination may still
+        # get the answer; otherwise only the request's own expiry is left.
+        failure = (
+            HostOutputSelection(None, "closure")
+            if snapshot.election_ended
+            else choose("publish_failure")
+        )
         if snapshot.completion_disposition != "answer":
-            return choose("publish_failure")
+            return failure
         for destination in snapshot.destinations:
             if destination.delivery == "excluded":
                 continue
             if destination.export == "rejected":
-                return choose("publish_failure")
-            return choose(
-                "publish_answer" if destination.export == "published" else "export",
-                destination.destination,
-            )
+                return failure
+            if destination.export == "published":
+                if destination.election_ended:
+                    continue
+                return choose("publish_answer", destination.destination)
+            # A published answer that nobody can get any more still counts as a pending
+            # export of the session, so it could take the room that this export needs.
+            for other in snapshot.destinations:
+                if other.export != "published" or other.export_cleanup is not None:
+                    continue
+                if other.delivery == "excluded":
+                    return choose("retire", other.destination)
+                if other.election_ended:
+                    return choose("exclude", other.destination)
+            return choose("export", destination.destination)
         return HostOutputSelection(None, "destination")
     if snapshot.request_state == "failed":
         if snapshot.completion_disposition != "answer":

@@ -1,11 +1,16 @@
 """A turn whose write or acknowledgement was lost frees its slot on the final record.
 
-Each case fails one write of an export or delivery turn, together with the reads that
-could settle it. The owner then recovers before or after the destination's deadline.
+Each case fails one write of a turn, together with the reads that could settle it. The
+owner then recovers before or after the destination's deadline.
 """
+
+import contextlib
 
 import pytest
 from tests.core.test_collaboration_host_refused_export import (
+    admit_delivery,
+    allow_release,
+    answer,
     close_host,
     inspected,
     native_record,
@@ -26,11 +31,16 @@ from tests.core.test_producer_output_broadcast import (
 from cayu.collaboration import (
     HostProducerMaintenance,
     HostProducerMaintenanceRule,
+    _host_producer_maintenance,
     _host_producer_reconciliation,
+    _producer_cleanup,
     _producer_delivery,
+    _producer_delivery_recovery,
+    _producer_destination_exclusion,
     _producer_export,
+    _producer_outcome,
 )
-from cayu.collaboration._session_export_store import ROOT_KEY, digest
+from cayu.collaboration._session_export_store import ROOT_KEY
 from cayu.collaboration.exports import SessionExportSettlementRequest
 from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.collaboration.requests import RequestControl
@@ -60,9 +70,20 @@ class Outage:
         self.monkeypatch.setattr(owner, name, failing)
 
 
-def break_turn(app, outage, point):
+def break_turn(app, outage, action, point):
     sessions, exports = app.session_store, app._session_export_coordinator
-    if point in ("append", "append acknowledgement", "acceptance"):
+    if action in OTHERS:
+        owner, name = (
+            OTHER_WRITES.get(point) or OTHER_WRITES[point.removesuffix(" acknowledgement")]
+        )
+        owner = {
+            "exports": exports,
+            "receiver": app._request_coordinator._registration.receiving_owner,
+            "sessions": sessions,
+        }.get(owner, owner)
+        outage.fail(owner, name, commit=point.endswith("acknowledgement"))
+        outage.fail(_host_producer_reconciliation, "inspect_producer_output")
+    elif point in ("append", "append acknowledgement", "acceptance"):
         attempted = []
         append = sessions.append_peer_content
 
@@ -129,7 +150,7 @@ def break_turn(app, outage, point):
             "_read_producer_validation_failure",
             when=lambda *_: exported,
         )
-    if point in EXPORTS:
+    if action == "export":
         # The source can't exclude the destination either until it recovers.
         outage.fail(_host_producer_reconciliation, "reconcile_producer_delivery")
 
@@ -153,12 +174,112 @@ DELIVERIES = {
     "acceptance acknowledgement": ("appended", "appended"),
     "exclusion acknowledgement": (None, "excluded"),
 }
+# An election has no owner but the source. Without a record, only the deadline frees it.
+# A cleanup needs no deadline: its owner finishes the same operation once it is back.
+OTHERS = {
+    "publish_answer": {
+        "election": (None, None),
+        "election acknowledgement": ("answered", "answered"),
+    },
+    "publish_failure": {
+        "election": (None, None),
+        "election acknowledgement": ("failed", "failed"),
+    },
+    "exclude": {
+        point: ("excluded", "excluded")
+        for point in (
+            "source exclusion",
+            "source exclusion acknowledgement",
+            "native exclusion",
+            "native exclusion acknowledgement",
+            "exclusion receipt",
+            "exclusion receipt acknowledgement",
+        )
+    },
+    "retire": {
+        point: ("retired", "retired") for point in ("retirement", "retirement acknowledgement")
+    },
+    "release_export": {
+        point: ("released", "released") for point in ("release", "release acknowledgement")
+    },
+    "settle": {
+        point: ("settled", "settled")
+        for point in (
+            "cleanup acceptance",
+            "cleanup acceptance acknowledgement",
+            "native cleanup",
+            "native cleanup acknowledgement",
+            "cleanup record",
+            "cleanup record acknowledgement",
+        )
+    },
+}
+OTHER_WRITES = {
+    "election": (_producer_outcome, "outcome_in_transaction"),
+    "source exclusion": (_producer_destination_exclusion, "exclude_unprepared_destination"),
+    "native exclusion": ("sessions", "exclude_peer_content"),
+    "exclusion receipt": (_producer_delivery_recovery, "reconcile_delivery"),
+    "retirement": ("receiver", "_retire_producer_export"),
+    "release": ("exports", "settle"),
+    "cleanup acceptance": (_producer_cleanup, "prepare_producer_cleanup"),
+    "native cleanup": ("receiver", "_complete_producer_cleanup"),
+    "cleanup record": (_producer_cleanup, "finalize_cleanup"),
+    # These write in a transaction, so the turn's whole call loses its answer.
+    "election acknowledgement": (_host_producer_maintenance, "publish_producer_outcome"),
+    "source exclusion acknowledgement": (
+        _host_producer_maintenance,
+        "reconcile_producer_delivery",
+    ),
+    "cleanup record acknowledgement": (
+        _host_producer_maintenance,
+        "settle_public_producer_output",
+    ),
+}
+
+
+async def prepare_turn(app, resolver, monkeypatch, action, point, command, access):
+    """Bring the producer to where a host selects this action."""
+    destination = command.destinations[0]
+    if action == "export" or point.startswith("source exclusion"):
+        return
+    if action == "publish_failure":
+        projector = type(app._session_export_coordinator.registration.projectors[0])
+        monkeypatch.setattr(projector, "validate", lambda *_: False)
+        with contextlib.suppress(Exception):
+            await app.export_producer_output(command, destination.operation, context=access)
+        return
+    await app.export_producer_output(command, destination.operation, context=access)
+    if action == "publish_answer":
+        return
+    if action == "retire":
+        await exclude_destination(app, command, destination)
+        return
+    await answer(app, command, destination, access)
+    if action == "deliver":
+        return
+    if action == "exclude":
+
+        async def refused(*args, **kwargs):
+            raise ConnectionError("append lost")
+
+        with monkeypatch.context() as patch, contextlib.suppress(Exception):
+            patch.setattr(app.session_store, "append_peer_content", refused)
+            await app.deliver_producer_output(command, destination.operation, context=access)
+        return
+    await app.deliver_producer_output(command, destination.operation, context=access)
+    allow_release(resolver)
+    if action == "settle":
+        await release(app, command, destination, access)
 
 
 @pytest.mark.parametrize("recovers", ["before the deadline", "after the deadline"])
 @pytest.mark.parametrize(
     ("action", "point"),
-    [*(("export", point) for point in EXPORTS), *(("deliver", point) for point in DELIVERIES)],
+    [
+        (action, point)
+        for action, points in {"export": EXPORTS, "deliver": DELIVERIES, **OTHERS}.items()
+        for point in points
+    ],
 )
 async def test_lost_write_frees_the_only_slot_on_its_final_record(
     native_stores, monkeypatch, action, point, recovers
@@ -167,16 +288,18 @@ async def test_lost_write_frees_the_only_slot_on_its_final_record(
     app, command, other_command = values[0], values[6], other[6]
     destination = command.destinations[0]
     recovery, other_recovery = [await recovery_for(app, item) for item in (command, other_command)]
-    if action == "deliver":
-        await app.export_producer_output(command, destination.operation, context=access)
-        await answer(app, command, destination, access)
+    await prepare_turn(app, values[1], monkeypatch, action, point, command, access)
     outage = Outage(monkeypatch)
-    break_turn(app, outage, point)
+    break_turn(app, outage, action, point)
 
     def rule(selected, chosen, name, disclosure=None):
         return HostProducerMaintenanceRule(
             HostProducerMaintenance(
-                recovery=selected, action=name, destination=chosen.destinations[0].operation
+                recovery=selected,
+                action=name,
+                destination=None
+                if name in ("publish_failure", "settle")
+                else chosen.destinations[0].operation,
             ),
             CONTEXT,
             disclosure,
@@ -186,7 +309,12 @@ async def test_lost_write_frees_the_only_slot_on_its_final_record(
         app,
         command.admission.prepared.recipient,
         rules=(
-            rule(recovery, command, action, access),
+            rule(
+                recovery,
+                command,
+                action,
+                access if action in _host_producer_maintenance._DISCLOSURE_ACTIONS else None,
+            ),
             rule(other_recovery, other_command, "exclude"),
         ),
     )
@@ -195,8 +323,14 @@ async def test_lost_write_frees_the_only_slot_on_its_final_record(
         snapshot = await inspected(app, recovery)
         assert snapshot is not None
         item = snapshot.destinations[0]
-        if action == "deliver":
+        if action in ("deliver", "exclude"):
             return None if item.delivery == "pending" else item.delivery
+        if action in ("publish_answer", "publish_failure"):
+            return None if snapshot.request_state == "open" else snapshot.request_state
+        if action in ("retire", "release_export"):
+            return item.export_cleanup
+        if action == "settle":
+            return None if snapshot.cleanup_ack is None else "settled"
         return item.export_cleanup or (None if item.export == "prepared" else item.export)
 
     async def other_served():
@@ -207,10 +341,11 @@ async def test_lost_write_frees_the_only_slot_on_its_final_record(
         return outage.reached and host.inspect().failed
 
     async def still_held():
-        for _ in range(4):
+        for _ in range(2):
             await service_until(host, passed_once())
             assert host.inspect().pending and not await other_served()
-        assert await final() is None
+        # A lost acknowledgement leaves the record; the turn can't see it yet.
+        assert action in OTHERS or await final() is None
 
     def passed_once():
         seen = []
@@ -221,7 +356,7 @@ async def test_lost_write_frees_the_only_slot_on_its_final_record(
 
         return once
 
-    early, late = (EXPORTS if action == "export" else DELIVERIES)[point]
+    early, late = {"export": EXPORTS, "deliver": DELIVERIES, **OTHERS}[action][point]
     expected = early or late
     if point == "acceptance acknowledgement":
         # The source already holds the final record, so nothing has to recover.
@@ -251,37 +386,10 @@ async def test_lost_write_frees_the_only_slot_on_its_final_record(
         native = await native_record(app, intent)
         assert native.get("mode") == "producer_export_exclusion" or native["state"] == expected
     expired = recovers == "after the deadline" or early is None
-    await settle_all(values, access, destination, expired=expired)
+    if action != "settle":
+        await settle_all(values, access, destination, expired=expired)
     await settle_all(other, None, other_command.destinations[0], expired=False)
     await assert_nothing_left(app, command, destination)
-
-
-async def answer(app, command, destination, access):
-    """Elect the exported answer, and admit its delivery."""
-    exported = await retained_export(app, command, destination)
-    await app.publish_producer_outcome(command, destination=destination.operation, context=access)
-    source = await app.lookup_session_export(exported.request, context=access)
-    policy = app._session_export_coordinator.registration.policy
-    policy.register_export(
-        source.receipt,
-        payload_sha256=digest({"text": "retained answer", "artifact_commitments": []}),
-        consumer_id=destination.recipient.participant_id,
-    )
-    policy.allowed_receipts.add(command.operation.caller_key)
-
-
-def allow_release(resolver):
-    resolution = resolver.recipient.resolution
-    actions = tuple(dict.fromkeys((*resolution.principal.actions, "release")))
-    entries = tuple(
-        entry.model_copy(update={"actions": actions}) for entry in resolution.chain.entries
-    )
-    resolver.recipient.resolution = resolution.model_copy(
-        update={
-            "principal": resolution.principal.model_copy(update={"actions": actions}),
-            "chain": resolution.chain.model_copy(update={"entries": entries}),
-        }
-    )
 
 
 async def release(app, command, destination, access):
@@ -306,8 +414,10 @@ async def settle_all(values, access, destination, *, expired):
     state = await inspected(app, recovery)
     item = state.destinations[0]
     if state.request_state == "open":
-        if not expired and item.export == "published":
-            await answer(app, command, destination, access)
+        if not expired and item.export == "published" and item.delivery is None:
+            await app.publish_producer_outcome(
+                command, destination=destination.operation, context=access
+            )
         elif not expired and item.export == "rejected":
             await app.publish_producer_outcome(command, context=access)
         else:
@@ -324,14 +434,16 @@ async def settle_all(values, access, destination, *, expired):
                 context=resolver.sender.context,
             )
     state = await inspected(app, recovery)
-    if state.request_state == "answered" and state.destinations[0].delivery is None:
+    if state.request_state == "answered" and item.delivery is None and not expired:
+        await admit_delivery(app, command, destination, access)
         await app.deliver_producer_output(command, destination.operation, context=access)
         state = await inspected(app, recovery)
-    if state.destinations[0].delivery == "appended":
+    item = state.destinations[0]
+    if item.delivery == "appended" and item.export_cleanup is None:
         allow_release(resolver)
         await release(app, command, destination, access)
-    else:
-        if state.destinations[0].delivery is None:
+    elif item.export_cleanup is None:
+        if item.delivery is None:
             await exclude_destination(app, command, destination)
         await app.retire_producer_export(command, destination.operation, context=CONTEXT)
     await app.settle_producer_output(command, context=CONTEXT)

@@ -33,7 +33,10 @@ from cayu.collaboration._producer_public_control import (
 from cayu.collaboration._producer_readback import lookup_producer_registration
 from cayu.collaboration._producer_recovery import ProducerOutputRecovery
 from cayu.collaboration.access import CollaborationAccessContext
-from cayu.collaboration.exports import SessionExportAccessContext
+from cayu.collaboration.exports import (
+    SessionExportAccessContext,
+    SessionExportCapacityExceeded,
+)
 from cayu.collaboration.participants import CollaborationUnavailable
 
 Action = Literal[
@@ -96,6 +99,7 @@ async def service_producer_maintenance(
     observation_deadline: float,
     stop: asyncio.Event,
     dispatch_window=None,
+    dispatched: asyncio.Event | None = None,
 ) -> HostMaintenanceResult | HostReconciledResult:
     """Invoke one existing owner with original identity and current authority.
 
@@ -103,7 +107,10 @@ async def service_producer_maintenance(
     deadline limits *starting* this turn; it cannot authorize effects past the
     native owner's semantic deadline or prove dispatched work has stopped.
     Cleanup-only intents never manufacture a disclosure context from read access.
+    ``dispatched`` is set just before the first call that can write. Without it, nothing
+    of this turn can be under way, and nothing may be started for it later.
     """
+    dispatched = asyncio.Event() if dispatched is None else dispatched
     redactor = app._secret_redactor
     intent = prepare_contract(HostProducerMaintenance, intent, redactor=redactor)
     context = prepare_contract(CollaborationAccessContext, context, redactor=redactor)
@@ -151,6 +158,8 @@ async def service_producer_maintenance(
     # Lookup may block or overlap shutdown. Readback is not a renewed dispatch grant.
     if not await can_dispatch():
         return HostMaintenanceResult(False)
+    if intent.action != "release_export":
+        dispatched.set()
 
     async def dispatch():
         match intent.action:
@@ -214,6 +223,7 @@ async def service_producer_maintenance(
                     intent.destination,
                     context=disclosure_context,
                     can_dispatch=can_dispatch,
+                    dispatched=dispatched,
                 )
                 if receipt is None:
                     return HostMaintenanceResult(False)
@@ -224,22 +234,35 @@ async def service_producer_maintenance(
     try:
         return await dispatch()
     except Exception as primary:
+        if not dispatched.is_set():
+            return HostReconciledResult(HostMaintenanceResult(False), primary)
         from cayu.collaboration._host_producer_reconciliation import reconcile_maintenance
 
+        # The export owner's own answer: it had no room, so this call published nothing.
+        # What makes room can need this slot, so don't keep it. The export intent stays at
+        # the source, and a later turn asks again.
+        no_room = intent.action == "export" and isinstance(primary, SessionExportCapacityExceeded)
         try:
             retained = await reconcile_maintenance(
                 app, intent, context=context, disclosure_context=disclosure_context
             )
         except Exception as recovery:
-            raise ExceptionGroup(
+            failure = ExceptionGroup(
                 "Producer maintenance and exact readback failed", [primary, recovery]
-            ) from None
+            )
+            if no_room:
+                return HostReconciledResult(HostMaintenanceResult(False), failure)
+            raise failure from None
         if retained is None:
+            if no_room:
+                return HostReconciledResult(HostMaintenanceResult(False), primary)
             raise
         return HostReconciledResult(HostMaintenanceResult(True, retained), primary)
 
 
-async def _release_export(app, command, destination_operation, *, context, can_dispatch):
+async def _release_export(
+    app, command, destination_operation, *, context, can_dispatch, dispatched
+):
     """Reuse native acceptance/settlement, including an earlier owner's exact key."""
     from hashlib import sha256
 
@@ -285,6 +308,7 @@ async def _release_export(app, command, destination_operation, *, context, can_d
             }
         ),
     )
+    dispatched.set()
     return await app._session_export_coordinator.settle(
         settlement, context=context, wait_for_settlement=True
     )
