@@ -9,7 +9,6 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
-from urllib.parse import quote
 
 from cayu._task_wait import await_shielded_task_outcome, redeliver_task_cancellation
 from cayu.app_database._names import checked_name
@@ -25,6 +24,7 @@ from cayu.storage.targets import (
     parse_database_url,
     prefer_direct_server,
     require_sqlite_store_allowed,
+    sqlite_url,
 )
 
 if TYPE_CHECKING:
@@ -239,4 +239,4 @@ def app_database_url(project_root: Path | None = None, *, direct: bool = False) 
     if target.sqlite_path is None:
         return cast("str", target.postgres_dsn)
     path = _require_file(target.sqlite_path)
-    return f"sqlite://{quote(str(path.with_name(f'{path.stem}-app{path.suffix}')))}"
+    return sqlite_url(path.with_name(f"{path.stem}-app{path.suffix}"))

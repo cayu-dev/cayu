@@ -25,9 +25,9 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from pathlib import Path
-from typing import cast
-from urllib.parse import unquote, urlsplit
+from pathlib import Path, PurePath, PureWindowsPath
+from typing import TypeVar, cast
+from urllib.parse import quote, unquote, urlsplit
 
 DATABASE_URL_ENV = "CAYU_DATABASE_URL"
 DATABASE_DIRECT_URL_ENV = "CAYU_DATABASE_DIRECT_URL"
@@ -37,6 +37,8 @@ REQUIRE_POSTGRES_ENV = "CAYU_REQUIRE_POSTGRES"
 DEFAULT_DATABASE_POOL_MAX = 5
 DEFAULT_DATABASE_MIGRATION_LOCK_TIMEOUT_SECONDS = 30
 CANONICAL_SQLITE_PATH = Path("data/cayu.db")
+
+_PathT = TypeVar("_PathT", bound=PurePath)
 
 
 class SessionStoreBackend(StrEnum):
@@ -147,6 +149,31 @@ def require_sqlite_store_allowed(store_name: str) -> None:
     )
 
 
+def sqlite_url(path: PurePath) -> str:
+    """The ``sqlite:`` URL of an absolute ``path``, which :func:`parse_database_url` reads back.
+
+    ``/srv/cayu.db`` is ``sqlite:///srv/cayu.db``, ``C:\\app\\cayu.db`` is
+    ``sqlite:///C:/app/cayu.db`` and ``\\\\host\\share\\cayu.db`` is
+    ``sqlite:////host/share/cayu.db``. Every other character that means something in a URL is
+    escaped.
+    """
+
+    if not path.is_absolute():
+        raise ValueError(f"A SQLite URL needs an absolute path, not {str(path)!r}.")
+    text = path.as_posix()
+    slash = "" if text.startswith("/") else "/"  # A Windows path starts with its drive.
+    return f"sqlite://{slash}{quote(text, safe='/:', errors='surrogateescape')}"
+
+
+def _sqlite_url_path(path: str, kind: type[_PathT]) -> _PathT:
+    """The file that the path part of a ``sqlite:`` URL names, as a path of ``kind``."""
+
+    text = unquote(path, errors="surrogateescape")
+    if issubclass(kind, PureWindowsPath) and PureWindowsPath(text[1:]).drive[1:] == ":":
+        text = text[1:]
+    return kind(text)
+
+
 def parse_database_url(value: str, *, source: str) -> SessionStoreTarget:
     """Parse a PostgreSQL or absolute SQLite URL without echoing credentials."""
 
@@ -167,7 +194,7 @@ def parse_database_url(value: str, *, source: str) -> SessionStoreTarget:
     if scheme == "sqlite":
         if parts.netloc not in {"", "localhost"} or not parts.path or parts.query or parts.fragment:
             raise SessionStoreTargetError(f"{source} contains a malformed SQLite URL.")
-        path = Path(unquote(parts.path))
+        path = _sqlite_url_path(parts.path, type(Path()))
         if not path.is_absolute():
             raise SessionStoreTargetError(f"{source} must contain an absolute SQLite URL.")
         return SessionStoreTarget(
@@ -330,4 +357,5 @@ __all__ = [
     "prefer_direct_server",
     "require_sqlite_store_allowed",
     "session_store_target_from_config",
+    "sqlite_url",
 ]

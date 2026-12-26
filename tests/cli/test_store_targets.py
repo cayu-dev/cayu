@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -9,6 +10,7 @@ from cayu.cli.store_targets import (
     SessionStoreTargetError,
     resolve_session_store_target,
 )
+from cayu.storage.targets import _sqlite_url_path, parse_database_url, sqlite_url
 
 
 def _write_project(root: Path, config: str) -> Path:
@@ -405,3 +407,53 @@ def test_malformed_pyproject_is_reported_as_store_target_error(tmp_path: Path) -
 
     with pytest.raises(SessionStoreTargetError, match="Could not read"):
         resolve_session_store_target(environ={}, start=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("path", "url"),
+    [
+        (PurePosixPath("/srv/cayu.db"), "sqlite:///srv/cayu.db"),
+        (PurePosixPath("/a b/100%/x#y/q?z.db"), "sqlite:///a%20b/100%25/x%23y/q%3Fz.db"),
+        (PurePosixPath("/a%20b/c.db"), "sqlite:///a%2520b/c.db"),
+        (PurePosixPath("/B\u00fcro/c.db"), "sqlite:///B%C3%BCro/c.db"),
+        (PurePosixPath("/not-utf8-\udcff/c.db"), "sqlite:///not-utf8-%FF/c.db"),
+        (PurePosixPath("/back\\slash/c.db"), "sqlite:///back%5Cslash/c.db"),
+        (PurePosixPath("/C:/not/a/drive.db"), "sqlite:///C:/not/a/drive.db"),
+        (PurePosixPath("//two/slashes.db"), "sqlite:////two/slashes.db"),
+        (PureWindowsPath(r"C:\app\cayu.db"), "sqlite:///C:/app/cayu.db"),
+        (PureWindowsPath(r"c:\a b\100%\x#y.db"), "sqlite:///c:/a%20b/100%25/x%23y.db"),
+        (PureWindowsPath("D:\\B\u00fcro\\c.db"), "sqlite:///D:/B%C3%BCro/c.db"),
+        (PureWindowsPath(r"\\host\share\cayu.db"), "sqlite:////host/share/cayu.db"),
+        (PureWindowsPath(r"\\?\C:\long\cayu.db"), "sqlite:////%3F/C:/long/cayu.db"),
+    ],
+)
+def test_a_sqlite_url_names_the_path_it_was_made_from(path: PurePath, url: str) -> None:
+    assert sqlite_url(path) == url
+    parts = urlsplit(url)
+    assert (parts.netloc, parts.query, parts.fragment) == ("", "", "")
+    read = _sqlite_url_path(parts.path, type(path))
+    assert (read, str(read)) == (path, str(path))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        PurePosixPath("data/cayu.db"),
+        PureWindowsPath(r"data\cayu.db"),
+        PureWindowsPath(r"\no\drive.db"),
+        PureWindowsPath("C:no-root.db"),
+    ],
+)
+def test_a_path_that_depends_on_the_working_directory_has_no_url(path: PurePath) -> None:
+    with pytest.raises(ValueError, match="absolute path"):
+        sqlite_url(path)
+
+
+@pytest.mark.parametrize("path", ["/C:no-root.db", "/srv/no/drive.db"])
+def test_a_url_without_a_whole_windows_path_is_not_absolute_there(path: str) -> None:
+    assert not _sqlite_url_path(path, PureWindowsPath).is_absolute()
+
+
+def test_a_local_file_survives_its_url(tmp_path: Path) -> None:
+    path = tmp_path.resolve() / "a b" / "100%#?" / "state.db"
+    assert parse_database_url(sqlite_url(path), source="test").sqlite_path == path

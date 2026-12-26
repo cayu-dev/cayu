@@ -53,6 +53,9 @@ untyped value.
 configuration. It accepts a Postgres URL or an absolute SQLite URL such as
 `sqlite:///srv/cayu/cayu.db`.
 
+A Windows file is `sqlite:///C:/app/cayu.db`, and one on a share is
+`sqlite:////host/share/cayu.db`. Escape spaces, `%`, `#` and `?` as in any URL (`%20`).
+
 ## Application stores
 
 Application factories select their stores from the same variable with
