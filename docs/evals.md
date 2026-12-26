@@ -485,6 +485,8 @@ trials, and a workflow trial can start several sessions. The options set no tota
   workflow's own steps, or in the run defaults of the application each trial builds,
   which is the place for `agent_run_eval_target`. A budget kept in an application's own
   stores counts only the trials that share those stores.
+  `agent_run_eval_target` also takes limits per trial, on the request its `build_request`
+  returns.
 
 `--max-concurrency` and `--stagger-seconds` count trials, not cases, and the run's cost
 adds up every trial. A scripted provider with a fixed list of responses runs out on
@@ -2909,6 +2911,75 @@ eval_plan = EvalPlan(workflow_target=target, suite=suite)
 
 The agent's final text is the output the assertions read. A run that fails or stops for a
 person fails the trial's workflow. Projects from `cayu new` use it for their own eval.
+
+For an agent that answers with structured output, or whose run needs something prepared
+for each trial, pass `structured_output` and `build_request`:
+
+```python
+from cayu import Message, RunRequest
+from cayu.context import StructuredOutputSpec
+from cayu.evals import EvalPlan, agent_run_eval_target
+
+
+def build_request(invocation):
+    facts = load_facts(invocation.case_id)
+    return RunRequest(
+        agent_name="assistant",
+        messages=[Message.text("user", explain_prompt(facts))],
+        max_steps=6,
+        labels={"case": invocation.case_id},
+    )
+
+
+target = agent_run_eval_target(
+    build_trial_app,
+    key="agent-output",
+    agent_name="assistant",
+    structured_output=StructuredOutputSpec(name="verdict", json_schema=VERDICT_SCHEMA),
+    build_request=build_request,
+    implementation_revision=revision,
+)
+```
+
+Each option works without the other. Assertions read the validated answer from
+`context.structured_output`; it must be a JSON object. `context.final_output` stays the
+agent's final text, which can be empty for a structured answer.
+
+`build_request` gets the trial's `WorkflowEvalInvocation` (case ID, case messages, trial
+number), never the case's assertions, and may be async. It is called once per trial, and
+again if another worker takes the trial over, so return the same request for the same
+invocation. The request is copied, so trials can't share one. What it leaves unset keeps
+the trial application's run defaults. A case request's own `limits` and `max_steps` don't
+reach the trial; the ones on the request `build_request` returns do.
+
+The request's messages replace the case's. It may set `execution_deadline`, `target`,
+`failover`, `environment_name`, `labels`, `metadata`, `max_steps`, `limits`,
+`budget_limits`, `retry_policy` and `thinking`. It may also set `structured_output`, when
+the target has none or the same one. Another agent's name, a different
+`structured_output`, or any other field, such as `session_id`, `task_id` or
+`tool_capability_ceiling`, refuses the trial with an error that names it. To limit an
+agent's tools, register it that way in the function that builds the application. An
+exception in `build_request` fails that trial with the exception's type, and the other
+trials go on.
+
+`implementation_revision` is a revision from `source_files_revision` and part of the
+target's identity. `build_request` requires it, because the application's manifest can't
+show that the function changed.
+
+With either option, a run that ends without a valid answer is an `error` whose assertions
+are not evaluated, so none can pass. The trial's `error` and
+`failure_evidence.exception_types` name the reason:
+
+| How the run ended | Name |
+| --- | --- |
+| Its answer still didn't match the schema, or was cut off by the output limit | `StructuredAnswerInvalid` |
+| It completed with no answer, or with `null` | `StructuredAnswerMissing` |
+| Its answer is valid but not a JSON object | `StructuredAnswerNotAnObject` |
+| A run or budget limit stopped it | `AgentRunLimitReached` |
+| It waits for a person's approval or input | `AgentRunWaitingForPerson` |
+| Anything else, such as a provider, tool or environment failure | `StepError` |
+
+A valid answer that a check finds wrong is a `failed` trial, not an `error`.
 
 The factory is invoked exactly once per concrete case trial. Its input contains
 only bounded case messages, public run/suite/case/trial identities, the

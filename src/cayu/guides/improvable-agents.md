@@ -86,6 +86,11 @@ the trial is refused because its application doesn't match the target's. An agen
 answer waits for a person's approval needs a workflow of its own that settles it: see
 `WorkflowEvalTarget` in the evals documentation.
 
+For an agent that answers with structured output, pass its `structured_output` spec: the
+checks then read the answer's fields. To prepare each trial's request, with other
+messages, limits or labels than the case's, pass `build_request` and an
+`implementation_revision`.
+
 ## Write a host scorer
 
 Cayu Cloud's evaluator imports the scorer's `entry_point` in a process of its

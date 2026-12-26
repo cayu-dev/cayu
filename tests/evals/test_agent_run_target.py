@@ -135,3 +135,10 @@ def test_targets_for_two_agents_of_one_application_differ() -> None:
 def test_a_target_needs_an_agent_name() -> None:
     with pytest.raises(ValueError):
         agent_run_eval_target(_factory([], []), key="echo", agent_name="")
+
+
+def test_the_short_forms_identity_names_only_its_agent() -> None:
+    target = agent_run_eval_target(_factory([], []), key="echo", agent_name="assistant")
+
+    # The other options add to this, so saved results of the short form stay comparable.
+    assert target.application_context == {"agent_name": "assistant"}

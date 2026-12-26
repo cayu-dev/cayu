@@ -2649,6 +2649,9 @@ async def _run_workflow_case_once_with_public_projection(
                 built = target.workflow_factory(invocation)
                 if inspect.isawaitable(built):
                     built = await built
+            except WorkflowEvalFailure as exc:
+                # The target's own public-safe words for why the trial could not start.
+                raise WorkflowEvalFailure(WorkflowEvalFailureCode.TARGET_FAILED, str(exc)) from None
             except Exception as exc:
                 raise WorkflowEvalFailure(
                     WorkflowEvalFailureCode.TARGET_FAILED,
