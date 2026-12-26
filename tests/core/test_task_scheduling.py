@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 from tests.core.task_invocation_fixtures import task_backed_session_invocation
 from tests.core.task_terminalization_conformance import ordinary_cancellation_reconciliation_request
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu import CayuApp
 from cayu.storage.migrations import SchemaMode
@@ -585,7 +586,7 @@ def test_scheduled_attached_failure_recovery_preserves_terminal_history(
                 )
             )
             claimed = await store.claim_task(
-                "lost-worker", TaskQuery(type=identity), lease_seconds=1
+                "lost-worker", TaskQuery(type=identity), lease_seconds=LOST_WORKER_LEASE_SECONDS
             )
             assert claimed is not None and claimed.lease_expires_at is not None
             attached = await store.attach_task(
@@ -598,15 +599,17 @@ def test_scheduled_attached_failure_recovery_preserves_terminal_history(
                 ),
             )
             assert attached.session_id is not None and attached.session_instance_id is not None
+            await expire_lost_worker_lease(store, identity)
+            attached = await store.load_task(identity)
+            assert attached is not None
             request = TaskTerminalizationRequest(
                 task_id=identity,
                 worker_id="lost-worker",
-                lease_expires_at=claimed.lease_expires_at,
+                lease_expires_at=attached.lease_expires_at,
                 idempotency_key="recovery-failure",
                 kind=TaskTerminalKind.FAILED,
                 error={"code": "session_recovery"},
             )
-            await asyncio.sleep(1.05)
             if journal_failure:
                 assert isinstance(store, SQLiteTaskStore)
                 record_transition = store._record_schedule_transition_unlocked

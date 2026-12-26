@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from tests.core.task_invocation_fixtures import task_backed_session_invocation
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu._resource_access_errors import ResourceAccessDenied
 from cayu.applications import CayuApp
@@ -273,8 +274,8 @@ async def _started(store: TaskStore, *, lease_seconds: int = 300) -> Task:
 async def _fenced(store: TaskStore) -> Task:
     """A started task whose worker was lost, after the store noticed."""
 
-    started = await _started(store, lease_seconds=1)
-    await asyncio.sleep(1.2)
+    started = await _started(store, lease_seconds=LOST_WORKER_LEASE_SECONDS)
+    await expire_lost_worker_lease(store, started.id)
     await store.reclaim_expired(query=TaskQuery(type="check"))
     fenced = await store.load_task(started.id)
     assert fenced is not None and fenced.status in {TaskStatus.CLAIMED, TaskStatus.RUNNING}
@@ -306,10 +307,12 @@ async def _settled_after_loss(store: TaskStore) -> None:
 
 
 async def _lapsed(store: TaskStore, *, started: bool = False, cancel: bool = False) -> None:
-    claimed = await (_started if started else _claim)(store, lease_seconds=1)
+    claimed = await (_started if started else _claim)(
+        store, lease_seconds=LOST_WORKER_LEASE_SECONDS
+    )
     if cancel:
         await store.cancel_task(claimed.id)
-    await asyncio.sleep(1.2)
+    await expire_lost_worker_lease(store, claimed.id)
 
 
 async def _reclaimed(store: TaskStore) -> None:

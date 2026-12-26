@@ -27,6 +27,7 @@ from cayu.tools import NamedCheck, ProcessCommandPolicy, RunCheckTool
 from cayu.evals import ScriptedModelProvider
 from cayu.storage import SQLiteSessionStore, SQLiteTaskStore
 from cayu.tasks import TaskCreate, TaskQuery, run_task_worker
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 from cayu.approvals import ResolutionActor, ResolutionActorSource
 from cayu.budgets import PriceBook, ModelPrice
 from cayu.artifacts import LocalArtifactStore
@@ -176,14 +177,11 @@ async def main():
                     await runner.run(request, run)
                 (root / "ready").write_text(str(os.getpid()))
                 await asyncio.Event().wait()
-            await run_task_worker(app, tasks, handler, worker_id="original-process", query=TaskQuery(type="example"), lease_seconds=1, max_tasks=1)
+            await run_task_worker(app, tasks, handler, worker_id="original-process", query=TaskQuery(type="example"), lease_seconds=LOST_WORKER_LEASE_SECONDS, max_tasks=1)
         else:
-            for _ in range(100):
-                task = await tasks.load_task(request.task.task_id)
-                from datetime import datetime, UTC
-                if task.lease_expires_at is None or task.lease_expires_at <= datetime.now(UTC):
-                    break
-                await asyncio.sleep(.05)
+            task = await tasks.load_task(request.task.task_id)
+            if task.lease_expires_at is not None and task.lease_expires_at > await tasks.lease_clock():
+                await expire_lost_worker_lease(tasks, task.id)
             await tasks.reclaim_expired(query=TaskQuery(type="example"))
             if generated and business.read(expected) is None:
                 require_source_fenced(expected)

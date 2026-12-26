@@ -64,13 +64,14 @@ async def main():
                 work = asyncio.create_task(owner.run(max_tasks=1))
                 await asyncio.wait_for(entered.wait(), 15)
             if phase == "draining":
+                from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS
                 entered = asyncio.Event()
                 async def loser(_app, task, worker):
                     entered.set()
                     await asyncio.Future()
                 work = asyncio.create_task(run_task_worker(
                     app, store, loser, worker_id="lost", query=TaskQuery(type="b"),
-                    lease_seconds=1, max_tasks=1,
+                    lease_seconds=LOST_WORKER_LEASE_SECONDS, max_tasks=1,
                 ))
                 await asyncio.wait_for(entered.wait(), 5)
             await store.complete_task("a", {})
@@ -86,8 +87,13 @@ async def main():
             assert before.decision.successful_task_ids == ("a",)
             if phase in {"draining", "verified_callback"}:
                 # Expiry after process death cannot stand in for effect proof.
-                await asyncio.sleep(5.05 if phase == "verified_callback" else 1.05)
+                if phase == "draining":
+                    from tests.lost_worker_lease import expire_lost_worker_lease
+                    lost = await store.load_task("b")
+                    if lost.lease_expires_at > await store.lease_clock():
+                        await expire_lost_worker_lease(store, "b")
                 if phase == "verified_callback":
+                    await asyncio.sleep(5.05)
                     from cayu.tasks.admission import WorkAttemptAdmissionConflict, WorkAttemptRecoveryRequest
                     admission = await store.load_latest_work_attempt_admission("b")
                     task_before = await store.load_task("b")

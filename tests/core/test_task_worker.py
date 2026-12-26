@@ -20,6 +20,7 @@ from tests.core.task_invocation_fixtures import (
     stored_session_invocation,
     task_backed_session_invocation,
 )
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 from tests.provider_traceback_assertions import is_cayu_source_filename
 
 import cayu.tasks.worker as task_worker_module
@@ -3953,7 +3954,9 @@ def test_interrupted_handoff_recovery_yields_to_fresh_work_between_pages(
         )
         if not interrupted:
             await app.session_store.update_status(session_id, SessionStatus.RUNNING)
-        claimed = await task_store.claim_task("expired-worker", lease_seconds=1)
+        claimed = await task_store.claim_task(
+            "expired-worker", lease_seconds=LOST_WORKER_LEASE_SECONDS
+        )
         assert claimed is not None
         assert claimed.id == task_id
         await task_store.attach_task(
@@ -3996,7 +3999,8 @@ def test_interrupted_handoff_recovery_yields_to_fresh_work_between_pages(
             interrupted=True,
         )
         await task_store.create_task(TaskCreate(task_id="trigger-a", type="trigger"))
-        await asyncio.sleep(1.05)
+        for task_id in ("stale-ineligible-a", "stale-ineligible-b", "stale-interrupted"):
+            await expire_lost_worker_lease(task_store, task_id)
 
         handled = await run_task_worker(
             app,
@@ -4086,7 +4090,9 @@ def test_interrupted_handoff_recovery_stops_between_candidates() -> None:
             task_id=task_id,
             session_id=session_id,
         )
-        claimed = await task_store.claim_task("expired-worker", lease_seconds=1)
+        claimed = await task_store.claim_task(
+            "expired-worker", lease_seconds=LOST_WORKER_LEASE_SECONDS
+        )
         assert claimed is not None and claimed.id == task_id
         await task_store.attach_task(
             task_id,
@@ -4103,7 +4109,8 @@ def test_interrupted_handoff_recovery_stops_between_candidates() -> None:
         await seed("stop-recovery-a")
         await seed("stop-recovery-b")
         await task_store.create_task(TaskCreate(task_id="fresh-after-stop", type="fresh"))
-        await asyncio.sleep(1.05)
+        for task_id in ("stop-recovery-a", "stop-recovery-b"):
+            await expire_lost_worker_lease(task_store, task_id)
         session_store.armed = True
         return await run_task_worker(
             app,
@@ -5080,7 +5087,9 @@ def test_expired_attached_session_is_recovered_handed_off_and_resumed() -> None:
             ),
             interaction_source_messages=(Message.text("user", "Original task"),),
         )
-        claimed = await task_store.claim_task("dead-worker", lease_seconds=1)
+        claimed = await task_store.claim_task(
+            "dead-worker", lease_seconds=LOST_WORKER_LEASE_SECONDS
+        )
         assert claimed is not None
         await task_store.attach_task(
             claimed.id,
@@ -5092,7 +5101,7 @@ def test_expired_attached_session_is_recovered_handed_off_and_resumed() -> None:
             worker_id="dead-worker",
             lease_expires_at=claimed.lease_expires_at,
         )
-        await asyncio.sleep(1.05)
+        await expire_lost_worker_lease(task_store, claimed.id)
 
         handled = await asyncio.wait_for(
             run_task_worker(
@@ -5224,7 +5233,9 @@ def test_interrupted_handoff_recovery_skips_new_cancellation_request() -> None:
             task_id="task-cancellation-winner",
             session_id="session-cancellation-winner",
         )
-        claimed = await task_store.claim_task("expired-worker", lease_seconds=1)
+        claimed = await task_store.claim_task(
+            "expired-worker", lease_seconds=LOST_WORKER_LEASE_SECONDS
+        )
         assert claimed is not None
         await task_store.attach_task(
             claimed.id,
@@ -5237,7 +5248,7 @@ def test_interrupted_handoff_recovery_skips_new_cancellation_request() -> None:
             lease_expires_at=claimed.lease_expires_at,
         )
         await task_store.create_task(TaskCreate(task_id="fresh-after-cancel", type="fresh"))
-        await asyncio.sleep(1.05)
+        await expire_lost_worker_lease(task_store, claimed.id)
 
         async def handler(
             _app: CayuApp,
@@ -5399,7 +5410,9 @@ def test_interrupted_handoff_recovery_retains_bounded_cursor_between_idle_polls(
             session_id=session_id,
         )
         await app.session_store.update_status(session_id, SessionStatus.RUNNING)
-        claimed = await task_store.claim_task("expired-worker", lease_seconds=1)
+        claimed = await task_store.claim_task(
+            "expired-worker", lease_seconds=LOST_WORKER_LEASE_SECONDS
+        )
         assert claimed is not None
         await task_store.attach_task(
             task_id,
@@ -5415,7 +5428,8 @@ def test_interrupted_handoff_recovery_retains_bounded_cursor_between_idle_polls(
     async def scenario() -> None:
         await attach_ineligible("stale-bounded-a")
         await attach_ineligible("stale-bounded-b")
-        await asyncio.sleep(1.05)
+        for task_id in ("stale-bounded-a", "stale-bounded-b"):
+            await expire_lost_worker_lease(task_store, task_id)
         stop = asyncio.Event()
 
         async def stop_worker() -> None:

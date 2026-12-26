@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from datetime import UTC, datetime
 
 import pytest
 from tests.core.test_github_delivery import (
@@ -11,6 +12,8 @@ from tests.core.test_github_delivery import (
     _request,
     _wait_while_running,
 )
+from tests.core.test_task_retry_series import _MutableClock
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, outlive_its_lease
 
 from cayu.applications import CayuApp
 from cayu.artifacts.settlement import (
@@ -58,10 +61,11 @@ def test_managed_worker_retains_delivery_after_waiter_timeout(tmp_path, monkeypa
     approval = approve_github_delivery(request, approval_id="managed-lifetime")
 
     async def scenario():
+        clock = _MutableClock(datetime.now(UTC))
         store = (
-            InMemoryTaskStore()
+            InMemoryTaskStore(clock=clock, ownership_clock=clock)
             if backend == "memory"
-            else SQLiteTaskStore(tmp_path / "worker.sqlite")
+            else SQLiteTaskStore(tmp_path / "worker.sqlite", clock=clock, ownership_clock=clock)
         )
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(TaskCreate(task_id="github-delivery-task", type="github-delivery"))
@@ -90,7 +94,7 @@ def test_managed_worker_retains_delivery_after_waiter_timeout(tmp_path, monkeypa
                 store,
                 handler,
                 worker_id="github-owner",
-                lease_seconds=1,
+                lease_seconds=LOST_WORKER_LEASE_SECONDS,
                 poll_interval_s=0.001,
                 reclaim=False,
                 max_tasks=1,
@@ -108,7 +112,7 @@ def test_managed_worker_retains_delivery_after_waiter_timeout(tmp_path, monkeypa
                 await asyncio.sleep(0.01)
             else:
                 raise AssertionError("Worker did not publish the cancellation fence.")
-            await asyncio.sleep(1.05)
+            await outlive_its_lease(store, clock, "github-delivery-task")
             assert not worker.done()
             assert transport.pull_request is None
             query = TaskQuery(type="github-delivery")

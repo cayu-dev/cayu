@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu.applications import CayuApp
 from cayu.storage.sqlite import SQLiteTaskStore
@@ -765,7 +766,9 @@ def test_postgres_lists_fenced_tasks_by_its_own_clock(postgres_dsn: str) -> None
                 await cur.execute("TRUNCATE cayu_tasks CASCADE")
                 await conn.commit()
             await store.create_task(TaskCreate(task_id="dead", type="scan"))
-            claimed = await store.claim_task("worker-a", TaskQuery(type="scan"), lease_seconds=1)
+            claimed = await store.claim_task(
+                "worker-a", TaskQuery(type="scan"), lease_seconds=LOST_WORKER_LEASE_SECONDS
+            )
             assert claimed is not None and claimed.lease_expires_at is not None
             await store.mark_claimed_task_execution_started(
                 "dead", "worker-a", claimed.lease_expires_at
@@ -773,8 +776,8 @@ def test_postgres_lists_fenced_tasks_by_its_own_clock(postgres_dsn: str) -> None
             await store.create_task(TaskCreate(task_id="live", type="scan"))
             live = await store.claim_task("worker-b", TaskQuery(type="scan"), lease_seconds=300)
             assert live is not None and live.id == "live"
-            # Postgres decides lease expiry by its own clock, so wait it out.
-            await asyncio.sleep(1.2)
+            # Postgres decides lease expiry by its own clock, so let it run out there.
+            await expire_lost_worker_lease(store, "dead")
             # Lost before reclamation records the fence, and still lost after.
             for reclaimed in (False, True):
                 if reclaimed:

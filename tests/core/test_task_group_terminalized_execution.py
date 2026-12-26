@@ -10,12 +10,11 @@ proves nothing about the callback and leaves the execution owed.
 
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 from tests.core.task_invocation_fixtures import task_backed_session_invocation
 from tests.core.test_task_group_quiescence import store as store
 from tests.core.test_task_groups import anyio_backend as anyio_backend
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu import CayuApp
 from cayu.tasks import (
@@ -33,9 +32,6 @@ from cayu.tasks.queries import TaskQuery
 from cayu.tasks.records import Task, TaskClaimLost, TaskStatus
 
 pytestmark = pytest.mark.anyio
-
-_LEASE_SECONDS = 1
-_PAST_LEASE_S = 1.05
 
 
 async def _started_member(store, *, lease_seconds: int = 60) -> tuple[CayuApp, Task]:
@@ -109,7 +105,7 @@ async def test_completing_under_the_worker_lease_waits_for_its_callback_to_retur
 
 
 async def _expired_attached_member(store) -> tuple[CayuApp, Task, Task]:
-    app, started = await _started_member(store, lease_seconds=_LEASE_SECONDS)
+    app, started = await _started_member(store, lease_seconds=LOST_WORKER_LEASE_SECONDS)
     attached = await store.attach_task(
         started.id,
         session_id="member-session",
@@ -120,7 +116,7 @@ async def _expired_attached_member(store) -> tuple[CayuApp, Task, Task]:
         claim_generation=started.claim_generation,
     )
     assert attached.session_id is not None and attached.session_instance_id is not None
-    await asyncio.sleep(_PAST_LEASE_S)
+    await expire_lost_worker_lease(store, attached.id)
     return app, started, attached
 
 

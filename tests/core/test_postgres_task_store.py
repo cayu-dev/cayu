@@ -68,6 +68,7 @@ from tests.core.test_verified_work_contracts import (
     _task_result,
     _verifier_profile_fingerprint,
 )
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
@@ -2984,7 +2985,8 @@ def test_postgres_task_retry_deadline_probe_rechecks_lease_after_lock_wait(postg
         import psycopg
 
         await _truncate(postgres_dsn)
-        store = _new_store(postgres_dsn)
+        clock = [datetime.now(UTC)]
+        store = _new_store(postgres_dsn, clock=lambda: clock[0])
         try:
             await store.create_task(
                 TaskCreate(
@@ -2992,12 +2994,16 @@ def test_postgres_task_retry_deadline_probe_rechecks_lease_after_lock_wait(postg
                     type="job",
                     retry_policy=TaskRetryPolicy(
                         max_attempts=2,
-                        max_elapsed_seconds=0.1,
+                        max_elapsed_seconds=60,
                     ),
                 )
             )
-            claimed = await store.claim_task("worker-a", lease_seconds=1)
+            claimed = await store.claim_task("worker-a", lease_seconds=3600)
             assert claimed is not None
+            clock[0] += timedelta(seconds=61)
+            assert await store.task_retry_deadline_elapsed(
+                claimed.id, "worker-a", claim_generation=claimed.claim_generation
+            )
 
             async with await psycopg.AsyncConnection.connect(postgres_dsn) as lock_conn:
                 async with lock_conn.cursor() as lock_cur:
@@ -3007,11 +3013,24 @@ def test_postgres_task_retry_deadline_probe_rechecks_lease_after_lock_wait(postg
                     )
                     probe = asyncio.create_task(
                         store.task_retry_deadline_elapsed(
-                            claimed.id, "worker-a", lease_expires_at=claimed.lease_expires_at
+                            claimed.id, "worker-a", claim_generation=claimed.claim_generation
                         )
                     )
-                    await asyncio.sleep(1.1)
-                    assert not probe.done()
+                    async with asyncio.timeout(30):
+                        waiting = None
+                        while waiting is None:
+                            assert not probe.done()
+                            await asyncio.sleep(0.02)
+                            await lock_cur.execute(
+                                "SELECT 1 FROM pg_stat_activity "
+                                "WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+                            )
+                            waiting = await lock_cur.fetchone()
+                    # The lease runs out while the probe waits, and not before.
+                    await lock_cur.execute(
+                        "UPDATE cayu_tasks SET lease_expires_at = clock_timestamp() WHERE id = %s",
+                        (claimed.id,),
+                    )
                 await lock_conn.commit()
 
             with pytest.raises(TaskClaimLost):
@@ -5245,7 +5264,7 @@ def test_postgres_interrupted_task_handoff_candidates_page_stably(postgres_dsn):
     async def ops(store):
         for task_id in ("task_postgres_handoff_page_a", "task_postgres_handoff_page_b"):
             await store.create_task(TaskCreate(task_id=task_id, type="review"))
-            claimed = await store.claim_task("worker_a", lease_seconds=1)
+            claimed = await store.claim_task("worker_a", lease_seconds=LOST_WORKER_LEASE_SECONDS)
             assert claimed is not None
             assert claimed.id == task_id
             await store.attach_task(
@@ -5259,7 +5278,8 @@ def test_postgres_interrupted_task_handoff_candidates_page_stably(postgres_dsn):
                 worker_id="worker_a",
                 lease_expires_at=claimed.lease_expires_at,
             )
-        await asyncio.sleep(1.05)
+        for task_id in ("task_postgres_handoff_page_a", "task_postgres_handoff_page_b"):
+            await expire_lost_worker_lease(store, task_id)
 
         first_page = await store.list_expired_interrupted_task_handoff_candidates(limit=1)
         assert len(first_page) == 1
@@ -5725,7 +5745,7 @@ def test_postgres_task_store_rejects_invalid_attached_worker_release(postgres_ds
             )
 
         await store.create_task(TaskCreate(task_id="task_expired_worker", type="review"))
-        await store.claim_task("worker_a", lease_seconds=1)
+        await store.claim_task("worker_a", lease_seconds=LOST_WORKER_LEASE_SECONDS)
         await store.attach_task(
             "task_expired_worker",
             session_id="sess_expired_worker",
@@ -5735,7 +5755,7 @@ def test_postgres_task_store_rejects_invalid_attached_worker_release(postgres_ds
             worker_id="worker_a",
             lease_expires_at=await _exact_task_lease(store, "task_expired_worker"),
         )
-        await asyncio.sleep(1.05)
+        await expire_lost_worker_lease(store, "task_expired_worker")
         expired_before = await store.load_task("task_expired_worker")
         assert expired_before is not None
         with pytest.raises(TaskClaimLost, match="lease for worker worker_a has expired"):
@@ -5774,7 +5794,7 @@ def test_postgres_task_store_does_not_reclaim_attached_expired_leases(postgres_d
     async def ops(store):
         await store.create_task(TaskCreate(task_id="task_attached_expired", type="review"))
 
-        claimed = await store.claim_task("worker_a", lease_seconds=1)
+        claimed = await store.claim_task("worker_a", lease_seconds=LOST_WORKER_LEASE_SECONDS)
         assert claimed is not None
         await store.attach_task(
             "task_attached_expired",
@@ -5786,7 +5806,7 @@ def test_postgres_task_store_does_not_reclaim_attached_expired_leases(postgres_d
             lease_expires_at=claimed.lease_expires_at,
         )
 
-        await asyncio.sleep(1.05)
+        await expire_lost_worker_lease(store, "task_attached_expired")
         reclaimed = await store.reclaim_expired(query=TaskQuery(type="review"))
         assert reclaimed == []
 

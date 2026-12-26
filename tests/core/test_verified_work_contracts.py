@@ -21,6 +21,7 @@ from tests.core.task_invocation_fixtures import (
     task_backed_session_invocation,
     unattributed_session_invocation_binding,
 )
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 from tests.provider_traceback_assertions import is_cayu_source_filename
 
 import cayu.tasks.contracts as work_contracts_module
@@ -2602,7 +2603,7 @@ def test_durable_decision_applies_after_originating_task_lease_expires() -> None
         claimed = await store.claim_task(
             "task-worker",
             TaskQuery(type=task.type),
-            lease_seconds=1,
+            lease_seconds=LOST_WORKER_LEASE_SECONDS,
         )
         assert claimed is not None
         running = await store.attach_task(
@@ -2652,10 +2653,7 @@ def test_durable_decision_applies_after_originating_task_lease_expires() -> None
                 worker_id=claim.worker_id,
             )
         )
-        assert running.lease_expires_at is not None
-        await asyncio.sleep(
-            max(0.0, (running.lease_expires_at - datetime.now(UTC)).total_seconds()) + 0.02
-        )
+        await expire_lost_worker_lease(store, task.id)
 
         completed = await store.apply_completion_decision(
             CompletionDecisionApplicationRequest(

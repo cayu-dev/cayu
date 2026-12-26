@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, outlive_its_lease
 
 from cayu._exception_groups import exception_cause, iter_exception_tree
 from cayu._validation import MAX_DURABLE_JSON_INTEGER
@@ -972,10 +973,13 @@ def test_task_retry_active_cancellation_retains_claim_until_handler_quiesces(
     tmp_path: Path,
 ) -> None:
     async def run() -> None:
+        clock = _MutableClock(datetime.now(UTC))
         store = (
-            InMemoryTaskStore()
+            InMemoryTaskStore(clock=clock, ownership_clock=clock)
             if store_kind == "memory"
-            else SQLiteTaskStore(tmp_path / "active-cancellation.sqlite")
+            else SQLiteTaskStore(
+                tmp_path / "active-cancellation.sqlite", clock=clock, ownership_clock=clock
+            )
         )
         app = CayuApp(task_store=store, enable_logging=False)
         await store.create_task(
@@ -1009,7 +1013,7 @@ def test_task_retry_active_cancellation_retains_claim_until_handler_quiesces(
                 store,
                 handler,
                 worker_id="cancellation-owner",
-                lease_seconds=1,
+                lease_seconds=LOST_WORKER_LEASE_SECONDS,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
@@ -1024,12 +1028,13 @@ def test_task_retry_active_cancellation_retains_claim_until_handler_quiesces(
             assert requested.worker_id == "cancellation-owner"
             assert requested.status_reason == "retry_cancellation_requested"
 
-            await asyncio.sleep(1.1)
+            await outlive_its_lease(store, clock, "active-cancellation-drain")
             draining = await store.load_task("active-cancellation-drain")
             assert draining is not None
             assert draining.status is TaskStatus.CLAIMED
             assert draining.worker_id == "cancellation-owner"
             assert draining.lease_expires_at is not None
+            assert draining.lease_expires_at > clock.value
             assert await store.claim_task("competing-worker") is None
 
             release.set()

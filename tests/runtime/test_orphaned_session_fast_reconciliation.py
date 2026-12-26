@@ -7,6 +7,7 @@ import os
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 from tests.runtime.test_orphaned_session_reconciliation import (
     _application,
     _Blocking,
@@ -58,7 +59,7 @@ def _run_crashing_worker() -> None:
                 handler,
                 worker_id="lost-worker",
                 max_tasks=1,
-                lease_seconds=1,
+                lease_seconds=LOST_WORKER_LEASE_SECONDS,
                 reclaim=False,
             )
         else:
@@ -959,10 +960,9 @@ def test_requeued_handler_task_is_not_mutated_when_its_old_session_is_reconciled
             old = await stores.task_store.load_task("job")
             assert old.session_id is None
             assert (await stores.session_store.load("scan")).metadata["cayu:task_id"] == "job"
-            # The subprocess has exited; wait for the native task lease before
+            # The subprocess has exited; let its native task lease run out before
             # using the existing authenticated worker-loss restart entrance.
-            now = await stores.task_store.lease_clock()
-            await asyncio.sleep(max(0, (old.lease_expires_at - now).total_seconds()) + 0.05)
+            await expire_lost_worker_lease(stores.task_store, "job")
             await stores.task_store.reclaim_expired()
             restarted = await restart_abandoned_task(
                 stores.task_store,

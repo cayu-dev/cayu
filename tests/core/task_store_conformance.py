@@ -11,6 +11,7 @@ from tests.core.task_invocation_fixtures import (
     task_backed_session_invocation,
     unattributed_session_invocation_binding,
 )
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu.sessions.invocation import TaskExecutionSource
 from cayu.tasks.contracts import (
@@ -688,7 +689,7 @@ async def assert_exact_claimed_task_cancellation_conformance(store: TaskStore) -
     started_claim = await store.claim_task(
         "worker-a",
         TaskQuery(type="exact-started-reclaim"),
-        lease_seconds=1,
+        lease_seconds=LOST_WORKER_LEASE_SECONDS,
     )
     assert started_claim is not None
     assert started_claim.lease_expires_at is not None
@@ -712,7 +713,9 @@ async def assert_exact_claimed_task_cancellation_conformance(store: TaskStore) -
         )
         == started
     )
-    await asyncio.sleep(1.05)
+    await expire_lost_worker_lease(store, started_claim.id)
+    started_claim = await store.load_task(started_claim.id)
+    assert started_claim is not None
     assert await store.reclaim_expired(query=TaskQuery(type="exact-started-reclaim")) == []
     draining = await store.load_task(started_claim.id)
     assert draining is not None

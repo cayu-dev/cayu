@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 from tests.core.task_invocation_fixtures import task_backed_session_invocation
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu.approvals import ResolutionActor, ResolutionActorSource
 from cayu.tasks import (
@@ -155,7 +156,9 @@ async def assert_attached_task_recovery_terminalization_conformance(
 
     assert store.supports_attached_task_recovery_terminalization is True
     await store.create_task(TaskCreate(task_id="attached-recovery", type="review"))
-    claimed = await store.claim_task("attached-recovery-worker", lease_seconds=1)
+    claimed = await store.claim_task(
+        "attached-recovery-worker", lease_seconds=LOST_WORKER_LEASE_SECONDS
+    )
     assert claimed is not None
     assert claimed.lease_expires_at is not None
     attached = await store.attach_task(
@@ -185,7 +188,10 @@ async def assert_attached_task_recovery_terminalization_conformance(
             session_id=attached.session_id,
             session_instance_id=attached.session_instance_id,
         )
-    await asyncio.sleep(1.05)
+    await expire_lost_worker_lease(store, attached.id)
+    expired = await store.load_task(attached.id)
+    assert expired is not None
+    request = request.model_copy(update={"lease_expires_at": expired.lease_expires_at})
     terminal = await store.recover_attached_task_failure(
         request,
         session_id=attached.session_id,
@@ -217,7 +223,9 @@ async def assert_attached_task_recovery_terminalization_conformance(
 
     # Recovery that names the expired claim by its generation presents no lease.
     await store.create_task(TaskCreate(task_id="attached-generation-recovery", type="review"))
-    claimed = await store.claim_task("attached-recovery-worker", lease_seconds=1)
+    claimed = await store.claim_task(
+        "attached-recovery-worker", lease_seconds=LOST_WORKER_LEASE_SECONDS
+    )
     assert claimed is not None and claimed.id == "attached-generation-recovery"
     attached = await store.attach_task(
         claimed.id,
@@ -240,7 +248,7 @@ async def assert_attached_task_recovery_terminalization_conformance(
         error={"code": "session_recovery"},
         idempotency_key="attached-generation-recovery-failure",
     )
-    await asyncio.sleep(1.05)
+    await expire_lost_worker_lease(store, attached.id)
     terminal = await store.recover_attached_task_failure(
         by_generation,
         session_id=attached.session_id,
@@ -263,7 +271,9 @@ async def assert_attached_task_recovery_terminalization_conformance(
 
     # A session that committed its completion completes its task the same way.
     await store.create_task(TaskCreate(task_id="attached-completion-recovery", type="review"))
-    claimed = await store.claim_task("attached-recovery-worker", lease_seconds=1)
+    claimed = await store.claim_task(
+        "attached-recovery-worker", lease_seconds=LOST_WORKER_LEASE_SECONDS
+    )
     assert claimed is not None and claimed.id == "attached-completion-recovery"
     attached = await store.attach_task(
         claimed.id,
@@ -292,7 +302,7 @@ async def assert_attached_task_recovery_terminalization_conformance(
             session_id=attached.session_id,
             session_instance_id=attached.session_instance_id,
         )
-    await asyncio.sleep(1.05)
+    await expire_lost_worker_lease(store, attached.id)
     completed = await store.recover_attached_task_completion(
         completion,
         session_id=attached.session_id,
@@ -328,7 +338,9 @@ async def assert_owner_lost_ordinary_cancellation_reconciliation_conformance(
             },
         )
     )
-    claimed = await store.claim_task("ordinary-lost-worker", lease_seconds=1)
+    claimed = await store.claim_task(
+        "ordinary-lost-worker", lease_seconds=LOST_WORKER_LEASE_SECONDS
+    )
     assert claimed is not None
     requested = await store.cancel_task(claimed.id, {"code": "operator"})
     stale_request = ordinary_cancellation_reconciliation_request(requested)
@@ -336,7 +348,7 @@ async def assert_owner_lost_ordinary_cancellation_reconciliation_conformance(
         claimed.id,
         "ordinary-lost-worker",
         lease_expires_at=claimed.lease_expires_at,
-        extend_seconds=1,
+        extend_seconds=LOST_WORKER_LEASE_SECONDS,
     )
     assert renewed is not None
     assert renewed.lease_expires_at != requested.lease_expires_at
@@ -359,7 +371,10 @@ async def assert_owner_lost_ordinary_cancellation_reconciliation_conformance(
     assert active_conflict.value.event.type is TaskCancellationReconciliationEventType.CONFLICT
     assert await store.load_task(request.task_id) == renewed
 
-    await asyncio.sleep(1.05)
+    await expire_lost_worker_lease(store, request.task_id)
+    renewed = await store.load_task(request.task_id)
+    assert renewed is not None
+    request = ordinary_cancellation_reconciliation_request(renewed)
     assert await store.claim_task("replacement-before-evidence") is None
     expired_but_unsettled = await store.load_task(request.task_id)
     assert expired_but_unsettled == renewed

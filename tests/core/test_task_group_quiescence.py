@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 from tests.core.test_task_groups import anyio_backend as anyio_backend
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu import CayuApp
 from cayu.storage.migrations import SchemaMode
@@ -3781,10 +3782,12 @@ async def test_expiry_preserves_fence_until_exact_cancellation_reconciliation(st
         update={"graph": creation.graph.model_copy(update={"nodes": nodes})}
     )
     await app.create_task_group(creation)
-    claim = await store.claim_task("lost-worker", TaskQuery(type="b"), lease_seconds=1)
+    claim = await store.claim_task(
+        "lost-worker", TaskQuery(type="b"), lease_seconds=LOST_WORKER_LEASE_SECONDS
+    )
     await store.mark_claimed_task_execution_started("b", "lost-worker", claim.lease_expires_at)
     await store.complete_task("a", {})
-    await asyncio.sleep(1.05)
+    await expire_lost_worker_lease(store, "b")
     await store.reclaim_expired()
     assert await store.claim_task("replacement", TaskQuery(type="b")) is None
     assert await store.claim_task("finalizer", TaskQuery(type="finalize")) is None
@@ -3807,17 +3810,21 @@ async def test_retry_reconciliation_settles_exact_group_execution(store, descend
 
     app = CayuApp(task_store=store, enable_logging=False)
     await retry_group(app)
-    claim = await store.claim_task("lost-worker", TaskQuery(type="b"), lease_seconds=1)
+    claim = await store.claim_task(
+        "lost-worker", TaskQuery(type="b"), lease_seconds=LOST_WORKER_LEASE_SECONDS
+    )
     if descendant:
         successor = (await schedule_retry(store, claim, "first-attempt")).successor
         assert successor is not None
-        claim = await store.claim_task("lost-worker", TaskQuery(type="b"), lease_seconds=1)
+        claim = await store.claim_task(
+            "lost-worker", TaskQuery(type="b"), lease_seconds=LOST_WORKER_LEASE_SECONDS
+        )
         assert claim.id == successor.id
     await store.mark_claimed_task_execution_started(
         claim.id, claim.worker_id, claim.lease_expires_at
     )
     await store.complete_task("a", {})
-    await asyncio.sleep(1.05)
+    await expire_lost_worker_lease(store, claim.id)
     await store.reclaim_expired()
     assert await store.claim_task("finalizer", TaskQuery(type="finalize")) is None
     cancellation = _retry_cancellation_reconciliation_request(await store.load_task(claim.id))
@@ -3944,13 +3951,15 @@ async def test_partial_store_group_capability_rejected_before_admission(missing)
 async def test_expired_undispatched_claim_can_settle_without_effect_reconciliation(store):
     app = CayuApp(task_store=store, enable_logging=False)
     await app.create_task_group(request(timeout=10))
-    await store.claim_task("lost-worker", TaskQuery(type="b"), lease_seconds=1)
+    await store.claim_task(
+        "lost-worker", TaskQuery(type="b"), lease_seconds=LOST_WORKER_LEASE_SECONDS
+    )
     await store.complete_task("a", {})
     assert (
         await app.load_task_group("race")
     ).quiescence.status is TaskGroupQuiescenceStatus.DRAINING
     assert await store.claim_task("finalizer", TaskQuery(type="finalize")) is None
-    await asyncio.sleep(1.05)
+    await expire_lost_worker_lease(store, "b")
     assert (
         await app.reconcile_task_group("race")
     ).quiescence.status is TaskGroupQuiescenceStatus.QUIESCENT
@@ -3995,7 +4004,9 @@ async def test_local_effect_record_survives_task_cancellation_and_blocks_finaliz
             }
         )
     )
-    claimed = await store.claim_task("worker-a", TaskQuery(type="b"), lease_seconds=1)
+    claimed = await store.claim_task(
+        "worker-a", TaskQuery(type="b"), lease_seconds=LOST_WORKER_LEASE_SECONDS
+    )
     authority = build_local_execution_attempt_authority(
         app=app,
         task=claimed,
@@ -4014,7 +4025,7 @@ async def test_local_effect_record_survives_task_cancellation_and_blocks_finaliz
     )
     with pytest.raises(LocalExecutionAttemptConflict):
         await store.prepare_local_execution_attempt(another_authority)
-    await asyncio.sleep(1.05)
+    await expire_lost_worker_lease(store, "b")
     cancellation = ordinary_cancellation_reconciliation_request(await store.load_task("b"))
     await store.reconcile_task_cancellation(cancellation)
     assert (await store.load_task("b")).status is TaskStatus.CANCELLED

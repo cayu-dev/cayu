@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu.storage.migrations import SchemaMode
 from cayu.storage.sqlite import SQLiteTaskStore
@@ -54,17 +55,21 @@ async def _close(store: TaskStore) -> None:
 
 
 async def _lose_worker(store: TaskStore, clock: _Clock, task_type: str) -> Task:
-    # PostgreSQL leases run on the database clock, so let a short lease really expire.
+    # PostgreSQL decides leases by its own clock, so there the lease really runs out.
     real_time = not isinstance(store, InMemoryTaskStore | SQLiteTaskStore)
     claimed = await store.claim_task(
-        "worker-a", TaskQuery(type=task_type), lease_seconds=1 if real_time else LEASE_SECONDS
+        "worker-a",
+        TaskQuery(type=task_type),
+        lease_seconds=LOST_WORKER_LEASE_SECONDS if real_time else LEASE_SECONDS,
     )
     assert claimed is not None and claimed.lease_expires_at is not None
     await store.mark_claimed_task_execution_started(
         claimed.id, "worker-a", claimed.lease_expires_at
     )
     if real_time:
-        await asyncio.sleep(1.5)
+        await expire_lost_worker_lease(store, claimed.id)
+        claimed = await store.load_task(claimed.id)
+        assert claimed is not None and claimed.lease_expires_at is not None
     clock.value = claimed.lease_expires_at + timedelta(seconds=1)
     await store.reclaim_expired(query=TaskQuery(type=task_type))
     fenced = await store.load_task(claimed.id)

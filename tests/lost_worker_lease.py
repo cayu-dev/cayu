@@ -1,4 +1,4 @@
-"""The lease of a worker that a test kills: long while it lives, and really expired after."""
+"""Leases that a slow machine can't use up, and that end when the test says so."""
 
 from __future__ import annotations
 
@@ -113,3 +113,21 @@ async def expire_lost_worker_lease(task_store, task_id: str) -> None:
     )
     while await task_store.lease_clock() <= renewed.lease_expires_at:
         await asyncio.sleep(0.02)
+
+
+async def outlive_its_lease(task_store, clock, task_id: str) -> None:
+    """Move the store's clock past the lease that a live worker holds now.
+
+    The worker must keep renewing, or its claim is lost here. ``clock.value`` is the
+    time the store decides leases by, so a slow machine can't use the lease up.
+    """
+
+    # One renewal can already be under way when the caller stops the handler, so
+    # only a second one shows that the worker still renews.
+    for _ in range(2):
+        held = (await task_store.load_task(task_id)).lease_expires_at
+        clock.value += (held - clock.value) / 2
+        async with asyncio.timeout(30):
+            while (await task_store.load_task(task_id)).lease_expires_at <= held:
+                await asyncio.sleep(0.02)
+        clock.value = held + timedelta(seconds=1)

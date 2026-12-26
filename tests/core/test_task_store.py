@@ -38,6 +38,7 @@ from tests.core.task_terminalization_conformance import (
     assert_task_terminalization_acknowledgement_conformance,
     ordinary_cancellation_reconciliation_request,
 )
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu._validation import (
     MAX_DURABLE_JSON_INTEGER,
@@ -1767,7 +1768,7 @@ def test_interrupted_task_handoff_rejects_wrong_owner_and_recovers_expired_owner
 
     async def run_store_operations() -> None:
         await store.create_task(TaskCreate(task_id="task_expired_handoff", type="review"))
-        await store.claim_task("worker_a", lease_seconds=1)
+        await store.claim_task("worker_a", lease_seconds=LOST_WORKER_LEASE_SECONDS)
         attached = await store.attach_task(
             "task_expired_handoff",
             session_id="session_expired_handoff",
@@ -1779,10 +1780,6 @@ def test_interrupted_task_handoff_rejects_wrong_owner_and_recovers_expired_owner
             worker_id="worker_a",
             lease_expires_at=await _exact_task_lease(store, "task_expired_handoff"),
         )
-        request = _interrupted_handoff_request(
-            attached,
-            handoff_id="handoff-expired",
-        )
         with pytest.raises(TaskInterruptedHandoffConflict):
             await store.release_interrupted_task_worker(
                 _interrupted_handoff_request(
@@ -1792,7 +1789,13 @@ def test_interrupted_task_handoff_rejects_wrong_owner_and_recovers_expired_owner
                 )
             )
 
-        await asyncio.sleep(1.05)
+        await expire_lost_worker_lease(store, attached.id)
+        attached = await store.load_task(attached.id)
+        assert attached is not None
+        request = _interrupted_handoff_request(
+            attached,
+            handoff_id="handoff-expired",
+        )
         with pytest.raises(TaskInterruptedHandoffConflict, match="live worker lease"):
             await store.release_interrupted_task_worker(request)
         candidates = await store.list_expired_interrupted_task_handoff_candidates()
@@ -1871,7 +1874,7 @@ def test_interrupted_task_handoff_candidate_pages_have_stable_store_order(
             )
         for task_id in ("task_handoff_page_a", "task_handoff_page_b"):
             await store.create_task(TaskCreate(task_id=task_id, type="review"))
-            claimed = await store.claim_task("worker_a", lease_seconds=1)
+            claimed = await store.claim_task("worker_a", lease_seconds=LOST_WORKER_LEASE_SECONDS)
             assert claimed is not None
             assert claimed.id == task_id
             await store.attach_task(
@@ -1885,7 +1888,8 @@ def test_interrupted_task_handoff_candidate_pages_have_stable_store_order(
                 worker_id="worker_a",
                 lease_expires_at=claimed.lease_expires_at,
             )
-        await asyncio.sleep(1.05)
+        for task_id in ("task_handoff_page_a", "task_handoff_page_b"):
+            await expire_lost_worker_lease(store, task_id)
 
         first_page = await store.list_expired_interrupted_task_handoff_candidates(limit=1)
         assert len(first_page) == 1
@@ -2259,7 +2263,7 @@ def test_task_stores_reject_invalid_attached_worker_release(
             )
 
         await store.create_task(TaskCreate(task_id="task_expired_worker", type="review"))
-        await store.claim_task("worker_a", lease_seconds=1)
+        await store.claim_task("worker_a", lease_seconds=LOST_WORKER_LEASE_SECONDS)
         await store.attach_task(
             "task_expired_worker",
             session_id="sess_expired_worker",
@@ -2271,7 +2275,7 @@ def test_task_stores_reject_invalid_attached_worker_release(
             worker_id="worker_a",
             lease_expires_at=await _exact_task_lease(store, "task_expired_worker"),
         )
-        await asyncio.sleep(1.05)
+        await expire_lost_worker_lease(store, "task_expired_worker")
         expired_before = await store.load_task("task_expired_worker")
         assert expired_before is not None
         with pytest.raises(TaskClaimLost, match="lease for worker worker_a has expired"):
@@ -2318,7 +2322,7 @@ def test_task_stores_do_not_reclaim_attached_expired_leases(
     async def run_store_operations() -> None:
         await store.create_task(TaskCreate(task_id="task_attached_expired", type="review"))
 
-        claimed = await store.claim_task("worker_a", lease_seconds=1)
+        claimed = await store.claim_task("worker_a", lease_seconds=LOST_WORKER_LEASE_SECONDS)
         assert claimed is not None
         await store.attach_task(
             "task_attached_expired",
@@ -2332,7 +2336,7 @@ def test_task_stores_do_not_reclaim_attached_expired_leases(
             lease_expires_at=claimed.lease_expires_at,
         )
 
-        await asyncio.sleep(1.05)
+        await expire_lost_worker_lease(store, "task_attached_expired")
         reclaimed = await store.reclaim_expired(query=TaskQuery(type="review"))
         assert reclaimed == []
 

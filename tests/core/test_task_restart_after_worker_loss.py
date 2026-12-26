@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from tests.lost_worker_lease import LOST_WORKER_LEASE_SECONDS, expire_lost_worker_lease
 
 from cayu.applications import CayuApp
 from cayu.storage.migrations import SchemaMode
@@ -533,12 +534,14 @@ def test_postgres_keeps_a_cancellation_after_the_worker_was_lost(postgres_dsn: s
         store = PostgresTaskStore(postgres_dsn, schema_mode=SchemaMode.CREATE)
         try:
             await store.create_task(TaskCreate(task_id="job", type="scan", restartable=True))
-            claimed = await store.claim_task("worker-a", TaskQuery(type="scan"), lease_seconds=1)
+            claimed = await store.claim_task(
+                "worker-a", TaskQuery(type="scan"), lease_seconds=LOST_WORKER_LEASE_SECONDS
+            )
             assert claimed is not None
             await store.mark_claimed_task_execution_started(
                 "job", "worker-a", claimed.lease_expires_at
             )
-            await asyncio.sleep(1.2)
+            await expire_lost_worker_lease(store, "job")
             await store.reclaim_expired(query=TaskQuery(type="scan"))
             requested = await store.cancel_task("job", {"code": "operator"})
             assert requested.status_reason == "cancellation_requested"
