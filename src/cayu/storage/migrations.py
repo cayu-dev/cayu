@@ -42,7 +42,11 @@ from cayu.storage._knowledge_validity_schema import (
     KNOWLEDGE_CONFIRMER_REVISION,
     KNOWLEDGE_VALIDITY_REVISION,
 )
-from cayu.storage._notice_schema import NOTICE_REVISION, NOTICE_TEXT_AUDIENCE_REVISION
+from cayu.storage._notice_schema import (
+    NOTICE_DETAILS_REVISION,
+    NOTICE_REVISION,
+    NOTICE_TEXT_AUDIENCE_REVISION,
+)
 from cayu.storage._redundant_index_schema import REDUNDANT_INDEX_REVISION
 from cayu.storage._schema_errors import SchemaError
 from cayu.storage._session_list_index_schema import (
@@ -894,6 +898,17 @@ REVISIONS: tuple[Revision, ...] = (
     # Session stores require it.
     Revision(
         revision=EXTERNAL_CONTENT_REVISION,
+        kind=RevisionKind.ADDITIVE,
+        compatible_from=TASK_SERIES_REVISION,
+    ),
+    # cayu_notices.details_json keeps a notice's role, agent, link and fields, and
+    # cayu_notices.role projects the role for its index. Nullable, and NULL for every notice
+    # raised before them. Older binaries name their columns, never read these and keep
+    # working. One that raises a notice again leaves them as they were until a newer one
+    # raises it, so every worker is updated before they are used. The floor stays at
+    # revision 161's. Notice stores require it.
+    Revision(
+        revision=NOTICE_DETAILS_REVISION,
         kind=RevisionKind.ADDITIVE,
         compatible_from=TASK_SERIES_REVISION,
     ),

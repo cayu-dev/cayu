@@ -41,12 +41,40 @@ POSTGRES_NOTICE_TEXT_AUDIENCE_DDL: tuple[str, ...] = (
 )
 
 
+#: The storage revision that adds ``cayu_notices.details_json`` (a notice's role, agent, link
+#: and fields, as ``stored_notice_details`` writes them) beside the record, and ``role``,
+#: which projects it for the index that lists one role's notices. NULL for every earlier
+#: notice. This is the one number to change when renumbering.
+NOTICE_DETAILS_REVISION = 176
+
+_ROLE_INDEX_DDL = (
+    f"CREATE INDEX IF NOT EXISTS cayu_notices_role ON {NOTICES_TABLE} "
+    "(role, status, notice_key) WHERE role IS NOT NULL"
+)
+
+SQLITE_NOTICE_DETAILS_ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    (NOTICES_TABLE, "role", "TEXT COLLATE BINARY"),
+    (NOTICES_TABLE, "details_json", "TEXT"),
+)
+SQLITE_NOTICE_DETAILS_DDL = _ROLE_INDEX_DDL + ";"
+
+POSTGRES_NOTICE_DETAILS_DDL: tuple[str, ...] = (
+    f'ALTER TABLE {NOTICES_TABLE} ADD COLUMN IF NOT EXISTS role TEXT COLLATE "C"',
+    f"ALTER TABLE {NOTICES_TABLE} ADD COLUMN IF NOT EXISTS details_json TEXT",
+    _ROLE_INDEX_DDL,
+)
+
+
 __all__ = [
     "NOTICES_TABLE",
+    "NOTICE_DETAILS_REVISION",
     "NOTICE_REVISION",
     "NOTICE_TEXT_AUDIENCE_REVISION",
     "POSTGRES_NOTICE_DDL",
+    "POSTGRES_NOTICE_DETAILS_DDL",
     "POSTGRES_NOTICE_TEXT_AUDIENCE_DDL",
     "SQLITE_NOTICE_DDL",
+    "SQLITE_NOTICE_DETAILS_ADDED_COLUMNS",
+    "SQLITE_NOTICE_DETAILS_DDL",
     "SQLITE_NOTICE_TEXT_AUDIENCE_ADDED_COLUMNS",
 ]

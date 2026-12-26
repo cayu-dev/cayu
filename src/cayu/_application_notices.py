@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, TypeVar, cast
 
-from cayu.notices import Notice, NoticeSeverity, NoticeStore
+from cayu._notice_details import redacted_details
+from cayu.notices import Notice, NoticeFieldValue, NoticeSeverity, NoticeStore
 from cayu.runtime.application_lifecycle import _tracked_entrance
 
 _T = TypeVar("_T")
@@ -49,6 +51,10 @@ class NoticeEntrances:
         severity: NoticeSeverity = "warning",
         reopen: int | None = None,
         text_audience: str | None = None,
+        role: str | None = None,
+        agent: str | None = None,
+        link: str | None = None,
+        fields: Mapping[str, NoticeFieldValue] | None = None,
     ) -> Notice:
         """Tell a person about something, with no session to pause: an inbox notice.
 
@@ -57,6 +63,10 @@ class NoticeEntrances:
         ``reopen`` while the notice is still that acknowledged occurrence. Title and text
         pass through the app's secret redactor before the store sees them, so a cut to
         fit the record never keeps part of a secret the redactor would have hidden.
+
+        ``role`` names who it is for, ``agent`` what it is about, ``link`` the page to deal
+        with it on, and ``fields`` a few values the inbox shows (``cayu.notices``). Text in
+        ``fields`` is redacted; a configured secret anywhere else in them is refused.
 
         The notice store remembers that ``key`` was raised, across a restart when it is
         durable, so call this on every pass instead of storing that you already did.
@@ -70,6 +80,7 @@ class NoticeEntrances:
             severity=severity,
             reopen=reopen,
             text_audience=text_audience,
+            **redacted_details(self.redact_json, role=role, agent=agent, link=link, fields=fields),
         )
         self._notices_changed()
         return notice

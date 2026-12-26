@@ -7,22 +7,31 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
 
-from cayu.notices import Notice, NoticeStatus, NoticeStore, notice_key
+from cayu._notice_details import only_settled
+from cayu.notices import (
+    Notice,
+    NoticeStatus,
+    NoticeStore,
+    notice_key,
+    stored_notice_details,
+    with_notice_details,
+)
 from cayu.storage import _sqlite_connection as sqlite_connection
 from cayu.storage import _sqlite_support as sqlite_support
 from cayu.storage import migrations as schema
-from cayu.storage._notice_schema import NOTICE_TEXT_AUDIENCE_REVISION, NOTICES_TABLE
+from cayu.storage._notice_schema import NOTICE_DETAILS_REVISION, NOTICES_TABLE
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage._sqlite_connection import _run_off_thread_with_connection_ownership
 from cayu.storage.targets import require_sqlite_store_allowed
 
 _T = TypeVar("_T")
+_SELECT = f"SELECT notice_json, text_audience, details_json FROM {NOTICES_TABLE}"
 
 
 def _notice(row: tuple) -> Notice:
-    """A stored notice, with the audience of its text kept beside the record."""
+    """A stored notice, with the audience of its text and its details kept beside the record."""
 
-    notice = Notice.model_validate_json(row[0])
+    notice = with_notice_details(Notice.model_validate_json(row[0]), row[2])
     return notice if row[1] is None else notice.model_copy(update={"text_audience": row[1]})
 
 
@@ -33,6 +42,8 @@ class SQLiteNoticeStore(NoticeStore):
     ``CREATE`` initializes an empty database and otherwise validates; an older
     database requires ``cayu storage migrate``.
     """
+
+    keeps_details = True
 
     def __init__(
         self,
@@ -69,7 +80,7 @@ class SQLiteNoticeStore(NoticeStore):
             self._connection = sqlite_connection.connect(db_path, read_only=True)
         try:
             sqlite_support.reconcile_schema(
-                self._connection, schema_mode, app_min_supported=NOTICE_TEXT_AUDIENCE_REVISION
+                self._connection, schema_mode, app_min_supported=NOTICE_DETAILS_REVISION
             )
         except BaseException:
             self._connection.close()
@@ -96,7 +107,7 @@ class SQLiteNoticeStore(NoticeStore):
         def load(connection: sqlite3.Connection) -> Notice | None:
             with sqlite_connection._transaction(connection, begin_immediate=False):
                 row = connection.execute(
-                    f"SELECT notice_json, text_audience FROM {NOTICES_TABLE} WHERE notice_key = ?",
+                    f"{_SELECT} WHERE notice_key = ?",
                     (key,),
                 ).fetchone()
             return None if row is None else _notice(row)
@@ -111,9 +122,25 @@ class SQLiteNoticeStore(NoticeStore):
         def load(connection: sqlite3.Connection) -> list[Notice]:
             with sqlite_connection._transaction(connection, begin_immediate=False):
                 rows = connection.execute(
-                    f"SELECT notice_json, text_audience FROM {NOTICES_TABLE} WHERE status IN ({marks}) "
+                    f"{_SELECT} WHERE status IN ({marks}) "
                     "AND notice_key > ? ORDER BY notice_key LIMIT ?",
                     (*statuses, "" if after is None else after, limit),
+                ).fetchall()
+            return [_notice(row) for row in rows]
+
+        return await self._run(load)
+
+    async def _list_role(
+        self, role: str, statuses: tuple[NoticeStatus, ...], after: str | None, limit: int
+    ) -> list[Notice]:
+        marks = ", ".join("?" for _ in statuses)
+
+        def load(connection: sqlite3.Connection) -> list[Notice]:
+            with sqlite_connection._transaction(connection, begin_immediate=False):
+                rows = connection.execute(
+                    f"{_SELECT} WHERE role = ? AND status IN ({marks}) "
+                    "AND notice_key > ? ORDER BY notice_key LIMIT ?",
+                    (role, *statuses, "" if after is None else after, limit),
                 ).fetchall()
             return [_notice(row) for row in rows]
 
@@ -133,7 +160,7 @@ class SQLiteNoticeStore(NoticeStore):
         def load(connection: sqlite3.Connection) -> list[Notice]:
             with sqlite_connection._transaction(connection, begin_immediate=False):
                 rows = connection.execute(
-                    f"SELECT notice_json, text_audience FROM {NOTICES_TABLE} WHERE status IN ({marks}) "
+                    f"{_SELECT} WHERE status IN ({marks}) "
                     f"AND notice_key > ? AND ({within}) ORDER BY notice_key LIMIT ?",
                     (*statuses, "" if after is None else after, *bounds, limit),
                 ).fetchall()
@@ -159,20 +186,33 @@ class SQLiteNoticeStore(NoticeStore):
         def write(connection: sqlite3.Connection) -> Notice | None:
             with sqlite_connection._transaction(connection):
                 row = connection.execute(
-                    f"SELECT notice_json, text_audience FROM {NOTICES_TABLE} WHERE notice_key = ?",
+                    f"{_SELECT} WHERE notice_key = ?",
                     (key,),
                 ).fetchone()
                 current = None if row is None else _notice(row)
                 changed = change(current)
                 if changed is None:
                     return current
+                settled = only_settled(current, changed)
                 connection.execute(
                     f"INSERT INTO {NOTICES_TABLE} "
-                    "(notice_key, status, notice_json, text_audience) "
-                    "VALUES (?, ?, ?, ?) ON CONFLICT (notice_key) DO UPDATE SET "
+                    "(notice_key, status, notice_json, text_audience, role, details_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (notice_key) DO UPDATE SET "
                     "status = excluded.status, notice_json = excluded.notice_json, "
-                    "text_audience = excluded.text_audience",
-                    (key, changed.status, changed.model_dump_json(), changed.text_audience),
+                    "text_audience = excluded.text_audience, "
+                    f"role = CASE WHEN ? THEN {NOTICES_TABLE}.role ELSE excluded.role END, "
+                    f"details_json = CASE WHEN ? THEN {NOTICES_TABLE}.details_json "
+                    "ELSE excluded.details_json END",
+                    (
+                        key,
+                        changed.status,
+                        changed.model_dump_json(),
+                        changed.text_audience,
+                        changed.role,
+                        stored_notice_details(changed),
+                        settled,
+                        settled,
+                    ),
                 )
             return changed
 

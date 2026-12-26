@@ -459,6 +459,69 @@ the inbox carries in item ids, so it is bounded like a session id (`MAX_SESSION_
 UTF-8 bytes); a longer one is refused. The inbox lists, shows and serves each notice's
 whole title and text, through the application's secret redactor.
 
+### Who a notice is for, and what it is about
+
+A notice can name the role it is for and the Agent it is about, link to the application's
+own page, and hold a few values:
+
+```python
+from decimal import Decimal
+
+from cayu.notices import NoticeAmount, sort_notices
+
+await app.raise_notice(
+    "claim:1042",
+    "Claim ready for review",
+    role="analyst",
+    agent="claims",
+    link="/claims/1042",
+    fields={"claimed": NoticeAmount(Decimal("1250.10"), "USD"), "due": claim.due},
+)
+waiting = await app.notice_store.list_notices(role="analyst", limit=50)
+by_due_date = sort_notices(waiting, "due")
+```
+
+- **`role`** is an address, not an access rule. It says who should deal with the notice and
+  hides it from nobody; who may see a notice is the inbox access rule's to decide.
+  `list_notices(role=...)` returns those raised for exactly that role. Notices without a role
+  are in no role's list. A role is at most `NOTICE_ROLE_MAX_BYTES` UTF-8 bytes, which is
+  what PostgreSQL's index entry leaves beside the key.
+- **`agent`** is the name of the Agent the notice is about. It doesn't have to be registered.
+- **`link`** is an `https://` address, or a path on the application's own site that starts
+  with one `/`. Everything else is refused: other schemes, `//host`, a user part before the
+  host, a backslash, and any character a URL has to percent-encode. A path means nothing in
+  a mail or a chat message, so join it to your site's address there, and escape the link
+  like any other text where you print it as markup.
+- **`fields`** maps names to a `str`, `int`, `Decimal`, `datetime.date` or `NoticeAmount`
+  (an exact amount and its currency). A `float` is refused, because it isn't exact.
+  `Notice.fields` holds them in the order given, each with its `name`, `type`, exact `value`
+  text and `currency`.
+
+Raising the notice again replaces all four, as it replaces the text: one you leave out is
+cleared. It keeps an acknowledgement, also when the role changes; pass `reopen=` to ask the
+new role. They count toward the record limit and are never cut: the text makes room for
+them, and they are refused when they don't fit by themselves. `app.raise_notice` redacts
+configured secrets from a field's text, and refuses one in a role, an agent, a link, a
+field's name, or a number, amount or date, where a redacted value would say something else.
+
+`sort_notices(notices, field, descending=False)` sorts the notices you have already read.
+Values of different types, or amounts in different currencies, are never compared: amounts
+come first, one currency after another, then numbers, dates and texts. Notices without the
+field come last either way.
+
+The SQLite and PostgreSQL stores read a role's notices from an index.
+`InMemoryNoticeStore` and a store of your own that doesn't override `_list_role` read every
+notice in the statuses asked for. A store of your own keeps the four by writing
+`stored_notice_details(notice)` beside the record, in the same write, and reading it back
+with `with_notice_details(notice, stored)`; it then sets `keeps_details = True`. Until it
+does, raising a notice with any of them fails instead of losing them.
+
+Update every worker before you use them. A worker on a release without them that raises the
+same notice again changes the title and text but leaves the earlier role, agent, link and
+fields in place, until a worker that has them raises it again.
+
+### Acknowledging a notice
+
 A person acknowledges a notice with `{"decision": "acknowledge", "reason"?: "..."}` (or
 `cayu inbox acknowledge`): it leaves the inbox and its settlement names them. Repeating
 the acknowledgement replays. A notice the application resolved before anyone

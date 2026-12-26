@@ -54,9 +54,12 @@ from cayu.storage._knowledge_validity_schema import (
 )
 from cayu.storage._model_policy_schema import SQLITE_MODEL_POLICY_DDL
 from cayu.storage._notice_schema import (
+    NOTICE_DETAILS_REVISION,
     NOTICE_REVISION,
     NOTICE_TEXT_AUDIENCE_REVISION,
     SQLITE_NOTICE_DDL,
+    SQLITE_NOTICE_DETAILS_ADDED_COLUMNS,
+    SQLITE_NOTICE_DETAILS_DDL,
     SQLITE_NOTICE_TEXT_AUDIENCE_ADDED_COLUMNS,
 )
 from cayu.storage._participant_bindings_schema import SQLITE_PARTICIPANT_BINDINGS_DDL
@@ -923,6 +926,8 @@ CREATE INDEX IF NOT EXISTS idx_cayu_eval_reports_association
     TASK_FIRST_START_REVISION: "",
     # Text too large for the record that names it.
     EXTERNAL_CONTENT_REVISION: SQLITE_EXTERNAL_CONTENT_DDL,
+    # A notice's role, agent, link and fields, and the index that lists a role's notices.
+    NOTICE_DETAILS_REVISION: SQLITE_NOTICE_DETAILS_DDL,
     128: """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE BINARY PRIMARY KEY,
         state_json TEXT NOT NULL
@@ -4613,6 +4618,7 @@ _MIGRATION_ADD_COLUMNS: dict[int, tuple[tuple[str, str, str], ...]] = {
     TASK_PROGRESS_NOTE_REVISION: SQLITE_TASK_PROGRESS_NOTE_ADDED_COLUMNS,
     TASK_FIRST_START_REVISION: SQLITE_TASK_FIRST_START_ADDED_COLUMNS,
     NOTICE_TEXT_AUDIENCE_REVISION: SQLITE_NOTICE_TEXT_AUDIENCE_ADDED_COLUMNS,
+    NOTICE_DETAILS_REVISION: SQLITE_NOTICE_DETAILS_ADDED_COLUMNS,
     USAGE_PROJECTION_REVISION: SQLITE_USAGE_EVENT_ADDED_COLUMNS,
     142: (
         (

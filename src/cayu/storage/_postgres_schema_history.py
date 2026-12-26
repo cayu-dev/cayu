@@ -59,9 +59,11 @@ from cayu.storage._knowledge_validity_schema import (
 )
 from cayu.storage._model_policy_schema import POSTGRES_MODEL_POLICY_DDL
 from cayu.storage._notice_schema import (
+    NOTICE_DETAILS_REVISION,
     NOTICE_REVISION,
     NOTICE_TEXT_AUDIENCE_REVISION,
     POSTGRES_NOTICE_DDL,
+    POSTGRES_NOTICE_DETAILS_DDL,
     POSTGRES_NOTICE_TEXT_AUDIENCE_DDL,
 )
 from cayu.storage._participant_bindings_schema import POSTGRES_PARTICIPANT_BINDINGS_DDL
@@ -1141,6 +1143,8 @@ _MIGRATION_STEPS: dict[int, tuple[str, ...]] = {
     TASK_FIRST_START_REVISION: POSTGRES_TASK_FIRST_START_DDL,
     # Text too large for the record that names it.
     EXTERNAL_CONTENT_REVISION: POSTGRES_EXTERNAL_CONTENT_DDL,
+    # A notice's role, agent, link and fields, and the index that lists a role's notices.
+    NOTICE_DETAILS_REVISION: POSTGRES_NOTICE_DETAILS_DDL,
     128: (
         """CREATE TABLE IF NOT EXISTS cayu_task_retry_keys (
         retry_key TEXT COLLATE "C" PRIMARY KEY,

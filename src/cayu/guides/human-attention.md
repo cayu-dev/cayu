@@ -362,6 +362,15 @@ the attention receiver takes notices, the handoff hands it the open ones.
 `PostgresNoticeStore` (`cayu.storage.notices_postgres`) shares notices between
 workers. See [notices](https://github.com/cayu-dev/cayu/blob/main/docs/inbox.md#notices).
 
+A notice can also say who it is for and what it is about: `role=`, `agent=`, a `link=` to
+your own page (`https://...`, or a path such as `/claims/1042`), and `fields=`, a few exact
+values (`str`, `int`, `Decimal`, `date`, or `NoticeAmount(amount, currency)`; never a
+`float`). `await app.notice_store.list_notices(role="analyst", limit=50)` reads one role's
+notices, and `sort_notices(notices, "due")` (from `cayu.notices`, like `NoticeAmount`) orders them
+by a field. A role is an address, not an access rule: it hides the notice from nobody. Each
+raise replaces all four. Update every worker before you use them, because one on an earlier
+release leaves the earlier values when it raises the notice again.
+
 The notice store keeps the latest occurrence under your key, with its status
 and who acknowledged it. A newer occurrence replaces it, and the older inbox
 item reads as `superseded`, so the store is not a history of acknowledgements.

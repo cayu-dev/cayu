@@ -6,17 +6,25 @@ from collections.abc import Callable
 
 from psycopg.rows import tuple_row
 
-from cayu.notices import Notice, NoticeStatus, NoticeStore, notice_key
-from cayu.storage._notice_schema import NOTICE_TEXT_AUDIENCE_REVISION, NOTICES_TABLE
+from cayu._notice_details import only_settled
+from cayu.notices import (
+    Notice,
+    NoticeStatus,
+    NoticeStore,
+    notice_key,
+    stored_notice_details,
+    with_notice_details,
+)
+from cayu.storage._notice_schema import NOTICE_DETAILS_REVISION, NOTICES_TABLE
 from cayu.storage._postgres_base import _PostgresStoreBase
 
-_SELECT = f"SELECT notice_json, text_audience FROM {NOTICES_TABLE}"
+_SELECT = f"SELECT notice_json, text_audience, details_json FROM {NOTICES_TABLE}"
 
 
 def _notice(row: tuple) -> Notice:
-    """A stored notice, with the audience of its text kept beside the record."""
+    """A stored notice, with the audience of its text and its details kept beside the record."""
 
-    notice = Notice.model_validate_json(row[0])
+    notice = with_notice_details(Notice.model_validate_json(row[0]), row[2])
     return notice if row[1] is None else notice.model_copy(update={"text_audience": row[1]})
 
 
@@ -27,7 +35,8 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
     ``VALIDATE`` and ``cayu storage migrate`` creates or upgrades it.
     """
 
-    _min_required_revision = NOTICE_TEXT_AUDIENCE_REVISION
+    keeps_details = True
+    _min_required_revision = NOTICE_DETAILS_REVISION
     # Read-only runs each operation in a READ ONLY transaction, so a write fails there.
     _supports_read_only = True
 
@@ -47,6 +56,19 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
                 f"{_SELECT} WHERE status = ANY(%s) AND notice_key > %s "
                 "ORDER BY notice_key LIMIT %s",
                 (list(statuses), "" if after is None else after, limit),
+            )
+            rows = await cur.fetchall()
+            await conn.commit()
+        return [_notice(row) for row in rows]
+
+    async def _list_role(
+        self, role: str, statuses: tuple[NoticeStatus, ...], after: str | None, limit: int
+    ) -> list[Notice]:
+        async with self._ready_connection() as conn, conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(
+                f"{_SELECT} WHERE role = %s AND status = ANY(%s) AND notice_key > %s "
+                "ORDER BY notice_key LIMIT %s",
+                (role, list(statuses), "" if after is None else after, limit),
             )
             rows = await cur.fetchall()
             await conn.commit()
@@ -97,17 +119,25 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
                     current = None if row is None else _notice(row)
                     changed = change(current)
                     if changed is not None:
+                        settled = only_settled(current, changed)
                         await cur.execute(
                             f"INSERT INTO {NOTICES_TABLE} "
-                            "(notice_key, status, notice_json, text_audience) "
-                            "VALUES (%s, %s, %s, %s) ON CONFLICT (notice_key) DO UPDATE SET "
+                            "(notice_key, status, notice_json, text_audience, role, details_json) "
+                            "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (notice_key) DO UPDATE SET "
                             "status = EXCLUDED.status, notice_json = EXCLUDED.notice_json, "
-                            "text_audience = EXCLUDED.text_audience",
+                            "text_audience = EXCLUDED.text_audience, "
+                            f"role = CASE WHEN %s THEN {NOTICES_TABLE}.role ELSE EXCLUDED.role END, "
+                            f"details_json = CASE WHEN %s THEN {NOTICES_TABLE}.details_json "
+                            "ELSE EXCLUDED.details_json END",
                             (
                                 key,
                                 changed.status,
                                 changed.model_dump_json(),
                                 changed.text_audience,
+                                changed.role,
+                                stored_notice_details(changed),
+                                settled,
+                                settled,
                             ),
                         )
                 await conn.commit()

@@ -21,6 +21,25 @@ when and why, and never deletes it; read it with ``app.notice_store.get_notice(k
 keeps the current occurrence only: raising a resolved notice again replaces the previous
 occurrence's text and acknowledgement, so keep a history yourself if you need one.
 
+A notice can also name the ``role`` it is for and the ``agent`` it is about, carry a
+``link`` to the application's own page, and hold a few typed ``fields``::
+
+    await app.raise_notice(
+        f"claim:{claim.id}",
+        "Claim ready for review",
+        role="analyst",
+        link=f"/claims/{claim.id}",
+        fields={"claimed": NoticeAmount(claim.amount, "USD"), "due": claim.due},
+    )
+    waiting = await app.notice_store.list_notices(role="analyst", limit=50)
+    by_due_date = sort_notices(waiting, "due")
+
+A role is an address, not an access rule: it doesn't hide the notice from anyone. Like the
+text, all four are replaced each time the notice is raised, and one that isn't given is
+cleared. An acknowledgement stands when they change, also when the role does; pass
+``reopen`` to ask again. Update every worker before you use them: one on a release without
+them that raises the notice again leaves the earlier values, until a newer one raises it.
+
 The parts stand alone. :class:`NoticeStore` is the storage contract,
 :class:`InMemoryNoticeStore` is a process-local store for tests, and
 ``SQLiteNoticeStore`` (``cayu.storage.notices_sqlite``) and ``PostgresNoticeStore``
@@ -43,13 +62,25 @@ from __future__ import annotations
 import json
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Literal
+from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from cayu._notice_details import (
+    NOTICE_ROLE_MAX_BYTES,
+    NoticeAmount,
+    NoticeField,
+    NoticeFieldType,
+    NoticeFieldValue,
+    checked_details,
+    notice_role,
+    sorted_by_field,
+    stored_notice_details,
+    with_notice_details,
+)
 from cayu._validation import (
     DURABLE_EVENT_LIMITS,
     MAX_SESSION_ID_BYTES,
@@ -104,6 +135,13 @@ class Notice(BaseModel):
     #: that predates it still reads the notice; a store of your own must persist it too, or
     #: it is lost and the text reads as having no recorded audience.
     text_audience: str | None = Field(default=None, exclude=True)
+    #: Who it is for, what it is about, the page to deal with it on, and its values. A store
+    #: keeps them beside the record too, as ``stored_notice_details`` writes them and
+    #: ``with_notice_details`` reads them, for the same reason as ``text_audience``.
+    role: str | None = Field(default=None, exclude=True)
+    agent: str | None = Field(default=None, exclude=True)
+    link: str | None = Field(default=None, exclude=True)
+    fields: tuple[NoticeField, ...] = Field(default=(), exclude=True)
 
 
 #: What :func:`notice_text_audience` gives for an audience recorded for other text than the
@@ -180,7 +218,10 @@ def _text(value: object, field_name: str) -> str:
 
 
 def _record_bytes(notice: Notice) -> int:
-    return len(notice.model_dump_json().encode("utf-8"))
+    details = stored_notice_details(notice)
+    return len(notice.model_dump_json().encode("utf-8")) + (
+        0 if details is None else len(details.encode("utf-8"))
+    )
 
 
 def _fitted(notice: Notice, fields: tuple[str, ...]) -> Notice:
@@ -197,7 +238,8 @@ def _fitted(notice: Notice, fields: tuple[str, ...]) -> Notice:
         if not present:
             raise ValueError(
                 f"Notice {notice.key!r} can't fit the {NOTICE_RECORD_MAX_BYTES}-byte durable "
-                f"record limit even with its {', '.join(fields)} cut."
+                f"record limit even with its {', '.join(fields)} cut. A role, agent, link and "
+                "fields are never cut."
             )
         field = max(present, key=lambda name: len(getattr(notice, name)))
         remaining.remove(field)
@@ -257,6 +299,11 @@ def _statuses(statuses: Collection[NoticeStatus]) -> tuple[NoticeStatus, ...]:
 class NoticeStore(ABC):
     """Storage contract for notices, keyed by the application's ``key``."""
 
+    #: Whether the store keeps a notice's role, agent, link and fields. A store of your own
+    #: that writes ``stored_notice_details`` and reads ``with_notice_details`` sets it; one
+    #: that doesn't say so refuses to raise a notice with any of them, rather than lose them.
+    keeps_details: ClassVar[bool] = False
+
     @abstractmethod
     async def get_notice(self, key: str) -> Notice | None:
         """The notice's current occurrence, or ``None`` when it was never raised."""
@@ -287,17 +334,41 @@ class NoticeStore(ABC):
         limit: int,
         statuses: Collection[NoticeStatus] = ("open",),
         after: str | None = None,
+        role: str | None = None,
     ) -> list[Notice]:
         """One page of notices in ``statuses``, ordered by key, after the key ``after``.
 
         The caller chooses the page size and pages with ``after`` until a page is short.
+        ``role`` keeps those raised for exactly that role. The SQLite and PostgreSQL stores
+        read them from an index, whatever else the inbox holds.
         """
 
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be a positive whole number.")
-        return await self._list(
-            _statuses(statuses), None if after is None else notice_key(after), limit
-        )
+        chosen = _statuses(statuses)
+        after = None if after is None else notice_key(after)
+        if role is None:
+            return await self._list(chosen, after, limit)
+        return await self._list_role(notice_role(role), chosen, after, limit)
+
+    async def _list_role(
+        self, role: str, statuses: tuple[NoticeStatus, ...], after: str | None, limit: int
+    ) -> list[Notice]:
+        """Notices in ``statuses`` raised for ``role`` with a key after ``after``, by key.
+
+        This default pages through every notice in ``statuses``. The durable stores Cayu
+        ships read an index instead.
+        """
+
+        found: list[Notice] = []
+        while True:
+            page = await self._list(statuses, after, limit)
+            found += [notice for notice in page if notice.role == role]
+            if len(page) < limit or len(found) >= limit:
+                return found[:limit]
+            if after is not None and _key_order(page[-1].key) <= _key_order(after):
+                raise RuntimeError("The notice store's pages did not advance by key.")
+            after = page[-1].key
 
     async def _list_prefixed(
         self,
@@ -366,6 +437,10 @@ class NoticeStore(ABC):
         severity: NoticeSeverity = "warning",
         reopen: int | None = None,
         text_audience: str | None = None,
+        role: str | None = None,
+        agent: str | None = None,
+        link: str | None = None,
+        fields: Mapping[str, NoticeFieldValue] | None = None,
     ) -> Notice:
         """Open the notice, or update the open or acknowledged occurrence of it.
 
@@ -373,7 +448,9 @@ class NoticeStore(ABC):
         occurrence, raising opens the next one instead of updating it, in the same
         transaction. So callers that decided at once to ask again open one occurrence.
         ``text_audience`` (``Notice.text_audience``) is written with the text, every time,
-        bound to the text as stored.
+        bound to the text as stored. ``role``, ``agent``, ``link`` and ``fields`` are
+        replaced every time too, and are never cut: they are refused when they leave no
+        room in the record.
         """
 
         key = notice_key(key)
@@ -392,6 +469,13 @@ class NoticeStore(ABC):
                 f"text_audience must be text of at most {NOTICE_RECORD_MAX_BYTES} UTF-8 bytes."
             )
 
+        details = checked_details(role=role, agent=agent, link=link, fields=fields)
+        if any(details.values()) and not self.keeps_details:
+            raise NotImplementedError(
+                f"{type(self).__name__} doesn't keep a notice's role, agent, link or fields "
+                "(NoticeStore.keeps_details)."
+            )
+
         def bound(notice: Notice) -> Notice:
             return notice.model_copy(
                 update={"text_audience": bound_text_audience(text_audience, notice.text)}
@@ -408,7 +492,12 @@ class NoticeStore(ABC):
                 updated = bound(
                     _fitted(
                         current.model_copy(
-                            update={"title": title, "text": text, "severity": severity}
+                            update={
+                                "title": title,
+                                "text": text,
+                                "severity": severity,
+                                **details,
+                            }
                         ),
                         _CUTTABLE,
                     )
@@ -425,6 +514,7 @@ class NoticeStore(ABC):
                 text=text,
                 raised_at=now,
                 updated_at=now,
+                **details,
             )
             return bound(_fitted(fresh, _CUTTABLE))
 
@@ -496,8 +586,27 @@ class NoticeStore(ABC):
         """Release backend resources. The default store holds none."""
 
 
+def sort_notices(
+    notices: Iterable[Notice], field: str, *, descending: bool = False
+) -> list[Notice]:
+    """``notices`` ordered by the field named ``field``.
+
+    Values of different types, or amounts in different currencies, are never compared: the
+    amounts come first, one currency after another, then the numbers, the dates and the
+    texts, and ``descending`` turns the order around inside each. A notice without the
+    field comes last either way. Texts go by code point, and equal values stay in the order
+    given.
+    """
+
+    return sorted_by_field(
+        notices, field, fields=lambda notice: notice.fields, descending=descending
+    )
+
+
 class InMemoryNoticeStore(NoticeStore):
     """Process-local store for tests, with the same rules as the durable stores."""
+
+    keeps_details = True
 
     def __init__(self) -> None:
         self._notices: dict[str, Notice] = {}
@@ -532,14 +641,22 @@ __all__ = [
     "MAX_NOTICE_KEY_PREFIXES",
     "NOTICE_KEY_MAX_BYTES",
     "NOTICE_RECORD_MAX_BYTES",
+    "NOTICE_ROLE_MAX_BYTES",
     "NOTICE_TEXT_AUDIENCE_UNKNOWN",
     "InMemoryNoticeStore",
     "Notice",
+    "NoticeAmount",
     "NoticeConflict",
+    "NoticeField",
+    "NoticeFieldType",
+    "NoticeFieldValue",
     "NoticeSeverity",
     "NoticeStatus",
     "NoticeStore",
     "audience_of_text",
     "bound_text_audience",
     "notice_text_audience",
+    "sort_notices",
+    "stored_notice_details",
+    "with_notice_details",
 ]
