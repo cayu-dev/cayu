@@ -122,7 +122,7 @@ policy = PreauthorizedToolCallPolicy(
 await store.issue(
     ToolCallPreauthorization.for_call(
         preauthorization_id="review-42-send",
-        task_id=task.task_id,
+        task_id=task.id,
         tool_name="send_email",
         arguments={"email_id": "e-1", "to": ["ap@example.com"]},
         authorized_by=ToolAuthorizationGrantActor(subject="operator@example.com"),

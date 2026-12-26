@@ -169,10 +169,11 @@ instructions or authority to change policy.
 Enable pixel publication explicitly at application setup:
 
 ```python
-from cayu.tools import BrowserVisualPolicy, WebBridge
+from cayu.tools import DEFAULT_WEBBRIDGE_INTERACTIVE_BROWSER_IMAGE, BrowserVisualPolicy, WebBridge
 
 browser = WebBridge.sandboxed_browser(
     environment=browser_environment_factory,
+    browser_image=DEFAULT_WEBBRIDGE_INTERACTIVE_BROWSER_IMAGE,
     interactive=True,
     interactive_options={
         "visual_policy": BrowserVisualPolicy(

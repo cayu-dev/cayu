@@ -88,10 +88,17 @@ async def run_tests(repo_tar_base64: str) -> str:
             timeout_s=900,
         )
         outcome = "completed"
+        if result.stdout_truncated:
+            raise RuntimeError("The test output was cut; run fewer tests at a time.")
         return result.stdout
     finally:
         await binding.finalize(bound, outcome=outcome)
 ```
+
+`exec` cuts stdout and stderr at `output_limit_bytes` each (1 MiB by default) and
+leaves the exit code unchanged, so cut output can come with exit code 0. Check
+`stdout_truncated` before trusting `stdout`, as above. `exit_code` says whether the
+tests passed.
 
 What the container can and cannot do:
 

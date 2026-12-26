@@ -14635,6 +14635,13 @@ since not every environment configures one. See
 worked tool, and `src/cayu/tools/commands.py` (`ExecCommandTool`) for Cayu's
 built-in reference.
 
+`exec` cuts stdout and stderr at `output_limit_bytes` each, 1 MiB by default.
+Some runners also have a cap of their own (`max_exec_output_bytes`), which holds
+when a call asks for more. The exit code does not change, so a
+command whose output was cut can still return 0. Check `result.stdout_truncated`
+before parsing or totalling `result.stdout`, and `result.stderr_truncated` before
+relying on `result.stderr`.
+
 Conditional mutations compare the expected revision and mutate as one backend
 operation. Built-in backends serialize conforming Cayu clients by backend
 resource and a separator-, Unicode-, and case-normalized workspace-relative

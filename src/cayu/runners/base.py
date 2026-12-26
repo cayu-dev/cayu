@@ -1039,6 +1039,11 @@ class CommandEndedBy(BaseModel):
 class ExecResult(BaseModel):
     """Observed command outcome, including bounded capture and full byte totals.
 
+    ``stdout`` and ``stderr`` are each cut at the call's ``output_limit_bytes``
+    (1 MiB by default), or at the runner's own cap when that is lower. The exit
+    code does not change, so a command whose output was cut can still return 0.
+    Check ``stdout_truncated`` or ``stderr_truncated`` before trusting the text.
+
     ``runner_command`` is the backend's record of the command when the runner
     has one (see ``RunnerCommandRecord``). It stays in process: serializing a
     result leaves it out.
