@@ -614,5 +614,5 @@ def participant_backend(backend, request, tmp_path):
     if kind == "sqlite":
         return SQLiteCollaborationStore(tmp_path / "participants.sqlite")
     return PostgresCollaborationStore(
-        request.getfixturevalue("postgres_dsn"), schema_mode=SchemaMode.CREATE
+        request.getfixturevalue("postgres_test_dsn"), schema_mode=SchemaMode.CREATE
     )
