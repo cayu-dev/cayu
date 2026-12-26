@@ -20,7 +20,11 @@ from cayu.configuration import CayuConfig, RunDefaults
 from cayu.context.base import RecentTurnsContextPolicy
 from cayu.events import EventType
 from cayu.messages import FilePart, Message, TextPart, ThinkingPart, ToolCallPart
-from cayu.providers._http import MAX_PROVIDER_ERROR_BODY_CHARS, _TrustedSseJsonEvent
+from cayu.providers._http import (
+    MAX_PROVIDER_ERROR_BODY_CHARS,
+    _TrustedSseJsonEvent,
+    retry_after_seconds,
+)
 from cayu.providers.anthropic import (
     AnthropicAPIError,
     AnthropicContextOverflowError,
@@ -42,6 +46,7 @@ from cayu.providers.cache import CacheBreakpoint, CachePolicy, resolve_cache_pol
 from cayu.providers.deadlines import ProviderStreamDeadlines
 from cayu.providers.retry_policy import RetryPolicy
 from cayu.proxies.passthrough import AllowlistProxy
+from cayu.runtime.retry_policy import retry_decision
 from cayu.sessions.requests import RunRequest
 from cayu.tools.base import Tool, ToolContext, ToolResult, ToolSpec
 from cayu.vaults.base import SecretRef
@@ -1065,6 +1070,8 @@ async def test_httpx_anthropic_transport_populates_typed_retry_fields(monkeypatc
         pytest.param(500, "future_error", None, id="unknown"),
         pytest.param(500, "authentication_error", False, id="status-permanent-conflict"),
         pytest.param(429, "api_error", False, id="status-transient-conflict"),
+        pytest.param(503, "api_error", False, id="unavailable-with-other-type"),
+        pytest.param(500, "overloaded_error", False, id="overload-with-other-status"),
     ],
 )
 def test_anthropic_http_error_uses_stream_identity_classification(
@@ -1088,6 +1095,32 @@ def test_anthropic_http_error_uses_stream_identity_classification(
     assert error.error_type == error_type
     assert error.retryable is expected_retryable
     assert error.retry_after_s == 4.0
+
+
+@pytest.mark.parametrize("status", [503, 529])
+@pytest.mark.parametrize("refused", [False, True])
+def test_messages_overload_respects_retry_headers(status: int, refused: bool) -> None:
+    headers = {"retry-after": "12"}
+    if refused:
+        headers["x-should-retry"] = "false"
+    response = httpx.Response(
+        status, headers=headers, json={"type": "error", "error": {"type": "overloaded_error"}}
+    )
+    error = anthropic_module._anthropic_api_error_from_response(
+        response, "Busy", retry_after_seconds(response)
+    )
+    assert error.status_code == status
+    assert error.retryable is (not refused)
+    decision = retry_decision(
+        policy=RetryPolicy(),
+        attempt=1,
+        error=str(error),
+        status_code=error.status_code,
+        retryable=error.retryable,
+        retry_after_s=error.retry_after_s,
+    )
+    assert decision.retry is (not refused)
+    assert decision.delay_seconds == (0.0 if refused else 12.0)
 
 
 @pytest.mark.anyio

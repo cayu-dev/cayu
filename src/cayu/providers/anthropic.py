@@ -1802,6 +1802,10 @@ def _anthropic_retry_metadata(
     canonical_status = _ANTHROPIC_ERROR_STATUS.get(error_type or "")
     if canonical_status is None:
         return transport_status_code, None
+    # A gateway in front of the Messages API may signal overload with HTTP 503.
+    # Preserve the wire status so the caller's retry policy still applies.
+    if transport_status_code == 503 and error_type == "overloaded_error":
+        return transport_status_code, True
     if transport_status_code is not None and transport_status_code != canonical_status:
         return transport_status_code, False
     return canonical_status, error_type in _ANTHROPIC_RETRYABLE_ERRORS
