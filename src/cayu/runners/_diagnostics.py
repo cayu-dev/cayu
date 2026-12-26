@@ -12,6 +12,33 @@ class SubprocessLaunchRefused(OSError):
     """An exec E2BIG refusal positively established at the local spawn boundary."""
 
 
+# What Cayu's own runners, sandbox broker and workspaces raise. A sandbox that isn't made can have
+# any of them as its reason.
+_CAYU_ERROR_TYPE_NAMES = """
+    DockerContainerOwnershipError DockerRuntimeConfigurationError EnvironmentMaterializationError
+    LambdaMicroVMAllocationRecoveryError LambdaMicroVMAllocationTerminated
+    LambdaMicroVMBrowserControlError LambdaMicroVMBrowserWorkloadError
+    LambdaMicroVMClientTokenConflict LambdaMicroVMEndpointThrottled
+    LambdaMicroVMEndpointTransientError LambdaMicroVMLifecycleInProgress
+    LambdaMicroVMOwnershipSuperseded LambdaMicroVMOwnershipUnverified LambdaMicroVMStaleOwnerEpoch
+    LambdaMicroVMSubmissionClosed LocalBranchExistsError LocalRevisionDamagedError
+    LocalRevisionNotFoundError LocalRevisionRetryError LocalRevisionStoreError
+    SandboxAllocationFailedError SandboxArchiveTooLargeError SandboxBrokerError
+    SandboxBrokerRefusedError SandboxBrokerUnavailableError SandboxBusyError SandboxCopyFailedError
+    SandboxHandoverError SandboxKeepFreeUnsupportedError SandboxLeaseLostError
+    SandboxMemoryTooLargeError SandboxMemoryUnsupportedError SandboxNotReadyError
+    SandboxPlacesKeptFreeError SandboxQuotaExceededError SandboxScriptOutputError
+    SidecarEndpointThrottled SidecarEndpointTransientError SidecarLifecycleInProgress
+    SidecarOwnershipSuperseded SidecarOwnershipUnverified SidecarStaleOwnerEpoch
+    WorkspaceBranchClosedError WorkspaceBranchFencedError WorkspaceBranchOperationConflict
+    WorkspaceBranchPublicationError WorkspaceBranchResourceExhaustedError WorkspaceCheckpointError
+    WorkspaceContentTransferError WorkspaceGitEntryObservationUnsupportedError
+    WorkspaceGitModeMismatchError WorkspaceGuardOutputTruncatedError WorkspaceMoveAmbiguousError
+    WorkspaceMoveUnsupportedError WorkspacePathExcludedError WorkspacePreconditionUnsupportedError
+    WorkspaceReadOffsetError WorkspaceReferenceBindingError WorkspaceRevisionMismatchError
+    WorkspaceRevisionObservationLimitExceeded
+"""
+
 # Runtime baseline: Python built-ins, Cayu-owned runner errors, and the SDK
 # exception names of the built-in adapters. External adapters extend the
 # trusted set only through ``register_runner_adapter_identity``.
@@ -84,6 +111,7 @@ _TRUSTED_RUNNER_ERROR_TYPE_NAMES = frozenset(
         "ResourceWarning",
         "RunnerExecutionError",
         "RunnerUnavailableError",
+        "RunnerClosedError",
         "RuntimeError",
         "RuntimeWarning",
         "SandboxException",
@@ -116,7 +144,7 @@ _TRUSTED_RUNNER_ERROR_TYPE_NAMES = frozenset(
         "Warning",
         "ZeroDivisionError",
     }
-)
+) | frozenset(_CAYU_ERROR_TYPE_NAMES.split())
 
 
 def trusted_runner_exception_type_name(error: BaseException) -> str:
@@ -137,6 +165,25 @@ def trusted_runner_error_type_name(value: object) -> str | None:
     if value in _TRUSTED_RUNNER_ERROR_TYPE_NAMES or is_registered_runner_error_type_name(value):
         return value
     return None
+
+
+_KNOWN_UNAVAILABLE_REASONS = frozenset(
+    {
+        # Why a deferred sandbox wasn't made, when no exception did it.
+        "admission_refused",
+        "finalized",
+        "guest_agent_unavailable_after_incomplete_exec",
+        "guest_agent_unavailable_after_signal_9",
+    }
+)
+
+
+def trusted_runner_unavailable_reason(value: object) -> str | None:
+    """Accept only a fixed reason, or the trusted name of the exception that was the reason."""
+
+    if type(value) is str and value in _KNOWN_UNAVAILABLE_REASONS:
+        return value
+    return trusted_runner_error_type_name(value)
 
 
 _RUNNER_FAILURE_PHASES = frozenset(

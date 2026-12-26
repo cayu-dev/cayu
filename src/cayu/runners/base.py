@@ -695,6 +695,10 @@ class _CommandValidationModel(BaseModel):
             _raise_clean_command_validation_failure(validation_failure)
 
 
+class RunnerClosedError(RuntimeError):
+    """A command or file operation reached a runner that is closed, or closing."""
+
+
 class RunnerUnavailableError(RuntimeError):
     """A runner cannot execute commands until it is reconnected or replaced."""
 
@@ -1721,12 +1725,12 @@ class Runner(ABC):
 
     def _ensure_exec_open(self) -> None:
         if self._closed:
-            raise RuntimeError(f"{type(self).__name__} is closed.")
+            raise RunnerClosedError(f"{type(self).__name__} is closed.")
         if self._closing or self._command_cleanups_pending:
-            raise RuntimeError(f"{type(self).__name__} is closed for cleanup.")
+            raise RunnerClosedError(f"{type(self).__name__} is closed for cleanup.")
         if self._exec_closed:
             reason = self._exec_closed_reason or "runner exec path is closed"
-            raise RuntimeError(f"{type(self).__name__} is closed: {reason}")
+            raise RunnerClosedError(f"{type(self).__name__} is closed: {reason}")
 
     def _close_exec(self, reason: str) -> None:
         self._exec_closed = True

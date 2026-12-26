@@ -129,7 +129,11 @@ class EnvironmentMaterializationError(RunnerUnavailableError):
     def __init__(self, message: str, *, reason: str) -> None:
         super().__init__(
             message,
-            diagnostic={"kind": "environment_materialization_failed", "reason": reason},
+            diagnostic={
+                "kind": "environment_materialization_failed",
+                "reason": reason,
+                "error_type": "EnvironmentMaterializationError",
+            },
         )
         self.reason = reason
 

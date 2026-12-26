@@ -133,6 +133,7 @@ from cayu.sessions._operation_records import (
 from cayu.sessions._operation_records import (
     runtime_publication_operation_record_value_digest as runtime_publication_operation_record_value_digest,
 )
+from cayu.sessions._rollup import tool_failure_owner as tool_failure_owner
 from cayu.sessions._runtime_publication import (
     RuntimePublicationEventReference as RuntimePublicationEventReference,
 )
@@ -626,6 +627,7 @@ from cayu.sessions.transcript_queries import TranscriptSnapshot as TranscriptSna
 from cayu.sessions.turns import TurnRequest as TurnRequest
 from cayu.sessions.turns import send_turn as send_turn
 from cayu.sessions.usage import UsageRollupQuery as UsageRollupQuery
+from cayu.tools._failure_owners import ToolFailureOwner as ToolFailureOwner
 
 __all__ = [
     "CHECKPOINT_SCHEMA_VERSION_KEY",
@@ -957,6 +959,7 @@ __all__ = [
     "TerminalSessionEvidenceError",
     "TerminalSessionEvidenceErrorCode",
     "TerminalSessionEvidenceLimits",
+    "ToolFailureOwner",
     "TranscriptPage",
     "TranscriptQuery",
     "TranscriptRecord",
@@ -995,4 +998,5 @@ __all__ = [
     "session_prompt_anatomy_transition",
     "system_prompt_messages_sha256",
     "takes_outside_content",
+    "tool_failure_owner",
 ]

@@ -2020,6 +2020,10 @@ def _utf8_bytes(text: str) -> int:
     return len(text) if text.isascii() else len(text.encode("utf-8"))
 
 
+class WorkspaceGuardOutputTruncatedError(RuntimeError):
+    """The runner cut the guard program's answer short, so the file's state wasn't read."""
+
+
 def _guard_status(
     result: ExecResult,
     *,
@@ -2038,7 +2042,9 @@ def _guard_status(
             f"Failed to {mode} {backend} workspace file: {original_path}: {detail}{hint}"
         )
     if result.stdout_truncated:
-        raise RuntimeError(f"{backend} workspace guard output was truncated: {original_path}")
+        raise WorkspaceGuardOutputTruncatedError(
+            f"{backend} workspace guard output was truncated: {original_path}"
+        )
     head, _, tail = result.stdout.partition("\n")
     return head.strip(), tail
 

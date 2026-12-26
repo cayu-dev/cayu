@@ -83,6 +83,7 @@ from cayu.runners.base import (
     ExecCommand,
     ExecResult,
     RemoteWorkspaceBranchCapability,
+    RunnerClosedError,
     RunnerSystemExecutionMode,
     RunnerWorkloadAuthority,
     RunnerWorkspaceCapabilityT,
@@ -1332,7 +1333,7 @@ class LambdaMicroVMRunner(SidecarProtocolRunner):
         async def owned() -> None:
             async with self._lifecycle_lock:
                 if self._closed or self._closing:
-                    raise RuntimeError("LambdaMicroVMRunner is closed.")
+                    raise RunnerClosedError("LambdaMicroVMRunner is closed.")
                 await operation()
                 if action in {"suspend", "terminate"}:
                     await self._wait_for_lifecycle_state(
@@ -1741,7 +1742,7 @@ class LambdaMicroVMRunner(SidecarProtocolRunner):
 
     def _ensure_lifecycle_open(self) -> None:
         if self._closed or self._closing or self._command_cleanups_pending or self._exec_poisoned:
-            raise RuntimeError("LambdaMicroVMRunner is closed.")
+            raise RunnerClosedError("LambdaMicroVMRunner is closed.")
 
 
 class _LambdaRemoteWorkspaceBranchCapability(RemoteWorkspaceBranchCapability):

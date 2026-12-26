@@ -45,6 +45,7 @@ from cayu.runners.base import (
     ExecCommand,
     ExecResult,
     Runner,
+    RunnerClosedError,
     RunnerCommandRecord,
     RunnerExecutionAdmissionObserver,
     RunnerInteractiveProcess,
@@ -684,7 +685,7 @@ class BrokeredSandboxRunner(Runner):
         """
 
         if self._closed or self._closing:
-            raise RuntimeError("BrokeredSandboxRunner is closed.")
+            raise RunnerClosedError("BrokeredSandboxRunner is closed.")
         if (
             self._exec_poisoned
             or self._command_cleanups_pending

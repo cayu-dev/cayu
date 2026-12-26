@@ -5,7 +5,7 @@ import posixpath
 from typing import Any
 
 from cayu._validation import require_clean_nonblank, require_positive_finite_seconds
-from cayu.runners import DEFAULT_E2B_CWD, E2BWorkspaceCapability, Runner
+from cayu.runners import DEFAULT_E2B_CWD, E2BWorkspaceCapability, Runner, RunnerClosedError
 from cayu.tools.files import MAX_READ_LIMIT_BYTES
 from cayu.workspaces._guest_guard import (
     guard_create,
@@ -261,7 +261,7 @@ class E2BWorkspace(RunnerBoundWorkspace):
         limit: int | None = None,
     ) -> WorkspaceListResult:
         if self._runner.is_closed:
-            raise RuntimeError(f"{type(self._runner).__name__} is closed.")
+            raise RunnerClosedError(f"{type(self._runner).__name__} is closed.")
         pattern = validate_list_pattern(pattern)
         effective_limit = (
             self.default_list_limit if limit is None else _validate_required_limit(limit, "limit")

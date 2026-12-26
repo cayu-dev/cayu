@@ -6,7 +6,7 @@ import posixpath
 from dataclasses import dataclass
 from typing import Any, cast
 
-from cayu._validation import require_nonblank, require_unicode_scalar_text
+from cayu._validation import copy_json_value, require_nonblank, require_unicode_scalar_text
 from cayu.runners.base import ExecCommand, ExecResult, Runner, RunnerUnavailableError
 from cayu.runners.local import LocalRunner
 from cayu.tools._errors import (
@@ -612,10 +612,12 @@ async def _exec_git(
             output_limit_bytes=output_limit_bytes,
         )
     except RunnerUnavailableError as exc:
-        del exc
         return ToolResult(
             content="Runner is unavailable for Git inspection.",
-            structured={"error": "runner_unavailable"},
+            structured={
+                "error": "runner_unavailable",
+                "diagnostic": copy_json_value(exc.diagnostic, "diagnostic"),
+            },
             is_error=True,
         )
     if not isinstance(result, ExecResult):

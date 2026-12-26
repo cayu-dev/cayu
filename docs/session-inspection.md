@@ -1030,6 +1030,31 @@ merged, so the answer doesn't depend on page size; the output lists each group's
 common kinds and counts the rest as one `*`/`other` row, and tables show the top
 `--failure-kinds` (default 10). A rollup page served by an Agent carries every kind.
 
+`cayu.sessions.tool_failure_owner(event)` says who has to act on one `tool.call.failed` or
+`tool.call.blocked` event:
+
+| Owner | Meaning | Examples |
+| --- | --- | --- |
+| `platform` | What Cayu runs the call on failed. | The sandbox was lost, the runner was closed, a tool's durable journal couldn't be written. |
+| `agent` | The call or the Agent's own code has to change. | Arguments the tool can't accept, a tool the request didn't offer, a `KeyError` in a tool, a result that can't be stored. |
+| `unknown` | The evidence doesn't say, or nobody has to fix anything. | A timeout, a policy, a limit, a person's refusal, a stop, an outside service's error, an application's own error code. |
+
+`unknown` is a proper answer: a caller shows it as such and doesn't guess from the message,
+which the function never reads. A timeout is `unknown` because the event doesn't say whether
+the tool, a service it called or the sandbox was slow. An exception a tool lets out, such as
+a `KeyError`, counts as the Agent's unless Cayu gives it another meaning. A `ValueError` is
+`unknown`: a runner, workspace or store can raise it too, and the event doesn't say which
+did. So is any type the table doesn't know, such as a service client's own.
+
+The owner is worked out from the event when it is asked for and isn't stored, so it also
+works on events recorded by an earlier Cayu; one that lacks the evidence is `unknown`. An
+earlier Cayu recorded a sandbox that couldn't be made as an unavailable runner, so there a
+full quota can read as `platform`.
+
+To count failures by owner, load a session's events of these two types and pass each to the
+function. An application's tool can return one of Cayu's own codes as `error` in its
+structured result, such as `invalid_arguments`, to have its owner.
+
 The rollup reads one page of sessions at a time, oldest first, and each session's events in
 byte-bounded pages of only the event types it needs, so memory stays bounded however large
 the store is. `--max-sessions` (default 10,000) stops early; the output then has

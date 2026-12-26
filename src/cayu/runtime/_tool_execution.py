@@ -24,6 +24,11 @@ from cayu.failure_evidence import FailureEvidence, exception_evidence
 from cayu.knowledge.access import agent_knowledge_scope, session_knowledge_labels
 from cayu.resource_access import model_data_access
 from cayu.runners._adapter_identity import trusted_runner_adapter_name
+from cayu.runners._diagnostics import (
+    trusted_runner_error_type_name,
+    trusted_runner_exception_type_name,
+    trusted_runner_unavailable_reason,
+)
 from cayu.runners.base import (
     RunnerExecutionError,
     RunnerUnavailableError,
@@ -1254,8 +1259,12 @@ def _runner_failure_result(
             "type": "cayu.runner_unavailable.v1",
             "adapter": trusted_runner_adapter_name(adapter),
             "status": "unavailable",
-            "error_type": "RunnerUnavailableError",
+            # A tool gets the runner's own failure already renamed; a workspace's comes as it is.
+            "error_type": trusted_runner_error_type_name(source.get("error_type"))
+            or trusted_runner_exception_type_name(error),
         }
+        if reason := trusted_runner_unavailable_reason(source.get("reason")):
+            diagnostic["reason"] = reason
         error_code = "runner_unavailable"
     else:
         diagnostic = copy_durable_json_object(

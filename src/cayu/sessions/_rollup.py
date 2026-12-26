@@ -62,6 +62,17 @@ from cayu.sessions.event_queries import EventOrder, EventQuery, EventQueryResult
 from cayu.sessions.queries import SessionOrder, SessionQuery
 from cayu.sessions.records import EventRecord, Session, SessionStatus
 from cayu.sessions.store import SessionStore
+from cayu.tools._failure_owners import (
+    BLOCK_OWNERS,
+    CODE_FIELDS,
+    CODE_OWNERS,
+    EXCEPTION_OWNERS,
+    ISOLATED_OWNERS,
+    RUNNER_ERROR_OWNERS,
+    RUNNER_REASON_OWNERS,
+    WRONG_REFERENCE_REASONS,
+    ToolFailureOwner,
+)
 
 ROLLUP_MAX_SESSIONS_PER_PAGE = 500
 # Distinct (tool, kind) failure counts one group keeps; the rest are counted as "other".
@@ -990,6 +1001,65 @@ def tool_failure_kind(event: Event) -> str:
     if isinstance(result, dict) and result.get("is_error") is True:
         return "tool_error"
     return "unknown"
+
+
+def tool_failure_owner(event: Event) -> ToolFailureOwner:
+    """Who has to act on a failed or blocked tool call, from the structured evidence only.
+
+    ``platform``: a sandbox, runner or workspace failed. ``agent``: the call or the Agent's own
+    code has to change. ``unknown``: the evidence doesn't say, or nobody has to fix anything, as
+    for a timeout, a rule, a limit, a stop or an outside service's error. It is an answer, not a
+    gap: messages are never read to avoid it. ``cayu.tools._failure_owners`` decides each one.
+    """
+
+    payload = event.payload
+    blocked_by = _identifier(payload.get("blocked_by")) or ""
+    if event.type == EventType.TOOL_CALL_BLOCKED:
+        # Arguments that don't match the tool's schema are refused as a policy denial.
+        invalid = _mapping(payload.get("metadata")).get("reason") == "invalid_arguments"
+        if invalid and payload.get("denied_by") == "tool_policy" and not blocked_by:
+            return "agent"
+        return BLOCK_OWNERS.get(blocked_by, "unknown")
+    if blocked_by:
+        wrong = _identifier(payload.get("reason")) in WRONG_REFERENCE_REASONS
+        return "agent" if wrong and blocked_by.startswith("targeted_tool_") else "unknown"
+    evidence = _mapping(payload.get("failure_evidence"))
+    structured = _mapping(_mapping(payload.get("result")).get("structured"))
+    stopped = (payload.get("interrupted"), structured.get("timed_out"), structured.get("cancelled"))
+    if True in stopped or evidence.get("classification") == "interruption":
+        return "unknown"
+    if isolated := _identifier(payload.get("isolated_tool_failure_code")):
+        return ISOLATED_OWNERS.get(isolated, "unknown")
+    # What the runner says of itself comes first: the exception and the code that carry it are the
+    # same for a lost sandbox, a full quota and a refused timeout.
+    diagnostic = _mapping(structured.get("diagnostic"))
+    for key in ("reason", "errno_code"):
+        if (under := _identifier(diagnostic.get(key))) in RUNNER_REASON_OWNERS:
+            return RUNNER_REASON_OWNERS[under]
+    if raised := _identifier(diagnostic.get("error_type")):
+        return RUNNER_ERROR_OWNERS.get(raised, "unknown")
+    types = evidence.get("exception_types")
+    names = [_identifier(name) or "" for name in types] if isinstance(types, list) else []
+    owners = {EXCEPTION_OWNERS.get(name, "unknown") for name in names}
+    # A command that ended well, whose output the artifact store failed to keep.
+    unstored = structured.get("output_artifact_status") == "failed"
+    if "platform" in owners or (unstored and structured.get("exit_code_admitted") is True):
+        return "platform"
+    if code := next(filter(None, (_identifier(structured.get(key)) for key in CODE_FIELDS)), None):
+        return CODE_OWNERS.get(code, "unknown")
+    if payload.get("terminal_outcome") == "invalid_tool_output":
+        # Set only when the value the tool returned is what was wrong.
+        returned = "durable_value_error_code" in payload or (
+            "portable_result_evidence_incomplete" in structured
+        )
+        return "agent" if returned else "unknown"
+    # Every type counts: a tool's KeyError raised from a refused connection isn't its bug.
+    complete = evidence.get("truncated") is not True
+    return "agent" if complete and owners == {"agent"} else "unknown"
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 async def _events(store: SessionStore, session_id: str) -> AsyncIterator[EventRecord]:
