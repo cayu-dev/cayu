@@ -17561,6 +17561,83 @@ unpinned artifacts. Other owners continue to block collection. Failed captures m
 leave conservative pins that must be reconciled before cleanup; elapsed time and
 process death never release them.
 
+## Content-named revisions of local folders
+
+`LocalRevisionStore(root)` keeps immutable copies of folders, each under the
+digest of its files. Use it when an application produces finished versions of a
+folder, such as an agent's prompts and code, and has to open exactly one of them
+again later, from any process and without a session.
+
+```python
+import shutil
+from cayu.workspaces import LocalRevisionStore
+
+store = LocalRevisionStore("/data/revisions")
+revision = await store.add_revision("agent", ignore=shutil.ignore_patterns(".git"))
+found = await store.open_revision(revision.id)
+text = (found.path / "prompts" / "system.md").read_text()
+```
+
+[`examples/local_revision_store.py`](../examples/local_revision_store.py) runs the
+whole life of a revision without credentials.
+
+- **The id** is `sha256:` and the digest of every path, its bytes and whether it is
+  executable: the revision `observe_deterministic_workspace()` reports for the same
+  files. Equal files are one revision, stored once. Owners, times, other mode bits
+  and empty folders are not part of it.
+- **`add_revision(folder, ignore=...)`** copies the folder, reads it a second time and
+  raises `LocalRevisionRetryError` when the two differ. `ignore` works as it does for
+  `shutil.copytree` and is asked in both passes: it gets the folder as you spelled it
+  (`agent`, then `agent/prompts`) and the names in it. What it raises reaches the caller
+  as it is, and nothing is stored. A single string as its answer is refused. Links, special files, files with more
+  than one hard link, names that are not UTF-8 and names that differ only in case are
+  refused by name unless `ignore` leaves them out. A path that leads to another folder
+  after the copy counts as a change too. A cancelled call finishes first, so
+  the revision may be there afterwards.
+- **`open_revision(id)`** and **`revision.verify()`** read every file and raise
+  `LocalRevisionDamagedError` when the files are not the ones the id names. A disk that
+  drops execute bits or changes names shows up here. A damaged revision is never
+  replaced: delete it, then add the folder again. The stored files are read-only, which
+  doesn't stop a process of the same user from changing them.
+- **Damage or a disk error.** Everything readable that differs from what was stored is
+  damage: changed bytes or modes, and a missing, extra or replaced entry, whatever kind
+  it is now. Files that can't be read, for lack of permission or because of an I/O
+  error, are not judged: the `OSError` is raised as it is. An I/O error can also come
+  after the revision was renamed into place or away. The error then carries a note that
+  says so, and calling again is safe.
+- **`list_revisions()`** goes by name and reads no files, so it lists a damaged revision
+  too. Entries the store didn't make, a link or a file under a revision's name among
+  them, are returned as `unrecognized`, and `delete_revision` leaves them alone. A root
+  that doesn't exist yet is an empty store.
+- **`delete_revision(id)`** deletes at once, also while another process reads the
+  files. That reader's `open_revision` reports "not found", not damage. Files that can't
+  be deleted at once stay behind for `delete_leftovers()`.
+- **`delete_leftovers()`** deletes what a killed process left in `staging/`. An entry
+  whose lock is held stays and is returned as `in_use`; an entry of an unknown kind
+  stays and is returned as `unrecognized`. A process killed just before it lets go of
+  its lock can also leave an empty file in `locks/`. It does no harm and stays.
+
+A revision appears and disappears by one rename, so a killed process leaves either a
+whole revision or none. The store has no limits, no timer and no record of who uses a
+revision: the application decides what to delete. A store that a newer Cayu wrote in
+another format is refused, and nothing in it changes.
+
+The store needs POSIX file operations; on Windows the constructor raises `RuntimeError`.
+Processes and containers that share the root exclude each other through lock files in
+the root itself.
+
+On a network disk the store doesn't promise more than the disk does:
+
+- A process that is cut off can lose its lock and go on. No result depends on a lock,
+  so the worst case is that `delete_leftovers()` takes away a live copy and its
+  `add_revision` raises `LocalRevisionRetryError`. Call `delete_leftovers()` there when
+  nothing else uses the store.
+- Another machine may see a new revision, or the end of a deleted one, only after its
+  cached folder listing expires. "Not found" can be out of date for that long.
+- The second read of a folder can't notice another machine's write that this machine
+  doesn't see yet. Add a folder on the machine that wrote it.
+- The disk has to rename folders atomically and sync them on request.
+
 ## Workspace
 
 Filesystem boundary. For coding agents this is often a target repo. For document/data agents this may be a working directory where tools create intermediate outputs.

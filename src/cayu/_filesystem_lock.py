@@ -17,7 +17,8 @@ def cooperative_path_lock(
     root: Path,
     relative_path: str,
     *,
-    lock_directory_name: str,
+    lock_directory_name: str | None = None,
+    lock_directory: Path | None = None,
     shared: bool = False,
     blocking: bool = True,
     retain_on_exit: Callable[[], bool] | None = None,
@@ -34,21 +35,34 @@ def cooperative_path_lock(
     locks can't take the option, because no shared holder knows whether it is
     the last one. A retained lock keeps its file. On Windows an open file can't
     be deleted, so the option changes nothing there.
+
+    With ``lock_directory`` in place of ``lock_directory_name`` the lock files
+    are in that folder and named by the path alone. Processes that share the
+    folder then exclude each other even when their temporary directories or the
+    device numbers of ``root`` differ, as in two containers with one volume.
+    That folder has to exist: made here, it could appear in a place that was
+    moved or deleted meanwhile.
     """
 
+    if (lock_directory is None) == (lock_directory_name is None):
+        raise ValueError("Pass either lock_directory_name or lock_directory.")
     if remove_on_release and shared:
         raise ValueError("A shared lock cannot remove its lock file on release.")
     remove = remove_on_release and os.name != "nt"
-    root_info = root.stat()
     normalized_path = unicodedata.normalize(
         "NFC",
         relative_path.replace("\\", "/"),
     ).casefold()
-    key = hashlib.sha256(
-        f"{root_info.st_dev}:{root_info.st_ino}\0{normalized_path}".encode()
-    ).hexdigest()
-    lock_root = Path(tempfile.gettempdir()) / lock_directory_name
-    lock_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if lock_directory is None:
+        assert lock_directory_name is not None
+        root_info = root.stat()
+        identity = f"{root_info.st_dev}:{root_info.st_ino}\0{normalized_path}"
+        lock_root = Path(tempfile.gettempdir()) / lock_directory_name
+        lock_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    else:
+        identity = normalized_path
+        lock_root = lock_directory
+    key = hashlib.sha256(identity.encode()).hexdigest()
     lock_path = lock_root / key
     descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     acquired = False

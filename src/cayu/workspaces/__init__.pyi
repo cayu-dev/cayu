@@ -144,6 +144,15 @@ from cayu.workspaces.references import WorkspaceReferenceBinding as WorkspaceRef
 from cayu.workspaces.references import (
     WorkspaceReferenceBindingError as WorkspaceReferenceBindingError,
 )
+from cayu.workspaces.revision_store import LocalRevision as LocalRevision
+from cayu.workspaces.revision_store import LocalRevisionDamagedError as LocalRevisionDamagedError
+from cayu.workspaces.revision_store import LocalRevisionFile as LocalRevisionFile
+from cayu.workspaces.revision_store import LocalRevisionLeftovers as LocalRevisionLeftovers
+from cayu.workspaces.revision_store import LocalRevisionList as LocalRevisionList
+from cayu.workspaces.revision_store import LocalRevisionNotFoundError as LocalRevisionNotFoundError
+from cayu.workspaces.revision_store import LocalRevisionRetryError as LocalRevisionRetryError
+from cayu.workspaces.revision_store import LocalRevisionStore as LocalRevisionStore
+from cayu.workspaces.revision_store import LocalRevisionStoreError as LocalRevisionStoreError
 from cayu.workspaces.revisions import (
     WorkspaceDirectMutationReconciliation as WorkspaceDirectMutationReconciliation,
 )

@@ -279,6 +279,10 @@ Running, interrupted and other non-terminal sessions are never selected.
 Resources without a durable owner record (for example a container whose
 session row was removed by hand) are not touched.
 
+A [`LocalRevisionStore`](runtime-contracts.md#content-named-revisions-of-local-folders)
+belongs to the application, not to a session. Retention never deletes from it; the
+application calls `delete_revision()` and `delete_leftovers()`.
+
 ## Knowledge
 
 Knowledge entries with an `expires_at` stop showing up in search and reads once it

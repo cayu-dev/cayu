@@ -413,6 +413,13 @@
           "SavingsPercentageState",
           "compare_paired_cost_quality"
         ],
+        "cayu.budgets.reservation_reads": [
+          "BudgetKeyTotal",
+          "BudgetLimitTotal",
+          "BudgetReservationCursor",
+          "BudgetReservationEntry",
+          "BudgetReservationPage"
+        ],
         "cayu.budgets.run_limits": [
           "RunLimits",
           "copy_run_limits",
@@ -503,6 +510,9 @@
         "cayu.collaboration._host": [
           "CollaborationHost"
         ],
+        "cayu.collaboration._host_failures": [
+          "HostFailure"
+        ],
         "cayu.collaboration._host_ownership": [
           "HostOwnershipLimits"
         ],
@@ -592,12 +602,14 @@
         ],
         "cayu.collaboration.exports": [
           "ExportLimits",
+          "RequestExportCapacityExceeded",
           "SessionExportAcceptance",
           "SessionExportAcceptanceReader",
           "SessionExportAccessContext",
           "SessionExportAuthorization",
           "SessionExportCapacityExceeded",
           "SessionExportConflict",
+          "SessionExportContended",
           "SessionExportDenied",
           "SessionExportIntent",
           "SessionExportNamespace",
@@ -611,6 +623,7 @@
           "SessionExportRuntimeOrigin",
           "SessionExportSettlementReceipt",
           "SessionExportSettlementRequest",
+          "SessionExportStoreBusy",
           "SessionExportUnavailable"
         ],
         "cayu.collaboration.lifecycle": [
@@ -655,6 +668,7 @@
           "CollaborationInitialization",
           "CollaborationLimits",
           "CollaborationNotInitialized",
+          "CollaborationStoreBusy",
           "CollaborationUnavailable",
           "ParticipantAlias",
           "ParticipantAliasChange",
@@ -875,6 +889,9 @@
           "EmailContent",
           "EmailError"
         ],
+        "cayu.connectors.email.replies": [
+          "resume_on_reply"
+        ],
         "cayu.connectors.email.toolkit": [
           "approval_policy",
           "review_fields",
@@ -941,6 +958,7 @@
         "cayu.connectors.github.pulls": [
           "CheckState",
           "CheckWorkflowRun",
+          "CommitChecks",
           "FactGap",
           "PullCheck",
           "PullChecks",
@@ -948,12 +966,17 @@
           "PullRequestFacts",
           "PullRequestList",
           "PullReview",
+          "PullReviewComment",
+          "PullReviewThread",
+          "PullReviewThreads",
           "PullState",
           "list_pulls",
           "page_too_slow",
           "pull_facts_fragment",
           "pull_facts_from_graphql",
-          "read_pull"
+          "read_commit_checks",
+          "read_pull",
+          "read_review_threads"
         ],
         "cayu.connectors.github.toolkit": [
           "approval_policy",
@@ -1434,6 +1457,7 @@
           "CodingAdmissionProbe",
           "CodingCommandAuthority",
           "CodingDependencyInput",
+          "CodingDependencyProject",
           "CodingFixedEnvironmentVariable",
           "CodingToolchainError",
           "CodingToolchainEvidencePolicy",
@@ -1513,6 +1537,10 @@
           "EnvironmentRebuildMismatch",
           "EnvironmentRebuildRecord",
           "EnvironmentRebuildRequest"
+        ],
+        "cayu.environments.repository_toolchains": [
+          "CodingRepository",
+          "inspect_coding_repository"
         ],
         "cayu.environments.shared_allocations": [
           "AllocationSharingScope",
@@ -1604,6 +1632,7 @@
         "IMMUTABLE_INPUT_FORMAT_VERSION",
         "MAX_ENVIRONMENT_PROGRESS_COUNTER",
         "NO_ENVIRONMENT",
+        "PACKAGE_REGISTRY_HOSTS",
         "SharedAllocationRunState",
         "SharedAllocationState"
       ]
@@ -2139,6 +2168,7 @@
           "ProjectImprovementError",
           "ProjectObjectivesV1",
           "discover_project_improvement",
+          "editing_scope_allows_path",
           "load_project_improvement",
           "load_project_objectives",
           "project_improvement_document",
@@ -2292,6 +2322,9 @@
           "captured_evaluation_result_from_json",
           "eval_result_projection",
           "validate_captured_result_for_corpus"
+        ],
+        "cayu.evals.revisions": [
+          "source_files_revision"
         ],
         "cayu.evals.run_cost": [
           "EvalCostDifference",
@@ -3213,11 +3246,14 @@
           "EventWatcherDeadLetter",
           "EventWatcherDelivery",
           "EventWatcherDeliveryStatus",
+          "EventWatcherIdleReason",
+          "EventWatcherIdleResult",
           "EventWatcherLeaseLost",
           "EventWatcherRunResult",
           "EventWatcherState",
           "EventWatcherStore",
           "InMemoryEventWatcherStore",
+          "run_event_watchers_until_idle",
           "serve_event_watchers"
         ]
       },
@@ -3938,6 +3974,10 @@
           "ContinuationTicket",
           "ContinuationWait"
         ],
+        "cayu.sessions.active_time": [
+          "active_seconds",
+          "active_time_limit"
+        ],
         "cayu.sessions.authority": [
           "CheckpointRootFieldGuard",
           "CheckpointRootFieldProjection",
@@ -4282,6 +4322,7 @@
         "CHILD_SESSION_RESULT_REFERENCE_VERSION",
         "CONTEXT_VIEW_CONTRACT_VERSION",
         "CONTEXT_VIEW_STORE_VERSION",
+        "CONTEXT_VIEW_WHOLE_HISTORY",
         "CURRENT_CHECKPOINT_SCHEMA_VERSION",
         "CheckpointTransform",
         "DEFAULT_CHILD_SESSION_RESULT_MAX_CHARS",
@@ -4895,6 +4936,9 @@
           "task_create_with_execution_source",
           "task_invocation_for_create"
         ],
+        "cayu.tasks.deletion": [
+          "TaskNotDeletable"
+        ],
         "cayu.tasks.dispatch": [
           "DispatchHandle",
           "DispatchRequest",
@@ -4959,7 +5003,9 @@
         ],
         "cayu.tasks.once": [
           "TaskOnce",
-          "create_task_once"
+          "TaskUnlessActive",
+          "create_task_once",
+          "create_task_unless_active"
         ],
         "cayu.tasks.operations": [
           "TaskCreationConflict",
@@ -5091,6 +5137,7 @@
           "CompletionDecisionApplicationReceipt"
         ],
         "cayu.tasks.worker": [
+          "TaskDeferred",
           "TaskHandlerOutcome",
           "complete_managed_task",
           "fail_managed_task",
@@ -5842,6 +5889,17 @@
           "WorkspaceReferenceBinding",
           "WorkspaceReferenceBindingError"
         ],
+        "cayu.workspaces.revision_store": [
+          "LocalRevision",
+          "LocalRevisionDamagedError",
+          "LocalRevisionFile",
+          "LocalRevisionLeftovers",
+          "LocalRevisionList",
+          "LocalRevisionNotFoundError",
+          "LocalRevisionRetryError",
+          "LocalRevisionStore",
+          "LocalRevisionStoreError"
+        ],
         "cayu.workspaces.revisions": [
           "WorkspaceDirectMutationReconciliation",
           "WorkspaceForkLineage",
@@ -5955,6 +6013,15 @@
         "cayu.approvals.tools": [
           "ToolApprovalDecision",
           "ToolApprovalRequest"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
+    "cayu.approvals.user_input": {
+      "defined_in": {
+        "cayu.approvals.user_input": [
+          "UserInputResponse"
         ]
       },
       "identities": {},
@@ -6227,6 +6294,7 @@
       "defined_in": {
         "cayu.deadlines": [
           "ExecutionDeadline",
+          "ExecutionDeadlineExceeded",
           "HandlerTimeLimit",
           "current_handler_time_limit"
         ]
@@ -6829,6 +6897,15 @@
       "identities": {},
       "present": []
     },
+    "cayu.knowledge.reliance": {
+      "defined_in": {
+        "cayu.knowledge.reliance": [
+          "knowledge_relied_on"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
     "cayu.knowledge.semantic_watch": {
       "defined_in": {
         "cayu.knowledge.semantic_watch": [
@@ -6840,6 +6917,18 @@
       },
       "identities": {},
       "present": []
+    },
+    "cayu.knowledge.upkeep": {
+      "defined_in": {
+        "cayu.knowledge.upkeep": [
+          "count_knowledge_upkeep",
+          "knowledge_upkeep"
+        ]
+      },
+      "identities": {},
+      "present": [
+        "KNOWLEDGE_UPKEEP_PROMPT"
+      ]
     },
     "cayu.managed_settings": {
       "defined_in": {
@@ -7472,6 +7561,18 @@
       "identities": {},
       "present": []
     },
+    "cayu.sessions.pending_action_contracts": {
+      "defined_in": {
+        "cayu.sessions.pending_action_contracts": [
+          "PendingActionQuery"
+        ],
+        "cayu.sessions.records": [
+          "PendingActionKind"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
     "cayu.sessions.records": {
       "defined_in": {
         "cayu.sessions.records": [
@@ -7496,6 +7597,22 @@
       "defined_in": {
         "cayu.sessions.store": [
           "SessionStore"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
+    "cayu.standing": {
+      "defined_in": {
+        "cayu.standing": [
+          "StandingAgent",
+          "StandingScope",
+          "register_standing_agent",
+          "register_standing_deployment",
+          "standing_session_id"
+        ],
+        "cayu.standing_deployment": [
+          "StandingDeployment"
         ]
       },
       "identities": {},
@@ -7581,6 +7698,15 @@
       "identities": {},
       "present": []
     },
+    "cayu.tasks.bulk_cancellation": {
+      "defined_in": {
+        "cayu.tasks.bulk_cancellation": [
+          "cancel_tasks"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
     "cayu.tasks.cloud_worker_exits": {
       "defined_in": {
         "cayu.tasks.cloud_worker_exits": [
@@ -7641,6 +7767,13 @@
       "identities": {},
       "present": []
     },
+    "cayu.tasks.worker": {
+      "defined_in": {},
+      "identities": {},
+      "present": [
+        "TaskHandler"
+      ]
+    },
     "cayu.testing.base": {
       "defined_in": {
         "cayu.testing.base": [
@@ -7655,6 +7788,24 @@
       "defined_in": {
         "cayu.tools._browser_control_transport": [
           "_private_transport_logger"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
+    "cayu.tools.background": {
+      "defined_in": {
+        "cayu.tools._background_capture": [
+          "BackgroundCapture"
+        ],
+        "cayu.tools._background_stream": [
+          "BackgroundStream",
+          "BackgroundUpdate"
+        ],
+        "cayu.tools.background": [
+          "BackgroundEvent",
+          "BackgroundResult",
+          "background_tool"
         ]
       },
       "identities": {},
@@ -7759,6 +7910,16 @@
       "identities": {},
       "present": []
     },
+    "cayu.tools.monitor": {
+      "defined_in": {
+        "cayu.tools.monitor": [
+          "MonitorEvent",
+          "monitor_tool"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
     "cayu.tools.named_checks": {
       "defined_in": {
         "cayu.tools.named_checks": [
@@ -7777,6 +7938,19 @@
       },
       "identities": {},
       "present": []
+    },
+    "cayu.tools.reminders": {
+      "defined_in": {
+        "cayu.tools.reminders": [
+          "ReminderDestination",
+          "ReminderEvent",
+          "reminder_tool"
+        ]
+      },
+      "identities": {},
+      "present": [
+        "REMINDER_TASK_TYPE"
+      ]
     },
     "cayu.tools.search": {
       "defined_in": {

@@ -42,6 +42,7 @@ corresponding credentials or service.
 ## Execution environments
 
 - [`sync_binding_local.py`](sync_binding_local.py) — local workspace synchronization.
+- [`local_revision_store.py`](local_revision_store.py) — immutable, content-named copies of a folder.
 - [`docker_interrupt_live.py`](docker_interrupt_live.py) — Docker interruption behavior.
 - [`e2b_runner_live.py`](e2b_runner_live.py) and
   [`e2b_workspace_live.py`](e2b_workspace_live.py) — E2B execution and workspaces.

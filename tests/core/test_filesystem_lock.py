@@ -224,3 +224,44 @@ def test_removing_lock_keeps_processes_exclusive(tmp_path: Path, lock_directory:
     assert [contender.returncode for contender in contenders] == [0] * 4, results
     assert [stdout for stdout, _ in results] == ["done\n"] * 4
     assert list(lock_directory.iterdir()) == []
+
+
+def _shared_lock(root: Path, lock_directory: Path):
+    return cooperative_path_lock(
+        root, "object", lock_directory=lock_directory, blocking=False, remove_on_release=True
+    )
+
+
+def test_lock_directory_excludes_whatever_the_temporary_directory_and_root_are(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One volume in two containers: other temporary directory, other device numbers.
+    roots = [tmp_path / "one", tmp_path / "two"]
+    locks = tmp_path / "locks"
+    with pytest.raises(FileNotFoundError), _shared_lock(tmp_path, locks):
+        raise AssertionError("Entered with a lock folder that doesn't exist")
+    for folder in (*roots, locks):
+        folder.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(roots[0]))
+    with _shared_lock(roots[0], locks):
+        monkeypatch.setattr(tempfile, "tempdir", str(roots[1]))
+        with pytest.raises(BlockingIOError), _shared_lock(roots[1], locks):
+            raise AssertionError("Contender entered another owner's lock")
+        assert len(list(locks.iterdir())) == 1
+    with _shared_lock(roots[1], locks):
+        pass
+    assert [list(root.iterdir()) for root in roots] == [[], []]
+
+
+@pytest.mark.parametrize("both", [True, False])
+def test_lock_needs_exactly_one_place_for_its_files(tmp_path: Path, both: bool) -> None:
+    with (
+        pytest.raises(ValueError, match="either"),
+        cooperative_path_lock(
+            tmp_path,
+            "object",
+            lock_directory_name="cayu-test-locks" if both else None,
+            lock_directory=tmp_path / "locks" if both else None,
+        ),
+    ):
+        raise AssertionError("Entered without one lock location")
