@@ -7,6 +7,7 @@ import contextvars
 from uuid import uuid4
 
 import pytest
+from tests.core.interruption_cascade_support import checkpoint_after_the_cascade
 from tests.core.test_approval_pause_stop import (
     _approve,
     _break_the_first_publication,
@@ -353,7 +354,7 @@ async def _fail_a_run(
         if then is not None:
             await then(other or app, session_id)
         session = await sessions.load(session_id)
-        checkpoint = await sessions.load_checkpoint(session_id) or {}
+        checkpoint = await checkpoint_after_the_cascade(sessions, session_id)
         records = await sessions.query_events(EventQuery(session_id=session_id, limit=500))
         events = [record.event for record in records][earlier:]
         pending = await sessions.query_pending_actions(PendingActionQuery(session_id=session_id))
@@ -676,7 +677,7 @@ async def _fail_while_a_round_is_open(
             stop.run_ended.set()
             stopped = await asyncio.gather(*stop.landed, return_exceptions=True)
         assert faults == ["result", "read"] and len(stopped) == (where is not None)
-        checkpoint = await sessions.load_checkpoint(session_id)
+        checkpoint = await checkpoint_after_the_cascade(sessions, session_id)
         asked.clear()
         seen = {
             "status": (await sessions.load(session_id)).status,
@@ -803,7 +804,7 @@ async def _fail_beside_a_recovered_approval(
         return await deliver(self, events)
 
     async def held() -> dict:
-        checkpoint = await sessions.load_checkpoint(session_id)
+        checkpoint = await checkpoint_after_the_cascade(sessions, session_id)
         return {
             "status": (await sessions.load(session_id)).status,
             "pending": sorted(key for key in checkpoint if key.startswith("pending_tool_")),

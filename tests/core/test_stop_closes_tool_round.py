@@ -12,6 +12,7 @@ import contextvars
 from typing import Any
 
 import pytest
+from tests.core.interruption_cascade_support import checkpoint_after_the_cascade
 from tests.core.test_approval_pause_stop import _comparable, _StableApprovalPolicy
 from tests.core.test_sleep_until import _collect, _StableScriptedProvider
 from tests.runtime.runtime_tool_support import SideEffectTool
@@ -160,7 +161,7 @@ async def _stop(
             # at an event delivered before the stop makes the stop time out.
             assert [event.type for event in receipt] == [EventType.SESSION_INTERRUPTED]
 
-        checkpoint = await store.load_checkpoint(_SESSION_ID) or {}
+        checkpoint = await checkpoint_after_the_cascade(store, _SESSION_ID)
         records = await store.query_events(EventQuery(session_id=_SESSION_ID, limit=500))
         events = [record.event for record in records]
         pending = await store.query_pending_actions(PendingActionQuery(session_id=_SESSION_ID))

@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
+from tests.core.interruption_cascade_support import checkpoint_after_the_cascade
 from tests.core.test_foreground_subagent_recovery import _app as _app_with_a_child
 from tests.core.test_foreground_subagent_recovery import _Provider
 from tests.core.test_sleep_until import _Clock, _collect, _StableScriptedProvider
@@ -432,7 +433,7 @@ async def _stop_an_approval(
                 inactive_for_seconds=DEFAULT_ORPHANED_SESSION_INACTIVE_AFTER_SECONDS
             )
         session = await sessions.load(session_id)
-        checkpoint = await sessions.load_checkpoint(session_id) or {}
+        checkpoint = await checkpoint_after_the_cascade(sessions, session_id)
         records = await sessions.query_events(EventQuery(session_id=session_id, limit=500))
         events = [record.event for record in records]
         asked = [

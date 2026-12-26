@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 from tests.core import test_failure_publication_stop
+from tests.core.interruption_cascade_support import checkpoint_after_the_cascade
 from tests.core.test_approval_pause_stop import _comparable
 from tests.core.test_failure_publication_stop import (
     _break_or_answer,
@@ -164,7 +165,7 @@ async def _end_a_setup(
             stopped = await asyncio.gather(*stop.landed, return_exceptions=True)
         assert len(stopped) == (where is not None)
         session = await sessions.load(session_id)
-        checkpoint = await sessions.load_checkpoint(session_id) or {}
+        checkpoint = await checkpoint_after_the_cascade(sessions, session_id)
         records = await sessions.query_events(EventQuery(session_id=session_id, limit=500))
         # How far the environment came is not part of how the session ends.
         events = [
@@ -378,7 +379,7 @@ async def _stop_a_resume_beside_an_open_round(stores, monkeypatch, ends: str) ->
             stop.run_ended.set()
             await asyncio.gather(*stop.landed, return_exceptions=True)
         assert broken and stop.landed
-        checkpoint = await sessions.load_checkpoint(session_id)
+        checkpoint = await checkpoint_after_the_cascade(sessions, session_id)
         records = await sessions.query_events(EventQuery(session_id=session_id, limit=500))
         seen = {
             "status": (await sessions.load(session_id)).status,
