@@ -671,6 +671,46 @@ started in the block), and a `TaskRetryPolicy` gets a retryable attempt. Catch
 `ExecutionDeadlineExceeded` around the block to settle the task yourself. The
 worker's own limit still bounds the whole call.
 
+### One time limit across retries, without a person's wait
+
+A run's deadline ends with its session, and `max_elapsed_seconds` counts the days a
+person may take to answer. To give one item a total time at work, however many sessions
+it takes, wrap each attempt in `active_time_limit`:
+
+```python
+from cayu import Message, RunRequest, run_to_completion
+from cayu.deadlines import ExecutionDeadlineExceeded
+from cayu.sessions import SessionQuery, active_time_limit
+
+ITEM_LIMIT_S = 1800  # All attempts at one item together.
+
+
+async def attempt_item(app, item_id, request):
+    labels = {"item": item_id}  # On every attempt; the limit finds them by it.
+    try:
+        async with active_time_limit(app.session_store, ITEM_LIMIT_S,
+                                     sessions=SessionQuery(labels=labels)):
+            return await run_to_completion(app, RunRequest(
+                agent_name="invoices", messages=[Message.text("user", request)], labels=labels))
+    except ExecutionDeadlineExceeded:
+        return None  # Nothing left: give the item up.
+```
+
+It adds up the active time each turn recorded in the earlier sessions, which leaves out
+every pause, so it survives a restart. The new session gets the rest and ends
+`session.interrupted` when that runs out. If it pauses for a person, answering gives it
+back the time it had left; waiting for a webhook or a timer doesn't extend its deadline.
+Leave `execution_deadline` off the run, since a run's own deadline replaces this one. The
+worker's limits still apply. To continue a session whose time is up, with
+`deliver_outside_content` for example, call it inside `active_time_limit` as well; outside
+it, no run starts. Run one attempt at an item at a time; two at once each get the whole
+remainder. Deleting a session deletes its time. `active_seconds(store, query)` returns the
+time used so far.
+
+Once the limit has ended an attempt, entering `active_time_limit` raises, so the next
+attempt isn't started. The recorded time alone would leave a little each time, because
+starting a session takes time that no turn records.
+
 ## Spend cap
 
 ```python
@@ -694,6 +734,53 @@ At the cap the session stops `interrupted` with `session.limit_reached`, and
 that step's tool calls never run. Spend from every process that ran the
 session counts. Unpriced models are refused unless the limit sets
 `allow_unpriced=True`. Deep guide: `cayu guide references#cost-control`.
+
+## Cancel a whole job
+
+Give every task and session of one job the same label, then cancel by it:
+
+```python
+from cayu.sessions import SessionQuery, SessionStatus, SessionStatusConflict
+from cayu.tasks import TaskCreate, TaskQuery
+from cayu.tasks.bulk_cancellation import cancel_tasks
+
+
+async def submit_item(app, job_id, item_id, request):
+    await app.create_task(TaskCreate(task_id=f"{job_id}-{item_id}", type="invoice-job",
+                                     input={"request": request}, labels={"job": job_id}))
+
+
+async def cancel_job(app, job_id, reason):  # Stop submitting items first.
+    job = {"job": job_id}
+    result = await cancel_tasks(app.task_store, TaskQuery(labels=job), wait_seconds=30)
+    # An item that paused for a person has finished its task; end its session. Runs
+    # carry the label too: RunRequest(..., labels=job).
+    query = SessionQuery(labels=job, status=SessionStatus.INTERRUPTED)
+    still_open = {}
+    while True:
+        page = await app.session_store.list_sessions(query)
+        for session in page.sessions:
+            if session.parent_session_id is not None:
+                continue  # Closing its parent closes a waiting subagent.
+            try:
+                await app.close_session(session.id, reason=reason)
+            except SessionStatusConflict as conflict:
+                still_open[session.id] = str(conflict)
+        if page.next_cursor is None:
+            return result, still_open  # result.done: every matching task has finished.
+        query = query.model_copy(update={"cursor": page.next_cursor})
+```
+
+Queued items are cancelled at once. A running one is asked to stop, as `cayu task cancel`
+does, and is in `result.stopping` if its worker hadn't stopped it when the wait ended: call
+again until `result.done`. `result.refused` says why a task can't be cancelled here (one
+with a managed schedule, for instance), and `has_more` that over 1,000 matched, so call
+again. `still_open` has the sessions that couldn't be closed and why: one asleep on
+`sleep_until`, for instance, has to be interrupted first. An item that finished first keeps
+its result. `cayu task cancel --label job=JOB_ID
+--wait 30` cancels the tasks from a terminal, but leaves paused sessions. A task's labels
+also decide which scoped members see it and which knowledge it reads, so check your access
+rules before you add one.
 
 ## Reuse finished sessions on a rerun
 

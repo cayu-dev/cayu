@@ -1,6 +1,8 @@
 """Explicit public exports; implementations load on first access."""
 
 EXPORTS: dict[str, tuple[str, str]] = {
+    "active_seconds": ("cayu.sessions.active_time", "active_seconds"),
+    "active_time_limit": ("cayu.sessions.active_time", "active_time_limit"),
     "BoundedTranscriptRecord": ("cayu.sessions.transcript_queries", "BoundedTranscriptRecord"),
     "BoundedTranscriptWindow": ("cayu.sessions.transcript_queries", "BoundedTranscriptWindow"),
     "ContextViewProjectionSource": ("cayu.sessions.context_views", "ContextViewProjectionSource"),
@@ -815,6 +817,8 @@ PUBLIC_NAMES = [
     "ContextViewReadback",
     "ContextViewSelectionReceipt",
     "ContextViewSelectionRequest",
+    "active_seconds",
+    "active_time_limit",
     "ContextViewTooLarge",
     "DEFAULT_CHILD_SESSION_RESULT_MAX_CHARS",
     "DEFAULT_PENDING_ACTION_RESULT_MAX_BYTES",

@@ -1141,7 +1141,7 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
         for snippet in re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
         if not re.match(r"# [a-z_/]+\.py\n", snippet)
     ]
-    assert len(snippets) == 14
+    assert len(snippets) == 16
     namespace: dict[str, Any] = {}
     for snippet in snippets:
         exec(compile(snippet, "long-running", "exec"), namespace)
@@ -1436,6 +1436,73 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
         assert await app.task_store.load_task("invoice-INV-11-4") is None
 
     asyncio.run(sweeper_gives_up())
+
+    # One limit across retries, and cancelling a job: both find their work by a label.
+    async def items_of_one_job() -> None:
+        from cayu.evals.testing import ScriptedModelProvider
+        from cayu.sessions import SessionIdentity, SessionQuery, SessionStatus
+        from cayu.sessions.memory import InMemorySessionStore
+        from cayu.tasks import InMemoryTaskStore, TaskStatus
+
+        pay = ModelStreamEvent.tool_call(name="pay_invoice", arguments={"invoice_id": "INV-12"})
+        app = namespace["build_app"](
+            provider=ScriptedModelProvider(
+                [
+                    [ModelStreamEvent.text_delta("Done."), ModelStreamEvent.completed()],
+                    [pay, ModelStreamEvent.completed()],
+                ]
+            ),
+            session_store=InMemorySessionStore(),
+            task_store=InMemoryTaskStore(),
+        )
+        first = await namespace["attempt_item"](app, "INV-12", "Check INV-12.")
+        session = await app.session_store.load(first.session_id)
+        assert first.ok and session.execution_deadline.source == "active_time_limit"
+        namespace["ITEM_LIMIT_S"] = 1e-9
+        assert await namespace["attempt_item"](app, "INV-12", "Check INV-12.") is None
+
+        paused = await namespace["run_to_completion"](
+            app,
+            RunRequest(
+                agent_name="invoices",
+                messages=[Message.text("user", "Pay INV-12.")],
+                labels={"job": "close"},
+            ),
+        )
+        assert paused.status is SessionStatus.INTERRUPTED
+        for job, item in (("close", "1"), ("close", "2"), ("open", "1")):
+            await namespace["submit_item"](app, job, item, "Pay it.")
+        # One that can't be closed doesn't stop the others.
+        close, refusals = app.close_session, ["Session is asleep until its wake."]
+
+        async def close_or_refuse(session_id: str, **fields: Any) -> Any:
+            if session_id == "asleep" and refusals:
+                raise namespace["SessionStatusConflict"](refusals.pop())
+            return await close(session_id, **fields)
+
+        app.close_session = close_or_refuse
+        await app.session_store.create(
+            RunRequest(
+                agent_name="invoices",
+                session_id="asleep",
+                messages=[Message.text("user", "Wait.")],
+                labels={"job": "close"},
+            ),
+            identity=SessionIdentity(provider_name="fake", model="m"),
+        )
+        await app.session_store.update_status("asleep", SessionStatus.INTERRUPTED)
+        result, still_open = await namespace["cancel_job"](app, "close", "No longer needed.")
+        assert still_open == {"asleep": "Session is asleep until its wake."}
+        assert result.done and result.settled == ("close-1", "close-2")
+        other = await app.task_store.load_task("open-1")
+        assert other.status is TaskStatus.PENDING
+        left = await app.session_store.list_sessions(
+            SessionQuery(labels={"job": "close"}, status=SessionStatus.INTERRUPTED)
+        )
+        assert [session.id for session in left.sessions] == ["asleep"]
+        await app.aclose()
+
+    asyncio.run(items_of_one_job())
 
     # Reuse: rerunning the batch makes no model call for sessions that finished.
     async def rerun_reuses_finished_sessions() -> None:

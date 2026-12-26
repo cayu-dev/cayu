@@ -165,6 +165,8 @@ from cayu.sessions._session_continuation import ContinuationPreparation as Conti
 from cayu.sessions._session_continuation import ContinuationRetirement as ContinuationRetirement
 from cayu.sessions._session_continuation import ContinuationTicket as ContinuationTicket
 from cayu.sessions._session_continuation import ContinuationWait as ContinuationWait
+from cayu.sessions.active_time import active_seconds as active_seconds
+from cayu.sessions.active_time import active_time_limit as active_time_limit
 from cayu.sessions.authority import CheckpointRootFieldGuard as CheckpointRootFieldGuard
 from cayu.sessions.authority import CheckpointRootFieldProjection as CheckpointRootFieldProjection
 from cayu.sessions.authority import SessionRunFenced as SessionRunFenced
@@ -962,6 +964,8 @@ __all__ = [
     "TranscriptSnapshot",
     "TurnRequest",
     "UsageRollupQuery",
+    "active_seconds",
+    "active_time_limit",
     "checkpoint_root_field_projection_from_storage",
     "compare_session_forks",
     "copy_invocation_lifecycle_command",

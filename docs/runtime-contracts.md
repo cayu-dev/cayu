@@ -15215,6 +15215,22 @@ sessions, and sessions whose origin was not recorded keep their stored expiry. C
 workflow step replay remains a read of durable results; unresolved child effects still
 follow the existing recovery path and are never redispatched because time ran out.
 
+`cayu.sessions.active_time_limit(store, seconds, sessions=SessionQuery(...))` binds what
+earlier sessions left of an item's total as that default (`source` `active_time_limit`).
+A session started under it keeps that source, also where the handler's or event's limit is
+shorter, and a later handler's own default doesn't renew it. Outside `active_time_limit`,
+content for a completed or failed session past its deadline raises
+`ExecutionDeadlineExceeded`; for one that the deadline interrupted,
+`deliver_outside_content` leaves the message `queued` without starting a run. Deliver
+inside `active_time_limit` for the same item to continue with what is left. Enter it
+outside any `execution_deadline_scope`, bounded or not, whose deadline new runs would take
+instead.
+The deadline's `scope` names the item and its limit, and a `session.interrupted` event
+carries it. Once that deadline has ended a run that worked without another turn, or a wait
+whose time isn't given back, entering `active_time_limit` for the item with a limit no
+larger raises `ExecutionDeadlineExceeded`. Where a shorter handler limit ended the run, the
+item keeps the time its turns didn't record.
+
 The built-in memory, SQLite, and PostgreSQL stores persist the boundary in Runtime-owned
 `cayu:execution_deadline` metadata at session creation, composing the parent inside that
 creation transaction, and how the session got it (`explicit`, `run_default` or

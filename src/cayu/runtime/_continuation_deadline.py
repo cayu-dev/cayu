@@ -29,11 +29,13 @@ from cayu.approvals.tools import ToolApprovalRequest
 from cayu.approvals.user_input import UserInputResponse
 from cayu.approvals.wakes import PENDING_WAKE_CHECKPOINT_KEY
 from cayu.deadlines import (
+    ACTIVE_TIME_LIMIT_SOURCE,
     EXECUTION_DEADLINE_METADATA_KEYS,
     TASK_EVENT_BINDING_METADATA_KEY,
     ExecutionDeadline,
     ExecutionDeadlineRenewal,
     _independent_run_default,
+    active_time_limit_in_force,
     current_task_event_deadline,
     deadline_from_metadata,
     effective_deadline,
@@ -132,6 +134,10 @@ async def renewed_human_wait_deadline(
     """
 
     stored = session.execution_deadline
+    if _inherited_its_deadline(session):
+        # A task event that ends first is stored in its place. The wait is given back to the
+        # session's own deadline; the event still bounds this turn where the renewal is stored.
+        stored = deadline_from_metadata(metadata_without_task_event(session.metadata))
     if stored.expires_at is None or waiting_for_a_person_counts(
         stored, top_level=session.parent_session_id is None
     ):
@@ -220,6 +226,7 @@ async def continuation_deadline_replacement(
     stored = session.execution_deadline
     if (
         requested is None
+        and renewal is None  # an event can hide a renewed deadline
         and worker_default is None
         and not event_changed
         and stored.expires_at == replacement.expires_at
@@ -627,7 +634,22 @@ def _renews_inherited_default(store: SessionStore, session: Session) -> bool:
         session.parent_session_id is None
         and _supports_atomic_resume_deadline_admission(store)
         and _inherited_its_deadline(session)
+        and (active_time_limit_in_force() or not _took_active_time_limit(session))
     )
+
+
+def _took_active_time_limit(session: Session) -> bool:
+    """Whether the deadline is an item's remaining time, which a new handler call can't restart.
+
+    Only a caller inside ``active_time_limit``, whose default counts the work done since, may
+    replace it."""
+    binding = session.metadata.get(TASK_EVENT_BINDING_METADATA_KEY)
+    own = (
+        ExecutionDeadline.model_validate(binding["base_deadline"])
+        if isinstance(binding, dict)
+        else session.execution_deadline
+    )
+    return own.source == ACTIVE_TIME_LIMIT_SOURCE
 
 
 def _inherited_its_deadline(session: Session) -> bool:

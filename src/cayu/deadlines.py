@@ -262,7 +262,7 @@ def independent_event_deadline(
     independent_default = (
         default.with_origin("run_default")
         if not explicit and default is not None and default.expires_at != event.expires_at
-        else ExecutionDeadline()
+        else ((not explicit and _ACTIVE_TIME_LIMIT.get()) or ExecutionDeadline())
     )
     return effective_deadline(
         _TASK_EVENT_BASE.get() or ExecutionDeadline(),
@@ -287,16 +287,63 @@ _DEFAULT_RUN: ContextVar[ExecutionDeadline | None] = ContextVar(
 )
 
 
+#: ``source`` of a default that bounds all sessions working on one item, not one handler call.
+ACTIVE_TIME_LIMIT_SOURCE = "active_time_limit"
+_ACTIVE_TIME_LIMIT: ContextVar[ExecutionDeadline | None] = ContextVar(
+    "cayu_active_time_limit", default=None
+)
+
+
+@contextmanager
+def _active_time_limit_scope(limit: ExecutionDeadline) -> Iterator[None]:
+    """Bind an item's remaining time as the default for new runs."""
+    if _CURRENT.get() is not None and _TASK_EVENT.get() is None:
+        # New runs take an enclosing scope's deadline as it is, even an unbounded one.
+        raise RuntimeError("Enter active_time_limit outside execution_deadline_scope and runs.")
+    default = _DEFAULT_RUN.get() or ExecutionDeadline()
+    if not _is_task_event_default(default):
+        # A shorter handler limit ends the run first, but the session is still the item's: a
+        # later handler call that restarted it would forget the time already used.
+        shorter = effective_deadline(default, limit)
+        limit = shorter.model_copy(
+            update={
+                "source": limit.source,
+                # The item has time left when a shorter limit ends the run, so the
+                # interruption must not say the item's own limit was reached.
+                "scope": limit.scope if shorter.expires_at == limit.expires_at else "attempts",
+            }
+        )
+    limit = effective_deadline(_ACTIVE_TIME_LIMIT.get() or ExecutionDeadline(), limit)
+    token = _ACTIVE_TIME_LIMIT.set(limit.with_origin("run_default"))
+    # The limit goes first: where both end together, the session records the item's.
+    default_token = _DEFAULT_RUN.set(effective_deadline(limit, default))
+    try:
+        yield
+    finally:
+        _DEFAULT_RUN.reset(default_token)
+        _ACTIVE_TIME_LIMIT.reset(token)
+
+
+def active_time_limit_in_force() -> bool:
+    """Whether the caller entered ``active_time_limit``, so its default counts earlier work."""
+    return _ACTIVE_TIME_LIMIT.get() is not None
+
+
+def _is_task_event_default(default: ExecutionDeadline) -> bool:
+    return (
+        default.source == "task_event"
+        and default.expires_at == current_task_event_deadline().expires_at
+    )
+
+
 def _independent_run_default() -> ExecutionDeadline | None:
     """The entered handler default, leaving the event to its own durable binding."""
     default = _DEFAULT_RUN.get()
     if default is None:
         return None
-    if (
-        default.source == "task_event"
-        and default.expires_at == current_task_event_deadline().expires_at
-    ):
-        return ExecutionDeadline()
+    if _is_task_event_default(default):
+        # The event can hide an item's longer limit, which outlives it.
+        return _ACTIVE_TIME_LIMIT.get() or ExecutionDeadline()
     return default.with_origin("run_default")
 
 
