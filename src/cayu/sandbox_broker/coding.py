@@ -54,7 +54,10 @@ from cayu.environments._coding_product_evidence import (
     observe_admitted_copy_in,
     require_no_publishable_ignored_paths,
 )
-from cayu.environments._dependency_install import CodingDependencyInstaller
+from cayu.environments._dependency_install import (
+    CodingDependencyInstaller,
+    admitted_dependency_paths,
+)
 from cayu.environments._ephemeral_git import (
     GIT_ENV_REMOVE,
     EphemeralGitBaseline,
@@ -82,6 +85,8 @@ from cayu.environments.bindings import (
     BoundWorkspace,
     SyncBinding,
     SyncBindingContext,
+    SyncCopyBackScope,
+    SyncSourceConflictPolicy,
     SyncTargetWorkspacePlan,
     SyncTargetWorkspaceProvisioner,
     WorkspaceSnapshot,
@@ -136,6 +141,7 @@ from cayu.sandbox_broker.runner import (
 )
 from cayu.workspaces import LocalWorkspace, RunnerWorkspace, Workspace
 from cayu.workspaces._workspace_origin import metadata_with_workspace_origin
+from cayu.workspaces.base import matches_list_pattern, validate_list_pattern
 from cayu.workspaces.revisions import WorkspaceRevisionObservation
 from cayu.workspaces.sources import _source_name
 
@@ -825,6 +831,20 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     revision-aware: a source file changed outside the sandbox after copy-in
     fails finalization with a conflict.
 
+    ``pattern``, ``delete_missing``, ``source_conflict_policy`` and
+    ``copy_back_scope`` are ``SyncBinding``'s own options and go to each
+    session's binding; only the default conflict policy differs from its.
+    ``source_conflict_policy="overwrite"`` publishes over a source file changed
+    outside the sandbox instead of failing, and deletes what the session
+    deleted even if the source's copy changed since. A file copy-back skips as
+    unchanged keeps the source's change, but when the sandbox's files can't be
+    measured, every file ``pattern`` matches is copied back. ``pattern`` limits both directions: the
+    sandbox gets only the files it matches, and a file the session writes
+    outside it is not published. It must match every dependency input of a
+    ``toolchain_profile``, and each ``package.json`` and ``.npmrc`` of its npm
+    projects. A coding-product run needs the defaults of all but
+    ``copy_back_scope``, and a ``sync_back`` other than ``"never"``.
+
     With ``git_baseline`` (the default) the sandbox's copy is committed to an
     ephemeral local Git repository right after copy-in, as with
     ``DockerCodingEnvironmentFactory``, so ``git_changes`` works in the
@@ -869,7 +889,9 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     instead of allocating a sandbox and running ``setup_commands``. That
     session resets ``/workspace`` to the source: it keeps the files the sandbox
     holds as the source does, removes everything else and copies in only the
-    rest. Untrusted workloads never share one. A sandbox serves one session at
+    rest (with ``source_conflict_policy="overwrite"``, which takes no source
+    revisions to compare, it empties it and copies in everything).
+    Untrusted workloads never share one. A sandbox serves one session at
     a time; concurrent sessions each get their own. A failed setup or
     finalization still destroys the sandbox, and ``release_idle_resources``
     (or ``close_idle_resources`` at shutdown) destroys the waiting ones. With
@@ -966,6 +988,10 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         setup_commands: Sequence[str] = (),
         transfer_limits: SandboxWorkspaceTransferLimits | None = None,
         sync_back: Literal["always", "on_success", "never"] = "on_success",
+        pattern: str = "**/*",
+        delete_missing: bool = True,
+        source_conflict_policy: SyncSourceConflictPolicy = "require_revision",
+        copy_back_scope: SyncCopyBackScope = "changed",
         sandbox_excluded_directory_names: Sequence[str] = (),
         staging_capacity: SyncBindingStagingCapacity | None = None,
         ready_timeout_s: float = DEFAULT_READY_TIMEOUT_SECONDS,
@@ -1019,6 +1045,20 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             transfer_limits = SandboxWorkspaceTransferLimits()
         elif type(transfer_limits) is not SandboxWorkspaceTransferLimits:
             raise TypeError("transfer_limits must be SandboxWorkspaceTransferLimits.")
+        # The binding's own rules for its options, once, before any allocation.
+        copy_back = SyncBinding(
+            pattern=validate_list_pattern(pattern),
+            max_file_bytes=transfer_limits.max_file_bytes,
+            max_total_bytes=transfer_limits.max_total_bytes,
+            sync_back=sync_back,
+            delete_missing=delete_missing,
+            source_conflict_policy=source_conflict_policy,
+            preserve_git_modes=True,
+            staging_capacity=staging_capacity,
+            copy_back_scope=copy_back_scope,
+        )
+        # One that isn't a valid expression fails here, not at the first copy-in.
+        matches_list_pattern("", copy_back.pattern)
         if type(ready_timeout_s) not in {int, float} or ready_timeout_s <= 0:
             raise ValueError("ready_timeout_s must be positive.")
         if type(git_baseline) is not bool:
@@ -1034,6 +1074,15 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             setup_commands=owned_setup,
             workspace_setup_commands=owned_workspace_setup,
         )
+        if owned_profile is not None and not all(
+            matches_list_pattern(path, copy_back.pattern)
+            for path in admitted_dependency_paths(owned_profile)
+        ):
+            raise ValueError(
+                "pattern must match every dependency input of the toolchain profile, and each "
+                "package.json and .npmrc of its npm projects; the sandbox gets only the files "
+                "it matches."
+            )
         self.broker = broker
         self.source_workspace = source_workspace
         #: The registered workspace source ``source_workspace`` is a Git checkout of, if any.
@@ -1064,6 +1113,10 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         self.toolchain_profile = owned_profile
         self.transfer_limits = transfer_limits
         self.sync_back = sync_back
+        self.pattern = copy_back.pattern
+        self.delete_missing = copy_back.delete_missing
+        self.source_conflict_policy: SyncSourceConflictPolicy = copy_back.source_conflict_policy
+        self.copy_back_scope: SyncCopyBackScope = copy_back.copy_back_scope
         self.staging_capacity = staging_capacity
         self.ready_timeout_s = float(ready_timeout_s)
         #: How long a create may wait in Cloud's queue; 0 fails it at once when over a limit.
@@ -1122,6 +1175,10 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             if self._max_file_bytes_follow_sandbox
             else self.transfer_limits,
             "sync_back": self.sync_back,
+            "pattern": self.pattern,
+            "delete_missing": self.delete_missing,
+            "source_conflict_policy": self.source_conflict_policy,
+            "copy_back_scope": self.copy_back_scope,
             "sandbox_excluded_directory_names": owned_sandbox_exclusions,
             "staging_capacity": self.staging_capacity,
             "ready_timeout_s": self.ready_timeout_s,
@@ -1830,6 +1887,17 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
                 "A coding-product run can't be combined with workspace_setup_commands, "
                 "which would change its admitted baseline."
             )
+        changed = _non_default_copy_options(self)
+        changed.pop("copy_back_scope", None)
+        if self.sync_back == "never":
+            changed["sync_back"] = self.sync_back
+        if changed:
+            raise RuntimeError(
+                "A coding-product run copies in the whole admitted source and publishes it "
+                "revision-checked, deletions included; this factory sets "
+                + ", ".join(changed)
+                + "."
+            )
         return authority
 
     def _binding(
@@ -1866,8 +1934,10 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             max_archive_bytes=limits.max_archive_bytes,
             clean_target="always",
             sync_back=self.sync_back,
-            delete_missing=True,
-            source_conflict_policy="require_revision",
+            pattern=self.pattern,
+            delete_missing=self.delete_missing,
+            source_conflict_policy=self.source_conflict_policy,
+            copy_back_scope=self.copy_back_scope,
             preserve_git_modes=True,
             staging_capacity=self.staging_capacity,
             git_baseline=self.git_baseline,
@@ -1876,7 +1946,12 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             workspace_repository=self.workspace_repository,
             release_sandbox=None if reuse_key is None else self._releaser(reuse_key),
             # A reused sandbox already holds an earlier copy; send only what differs.
-            copy_in_scope="changed" if reset_workspace else "all",
+            # Telling what differs needs the source revisions, which "overwrite" doesn't take.
+            copy_in_scope=(
+                "changed"
+                if reset_workspace and self.source_conflict_policy == "require_revision"
+                else "all"
+            ),
             reset_sandbox_workspace=reset_workspace,
             source_copy_authority=source_copy_authority,
             dependency_installer=dependency_installer,
@@ -2069,6 +2144,24 @@ async def _admit_toolchain(runner: BrokeredSandboxRunner, profile: CodingToolcha
         )
 
 
+def _non_default_copy_options(
+    factory: BrokeredSandboxCodingEnvironmentFactory,
+) -> dict[str, str | bool]:
+    """The binding's options this factory was given another value for than its default."""
+
+    defaults: dict[str, str | bool] = {
+        "pattern": "**/*",
+        "delete_missing": True,
+        "source_conflict_policy": "require_revision",
+        "copy_back_scope": "changed",
+    }
+    return {
+        name: value
+        for name, default in defaults.items()
+        if (value := getattr(factory, name)) != default
+    }
+
+
 def _configuration_fingerprint(factory: BrokeredSandboxCodingEnvironmentFactory) -> str:
     limits = factory.transfer_limits
     material: dict[str, Any] = {
@@ -2102,6 +2195,8 @@ def _configuration_fingerprint(factory: BrokeredSandboxCodingEnvironmentFactory)
     if factory.memory_mib is not None:
         # Left out when not asked for, so such a factory keeps its earlier fingerprint.
         material["memory_mib"] = factory.memory_mib
+    # Left out at their defaults too, for the same reason.
+    material.update(_non_default_copy_options(factory))
     if factory.reuse is not None:
         # A reused sandbox keeps what earlier sessions left outside its workspace.
         material["reuse"] = {

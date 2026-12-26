@@ -19,6 +19,8 @@ from hashlib import sha256
 from cayu.environments._setup_commands import setup_command_failure_message
 from cayu.environments.coding_toolchains import (
     _LOCK_NAMES,
+    CodingDependencyInput,
+    CodingDependencyPackage,
     CodingDependencyProject,
     CodingToolchainError,
     CodingToolchainProfile,
@@ -126,6 +128,27 @@ class _Installed:
     tree: str
     #: Packages copied from a path of the repository, by name.
     local: Mapping[str, str]
+
+
+def admitted_dependency_paths(profile: CodingToolchainProfile) -> frozenset[str]:
+    """Every file the first install compares with the profile, so a sandbox must hold it."""
+
+    return frozenset(
+        item.path
+        for items in (
+            profile.dependency_inputs,
+            *(_admitted_files(project) for project in profile.dependency_projects),
+        )
+        for item in items
+    )
+
+
+def _admitted_files(
+    project: CodingDependencyProject,
+) -> tuple[CodingDependencyPackage | CodingDependencyInput, ...]:
+    """The files that decide what an npm project's scripts run."""
+
+    return (*project.packages, *project.npmrcs)
 
 
 class CodingDependencyInstaller:
@@ -406,19 +429,17 @@ class CodingDependencyInstaller:
         needs nothing installed must not gain a dependency without one.
         """
 
-        npmrcs = {
-            path: digest
-            for path, digest in files.items()
-            if path.rsplit("/", 1)[-1] == ".npmrc" and project.contains(path)
-        }
-        admitted_npmrcs = {item.path: item.content_sha256 for item in project.npmrcs}
+        admitted_files = _admitted_files(project)
         changed = {
             path
-            for path in npmrcs.keys() | admitted_npmrcs.keys()
-            if npmrcs.get(path) != admitted_npmrcs.get(path)
+            for path in files.keys() - {item.path for item in admitted_files}
+            if path.rsplit("/", 1)[-1] == ".npmrc" and project.contains(path)
         }
-        for package in project.packages:
+        for package in admitted_files:
             if files.get(package.path) == package.content_sha256:
+                continue
+            if not isinstance(package, CodingDependencyPackage):
+                changed.add(package.path)
                 continue
             try:
                 read = await workspace.read_bytes(package.path, max_bytes=_MAX_PACKAGE_JSON_BYTES)

@@ -580,6 +580,23 @@ factory = BrokeredSandboxCodingEnvironmentFactory.from_env(
 )
 ```
 
+What comes back, and what happens when the source changed meanwhile, are `SyncBinding`'s
+own options (see "Workspace bindings" below), given to the factory under the same names and
+checked when it is built:
+
+| Option | Default | Other values |
+|---|---|---|
+| `source_conflict_policy` | `"require_revision"`: a source file changed outside the sandbox after copy-in fails finalization, even one the session left alone. | `"overwrite"`: the session's version of a file it changed or deleted wins, whatever the source holds by then. A file that copy-back skips as unchanged keeps the source's change. A failure partway can leave some files published, with either policy. |
+| `copy_back_scope` | `"changed"`: only the files the session changed. When the sandbox's files can't be hashed, at copy-in or at copy-back, every file `pattern` matches is copied back, so with `"overwrite"` the source's own changes to files the session left alone are undone too. | `"all"`: every file. With `"overwrite"` that also undoes the source's own changes. |
+| `delete_missing` | `True`: a file the session deleted is deleted in the source. | `False`: the source keeps it. |
+| `pattern` | `"**/*"`: every file. | Limits copy-in as well as copy-back: the sandbox gets only the files it matches, and a file written outside it is lost with the sandbox. With a `toolchain_profile` it must match each of the profile's dependency inputs, and each `package.json` and `.npmrc` of its npm projects. |
+
+With `reuse`, `"overwrite"` still keeps the sandbox for the next session but copies the whole
+source in again. A coding-product run needs the defaults, except for `copy_back_scope`, and a
+`sync_back` other than `"never"`: its evidence rests on a revision-checked, published copy of the
+whole tree. Otherwise it is refused before a sandbox is asked for. A value other than the default is part of the factory's execution
+profile identity.
+
 Whoever makes the broker client closes it. One you pass as `broker` stays yours: close
 it with `await client.aclose()`. The one `from_env` makes closes with the factory's
 `close_idle_resources()`, which an app's `aclose()` calls for every registered factory;
