@@ -1038,6 +1038,7 @@ class ModelRequest(BaseModel):
     The runtime sets it for an agent registered with ``model_slot``. ``GatewayProvider``
     sends it in the request's ``cayu`` extension; other adapters ignore it. It never chooses
     or admits a model.
+    ``GatewayProvider(api="responses")`` doesn't send it.
     """
 
     @field_validator("model_slot")

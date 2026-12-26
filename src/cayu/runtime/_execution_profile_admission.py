@@ -2490,6 +2490,9 @@ def provider_identity_supersedes_process_local(
     source = runtime_replay_profile_source(registered_provider.provider)
     if type(source) not in _providers_with_superseded_process_local_identity():
         return False
+    if getattr(source, "api", None) != "chat_completions":
+        # Earlier builds spoke only Chat Completions, so theirs is never this identity.
+        return False
     if _cayu_provider_material(source) is None:
         return False
     component_class = ExecutionProfileComponentClass.PROVIDER_ADAPTER

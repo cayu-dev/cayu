@@ -2004,7 +2004,7 @@
     "_openai_stream_events_impl"
   ],
   "cayu.providers.openai:build_openai_payload": [
-    "OpenAIProvider.stream",
+    "OpenAIProvider._request_payload",
     "_OpenAIBackgroundOperationAdapter.start",
     "build_openai_token_count_payload"
   ],

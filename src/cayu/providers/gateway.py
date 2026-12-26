@@ -1,4 +1,4 @@
-"""Cayu Gateway as a normal Chat Completions provider.
+"""Cayu Gateway as a normal model provider, on Chat Completions or the Responses API.
 
 Gateway owns financial admission and settlement. Runtime consumes response
 observations and retains its ordinary local execution limits and recovery rules.
@@ -7,6 +7,7 @@ observations and retains its ordinary local execution limits and recovery rules.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import math
@@ -15,8 +16,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import suppress
 from functools import partial
 from hashlib import sha256
-from typing import Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 from urllib.parse import urlencode, urlsplit
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -44,8 +46,10 @@ from cayu.providers._policy_refusals import apply_refusal, policy_refusal
 from cayu.providers._system_messages import leading_system_text
 from cayu.providers.base import (
     ModelContextOverflowError,
+    ModelContextPressureProfile,
     ModelProviderError,
     ModelRequest,
+    ModelRequestControls,
     ModelStreamEvent,
     ModelStreamEventType,
 )
@@ -55,12 +59,17 @@ from cayu.providers.chat_completions import (
     ChatCompletionsProvider,
     ChatCompletionsTransport,
     HttpxChatCompletionsTransport,
-    _chat_error_identity,
+    _chat_delta_is_inert,
     _optional_string,
     _stream_error_chunk_exception,
 )
 from cayu.providers.deadlines import ProviderStreamDeadlines
 from cayu.providers.retry_policy import RetryPolicy
+
+if TYPE_CHECKING:
+    from cayu.context.thinking import ThinkingConfig
+    from cayu.messages import Message
+    from cayu.providers._gateway_responses import GatewayResponsesAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -113,27 +122,54 @@ def _gateway_idempotency_key(step_key: str, payload: Mapping[str, Any]) -> str:
     return _IDEMPOTENCY_KEY_PREFIX + digest
 
 
-def _finishes(event: Any) -> bool:
-    """Whether a stream event carries a finish reason, the stream's terminal evidence."""
-    choices = event.get("choices") if isinstance(event, Mapping) else None
-    return isinstance(choices, list) and any(
-        isinstance(choice, Mapping) and choice.get("finish_reason") is not None
-        for choice in choices
+def _choices(event: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    choices = event.get("choices")
+    if not isinstance(choices, list):
+        return []
+    return [choice for choice in choices if isinstance(choice, Mapping)]
+
+
+def _gateway_code(error: Any) -> str | None:
+    """The Gateway's own code in a raw error object, the only one that may allow a retry.
+
+    ``code`` holds one of the Gateway's fixed codes; it names a supplier's code in a field
+    of its own. A ``code`` of another type says nothing.
+    """
+    code = error.get("code") if isinstance(error, Mapping) else None
+    return code if type(code) is str and code.strip() else None
+
+
+# The Gateway's own code of a failure built from its answer, kept apart from ``error_code``,
+# which reports the supplier's code when the answer names one. None: the answer had none.
+_GATEWAY_CODES: WeakKeyDictionary[ModelProviderError, str | None] = WeakKeyDictionary()
+
+
+def _names_supplier_code(error: Any) -> bool:
+    if not isinstance(error, Mapping):
+        return False
+    metadata = error.get("metadata")
+    nested = metadata if isinstance(metadata, Mapping) else {}
+    return any(
+        source.get(field) is not None
+        for source in (error, nested)
+        for field in _SUPPLIER_CODE_FIELDS
     )
 
 
 def _apply_gateway_verdict(failure: ModelProviderError, error: Any, should_retry: str) -> None:
     """Set a failure's ``retryable`` to the Gateway's own verdict.
 
-    A Gateway error is ``{"error": {"code", ..., "retryable"}}``. For a coded error
-    the verdict replaces what the generic Chat Completions tables guessed from its
-    code or type, and None leaves the code to decide; an error without a code keeps
-    its ordinary verdict unless ``x-should-retry`` gives one.
+    A Gateway error is ``{"error": {"code", ..., "retryable"}}``. For one with the
+    Gateway's own code the verdict replaces what the generic tables guessed, and None
+    leaves that code to decide. An error that names only a supplier's code is final. One
+    with neither keeps its ordinary verdict unless ``x-should-retry`` gives one.
+    ``error_code`` stays as the parser reported it.
     """
-    coded = failure.error_code is not None
-    retryable = error.get("retryable") if coded and isinstance(error, Mapping) else None
-    verdict = server_retry_verdict(should_retry, retryable)
-    if verdict is not None or coded:
+    if _gateway_code(error) is not None:
+        failure.retryable = server_retry_verdict(should_retry, error.get("retryable"))
+    elif failure.error_code is not None or _names_supplier_code(error):
+        failure.retryable = False
+    elif (verdict := server_retry_verdict(should_retry, None)) is not None:
         failure.retryable = verdict
 
 
@@ -185,6 +221,17 @@ def _apply_gateway_refusal(failure: ModelProviderError, error: Any) -> None:
     apply_refusal(failure, _gateway_policy_refusal(error))
 
 
+def _apply_gateway_answer(failure: ModelProviderError, response: httpx.Response) -> None:
+    """Apply the Gateway's verdict and refusal rule to a failure built from its HTTP answer."""
+    decoded = response_json_object(response)
+    error = decoded.get("error") if decoded is not None else None
+    _GATEWAY_CODES[failure] = _gateway_code(error)
+    _apply_gateway_verdict(failure, error, should_retry_header(response))
+    _apply_gateway_refusal(failure, error)
+    # Only the Gateway's own code says whether the request may have run.
+    failure._request_refused = _gateway_code(error) in _NOTHING_RAN_GATEWAY_CODES
+
+
 class GatewayTransport(ChatCompletionsTransport, Protocol):
     async def read_json(
         self, *, url: str, headers: Mapping[str, str], timeout_s: float
@@ -194,70 +241,23 @@ class GatewayTransport(ChatCompletionsTransport, Protocol):
 
 
 class HttpxGatewayTransport(HttpxChatCompletionsTransport):
+    """The Gateway over HTTP. It classifies a failed HTTP answer, which only it sees;
+    ``GatewayStream`` classifies the events of a stream, whatever transport read them."""
+
     def _api_error_from_response(
         self, response: httpx.Response, message: str, retry_after_s: float | None
     ) -> ChatCompletionsAPIError:
         failure = super()._api_error_from_response(response, message, retry_after_s)
-        decoded = response_json_object(response)
-        error = decoded.get("error") if decoded is not None else None
-        _apply_gateway_verdict(failure, error, should_retry_header(response))
-        _apply_gateway_refusal(failure, error)
-        # The Gateway's own code, not the supplier's that ``error_code`` may hold, says
-        # whether the request may have run. A code of another type says nothing.
-        own_code = error.get("code") if isinstance(error, Mapping) else None
-        failure._request_refused = type(own_code) is str and own_code in _NOTHING_RAN_GATEWAY_CODES
+        _apply_gateway_answer(failure, response)
         return failure
 
-    async def stream_chat_completions(
-        self,
-        *,
-        url: str,
-        headers: Mapping[str, str],
-        payload: Mapping[str, Any],
-        timeout_s: float,
-        transport_idle_timeout_s: float | None,
-        protocol_idle_timeout_s: float | None,
-        semantic_progress_timeout_s: float | None,
-        absolute_stream_timeout_s: float | None,
-    ) -> AsyncIterator[Mapping[str, Any]]:
-        events = super().stream_chat_completions(
-            url=url,
-            headers=headers,
-            payload=payload,
-            timeout_s=timeout_s,
-            transport_idle_timeout_s=transport_idle_timeout_s,
-            protocol_idle_timeout_s=protocol_idle_timeout_s,
-            semantic_progress_timeout_s=semantic_progress_timeout_s,
-            absolute_stream_timeout_s=absolute_stream_timeout_s,
-        )
-        finished = False
-        async with aclosing_provider_stream(events):
-            async for event in events:
-                if finished or not isinstance(event, Mapping) or event.get("error") is None:
-                    # Everything but an error event before the finish goes to the
-                    # parser, whose stream checks reject an error after the finish.
-                    finished = finished or _finishes(event)
-                    yield event
-                    continue
-                # An error event before the finish, bare or inside a chunk, which the Chat
-                # Completions parser would only raise; built as it builds it, with the
-                # Gateway's verdict and refusal rule in place of the generic ones.
-                error = event["error"]
-                failure = _stream_error_chunk_exception(
-                    error,
-                    request_id=_optional_string(event, "request_id"),
-                    retry_after_s=_trusted_sse_retry_after_s(event),
-                )
-                retain_provider_error_metadata(failure, event)
-                if isinstance(failure, ModelProviderError) and not isinstance(
-                    failure, ModelContextOverflowError
-                ):
-                    _apply_gateway_verdict(failure, error, "")
-                    _apply_gateway_refusal(failure, error)
-                # Keep the raw envelope out of traceback frame locals.
-                error = None
-                event = {}
-                raise failure from None
+    def stream_response_events(self, **request: Any) -> AsyncIterator[Mapping[str, Any]]:
+        """POST one streaming Responses request, as ``OpenAITransport`` describes it."""
+        from cayu.providers._gateway_responses import GatewayResponsesTransport
+
+        return GatewayResponsesTransport(
+            self._client, allow_http=self.allow_http
+        ).stream_response_events(**request)
 
     async def read_json(
         self, *, url: str, headers: Mapping[str, str], timeout_s: float
@@ -301,18 +301,120 @@ class HttpxGatewayTransport(HttpxChatCompletionsTransport):
         return result
 
 
+class GatewayStream:
+    """One model stream's raw events, read by the Gateway's rules whatever transport sent them.
+
+    It stands in for the provider's transport for one stream, so a custom transport that
+    only yields decoded events gets the same rules as ``HttpxGatewayTransport``.
+
+    ``started`` says whether the answer began, which is decided here because the parser
+    yields nothing for many events (a tool call's arguments, encrypted reasoning). Any
+    event counts, whatever its type, and a comment or keep-alive line isn't one: a
+    transport never yields it, and the Gateway sends them before anything has answered.
+    An error event isn't an answer. One with a Gateway code that follows only events that
+    open a response, which carry no output, still says what happened to the request, as
+    the Gateway means it to.
+
+    ``code`` is the Gateway's own code of the error that ended the stream, which decides
+    whether the request may be sent again. A transport that builds its own error for a
+    failed HTTP answer reports only an ``error_code``, so that one stands for it.
+    """
+
+    def __init__(self, transport: Any) -> None:
+        self._transport = transport
+        self.started = False
+        self.code: str | None = None
+
+    def stream_chat_completions(self, **request: Any) -> AsyncIterator[Mapping[str, Any]]:
+        return self._read(self._transport.stream_chat_completions(**request))
+
+    async def _read(
+        self, events: AsyncIterator[Mapping[str, Any]]
+    ) -> AsyncIterator[Mapping[str, Any]]:
+        classified = self._classified(events)
+        try:
+            async with aclosing_provider_stream(classified):
+                async for event in classified:
+                    yield event
+        except ModelProviderError as failure:
+            self.code = _GATEWAY_CODES.get(failure, failure.error_code)
+            raise
+
+    async def _classified(
+        self, events: AsyncIterator[Mapping[str, Any]]
+    ) -> AsyncIterator[Mapping[str, Any]]:
+        finished = output = False
+        async with aclosing_provider_stream(events):
+            async for event in events:
+                if finished or not isinstance(event, Mapping) or not self._fails(event):
+                    # Everything but an error event before the finish goes to the parser,
+                    # whose stream checks reject an error after the finish.
+                    self.started = True
+                    if isinstance(event, Mapping):
+                        finished = finished or self._finishes(event)
+                        output = output or not self._opens(event)
+                    yield event
+                    continue
+                # Built as the parser builds it, with the Gateway's verdict and refusal rule
+                # in place of the generic ones.
+                failure, error = self._failure(event)
+                if isinstance(failure, ModelProviderError):
+                    _GATEWAY_CODES[failure] = _gateway_code(error)
+                    if _gateway_code(error) is not None:
+                        self.started = output
+                    if not isinstance(failure, ModelContextOverflowError):
+                        _apply_gateway_verdict(failure, error, "")
+                        _apply_gateway_refusal(failure, error)
+                # Keep the raw envelope out of traceback frame locals.
+                error = None
+                event = {}
+                raise failure from None
+        # Accepted and ended without an error: over, even if it held no event.
+        self.started = True
+
+    def _fails(self, event: Mapping[str, Any]) -> bool:
+        return event.get("error") is not None
+
+    def _finishes(self, event: Mapping[str, Any]) -> bool:
+        return any(choice.get("finish_reason") is not None for choice in _choices(event))
+
+    def _opens(self, event: Mapping[str, Any]) -> bool:
+        """Whether an event only opens the response: here, a chunk with at most a role."""
+        return event.get("usage") is None and all(
+            _chat_delta_is_inert(choice.get("delta")) for choice in _choices(event)
+        )
+
+    def _failure(self, event: Mapping[str, Any]) -> tuple[Exception, Any]:
+        """The failure an error event makes, and the error object it came from."""
+        error = event["error"]
+        failure = _stream_error_chunk_exception(
+            error,
+            request_id=_optional_string(event, "request_id"),
+            retry_after_s=_trusted_sse_retry_after_s(event),
+        )
+        retain_provider_error_metadata(failure, event)
+        return failure, error
+
+
 class GatewayProvider(ChatCompletionsProvider):
-    """Chat inference plus read-only model discovery and generation lookup.
+    """Model inference plus read-only model discovery and generation lookup.
+
+    ``api`` picks the Gateway API every model request uses: ``"chat_completions"``, the
+    default, or ``"responses"`` for OpenAI's Responses API. The Gateway refuses a model it
+    doesn't serve on that API before running anything. With ``"responses"`` the options
+    are read from ``options["openai"]``, as on ``OpenAIProvider``, and a request's model
+    slot isn't sent. A stored session keeps the API it started with.
 
     ``base_url`` is explicit and includes ``/v1``. Model and usage fields are
     normal provider observations; a reported cost is not a local price estimate.
     A request that carries a ``step_key`` is sent with an ``Idempotency-Key``
     derived from the step and the exact body, so a retry replays it instead of making a
-    new financial request. Before response content arrives, a keyed request's
+    new financial request. Until the response starts, a keyed request's
     failure follows the Gateway's own verdict (``x-should-retry`` or the error's
     ``retryable``), else its code; an unkeyed one is retryable only for a code that
     says nothing was admitted, unless the Gateway says not to retry. No failure is
-    retryable once the response has started.
+    retryable once the response has started: its first stream event starts it, whatever
+    the event's type (``GatewayStream``).
     """
 
     supports_native_structured_output = True
@@ -327,7 +429,11 @@ class GatewayProvider(ChatCompletionsProvider):
         stream_deadlines: ProviderStreamDeadlines | None = None,
         transport: GatewayTransport | None = None,
         prompt_cache_key: bool = True,
+        api: Literal["chat_completions", "responses"] = "chat_completions",
     ) -> None:
+        if api not in ("chat_completions", "responses"):
+            raise ValueError("api must be 'chat_completions' or 'responses'.")
+        self.api = api
         self.gateway_transport = transport if transport is not None else HttpxGatewayTransport()
         super().__init__(
             name="cayu_gateway",
@@ -352,6 +458,19 @@ class GatewayProvider(ChatCompletionsProvider):
             raise ValueError(
                 "Gateway base_url must not contain credentials, a query, or a fragment."
             )
+        self._responses: GatewayResponsesAdapter | None = None
+        if api == "responses":
+            from cayu.providers._gateway_responses import GatewayResponsesAdapter
+
+            self._responses = GatewayResponsesAdapter(
+                name=self.name,
+                base_url=self.base_url,
+                api_key=self.api_key,
+                timeout_s=self.timeout_s,
+                stream_deadlines=self.stream_deadlines,
+                transport=self.gateway_transport,
+                send_prompt_cache_key=self.send_prompt_cache_key,
+            )
         # The catalog lookup in flight for each Gateway URL and credential, shared by the
         # price book and the served model limits.
         self._catalog_lookups: dict[tuple[str, str, bool], asyncio.Future[Any]] = {}
@@ -369,6 +488,40 @@ class GatewayProvider(ChatCompletionsProvider):
         # OpenAI's models refuse a pattern with a lookaround. The Gateway also serves other
         # vendors' models, and the model isn't known here.
         preflight_openai_native_structured_output_schema(json_schema, allow_pattern_lookaround=True)
+
+    @property
+    def streams_requests(self) -> bool | None:
+        return None if self._responses is None else self._responses.streams_requests
+
+    def _model_adapter(self) -> Any:
+        """What builds and describes a model request on this provider's API."""
+        return super() if self._responses is None else self._responses
+
+    @property
+    def context_pressure_profile(self) -> ModelContextPressureProfile:
+        return self._model_adapter().context_pressure_profile
+
+    def output_token_option_path(self) -> tuple[str, ...]:
+        return self._model_adapter().output_token_option_path()
+
+    def preflight_thinking(self, *, model: str, thinking: ThinkingConfig | None) -> None:
+        self._model_adapter().preflight_thinking(model=model, thinking=thinking)
+
+    def preflight_portable_messages(
+        self, *, model: str, messages: list[Message], tools: list[dict[str, Any]]
+    ) -> None:
+        self._model_adapter().preflight_portable_messages(
+            model=model, messages=messages, tools=tools
+        )
+
+    def request_footprint_options(self, request: ModelRequest) -> dict[str, Any]:
+        return self._model_adapter().request_footprint_options(request)
+
+    def request_fingerprint_options(self, request: ModelRequest) -> dict[str, Any]:
+        return self._model_adapter().request_fingerprint_options(request)
+
+    def request_controls(self, request: ModelRequest) -> ModelRequestControls:
+        return self._model_adapter().request_controls(request)
 
     def _request_options(self, request: ModelRequest) -> dict[str, Any]:
         """The request's options with the slot and native structured output in the
@@ -431,7 +584,7 @@ class GatewayProvider(ChatCompletionsProvider):
         ``price_book()`` reads from the catalog. Any other request is priced at the
         default tier's rates, as one without an identity.
         """
-        options = request.options.get(self.name)
+        options = request.options.get(self.name if self._responses is None else "openai")
         asked = options.get("service_tier") if type(options) is dict else None
         tier = _PRICED_SERVICE_TIERS.get(asked) if type(asked) is str else None
         if tier is None:
@@ -458,15 +611,27 @@ class GatewayProvider(ChatCompletionsProvider):
     @detach_provider_stream_traceback
     async def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
         keyed = request.step_key is not None
-        started = False
-        events = super().stream(request)
+        # A copy that reads through this stream's own ``GatewayStream``: a provider runs many
+        # streams at once, and each has its own ``started``.
+        if self._responses is None:
+            answer = GatewayStream(self.transport)
+            adapter = copy.copy(self)
+            adapter.transport = answer
+            events = super(GatewayProvider, adapter).stream(request)
+        else:
+            events, answer = self._responses.stream_answer(request)
         async with aclosing_provider_stream(events):
             async for event in events:
                 if event.type is ModelStreamEventType.ERROR:
-                    event = _gateway_error_event(event, keyed=keyed, started=started)
-                else:
-                    started = True
+                    event = _gateway_error_event(
+                        event, keyed=keyed, started=answer.started, code=answer.code
+                    )
                 yield event
+
+    @property
+    def _wire_api(self) -> str:
+        """The catalog's name for the API this provider uses."""
+        return self.api if self._responses is None else "openai_responses"
 
     @detach_provider_call_traceback
     async def _read(self, path: str, *, timeout_s: float | None = None) -> dict[str, Any]:
@@ -560,7 +725,9 @@ class GatewayProvider(ChatCompletionsProvider):
         from cayu.providers._gateway_pricing import catalog_price_book
 
         models = await self._catalog_models(retry=retry)
-        return catalog_price_book(models, url=f"{self.base_url.rstrip('/')}/models")
+        return catalog_price_book(
+            models, url=f"{self.base_url.rstrip('/')}/models", wire_api=self._wire_api
+        )
 
     @detach_provider_call_traceback
     async def usage_price_book(self) -> PriceBook:
@@ -589,6 +756,7 @@ class GatewayProvider(ChatCompletionsProvider):
             url=f"{base_url}/models",
             retired=retired,
             retired_url=f"{base_url}/retired-models",
+            wire_api=self._wire_api,
         )
 
     @detach_provider_call_traceback
@@ -612,7 +780,7 @@ class GatewayProvider(ChatCompletionsProvider):
             models = await self._catalog_models()
             # The lookup kept them unless its rows have none usable or are invalid.
             if not self._served_limits_read:
-                self._keep_served_limits(catalog_model_limits(models))
+                self._keep_served_limits(catalog_model_limits(models, wire_api=self._wire_api))
         except (ModelProviderError, ValueError) as exc:
             if not self._served_limits_failure_logged:
                 self._served_limits_failure_logged = True
@@ -669,7 +837,7 @@ class GatewayProvider(ChatCompletionsProvider):
         # Every successful lookup keeps the served limits, so a price-book read
         # also serves the first context policy that needs them.
         with suppress(ValueError):
-            self._keep_served_limits(catalog_model_limits(models))
+            self._keep_served_limits(catalog_model_limits(models, wire_api=self._wire_api))
         return models
 
     async def _retrying(self, read: Callable[[float], Awaitable[_Read]], *, retry: bool) -> _Read:
@@ -858,7 +1026,7 @@ async def _classify_lookup_failure(failure: ModelProviderError, response: httpx.
     except (ValueError, RecursionError):
         decoded = None
     if isinstance(decoded, dict) and isinstance(decoded.get("error"), Mapping):
-        code = _chat_error_identity(decoded["error"])[1]
+        code = _gateway_code(decoded["error"])
         if code is not None:
             retryable = decoded["error"].get("retryable")
     verdict = server_retry_verdict(should_retry_header(response), retryable)
@@ -869,20 +1037,22 @@ async def _classify_lookup_failure(failure: ModelProviderError, response: httpx.
 
 
 def _gateway_error_event(
-    event: ModelStreamEvent, *, keyed: bool, started: bool
+    event: ModelStreamEvent, *, keyed: bool, started: bool, code: str | None
 ) -> ModelStreamEvent:
     """Keep ``retryable`` only where another POST cannot become a second charge.
 
     A Gateway error's ``retryable`` is the Gateway's own verdict when it gave one
-    (``HttpxGatewayTransport`` sets it from ``x-should-retry`` and the error's
-    ``retryable``, for an error response and an error event in a stream alike), and
+    (from ``x-should-retry`` for an error response, or the error's ``retryable``), and
     is absent when a Gateway code came without one.
+
+    ``code`` is the Gateway's own code. The event's ``provider_error_code`` may be the
+    supplier's: it never allows a retry, but without a verdict it can rule one out.
     """
     payload = dict(event.payload)
-    code = payload.get("provider_error_code")
     verdict = payload.get("retryable")
+    ran_nothing = {code, payload.get("provider_error_code")} <= _RETRYABLE_GATEWAY_CODES
     if started:
-        # Content arrived, so the Gateway admitted and ran the request.
+        # The answer began, so the Gateway admitted and ran the request.
         retryable = False
     elif keyed:
         if code == "response_unavailable":
@@ -891,18 +1061,16 @@ def _gateway_error_event(
             # A retry with the same key replays or continues the request, never runs
             # it twice, so the Gateway's verdict stands (admission_stale asks for one).
             retryable = verdict
-        elif type(code) is str:
-            retryable = code in _RETRYABLE_GATEWAY_CODES
+        elif code is not None:
+            retryable = ran_nothing
         else:
             # No Gateway answer (a dropped connection, a proxy error): a replay with the
             # same key cannot run the request twice, so the ordinary verdict stands.
             return event
-    elif type(code) is str:
+    else:
         # Without a key only a code that proves nothing ran may be sent again, and
         # never when the Gateway says not to.
-        retryable = code in _RETRYABLE_GATEWAY_CODES and verdict is not False
-    else:
-        retryable = False
+        retryable = ran_nothing and verdict is not False
     payload["retryable"] = retryable
     return event.model_copy(update={"payload": payload})
 
@@ -937,7 +1105,8 @@ def _execution_profile_material(provider: GatewayProvider) -> dict[str, Any] | N
     """Bounded configuration material for runtime exact-type identity selection.
 
     The Chat Completions configuration plus what this subclass adds: request
-    shaping for native structured output and the model slot. The API key itself is
+    shaping for native structured output and the model slot. The Responses API has
+    material of its own, so a session never moves between the two. The API key itself is
     never part of the material, and neither is the Gateway's URL: it says where this
     deployment reaches the Gateway, while the model target says what answers.
     ``stream_errors_retryable`` is a frozen label of this
@@ -952,6 +1121,13 @@ def _execution_profile_material(provider: GatewayProvider) -> dict[str, Any] | N
     material = _configuration_material(provider)
     if material is None:
         return None
+    if provider._responses is not None:
+        return {
+            "api": provider.api,
+            "transport_allow_http": transport.allow_http,
+            "reasoning_state": provider._responses.reasoning_state,
+            "structured_output": "text_format_json_schema",
+        }
     return {
         "chat_completions": material,
         "transport_allow_http": transport.allow_http,

@@ -560,11 +560,58 @@ its code says nothing was admitted or ran (`rate_limited`, `gateway_unavailable`
 `upstream_overloaded`), and a keyed request also stays retryable when no Gateway
 answer arrived (a timeout, a dropped connection, a proxy error). Every other Gateway
 code is final. Retries stay within the run's `RetryPolicy` attempts and backoff, and
-no failure is retried once response content has started. A replay of a request the
+no failure is retried once the response has started, which its first stream event does,
+whatever its type; a keep-alive line is not an event. The exception is an error with a
+Gateway code after events that only open a response and carry no output (a role,
+`response.created`): it follows the rules above. A replay of a request the
 Gateway already completed returns its stored response, or fails with
 `response_unavailable` rather than running it again. A request sent without a step
 (a direct `provider.stream(...)` call) carries no key, and then only those three
 codes are retryable, never when the Gateway says not to retry.
+
+### The Responses API
+
+`GatewayProvider` sends model requests as Chat Completions. Pass `api="responses"` to
+use the Gateway's Responses endpoint instead, for a model that keeps its reasoning
+between tool calls there:
+
+```python
+provider = GatewayProvider(base_url="https://YOUR_GATEWAY/v1", api="responses")
+app.register_agent(AgentSpec(
+    name="assistant",
+    model="YOUR_MODEL",
+    provider_options={"openai": {"max_output_tokens": 32_000}},
+))
+```
+
+The setting covers every request of the provider. `await provider.get_models()` lists
+the APIs of each model, or of each of its providers, as `wire_apis` (`openai_responses`
+is this one), and the Gateway refuses a model it doesn't serve there before running
+anything. The retry rules,
+the `Idempotency-Key`, the default `prompt_cache_key`, generation lookup and the catalog
+reads are the same on both APIs. What differs:
+
+- Options belong under `provider_options["openai"]`, as with `OpenAIProvider`, and the
+  output cap is `max_output_tokens`. Options left under `cayu_gateway` are refused
+  before the session starts, so none is silently ignored.
+- The Gateway's `cayu` extension isn't part of a Responses request, and options that set
+  it are refused. Use `BudgetPolicy` to bound cost. `GatewayProvider(prompt_cache_key=False)`
+  sends no key, but it can't also ask the Gateway for no prompt cache.
+- An agent's model slot isn't sent, so the Gateway doesn't attribute the request to it.
+- Prices and served limits come only from catalog rows that name the Responses API. A model
+  without one has no price, so a cost budget refuses it before the call.
+- The Gateway serves hosted tools, background responses and stored response chains on
+  neither API. Reasoning is replayed from the session's own history.
+- `tool_exposure_mode="stable_catalogue"` names the callable tools of a step in an
+  `allowed_tools` tool choice, which the Gateway refuses for a model that has no such
+  choice, Claude models among them. Leave the default mode for those.
+- A transport passed as `transport=` needs `stream_response_events()` and `read_json()`,
+  which `HttpxGatewayTransport` has. On either API the provider applies the Gateway's retry
+  and refusal rules to the events it yields; the error for a failed HTTP answer is the
+  transport's own.
+
+A stored session keeps the API it started with: resuming it with the other one is refused
+as a changed provider adapter. Start a new session to change APIs.
 
 ### Optional catalog-priced local budgets
 

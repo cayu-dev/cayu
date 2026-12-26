@@ -144,15 +144,20 @@ def _prices(
     return tuple(prices)
 
 
-def _planning_row(row: dict[str, Any]) -> dict[str, Any]:
-    """A grouped model has no single route price. Plan for any eligible Chat route.
+def _planning_row(row: dict[str, Any], wire_api: str = "chat_completions") -> dict[str, Any]:
+    """A grouped model has no single route price. Plan for any route that serves the API.
 
     Validate each provider before combining it. Preserve the original row for
     discovery and use the receipt for actual spend. Missing cache rates cost
     ordinary input on that provider.
     """
     if "provider_capabilities" not in row:
-        return row
+        if wire_api == "chat_completions":
+            return row
+        metadata = row.get("cayu")
+        served = metadata.get("wire_apis") if type(metadata) is dict else None
+        # A row that doesn't say it serves this API gives no price or limit for it.
+        return row if type(served) is list and wire_api in served else {"id": row["id"]}
     providers = row.get("providers")
     grouped = row["provider_capabilities"]
     invalid = {"id": row["id"]}
@@ -174,7 +179,7 @@ def _planning_row(row: dict[str, Any]) -> dict[str, Any]:
         apis = item.get("wire_apis")
         if type(apis) is not list or not apis or not all(type(a) is str for a in apis):
             return invalid
-        if "chat_completions" in apis:
+        if wire_api in apis:
             chat.append(item)
     if not chat:
         return invalid
@@ -225,7 +230,7 @@ def _planning_components(chat: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return components
 
 
-def _checked_rows(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _checked_rows(models: list[dict[str, Any]], wire_api: str) -> list[dict[str, Any]]:
     if len(models) > 256:
         raise ValueError("Gateway catalog exceeds its model bound.")
     seen: set[str] = set()
@@ -234,7 +239,7 @@ def _checked_rows(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not _identity(model) or model in seen:
             raise ValueError("Gateway catalog has invalid or duplicate model identities.")
         seen.add(model)
-    return [_planning_row(row) for row in models]
+    return [_planning_row(row, wire_api) for row in models]
 
 
 def catalog_price_book(
@@ -243,6 +248,7 @@ def catalog_price_book(
     url: str,
     retired: object = None,
     retired_url: str | None = None,
+    wire_api: str = "chat_completions",
 ) -> PriceBook:
     """Build one detached snapshot; unsupported rows never become zero prices.
 
@@ -256,7 +262,7 @@ def catalog_price_book(
     # The catalog supplies no authoritative timestamp. Local fetch time would
     # change ordinary budget/profile identities even when prices are unchanged.
     prices = []
-    for row in _checked_rows(models):
+    for row in _checked_rows(models, wire_api):
         prices.extend(_prices(row, url=url))
     if not prices:
         raise ValueError("Gateway catalog has no supported token prices.")
@@ -314,12 +320,14 @@ def _model_info(row: dict[str, Any]) -> ModelInfo | None:
     )
 
 
-def catalog_model_limits(models: list[dict[str, Any]]) -> ModelCatalog | None:
+def catalog_model_limits(
+    models: list[dict[str, Any]], *, wire_api: str = "chat_completions"
+) -> ModelCatalog | None:
     """The input and output limits the Gateway serves each model with, as a catalog.
 
     A row without both limits is left out; a catalog with none gives None.
     """
-    infos = [info for row in _checked_rows(models) if (info := _model_info(row))]
+    infos = [info for row in _checked_rows(models, wire_api) if (info := _model_info(row))]
     if not infos:
         return None
     infos.sort(key=lambda info: info.model)

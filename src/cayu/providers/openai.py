@@ -687,7 +687,7 @@ class HttpxOpenAITransport:
             protocol_error=OpenAIProtocolError,
             error_response_text=_safe_error_response_text,
             raise_context_overflow=_raise_openai_context_overflow_if_applicable,
-            api_error_from_response=_openai_api_error_from_response,
+            api_error_from_response=self._api_error_from_response,
         )
 
     async def stream_response_events(
@@ -720,7 +720,7 @@ class HttpxOpenAITransport:
             protocol_error=OpenAIProtocolError,
             error_response_text=_safe_error_response_text,
             raise_context_overflow=_raise_openai_context_overflow_if_applicable,
-            api_error_from_response=_openai_api_error_from_response,
+            api_error_from_response=self._api_error_from_response,
         )
         async with aclosing_provider_stream(events):
             async for event in events:
@@ -771,7 +771,7 @@ class HttpxOpenAITransport:
             protocol_error=OpenAIProtocolError,
             error_response_text=_safe_error_response_text,
             raise_context_overflow=_raise_openai_context_overflow_if_applicable,
-            api_error_from_response=_openai_api_error_from_response,
+            api_error_from_response=self._api_error_from_response,
         )
         async with aclosing_provider_stream(events):
             async for event in events:
@@ -812,8 +812,14 @@ class HttpxOpenAITransport:
             protocol_error=OpenAIProtocolError,
             error_response_text=_safe_error_response_text,
             raise_context_overflow=_raise_openai_context_overflow_if_applicable,
-            api_error_from_response=_openai_api_error_from_response,
+            api_error_from_response=self._api_error_from_response,
         )
+
+    def _api_error_from_response(
+        self, response: httpx.Response, message: str, retry_after_s: float | None
+    ) -> OpenAIAPIError:
+        """Build the error for a failed response; a service's subclass may read its own signals."""
+        return _openai_api_error_from_response(response, message, retry_after_s)
 
 
 class _OpenAIBackgroundOperationAdapter(ProviderOperationAdapter):
@@ -1435,15 +1441,13 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
         return self.streaming
 
     def request_footprint_options(self, request: ModelRequest) -> dict[str, Any]:
-        projected = privacy_safe_provider_option_projection(
-            _effective_openai_request_options_for_request(request)
-        )
+        projected = privacy_safe_provider_option_projection(self._effective_options(request))
         if not self.streaming:
             projected["stream"] = False
         return {"openai": projected} if projected else {}
 
     def request_fingerprint_options(self, request: ModelRequest) -> dict[str, Any]:
-        effective = _effective_openai_request_options_for_request(request)
+        effective = self._effective_options(request)
         if not self.streaming:
             effective["stream"] = False
         return {"openai": effective} if effective else {}
@@ -1578,16 +1582,14 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
         sent_tools: Sequence[object] = ()
         try:
             self._preflight_dynamic_tool_request(request)
-            payload = build_openai_payload(
-                request, stream=self.streaming, reasoning_state=self.reasoning_state
-            )
+            payload = self._request_payload(request)
             sent_tools = payload.get("tools", ())
             from cayu.providers.base import record_peer_serialization
 
             await record_peer_serialization(request)
             yielded_any = False
             try:
-                events = self._consume(payload)
+                events = self._consume(request, payload)
                 async with aclosing_provider_stream(events):
                     async for event in events:
                         yielded_any = True
@@ -1618,11 +1620,9 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
                 if not recoverable:
                     raise
             # Recovery: one clean full resend rebuilt from neutral parts.
-            recovery_payload = build_openai_payload(
-                request, stream=self.streaming, reasoning_state=self.reasoning_state, chain=False
-            )
+            recovery_payload = self._request_payload(request, chain=False)
             sent_tools = recovery_payload.get("tools", ())
-            events = self._consume(recovery_payload)
+            events = self._consume(request, recovery_payload)
             async with aclosing_provider_stream(events):
                 async for event in events:
                     is_completion = event.type == ModelStreamEventType.COMPLETED
@@ -1886,14 +1886,16 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
             raise AssertionError("OpenAI response failure was not captured")
         raise failure
 
-    async def _consume(self, payload: dict[str, Any]) -> AsyncIterator[ModelStreamEvent]:
+    async def _consume(
+        self, request: ModelRequest, payload: dict[str, Any]
+    ) -> AsyncIterator[ModelStreamEvent]:
         if not self.streaming:
             # Keep typed transport errors intact until stream() has evaluated
             # stale-chain recovery and protocol classification. Its outer
             # exception boundary sanitizes errors before exposing them.
             response = await self.transport.create_response(
-                url=f"{self.base_url}/v1/responses",
-                headers=self._headers(),
+                url=self._responses_url(),
+                headers=self._request_headers(request, payload),
                 payload=payload,
                 timeout_s=self.timeout_s,
             )
@@ -1903,8 +1905,8 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
                 yield event
             return
         raw_events = self.transport.stream_response_events(
-            url=f"{self.base_url}/v1/responses",
-            headers=self._headers(),
+            url=self._responses_url(),
+            headers=self._request_headers(request, payload),
             payload=payload,
             timeout_s=self.timeout_s,
             transport_idle_timeout_s=self.stream_deadlines.transport_idle_timeout_s,
@@ -1921,6 +1923,28 @@ class OpenAIProvider(ModelProvider, TextEmbeddingProvider):
         """Close the transport's shared HTTP client, if it owns one."""
         await aclose_transport(self.transport)
 
+    def _request_payload(self, request: ModelRequest, *, chain: bool = True) -> dict[str, Any]:
+        """The body of one inference POST; a service's subclass may adjust it."""
+        return build_openai_payload(
+            request,
+            stream=self.streaming,
+            reasoning_state=self.reasoning_state,
+            chain=chain,
+            options=self._effective_options(request),
+        )
+
+    def _effective_options(self, request: ModelRequest) -> dict[str, Any]:
+        """The options ``request`` is sent with, which its footprint and fingerprint describe."""
+        return _effective_openai_request_options_for_request(request)
+
+    def _responses_url(self) -> str:
+        return f"{self.base_url}/v1/responses"
+
+    def _request_headers(self, request: ModelRequest, payload: Mapping[str, Any]) -> dict[str, str]:
+        """Headers for one inference POST; a subclass may add per-request ones."""
+        del request, payload
+        return self._headers()
+
     def _headers(self) -> dict[str, str]:
         headers = {
             "content-type": "application/json",
@@ -1936,6 +1960,7 @@ def build_openai_payload(
     stream: bool = False,
     reasoning_state: str = "inline",
     chain: bool = True,
+    options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if type(request) is not ModelRequest:
         raise TypeError("request must be a ModelRequest.")
@@ -1943,7 +1968,9 @@ def build_openai_payload(
     if type(chain) is not bool:
         raise TypeError("OpenAI payload chain must be a bool.")
 
-    options = _effective_openai_request_options_for_request(request)
+    options = (
+        _effective_openai_request_options_for_request(request) if options is None else dict(options)
+    )
     discovery_projection = request.tool_discovery_projection
     if (
         discovery_projection is not None

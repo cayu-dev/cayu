@@ -18,6 +18,7 @@ from cayu.artifacts import RESOLVED_FILE_ATTACHMENTS_OPTION, FileAttachmentKind,
 from cayu.budgets.usage import normalize_usage_metrics
 from cayu.messages import FilePart, TextPart, ToolCallPart
 from cayu.providers import (
+    GatewayProvider,
     InputTokenCountConfidence,
     InputTokenCountMethod,
     ModelContextOverflowError,
@@ -1615,6 +1616,10 @@ _LEADING_SYSTEM_FIELDS: dict[str, tuple[str, Any]] = {
         "messages[0]",
         {"role": "system", "content": "First rule.\n\nSecond rule."},
     ),
+    registrations_module.GATEWAY_RESPONSES.name: (
+        "instructions",
+        "First rule.\n\nSecond rule.",
+    ),
     registrations_module.GATEWAY.name: (
         "messages[0]",
         {"role": "system", "content": "First rule.\n\nSecond rule."},
@@ -1671,7 +1676,7 @@ async def test_provider_conformance_leading_only_system_prompt_serializes_unchan
     field, expected = _LEADING_SYSTEM_FIELDS[registration.name]
     if caching == "default":
         expected = _DEFAULT_CACHED_SYSTEM_FIELDS.get(registration.name, expected)
-    if registration.name == "cayu-gateway":
+    if registration.provider_type is GatewayProvider:
         # The Gateway's prompt cache key is a digest of the stable prefix, system prompt included.
         assert with_system.pop("prompt_cache_key") != without_system.pop("prompt_cache_key")
     if field == "messages[0]":

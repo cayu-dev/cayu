@@ -650,6 +650,23 @@ async def _gateway_factory(scenario: ProviderScenario) -> ProviderHarness:
     return _async_transport_harness(provider, "chat-conformance", transport)
 
 
+class _GatewayResponsesTransport(_OpenAITransport):
+    async def read_json(self, **kwargs: Any) -> Mapping[str, Any]:
+        raise AssertionError("Inference conformance must not perform Gateway lookup.")
+
+
+async def _gateway_responses_factory(scenario: ProviderScenario) -> ProviderHarness:
+    transport = _GatewayResponsesTransport(scenario)
+    provider = GatewayProvider(
+        api_key="conformance-key",
+        base_url="https://gateway.invalid/v1",
+        api="responses",
+        transport=transport,
+        stream_deadlines=_conformance_deadlines(scenario),
+    )
+    return _async_transport_harness(provider, "gpt-conformance", transport)
+
+
 async def _vertex_factory(scenario: ProviderScenario) -> ProviderHarness:
     transport = _VertexTransport(scenario)
     provider = VertexProvider(
@@ -1529,6 +1546,23 @@ GATEWAY = ProviderConformanceRegistration(
     retries_failed_requests=False,
 )
 
+GATEWAY_RESPONSES = ProviderConformanceRegistration(
+    name="cayu-gateway-responses",
+    provider_type=GatewayProvider,
+    factory=_gateway_responses_factory,
+    capabilities=ProviderCapabilities(
+        token_counting=CapabilityClaim.unsupported(
+            "The Gateway exposes no input-token counting endpoint."
+        ),
+        native_structured_output=CapabilityClaim.supported(),
+        attachments=OPENAI.capabilities.attachments,
+        reasoning=OPENAI.capabilities.reasoning,
+        provider_cache_observation=OPENAI.capabilities.provider_cache_observation,
+    ),
+    error_provider="openai",
+    retries_failed_requests=False,
+)
+
 VERTEX = ProviderConformanceRegistration(
     name="vertex",
     provider_type=VertexProvider,
@@ -1562,6 +1596,7 @@ REGISTRATIONS = (
     ANTHROPIC,
     CHAT_COMPLETIONS,
     GATEWAY,
+    GATEWAY_RESPONSES,
     VERTEX,
     BEDROCK,
 )

@@ -386,6 +386,7 @@ def test_non_openai_payloads_never_carry_the_cache_affinity_key(build) -> None:
         registrations_module.OPENAI_SUBSCRIPTION,
         registrations_module.CHAT_COMPLETIONS,
         registrations_module.GATEWAY,
+        registrations_module.GATEWAY_RESPONSES,
         registrations_module.ANTHROPIC,
         registrations_module.VERTEX,
         registrations_module.BEDROCK,
