@@ -525,6 +525,10 @@ client follows for you:
   refused too (workers without a shared `inbox_cursor_key`), the watch stops and
   calls `onError` with the server's answer. With `listInbox`, restart from no cursor
   after such a refusal.
+- **Changes.** `onChange` gets the whole inbox when an item appears, leaves, moves or
+  shows something else. An item keeps its `id` while what it shows changes: an open
+  notice raised again has a new text, severity, role, link or fields under the same
+  `id`. So render the items you are given, and don't skip the ones whose `id` you know.
 - **Identity.** The person is whoever the request authenticates as. Send the person's
   own credential, never a shared one, or every decision records the shared identity.
 - **Conflicts are answers.** `settleInboxItem` resolves with `settled: false`, a

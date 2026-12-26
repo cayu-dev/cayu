@@ -989,6 +989,21 @@ test("watchSessions refreshes no faster than 15 s and backs off while unchanged"
   await assertQuiet(server)
 })
 
+test("watchSessions reports a row change that keeps status and updated_at", async () => {
+  const server = new FakeServer()
+  server.sessions = [{ ...session("a", "running"), model: "first" }]
+  const client = await connect({ apiBaseUrl: API, fetch: server.fetch })
+  const changes = []
+  const stop = client.watchSessions({}, { onChange: ([row]) => changes.push(row.model) })
+  await flush()
+  await advance(15_000, 1_000)
+  server.sessions = [{ ...session("a", "running"), model: "second" }]
+  await advance(30_000, 1_000)
+  assert.deepEqual(changes, ["first", "second"])
+  stop()
+  await flush()
+})
+
 test("watchSessions stops when nothing is active", async () => {
   const server = new FakeServer()
   server.sessions = [session("a", "completed"), session("b", "failed")]
@@ -1212,6 +1227,104 @@ test("watchInbox reads every page, backs off while unchanged and never stops as 
   assert.deepEqual(stops, [])
   await assertQuiet(server)
   assert.deepEqual(stops, ["stopped"])
+})
+
+/** Follows one inbox page of `items`; `next(items)` waits for the poll that reads them. */
+async function followInbox(items) {
+  const server = new FakeServer()
+  const answer = (listed) => {
+    server.inboxPages = new Map([[null, { items: listed, issues: [], next_cursor: null }]])
+  }
+  answer(items)
+  const client = await connect({ apiBaseUrl: API, fetch: server.fetch })
+  const calls = []
+  const stop = client.watchInbox({ onChange: (inbox) => calls.push(inbox.items) })
+  await flush()
+  return {
+    calls,
+    stop,
+    async next(listed) {
+      answer(listed)
+      const count = server.requestsTo("/inbox").length
+      while (server.requestsTo("/inbox").length === count) await advance(15_000, 15_000)
+    },
+  }
+}
+
+function noticeItem(changes = {}, notice = {}) {
+  return {
+    ...inboxItem("n", "notice"),
+    detail: "Disk full.",
+    notice: {
+      key: "scan",
+      occurrence: 1,
+      severity: "warning",
+      role: null,
+      link: null,
+      fields: [],
+      ...notice,
+    },
+    ...changes,
+  }
+}
+
+test("watchInbox reports an open notice raised again with other values, once each", async () => {
+  const raised = [
+    noticeItem({ title: "Scans failed" }),
+    noticeItem({ detail: "Disk full on two hosts." }),
+    noticeItem({}, { severity: "error" }),
+    noticeItem({}, { role: "analyst" }),
+    noticeItem({}, { link: "https://example.com/runs/2" }),
+    noticeItem({}, { fields: [{ label: "Hosts", value: 2 }] }),
+    // A field this client doesn't know counts as shown.
+    noticeItem({ added_later: "new" }),
+  ]
+  const watch = await followInbox([noticeItem()])
+  const expected = [[noticeItem()]]
+  for (const item of raised) {
+    await watch.next([item])
+    expected.push([item])
+    assert.deepEqual(watch.calls, expected)
+    await watch.next([item])
+    await watch.next([item])
+    assert.deepEqual(watch.calls, expected)
+  }
+  watch.stop()
+  await flush()
+})
+
+test("watchInbox reports an item whose state changed by the clock, with no write", async () => {
+  // A question in a notice has a time limit. When it is up the server leaves the notice
+  // out; nothing was written, so no revision, update time or other item says so.
+  const DEADLINE = "2026-09-01T01:00:00+00:00"
+  const asks = noticeItem({}, { question: { choices: ["Yes", "No"], answer_by: DEADLINE } })
+  const approval = inboxItem("a")
+  const watch = await followInbox([approval, asks])
+  await watch.next([approval, asks])
+  await watch.next([approval])
+  await watch.next([approval])
+  // An approval whose session ran out of time: the same item, which can only be denied now.
+  await watch.next([{ ...approval, decisions: ["deny"] }])
+  await watch.next([{ ...approval, decisions: ["deny"] }])
+  assert.deepEqual(watch.calls, [
+    [approval, asks],
+    [approval],
+    [{ ...approval, decisions: ["deny"] }],
+  ])
+  watch.stop()
+  await flush()
+})
+
+test("watchInbox reports a new order once, and an item that leaves and comes back", async () => {
+  const [a, b] = [inboxItem("a"), inboxItem("b", "question")]
+  const watch = await followInbox([a, b])
+  for (const items of [[b, a], [b, a], [b], [b], [b, a], [b, a]]) await watch.next(items)
+  assert.deepEqual(
+    watch.calls.map((items) => items.map((item) => item.id)),
+    [["a", "b"], ["b", "a"], ["b"], ["b", "a"]],
+  )
+  watch.stop()
+  await flush()
 })
 
 test("watchInbox reports an inbox with a truncation issue as incomplete", async () => {

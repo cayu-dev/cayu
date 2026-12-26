@@ -228,3 +228,175 @@ if (!rejected) throw new Error('Mismatched server must be rejected');
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+_WATCH_RECORDED_INBOX = """
+import {readFileSync} from 'node:fs';
+import {mock} from 'node:test';
+import {pathToFileURL} from 'node:url';
+const {connect} = await import(pathToFileURL(process.argv[1]));
+const {contract, reads} = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+mock.timers.enable({apis: ['setTimeout', 'Date'], now: 1_000_000});
+const answer = (body) => new Response(JSON.stringify(body), {headers: {'content-type': 'application/json'}});
+let read = -1, page = 0;
+const client = await connect({apiBaseUrl: 'http://localhost/api', fetch: async (input) => {
+  const url = new URL(String(input));
+  if (url.pathname.endsWith('/contract')) return answer(contract);
+  if (url.searchParams.has('cursor')) page += 1;
+  else { read += 1; page = 0; }
+  return answer(reads[read][page]);
+}});
+const reported = [];
+const stop = client.watchInbox({onChange: () => {
+  reported.push(read);
+}, onError: (error) => { throw error; }});
+const settle = async () => { for (let i = 0; i < 30; i += 1) await new Promise((done) => setImmediate(done)); };
+await settle();
+while (read < reads.length - 1) { mock.timers.tick(15_000); await settle(); }
+stop();
+console.log(JSON.stringify(reported));
+"""
+
+
+@pytest.mark.skipif(
+    shutil.which("node") is None, reason="Executed in the Node-enabled dashboard lane"
+)
+def test_watch_inbox_reports_what_changed_in_real_answers_and_nothing_else(
+    tmp_path, monkeypatch
+) -> None:
+    """Every kind of item read several times, and an open notice raised with other values."""
+
+    import json
+    import subprocess
+    from datetime import UTC, datetime, timedelta
+
+    from tests.server.test_server_inbox import _app, _as, _authenticate, _pause, _portal
+
+    from cayu import Message, RunRequest
+    from cayu.deadlines import ExecutionDeadline
+    from cayu.knowledge.records import KnowledgeEntry, KnowledgeStatus
+    from cayu.knowledge.scopes import KnowledgeAccessScope
+    from cayu.notices import InMemoryNoticeStore, NoticeQuestion
+    from cayu.storage import InMemoryKnowledgeStore
+
+    scope = KnowledgeAccessScope.privileged()
+    proposal = KnowledgeEntry(
+        id="proposal", title="Ship on Fridays", text="No.", status=KnowledgeStatus.PENDING
+    )
+    app = _app(
+        notice_store=InMemoryNoticeStore(),
+        knowledge_store=InMemoryKnowledgeStore([proposal], access_scope=scope),
+        knowledge_access_scope=scope,
+        expires_in_seconds=3600,
+    )
+    server = create_server(app, config=ServerConfig.protected(_authenticate))
+    reads: list[list[dict]] = []
+    expected: list[int] = []
+
+    with TestClient(server) as client:
+
+        def read(times: int, *, changed: bool) -> None:
+            if changed:
+                expected.append(len(reads))
+            for _ in range(times):
+                pages, cursor = [], None
+                while not pages or cursor is not None:
+                    answer = client.get(
+                        "/api/inbox",
+                        params={} if cursor is None else {"cursor": cursor},
+                        headers=_as("signer"),
+                    )
+                    assert answer.status_code == 200, answer.text
+                    pages.append(answer.json())
+                    cursor = pages[-1]["next_cursor"]
+                reads.append(pages)
+
+        def raise_notice(key="nightly-scan", **values) -> None:
+            async def run() -> None:
+                await app.raise_notice(key, **values)
+
+            _portal(client).call(run)
+
+        async def run_with_a_deadline() -> None:
+            async for _event in app.run(
+                RunRequest(
+                    agent_name="approver",
+                    session_id="timed-session",
+                    messages=[Message.text("user", "go")],
+                    execution_deadline=ExecutionDeadline.after(3600),
+                )
+            ):
+                pass
+
+        contract = client.get("/api/contract", headers=_as("signer")).json()
+        _portal(client).call(run_with_a_deadline)
+        _pause(client, app, "question-session", "asker")
+        _pause(client, app, "approval-session", "approver")
+        values = {"title": "The nightly scan failed", "text": "Disk full."}
+        raise_notice(**values)
+        answer_by = datetime.now(UTC) + timedelta(hours=1)
+        raise_notice("go-on", title="Go on?", question=NoticeQuestion(answer_by=answer_by))
+        read(4, changed=True)
+        kinds = {item["kind"] for page in reads[0] for item in page["items"]}
+        assert kinds == {"question", "approval", "knowledge", "notice"}
+
+        for change in (
+            {"text": "Disk full on two hosts."},
+            {"severity": "error"},
+            {"role": "analyst"},
+            {"link": "https://example.com/runs/2"},
+            {"fields": {"hosts": 2}},
+            {"title": "The nightly scan failed twice"},
+        ):
+            values |= change
+            raise_notice(**values)
+            read(2, changed=True)
+        # Raised again with the same values: nothing to report.
+        raise_notice(**values)
+        read(2, changed=False)
+
+        # Time passes and nothing is written: the approval can only be denied from now on.
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(hours=2)
+
+        def decisions(pages: list[dict]) -> list[str]:
+            [found] = [
+                item["decisions"]
+                for page in pages
+                for item in page["items"]
+                if item["session_id"] == "timed-session"
+            ]
+            return found
+
+        monkeypatch.setattr("cayu.deadlines.datetime", Later)
+        read(2, changed=True)
+        assert "approve" in decisions(reads[0]) and decisions(reads[-1]) == ["deny"]
+
+        def notices(pages: list[dict]) -> dict[str, str]:
+            shown = [i for page in pages for i in page["items"] if i["kind"] == "notice"]
+            return {item["notice"]["key"]: item["id"] for item in shown}
+
+        # And the question's time is up, so nobody can answer it any more.
+        monkeypatch.setattr("cayu.notices._now", lambda: answer_by)
+        read(2, changed=True)
+        assert set(notices(reads[-3])) == {"go-on", "nightly-scan"}
+        assert set(notices(reads[-1])) == {"nightly-scan"}
+        assert len({notices(pages)["nightly-scan"] for pages in reads}) == 1
+
+    module_path = tmp_path / "client.mjs"
+    module_path.write_bytes((_CLIENT_DIR / "client.js").read_bytes())
+    recorded = tmp_path / "recorded.json"
+    recorded.write_text(json.dumps({"contract": contract, "reads": reads}))
+    node = shutil.which("node")
+    assert node is not None
+    result = subprocess.run(
+        [node, "--input-type=module", "-e", _WATCH_RECORDED_INBOX, module_path, recorded],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout) == expected

@@ -999,6 +999,7 @@ def _run_dashboard(runner: LocalCiRunner) -> None:
             "pytest",
             "-q",
             "tests/server/test_browser_client.py::test_served_browser_client_connects_to_real_contract",
+            "tests/server/test_browser_client.py::test_watch_inbox_reports_what_changed_in_real_answers_and_nothing_else",
         ),
     )
     runner.run(

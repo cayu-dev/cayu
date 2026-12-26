@@ -507,7 +507,10 @@ export interface InboxCounts {
 }
 
 export interface WatchInboxOptions extends InboxFilters {
-  /** Called with the whole inbox whenever an item appears or leaves it. */
+  /**
+   * Called with the whole inbox whenever an item appears, leaves, moves or shows
+   * something else under the same id, such as an open notice raised again.
+   */
   onChange?: (inbox: InboxSnapshot) => void
   /**
    * Called once with the non-retryable error that stopped the watch, including a
