@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import html
 import ipaddress
 import math
+import re
 import socket
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import date
+from html.entities import html5
 from html.parser import HTMLParser
 from typing import Any, Literal, Protocol, runtime_checkable
-from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
+from urllib.parse import SplitResult, quote, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -23,8 +27,11 @@ from cayu.egress._resolution import (
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.tools._terminal_bounds import (
     DEFAULT_TEXT_TOOL_TERMINAL_PAYLOAD_BYTES,
+    TERMINAL_PAYLOAD_FIT_MARGIN_BYTES,
     bounded_terminal_result,
+    redacted_tool_result_bytes,
     spec_with_terminal_payload_bound,
+    terminal_payload_limit,
 )
 from cayu.tools.base import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 from cayu.tools.display import ToolDisplay
@@ -144,6 +151,10 @@ _BLOCK_HTML_ELEMENTS = frozenset(
 
 
 class _WebFetchOversizedError(Exception):
+    pass
+
+
+class _WebFetchResultTooLargeError(Exception):
     pass
 
 
@@ -357,7 +368,13 @@ class HttpxWebFetchTransport:
 
 
 class WebFetchTool(Tool):
-    """Fetch bounded text from public HTTPS pages in the trusted Cayu process."""
+    """Fetch bounded text from public HTTPS pages in the trusted Cayu process.
+
+    ``links=True`` also says where an HTML page's links go: each is numbered where it stands
+    in the text, and a list after the text gives the numbers' addresses, which the tool takes
+    as they are. Text, numbers and list share ``max_content_bytes``, so a long page shows less
+    text than without. An ``adapter`` returns its own result, so it can't be combined with it.
+    """
 
     untrusted_content_source = True
 
@@ -425,6 +442,9 @@ class WebFetchTool(Tool):
         # default is left out so a Cayu release can change it without a new identity.
         if self.timeout_seconds != DEFAULT_WEB_FETCH_TIMEOUT_SECONDS:
             material["timeout_seconds"] = self.timeout_seconds
+        # Left out when off, so tools without the option keep their identity.
+        if self.links:
+            material["links"] = True
         return material
 
     def __init__(
@@ -437,6 +457,7 @@ class WebFetchTool(Tool):
         max_content_bytes: int = DEFAULT_WEB_FETCH_MAX_CONTENT_BYTES,
         timeout_seconds: float = DEFAULT_WEB_FETCH_TIMEOUT_SECONDS,
         max_redirects: int = DEFAULT_WEB_FETCH_MAX_REDIRECTS,
+        links: bool = False,
         execution_profile_identity: ExecutionProfileBehaviorIdentity | None = None,
         spec: ToolSpec | None = None,
         max_terminal_payload_bytes: int | None = None,
@@ -447,6 +468,11 @@ class WebFetchTool(Tool):
             raise TypeError("adapter must implement WebFetchAdapter.")
         if adapter is not None and (resolver is not None or transport is not None):
             raise ValueError("adapter cannot be combined with resolver or transport.")
+        if type(links) is not bool:
+            raise TypeError("links must be a bool.")
+        if links and adapter is not None:
+            raise ValueError("links cannot be combined with adapter, which returns its own result.")
+        self.links = links
         self.adapter = adapter
         self.resolver = resolver if resolver is not None else SystemWebFetchResolver()
         self.transport = transport if transport is not None else HttpxWebFetchTransport()
@@ -553,9 +579,7 @@ class WebFetchTool(Tool):
                 )
             return result
 
-        del ctx
-
-        extracted: tuple[str | None, str, tuple[str, ...]] | None = None
+        extracted: _ExtractedPage | None = None
         current_url = requested_url
         try:
             async with asyncio.timeout(self.timeout_seconds):
@@ -595,11 +619,15 @@ class WebFetchTool(Tool):
                     break
                 if 200 <= response.status_code < 300:
                     try:
-                        extracted = await _extract_response_text(
-                            response,
-                            self.max_content_bytes,
+                        extracted = await (
+                            self._extract_with_links(
+                                ctx, response, requested_url, request.url, redirects
+                            )
+                            if self.links
+                            else _extract_page(response, self.max_content_bytes)
                         )
-                    except (AssertionError, LookupError, TypeError, UnicodeError):
+                    # ValueError: also a character reference with more digits than Python reads.
+                    except (AssertionError, LookupError, TypeError, ValueError):
                         raise _WebFetchUnsupportedContentError from None
         except TimeoutError:
             return access_error_result(
@@ -651,6 +679,11 @@ class WebFetchTool(Tool):
             )
         except _WebFetchOversizedError:
             return _error_result("oversized_response", "The response exceeded the byte limit.")
+        except _WebFetchResultTooLargeError:
+            return _error_result(
+                "oversized_response",
+                "The page's addresses and title alone exceed the result size this tool may return.",
+            )
         except _WebFetchUnsupportedContentError:
             return _error_result("unsupported_content", "The response encoding is unsupported.")
         except httpx.TimeoutException:
@@ -699,16 +732,45 @@ class WebFetchTool(Tool):
             )
         if extracted is None:
             return _error_result("unsupported_content", "The response content type is unsupported.")
-        title, content, truncation_reasons = extracted
-        return _web_fetch_success_result(
-            requested_url=requested_url,
-            final_url=request.url,
-            title=title,
-            representation="text",
-            content=content,
-            redirects=redirects,
-            truncation_reasons=truncation_reasons,
+        return extracted.result(requested_url, request.url, redirects)
+
+    async def _extract_with_links(
+        self,
+        ctx: ToolContext,
+        response: WebFetchHttpResponse,
+        requested_url: str,
+        final_url: str,
+        redirects: Sequence[Mapping[str, Any]],
+    ) -> _ExtractedPage | None:
+        """Extract as much of a page as gives a result that fits the tool's result bound.
+
+        A result over it would be cut in its middle, which leaves numbers without addresses.
+        The size that counts is the stored one: escaped, redacted, and with the text and the
+        links in each of their places. Raises when a page without any text is still too large.
+        """
+
+        bound = (
+            terminal_payload_limit(self.spec.max_terminal_payload_bytes)
+            - TERMINAL_PAYLOAD_FIT_MARGIN_BYTES
         )
+        budget, cuts = self.max_content_bytes, 0
+        while True:
+            page = await _extract_page(response, budget, links_from=final_url)
+            if page is None or page.links is None:
+                return page
+            result = page.result(requested_url, final_url, redirects)
+            size = redacted_tool_result_bytes(ctx, result)
+            if size <= bound:
+                return page
+            # Two estimates find most of what fits: the page's own proportion, then taking off
+            # what is still over. When they miss, the text is halved, which reaches an empty
+            # one: at most 4 + log2(max_content_bytes) extractions.
+            used = len(page.links.shown.encode())
+            if used == 0:
+                raise _WebFetchResultTooLargeError
+            estimate = used * bound // size if cuts == 0 else used - (size - bound)
+            budget = estimate if cuts < 2 and estimate > 0 else used // 2
+            cuts += 1
 
     async def _fetch_hop(
         self,
@@ -913,6 +975,7 @@ def _web_fetch_success_result(
     truncation_reasons: Sequence[str],
     provider_metadata: Mapping[str, Any] | None = None,
     projection_redactor: SecretRedactor | None = None,
+    links: _PageLinks | None = None,
 ) -> ToolResult:
     truncated = bool(truncation_reasons)
     structured: dict[str, Any] = {
@@ -927,11 +990,18 @@ def _web_fetch_success_result(
     }
     if provider_metadata is not None:
         structured["provider_metadata"] = dict(provider_metadata)
+    if links is not None:
+        structured["links"] = [dict(link) for link in links.links]
+        structured["links_left_out"] = {
+            "too_large": links.too_large,
+            "not_fetchable": links.not_fetchable,
+        }
     projected_parts = [f"URL: {final_url}"]
     if title is not None:
         projected_parts.append(f"Title: {title}")
-    if content:
-        projected_parts.append(content)
+    shown = content if links is None else links.shown
+    if shown:
+        projected_parts.append(shown)
     projected_content = "\n\n".join(projected_parts)
     trusted_metadata = (
         "Fetched web content:\n"
@@ -940,6 +1010,12 @@ def _web_fetch_success_result(
     )
     if truncation_reasons:
         trusted_metadata += f"\nTruncation reasons: {', '.join(truncation_reasons)}"
+    if links is not None:
+        trusted_metadata += f"\nLinks: {len(links.links)} listed at the end"
+        if links.too_large:
+            trusted_metadata += f", {links.too_large} left out by the size limit"
+        if links.not_fetchable:
+            trusted_metadata += f", {links.not_fetchable} that this tool can't fetch"
     finalized_content = _finalize_web_success_content(
         trusted_metadata=trusted_metadata,
         projected_content=projected_content,
@@ -1327,6 +1403,14 @@ class _BoundedNormalizedText:
     def value(self) -> str:
         return self._buffer.decode("utf-8")
 
+    @property
+    def size(self) -> int:
+        return len(self._buffer)
+
+    @property
+    def at_line_break(self) -> bool:
+        return self._pending_separator == "\n"
+
 
 class _TextExtractor(HTMLParser):
     def __init__(self, max_content_bytes: int) -> None:
@@ -1375,10 +1459,248 @@ class _TextExtractor(HTMLParser):
             self.content.feed(data)
 
 
-async def _extract_response_text(
+@dataclass(frozen=True)
+class _PageLinks:
+    """An HTML page's links, and its text with their numbers and the list of addresses."""
+
+    shown: str
+    links: tuple[dict[str, Any], ...] = ()
+    too_large: int = 0
+    """Addresses the size limit left out."""
+    not_fetchable: int = 0
+    """Links to something other than an address the tool can fetch."""
+
+
+@dataclass(frozen=True)
+class _ExtractedPage:
+    title: str | None
+    content: str
+    truncation_reasons: tuple[str, ...]
+    links: _PageLinks | None = None
+
+    def result(
+        self, requested_url: str, final_url: str, redirects: Sequence[Mapping[str, Any]]
+    ) -> ToolResult:
+        return _web_fetch_success_result(
+            requested_url=requested_url,
+            final_url=final_url,
+            title=self.title,
+            representation="text",
+            content=self.content,
+            redirects=redirects,
+            truncation_reasons=self.truncation_reasons,
+            links=self.links,
+        )
+
+
+_LINKS_HEADING = "\n\nLinks:\n"
+# What an address keeps as it is: printable ASCII without the characters a browser encodes too.
+_ADDRESS_SAFE = "".join(chr(code) for code in range(0x21, 0x7F) if chr(code) not in '"<>`{}')
+
+
+class _LinkedTextExtractor(_TextExtractor):
+    """The page's text with its links numbered where they stand.
+
+    The page is read in order and everything shown is counted as it comes: text, a link's
+    number, and the list entry of an address seen for the first time. The text ends before
+    the first of them that doesn't fit, so no number is ever shown without its address.
+    """
+
+    def __init__(self, max_content_bytes: int, page_url: str) -> None:
+        super().__init__(max_content_bytes)
+        self._limit = max_content_bytes
+        self._base = page_url
+        self._base_found = False
+        self._resolved: dict[tuple[str, str], str | None] = {}
+        self._page = self._address(page_url)
+        # The open link: its href, its own text, and what names it when it has none.
+        self._href: str | None = None
+        self._text = _BoundedNormalizedText(max_content_bytes, preserve_line_breaks=False)
+        self._images: list[str] = []
+        self._names: list[str] = []
+        # Byte offsets in ``content``, with what stands there.
+        self._markers: list[tuple[int, str, str]] = []
+        self._links: dict[str, dict[str, Any]] = {}
+        self._too_large: set[str] = set()
+        self._not_fetchable: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        super().handle_starttag(tag, attrs)
+        if self._skip_depth or tag not in {"a", "base", "img"}:
+            return
+        values = _tag_attributes(self.get_starttag_text() or "")
+        if tag == "base" and "href" in values and not self._base_found:
+            self._base_found = True
+            with suppress(ValueError):
+                base = urljoin(self._base, _clean_href(values["href"]))
+                if urlsplit(base).scheme in {"http", "https"}:
+                    self._base = base
+        if self._head_depth:
+            return
+        if tag == "a":
+            # Links don't nest: a new one ends the one before it.
+            self._end_link()
+            self._href = values.get("href")
+            self._names = [values.get("aria-label", ""), values.get("title", "")]
+        elif tag == "img" and self._href is not None:
+            self._images.append(values.get("alt", ""))
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and not self._skip_depth:
+            self._end_link()
+        super().handle_endtag(tag)
+
+    def handle_data(self, data: str) -> None:
+        line_break = self.content.at_line_break
+        super().handle_data(data)
+        if not (self._href is None or self._skip_depth or self._title_depth or self._head_depth):
+            self._text.feed(f" {data}" if line_break else data)
+
+    def close(self) -> None:
+        super().close()
+        self._end_link()
+
+    def _end_link(self) -> None:
+        href, text = self._href, self._text.value
+        name = text or next(
+            filter(None, map(self._line, (" ".join(self._images), *self._names))), ""
+        )
+        self._href, self._images, self._names = None, [], []
+        self._text = _BoundedNormalizedText(self._limit, preserve_line_breaks=False)
+        if href is None:
+            return
+        address = self._address(href)
+        if address is None:
+            self._not_fetchable.add(href)
+            return
+        if address == self._page:
+            return
+        known = self._links.get(address)
+        if self.content.truncated:
+            if known is None:
+                self._too_large.add(address)
+            return
+        number = len(self._links) + 1 if known is None else known["number"]
+        # A link without text of its own is shown by its name.
+        marker = f"{name} [link {number}]" if name and not text else f"[link {number}]"
+        cost = len(marker.encode()) + 1
+        if known is None:
+            cost += len(f"[link {number}] {address}")
+            cost += 1 if self._links else len(_LINKS_HEADING)
+        if cost > self.content.max_bytes - self.content.size:
+            if known is None:
+                self._too_large.add(address)
+            # One that fits no result of this size doesn't end the text.
+            self.content.truncated = cost <= self._limit
+            return
+        self.content.max_bytes -= cost
+        separator = "\n" if not text and self.content.at_line_break else " "
+        self._markers.append((self.content.size, separator, marker))
+        if known is None:
+            # It may have been left out before, with a name that was too large.
+            self._too_large.discard(address)
+            self._links[address] = {"number": number, "text": name, "url": address}
+
+    def _line(self, value: str) -> str:
+        line = _BoundedNormalizedText(self._limit, preserve_line_breaks=False)
+        line.feed(value.replace("\x00", "\ufffd"))
+        return line.value
+
+    def _address(self, href: str) -> str | None:
+        """The address as the tool takes it, in ASCII, or ``None`` when it wouldn't take it."""
+
+        key = (self._base, href)
+        if key not in self._resolved:
+            self._resolved[key] = None
+            with suppress(ValueError):
+                address = _canonicalize_url(urljoin(self._base, _clean_href(href)))
+                self._resolved[key] = _canonicalize_url(quote(address, safe=_ADDRESS_SAFE))
+        return self._resolved[key]
+
+    def page_links(self) -> _PageLinks:
+        text = self.content.value.encode()
+        shown: list[str] = []
+        end = 0
+        for offset, separator, marker in self._markers:
+            shown.append(text[end:offset].decode())
+            shown.append(f"{separator}{marker}" if offset else f"{marker}\n")
+            end = offset
+        shown.append(text[end:].decode())
+        if self._links:
+            shown.append(_LINKS_HEADING)
+            shown.append(
+                "\n".join(f"[link {link['number']}] {link['url']}" for link in self._links.values())
+            )
+        return _PageLinks(
+            shown="".join(shown),
+            links=tuple(self._links.values()),
+            too_large=len(self._too_large),
+            not_fetchable=len(self._not_fetchable),
+        )
+
+
+# One attribute of a start tag with the space or slash before it: its name, then its value in
+# double quotes, in single quotes or in none.
+_ATTRIBUTE = re.compile(
+    r"""[\t\n\f\r /]*(=?[^\t\n\f\r />=]*)"""
+    r"""(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r >]*)))?"""
+)
+_TAG_NAME = re.compile(r"<[^\t\n\f\r />]*")
+_CHARACTER_REFERENCE = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[0-9a-zA-Z]+;?)")
+
+
+def _tag_attributes(tag: str) -> dict[str, str]:
+    """The attributes of a start tag's source that have a value; the first of a name counts.
+
+    What ``HTMLParser`` gives isn't used: on some supported Pythons it decodes ``&reg`` in
+    ``?id=1&region=us``, which is another address.
+    """
+
+    values: dict[str, str | None] = {}
+    start = _TAG_NAME.match(tag)
+    at = len(tag) if start is None else start.end()
+    while (found := _ATTRIBUTE.match(tag, at)) is not None and found.end() > at:
+        at = found.end()
+        value = next((group for group in found.groups()[1:] if group is not None), None)
+        values.setdefault(found[1].lower(), value)
+    return {name: _decode_attribute(value) for name, value in values.items() if value is not None}
+
+
+def _decode_attribute(value: str) -> str:
+    """Decode the character references in an attribute's value as the HTML standard does."""
+
+    def decode(found: re.Match[str]) -> str:
+        reference = found[0]
+        if reference[1] == "#":
+            digits = reference[2:].rstrip(";")
+            code = int(digits[1:], 16) if digits[0] in "xX" else int(digits)
+            # ``unescape`` drops some characters that the standard keeps.
+            return html.unescape(reference) or chr(code)
+        text = html5.get(reference[1:])
+        # Without its semicolon a name is a parameter's when a letter, a digit or ``=`` follows.
+        # The pattern takes every letter and digit, so a longer name isn't in the table.
+        if text is None or (reference[-1] != ";" and value[found.end() : found.end() + 1] == "="):
+            return reference
+        return text
+
+    return _CHARACTER_REFERENCE.sub(decode, value)
+
+
+def _clean_href(value: str) -> str:
+    """An ``href`` as a browser reads it: no line breaks or tabs, trimmed, spaces encoded."""
+
+    joined = value.replace("\t", "").replace("\n", "").replace("\r", "")
+    return joined.strip("".join(map(chr, range(0x21)))).replace(" ", "%20")
+
+
+async def _extract_page(
     response: WebFetchHttpResponse,
     max_content_bytes: int,
-) -> tuple[str | None, str, tuple[str, ...]] | None:
+    *,
+    links_from: str | None = None,
+) -> _ExtractedPage | None:
+    """Extract a response's text and, with ``links_from`` its address, an HTML page's links."""
+
     content_type_header = _header(response.headers, "content-type")
     content_type, charset = _parse_content_type(content_type_header)
     if not _is_supported_content_type(content_type):
@@ -1386,7 +1708,11 @@ async def _extract_response_text(
     decoder = _incremental_text_decoder(charset)
 
     if content_type in _HTML_CONTENT_TYPES:
-        parser = _TextExtractor(max_content_bytes)
+        parser = (
+            _TextExtractor(max_content_bytes)
+            if links_from is None
+            else _LinkedTextExtractor(max_content_bytes, links_from)
+        )
         for offset in range(0, len(response.body), _EXTRACTION_CHUNK_BYTES):
             parser.feed(
                 decoder.decode(
@@ -1402,6 +1728,7 @@ async def _extract_response_text(
         content = parser.content.value
         title_truncated = parser.title.truncated
         content_truncated = parser.content.truncated
+        links = parser.page_links() if isinstance(parser, _LinkedTextExtractor) else None
     else:
         normalizer = _BoundedNormalizedText(
             max_content_bytes,
@@ -1421,12 +1748,15 @@ async def _extract_response_text(
         content = normalizer.value
         title_truncated = False
         content_truncated = normalizer.truncated
+        links = None if links_from is None else _PageLinks(shown=content)
     truncation_reasons: list[str] = []
     if title_truncated:
         truncation_reasons.append("title")
     if content_truncated:
         truncation_reasons.append("content")
-    return title, content, tuple(truncation_reasons)
+    if links is not None and links.too_large:
+        truncation_reasons.append("links")
+    return _ExtractedPage(title, content, tuple(truncation_reasons), links)
 
 
 def _incremental_text_decoder(charset: str) -> Any:

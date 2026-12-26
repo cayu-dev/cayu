@@ -62,6 +62,8 @@ _WEBBRIDGE_CONSTRUCTION_TOKEN = object()
 _FETCH_OPTION_NAMES = frozenset(
     {"max_response_bytes", "max_content_bytes", "timeout_seconds", "max_redirects"}
 )
+# The other profiles fetch through an adapter, which returns its own result.
+_LOCAL_FETCH_OPTION_NAMES = _FETCH_OPTION_NAMES | {"links"}
 _SEARCH_OPTION_NAMES = frozenset(
     {
         "default_results",
@@ -256,7 +258,9 @@ class WebBridge:
 
         return cls(
             kind=WebBridgeProfileKind.TRUSTED_LOCAL,
-            tools=(WebFetchTool(**_profile_options(fetch_options, _FETCH_OPTION_NAMES, "fetch")),),
+            tools=(
+                WebFetchTool(**_profile_options(fetch_options, _LOCAL_FETCH_OPTION_NAMES, "fetch")),
+            ),
             execution_requirements=ExecutionRequirements.trusted(),
             execution_location="host_process",
             credential_path="none",

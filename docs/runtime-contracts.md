@@ -14600,6 +14600,13 @@ response bodies or exception text. Other connection failures use
 numeric status and no body. Cancellation remains caller cancellation.
 The model-facing summary places the final URL, fetched title, and extracted text
 inside one untrusted-content envelope and neutralizes embedded closing markers.
+With the application option `links=True`, off by default and refused with an adapter,
+an HTML page's links are numbered in the text and their canonical addresses listed
+last in that envelope. Text, numbers, and list share the extracted-content ceiling, and
+every number shown has its whole address. `structured.links` holds `number`, `text`, and
+`url`; `structured.links_left_out` counts addresses that were `too_large` for the ceiling
+and links that are `not_fetchable`. The option enters the tool's execution profile only
+when it is on.
 
 The public read is `ToolEffect.NONE`; applications can name `web_fetch` in
 `TaintAwareToolPolicy.taint_sources` when later tools require origin-based

@@ -671,7 +671,15 @@ to `max_redirects` (`redirect_denied` past that). It bounds the response
 (`timeout_seconds`), and returns plain text with the page's title and the
 redirects it followed. Fetched content is marked untrusted. Failures are results
 with a stable `error` code, such as `invalid_url`, `dns_failure` or `timeout`,
-that the model can act on. When the fetch must not run in the Cayu process,
+that the model can act on.
+
+The text doesn't say where a page's links go. When the model has to follow them, pass
+`WebFetchTool(links=True)`: each link of an HTML page is numbered in the text, and the
+numbers' addresses are listed after it, in the form the tool takes. The list shares
+`max_content_bytes` with the text. The page chose those addresses, so they are untrusted
+too; to decide which sites may be read, use a tool policy on the call's `url`.
+
+When the fetch must not run in the Cayu process,
 `WebBridge` (`cayu.tools`) builds the same `web_fetch` over a sandboxed browser
 or a hosted adapter; see
 [web fetch profiles](https://github.com/cayu-dev/cayu/blob/main/docs/web-fetch.md).

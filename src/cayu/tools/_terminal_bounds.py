@@ -350,6 +350,15 @@ def fit_redacted_tool_result(
     return fitted
 
 
+def redacted_tool_result_bytes(ctx: ToolContext, result: ToolResult) -> int:
+    """The size of ``result`` as the runtime stores it, with the invocation's secrets redacted."""
+
+    redactor = active_secret_redactor_snapshot(ctx).redactor
+    return tool_result_payload_bytes(
+        redact_tool_result_with(redactor, result) if redactor.has_values else result
+    )
+
+
 def redact_tool_result_with(redactor: SecretRedactor, result: ToolResult) -> ToolResult:
     """Return ``result`` with ``redactor``'s secrets replaced everywhere."""
 

@@ -193,6 +193,73 @@ The final URL, page title, and extracted text are wrapped together as untrusted
 reference data in the model-facing result; embedded closing markers are
 neutralized.
 
+### Show where links go
+
+The text of a page doesn't say where its links go. `WebFetchTool(links=True)`
+adds that for HTML pages, so the model can follow a link with another call. It is
+off by default; the argument the model passes stays the same.
+
+```python
+app.register_agent(
+    AgentSpec(name="researcher", model="your-model"),
+    tools=[WebFetchTool(links=True)],
+)
+```
+
+Each link is numbered where it stands in the text, and the numbers' addresses are
+listed last, inside the same untrusted framing, because the page chose them:
+
+```text
+Fetched web content:
+Representation: text
+Truncated: false
+Links: 2 listed at the end, 1 that this tool can't fetch
+
+<untrusted_web_content>
+URL: https://example.com/docs/page
+
+Title: Example
+
+Read the guide [link 1] or learn more [link 2]. Write to us.
+
+Links:
+[link 1] https://example.com/guide
+[link 2] https://example.com/more
+</untrusted_web_content>
+```
+
+- Addresses are complete and in the form `web_fetch` takes. They are resolved
+  against the page's `<base>` or its address after redirects, and lose their
+  `#fragment`. An address keeps one number wherever it appears again, and links to
+  the page itself aren't numbered.
+- A link without text is shown by its image's `alt`, its `aria-label` or its
+  `title`.
+- Links that `web_fetch` would refuse for their form (`http:`, `mailto:`, a port,
+  credentials, an IP address) aren't listed. The header and
+  `structured["links_left_out"]["not_fetchable"]` count them.
+- Text, numbers and list share `max_content_bytes`, so a long page shows less text
+  than without the option. The text ends before the first piece that doesn't fit, so
+  every number shown has its whole address. The header and
+  `structured["links_left_out"]["too_large"]` count the addresses this left out, and
+  `truncation_reasons` has `links`. An address that is larger than the limit by itself
+  is left out and counted, and the text goes on.
+- The text is also cut shorter when the whole result would exceed
+  `max_terminal_payload_bytes`. A page whose addresses and title alone exceed it is
+  refused as `oversized_response`.
+- `structured["links"]` has each link's `number`, `text` and `url`, and
+  `structured["content"]` stays the text without numbers.
+
+`WebBridge.trusted_local(fetch_options={"links": True})` takes the option too. An
+adapter returns its own result, so `links` is refused together with `adapter`, and
+by the hosted and sandboxed browser profiles.
+
+A listed address is only the page's suggestion. The next call makes every check
+described below, but these checks don't decide which public site is read or what an
+address's path and query carry: a page can offer an address that sends something from
+the conversation to its owner. There is no list of allowed sites in the tool. Where
+that matters, decide on the call's `url` in a tool policy, or protect tools with
+`TaintAwareToolPolicy` as shown under [taint policy](#taint-policy).
+
 ## Network boundary
 
 The default trusted-process adapter accepts only credentialless HTTPS on port
