@@ -1260,8 +1260,8 @@ def test_watch_reads_again_at_the_deadline_when_the_wait_is_one_poll_long(
         ({**_detail("running"), "hosted": {"status": "failed"}}, "completed", True),
         ({"hosted": {"status": "stopped"}}, "waiting", True),
         ({"waiting_on_person": {"open_requests": True}}, "waiting", False),
-        (_detail("running", root_failure=_failure(4)), "waiting", False),
-        (_detail("running", root_failure=_failure(5)), "waiting", True),
+        (_detail("running", root_failure=_failure(2)), "waiting", False),
+        (_detail("running", root_failure=_failure(3)), "waiting", True),
         (_detail("running", root_failure=_failure(5)), "completed", False),
         (_detail("running", root_failure=_failure(True)), "waiting", False),
         (_detail("running", root_failure=_failure("9")), "waiting", False),
@@ -1303,8 +1303,7 @@ def test_status_names_a_failing_root_on_standard_error_and_keeps_the_json(
     assert captured.err == (
         "cayu cloud: mission mis_1's root is failing: 14 turns in a row failed, the last at "
         "2026-12-01T20:00:00Z; it tries again at 2026-12-01T20:05:00Z; provider protocol "
-        "error background_stream_ended_early at stage recovery. Last error: ProviderError: "
-        "the provider failed\n"
+        "error background_stream_ended_early at stage recovery.\n"
     )
 
 
@@ -1363,6 +1362,78 @@ def test_evaluations_command_repeats_where_the_status_command_acted() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("extra", "waiting"),
+    [
+        ({"mission_ended": True}, True),
+        ({"mission_ended": "true"}, False),
+        ({"guidance": {"kind": "closed"}}, True),
+        ({"guidance": {"kind": "progress_overdue"}}, True),
+        ({"guidance": {"kind": "unavailable"}}, True),
+        ({"guidance": {"kind": "progress_unknown"}}, False),
+        ({"guidance": {"kind": "waiting", "action": "review_results"}}, True),
+        ({"guidance": {"kind": "waiting", "action": "wait"}}, False),
+        ({"stuck": {"kind": "root_failing"}}, True),
+        ({"stuck": {"request_id": "question"}}, True),
+        ({"hosted": {"status": "running", "confirmed_case_check": {"state": "expired"}}}, True),
+        ({"hosted": {"status": "running", "confirmed_case_check": {"state": "retrying"}}}, False),
+    ],
+)
+def test_watch_distinguishes_attention_from_completion(extra, waiting):
+    detail = {**_detail("running"), **extra}
+    assert _cloud_compound.watch_satisfied(detail, "waiting") is waiting
+    assert not _cloud_compound.watch_satisfied(detail, "completed")
+
+
+def test_watch_reports_changed_guidance_once_while_waiting_for_completion(cloud, capsys, clock):
+    pending = {
+        **_detail("running"),
+        "guidance": {"kind": "waiting", "message": "Waiting for proof.", "action": "wait"},
+    }
+    stuck = {
+        **_detail("running", root_failure=_failure(3)),
+        "stuck": {"kind": "root_failing", "summary": "Wait or stop the mission."},
+        "guidance": {"kind": "progress_overdue", "message": "Check progress."},
+    }
+    closed = {
+        **_detail("running"),
+        "mission_ended": True,
+        "guidance": {"kind": "closed", "message": "Replies are closed."},
+    }
+    reads = iter(
+        [pending, pending, stuck, stuck, _detail("running"), pending, closed, _detail("completed")]
+    )
+    cloud({("GET", _MISSION): lambda _: httpx.Response(200, json=next(reads))})
+    assert (
+        main(["cloud", "compound", "watch", "mis_1", "--until", "completed", "--poll-seconds", "1"])
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["result"]["polls"] == 8
+    assert captured.err.count("Waiting for proof.") == 2
+    for line in [
+        "Wait or stop the mission.",
+        "Check progress.",
+        "Replies are closed.",
+        "works again",
+    ]:
+        assert captured.err.count(line) == 1
+    assert "ProviderError" not in captured.err
+
+
+def test_status_shows_owner_guidance_without_changing_json(cloud, capsys):
+    detail = {
+        **_detail("running"),
+        "guidance": {"kind": "progress_overdue", "message": "Check the result."},
+        "stuck": {"kind": "root_failing", "summary": "Wait or stop.", "error": "private"},
+    }
+    cloud({("GET", _MISSION): httpx.Response(200, json=detail)})
+    assert main(["cloud", "compound", "status", "mis_1"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["result"] == detail
+    assert captured.err.splitlines() == ["Check the result.", "Wait or stop."]
+
+
 def test_watch_reports_a_failing_root_and_its_recovery(
     cloud, capsys: pytest.CaptureFixture[str], clock: _Clock
 ) -> None:
@@ -1388,8 +1459,7 @@ def test_watch_reports_a_failing_root_and_its_recovery(
     # Said once when the root starts failing, not again on each failed turn.
     assert failing == [
         "cayu cloud: mission mis_1's root is failing: its last turn failed, the last at "
-        "2026-12-01T20:00:00Z; it tries again at 2026-12-01T20:05:00Z. Last error: "
-        "ProviderError: the provider failed"
+        "2026-12-01T20:00:00Z; it tries again at 2026-12-01T20:05:00Z."
     ]
     assert "cayu cloud: mission mis_1's root works again: its last turn succeeded." in lines
     assert lines.index(failing[0]) < lines.index(
@@ -1421,9 +1491,9 @@ def test_watch_returns_when_the_root_keeps_failing(
     assert code == 0, output
     assert output["result"]["polls"] == 2
     assert output["result"]["root_failing"] is True
-    assert output["result"]["mission"]["hosted"]["root_failure"]["consecutive_failures"] == 5
+    assert output["result"]["mission"]["hosted"]["root_failure"]["consecutive_failures"] == 3
     assert clock.sleeps == [60.0]
-    assert "mis_1's root has failed 5 or more turns in a row; it needs a person." in captured.err
+    assert "mis_1's root has failed 3 or more turns in a row; it needs a person." in captured.err
 
 
 def test_watch_until_completed_keeps_waiting_on_a_failing_root(
@@ -1696,3 +1766,10 @@ def test_unverified_rules_direct_the_reviewer_to_the_portal(
     assert guidance in output.err
     assert "incomplete" not in output.err
     assert "--approve-controls" not in output.err
+
+
+def test_expired_question_guides_a_running_mission():
+    detail = {**_detail("running"), "stuck": {"request_id": "question"}}
+    assert _cloud_compound._notices(detail) == (
+        "A question expired unanswered. Steer the mission with what it needs, or stop it.",
+    )

@@ -6264,8 +6264,10 @@ cayu cloud compound changes pull MISSION_ID CHANGE_ID
   `provider_protocol_stage`; it is null while turns succeed and for a mission that isn't
   running. `status` prints the mission's JSON as it is and names a failing root on standard
   error. `watch` says on standard error when the root starts failing and when it works again,
-  and with `--until waiting` takes a root whose last 5 turns failed in a row as needing a
-  person. Its answer's `root_failing` is true when it returned with the root failing that
+  and reports new guidance on standard error when it changes. With `--until waiting` it
+  returns for three consecutive root failures, a closed reply window or a stalled check
+  that needs attention. A scheduled retry alone keeps it watching. With `--until completed`
+  it keeps polling until the mission ends, even when replies are closed. Its answer's `root_failing` is true when it returned with the root failing that
   long, whatever else the mission waits on, so a script can tell it from a request or a
   change waiting for review.
 - **When a mission's evaluations fail.** A mission scores each candidate with Cayu Cloud

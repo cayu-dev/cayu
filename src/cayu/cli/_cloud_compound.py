@@ -42,10 +42,8 @@ WATCH_DEFAULT_POLL_SECONDS = 15.0
 WATCH_DEFAULT_WAIT_SECONDS = 6 * 60 * 60.0
 # A hosted mission's statuses once it has ended for good.
 _HOSTED_ENDED = frozenset({"completed", "failed", "stopped"})
-# Root turns failed in a row after which `watch` takes the mission as needing a person: as
-# many as the CLI rides out brief API outages for, and as many as Compound's default watchdog
-# lets fail with one error before it restarts the root.
-ROOT_FAILURES_NEED_A_PERSON = 5
+# Match the service's repeated-failure warning when an older response only gives a count.
+ROOT_FAILURES_NEED_A_PERSON = 3
 # The kinds of requirement a brief holds, as Compound's brief model names them: an improvement
 # is judged by the Release's existing evals and its objectives, and a must-do cites confirmed
 # Arena case ids in evidence.cases (only installs where readiness reports must_do_requirements
@@ -274,7 +272,7 @@ def add_compound_parser(
         help="Wait until a mission completes or waits on a person.",
         description=(
             "Wait on a mission until it ends, or with --until waiting (the default) until it "
-            "waits on a person: an open request, an unreviewed change, a pause, or a root "
+            "needs attention for a request, change, pause, closed replies, overdue work or a root "
             f"whose last {ROOT_FAILURES_NEED_A_PERSON} turns failed. Says on standard error "
             "when the root starts failing and when it works again. Prints the mission as it "
             "is then."
@@ -498,8 +496,10 @@ def compound_command(
         detail = client.request("GET", mission)
         _show_case_capacity(detail)
         _warn_plan_controls(detail)
+        for notice in _notices(detail):
+            print(notice, file=sys.stderr)
         failure = root_failure(detail)
-        if failure is not None:
+        if failure is not None and not _root_warning(detail):
             print(_root_failure_line(arguments.mission_id, failure), file=sys.stderr)
         listing = evaluations_command(detail, recovery_arguments)
         if listing is None:
@@ -759,6 +759,45 @@ def _warn_control_changes(review: dict[str, Any]) -> None:
     )
 
 
+def _root_warning(detail: dict[str, Any]) -> bool:
+    return _object(detail.get("stuck")).get("kind") == "root_failing"
+
+
+def _notices(detail: dict[str, Any]) -> tuple[str, ...]:
+    """Only service guidance is display text. Keep host reports in the structured result."""
+    guidance = _object(detail.get("guidance"))
+    lines = []
+    message = guidance.get("message")
+    if isinstance(message, str) and message.strip():
+        lines.append(terminal_safe(message))
+    elif (
+        detail.get("mission_ended") is True
+        and _statuses(detail)[0] != "completed"
+        and _statuses(detail)[1] not in _HOSTED_ENDED
+    ):
+        lines.append("Replies are closed. Check the mission status for its ending.")
+    stuck = _object(detail.get("stuck"))
+    if _root_warning(detail):
+        summary = stuck.get("summary")
+        lines.append(
+            terminal_safe(summary)
+            if isinstance(summary, str) and summary.strip()
+            else "The root keeps failing. Wait for recovery or stop the mission."
+        )
+    elif stuck.get("request_id"):
+        lines.append(
+            "A question expired unanswered. Steer the mission with what it needs, or stop it."
+        )
+    elif (
+        _object(_object(detail.get("hosted")).get("confirmed_case_check")).get("state") == "expired"
+        and not lines
+    ):
+        lines.append(
+            "The confirmed-case check expired. Check the mission results before continuing."
+        )
+    return tuple(lines)
+
+
 def watch_satisfied(detail: dict[str, Any], until: str) -> bool:
     """Whether a mission's detail meets ``--until``: ended, or waiting on a person."""
 
@@ -767,10 +806,18 @@ def watch_satisfied(detail: dict[str, Any], until: str) -> bool:
         return True
     if until == "completed":
         return False
+    guidance = _object(detail.get("guidance"))
+    check = _object(_object(detail.get("hosted")).get("confirmed_case_check"))
     waiting = detail.get("waiting_on_person")
     counts = waiting.values() if isinstance(waiting, dict) else ()
     return (
         status == "paused"
+        or detail.get("mission_ended") is True
+        or guidance.get("kind")
+        in ("closed", "paused", "progress_overdue", "check_failed", "spending_limit", "unavailable")
+        or guidance.get("action") == "review_results"
+        or check.get("state") == "expired"
+        or bool(_object(detail.get("stuck")).get("request_id"))
         or root_failing_too_long(detail)
         or any(_count(value) > 0 for value in counts)
     )
@@ -785,10 +832,10 @@ def root_failure(detail: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def root_failing_too_long(detail: dict[str, Any]) -> bool:
-    """Whether the mission's root has failed `ROOT_FAILURES_NEED_A_PERSON` turns in a row."""
+    """Whether the service flags a failing root or consecutive failures reach the threshold."""
 
     failure = root_failure(detail)
-    return (
+    return _root_warning(detail) or (
         failure is not None
         and _count(failure.get("consecutive_failures")) >= ROOT_FAILURES_NEED_A_PERSON
     )
@@ -809,6 +856,7 @@ def _watch(
     failures = 0
     polls = 0
     said: str | None = None
+    notices: tuple[str, ...] = ()
     root_failing = False
     while True:
         try:
@@ -823,21 +871,35 @@ def _watch(
             failures = 0
             polls += 1
             failure = root_failure(detail)
-            if failure is not None and not root_failing:
+            warned = _root_warning(detail)
+            status, hosted_status = _statuses(detail)
+            current = _notices(detail)
+            for notice in current:
+                if notice not in notices:
+                    print(notice, file=sys.stderr)
+            notices = current
+            if failure is not None and not root_failing and not warned:
                 print(_root_failure_line(arguments.mission_id, failure), file=sys.stderr)
             # Compound clears root_failure when a turn succeeds, and for a mission that
             # stopped running, whose status line says so instead.
-            elif failure is None and root_failing and _statuses(detail)[1] == "running":
+            elif (
+                failure is None
+                and not warned
+                and root_failing
+                and detail.get("mission_ended") is not True
+                and status not in ("paused", "completed")
+                and hosted_status == "running"
+            ):
                 print(
                     f"cayu cloud: mission {terminal_safe(arguments.mission_id)}'s root "
                     "works again: its last turn succeeded.",
                     file=sys.stderr,
                 )
-            root_failing = failure is not None
+            root_failing = failure is not None or warned
             if watch_satisfied(detail, arguments.until):
                 # Whether the root failing this long is (among) what the mission waits on.
                 needs_person = arguments.until == "waiting" and root_failing_too_long(detail)
-                if needs_person:
+                if needs_person and not warned:
                     print(
                         f"cayu cloud: mission {terminal_safe(arguments.mission_id)}'s root has "
                         f"failed {ROOT_FAILURES_NEED_A_PERSON} or more turns in a row; it needs "
@@ -852,7 +914,9 @@ def _watch(
                     "until": arguments.until,
                 }
             status = _status_line(detail)
-            if status != said:
+            if notices:
+                said = None
+            elif status != said:
                 print(
                     f"cayu cloud: waiting for mission {terminal_safe(arguments.mission_id)} "
                     f"({'to end' if arguments.until == 'completed' else 'to need a person'}); "
@@ -908,9 +972,6 @@ def _root_failure_line(mission_id: str, failure: dict[str, Any]) -> str:
         where = f" at stage {terminal_safe(stage)}" if isinstance(stage, str) else ""
         line += f"; provider protocol error {terminal_safe(reason)}{where}"
     line += "."
-    error = failure.get("error")
-    if isinstance(error, str) and error:
-        line += f" Last error: {terminal_safe(error)}"
     return line
 
 
