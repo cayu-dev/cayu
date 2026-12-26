@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
 
+from cayu._host_git import GIT_ENV_REMOVE
 from cayu.runners.base import ExecCommand, Runner
 
 __all__ = [
@@ -30,20 +31,6 @@ __all__ = [
     "sync_bound_tree_size",
 ]
 
-# Variables that would point Git at another repository, object store or transport.
-GIT_ENV_REMOVE = (
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_DIR",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_INDEX_FILE",
-    "GIT_NAMESPACE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "GIT_WORK_TREE",
-)
 _FILTER_OUTPUT_BYTES = 64 * 1024
 #: The baseline of a tree of unknown size gets a minute.
 BASELINE_STEP_TIMEOUT_SECONDS = 60

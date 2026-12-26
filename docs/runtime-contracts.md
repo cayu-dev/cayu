@@ -1691,6 +1691,50 @@ state only. Docker reconnect reattaches only the exact retained container after
 re-verifying its immutable mounts and root write refusal; persistence of a
 materialization alone is not evidence that a prior container can be reattached.
 
+### Files at one commit
+
+`GitRevision(repository=..., commit=...)` in `cayu.workspaces` reads files as one
+commit holds them, from a checkout or a bare mirror on the application's host.
+Use it for text that decides what an agent does, such as a repository's
+instructions, when the working files or the repository may have been changed by
+someone else:
+
+```python
+from cayu.workspaces import GitRevision
+
+revision = GitRevision(repository="/srv/mirrors/app.git", commit=base_commit)
+files = await revision.read_files(["AGENTS.md", "src/api/AGENTS.md"])
+```
+
+`commit` is a full commit id. A branch, a tag or a short id is refused, because
+whoever can write the repository can move it. Each `GitRevisionFile` has the
+stored bytes in `content`, with no attribute, filter or line-ending conversion.
+Decoding them is the caller's choice. A path the commit doesn't have is left out.
+
+A commit id is a hash over everything the commit holds. Every object read is
+hashed and must give the id that named it, so an answer is what that commit
+holds even when code in a sandbox has written to the repository: moved
+references, replacement objects, borrowed objects or rewritten object files
+can't change it, and no command the repository's configuration names is run.
+
+- The files are only as trustworthy as the commit. Take the id from the forge or
+  from your own records, not from the repository, and choose a commit of a
+  branch the author of the change can't push to. The base branch of a pull
+  request can be one they can.
+- Someone who can write the repository can still make a read fail or take long.
+- Repositories with SHA-1 ids rest on SHA-1: a file crafted to collide with
+  another isn't detected.
+
+A commit Git reports as missing raises `LookupError`, a file over `max_file_bytes` raises
+`ValueError`, and a missing or altered object, or Git failing, raises
+`RuntimeError`. Nothing is fetched. Git refuses a repository another user owns;
+`safe.directory` in the user's or the system's Git configuration isn't read here.
+
+A link is followed inside the commit, and `resolved_path` names the file it led
+to. A `problem` replaces the content when a link leads out of the tree
+(`link_outside`) or to nothing (`link_broken`), or when the path is a directory
+or a submodule (`not_a_file`).
+
 ## Managed auxiliary inference inside tools
 
 Trusted Python tools can opt into `ToolSpec.auxiliary_inference` with an

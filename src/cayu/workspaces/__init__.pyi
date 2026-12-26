@@ -139,6 +139,9 @@ from cayu.workspaces.e2b import (
     DEFAULT_E2B_WORKSPACE_READ_LIMIT_BYTES as DEFAULT_E2B_WORKSPACE_READ_LIMIT_BYTES,
 )
 from cayu.workspaces.e2b import E2BWorkspace as E2BWorkspace
+from cayu.workspaces.git_revisions import GitRevision as GitRevision
+from cayu.workspaces.git_revisions import GitRevisionFile as GitRevisionFile
+from cayu.workspaces.git_revisions import GitRevisionFileProblem as GitRevisionFileProblem
 from cayu.workspaces.local import LocalWorkspace as LocalWorkspace
 from cayu.workspaces.local_branches import LocalBranch as LocalBranch
 from cayu.workspaces.local_branches import LocalBranchChange as LocalBranchChange

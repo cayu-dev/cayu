@@ -48,6 +48,28 @@
         "__version__"
       ]
     },
+    "cayu.app_database": {
+      "defined_in": {
+        "cayu.app_database.database": [
+          "AppDatabase",
+          "app_database_url"
+        ],
+        "cayu.app_database.errors": [
+          "AppDatabaseError",
+          "CommitOutcomeUnknown",
+          "TransactionBroken"
+        ],
+        "cayu.app_database.locks": [
+          "lock",
+          "try_lock"
+        ],
+        "cayu.app_database.revisions": [
+          "AppRevision"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
     "cayu.approvals": {
       "defined_in": {
         "cayu.approvals.actors": [
@@ -911,6 +933,7 @@
           "GitHubConnectionRefused",
           "GitHubError",
           "GitHubGraphQLFailed",
+          "GitHubHeadMoved",
           "GitHubLookupIncomplete",
           "GitHubNotFound",
           "GitHubPermissionDenied",
@@ -930,6 +953,9 @@
           "GitHubResponse",
           "Page",
           "RefusedWrite"
+        ],
+        "cayu.connectors.github.commits": [
+          "commit_to_pull_request_once"
         ],
         "cayu.connectors.github.credentials": [
           "GitHubAppConnections",
@@ -1162,6 +1188,9 @@
           "StructuredOutputStrategy",
           "StructuredOutputValidation"
         ],
+        "cayu.context.structured_output_checks": [
+          "StructuredOutputCheckContext"
+        ],
         "cayu.context.thinking": [
           "ThinkingConfig"
         ]
@@ -1170,7 +1199,8 @@
       "present": [
         "REQUEST_FOOTPRINT_CANONICALIZATION_VERSION",
         "REQUEST_FOOTPRINT_SCHEMA_VERSION",
-        "StructuredOutputCheck"
+        "StructuredOutputCheck",
+        "StructuredOutputContextCheck"
       ]
     },
     "cayu.delivery": {
@@ -3492,6 +3522,7 @@
           "RemoteWorkspaceBranchCapability",
           "Runner",
           "RunnerBinaryStreamCapability",
+          "RunnerClosedError",
           "RunnerCommandRecord",
           "RunnerExecutionAdmissionObserver",
           "RunnerExecutionError",
@@ -3733,7 +3764,10 @@
           "BeforeStopAction",
           "BeforeStopContext",
           "BeforeStopDecision",
+          "BeforeToolRoundContext",
+          "BeforeToolRoundDecision",
           "LoopPolicy",
+          "RepeatedToolCallPolicy",
           "RequireFinalTool",
           "RequirePlanDone"
         ],
@@ -3872,6 +3906,7 @@
         "PUBLIC_AUTHORITY_ALIAS_MAX_KEYS",
         "PUBLIC_AUTHORITY_ALIAS_PREFIX",
         "PUBLIC_AUTHORITY_ALIAS_VERSION",
+        "REPEATED_TOOL_CALL_REASON",
         "RUNTIME_EVIDENCE_SCHEMA_VERSION"
       ]
     },
@@ -3958,6 +3993,9 @@
           "RuntimePublicationOperationRecordMutation",
           "SessionOperationPublication",
           "runtime_publication_operation_record_value_digest"
+        ],
+        "cayu.sessions._rollup": [
+          "tool_failure_owner"
         ],
         "cayu.sessions._runtime_publication": [
           "RuntimePublicationEventReference",
@@ -4367,7 +4405,8 @@
         "TERMINAL_SESSION_EVIDENCE_HARD_MAX_EVENTS",
         "TERMINAL_SESSION_EVIDENCE_HARD_MAX_RECORD_BYTES",
         "TERMINAL_SESSION_EVIDENCE_HARD_MAX_TOTAL_BYTES",
-        "TERMINAL_SESSION_EVIDENCE_HARD_MAX_TRANSCRIPT_RECORDS"
+        "TERMINAL_SESSION_EVIDENCE_HARD_MAX_TRANSCRIPT_RECORDS",
+        "ToolFailureOwner"
       ]
     },
     "cayu.snapshots": {
@@ -4408,7 +4447,9 @@
           "AgentSnapshotNodeKind",
           "AgentSnapshotOverlayKind",
           "AgentSnapshotOverlayRef",
+          "AgentSnapshotPinQuery",
           "AgentSnapshotPinReceipt",
+          "AgentSnapshotPinRecord",
           "AgentSnapshotPinRequest",
           "AgentSnapshotProtection",
           "AgentSnapshotProtectionKind",
@@ -4827,6 +4868,7 @@
           "terminalize_task_with_retry"
         ],
         "cayu.tasks.abandoned": [
+          "AbandonedTaskEvidence",
           "AbandonedTaskSettlement",
           "cancelled_at_restart_limit",
           "is_fenced_after_worker_loss",
@@ -5149,6 +5191,7 @@
       },
       "identities": {},
       "present": [
+        "AbandonedTaskEvidenceProvider",
         "DEFAULT_TASK_RETRY_BUDGET",
         "SESSION_WAKE_RETRY_WINDOW",
         "SESSION_WAKE_TASK_TYPE",
@@ -5884,6 +5927,10 @@
         "cayu.workspaces.e2b": [
           "E2BWorkspace"
         ],
+        "cayu.workspaces.git_revisions": [
+          "GitRevision",
+          "GitRevisionFile"
+        ],
         "cayu.workspaces.local": [
           "LocalWorkspace"
         ],
@@ -5950,6 +5997,7 @@
         "DEFAULT_GIT_WORKSPACE_SOURCE_TIMEOUT_SECONDS",
         "DEFAULT_RUNNER_WORKSPACE_LIST_LIMIT",
         "DEFAULT_RUNNER_WORKSPACE_READ_LIMIT_BYTES",
+        "GitRevisionFileProblem",
         "MAX_GIT_REMOTE_FETCH_FILES",
         "WorkspaceFileReadOutcome",
         "WorkspaceGitMode",
@@ -6984,6 +7032,18 @@
           "ThinkingPart",
           "ToolResultPart",
           "WebSearchSource"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
+    "cayu.notices": {
+      "defined_in": {
+        "cayu._notice_details": [
+          "NoticeAmount"
+        ],
+        "cayu.notices": [
+          "sort_notices"
         ]
       },
       "identities": {},

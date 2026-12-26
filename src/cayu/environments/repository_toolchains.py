@@ -24,8 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from cayu._host_git import host_git_read_environment
 from cayu.environments._dependency_install import package_has_dependencies, package_scripts
-from cayu.environments._ephemeral_git import GIT_ENV_REMOVE
 from cayu.environments.coding_toolchains import (
     _REPOSITORY_LOCKS_CAPABILITIES,
     PACKAGE_REGISTRY_HOSTS,
@@ -337,23 +337,11 @@ _GENERATED_OR_INSTALLED = frozenset((*_ALWAYS_EXCLUDED_DIRECTORIES, *_GENERATED_
 
 
 def _git(root: Path, *arguments: str) -> bytes:
-    environment = {name: value for name, value in os.environ.items() if name not in GIT_ENV_REMOVE}
-    environment.update(
-        {
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_NO_LAZY_FETCH": "1",
-            "GIT_NO_REPLACE_OBJECTS": "1",
-            "GIT_OPTIONAL_LOCKS": "0",
-            "GIT_TERMINAL_PROMPT": "0",
-            "LC_ALL": "C",
-        }
-    )
     try:
         completed = subprocess.run(
             ["git", "--no-pager", "-c", "core.fsmonitor=false", *arguments],
             cwd=root,
-            env=environment,
+            env=host_git_read_environment(),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=_GIT_TIMEOUT_SECONDS,

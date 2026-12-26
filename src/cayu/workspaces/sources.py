@@ -26,6 +26,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from cayu._filesystem_lock import cooperative_path_lock
+from cayu._host_git import require_commit_id as _require_commit_id
 from cayu._validation import require_durable_clean_nonblank
 from cayu.delivery import _git_process
 from cayu.runners.base import ExecCommand, ExecResult
@@ -46,7 +47,6 @@ MAX_GIT_REMOTE_FETCH_FILES = 100_000
 _GIT_OUTPUT_LIMIT_BYTES = 4_096
 _SOURCE_NAME_MAX_CHARS = 128
 _SOURCE_NAME_PATTERN = re.compile(r"[a-z][a-z0-9._-]{0,127}\Z", re.ASCII)
-_COMMIT_ID_PATTERN = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", re.ASCII)
 _REMOTE_URL_MAX_CHARS = 4_096
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 # The resource-limit wrapper refuses a smaller file-size limit.
@@ -103,12 +103,6 @@ def _source_name(value: object) -> str:
             "lowercase ASCII letters, digits, '.', '_', or '-'."
         )
     return name
-
-
-def _require_commit_id(revision: object) -> str:
-    if type(revision) is not str or _COMMIT_ID_PATTERN.fullmatch(revision) is None:
-        raise ValueError("revision must be a full lowercase commit id.")
-    return revision
 
 
 def _require_empty_destination(destination: Path) -> Path:

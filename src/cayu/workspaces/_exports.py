@@ -247,6 +247,9 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "translate_list_pattern": ("cayu.workspaces.base", "translate_list_pattern"),
     "run_sandbox_script": ("cayu.workspaces.scripts", "run_sandbox_script"),
     "validate_list_pattern": ("cayu.workspaces.base", "validate_list_pattern"),
+    "GitRevision": ("cayu.workspaces.git_revisions", "GitRevision"),
+    "GitRevisionFile": ("cayu.workspaces.git_revisions", "GitRevisionFile"),
+    "GitRevisionFileProblem": ("cayu.workspaces.git_revisions", "GitRevisionFileProblem"),
 }
 
 PUBLIC_NAMES = [
@@ -263,6 +266,9 @@ PUBLIC_NAMES = [
     "E2BWorkspace",
     "GitRemoteCredentials",
     "GitRemoteWorkspaceSource",
+    "GitRevision",
+    "GitRevisionFile",
+    "GitRevisionFileProblem",
     "GitWorkspaceSource",
     "LocalBranch",
     "LocalBranchChange",
