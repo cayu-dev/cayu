@@ -1,7 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import gc
+import threading
+from collections.abc import AsyncIterator, Callable, Coroutine
+from concurrent.futures import Future
+from contextlib import suppress
+from typing import Any
+from weakref import WeakKeyDictionary
 
 import pytest
 from tests.provider_traceback_assertions import assert_cayu_traceback_does_not_retain
@@ -22,6 +28,7 @@ from cayu.providers._http import sanitize_provider_cancellation
 from cayu.providers.base import ModelProviderError
 from cayu.providers.deadlines import (
     ProviderDeadlineKind,
+    ProviderStreamCapacityExhausted,
     ProviderStreamDeadlineEvidence,
     ProviderStreamDeadlineExceeded,
 )
@@ -873,3 +880,148 @@ async def test_detached_provider_abandonment_does_not_retain_receiver_or_credent
         await anext(stream)
     assert str(caught.value) == "Provider operation terminated"
     assert_cayu_traceback_does_not_retain(caught.value, provider)
+
+
+class _CollectingRegistry(WeakKeyDictionary[Any, Any]):
+    """Collect garbage right after an owner set is looked up, when armed."""
+
+    armed = False
+
+    def _collect_once(self) -> None:
+        if self.armed:
+            self.armed = False
+            gc.collect()
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        owners = super().get(key, default)
+        self._collect_once()
+        return owners
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        owners = super().setdefault(key, default)
+        self._collect_once()
+        return owners
+
+
+@pytest.fixture
+def collecting_cleanup_registries(monkeypatch: pytest.MonkeyPatch):
+    """Give the test its own registries and lock, and collect only where it asks.
+
+    The lock is a new one of the production type, so a worker that deadlocks on
+    it fails its own test and leaves the process-wide lock usable.
+    """
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    streams, deadlines = _CollectingRegistry(), _CollectingRegistry()
+    lock = credential_boundary_module._PROVIDER_STREAM_CLEANUP_REGISTRIES_LOCK
+    monkeypatch.setattr(
+        credential_boundary_module, "_PROVIDER_STREAM_CLEANUP_REGISTRIES_LOCK", type(lock)()
+    )
+    monkeypatch.setattr(credential_boundary_module, "_PROVIDER_STREAM_CLEANUP_REGISTRIES", streams)
+    monkeypatch.setattr(
+        credential_boundary_module, "_PROVIDER_STREAM_DEADLINE_CLEANUP_REGISTRIES", deadlines
+    )
+    gc.disable()
+    try:
+        yield {"stream": streams, "deadline": deadlines}
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def _reserve_cleanup(kind: str) -> Any:
+    if kind == "stream":
+        return credential_boundary_module.reserve_provider_stream_cleanup(1)
+    return credential_boundary_module._reserve_provider_stream_deadline_cleanup()
+
+
+def _abandon_suspended_cleanup(ownership: Any) -> None:
+    """Leave a suspended coroutine that only the garbage collector can close."""
+
+    async def hold() -> None:
+        try:
+            await asyncio.sleep(0)
+        finally:
+            credential_boundary_module.release_provider_stream_cleanup(ownership)
+
+    suspended = hold()
+    suspended.send(None)
+    cycle: list[object] = [suspended]
+    cycle.append(cycle)
+
+
+def _run_loop_without_deadlock(scenario: Callable[[], Coroutine[Any, Any, None]]) -> None:
+    outcome: Future[None] = Future()
+
+    def run() -> None:
+        try:
+            outcome.set_result(asyncio.run(scenario()))
+        except BaseException as failure:
+            outcome.set_exception(failure)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout=30)
+    if worker.is_alive():
+        # The worker is stuck inside the collector, which would leave garbage
+        # collection off for the rest of the process. Let it finish, then fail.
+        with suppress(RuntimeError):
+            credential_boundary_module._PROVIDER_STREAM_CLEANUP_REGISTRIES_LOCK.release()
+        worker.join(timeout=30)
+        pytest.fail("garbage collection deadlocked on the cleanup registry lock")
+    outcome.result(timeout=0)
+
+
+@pytest.mark.parametrize("kind", ["stream", "deadline"])
+def test_collecting_abandoned_cleanup_during_release_frees_both_owners(
+    kind: str, collecting_cleanup_registries: dict[str, _CollectingRegistry]
+) -> None:
+    registry = collecting_cleanup_registries[kind]
+
+    async def scenario() -> None:
+        abandoned = credential_boundary_module._ProviderStreamCleanupOwnership(
+            asyncio.get_running_loop(), registry
+        )
+        ownership = _reserve_cleanup(kind)
+        owners = registry[asyncio.get_running_loop()]
+        owners.add(abandoned)
+        _abandon_suspended_cleanup(abandoned)
+
+        registry.armed = True
+        credential_boundary_module.release_provider_stream_cleanup(ownership)
+
+        assert not registry.armed
+        assert not abandoned.reserved
+        assert not owners
+
+    _run_loop_without_deadlock(scenario)
+
+
+@pytest.mark.parametrize("kind", ["stream", "deadline"])
+def test_reservation_counts_after_nested_release_empties_its_owner_set(
+    kind: str,
+    collecting_cleanup_registries: dict[str, _CollectingRegistry],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        credential_boundary_module, "_MAX_OWNED_PROVIDER_STREAM_DEADLINE_CLEANUPS", 1
+    )
+    registry = collecting_cleanup_registries[kind]
+    exhausted = ProviderStreamCapacityExhausted if kind == "stream" else RuntimeError
+
+    async def scenario() -> None:
+        abandoned = _reserve_cleanup(kind)
+        _abandon_suspended_cleanup(abandoned)
+
+        registry.armed = True
+        ownership = _reserve_cleanup(kind)
+
+        assert not registry.armed
+        assert not abandoned.reserved
+        with pytest.raises(exhausted, match="capacity is exhausted"):
+            _reserve_cleanup(kind)
+        ownership.release()
+        _reserve_cleanup(kind).release()
+
+    _run_loop_without_deadlock(scenario)

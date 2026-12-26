@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import wraps
-from threading import Lock
+from threading import RLock
 from typing import Any, NoReturn, ParamSpec, TypeVar, cast
 from weakref import WeakKeyDictionary
 
@@ -62,7 +62,13 @@ _PROVIDER_CANCELLATION_FAILURE_CLASSIFICATIONS = {
     ),
 }
 _MAX_OWNED_PROVIDER_STREAM_DEADLINE_CLEANUPS = 64
-_PROVIDER_STREAM_CLEANUP_REGISTRIES_LOCK = Lock()
+# Reentrant because garbage collection can start on a thread that holds this lock.
+# Collecting an abandoned suspended coroutine closes it, and its cleanup releases
+# its ownership, which takes the lock again on that thread. Every critical section
+# must therefore tolerate a nested release at any allocation or Python call.
+# Closing a coroutine never reserves, so a capacity check stays valid until the
+# add that follows it.
+_PROVIDER_STREAM_CLEANUP_REGISTRIES_LOCK = RLock()
 _PROVIDER_STREAM_CLEANUP_REGISTRIES: WeakKeyDictionary[
     asyncio.AbstractEventLoop,
     set[_ProviderStreamCleanupOwnership],
@@ -161,9 +167,10 @@ class _ProviderStreamCleanupOwnership:
         with _PROVIDER_STREAM_CLEANUP_REGISTRIES_LOCK:
             owners = self._registries.get(self._loop)
             if owners is not None:
+                # Leave an empty set registered: a reservation interrupted by this
+                # release may already have looked it up and is about to add to it.
+                # The weak registry drops the set together with its event loop.
                 owners.discard(self)
-                if not owners:
-                    self._registries.pop(self._loop, None)
 
 
 def reserve_provider_stream_cleanup(
