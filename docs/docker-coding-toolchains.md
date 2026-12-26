@@ -266,7 +266,9 @@ evidence policy:
 
 - `docker`: everything `live_verified`, as for a Docker-typed profile;
 - `cayu-cloud`: executables probed live, capabilities `available`, and the
-  network denied (`egress="none"`).
+  network denied (`egress="none"`), or limited to the package registries for a
+  profile with `dependency_mode="repository_locks"`, which Docker refuses (see
+  [A clone of any repository](coding-product.md#a-clone-of-any-repository)).
 
 They only ever evaluate `ExecutionRequirements.trusted(...)`, so this doesn't
 change what an agent's own admission requires: Docker still doesn't satisfy

@@ -1,0 +1,815 @@
+"""The coding product works on a clone of a repository nobody configured.
+
+The sandbox is the fake broker's: real processes and ``git``, with small
+stand-ins for ``uv`` and ``npm`` that install from the clone's lock the way the
+real ones do, and fail as they do when a host isn't allowed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from tests.environments.test_coding_backend_conformance import _git, _run_product
+
+from cayu.coding_products import (
+    CodingProductPublication,
+    CodingProductState,
+    CodingRuntimeAuthority,
+)
+from cayu.environments import (
+    PACKAGE_REGISTRY_HOSTS,
+    CodingRepository,
+    CodingToolchainProfile,
+    DockerCodingBackendOptions,
+    inspect_coding_repository,
+    select_coding_backend,
+)
+from cayu.providers.base import ModelProvider, ModelRequest, ModelStreamEvent
+from cayu.runners import DockerImageIdentity
+from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
+from cayu.sandbox_broker import (
+    BrokeredCodingBackendOptions,
+    BrokeredSandboxCodingEnvironmentFactory,
+)
+from cayu.testing.sandbox_broker import API_URL, APPLICATION, TOKEN, FakeSandboxBroker
+
+_UV = """#!PYTHON
+import pathlib, re, subprocess, sys, tomllib
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("uv 0.0.0"); sys.exit()
+root = pathlib.Path(args[1]); command = args[2]
+wanted = lambda: tomllib.loads((root / "pyproject.toml").read_text())["project"]["dependencies"]
+locked = lambda: [p["name"] for p in tomllib.loads((root / "uv.lock").read_text())["package"]]
+if command == "lock":
+    (root / "uv.lock").write_text("".join(f'[[package]]\\nname = "{n}"\\n' for n in wanted()))
+elif command == "sync":
+    assert "--locked" in args
+    if not set(wanted()) <= set(locked()):
+        sys.exit("error: The lockfile at `uv.lock` needs to be updated")
+    if "from-elsewhere" in locked():
+        sys.exit("error: tunnel error: https://elsewhere.example: 403 host_not_allowed")
+    (root / ".venv").mkdir(exist_ok=True)
+    (root / ".venv" / "installed").write_text("\\n".join(locked()))
+    (root / "demo.egg-info").mkdir(exist_ok=True)
+    (root / "demo.egg-info" / "PKG-INFO").write_text("generated")
+elif command == "run":
+    assert args[3] == "--no-sync"
+    installed = (root / ".venv" / "installed").read_text().split()
+    source = (root / "calc.py").read_text()
+    (root / "__pycache__").mkdir(exist_ok=True)
+    (root / "__pycache__" / "calc.pyc").write_text("generated")
+    missing = [n for n in re.findall("^import (.*)$", source, re.M) if n not in installed]
+    if missing or "VALUE = 2" not in source:
+        sys.exit(f"1 failed {missing}")
+    print("1 passed")
+"""
+_NPM = """#!PYTHON
+import json, pathlib, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("0.0.0"); sys.exit()
+root = pathlib.Path(args[1]); command = args[2]
+package = json.loads((root / "package.json").read_text())
+lock = root / "package-lock.json"
+if command == "ci":
+    assert "--ignore-scripts" in args
+    if json.loads(lock.read_text())["dependencies"] != package["dependencies"]:
+        sys.exit("npm error `npm ci` can only install packages when in sync")
+    (root / "node_modules").mkdir(exist_ok=True)
+    (root / "node_modules" / "installed").write_text(lock.read_text())
+elif command == "install":
+    lock.write_text(json.dumps({"dependencies": package["dependencies"]}))
+elif command == "run":
+    installed = json.loads((root / "node_modules" / "installed").read_text())["dependencies"]
+    sys.exit(0 if installed == package["dependencies"] else 1)
+"""
+_PYPROJECT = '[project]\nname = "demo"\ndependencies = ["pytest"]\n'
+_LOCK = '[[package]]\nname = "pytest"\n'
+_PACKAGE = {
+    "scripts": {"lint": "biome check", "dev": "vite", "format:check": "biome format"},
+    "dependencies": {"react": "19"},
+}
+
+
+class _Scripted(ModelProvider):
+    name = "scripted-repository"
+    execution_profile_identity = ExecutionProfileBehaviorIdentity(
+        name="tests.scripted_repository", behavior_version="1", implementation_version="1"
+    )
+
+    def __init__(self, *calls: tuple[str, dict[str, Any]]) -> None:
+        self.requests = 0
+        self._calls = calls
+
+    async def stream(self, request: ModelRequest):
+        del request
+        step = self.requests
+        self.requests += 1
+        if step < len(self._calls):
+            name, arguments = self._calls[step]
+            yield ModelStreamEvent.tool_call(id=f"call_{step}", name=name, arguments=arguments)
+            yield ModelStreamEvent.completed({"finish_reason": "tool_calls"})
+            return
+        yield ModelStreamEvent.text_delta("Done.")
+        yield ModelStreamEvent.completed({"finish_reason": "stop"})
+
+
+def _clone(tmp_path: Path, files: dict[str, str]) -> Path:
+    root = tmp_path / "clone"
+    for name, content in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(content, encoding="utf-8")
+    _git(root, "init", "--quiet", "--initial-branch=main")
+    _git(root, "add", "--all")
+    _git(root, "commit", "--quiet", "--message", "baseline")
+    return root
+
+
+def _python_clone(tmp_path: Path, **files: str) -> Path:
+    return _clone(
+        tmp_path,
+        {"pyproject.toml": _PYPROJECT, "uv.lock": _LOCK, "calc.py": "VALUE = 1\n", **files},
+    )
+
+
+def _web_clone(tmp_path: Path) -> Path:
+    return _clone(
+        tmp_path,
+        {
+            "web/package.json": json.dumps(_PACKAGE),
+            "web/package-lock.json": json.dumps({"dependencies": _PACKAGE["dependencies"]}),
+            "README.md": "old\n",
+        },
+    )
+
+
+def _broker(tmp_path: Path, *, uv: str = _UV) -> FakeSandboxBroker:
+    broker = FakeSandboxBroker(tmp_path / "cloud")
+    broker.guarantees_version = 2
+    broker.catalog.add("coding-generic")
+    for name, script in (("uv", uv), ("npm", _NPM), ("node", "#!/bin/sh\necho v0\n")):
+        path = tmp_path / "tools" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(script.replace("PYTHON", sys.executable), encoding="utf-8")
+        path.chmod(0o755)
+        broker.guest_paths[f"/usr/local/bin/{name}"] = path
+    return broker
+
+
+def _backend(broker: FakeSandboxBroker, profile: CodingToolchainProfile):
+    return select_coding_backend(
+        toolchain_profile=profile,
+        options={
+            "cayu-cloud": BrokeredCodingBackendOptions(
+                broker=broker.client(), image="coding-generic"
+            )
+        },
+        environ={
+            "CAYU_CLOUD_API_URL": API_URL,
+            "CAYU_CLOUD_APPLICATION_ID": APPLICATION,
+            "CAYU_CLOUD_SANDBOX_TOKEN": TOKEN,
+        },
+    )
+
+
+def _authority(clone: CodingRepository) -> dict[str, Any]:
+    return {
+        "execution_kind": "trusted_repository_registry_sandbox",
+        "network": "package_registries",
+        "network_hosts": clone.toolchain_profile.registry_hosts,
+        "sandbox_image": "coding-generic",
+        "dependency_locks": tuple(
+            {"path": item.path, "sha256": item.content_sha256}
+            for item in clone.toolchain_profile.dependency_inputs
+        ),
+    }
+
+
+def _run(
+    tmp_path: Path, root: Path, provider: _Scripted, *checks: str, uv: str = _UV
+) -> tuple[CodingProductPublication, FakeSandboxBroker, str]:
+    broker = _broker(tmp_path, uv=uv)
+    clone = inspect_coding_repository(root)
+    publication, recovered, diff = asyncio.run(
+        _run_product(
+            _backend(broker, clone.toolchain_profile),
+            clone.source_workspace(workspace_id="project"),
+            tmp_path / "artifacts",
+            image_authority=_authority(clone),
+            provider=provider,
+            required_checks=checks,
+        )
+    )
+    assert recovered == publication
+    assert broker.live() == []
+    # A published change doesn't alter what the clone is admitted as.
+    assert inspect_coding_repository(root) == clone
+    return publication, broker, diff.decode()
+
+
+def _edit(path: str, before: str, old: str, new: str) -> tuple[str, dict[str, Any]]:
+    return (
+        "edit_file",
+        {
+            "path": path,
+            "expected_revision": "sha256:" + hashlib.sha256(before.encode()).hexdigest(),
+            "edits": [{"old_text": old, "new_text": new}],
+        },
+    )
+
+
+def _delete(path: str, content: str) -> tuple[str, dict[str, Any]]:
+    revision = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
+    return ("delete_file", {"path": path, "expected_revision": revision})
+
+
+def _read(path: str) -> tuple[str, dict[str, Any]]:
+    return ("read_file", {"path": path})
+
+
+def _check(name: str) -> tuple[str, dict[str, Any]]:
+    return ("run_check", {"check": name})
+
+
+_FIX = (_read("calc.py"), _edit("calc.py", "VALUE = 1\n", "VALUE = 1", "VALUE = 2"))
+
+
+def _installs(broker: FakeSandboxBroker, command: str) -> int:
+    return sum(command in argv for argv in broker.started)
+
+
+def _state(publication: CodingProductPublication) -> CodingProductState:
+    return publication.candidate.state
+
+
+def test_an_unseen_python_repository_reaches_patch_ready(tmp_path: Path) -> None:
+    root = _python_clone(tmp_path)
+
+    publication, broker, diff = _run(tmp_path, root, _Scripted(*_FIX, _check("pytest")), "pytest")
+
+    candidate = publication.candidate
+    assert candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY, (
+        candidate.model_dump_json(indent=2)
+    )
+    # Neither the environment, nor the egg-info or bytecode, is in the patch,
+    # though this repository has no .gitignore.
+    assert candidate.git_status is not None
+    assert [entry.path for entry in candidate.git_status.entries] == ["calc.py"]
+    assert "installed" not in diff and "generated" not in diff
+    assert _git(root, "status", "--porcelain").decode() == " M calc.py\n"
+    # Installed once: calc.py is no lock.
+    assert _installs(broker, "sync") == 1
+    [sandbox] = broker.sandboxes.values()
+    assert sandbox.body["egress"] == {"mode": "allowlist", "hosts": list(PACKAGE_REGISTRY_HOSTS)}
+    # The result says what it ran in, and doesn't claim there was no network.
+    runtime = candidate.runtime
+    assert (runtime.network, runtime.network_hosts) == (
+        "package_registries",
+        PACKAGE_REGISTRY_HOSTS,
+    )
+    assert runtime.sandbox_image == "coding-generic"
+    assert runtime.dependency_locks is not None
+    assert [(item.path, item.sha256) for item in runtime.dependency_locks] == [
+        (name, "sha256:" + hashlib.sha256(content.encode()).hexdigest())
+        for name, content in (("pyproject.toml", _PYPROJECT), ("uv.lock", _LOCK))
+    ]
+    assert "can reach the package registries" in candidate.warnings[0]
+    assert candidate.checks[0].dependency_inputs_sha256 is not None
+
+
+def test_an_unseen_npm_repository_reaches_patch_ready(tmp_path: Path) -> None:
+    root = _web_clone(tmp_path)
+
+    publication, broker, _ = _run(
+        tmp_path,
+        root,
+        _Scripted(
+            _read("README.md"),
+            _edit("README.md", "old\n", "old", "new"),
+            _check("web-npm-lint"),
+            _check("web-npm-format.check"),
+        ),
+        "web-npm-format.check",
+        "web-npm-lint",
+    )
+
+    candidate = publication.candidate
+    assert candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY, (
+        candidate.model_dump_json(indent=2)
+    )
+    assert _installs(broker, "ci") == 1
+    assert candidate.git_status is not None
+    assert [entry.path for entry in candidate.git_status.entries] == ["README.md"]
+
+
+@pytest.mark.parametrize("manager", ["uv", "npm"])
+def test_a_change_that_adds_a_dependency_installs_it(tmp_path: Path, manager: str) -> None:
+    if manager == "uv":
+        root = _python_clone(tmp_path)
+        calls = (
+            _read("calc.py"),
+            _edit("calc.py", "VALUE = 1\n", "VALUE = 1", "import leftpad\nVALUE = 2"),
+            _read("pyproject.toml"),
+            _edit("pyproject.toml", _PYPROJECT, '["pytest"]', '["pytest", "leftpad"]'),
+            # Before the lock names it, nothing runs and the reason is the install.
+            _check("pytest"),
+            ("run_command", {"selector": "focused-pytest", "args": ["tests/test_calc.py"]}),
+            ("run_command", {"selector": "uv-lock"}),
+        )
+        check, install = "pytest", "sync"
+        changed = ["calc.py", "pyproject.toml", "uv.lock"]
+    else:
+        root = _web_clone(tmp_path)
+        before = json.dumps(_PACKAGE)
+        calls = (
+            _read("web/package.json"),
+            _edit("web/package.json", before, '"react": "19"', '"react": "19", "zod": "4"'),
+            ("run_command", {"selector": "web-npm-lock"}),
+        )
+        check, install = "web-npm-lint", "ci"
+        changed = ["web/package-lock.json", "web/package.json"]
+
+    publication, broker, _ = _run(tmp_path, root, _Scripted(*calls, _check(check)), check)
+
+    candidate = publication.candidate
+    assert candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY, (
+        candidate.model_dump_json(indent=2)
+    )
+    assert _installs(broker, install) == (4 if manager == "uv" else 2)
+    assert candidate.git_status is not None
+    assert [entry.path for entry in candidate.git_status.entries] == changed
+
+
+def test_a_disallowed_host_fails_the_first_install_before_any_model_call(tmp_path: Path) -> None:
+    root = _python_clone(tmp_path, **{"uv.lock": _LOCK + '[[package]]\nname = "from-elsewhere"\n'})
+    provider = _Scripted(*_FIX, _check("pytest"))
+
+    publication, _, _ = _run(tmp_path, root, provider, "pytest")
+
+    assert _state(publication) is CodingProductState.DEPENDENCY_INSTALL_FAILED
+    assert provider.requests == 0
+    assert (root / "calc.py").read_text() == "VALUE = 1\n"
+
+
+def test_an_install_that_fails_after_a_lock_change_is_its_own_state(tmp_path: Path) -> None:
+    root = _python_clone(tmp_path)
+
+    publication, _, _ = _run(
+        tmp_path,
+        root,
+        _Scripted(
+            *_FIX,
+            _check("pytest"),
+            _read("pyproject.toml"),
+            _edit("pyproject.toml", _PYPROJECT, '["pytest"]', '["pytest", "leftpad"]'),
+            _check("pytest"),
+        ),
+        "pytest",
+    )
+
+    assert _state(publication) is CodingProductState.DEPENDENCY_INSTALL_FAILED
+    # The last word on the check: it didn't run, and the passing one before it doesn't count.
+    assert [check.settled_pass for check in publication.candidate.checks] == [False]
+
+
+def test_a_patch_cannot_choose_what_an_npm_check_runs(tmp_path: Path) -> None:
+    root = _web_clone(tmp_path)
+
+    publication, broker, _ = _run(
+        tmp_path,
+        root,
+        _Scripted(
+            _read("web/package.json"),
+            _edit("web/package.json", json.dumps(_PACKAGE), "biome check", "true"),
+            _check("web-npm-lint"),
+        ),
+        "web-npm-lint",
+    )
+
+    assert _state(publication) is CodingProductState.CHECKS_FAILED
+    assert _installs(broker, "run") == 0
+
+
+def test_a_repository_without_locks_installs_nothing(tmp_path: Path) -> None:
+    root = _clone(tmp_path, {"calc.py": "VALUE = 1\n"})
+
+    publication, broker, _ = _run(
+        tmp_path, root, _Scripted(*_FIX, _check("git-diff-check")), "git-diff-check"
+    )
+
+    assert _state(publication) is CodingProductState.PATCH_READY_FOR_DELIVERY
+    assert _installs(broker, "sync") == _installs(broker, "ci") == 0
+
+
+def test_a_check_may_write_what_the_repository_ignores(tmp_path: Path) -> None:
+    root = _python_clone(tmp_path, **{".gitignore": "/data/\n*.log\n!keep.log\n"})
+    # The check writes a file under a path the repository ignores.
+    provider = _Scripted(*_FIX, _check("pytest"))
+    clone = inspect_coding_repository(root)
+    assert {"data", "*.log", "**/*.log"} <= set(clone.excluded_path_patterns)
+    writes_database = _UV.replace(
+        'print("1 passed")',
+        '(root / "data").mkdir(); (root / "data" / "app.db").write_text("x"); print("1 passed")',
+    )
+
+    publication, _, diff = _run(tmp_path, root, provider, "pytest", uv=writes_database)
+
+    assert _state(publication) is CodingProductState.PATCH_READY_FOR_DELIVERY
+    assert "app.db" not in diff
+    assert not (root / "data").exists()
+
+
+def test_a_patch_cannot_choose_the_shell_or_a_member_script(tmp_path: Path) -> None:
+    member = json.dumps({"scripts": {"test": "exit 1"}})
+    root = _clone(
+        tmp_path,
+        {
+            "package.json": json.dumps(_PACKAGE),
+            "package-lock.json": json.dumps({"dependencies": _PACKAGE["dependencies"]}),
+            "packages/a/package.json": member,
+            ".npmrc": "fund=false\n",
+        },
+    )
+    calls = (
+        _read(".npmrc"),
+        _edit(".npmrc", "fund=false\n", "fund=false", "script-shell=/bin/true"),
+        _check("npm-lint"),
+        _read(".npmrc"),
+        _edit(".npmrc", "script-shell=/bin/true\n", "script-shell=/bin/true", "fund=false"),
+        _read("packages/a/package.json"),
+        _edit("packages/a/package.json", member, "exit 1", "true"),
+        _check("npm-lint"),
+    )
+
+    publication, broker, _ = _run(tmp_path, root, _Scripted(*calls), "npm-lint")
+
+    assert _state(publication) is CodingProductState.CHECKS_FAILED
+    assert _installs(broker, "run") == 0
+
+
+def test_a_member_has_checks_and_a_nested_project_its_own_lock(tmp_path: Path) -> None:
+    web = json.dumps(_PACKAGE)
+    root = _clone(
+        tmp_path,
+        {
+            "package.json": json.dumps({"scripts": {"lint": "npm --prefix web run lint"}}),
+            "web/package.json": json.dumps({**_PACKAGE, "workspaces": ["ui"]}),
+            "web/package-lock.json": json.dumps(
+                {
+                    "dependencies": _PACKAGE["dependencies"],
+                    "packages": {"": {}, "ui": {"name": "ui"}, "node_modules/ui": {"link": True}},
+                }
+            ),
+            "web/ui/package.json": web,
+            # Below the lock, but no member of its workspace.
+            "web/demo/package.json": web,
+        },
+    )
+    before = json.dumps({**_PACKAGE, "workspaces": ["ui"]})
+    calls = (
+        _read("web/package.json"),
+        _edit("web/package.json", before, '"react": "19"', '"react": "19", "zod": "4"'),
+        ("run_command", {"selector": "web-npm-lock"}),
+        _check("web-npm-lint"),
+    )
+    names = inspect_coding_repository(root).check_names
+    assert "web-ui-npm-lint" in names
+    assert "web-demo-npm-lint" not in names
+
+    publication, _, _ = _run(tmp_path, root, _Scripted(*calls), "web-npm-lint")
+
+    assert _state(publication) is CodingProductState.PATCH_READY_FOR_DELIVERY
+
+
+def test_a_lock_removed_after_a_failed_install_is_still_missed(tmp_path: Path) -> None:
+    root = _web_clone(tmp_path)
+    before = json.dumps(_PACKAGE)
+    calls = (
+        _read("web/package.json"),
+        _edit("web/package.json", before, '"react": "19"', ""),
+        _check("web-npm-lint"),
+        _delete("web/package-lock.json", json.dumps({"dependencies": _PACKAGE["dependencies"]})),
+        _check("web-npm-lint"),
+    )
+
+    publication, _, _ = _run(tmp_path, root, _Scripted(*calls), "web-npm-lint")
+
+    assert _state(publication) is CodingProductState.DEPENDENCY_INSTALL_FAILED
+
+
+def test_a_mode_an_install_changes_never_becomes_patch(tmp_path: Path) -> None:
+    root = _python_clone(tmp_path)
+    executable = _UV.replace(
+        '    (root / "demo.egg-info").mkdir',
+        '    (root / "calc.py").chmod(0o755)\n    (root / "demo.egg-info").mkdir',
+    )
+
+    publication, _, _ = _run(
+        tmp_path, root, _Scripted(*_FIX, _check("pytest")), "pytest", uv=executable
+    )
+
+    assert _state(publication) is CodingProductState.DEPENDENCY_INSTALL_FAILED
+
+
+def test_what_an_install_writes_into_the_repository_never_becomes_patch(tmp_path: Path) -> None:
+    root = _python_clone(tmp_path)
+    leaks = _UV.replace(
+        '(root / ".venv" / "installed").write_text',
+        'if "leftpad" in locked(): (root / "_version.py").write_text("x = 1")\n'
+        '    (root / ".venv" / "installed").write_text',
+    )
+    calls = (
+        *_FIX,
+        _read("pyproject.toml"),
+        _edit("pyproject.toml", _PYPROJECT, '["pytest"]', '["pytest", "leftpad"]'),
+        ("run_command", {"selector": "uv-lock"}),
+        _check("pytest"),
+        _check("pytest"),
+    )
+
+    publication, broker, _ = _run(tmp_path, root, _Scripted(*calls), "pytest", uv=leaks)
+
+    assert _state(publication) is CodingProductState.DEPENDENCY_INSTALL_FAILED
+    assert _installs(broker, "run") == 0
+
+
+def test_changed_packages_are_installed_again_before_a_check(tmp_path: Path) -> None:
+    root = _python_clone(tmp_path)
+    # A command that adds a package the lock doesn't have, as `uv pip install` would.
+    tampers = _UV.replace(
+        "    installed = (root",
+        '    if "tests/test_calc.py" in args:\n'
+        '        with (root / ".venv" / "installed").open("a") as f: f.write("\\nleftpad")\n'
+        "    installed = (root",
+    )
+    calls = (
+        _read("calc.py"),
+        _edit("calc.py", "VALUE = 1\n", "VALUE = 1", "import leftpad\nVALUE = 2"),
+        ("run_command", {"selector": "focused-pytest", "args": ["tests/test_calc.py"]}),
+        _check("pytest"),
+    )
+
+    publication, broker, _ = _run(tmp_path, root, _Scripted(*calls), "pytest", uv=tampers)
+
+    assert _state(publication) is CodingProductState.CHECKS_FAILED
+    assert _installs(broker, "sync") == 2
+
+
+def test_a_package_copied_from_a_path_is_installed_again_when_it_changes(tmp_path: Path) -> None:
+    root = _python_clone(tmp_path, **{"shared/lib.py": "x = 1\n"})
+    copies = _UV.replace(
+        '    (root / "demo.egg-info").mkdir',
+        '    info = root / ".venv" / "my_shared-1.0.dist-info"; info.mkdir()\n'
+        '    url = (root / "shared").resolve().as_uri()\n'
+        '    (info / "direct_url.json").write_text(\'{"url": "%s", "dir_info": {}}\' % url)\n'
+        '    (root / "demo.egg-info").mkdir',
+    )
+    calls = (
+        *_FIX,
+        _check("pytest"),
+        _read("shared/lib.py"),
+        _edit("shared/lib.py", "x = 1\n", "x = 1", "x = 2"),
+        _check("pytest"),
+    )
+
+    publication, broker, _ = _run(tmp_path, root, _Scripted(*calls), "pytest", uv=copies)
+
+    assert _state(publication) is CodingProductState.PATCH_READY_FOR_DELIVERY
+    installs = [argv for argv in broker.started if "sync" in argv]
+    # Built again from the path at once, since uv may have cached an older build.
+    assert [argv.count("--refresh-package") for argv in installs] == [0, 1, 1]
+    assert installs[-1][-1] == "my-shared"
+
+
+@pytest.mark.parametrize(
+    "npmrc",
+    [
+        "registry=https://bob:s3cret@registry.npmjs.org/",
+        '"//registry.npmjs.org/:_authToken"="npm_x"',
+        "_auth = abc",
+    ],
+)
+def test_an_npmrc_with_a_secret_and_an_odd_gitignore(tmp_path: Path, npmrc: str) -> None:
+    clone = inspect_coding_repository(
+        _clone(tmp_path, {".npmrc": npmrc + "\n", ".gitignore": "[z-a]\n*.log\n"})
+    )
+
+    assert {".npmrc", "*.log"} <= set(clone.excluded_path_patterns)
+
+
+def test_only_the_registry_allowlist_is_accepted(tmp_path: Path) -> None:
+    clone = inspect_coding_repository(_python_clone(tmp_path))
+    profile = clone.toolchain_profile
+    broker = _broker(tmp_path)
+
+    def factory(**options: Any) -> BrokeredSandboxCodingEnvironmentFactory:
+        return BrokeredSandboxCodingEnvironmentFactory(
+            broker=broker.client(),
+            source_workspace=clone.source_workspace(),
+            toolchain_profile=profile,
+            **options,
+        )
+
+    for options in (
+        {"egress": "none"},
+        {"egress": "public_web"},
+        {"egress": "allowlist", "egress_hosts": (*PACKAGE_REGISTRY_HOSTS, "example.com")},
+    ):
+        with pytest.raises(ValueError, match="package registries and nothing else"):
+            factory(**options)
+    with pytest.raises(ValueError, match="installs only what the repository's locks name"):
+        factory(egress="allowlist", egress_hosts=PACKAGE_REGISTRY_HOSTS, setup_commands=("true",))
+    dumped = profile.model_dump(mode="python", by_alias=True)
+    with pytest.raises(ValueError, match="package registries only, not: example.com"):
+        CodingToolchainProfile.model_validate({**dumped, "registry_hosts": ("example.com",)})
+    with pytest.raises(ValueError, match="cannot claim to prohibit network"):
+        CodingToolchainProfile.model_validate(
+            {
+                **dumped,
+                "prohibited_capabilities": tuple(
+                    sorted((*profile.prohibited_capabilities, "network"))
+                ),
+            }
+        )
+
+
+def test_docker_refuses_the_mode(tmp_path: Path) -> None:
+    clone = inspect_coding_repository(_python_clone(tmp_path))
+
+    with pytest.raises(ValueError, match="can't limit a container to the package registries"):
+        select_coding_backend(
+            toolchain_profile=clone.toolchain_profile,
+            options={
+                "docker": DockerCodingBackendOptions(
+                    image_identity=DockerImageIdentity(
+                        reference="generic:1", content_digest="sha256:" + "a" * 64
+                    ),
+                    platform_architecture="amd64",
+                    verify_local_image=False,
+                )
+            },
+            environ={},
+        )
+
+
+def test_the_authority_cannot_mix_boundaries(tmp_path: Path) -> None:
+    clone = inspect_coding_repository(_python_clone(tmp_path))
+    fields = {
+        "toolchain_profile_id": "p",
+        "toolchain_profile_revision": "1",
+        **dict.fromkeys(
+            (
+                "toolchain_profile_fingerprint",
+                "dependency_identity",
+                "execution_profile_fingerprint",
+                "tool_manifest_fingerprint",
+                "tool_policy_fingerprint",
+                "approval_policy_fingerprint",
+                "redaction_profile_fingerprint",
+            ),
+            "sha256:" + "f" * 64,
+        ),
+    }
+    valid = {**fields, **_authority(clone)}
+    CodingRuntimeAuthority.model_validate(valid)
+    for change in (
+        {"network": "none"},
+        {"network_hosts": ("example.com",)},
+        {"sandbox_image": None},
+        {"dependency_locks": None},
+        {"image_fingerprint": "sha256:" + "a" * 64},
+        {"execution_kind": "trusted_repository_docker"},
+    ):
+        with pytest.raises(ValueError):
+            CodingRuntimeAuthority.model_validate({**valid, **change})
+
+
+def test_tracked_directories_and_a_tracked_npmrc_are_source(tmp_path: Path) -> None:
+    root = _clone(
+        tmp_path,
+        {
+            "build/tool.py": "x = 1\n",
+            "src/credentials.py": "x = 1\n",
+            ".env": "TOKEN=x\n",
+            ".npmrc": "//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n",
+            "tests/fixtures/app/uv.lock": _LOCK,
+            "tests/fixtures/app/pyproject.toml": _PYPROJECT,
+        },
+    )
+    clone = inspect_coding_repository(root)
+
+    assert "build" not in clone.excluded_directory_names
+    assert "dist" in clone.excluded_directory_names
+    assert not {".npmrc", "credentials.*"} & set(clone.excluded_path_patterns)
+    assert {".env", ".env.*", "*.pem"} <= set(clone.excluded_path_patterns)
+    assert clone.toolchain_profile.dependency_projects == ()
+
+    (root / ".npmrc").write_text("//registry.npmjs.org/:_authToken=npm_secret\n")
+    _git(root, "commit", "--quiet", "--all", "--message", "token")
+    assert ".npmrc" in inspect_coding_repository(root).excluded_path_patterns
+
+
+def test_checks_are_fixed_commands_chosen_by_the_locks(tmp_path: Path) -> None:
+    clone = inspect_coding_repository(
+        _python_clone(
+            tmp_path,
+            **{
+                "pyproject.toml": _PYPROJECT
+                + '[project.optional-dependencies]\ndev = []\ndocs = []\n[tool.cayu]\nfactory = "a"\n',
+                "uv.lock": "".join(
+                    f'[[package]]\nname = "{n}"\n' for n in ("cayu", "pytest", "ruff")
+                ),
+                "web/package.json": json.dumps(_PACKAGE),
+                "web/package-lock.json": "{}",
+                # Locked by another package manager, or not at all.
+                "apps/ui/package.json": json.dumps(_PACKAGE),
+            },
+        )
+    )
+    profile = clone.toolchain_profile
+
+    # No `dev` script, and nothing for dependencies npm has no lock for.
+    assert clone.check_names == (
+        "cayu-check",
+        "cayu-check-deploy",
+        "git-diff-check",
+        "pytest",
+        "ruff-check",
+        "ruff-format",
+        "web-npm-format.check",
+        "web-npm-lint",
+    )
+    assert [
+        project.install_argv for project in profile.dependency_projects if project.path != "apps/ui"
+    ] == [
+        (
+            *("/usr/local/bin/uv", "--directory", ".", "sync", "--locked", "--no-progress"),
+            *("--link-mode", "copy", "--extra", "dev"),
+        ),
+        (
+            *("/usr/local/bin/npm", "--prefix", "web", "ci"),
+            *("--ignore-scripts", "--no-audit", "--no-fund"),
+        ),
+    ]
+    pytest_check = profile.command_authority("pytest")
+    assert pytest_check is not None
+    assert pytest_check.command_argv()[0] == "/usr/bin/env"
+    assert pytest_check.command_argv()[2:] == (
+        *("/usr/local/bin/uv", "--directory", ".", "run", "--no-sync"),
+        *(".venv/bin/pytest", "-q", "-p", "no:cacheprovider"),
+    )
+
+
+def test_a_large_workspace_costs_no_project_its_own_commands(tmp_path: Path) -> None:
+    scripts = {name: "x" for name in ("build", "lint", "test", "typecheck")}
+    members = [f"packages/p{number}" for number in range(40)]
+    clone = inspect_coding_repository(
+        _clone(
+            tmp_path,
+            {
+                "package.json": json.dumps({"workspaces": ["packages/*"]}),
+                "package-lock.json": json.dumps({"packages": {name: {} for name in members}}),
+                **{f"{name}/package.json": json.dumps({"scripts": scripts}) for name in members},
+                "web/package.json": "{}",
+                "web/package-lock.json": "{}",
+                "zeta/pyproject.toml": _PYPROJECT,
+                "zeta/uv.lock": _LOCK,
+            },
+        )
+    )
+    profile = clone.toolchain_profile
+
+    assert all(
+        profile.command_authority(name) is not None
+        for name in ("npm-lock", "web-npm-lock", "zeta-uv-lock", "zeta-pytest", "node-version")
+    )
+    assert any(name.startswith("packages-p") for name in clone.check_names)
+
+
+def test_many_projects_keep_their_lock_commands(tmp_path: Path) -> None:
+    names = ("build", "check", "format:check", "lint", "test", "test:ci", "test:unit", "typecheck")
+    package = json.dumps({"scripts": dict.fromkeys(names, "x")})
+    apps = [f"apps/a{number:02}" for number in range(16)]
+    clone = inspect_coding_repository(
+        _clone(
+            tmp_path,
+            {
+                **{f"{name}/package.json": package for name in apps},
+                **{f"{name}/package-lock.json": "{}" for name in apps},
+            },
+        )
+    )
+    profile = clone.toolchain_profile
+
+    assert len(profile.command_authorities) <= 128
+    assert all(
+        profile.command_authority(f"apps-a{number:02}-npm-lock") is not None for number in range(16)
+    )
+    assert "git-diff-check" in clone.check_names

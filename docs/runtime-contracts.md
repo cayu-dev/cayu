@@ -16203,7 +16203,10 @@ performed.
 authority: `trusted_repository_docker` binds `image_fingerprint`, the exact
 local image the Docker backend verifies; `trusted_repository_brokered_sandbox`
 binds `sandbox_trusted_build_context_sha256`, the image build inputs the sandbox
-broker must report. Each kind has its own result warning and work-contract
+broker must report; `trusted_repository_registry_sandbox` binds the generic
+`sandbox_image`, the package registries in `network_hosts` (its `network` is
+`package_registries`, not `none`) and the admitted `dependency_locks`, and each
+of its checks must record `dependency_inputs_sha256`. Each kind has its own result warning and work-contract
 constraint, and a field that does not apply is left out of the serialized
 authority.
 

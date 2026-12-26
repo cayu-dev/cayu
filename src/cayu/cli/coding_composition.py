@@ -1072,8 +1072,15 @@ def _require_coding_product_git_checkout(
         raise RuntimeError(message)
 
 
-def observe_clean_coding_product_git_baseline(root: Path) -> CodingGitBaselineAuthority:
-    """Bind a clean committed Git baseline before a new product run is admitted."""
+def observe_clean_coding_product_git_baseline(
+    root: Path,
+    source_excludes: Callable[[str], bool] | None = None,
+) -> CodingGitBaselineAuthority:
+    """Bind a clean committed Git baseline before a new product run is admitted.
+
+    ``source_excludes`` says which Git-ignored paths the source workspace leaves
+    out; without it, the ones this project's own workspace does.
+    """
 
     git = _configured_command("git")
     environment = _git_command_environment(root)
@@ -1167,7 +1174,7 @@ def observe_clean_coding_product_git_baseline(root: Path) -> CodingGitBaselineAu
     unexpected_ignored = tuple(
         path
         for path in ignored.split("\0")
-        if path and not _source_path_is_excluded(path)
+        if path and not (source_excludes or _source_path_is_excluded)(path)
     )
     if unexpected_ignored:
         raise RuntimeError(
@@ -1219,6 +1226,9 @@ def _source_path_is_excluded(path: str) -> bool:
         return True
     if not parts:
         return False
+    # Only the top-level data directory, as in _SOURCE_EXCLUDED_PATH_PATTERNS.
+    if parts[0].rstrip(" .").casefold() == "data":
+        return True
     return any(
         fnmatchcase(part.rstrip(" .").casefold(), pattern.casefold())
         for pattern in _SOURCE_EXCLUDED_FILE_PATTERNS
@@ -2170,6 +2180,7 @@ from pathlib import Path
 from cayu.artifacts import ArtifactStore
 from cayu import CayuApp, Message, RunRequest
 from cayu.coding_products import (
+    CodingDependencyLock,
     CodingGitBaselineAuthority,
     CodingProductArtifactRepository,
     CodingProductPublication,
@@ -2180,7 +2191,11 @@ from cayu.coding_products import (
     admit_or_recover_coding_product_request,
     register_coding_product_contract,
 )
-from cayu.environments import CodingToolchainProfile, DockerCodingToolchainProfile
+from cayu.environments import (
+    CodingRepository,
+    CodingToolchainProfile,
+    DockerCodingToolchainProfile,
+)
 from cayu.workspaces import Workspace
 
 from domain.coding_product import CodingProductTask
@@ -2192,6 +2207,9 @@ from operations.coding import (
 
 DOCKER_EXECUTION_KIND = "trusted_repository_docker"
 BROKERED_SANDBOX_EXECUTION_KIND = "trusted_repository_brokered_sandbox"
+# A clone of any repository, its locks installed in a sandbox that reaches the
+# package registries and nothing else.
+REGISTRY_SANDBOX_EXECUTION_KIND = "trusted_repository_registry_sandbox"
 
 
 def _fingerprint(label: str, value: object) -> str:
@@ -2218,6 +2236,8 @@ class CodingProductApplication:
         project_root: str | Path,
         image_fingerprint: str | None = None,
         execution_kind: str = DOCKER_EXECUTION_KIND,
+        sandbox_image: str | None = None,
+        repository: CodingRepository | None = None,
     ) -> None:
         sandbox_trusted_build_context_sha256 = None
         if execution_kind == DOCKER_EXECUTION_KIND:
@@ -2248,12 +2268,25 @@ class CodingProductApplication:
                     "the trusted build context the broker reports for the sandbox "
                     "image; the toolchain profile names none."
                 )
+        elif execution_kind == REGISTRY_SANDBOX_EXECUTION_KIND:
+            if (
+                sandbox_image is None
+                or repository is None
+                or image_fingerprint is not None
+            ):
+                raise RuntimeError(
+                    "A cloned repository runs on a generic sandbox image; pass the "
+                    "inspected repository, the image's catalog name as sandbox_image "
+                    "and no image_fingerprint."
+                )
         else:
             raise RuntimeError(
                 "The coding-product front door has no admitted execution kind "
                 f"{execution_kind!r}; it runs on the docker and cayu-cloud backends."
             )
         self.execution_kind = execution_kind
+        self.sandbox_image = sandbox_image
+        self.repository = repository
         self.image_fingerprint = image_fingerprint
         self.sandbox_trusted_build_context_sha256 = sandbox_trusted_build_context_sha256
         self.app = app
@@ -2263,6 +2296,69 @@ class CodingProductApplication:
         self.agent_name = agent_name
         self.project_root = Path(project_root).resolve()
         self._registered_contracts: set[str] = set()
+
+    @property
+    def check_names(self) -> tuple[str, ...]:
+        """The checks a task's settlement can require."""
+
+        return tuple(
+            authority.selector
+            for authority in self.toolchain_profile.named_check_authorities
+        )
+
+    def _settlement(self, task: CodingProductTask) -> CodingSettlementPolicy:
+        if self.execution_kind != REGISTRY_SANDBOX_EXECUTION_KIND:
+            # Without an explicit settlement, required checks alone decide patch
+            # readiness. CodingSettlementPolicy() itself requires a reviewer, and
+            # this project may have none; set task.settlement to add either gate.
+            return (
+                task.settlement
+                if task.settlement is not None
+                else CodingSettlementPolicy(
+                    required_checks=("format", "lint", "test"),
+                    reviewer_required=False,
+                    human_approval_required=False,
+                )
+            )
+        # Each repository has its own checks, so each task names the ones it needs.
+        if task.settlement is None or not set(task.settlement.required_checks).issubset(
+            self.check_names
+        ):
+            raise ValueError(
+                "A task on a cloned repository needs a settlement whose required_checks "
+                "are among this repository's: " + ", ".join(self.check_names)
+            )
+        return task.settlement
+
+    def _observe_git_baseline(self) -> CodingGitBaselineAuthority:
+        """The clean commit a new run starts from."""
+
+        if self.repository is None:
+            return observe_clean_coding_product_git_baseline(self.project_root)
+        baseline = observe_clean_coding_product_git_baseline(
+            self.project_root, self.repository.excludes
+        )
+        if baseline.head_revision != self.repository.head_revision:
+            raise RuntimeError(
+                "The clone is at another commit than when this application was built, "
+                "and its toolchain comes from that commit; build the application again."
+            )
+        return baseline
+
+    def _boundary(self) -> dict[str, object]:
+        """What a registry sandbox admits in place of an image digest and no network."""
+
+        if self.execution_kind != REGISTRY_SANDBOX_EXECUTION_KIND:
+            return {}
+        return {
+            "network": "package_registries",
+            "network_hosts": self.toolchain_profile.registry_hosts,
+            "sandbox_image": self.sandbox_image,
+            "dependency_locks": tuple(
+                CodingDependencyLock(path=item.path, sha256=item.content_sha256)
+                for item in self.toolchain_profile.dependency_inputs
+            ),
+        }
 
     async def _validate_source_git_authority(
         self,
@@ -2296,7 +2392,15 @@ class CodingProductApplication:
     def _build_run_request(self, task: CodingProductTask) -> RunRequest:
         if type(task) is not CodingProductTask:
             raise TypeError("task must be CodingProductTask.")
-        messages = [Message.text("user", task.instruction)]
+        instruction = task.instruction
+        if self.repository is not None and task.settlement is not None:
+            # The agent sees every check the repository has, not which this task needs.
+            instruction += (
+                "\\n\\nRequired checks, each to pass after your last change: "
+                + ", ".join(task.settlement.required_checks)
+                + "."
+            )
+        messages = [Message.text("user", instruction)]
         return RunRequest(
             agent_name=self.agent_name,
             messages=messages,
@@ -2319,6 +2423,7 @@ class CodingProductApplication:
         require_existing: bool,
     ) -> tuple[CodingProductRunner, CodingProductRequest, RunRequest]:
         run_request = self._build_run_request(task)
+        settlement = self._settlement(task)
         messages = run_request.messages
         execution_profile = await self.app.inspect_run_execution_profile(run_request)
         primary = self.app.get_agent(self.agent_name)
@@ -2348,6 +2453,7 @@ class CodingProductApplication:
         ]
         runtime = CodingRuntimeAuthority(
             execution_kind=self.execution_kind,
+            **self._boundary(),
             toolchain_profile_id=self.toolchain_profile.profile_id,
             toolchain_profile_revision=self.toolchain_profile.revision,
             toolchain_profile_fingerprint=self.toolchain_profile.fingerprint,
@@ -2381,8 +2487,7 @@ class CodingProductApplication:
             if require_existing:
                 raise
             source_git_baseline = await asyncio.to_thread(
-                observe_clean_coding_product_git_baseline,
-                self.project_root,
+                self._observe_git_baseline,
             )
         else:
             source_git_baseline = admitted.source.git_baseline
@@ -2400,18 +2505,7 @@ class CodingProductApplication:
             source_destination_id=task.source_destination_id,
             source_git_baseline=source_git_baseline,
             runtime=runtime,
-            # Without an explicit settlement, required checks alone decide patch
-            # readiness. CodingSettlementPolicy() itself requires a reviewer, and
-            # this project may have none; set task.settlement to add either gate.
-            settlement=(
-                task.settlement
-                if task.settlement is not None
-                else CodingSettlementPolicy(
-                    required_checks=("format", "lint", "test"),
-                    reviewer_required=False,
-                    human_approval_required=False,
-                )
-            ),
+            settlement=settlement,
         )
         if request.fingerprint not in self._registered_contracts:
             await register_coding_product_contract(self.app, request, repository)
@@ -2705,12 +2799,18 @@ def build_coding_product_application(
     session_store: SessionStore | None = None,
     task_store: TaskStore | None = None,
     workspace_root=None,
+    repository: bool = False,
     artifact_store=None,
     knowledge_store=None,
     budget_policy=None,
     budget_ledger=None,
 ) -> CodingProductApplication:
-    """Construct the maintained patch-ready coding-product front door."""
+    """Construct the maintained patch-ready coding-product front door.
+
+    With ``repository=True``, ``workspace_root`` is a clone of any repository. Its
+    locked dependencies are installed in a Cayu Cloud sandbox, and each task names
+    its required checks from the application's ``check_names``.
+    """
 
     composition = build_coding_composition(
         primary_agent=_agent_for_provider_override(AGENT, provider),
@@ -2721,6 +2821,7 @@ def build_coding_product_application(
         session_store=session_store,
         task_store=task_store,
         workspace_root=workspace_root,
+        repository=repository,
         artifact_store=artifact_store,
         knowledge_store=knowledge_store,
         budget_policy=budget_policy,
@@ -2736,6 +2837,8 @@ def build_coding_product_application(
             toolchain_profile=composition.toolchain_profile,
             image_fingerprint=composition.image_fingerprint,
             execution_kind=composition.execution_kind,
+            sandbox_image=composition.sandbox_image,
+            repository=composition.repository,
             agent_name=AGENT.name,
             project_root=composition.project_root,
         )
@@ -3869,8 +3972,12 @@ class CodingComposition:
     # The exact Docker image on the docker backend; None elsewhere.
     image_fingerprint: str | None
     # What the backend says its sandboxes are, which the coding product admits:
-    # "trusted_repository_docker" or "trusted_repository_brokered_sandbox".
+    # "trusted_repository_docker", "trusted_repository_brokered_sandbox", or
+    # "trusted_repository_registry_sandbox" for a clone of any repository.
     execution_kind: str
+    # The clone and its generic sandbox image, when built with repository=True.
+    repository: CodingRepository | None = None
+    sandbox_image: str | None = None
 
 
 def _read_bounded_json(path: Path, *, label: str) -> tuple[bytes, object]:
@@ -4216,6 +4323,33 @@ def _coding_backend(
     )
 
 
+def _repository_backend(
+    toolchain_profile: CodingToolchainProfile,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> CodingBackend:
+    """Cayu Cloud's broker with a generic image; Docker can't limit the network this way.
+
+    The image needs git, uv with Python for a project with a uv.lock, and Node with
+    npm for one with a package.json. CAYU_CODING_REPOSITORY_IMAGE names it.
+    """
+
+    env = os.environ if environ is None else environ
+    from cayu.sandbox_broker import BrokeredCodingBackendOptions
+
+    return select_coding_backend(
+        toolchain_profile=toolchain_profile,
+        options={
+            CLOUD_CODING_BACKEND: replace(
+                BrokeredCodingBackendOptions.from_env(env),
+                image=env.get("CAYU_CODING_REPOSITORY_IMAGE", "").strip()
+                or "coding-python",
+            )
+        },
+        environ=env,
+    )
+
+
 def _source_workspace(
     root: Path, *, workspace_id: str = "coding-source-workspace"
 ) -> LocalWorkspace:
@@ -4237,23 +4371,39 @@ def build_coding_composition(
     session_store: SessionStore | None = None,
     task_store: TaskStore | None = None,
     workspace_root: str | os.PathLike[str] | None = None,
+    repository: bool = False,
     artifact_store: ArtifactStore | None = None,
     knowledge_store: KnowledgeStore | None = None,
     budget_policy: BudgetPolicy | None = None,
     budget_ledger: BudgetLedger | None = None,
 ) -> CodingComposition:
-    """Build one fresh process-scoped trusted-repository coding composition."""
+    """Build one fresh process-scoped trusted-repository coding composition.
+
+    With ``repository=True``, ``workspace_root`` is a clone of any repository: its
+    toolchain comes from its own committed files, not from this project's image.
+    """
 
     if not __CODING_ARTIFACTS_ENABLED__ and artifact_store is not None:
         raise ValueError("artifact_store requires the artifacts capability")
     LocalWorkspace.require_path_operations_supported()
-    receipt = (
-        read_coding_image_receipt()
-        if TEST_IMAGE_RECEIPT is None
-        else TEST_IMAGE_RECEIPT
-    )
-    toolchain_profile = _python_toolchain_profile(receipt)
-    backend = _coding_backend(toolchain_profile, receipt)
+    receipt: CodingImageReceipt | None = None
+    clone: CodingRepository | None = None
+    if repository:
+        if workspace_root is None:
+            raise ValueError(
+                "repository=True needs the clone to work on as workspace_root"
+            )
+        clone = inspect_coding_repository(configured_source_root(workspace_root))
+        toolchain_profile = clone.toolchain_profile
+        backend = _repository_backend(toolchain_profile)
+    else:
+        receipt = (
+            read_coding_image_receipt()
+            if TEST_IMAGE_RECEIPT is None
+            else TEST_IMAGE_RECEIPT
+        )
+        toolchain_profile = _python_toolchain_profile(receipt)
+        backend = _coding_backend(toolchain_profile, receipt)
     # Docker reads the host checkout with host git and rg. Other backends build
     # their own Git baseline in the sandbox, and a source uploaded to Cayu Cloud
     # has no .git, so their agents only need the source directory. A
@@ -4264,7 +4414,9 @@ def build_coding_composition(
         if backend.name == DOCKER_CODING_BACKEND
         else configured_source_root(workspace_root)
     )
-    source_workspace = _source_workspace(root)
+    source_workspace = (
+        _source_workspace(root) if clone is None else clone.source_workspace()
+    )
     scope = _knowledge_scope()
     stores = build_coding_stores(
         _STATE_ROOT,
@@ -4305,7 +4457,7 @@ def build_coding_composition(
         )
         checks = named_checks_from_toolchain(
             toolchain_profile,
-            identities=_CHECK_IDENTITIES,
+            identities=_CHECK_IDENTITIES if clone is None else None,
             identity_prefix="__PROJECT_NAME__.docker_check",
         )
         check_names = tuple(check.name for check in checks)
@@ -4375,8 +4527,16 @@ __CODING_KNOWLEDGE_UPKEEP_CALL__        selected_provider = provider if provider
         tools = [
             ListFilesTool(),
             SearchTextTool(
-                exclude_directories=_SEARCH_EXCLUDED_DIRECTORIES,
-                protected_entry_names=_SOURCE_EXCLUDED_DIRECTORY_NAMES,
+                exclude_directories=(
+                    _SEARCH_EXCLUDED_DIRECTORIES
+                    if clone is None
+                    else clone.excluded_directory_names
+                ),
+                protected_entry_names=(
+                    _SOURCE_EXCLUDED_DIRECTORY_NAMES
+                    if clone is None
+                    else clone.excluded_directory_names
+                ),
             ),
             ReadFileTool(),
             ApplyPatchTool(),
@@ -4459,10 +4619,14 @@ __CODING_KNOWLEDGE_UPKEEP_CALL__        selected_provider = provider if provider
             project_root=root,
             image_fingerprint=(
                 receipt.image_identity.fingerprint
-                if backend.name == DOCKER_CODING_BACKEND
+                if backend.name == DOCKER_CODING_BACKEND and receipt is not None
                 else None
             ),
             execution_kind=str(backend.metadata.get("execution_kind", backend.name)),
+            repository=clone,
+            sandbox_image=(
+                None if clone is None else str(backend.metadata["sandbox_image"])
+            ),
         )
 
 
@@ -4477,6 +4641,11 @@ def register_workspace_environment(
     It runs on the composition's backend with the same toolchain; pick it with
     ``RunRequest(environment_name=name)``. Register before the first run.
     """
+
+    if composition.repository is not None:
+        raise RuntimeError(
+            "A cloned repository has its own toolchain; build one application per clone"
+        )
 
     root = (
         configured_workspace_root(workspace_root)
@@ -4632,9 +4801,47 @@ As on Docker, the checkout must hold the toolchain profile's dependency inputs
 exactly as the image was built from them (`.dockerignore`, `Dockerfile.coding`,
 `docker-coding-build.json`, `pyproject.toml` and `uv.lock` for the generated
 profile), or the session fails before a sandbox is allocated. So the generated
-profile fits a clone of this project's own repository; to change another
-repository, give `_python_toolchain_profile` that repository's dependency inputs
-and an image built for it.
+profile fits a clone of this project's own repository.
+
+### Work on a clone of any repository
+
+`build_coding_product_application(workspace_root=clone, repository=True)` needs
+no image and no setup for the repository. It reads the clone's `HEAD` commit
+(`inspect_coding_repository` in `cayu.environments`), and each session installs
+the locked dependencies of every project it finds there in a Cayu Cloud sandbox:
+`uv sync --locked` for a `uv.lock`, `npm ci --ignore-scripts` for a
+`package-lock.json`. It installs again before the next check when a lock or
+manifest changed.
+
+```python
+product = build_coding_product_application(workspace_root=clone, repository=True)
+print(product.check_names)  # e.g. ("git-diff-check", "pytest", "ruff-check", "web-npm-lint")
+result = await product.run(
+    CodingProductTask(
+        ...,
+        settlement=CodingSettlementPolicy(
+            required_checks=("pytest", "ruff-check"), reviewer_required=False
+        ),
+    )
+)
+```
+
+Each task names its required checks from `check_names`; there is no default. The
+agent gets a selector per project (`uv-lock`, `npm-lock`) to update a lock after
+it changed a manifest. An install that fails ends the run as
+`dependency_install_failed`, and a patch that rewrites an `.npmrc` or a
+`package.json` script the run was admitted with stops every check.
+
+The sandbox reaches the package registries (PyPI, npm and GitHub's npm registry)
+for the whole session and nothing else, and holds no credential. The result says
+so: `runtime.execution_kind` is `trusted_repository_registry_sandbox`,
+`runtime.network` is `package_registries`, and `runtime.sandbox_image` and
+`runtime.dependency_locks` name the image and the admitted locks. This mode needs
+the `cayu-cloud` backend; Docker can't limit a container's network this way and
+refuses it. `CAYU_CODING_REPOSITORY_IMAGE` names the catalog image (default
+`coding-python`, which has uv, Python and git but no Node, so a repository with a
+`package.json` needs an image with Node). Build one application per clone, and
+keep `CAYU_CLOUD_SANDBOX_EGRESS` unset.
 
 To let parallel workers edit separate clones, register one environment per
 clone with `register_workspace_environment(composition, name="slot-1",
@@ -4932,6 +5139,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -4951,7 +5159,11 @@ from cayu.tools import (
     RunCheckTool,
     RunCommandTool,
 )
-from cayu.coding_products import CodingGitBaselineAuthority, CodingProductState
+from cayu.coding_products import (
+    CodingGitBaselineAuthority,
+    CodingProductState,
+    CodingSettlementPolicy,
+)
 from cayu.environments import (
     DockerCodingEnvironmentFactory,
     Environment,
@@ -5022,9 +5234,14 @@ def test_source_admission_excludes_credentials_and_rejects_unscoped_ignored_file
     tmp_path: Path,
 ) -> None:
     repository = _repository(tmp_path / "source-policy")
-    (repository / ".gitignore").write_text(".env\nignored.txt\n", encoding="utf-8")
+    (repository / ".gitignore").write_text(
+        ".env\ndata/\nignored.txt\n", encoding="utf-8"
+    )
     _commit_repository(repository, "declare ignored paths")
     (repository / ".env").write_text("TOKEN=host-secret\n", encoding="utf-8")
+    # Runtime files of an earlier run; the source workspace leaves them out too.
+    (repository / "data").mkdir()
+    (repository / "data" / "app.db").write_text("local\n", encoding="utf-8")
 
     baseline = composition.observe_clean_coding_product_git_baseline(repository)
 
@@ -6377,6 +6594,117 @@ def test_public_coding_product_path_reaches_patch_ready_in_a_brokered_sandbox(
     asyncio.run(product.app.aclose())
 
 
+class _CloneProvider(_RepairProvider):
+    def __init__(self) -> None:
+        super().__init__(b"", b"")
+        self.responses = (
+            ("read_file", {"path": "calc.py"}),
+            (
+                "edit_file",
+                {
+                    "path": "calc.py",
+                    "expected_revision": "sha256:"
+                    + hashlib.sha256(b"VALUE = 1\n").hexdigest(),
+                    "edits": [{"old_text": "VALUE = 1", "new_text": "VALUE = 2"}],
+                },
+            ),
+            ("run_check", {"check": "pytest"}),
+        )
+
+
+def test_public_coding_product_path_works_on_a_clone_of_another_repository(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uv = tmp_path / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in *sync*) mkdir -p .venv && touch .venv/installed;;\n'
+        "*pytest*) test -e .venv/installed && grep -q 'VALUE = 2' calc.py;; esac\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+    broker = FakeSandboxBroker(tmp_path / "cloud")
+    broker.guarantees_version = 2
+    broker.guest_paths["/usr/local/bin/uv"] = uv
+    monkeypatch.setattr(
+        composition,
+        "_repository_backend",
+        lambda profile: composition.select_coding_backend(
+            toolchain_profile=profile,
+            options={
+                "cayu-cloud": BrokeredCodingBackendOptions(broker=broker.client())
+            },
+            environ=_CLOUD_ENVIRONMENT,
+        ),
+    )
+    source = _repository(tmp_path / "clone")
+    for name, content in {
+        "calc.py": "VALUE = 1\n",
+        "pyproject.toml": '[project]\nname = "other"\n',
+        ".gitignore": "/state.json\n",
+        "uv.lock": '[[package]]\nname = "pytest"\n',
+    }.items():
+        (source / name).write_text(content, encoding="utf-8")
+    _commit_repository(source, "another repository")
+    # Ignored by this repository, and so left out of its source workspace.
+    (source / "state.json").write_text("{}", encoding="utf-8")
+    provider = _CloneProvider()
+
+    def build():
+        return build_coding_product_application(
+            provider=provider,
+            session_store=session_store,
+            task_store=task_store,
+            workspace_root=source,
+            repository=True,
+            artifact_store=LocalArtifactStore(tmp_path / "artifacts", store_id="clone"),
+        )
+
+    session_store, task_store = InMemorySessionStore(), InMemoryTaskStore()
+    product = build()
+    assert product.check_names == ("git-diff-check", "pytest")
+    task = CodingProductTask(
+        product_run_id="generated-clone-product",
+        session_id="generated-clone-session",
+        task_id="generated-clone-task",
+        instruction="Set VALUE to 2.",
+    )
+    with pytest.raises(ValueError, match="git-diff-check, pytest"):
+        asyncio.run(product.run(task))
+    task = replace(
+        task,
+        settlement=CodingSettlementPolicy(
+            required_checks=("pytest",), reviewer_required=False
+        ),
+    )
+
+    publication = asyncio.run(product.run(task))
+    # A worker that restarts rebuilds the application over the changed clone.
+    requests = len(provider.requests)
+    recovered = asyncio.run(build().recover_settled(task))
+
+    candidate = publication.candidate
+    assert candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY, (
+        candidate.model_dump_json(indent=2)
+    )
+    assert "Required checks" in provider.requests[0].model_dump_json()
+    assert candidate.runtime.execution_kind == "trusted_repository_registry_sandbox"
+    assert candidate.runtime.network == "package_registries"
+    assert candidate.runtime.sandbox_image == "coding-python"
+    assert recovered == publication
+    assert len(provider.requests) == requests
+    assert (source / "calc.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+    assert broker.live() == []
+    _commit_repository(source, "deliver the change")
+    moved = replace(
+        task, product_run_id="moved", session_id="moved-session", task_id="moved-task"
+    )
+    with pytest.raises(RuntimeError, match="build the application again"):
+        asyncio.run(product.run(moved))
+    asyncio.run(product.app.aclose())
+
+
 async def _collect(events):
     return [event async for event in events]
 '''
@@ -7526,7 +7854,7 @@ def _docker_composition_source(source: str) -> str:
         (
             "import json\nimport os\nimport re\n"
             "from collections.abc import Mapping\n"
-            "from dataclasses import dataclass\n"
+            "from dataclasses import dataclass, replace\n"
             "from typing import Literal\n"
         ),
         1,
@@ -7542,13 +7870,16 @@ def _docker_composition_source(source: str) -> str:
             "    named_checks_from_toolchain,\n"
             ")\n"
             "from cayu.environments import (\n"
+            "    CLOUD_CODING_BACKEND,\n"
             "    DOCKER_CODING_BACKEND,\n"
             "    CodingAdmissionProbe,\n"
             "    CodingBackend,\n"
             "    CodingCommandAuthority,\n"
             "    CodingDependencyInput,\n"
+            "    CodingRepository,\n"
             "    CodingToolchainProfile,\n"
             "    DockerCodingBackendOptions,\n"
+            "    inspect_coding_repository,\n"
             "    register_coding_environment,\n"
             "    select_coding_backend,\n"
             "    verify_local_docker_image,\n"

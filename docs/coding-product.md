@@ -10,8 +10,9 @@ cayu new mycoder --preset coding --execution docker \
 ```
 
 Docker execution is for repositories the application has already classified as
-trusted. It is not hostile-code isolation. The runtime has no network or
-workload credentials and the core product never commits, pushes, opens a pull
+trusted. It is not hostile-code isolation. The runtime has no network (or, on
+[a clone of any repository](#a-clone-of-any-repository), the package registries
+only) and no workload credentials, and the core product never commits, pushes, opens a pull
 request, waits for CI, or merges.
 
 The same generated application runs the product in a Cayu Cloud brokered
@@ -127,8 +128,8 @@ passes that checkout as the workspace; a plain directory, or a directory inside
 some other checkout, fails admission before a sandbox is allocated.
 The checkout must also hold the toolchain profile's dependency inputs as the
 image was built from them, on either backend, so the generated profile fits a
-clone of the application's own repository; another repository needs a profile
-with that repository's dependency inputs and an image built for it.
+clone of the application's own repository. For any other repository, use
+[the mode that installs from the clone's locks](#a-clone-of-any-repository).
 After copy-in, the coding binding (Docker's or the brokered sandbox's)
 re-observes the projected guest tree against the admitted source revision,
 including each regular file's Git executable mode.
@@ -144,6 +145,84 @@ or tracked-file flag settles as a source conflict. Already settled historical
 results remain recoverable after the run has intentionally changed the working
 tree. Host Git observation and revalidation run outside the application event
 loop, so bounded subprocess timeouts cannot stall unrelated async work.
+
+## A clone of any repository
+
+`build_coding_product_application(workspace_root=clone, repository=True)` works
+on a repository the application has never seen, with no image and no setup for
+it. It needs the `cayu-cloud` backend.
+
+`inspect_coding_repository(clone)` (in `cayu.environments`) reads the clone's
+`HEAD` commit and returns its toolchain profile, whose `dependency_mode` is
+`repository_locks`:
+
+- **Projects.** Every directory up to two levels down whose commit has a
+  `uv.lock` or a `package.json`, except samples and test fixtures. A
+  `package.json` with dependencies counts only with a `package-lock.json`.
+- **Installs.** `uv sync --locked` with the `dev`, `lint`, `test`, `testing` and
+  `tests` extras and groups the project has, and `npm ci --ignore-scripts` where
+  there is a `package-lock.json`. Package install scripts don't run: they could
+  write into the repository, or fetch from hosts the sandbox can't reach.
+- **Checks.** Fixed commands the locks and manifests ask for: `pytest`,
+  `ruff-check` and `ruff-format` when `uv.lock` has the tool, `cayu-check` and
+  `cayu-check-deploy` for a Cayu application (whose checks get a throwaway
+  `CAYU_MEMORY_EVIDENCE_KEY`), and the `package.json` scripts named
+  `build`, `lint`, `test`, `typecheck`, `format:check`, `check`, `check:*` and
+  their usual variants, also those of an npm workspace's members, as `npm-lint` or `web-npm-check.build`. Every repository
+  has `git-diff-check`. A task names the ones it requires from the application's
+  `check_names`; there is no default.
+- **Selectors.** `focused-pytest` runs chosen test files. `uv-lock` and
+  `npm-lock` update a lock after its manifest changed.
+
+A session installs after copy-in, before the first model call. Before each check,
+and each command that needs the dependencies, it compares every lock and manifest
+with what was installed, and the installed files with what the install left, and
+installs again when either changed. No check runs
+against another lock than the workspace holds: each records
+`dependency_inputs_sha256`, the digest of what it ran with, and a check that
+changes a lock itself doesn't pass. An install that fails is refused with its
+output, and `patch_ready_for_delivery` needs every check to have run with
+installed dependencies.
+
+What installs and checks generate (`.venv`, `node_modules`, caches, `*.egg-info`,
+and `build`, `dist` or `target` unless the repository tracks one) is outside the
+source projection and the sandbox's Git status, so it can't reach the patch. An
+install that changes any other file fails, and nothing runs until that file is
+changed back. What the committed `.gitignore` files
+ignore, such as a local database a check writes, is outside it too. `.env`,
+`.netrc` and `.pypirc` are left out even when tracked, and so is an `.npmrc` that
+holds a secret rather than a `${VARIABLE}`; `*.pem`, `*.key`, `credentials.*` and
+the like only when the repository tracks none.
+
+A patch can't choose what an npm check runs: no check runs once an `.npmrc`, or a
+`package.json` script the run was admitted with, changed, or a script gained a
+`pre` or `post` one. That covers the members of a workspace. A new script is fine.
+npm scripts run offline, so `npx` can't fetch a tool the lock doesn't have.
+
+The sandbox reaches PyPI, npm and GitHub's npm registry
+(`PACKAGE_REGISTRY_HOSTS`) for the whole session, over the broker's `allowlist`
+egress, and nothing else. It holds no credential, so a private package installs
+only where the broker authenticates the fetch. A repository whose locks name
+another host, such as a private index or a Git dependency, fails its install.
+
+The sandbox image is generic. It needs `/usr/bin/git`, `/usr/local/bin/uv` with a
+Python the repository accepts, and `/usr/local/bin/node` and `npm` for a
+repository with a `package.json`; what is missing fails admission before anything
+is copied in. `CAYU_CODING_REPOSITORY_IMAGE` names it. The default,
+`coding-python`, has no Node.
+
+The task's required checks are added to the agent's instruction. An application
+belongs to the commit it was built at: once the clone is at another one, a new
+run is refused until the application is built again.
+
+The profile comes from the commit, not the working tree, so an application
+rebuilt over the same clone after a run published its change recovers that run.
+
+Limits: a repository with very many projects offers the first of its checks, about
+100. A repository without a `uv.lock` or a `package-lock.json` gets nothing
+installed. A project the patch itself adds isn't installed or checked in that
+run. A path only Git ignores blocks publication, as in every mode: one a patch
+adds to `.gitignore`, or a rule that also covers a tracked file.
 
 ## `patch_ready_for_delivery`
 
@@ -208,6 +287,20 @@ backend, and each kind has its own warning and work-contract constraint.
 | Source copy-back | Always, revision-checked (`sync_back: always`). | On a completed session, revision-checked (`sync_back: on_success`); the result records which. |
 | Constraint | `trusted_docker_boundary` | `trusted_brokered_sandbox_boundary` |
 
+A [clone of any repository](#a-clone-of-any-repository) has its own kind,
+`trusted_repository_registry_sandbox`. It proves what the brokered sandbox does,
+with these differences:
+
+| | `trusted_repository_registry_sandbox` |
+| --- | --- |
+| Image authority | `runtime.sandbox_image`: the catalog name the broker reports for the sandbox. It is a name, not a digest: what the image contains is the broker's. |
+| Network | `runtime.network` is `package_registries` and `runtime.network_hosts` lists the hosts. The broker reports the allowlist and that everything else is denied; a sandbox that reports another list fails before anything is copied in. |
+| Dependencies | `runtime.dependency_locks`: the digest of each admitted lock and manifest. Each check's `dependency_inputs_sha256` covers what it ran with, after the patch. |
+| Constraint | `trusted_registry_sandbox_boundary` |
+
+Docker refuses this kind: a container's network can't be limited to those hosts
+there, and the result would claim a boundary nothing enforces.
+
 Neither kind is hostile-code isolation as far as the product is concerned: it
 admits repositories the application classified as trusted. A brokered sandbox
 is destroyed when its session's binding finalizes and cannot be reattached, so
@@ -220,7 +313,9 @@ larger fails the run instead of passing with partial evidence.
 ## Non-success and recovery states
 
 The lifecycle distinguishes `checks_not_run`, `checks_failed`,
-`source_conflict`, `toolchain_rebuild_required`, `review_required`,
+`source_conflict`, `toolchain_rebuild_required`, `dependency_install_failed`
+(a clone's locked dependencies could not be installed, at the start or after a
+change to a lock), `review_required`,
 `human_input_required`, `blocked`, `denied`, `cancelled`, `failed`, `partial`,
 `ambiguous`, and `reconstruction_required`. These are product results or
 fail-closed recovery signals, not alternate spellings of success.

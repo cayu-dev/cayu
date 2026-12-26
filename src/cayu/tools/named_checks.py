@@ -15,18 +15,23 @@ from cayu._validation import (
     require_durable_text,
 )
 from cayu.artifacts.base import ArtifactMetadata, ArtifactScope
+from cayu.environments._dependency_install import (
+    confirm_toolchain_dependencies,
+    dependency_failure_status,
+    prepare_toolchain_dependencies,
+)
 from cayu.environments.coding_toolchains import (
     CodingToolchainError,
     CodingToolchainProfile,
     ensure_coding_toolchain_runner_admission,
     owned_coding_toolchain_profile,
-    verify_coding_toolchain_dependencies,
 )
 from cayu.environments.docker_toolchains import (
     DockerCodingToolchainProfile,
 )
 from cayu.runners.base import (
     ExecCommand,
+    Runner,
     RunnerExecutionError,
     runner_workspace_mutation_settlement,
 )
@@ -500,6 +505,7 @@ class RunCheckTool(Tool, DurableToolRecovery):
                 raise ValueError("Tool argument `check` must name a declared check.")
         started_ns = perf_counter_ns()
         dependency_sensitive = False
+        installed_dependencies: str | None = None
 
         if self._toolchain_profile is not None:
             runner_failure = await ensure_coding_toolchain_runner_admission(
@@ -543,9 +549,10 @@ class RunCheckTool(Tool, DurableToolRecovery):
             dependency_sensitive = authority.dependency_sensitive
             if dependency_sensitive:
                 try:
-                    await verify_coding_toolchain_dependencies(
+                    installed_dependencies = await prepare_toolchain_dependencies(
                         self._toolchain_profile,
-                        ctx.workspace,
+                        cast("Workspace", ctx.workspace),
+                        cast("Runner", ctx.runner),
                     )
                 except CodingToolchainError as exc:
                     return self._complete_result(
@@ -734,9 +741,12 @@ class RunCheckTool(Tool, DurableToolRecovery):
                 in {"complete", "runner_quiescent"}
             ):
                 try:
-                    await verify_coding_toolchain_dependencies(
+                    await confirm_toolchain_dependencies(
                         self._toolchain_profile,
-                        workspace,
+                        cast("Workspace", workspace),
+                        cast("Runner", ctx.runner),
+                        prepared=installed_dependencies,
+                        observation=workspace_observation,
                     )
                 except CodingToolchainError as exc:
                     projected = _toolchain_dependency_failure_result(
@@ -744,6 +754,15 @@ class RunCheckTool(Tool, DurableToolRecovery):
                         exc,
                         result=projected,
                     )
+            if installed_dependencies is not None and projected.structured is not None:
+                projected = projected.model_copy(
+                    update={
+                        "structured": {
+                            **projected.structured,
+                            "dependency_inputs_sha256": installed_dependencies,
+                        }
+                    }
+                )
             result = self._complete_result(check, projected, started_ns=started_ns)
             return await self._finish_durable_result(journal, result)
         except TypeError as exc:
@@ -1260,9 +1279,7 @@ def _toolchain_dependency_failure_result(
     *,
     result: ToolResult | None = None,
 ) -> ToolResult:
-    status = (
-        "stale_toolchain" if exc.code == "dependency_inputs_changed" else "toolchain_unavailable"
-    )
+    status = dependency_failure_status(exc.code)
     structured = (
         _base_error_evidence(check, status=status)
         if result is None or result.structured is None

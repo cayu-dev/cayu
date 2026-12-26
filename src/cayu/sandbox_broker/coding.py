@@ -53,7 +53,9 @@ from cayu.environments._coding_product_evidence import (
     observe_admitted_copy_in,
     require_no_publishable_ignored_paths,
 )
+from cayu.environments._dependency_install import CodingDependencyInstaller
 from cayu.environments._ephemeral_git import (
+    GIT_ENV_REMOVE,
     EphemeralGitBaseline,
     ephemeral_git_baseline,
     initialize_ephemeral_git_baseline,
@@ -95,6 +97,7 @@ from cayu.environments.lifecycle import (
     EnvironmentLifecyclePhase,
     current_environment_lifecycle_progress_reporter,
 )
+from cayu.environments.repository_toolchains import generated_path_ignores
 from cayu.runners import ExecCommand
 from cayu.runners.base import Runner
 from cayu.runtime._task_lease_authority import current_task_id
@@ -455,6 +458,11 @@ class BrokeredSandboxCodingBinding(SyncBinding):
     the final Git status, summary and diff, which the runtime seals into the
     finalization receipt. It needs ``git_baseline`` and refuses
     ``workspace_setup_commands``, which would change the admitted baseline.
+
+    ``dependency_installer`` (which the factory sets for a ``repository_locks``
+    toolchain profile) installs the repository's locked dependencies once the
+    baseline is recorded. An install that fails, or that changes a file of the
+    repository, fails the bind.
     """
 
     def __init__(
@@ -467,6 +475,7 @@ class BrokeredSandboxCodingBinding(SyncBinding):
         release_sandbox: Callable[[BrokeredSandboxRunner], Awaitable[None]] | None = None,
         reset_sandbox_workspace: bool = False,
         source_copy_authority: CodingProductSourceCopyAuthority | None = None,
+        dependency_installer: CodingDependencyInstaller | None = None,
         **options: Any,
     ) -> None:
         if type(git_baseline) is not bool:
@@ -502,6 +511,7 @@ class BrokeredSandboxCodingBinding(SyncBinding):
                 "workspace_setup_commands, which would change its admitted baseline."
             )
         self._source_copy_authority = source_copy_authority
+        self._dependency_installer = dependency_installer
         self._product_authority_lock = threading.Lock()
         self._product_authorities: dict[str, _BrokeredProductBindAuthority] = {}
 
@@ -532,7 +542,8 @@ class BrokeredSandboxCodingBinding(SyncBinding):
                 self._workspace_repository, workspace, metadata
             ),
         )
-        if not self._git_baseline and not self._workspace_setup_commands:
+        installer = self._dependency_installer
+        if not self._git_baseline and not self._workspace_setup_commands and installer is None:
             return bound
         try:
             target = bound.workspace
@@ -560,6 +571,8 @@ class BrokeredSandboxCodingBinding(SyncBinding):
                         tree_bytes=tree_bytes,
                         tree_files=tree_files,
                     )
+                    if installer is not None:
+                        await _ignore_generated_paths(bound.runner, target)
             with environment_phase_step(
                 "workspace_setup_commands", when=bool(self._workspace_setup_commands)
             ):
@@ -589,6 +602,11 @@ class BrokeredSandboxCodingBinding(SyncBinding):
                         workspace_baseline=copied,
                         git=git_baseline,
                         git_transformed_baseline_paths=transformed,
+                    )
+            if installer is not None:
+                with environment_phase_step("dependency_install"):
+                    await installer.ensure(
+                        target, bound.runner, require_admitted=authority is not None
                     )
         except BaseException:
             self.abandon(bound)
@@ -872,9 +890,13 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
 
     ``toolchain_profile`` binds every sandbox to one neutral
     ``CodingToolchainProfile``, so ``run_check`` and ``run_command`` with that
-    same profile work here as they do on Docker. It requires ``egress="none"``
-    (profiles prohibit the network, an allowlist included) and no setup
-    commands (profiles prohibit installing packages at run time), and refuses
+    same profile work here as they do on Docker. An image-bound profile requires
+    ``egress="none"`` (it prohibits the network, an allowlist included). A
+    ``repository_locks`` profile (see ``inspect_coding_repository``) requires
+    ``egress="allowlist"`` with exactly the profile's ``registry_hosts``: the
+    session installs the source's locked dependencies after copy-in, and the
+    command tools install again when a lock changed. Neither takes setup
+    commands (a profile's own commands are all that run), and both refuse
     a ``DockerCodingToolchainProfile``:
     pass ``profile.coding_toolchain()``. Before allocation the profile's
     dependency inputs are verified in the source workspace. After allocation
@@ -982,6 +1004,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         owned_profile = _brokered_toolchain_profile(
             toolchain_profile,
             egress=egress,
+            egress_hosts=owned_hosts,
             setup_commands=owned_setup,
             workspace_setup_commands=owned_workspace_setup,
         )
@@ -1279,7 +1302,11 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         # A coding-product run this factory can't prove fails before any allocation.
         source_copy_authority = self._source_copy_authority(request)
         profile = self.toolchain_profile
-        if profile is not None:
+        installer = None
+        if profile is not None and profile.dependency_mode == "repository_locks":
+            # The sandbox installs whatever the source locks, so no source is stale.
+            installer = CodingDependencyInstaller(profile, timeout_s=self.setup_command_timeout_s)
+        elif profile is not None:
             # Like Docker: a stale source fails before any sandbox is allocated.
             verify_local_coding_toolchain_dependencies(profile, self.source_workspace.root)
         keeper: SandboxLeaseKeeper | None = None
@@ -1309,7 +1336,10 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
                 toolchain_profile_fingerprint=None if profile is None else profile.fingerprint,
                 toolchain_executables=() if profile is None else profile.required_executables,
             )
+            runner.dependency_installer = installer
             self._require_transfer_capacity(sandbox)
+            if installer is not None:
+                self._require_registry_sandbox(sandbox)
             if profile is not None:
                 # A reused sandbox too: an earlier session may have changed its image.
                 with environment_phase_step("toolchain_admission"):
@@ -1338,6 +1368,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
                     reset_workspace=reused is not None,
                     reuse_key=reuse_key,
                     source_copy_authority=source_copy_authority,
+                    dependency_installer=installer,
                 ),
                 knowledge_store=self._knowledge_store,
                 knowledge_access_scope=self._knowledge_access_scope,
@@ -1364,6 +1395,8 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             "sandbox_image": sandbox.image,
             "sandbox_egress": sandbox.egress.mode,
         }
+        if installer is not None:
+            metadata["sandbox_egress_hosts"] = list(self.egress_hosts or ())
         if self.reuse is not None:
             metadata["sandbox_reused"] = reused is not None
         if sandbox.image_identity is not None:
@@ -1637,6 +1670,20 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
                 f"{staged.max_bytes} (its staged_copies.max_bytes)."
             )
 
+    def _require_registry_sandbox(self, sandbox: SandboxRecord) -> None:
+        """Refuse a sandbox that isn't the image and registry allowlist the profile admits."""
+
+        if (
+            sandbox.image != self.image
+            or sandbox.egress.mode != "allowlist"
+            or tuple(sorted(sandbox.egress.hosts or ())) != self.egress_hosts
+        ):
+            raise CodingToolchainError(
+                "sandbox_network_unverified",
+                "The broker reports another image or network than the generic image and "
+                "package-registry allowlist this session asked for.",
+            )
+
     async def _allocate(self, request: EnvironmentFactoryRequest) -> SandboxRecord:
         scope = sha256(f"{request.session_id}\0{request.environment_name}".encode()).hexdigest()[
             :32
@@ -1766,6 +1813,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
         reset_workspace: bool = False,
         reuse_key: tuple[str, str, str] | None = None,
         source_copy_authority: CodingProductSourceCopyAuthority | None = None,
+        dependency_installer: CodingDependencyInstaller | None = None,
     ) -> BrokeredSandboxCodingBinding:
         limits = self.transfer_limits
         excluded = self._excluded
@@ -1805,7 +1853,33 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             copy_in_scope="changed" if reset_workspace else "all",
             reset_sandbox_workspace=reset_workspace,
             source_copy_authority=source_copy_authority,
+            dependency_installer=dependency_installer,
         )
+
+
+async def _ignore_generated_paths(runner: BrokeredSandboxRunner, target: RunnerWorkspace) -> None:
+    """Keep what installs and checks generate out of the ephemeral repository's status.
+
+    Only paths the workspace excludes, so nothing Git ignores here could have
+    been published.
+    """
+
+    lines = generated_path_ignores(target.excluded_directory_names, target.excluded_path_patterns)
+    result = await runner.exec_system(
+        ExecCommand.process(
+            "/bin/sh",
+            "-c",
+            'mkdir -p .git/info && printf "%s\\n" "$@" > .git/info/exclude',
+            "cayu-git-exclude",
+            *lines,
+        ),
+        cwd=target.runner_cwd,
+        env_remove=GIT_ENV_REMOVE,
+        timeout_s=60,
+        output_limit_bytes=4096,
+    )
+    if result.exit_code != 0 or result.timed_out or result.cancelled:
+        raise RuntimeError("The coding sandbox could not exclude generated paths from Git.")
 
 
 async def _reset_sandbox_workspace(
@@ -1882,6 +1956,7 @@ def _brokered_toolchain_profile(
     profile: object,
     *,
     egress: str,
+    egress_hosts: tuple[str, ...] | None,
     setup_commands: tuple[str, ...],
     workspace_setup_commands: tuple[str, ...],
 ) -> CodingToolchainProfile | None:
@@ -1895,7 +1970,16 @@ def _brokered_toolchain_profile(
             "(profile.coding_toolchain()) instead of a DockerCodingToolchainProfile."
         )
     owned = owned_coding_toolchain_profile(profile)
-    if egress != "none":
+    if owned.dependency_mode == "repository_locks":
+        if egress != "allowlist" or egress_hosts != owned.registry_hosts:
+            raise ValueError(
+                "A repository_locks toolchain profile may reach the package registries and "
+                "nothing else, so a brokered sandbox with one needs egress='allowlist' and "
+                "egress_hosts equal to the profile's registry_hosts: "
+                + ", ".join(owned.registry_hosts)
+                + "."
+            )
+    elif egress != "none":
         # An allowlist is still network: a profile's checks must not depend on any host.
         raise ValueError(
             "A toolchain profile prohibits the network, so a brokered sandbox with one needs "
@@ -1906,6 +1990,10 @@ def _brokered_toolchain_profile(
             "A toolchain profile prohibits installing packages at run time, so a brokered "
             "sandbox with one takes no setup_commands or workspace_setup_commands; build "
             "the dependencies into the sandbox image instead."
+            if owned.dependency_mode == "image"
+            else "A repository_locks toolchain profile installs only what the repository's "
+            "locks name, so a brokered sandbox with one takes no setup_commands or "
+            "workspace_setup_commands."
         )
     if owned.workspace_path != _TOOLCHAIN_WORKSPACE:
         raise ValueError(
@@ -2048,8 +2136,10 @@ def _sandbox_fingerprint(factory: BrokeredSandboxCodingEnvironmentFactory) -> st
 class BrokeredCodingBackendOptions:
     """How the ``cayu-cloud`` coding backend asks Cayu Cloud's broker for sandboxes.
 
-    Sandboxes always run with ``egress="none"``: toolchain profiles prohibit
-    the network, so an allowlist isn't offered here. ``image`` names the
+    The toolchain profile decides the network: ``egress="none"`` for an
+    image-bound one, and an allowlist of its package registries for a
+    ``repository_locks`` one, which also asks for a generic image such as
+    ``coding-python``. No other network is offered here. ``image`` names the
     catalog entry, or the image a broker builds for the application (for
     example ``"release"``). ``broker`` reuses
     an existing client, which stays open for its owner to close; otherwise one
@@ -2169,8 +2259,20 @@ def brokered_coding_backend(context: Any) -> Any:
         raise TypeError("options['cayu-cloud'] must be BrokeredCodingBackendOptions or omitted.")
     profile = context.toolchain_profile
     # Refuse a profile the broker can't host before any workspace is registered.
+    repository_locks = profile.dependency_mode == "repository_locks"
+    if repository_locks and context.environ.get(BROKERED_SANDBOX_EGRESS_ENV, "").strip():
+        raise ValueError(
+            f"{BROKERED_SANDBOX_EGRESS_ENV} conflicts with a repository_locks toolchain, whose "
+            "sandboxes reach its package registries and nothing else; leave it unset."
+        )
+    egress: SandboxEgressMode = "allowlist" if repository_locks else "none"
+    egress_hosts = profile.registry_hosts if repository_locks else None
     _brokered_toolchain_profile(
-        profile, egress="none", setup_commands=(), workspace_setup_commands=()
+        profile,
+        egress=egress,
+        egress_hosts=egress_hosts,
+        setup_commands=(),
+        workspace_setup_commands=(),
     )
     # One client for every workspace of this process: it holds the broker's connections.
     # A client passed in stays with its owner; one made here closes with its factories.
@@ -2192,7 +2294,8 @@ def brokered_coding_backend(context: Any) -> Any:
         factory = BrokeredSandboxCodingEnvironmentFactory(
             broker=broker,
             source_workspace=source_workspace,
-            egress="none",
+            egress=egress,
+            egress_hosts=egress_hosts,
             image=options.image,
             lease_seconds=options.lease_seconds,
             labels=options.labels,
@@ -2215,7 +2318,16 @@ def brokered_coding_backend(context: Any) -> Any:
         toolchain_profile=profile,
         build_factory=build_factory,
         metadata={
-            "execution_kind": "trusted_repository_brokered_sandbox",
+            "execution_kind": (
+                "trusted_repository_registry_sandbox"
+                if repository_locks
+                else "trusted_repository_brokered_sandbox"
+            ),
             "sandbox_image": options.image,
+            **(
+                {"network": "package_registries", "network_hosts": list(profile.registry_hosts)}
+                if repository_locks
+                else {}
+            ),
         },
     )

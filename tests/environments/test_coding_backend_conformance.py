@@ -65,6 +65,7 @@ from cayu.tasks import InMemoryTaskStore
 from cayu.testing.sandbox_broker import API_URL, APPLICATION, TOKEN
 from cayu.testing.sandbox_broker import FakeSandboxBroker as FakeBroker
 from cayu.tools import (
+    DeleteFileTool,
     EditFileTool,
     ExactNamedCheckCommandPolicy,
     GitChangesTool,
@@ -463,14 +464,16 @@ async def _run_product(
     source: LocalWorkspace,
     artifacts: Path,
     *,
-    image_authority: dict[str, str],
+    image_authority: dict[str, Any],
+    provider: Any = None,
+    required_checks: tuple[str, ...] = ("check",),
 ) -> tuple[CodingProductPublication, CodingProductPublication, bytes]:
     """Run one product task on ``backend``, then ask for it again: the second is a recovery."""
 
     profile = backend.toolchain_profile
     root = Path(source.root)
     artifact_store = LocalArtifactStore(artifacts, store_id="conformance-artifacts")
-    provider = _ProductProvider()
+    provider = _ProductProvider() if provider is None else provider
     app = CayuApp(
         enable_logging=False,
         session_store=InMemorySessionStore(),
@@ -492,6 +495,8 @@ async def _run_product(
         tools=[
             ReadFileTool(),
             EditFileTool(),
+            WriteFileTool(),
+            DeleteFileTool(),
             GitChangesTool(),
             RunCheckTool(
                 checks=checks,
@@ -541,7 +546,7 @@ async def _run_product(
             redaction_profile_fingerprint=execution_profile,
             **cast("dict[str, Any]", image_authority),
         ),
-        settlement=CodingSettlementPolicy(required_checks=("check",), reviewer_required=False),
+        settlement=CodingSettlementPolicy(required_checks=required_checks, reviewer_required=False),
     )
     await register_coding_product_contract(app, request, repository)
 

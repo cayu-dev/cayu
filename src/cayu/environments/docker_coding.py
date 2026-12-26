@@ -3155,6 +3155,12 @@ def docker_coding_backend(context: Any) -> Any:
 
     if type(context) is not CodingBackendContext:
         raise TypeError("context must be a CodingBackendContext.")
+    if context.toolchain_profile.dependency_mode != "image":
+        raise ValueError(
+            "The docker coding backend can't limit a container to the package registries, so "
+            "it doesn't run a toolchain with dependency_mode='repository_locks'; it needs the "
+            "cayu-cloud backend."
+        )
     options = context.options
     if type(options) is not DockerCodingBackendOptions:
         raise ValueError(

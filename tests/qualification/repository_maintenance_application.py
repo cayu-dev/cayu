@@ -665,7 +665,7 @@ async def run_verified_github_delivery(
         source,
         """        checks = named_checks_from_toolchain(
             toolchain_profile,
-            identities=_CHECK_IDENTITIES,
+            identities=_CHECK_IDENTITIES if clone is None else None,
             identity_prefix="maintenance-app.docker_check",
         )
 """,
@@ -771,7 +771,7 @@ def _python_toolchain_profile(receipt):
     )
     files["workflows/coding_product.py"] = _replace_once(
         files["workflows/coding_product.py"],
-        '        messages = [Message.text("user", task.instruction)]\n',
+        '        messages = [Message.text("user", instruction)]\n',
         """        if task.settlement is not None and (
             type(task.settlement) is not CodingSettlementPolicy
             or task.settlement.required_checks != (
@@ -779,7 +779,7 @@ def _python_toolchain_profile(receipt):
             )
         ):
             raise ValueError("Maintenance tasks require the fixed check set.")
-        messages = [Message.text("user", task.instruction)]
+        messages = [Message.text("user", instruction)]
 """,
     )
     files["workflows/coding_product.py"] = _replace_once(

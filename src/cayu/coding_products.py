@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
-from typing import Any, Literal, NoReturn, cast
+from typing import Any, Final, Literal, NoReturn, cast
 from uuid import uuid4
 
 from pydantic import (
@@ -40,6 +40,11 @@ from cayu.artifacts.base import (
     ArtifactStore,
     copy_artifact_read_result,
 )
+from cayu.environments._dependency_install import (
+    DEPENDENCY_INSTALL_ERROR_CODES,
+    DEPENDENCY_INSTALL_FAILED,
+)
+from cayu.environments.coding_toolchains import PACKAGE_REGISTRY_HOSTS
 from cayu.events import Event, EventType, copy_event
 from cayu.messages import Message
 from cayu.runtime._delegated_event_stream import _close_delegated_event_stream
@@ -131,12 +136,24 @@ _TRUSTED_BROKERED_SANDBOX_WARNING = (
     "repositories; the sandbox image and its no-network boundary are reported by the "
     "sandbox broker, not verified by this application."
 )
-_ExecutionKind = Literal["trusted_repository_docker", "trusted_repository_brokered_sandbox"]
+_TRUSTED_REGISTRY_SANDBOX_WARNING = (
+    "Registry-sandbox execution is admitted for application-classified trusted "
+    "repositories; the sandbox can reach the package registries named in "
+    "runtime.network_hosts for the whole session, and its image and network boundary are "
+    "reported by the sandbox broker, not verified by this application."
+)
+_ExecutionKind = Literal[
+    "trusted_repository_docker",
+    "trusted_repository_brokered_sandbox",
+    "trusted_repository_registry_sandbox",
+]
+_REGISTRY_SANDBOX: Final = "trusted_repository_registry_sandbox"
 # What each admitted execution kind must say in its results and contract. The
 # Docker entries are the ones every result carried before the brokered kind.
 _EXECUTION_KIND_WARNINGS: dict[str, str] = {
     "trusted_repository_docker": _TRUSTED_DOCKER_WARNING,
     "trusted_repository_brokered_sandbox": _TRUSTED_BROKERED_SANDBOX_WARNING,
+    _REGISTRY_SANDBOX: _TRUSTED_REGISTRY_SANDBOX_WARNING,
 }
 _EXECUTION_KIND_CONSTRAINTS: dict[str, tuple[str, str, str]] = {
     "trusted_repository_docker": (
@@ -152,12 +169,20 @@ _EXECUTION_KIND_CONSTRAINTS: dict[str, tuple[str, str, str]] = {
         "without credentials.",
         "coding.trusted_brokered_sandbox",
     ),
+    _REGISTRY_SANDBOX: (
+        "trusted_registry_sandbox_boundary",
+        "Execution remains in the admitted trusted-repository brokered sandbox, which "
+        "its broker reports as started from the admitted generic image and as able to "
+        "reach only the admitted package registries, without credentials.",
+        "coding.trusted_registry_sandbox",
+    ),
 }
 # A Docker binding always copies back; a brokered one may copy back only on
 # success, which a completed publication receipt is.
 _EXECUTION_KIND_SYNC_BACK: dict[str, frozenset[str]] = {
     "trusted_repository_docker": frozenset({"always"}),
     "trusted_repository_brokered_sandbox": frozenset({"always", "on_success"}),
+    _REGISTRY_SANDBOX: frozenset({"always", "on_success"}),
 }
 
 
@@ -226,6 +251,7 @@ class CodingProductState(StrEnum):
     CHECKS_FAILED = "checks_failed"
     SOURCE_CONFLICT = "source_conflict"
     TOOLCHAIN_REBUILD_REQUIRED = "toolchain_rebuild_required"
+    DEPENDENCY_INSTALL_FAILED = "dependency_install_failed"
     REVIEW_REQUIRED = "review_required"
     HUMAN_INPUT_REQUIRED = "human_input_required"
     READY_TO_PUBLISH = "ready_to_publish"
@@ -310,6 +336,23 @@ class CodingTaskAuthority(_FrozenCodingModel):
         return _validated_fingerprint(value, "instruction_sha256")
 
 
+class CodingDependencyLock(_FrozenCodingModel):
+    """One lock or manifest of the admitted source that a session installs from."""
+
+    path: str
+    sha256: str
+
+    @field_validator("path")
+    @classmethod
+    def validate_path(cls, value: str) -> str:
+        return _validated_identifier(value, "path", maximum=4096)
+
+    @field_validator("sha256")
+    @classmethod
+    def validate_sha256(cls, value: str) -> str:
+        return _validated_fingerprint(value, "sha256")
+
+
 class CodingRuntimeAuthority(_FrozenCodingModel):
     """Exact admitted execution, tool, policy, approval, and redaction identity.
 
@@ -320,14 +363,20 @@ class CodingRuntimeAuthority(_FrozenCodingModel):
     ``sandbox_trusted_build_context_sha256`` instead: the digest of the reviewed
     image build inputs that the sandbox broker must report for the image each
     sandbox starts from. That is the broker's statement, not this process's
-    observation, so a brokered run has no ``image_fingerprint``. A field that
+    observation, so a brokered run has no ``image_fingerprint``.
+    ``trusted_repository_registry_sandbox`` runs a clone of any repository on a
+    generic image: it binds the image's catalog name (``sandbox_image``), the
+    package registries the sandbox may reach (``network_hosts``) and the locks
+    of the admitted source (``dependency_locks``), and has neither image
+    digest. A field that
     does not apply is left out of the serialized authority, so a Docker
     authority keeps the form and fingerprint it always had.
     """
 
     execution_kind: _ExecutionKind = "trusted_repository_docker"
     environment_name: str = "coding"
-    network: Literal["none"] = "none"
+    network: Literal["none", "package_registries"] = "none"
+    network_hosts: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     credential_visibility: Literal["non_possession"] = "non_possession"
     toolchain_profile_id: str
     toolchain_profile_revision: str
@@ -337,6 +386,10 @@ class CodingRuntimeAuthority(_FrozenCodingModel):
         default=None,
         pattern=r"^sha256:[0-9a-f]{64}$",
         exclude_if=lambda value: value is None,
+    )
+    sandbox_image: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    dependency_locks: tuple[CodingDependencyLock, ...] | None = Field(
+        default=None, max_length=64, exclude_if=lambda value: value is None
     )
     dependency_identity: str
     execution_profile_fingerprint: str
@@ -372,6 +425,42 @@ class CodingRuntimeAuthority(_FrozenCodingModel):
 
     @model_validator(mode="after")
     def validate_image_authority(self) -> CodingRuntimeAuthority:
+        if self.execution_kind == _REGISTRY_SANDBOX:
+            if (
+                self.network != "package_registries"
+                or not self.network_hosts
+                or not set(self.network_hosts).issubset(PACKAGE_REGISTRY_HOSTS)
+                or tuple(sorted(set(self.network_hosts))) != self.network_hosts
+            ):
+                raise ValueError(
+                    "Registry-sandbox coding-product authority requires "
+                    "network='package_registries' and the sorted registry hosts it may reach."
+                )
+            if self.sandbox_image is None or self.dependency_locks is None:
+                raise ValueError(
+                    "Registry-sandbox coding-product authority requires sandbox_image and "
+                    "dependency_locks."
+                )
+            _validated_identifier(self.sandbox_image, "sandbox_image")
+            if (
+                self.image_fingerprint is not None
+                or self.sandbox_trusted_build_context_sha256 is not None
+            ):
+                raise ValueError(
+                    "Registry-sandbox coding-product authority runs on a generic image and "
+                    "binds no image digest."
+                )
+            return self
+        if (
+            self.network != "none"
+            or self.network_hosts
+            or self.sandbox_image is not None
+            or self.dependency_locks is not None
+        ):
+            raise ValueError(
+                "Only registry-sandbox coding-product authority has a network, a generic "
+                "sandbox_image and dependency_locks."
+            )
         if self.execution_kind == "trusted_repository_docker":
             if self.image_fingerprint is None:
                 raise ValueError("Docker coding-product authority requires image_fingerprint.")
@@ -570,6 +659,11 @@ class CodingCheckEvidence(_FrozenCodingModel):
     cancelled: StrictBool = False
     workspace_mutation_settlement: str | None = None
     workspace_revision: str | None = None
+    #: What a registry sandbox had installed when the check ran: one digest of
+    #: every lock and manifest it was installed from.
+    dependency_inputs_sha256: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator(
         "check",
@@ -584,7 +678,9 @@ class CodingCheckEvidence(_FrozenCodingModel):
             return None
         return _validated_identifier(value, info.field_name, maximum=1024)
 
-    @field_validator("profile_fingerprint", "output_sha256", "workspace_revision")
+    @field_validator(
+        "profile_fingerprint", "output_sha256", "workspace_revision", "dependency_inputs_sha256"
+    )
     @classmethod
     def validate_optional_fingerprint(cls, value: str | None, info) -> str | None:
         if value is None:
@@ -1125,6 +1221,11 @@ class CodingProductCandidate(_FrozenCodingModel):
                 raise ValueError(
                     "Patch-ready success requires every retained check to pass against the "
                     "final source revision."
+                )
+            if _lacks_dependency_evidence(self.runtime, self.checks):
+                raise ValueError(
+                    "Patch-ready success in a registry sandbox requires every check to record "
+                    "the dependencies it ran with."
                 )
             if any(not command.settled for command in self.commands):
                 raise ValueError("Patch-ready success cannot contain unsettled command evidence.")
@@ -2334,7 +2435,8 @@ def coding_product_completion_decision(
     ]
     trusted_boundary = (
         candidate.runtime.execution_kind == request.runtime.execution_kind
-        and candidate.runtime.network == "none"
+        and candidate.runtime.network == request.runtime.network
+        and candidate.runtime.network_hosts == request.runtime.network_hosts
         and candidate.runtime.credential_visibility == "non_possession"
     )
     delivery_boundary = not candidate.external_delivery_performed
@@ -2414,6 +2516,7 @@ def coding_product_completion_decision(
             CodingProductState.DENIED,
             CodingProductState.SOURCE_CONFLICT,
             CodingProductState.TOOLCHAIN_REBUILD_REQUIRED,
+            CodingProductState.DEPENDENCY_INSTALL_FAILED,
             CodingProductState.RECONSTRUCTION_REQUIRED,
         }
         else CompletionVerdict.REJECTED
@@ -2550,6 +2653,7 @@ def _check_evidence(event: Event, structured: dict[str, Any]) -> CodingCheckEvid
             structured.get("workspace_mutation_settlement")
         ),
         workspace_revision=_optional_text(structured.get("workspace_revision")),
+        dependency_inputs_sha256=_optional_text(structured.get("dependency_inputs_sha256")),
     )
 
 
@@ -3091,6 +3195,40 @@ def _publication_evidence(
     )
 
 
+def _lacks_dependency_evidence(
+    runtime: CodingRuntimeAuthority, checks: Sequence[CodingCheckEvidence]
+) -> bool:
+    """Whether a registry-sandbox check doesn't say what it ran with."""
+
+    return runtime.execution_kind == _REGISTRY_SANDBOX and any(
+        check.dependency_inputs_sha256 is None for check in checks
+    )
+
+
+def _dependency_install_failed(events: Sequence[Event]) -> bool:
+    """Whether the run's last evidence about its dependencies is a failed install.
+
+    A session whose first install fails never starts. A later failure stops
+    counting once a check ran with dependencies that were installed.
+    """
+
+    failed = False
+    for event in events:
+        refusal = event.payload.get("toolchain_error")
+        if type(refusal) is dict and refusal.get("code") in DEPENDENCY_INSTALL_ERROR_CODES:
+            failed = True
+        if event.tool_name not in {"run_check", "run_command"}:
+            continue
+        structured = _structured_result(event)
+        if structured is None:
+            continue
+        if structured.get("status") == DEPENDENCY_INSTALL_FAILED:
+            failed = True
+        elif _optional_text(structured.get("dependency_inputs_sha256")) is not None:
+            failed = False
+    return failed
+
+
 def _candidate_state(
     *,
     request: CodingProductRequest,
@@ -3136,6 +3274,8 @@ def _candidate_state(
         for event in events
     ):
         return CodingProductState.TOOLCHAIN_REBUILD_REQUIRED
+    if request.runtime.execution_kind == _REGISTRY_SANDBOX and _dependency_install_failed(events):
+        return CodingProductState.DEPENDENCY_INSTALL_FAILED
     if publication.outcome == "conflicted":
         return CodingProductState.SOURCE_CONFLICT
     if publication.outcome == "partial":
@@ -3326,6 +3466,12 @@ async def compile_coding_product_candidate(
                 check_map[evidence.check] = evidence
             else:
                 evidence_sequence_complete = False
+        elif (
+            event.tool_name == "run_command"
+            and structured.get("status") == DEPENDENCY_INSTALL_FAILED
+        ):
+            # No command ran. _candidate_state accounts for the failed install.
+            continue
         elif event.tool_name == "run_command":
             evidence = _command_evidence(event, structured)
             if evidence is not None:
@@ -3440,6 +3586,7 @@ async def compile_coding_product_candidate(
     if state is CodingProductState.PATCH_READY_FOR_DELIVERY and (
         not evidence_sequence_complete
         or any(check.workspace_revision != final_revision for check in checks)
+        or _lacks_dependency_evidence(request.runtime, checks)
         or final_git_event_index <= last_workspace_effect_index
     ):
         state = CodingProductState.RECONSTRUCTION_REQUIRED
@@ -3771,6 +3918,7 @@ class CodingProductRunner:
                 CodingProductState.CHECKS_FAILED,
                 CodingProductState.SOURCE_CONFLICT,
                 CodingProductState.TOOLCHAIN_REBUILD_REQUIRED,
+                CodingProductState.DEPENDENCY_INSTALL_FAILED,
                 CodingProductState.REVIEW_REQUIRED,
                 CodingProductState.HUMAN_INPUT_REQUIRED,
                 CodingProductState.PATCH_READY_FOR_DELIVERY,
@@ -4480,6 +4628,7 @@ __all__ = [
     "CodingArtifactReference",
     "CodingCheckEvidence",
     "CodingCommandEvidence",
+    "CodingDependencyLock",
     "CodingGitBaselineAuthority",
     "CodingGitEntry",
     "CodingGitEvidence",

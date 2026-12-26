@@ -1078,7 +1078,16 @@ factory = BrokeredSandboxCodingEnvironmentFactory(
 )
 ```
 
-A profile prohibits the network and installing packages at run time, so the
+A profile with `dependency_mode="repository_locks"`, which
+`inspect_coding_repository(clone)` makes for a clone of any repository, needs
+`egress="allowlist"` with `egress_hosts=profile.registry_hosts` instead. The
+session then installs the clone's locked dependencies after copy-in, and the
+command tools install again when a lock changed; see
+[A clone of any repository](coding-product.md#a-clone-of-any-repository). The
+`cayu-cloud` backend sets that egress by itself. The rest of this section is
+about the default, an image-bound profile.
+
+An image-bound profile prohibits the network and installing packages at run time, so the
 factory requires `egress="none"` (an allowlist is still network) and refuses `setup_commands` and
 `workspace_setup_commands`. It refuses a `DockerCodingToolchainProfile`; pass
 `profile.coding_toolchain()`. Before allocating, it checks the profile's

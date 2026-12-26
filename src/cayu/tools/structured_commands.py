@@ -15,6 +15,10 @@ from pydantic import ValidationError
 from cayu._command_diagnostics import CommandDenialCode, CommandValidationError
 from cayu._validation import canonical_durable_json_bytes, copy_json_value
 from cayu.artifacts.base import ArtifactMetadata, ArtifactScope
+from cayu.environments._dependency_install import (
+    dependency_failure_status,
+    prepare_toolchain_dependencies,
+)
 from cayu.environments.admission import ExecutionAdmissionCandidate
 from cayu.environments.coding_toolchains import (
     CodingCommandAuthority,
@@ -22,7 +26,6 @@ from cayu.environments.coding_toolchains import (
     CodingToolchainProfile,
     ensure_coding_toolchain_runner_admission,
     owned_coding_toolchain_profile,
-    verify_coding_toolchain_dependencies,
 )
 from cayu.environments.docker_toolchains import (
     DockerCodingToolchainProfile,
@@ -31,6 +34,7 @@ from cayu.runners.base import (
     CommandEndedBy,
     ExecCommand,
     ExecResult,
+    Runner,
     RunnerExecutionError,
     runner_workspace_mutation_settlement,
 )
@@ -75,6 +79,7 @@ from cayu.tools.policy import (
     ToolPolicyResult,
 )
 from cayu.workspaces.base import (
+    Workspace,
     WorkspaceContentManifest,
     WorkspaceGitEntry,
     WorkspaceGitEntryListResult,
@@ -717,17 +722,19 @@ class RunCommandTool(Tool):
             )
         if authority.dependency_sensitive:
             try:
-                await verify_coding_toolchain_dependencies(
+                await prepare_toolchain_dependencies(
                     self._profile,
-                    ctx.workspace,
+                    cast("Workspace", ctx.workspace),
+                    cast("Runner", ctx.runner),
                 )
             except CodingToolchainError as exc:
                 return self._error_result(
                     authority,
                     status=(
-                        "stale_toolchain"
-                        if exc.code == "dependency_inputs_changed"
-                        else "unavailable"
+                        "unavailable"
+                        if (status := dependency_failure_status(exc.code))
+                        == "toolchain_unavailable"
+                        else status
                     ),
                     error=exc.code,
                     content=str(exc),

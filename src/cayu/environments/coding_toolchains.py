@@ -9,6 +9,12 @@ sandbox is made, so the same profile can be verified by Docker
 (``BrokeredSandboxCodingEnvironmentFactory``). ``DockerCodingToolchainProfile``
 is its Docker subclass and adds the image, user and container restrictions.
 
+``dependency_mode`` says where the dependencies come from. ``"image"`` (the
+default) binds them to the image the profile was built with, and prohibits the
+network. ``"repository_locks"`` installs them in the sandbox from the locks of
+the repository it works on, with only the package registries reachable; see
+:mod:`cayu.environments.repository_toolchains`.
+
 This module imports nothing from Docker or the sandbox broker.
 """
 
@@ -74,8 +80,7 @@ CodingDependencyDigestScope = Literal["file", "pyproject_environment"]
 # unprintable paths are only counted.
 _MESSAGE_MAX_NAMED_PATHS = 5
 _MESSAGE_MAX_PATH_CHARS = 200
-#: Every coding profile prohibits these; "network" stays mandatory until a
-#: backend can host a profile with brokered egress.
+#: Every image-bound coding profile prohibits these.
 REQUIRED_PROHIBITED_CAPABILITIES = frozenset(
     {
         "docker_socket",
@@ -84,6 +89,29 @@ REQUIRED_PROHIBITED_CAPABILITIES = frozenset(
         "host_mounts",
         "network",
         "runtime_package_installation",
+    }
+)
+
+#: What a ``dependency_mode="repository_locks"`` profile can't prohibit, because
+#: its sandbox installs packages from the registries.
+_REPOSITORY_LOCKS_CAPABILITIES = frozenset({"network", "runtime_package_installation"})
+#: The only hosts such a sandbox may reach: PyPI, npm, and GitHub's npm registry
+#: with the host it serves packages from.
+PACKAGE_REGISTRY_HOSTS = (
+    "files.pythonhosted.org",
+    "npm.pkg.github.com",
+    "pkg-npm.githubusercontent.com",
+    "pypi.org",
+    "registry.npmjs.org",
+)
+CodingDependencyMode = Literal["image", "repository_locks"]
+#: The lock each package manager installs from, and the files beside it (in any
+#: directory of the project) whose change asks for a new install.
+_LOCK_NAMES: Mapping[str, str] = MappingProxyType({"uv": "uv.lock", "npm": "package-lock.json"})
+_MANIFEST_NAMES: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "uv": frozenset({"pyproject.toml", "setup.cfg", "setup.py", "uv.toml", ".python-version"}),
+        "npm": frozenset({"package.json", ".npmrc"}),
     }
 )
 
@@ -263,6 +291,137 @@ class CodingAdmissionProbe(BaseModel):
         if tuple(sorted(set(value))) != value:
             raise ValueError("expected_exit_codes must be unique and sorted.")
         return value
+
+
+class CodingDependencyScript(BaseModel):
+    """One package.json script as admitted."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    name: str = Field(min_length=1, max_length=256)
+    command_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+    @classmethod
+    def from_command(cls, name: str, command: str) -> CodingDependencyScript:
+        return cls(
+            name=name, command_sha256="sha256:" + sha256(command.encode("utf-8")).hexdigest()
+        )
+
+
+class CodingDependencyPackage(BaseModel):
+    """A package.json of an npm project and its scripts, which a check must find unchanged."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    path: str = Field(max_length=4096)
+    content_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    scripts: tuple[CodingDependencyScript, ...] = Field(default=(), max_length=1024)
+
+    @field_validator("path")
+    @classmethod
+    def validate_path(cls, value: str) -> str:
+        return _workspace_relative_path(value, field_name="path", allow_root=False)
+
+
+class CodingDependencyProject(BaseModel):
+    """One project of a repository whose locked dependencies the sandbox installs.
+
+    The install command is fixed by these fields; neither the repository nor a
+    model writes one. ``uv`` installs with ``uv sync --locked``, which fails when
+    ``pyproject.toml`` and ``uv.lock`` disagree. ``npm`` installs with
+    ``npm ci --ignore-scripts``: a package's install scripts could write into
+    the repository or fetch from hosts the sandbox can't reach.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    path: str = Field(default=".", max_length=4096)
+    manager: Literal["uv", "npm"]
+    executable: str = Field(max_length=4096)
+    #: ``uv`` only: the extras and dependency groups to install, and whether the
+    #: project is a workspace whose members are installed too.
+    extras: tuple[str, ...] = Field(default=(), max_length=16)
+    groups: tuple[str, ...] = Field(default=(), max_length=16)
+    all_packages: StrictBool = False
+    #: ``npm`` only: its package.json and its members', and every .npmrc. They
+    #: decide what ``npm run`` runs.
+    packages: tuple[CodingDependencyPackage, ...] = Field(default=(), max_length=4096)
+    npmrcs: tuple[CodingDependencyInput, ...] = Field(default=(), max_length=64)
+
+    @field_validator("path")
+    @classmethod
+    def validate_path(cls, value: str) -> str:
+        return _workspace_relative_path(value, field_name="path", allow_root=True)
+
+    @field_validator("executable")
+    @classmethod
+    def validate_executable(cls, value: str) -> str:
+        return CodingCommandAuthority.validate_executable(value)
+
+    @field_validator("extras", "groups")
+    @classmethod
+    def validate_names(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if tuple(sorted(set(value))) != value or any(
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", item) is None for item in value
+        ):
+            raise ValueError("extras and groups must be unique, sorted and portable names.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_manager_fields(self) -> CodingDependencyProject:
+        if self.manager == "npm" and (self.extras or self.groups or self.all_packages):
+            raise ValueError("extras, groups and all_packages apply to uv projects only.")
+        if self.manager == "uv" and (self.packages or self.npmrcs):
+            raise ValueError("packages and npmrcs apply to npm projects only.")
+        if self.manager == "npm" and self.file("package.json") not in {
+            item.path for item in self.packages
+        }:
+            raise ValueError("An npm project names its own package.json in packages.")
+        return self
+
+    def file(self, name: str) -> str:
+        return name if self.path == "." else f"{self.path}/{name}"
+
+    @property
+    def lock_path(self) -> str:
+        return self.file(_LOCK_NAMES[self.manager])
+
+    def contains(self, path: str) -> bool:
+        return self.path == "." or path.startswith(self.path + "/")
+
+    def is_input(self, path: str) -> bool:
+        """Whether a change to ``path`` asks for a new install of this project."""
+
+        if path == self.lock_path:
+            return True
+        parsed = PurePosixPath(path)
+        return parsed.name in _MANIFEST_NAMES[self.manager] and self.contains(path)
+
+    @property
+    def install_argv(self) -> tuple[str, ...]:
+        if self.manager == "npm":
+            return (
+                self.executable,
+                "--prefix",
+                self.path,
+                "ci",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            )
+        return (
+            self.executable,
+            "--directory",
+            self.path,
+            "sync",
+            "--locked",
+            "--no-progress",
+            # Not linked to uv's cache, where an edit would survive the next install.
+            *("--link-mode", "copy"),
+            *(("--all-packages",) if self.all_packages else ()),
+            *(argument for extra in self.extras for argument in ("--extra", extra)),
+            *(argument for group in self.groups for argument in ("--group", group)),
+        )
 
 
 class CodingCommandAuthority(BaseModel):
@@ -616,8 +775,12 @@ class CodingCommandAuthority(BaseModel):
 class CodingToolchainProfile(BaseModel):
     """Versioned reconstructable authority for one coding toolchain on any backend.
 
-    The profile always prohibits ``network``: a backend verifies it only in a
-    sandbox with no outbound network. Tools and factories accept this exact
+    An ``"image"`` profile (the default ``dependency_mode``) prohibits
+    ``network``: a backend verifies it only in a sandbox with no outbound
+    network. A ``"repository_locks"`` profile instead names the package
+    registries its sandbox may reach (``registry_hosts``, from
+    ``PACKAGE_REGISTRY_HOSTS`` only) and the projects whose locks are installed
+    there; its ``dependency_inputs`` are the locks as admitted. Tools and factories accept this exact
     class or exactly ``DockerCodingToolchainProfile``, never another subclass,
     and keep a Cayu-validated copy (see :func:`owned_coding_toolchain_profile`).
     """
@@ -649,6 +812,15 @@ class CodingToolchainProfile(BaseModel):
         pattern=r"^sha256:[0-9a-f]{64}$",
     )
     application_dependency_identity: str | None = Field(default=None, max_length=256)
+    # These three are left out of dumps at their defaults, so an image profile
+    # keeps the form and fingerprint it always had.
+    dependency_mode: CodingDependencyMode = Field(
+        default="image", exclude_if=lambda value: value == "image"
+    )
+    registry_hosts: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    dependency_projects: tuple[CodingDependencyProject, ...] = Field(
+        default=(), max_length=32, exclude_if=lambda value: not value
+    )
     #: The command a stale-dependency error tells the operator to run, for
     #: example ``uv run --no-sync python build_coding_image.py``. It is guidance,
     #: not authority: it is left out of the fingerprint.
@@ -755,13 +927,21 @@ class CodingToolchainProfile(BaseModel):
 
     @field_validator("prohibited_capabilities")
     @classmethod
-    def validate_prohibited_capabilities(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+    def validate_prohibited_capabilities(cls, value: tuple[str, ...], info) -> tuple[str, ...]:
         owned = tuple(
             require_durable_clean_nonblank(item, "prohibited_capability") for item in value
         )
         if tuple(sorted(set(owned))) != owned:
             raise ValueError("prohibited_capabilities must be unique and sorted.")
-        missing = sorted(REQUIRED_PROHIBITED_CAPABILITIES - set(owned))
+        required = REQUIRED_PROHIBITED_CAPABILITIES
+        if info.data.get("dependency_mode") == "repository_locks":
+            required = required - _REPOSITORY_LOCKS_CAPABILITIES
+            if _REPOSITORY_LOCKS_CAPABILITIES.intersection(owned):
+                raise ValueError(
+                    "A repository_locks profile installs packages from the registries, so it "
+                    "cannot claim to prohibit network or runtime_package_installation."
+                )
+        missing = sorted(required - set(owned))
         if missing:
             kind = "Coding toolchain" if cls is CodingToolchainProfile else "Docker coding"
             raise ValueError(
@@ -774,7 +954,42 @@ class CodingToolchainProfile(BaseModel):
         self._validate_shared_relationships()
         return self
 
+    def _validate_dependency_mode(self) -> None:
+        if self.dependency_mode == "image":
+            if self.registry_hosts or self.dependency_projects:
+                raise ValueError(
+                    "registry_hosts and dependency_projects need dependency_mode='repository_locks'."
+                )
+            return
+        if type(self) is not CodingToolchainProfile:
+            raise ValueError(
+                "The docker coding backend can't limit a container to the package registries, "
+                "so it doesn't run dependency_mode='repository_locks'; use the cayu-cloud backend."
+            )
+        if not self.registry_hosts or tuple(sorted(set(self.registry_hosts))) != (
+            self.registry_hosts
+        ):
+            raise ValueError("registry_hosts must be nonempty, unique and sorted.")
+        unknown = sorted(set(self.registry_hosts) - set(PACKAGE_REGISTRY_HOSTS))
+        if unknown:
+            raise ValueError(
+                "registry_hosts may name package registries only, not: " + ", ".join(unknown)
+            )
+        if self.trusted_build_context_sha256 is not None:
+            raise ValueError(
+                "A repository_locks profile runs on a generic image and binds no build context."
+            )
+        if any(not item.dependency_sensitive for item in self.named_check_authorities):
+            raise ValueError(
+                "A repository_locks profile's named checks must be dependency_sensitive, so "
+                "each records what was installed when it ran."
+            )
+        projects = [(item.path, item.manager) for item in self.dependency_projects]
+        if projects != sorted(set(projects)):
+            raise ValueError("dependency_projects must be unique and sorted by path and manager.")
+
     def _validate_shared_relationships(self) -> None:
+        self._validate_dependency_mode()
         if self.working_directory != self.workspace_path:
             raise ValueError("The first profile version requires workdir to equal workspace_path.")
         if any(
@@ -782,7 +997,9 @@ class CodingToolchainProfile(BaseModel):
             for path in self.read_only_support_paths
         ):
             raise ValueError("Read-only support paths must stay outside the writable workspace.")
-        executable_paths = {authority.executable for authority in self.command_authorities}
+        executable_paths = {authority.executable for authority in self.command_authorities} | {
+            project.executable for project in self.dependency_projects
+        }
         if any(
             authority.max_model_output_bytes * 2 > self.result_publication_max_bytes
             for authority in self.command_authorities
@@ -830,7 +1047,12 @@ class CodingToolchainProfile(BaseModel):
 
     @property
     def required_executables(self) -> tuple[str, ...]:
-        return tuple(sorted({item.executable for item in self.command_authorities}))
+        return tuple(
+            sorted(
+                {item.executable for item in self.command_authorities}
+                | {item.executable for item in self.dependency_projects}
+            )
+        )
 
     @property
     def named_check_authorities(self) -> tuple[CodingCommandAuthority, ...]:
@@ -873,6 +1095,9 @@ class CodingToolchainProfile(BaseModel):
         }
         if self.platform_architecture is not None:
             evidence["toolchain_platform"] = f"{self.platform_os}/{self.platform_architecture}"
+        if self.dependency_mode != "image":
+            evidence["toolchain_dependency_mode"] = self.dependency_mode
+            evidence["toolchain_registry_hosts"] = list(self.registry_hosts)
         return evidence
 
 
@@ -920,8 +1145,8 @@ class CodingToolchainEvidencePolicy:
 
     Policies are data, not callbacks. Executables are always probed live in the
     exact sandbox; ``minimum_evidence`` is the bar for the security capability
-    claims, and ``deny_by_default_network`` is always required because every
-    profile prohibits the network. ``declared`` is never accepted.
+    claims, and ``deny_by_default_network`` is always required because no
+    profile allows more than the package registries it names. ``declared`` is never accepted.
     """
 
     candidate: str
@@ -1481,10 +1706,14 @@ def _fingerprint(value: object, field_name: str) -> str:
 __all__ = [
     "CODING_COMMAND_AUTHORITY_SCHEMA",
     "CODING_TOOLCHAIN_PROFILE_SCHEMA",
+    "PACKAGE_REGISTRY_HOSTS",
     "REQUIRED_PROHIBITED_CAPABILITIES",
     "CodingAdmissionProbe",
     "CodingCommandAuthority",
     "CodingDependencyInput",
+    "CodingDependencyPackage",
+    "CodingDependencyProject",
+    "CodingDependencyScript",
     "CodingFixedEnvironmentVariable",
     "CodingToolchainError",
     "CodingToolchainEvidencePolicy",

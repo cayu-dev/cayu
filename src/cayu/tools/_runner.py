@@ -12,7 +12,7 @@ from math import isfinite
 from pathlib import Path
 from threading import Lock
 from time import monotonic
-from typing import Any, Literal, NoReturn, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeVar, cast
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -93,6 +93,9 @@ from cayu.tools._resources import (
 )
 from cayu.vaults import REDACTED_SECRET, SecretRedactor
 from cayu.workspaces import LocalWorkspace, RunnerBoundWorkspace
+
+if TYPE_CHECKING:
+    from cayu.environments._dependency_install import CodingDependencyInstaller
 
 _KNOWN_UNAVAILABLE_REASONS = frozenset(
     {
@@ -326,6 +329,16 @@ class InvocationRunnerHandle:
         return ExecutionAdmissionCandidate.model_validate(
             candidate.model_dump(mode="python", by_alias=True, warnings=False)
         )
+
+    @property
+    def dependency_installer(self) -> CodingDependencyInstaller | None:
+        """What installs a cloned repository's dependencies here, if the sandbox does.
+
+        It holds no runner: an install dispatches through this handle, so it is
+        recorded and redacted like the command it precedes.
+        """
+
+        return getattr(self.__runner, "dependency_installer", None)
 
     def workload_authority(self, name: str) -> RunnerWorkloadAuthority | None:
         """Return detached immutable workload authority without runner ownership."""

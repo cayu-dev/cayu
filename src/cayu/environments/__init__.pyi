@@ -99,9 +99,11 @@ from cayu.environments.coding_toolchains import (
 from cayu.environments.coding_toolchains import (
     CODING_TOOLCHAIN_PROFILE_SCHEMA as CODING_TOOLCHAIN_PROFILE_SCHEMA,
 )
+from cayu.environments.coding_toolchains import PACKAGE_REGISTRY_HOSTS as PACKAGE_REGISTRY_HOSTS
 from cayu.environments.coding_toolchains import CodingAdmissionProbe as CodingAdmissionProbe
 from cayu.environments.coding_toolchains import CodingCommandAuthority as CodingCommandAuthority
 from cayu.environments.coding_toolchains import CodingDependencyInput as CodingDependencyInput
+from cayu.environments.coding_toolchains import CodingDependencyProject as CodingDependencyProject
 from cayu.environments.coding_toolchains import (
     CodingFixedEnvironmentVariable as CodingFixedEnvironmentVariable,
 )
@@ -291,6 +293,10 @@ from cayu.environments.rebuild import EnvironmentRebuilder as EnvironmentRebuild
 from cayu.environments.rebuild import EnvironmentRebuildMismatch as EnvironmentRebuildMismatch
 from cayu.environments.rebuild import EnvironmentRebuildRecord as EnvironmentRebuildRecord
 from cayu.environments.rebuild import EnvironmentRebuildRequest as EnvironmentRebuildRequest
+from cayu.environments.repository_toolchains import CodingRepository as CodingRepository
+from cayu.environments.repository_toolchains import (
+    inspect_coding_repository as inspect_coding_repository,
+)
 from cayu.environments.shared_allocations import AllocationSharingScope as AllocationSharingScope
 from cayu.environments.shared_allocations import SharedAllocation as SharedAllocation
 from cayu.environments.shared_allocations import SharedAllocationPage as SharedAllocationPage
