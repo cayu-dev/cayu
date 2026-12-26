@@ -47,6 +47,7 @@ from cayu.sessions._external_content import (
     closure_row,
     require_content_read,
 )
+from cayu.sessions._unreturned_claims import LateGiveBacks, give_back_unreturned_claims
 from cayu.sessions.event_delivery import (
     PersistedEventSideEffectHealth,
     PersistedEventSideEffectPage,
@@ -773,6 +774,7 @@ class PostgresSessionStore(
 
         self._cost_accounting_authority = CostAccountingAuthority()
         self._session_usage_cache = SessionUsageCache()
+        self._late_give_backs = LateGiveBacks()
         self._clock = utc_clock(clock)
         if public_authority_alias_codec is not None and not isinstance(
             public_authority_alias_codec,
@@ -5724,12 +5726,29 @@ class PostgresSessionStore(
             unique_violation=UniqueViolation,
         )
 
+    async def _give_back_unreturned_claim(self, claim: PersistedEventSideEffectClaim) -> None:
+        give_back = partial(
+            event_delivery_ops.give_back_unreturned_claim, self._ready_connection, claim
+        )
+        if not await give_back(wait=False):
+            # The claim's own transaction still holds the row, and only the server knows
+            # for how long. The caller has given up, so it must not wait for that.
+            self._late_give_backs.start(partial(give_back, wait=True))
+
+    async def close(self) -> None:
+        await self._late_give_backs.close()
+        await super().close()
+
     async def claim_first_persisted_event_side_effect(
         self, expected: PersistedEventSideEffectDelivery
     ) -> PersistedEventSideEffectClaim | None:
-        return await event_delivery_ops.claim_first_persisted_event_side_effect(
-            self._ready_connection, expected, lock_closure_lineage=self._lock_closure_lineage
-        )
+        async with give_back_unreturned_claims(self._give_back_unreturned_claim) as leased:
+            return await event_delivery_ops.claim_first_persisted_event_side_effect(
+                self._ready_connection,
+                expected,
+                lock_closure_lineage=self._lock_closure_lineage,
+                leased=leased,
+            )
 
     async def claim_persisted_event_side_effect(
         self,
@@ -5738,13 +5757,15 @@ class PostgresSessionStore(
         event_id: str | None = None,
         lease_seconds: float = 300.0,
     ) -> PersistedEventSideEffectClaim | None:
-        return await event_delivery_ops.claim_persisted_event_side_effect(
-            self._ready_connection,
-            session_id=session_id,
-            event_id=event_id,
-            lease_seconds=lease_seconds,
-            lock_closure_lineage=self._lock_closure_lineage,
-        )
+        async with give_back_unreturned_claims(self._give_back_unreturned_claim) as leased:
+            return await event_delivery_ops.claim_persisted_event_side_effect(
+                self._ready_connection,
+                session_id=session_id,
+                event_id=event_id,
+                lease_seconds=lease_seconds,
+                lock_closure_lineage=self._lock_closure_lineage,
+                leased=leased,
+            )
 
     async def get_persisted_event_side_effect_delivery(
         self, *, session_id: str, event_id: str

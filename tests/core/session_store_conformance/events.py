@@ -384,11 +384,10 @@ def test_session_store_conformance_persisted_event_side_effect_claim_fencing(
             event = Event(type=EventType.SESSION_STARTED, session_id=session.id)
             await store.append_event(session.id, event)
 
-            # Keep the initial lease comfortably live across a loaded PostgreSQL
-            # round trip; the old 50ms window made this immediate fencing check
-            # depend on CI scheduler latency rather than store behavior.
-            stale = await store.claim_persisted_event_side_effect(lease_seconds=0.5)
-            assert stale is not None
+            # A live lease hides its delivery. Its length is the default, so a slow
+            # database can't let it run out before the read.
+            live = await store.claim_persisted_event_side_effect()
+            assert live is not None
             pending = Event(type="custom.pending", session_id=session.id)
             await store.append_event(session.id, pending)
             claimable = await store.list_persisted_event_side_effect_deliveries(
@@ -396,6 +395,10 @@ def test_session_store_conformance_persisted_event_side_effect_claim_fencing(
                 limit=1,
             )
             assert [delivery.event_id for delivery in claimable] == [pending.id]
+            await store.defer_persisted_event_side_effect(live)
+            stale = await store.claim_persisted_event_side_effect(lease_seconds=0.5)
+            assert stale is not None
+            assert stale.event.id == event.id
             await asyncio.sleep(0.6)
             replacement = await store.claim_persisted_event_side_effect()
             assert replacement is not None

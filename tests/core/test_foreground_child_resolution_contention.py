@@ -484,16 +484,27 @@ def test_competing_child_wakeups_and_parent_recovery_preserve_exact_attachment(
                         hold_delivery,
                     )
 
+            async def recover_until_claimed(contender):
+                # One sweep waits a limited time for a claim, so on a slow database both
+                # can leave the wake pending. A server then sweeps again, and so does this.
+                recovered = []
+                while True:
+                    recovered += await contender.recover_persisted_event_side_effects()
+                    wake = await store.get_persisted_event_side_effect_delivery(
+                        session_id=child_id, event_id=terminal.id
+                    )
+                    if wake.status is not PersistedEventSideEffectStatus.PENDING:
+                        return recovered
+
             if race == "delivery":
                 tasks = [
-                    asyncio.create_task(contender.recover_persisted_event_side_effects())
+                    asyncio.create_task(recover_until_claimed(contender))
                     for contender in (first, second)
                 ]
                 await asyncio.wait_for(parent_claimed.wait(), timeout=30)
-                assert sorted(attempts) == [0, 1]
+                assert set(attempts) == {0, 1}
                 assert len(owners) == 1
                 await asyncio.wait_for(asyncio.shield(tasks[1 - owners[0]]), timeout=20)
-                assert len(claims) == 2
                 assert sum(claim is not None for claim in claims) == 1
             else:
                 reserve = first._runtime_session_store.reserve_stalled_run_recovery

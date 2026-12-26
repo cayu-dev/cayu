@@ -1250,6 +1250,7 @@ def test_session_store_conformance_reconstructs_active_user_input_supersession(
         release_handler = asyncio.Event()
         session_id = f"user-input-active-supersession-{session_store_case[0]}"
         try:
+            real_lease = recovery_ownership_module._INCOMPLETE_RECOVERY_CLAIM_LEASE
             monkeypatch.setattr(
                 recovery_ownership_module,
                 "_INCOMPLETE_RECOVERY_CLAIM_LEASE",
@@ -1354,6 +1355,21 @@ def test_session_store_conformance_reconstructs_active_user_input_supersession(
                 renewed_claim = renewed_checkpoint["incomplete_session_recovery_claim"]
                 assert renewed_claim["claim_id"] == durable_claim["claim_id"]
                 assert renewed_claim["claim_expires_at"] > durable_claim["claim_expires_at"]
+
+                # The one-second lease has done its part. The rest publishes under the real
+                # lease, so a store write slower than a second doesn't end the ownership.
+                monkeypatch.setattr(
+                    recovery_ownership_module, "_INCOMPLETE_RECOVERY_CLAIM_LEASE", real_lease
+                )
+                short_until = datetime.fromisoformat(renewed_claim["claim_expires_at"])
+                async with asyncio.timeout(10):
+                    while (
+                        datetime.fromisoformat(renewed_claim["claim_expires_at"]) - short_until
+                        < real_lease / 2
+                    ):
+                        await asyncio.sleep(0.02)
+                        renewed_checkpoint = await store.load_checkpoint(session_id)
+                        renewed_claim = renewed_checkpoint["incomplete_session_recovery_claim"]
 
                 peer_store = await _open_peer_store(session_store_case, store)
                 peer_app = CayuApp(session_store=peer_store, enable_logging=False)

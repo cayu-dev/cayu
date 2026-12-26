@@ -862,8 +862,8 @@ def test_postgres_verifier_profile_restart_requires_exact_registration_for_repla
                 claim_id="postgres-profile-replacement-claim",
                 decision_id="postgres-profile-replacement-decision",
                 worker_id="postgres-profile-replacement-verifier",
-                lease_seconds=1,
-                execution_timeout_seconds=0.5,
+                lease_seconds=300,
+                execution_timeout_seconds=60,
             )
             with pytest.raises(CompletionVerifierExecutionError):
                 await first_app.verify_completion_proposal(original)
@@ -896,23 +896,14 @@ def test_postgres_verifier_profile_restart_requires_exact_registration_for_repla
                 == original_claim
             )
 
-            # Verification ownership uses database time. Wait for this
-            # one-second lease there before requesting its replacement.
-            import psycopg
+            # Verification ownership uses database time. Move it past the first lease, which
+            # is too long for a slow database to lose while its owner still needs it.
+            database_now = reopened._database_now
 
-            async with (
-                await psycopg.AsyncConnection.connect(postgres_dsn) as conn,
-                conn.cursor() as cur,
-            ):
-                for _ in range(100):
-                    await cur.execute("SELECT clock_timestamp()")
-                    row = await cur.fetchone()
-                    assert row is not None
-                    if row[0] >= original_claim.lease_expires_at:
-                        break
-                    await asyncio.sleep(0.02)
-                else:
-                    raise AssertionError("Verification lease did not expire at database time.")
+            async def after_first_lease(cur):
+                return await database_now(cur) + timedelta(seconds=301)
+
+            reopened._database_now = after_first_lease
             exact = VersionedVerifier(behavior_version="v1")
             exact_app = CayuApp(task_store=reopened, enable_logging=False)
             exact_app.register_completion_verifier(contract.verifier, exact)

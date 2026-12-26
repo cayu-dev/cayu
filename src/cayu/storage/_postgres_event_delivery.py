@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import datetime
 from typing import Any, LiteralString, cast
 from uuid import uuid4
@@ -102,7 +102,15 @@ async def claim_first_persisted_event_side_effect(
     expected: PersistedEventSideEffectDelivery,
     *,
     lock_closure_lineage: Callable[[Any], Awaitable[None]],
+    leased: list[PersistedEventSideEffectClaim] | None = None,
 ) -> PersistedEventSideEffectClaim | None:
+    """Claim the first attempt of a delivery that is still as ``expected``.
+
+    With ``leased``, the claim is added to it before the commit, so the caller can give
+    it back when the commit succeeds and the claim never reaches it. Without it, that is
+    left to the caller, who owns the connection.
+    """
+
     expected = _copy_pending_first_event_delivery(expected)
     return await _claim_persisted_event_side_effect(
         connect,
@@ -110,6 +118,7 @@ async def claim_first_persisted_event_side_effect(
         event_id=expected.event_id,
         expected=expected,
         lock_closure_lineage=lock_closure_lineage,
+        leased=leased,
     )
 
 
@@ -120,13 +129,22 @@ async def claim_persisted_event_side_effect(
     event_id: str | None = None,
     lease_seconds: float = 300.0,
     lock_closure_lineage: Callable[[Any], Awaitable[None]],
+    leased: list[PersistedEventSideEffectClaim] | None = None,
 ) -> PersistedEventSideEffectClaim | None:
+    """Claim the named delivery, or the oldest one that can be claimed.
+
+    With ``leased``, the claim is added to it before the commit, so the caller can give
+    it back when the commit succeeds and the claim never reaches it. Without it, that is
+    left to the caller, who owns the connection.
+    """
+
     return await _claim_persisted_event_side_effect(
         connect,
         session_id=session_id,
         event_id=event_id,
         lease_seconds=lease_seconds,
         lock_closure_lineage=lock_closure_lineage,
+        leased=leased,
     )
 
 
@@ -138,6 +156,7 @@ async def _claim_persisted_event_side_effect(
     lease_seconds: float = 300.0,
     expected: PersistedEventSideEffectDelivery | None = None,
     lock_closure_lineage: Callable[[Any], Awaitable[None]],
+    leased: list[PersistedEventSideEffectClaim] | None = None,
 ) -> PersistedEventSideEffectClaim | None:
     if session_id is not None:
         session_id = require_clean_nonblank(session_id, "session_id")
@@ -168,6 +187,8 @@ async def _claim_persisted_event_side_effect(
                 claim = await _lease_claimable_delivery(
                     cur, session_id=session_id, event_id=event_id, lease_seconds=lease_seconds
                 )
+            if claim is not None and leased is not None:
+                leased.append(claim)
             await conn.commit()
         except Exception:
             await conn.rollback()
@@ -386,6 +407,44 @@ async def defer_persisted_event_side_effect(
         retry_delay_seconds=None,
         deferred=True,
     )
+
+
+async def give_back_unreturned_claim(
+    connect: PostgresConnection, claim: PersistedEventSideEffectClaim, *, wait: bool
+) -> bool:
+    """Defer a claim whose own transaction may still be committing on the server.
+
+    A connection can drop after the server got its COMMIT. Until that ends, other
+    connections see the delivery as it was before the claim, so a plain defer finds
+    nothing to give back and the lease appears afterwards. The claiming transaction
+    holds the delivery's row lock, so take that lock first; the next statement then
+    sees how the claim ended. This needs read committed, whatever the server's default.
+
+    Without ``wait``, return ``False`` at once if the row is locked. With it, wait for as
+    long as the lease runs: after that, recovery takes the delivery anyway.
+    """
+
+    from psycopg.errors import LockNotAvailable
+
+    async with connect() as conn:
+        await conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        if wait:
+            await conn.execute(
+                "SELECT set_config('lock_timeout', GREATEST(1, CEIL(1000 * "
+                "EXTRACT(EPOCH FROM %s::timestamptz - clock_timestamp())))::bigint::text, true)",
+                (claim.lease_expires_at,),
+            )
+        try:
+            await conn.execute(
+                "SELECT 1 FROM cayu_persisted_event_side_effects "
+                "WHERE session_id = %s AND event_id = %s FOR UPDATE" + ("" if wait else " NOWAIT"),
+                (claim.session_id, claim.event_id),
+            )
+        except LockNotAvailable:
+            await conn.rollback()
+            return False
+        await defer_persisted_event_side_effect(lambda: nullcontext(conn), claim)
+    return True
 
 
 async def renew_persisted_event_side_effect(

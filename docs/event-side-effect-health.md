@@ -39,6 +39,10 @@ counts candidates this sweep could not finish (including `claim_timeouts`), and
 are batch observations, not the session's total backlog. No message is emitted
 for an empty sweep.
 
+On SQLite and PostgreSQL a claim can still commit after its caller stopped waiting,
+for example when the disk is slow. The store then returns the delivery to `pending` and
+counts no attempt.
+
 A claim timeout leaves the durable record available for a later recovery sweep;
 it does not mean the original model or tool operation must run again. A timeout
 for the same event again on this process, a recovery exception,

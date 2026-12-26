@@ -122,7 +122,15 @@ async def claim_first_persisted_event_side_effect(
     expected: PersistedEventSideEffectDelivery,
     *,
     ownership_clock: Callable[[], datetime],
+    leased: list[PersistedEventSideEffectClaim] | None = None,
 ) -> PersistedEventSideEffectClaim | None:
+    """Claim the first attempt of a delivery that is still as ``expected``.
+
+    With ``leased``, the claim is added to it before the commit, so the caller can give
+    it back when the commit succeeds and the claim never reaches it. Without it, that is
+    left to the caller, who owns the connection.
+    """
+
     expected = _copy_pending_first_event_delivery(expected)
     return await _claim_persisted_event_side_effect(
         run_write,
@@ -130,6 +138,7 @@ async def claim_first_persisted_event_side_effect(
         event_id=expected.event_id,
         expected=expected,
         ownership_clock=ownership_clock,
+        leased=leased,
     )
 
 
@@ -140,13 +149,22 @@ async def claim_persisted_event_side_effect(
     event_id: str | None = None,
     lease_seconds: float = 300.0,
     ownership_clock: Callable[[], datetime],
+    leased: list[PersistedEventSideEffectClaim] | None = None,
 ) -> PersistedEventSideEffectClaim | None:
+    """Claim the named delivery, or the oldest one that can be claimed.
+
+    With ``leased``, the claim is added to it before the commit, so the caller can give
+    it back when the commit succeeds and the claim never reaches it. Without it, that is
+    left to the caller, who owns the connection.
+    """
+
     return await _claim_persisted_event_side_effect(
         run_write,
         session_id=session_id,
         event_id=event_id,
         lease_seconds=lease_seconds,
         ownership_clock=ownership_clock,
+        leased=leased,
     )
 
 
@@ -158,6 +176,7 @@ async def _claim_persisted_event_side_effect(
     lease_seconds: float = 300.0,
     expected: PersistedEventSideEffectDelivery | None = None,
     ownership_clock: Callable[[], datetime],
+    leased: list[PersistedEventSideEffectClaim] | None = None,
 ) -> PersistedEventSideEffectClaim | None:
     if session_id is not None:
         session_id = require_clean_nonblank(session_id, "session_id")
@@ -181,6 +200,8 @@ async def _claim_persisted_event_side_effect(
                 connection.rollback()
                 return None
             claim = _lease_delivery_row(connection, delivery_row, now, lease_seconds)
+            if leased is not None:
+                leased.append(claim)
             connection.commit()
             return claim
         except Exception:

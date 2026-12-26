@@ -19,6 +19,7 @@ from cayu.observability.watchers import (
     EventWatcherStore,
     InMemoryEventWatcherStore,
 )
+from cayu.runtime import _event_watcher_delivery as delivery_module
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import EventRecord, SessionIdentity
@@ -74,6 +75,21 @@ async def close_store(store):
         await store.close()
 
 
+def controlled_clock(store, monkeypatch):
+    """The store's clock, as a one-item list the test sets."""
+    now = [datetime(2026, 1, 1, tzinfo=UTC)]
+    clock_store = store.delegate if isinstance(store, CustomStore) else store
+    if isinstance(clock_store, (InMemoryEventWatcherStore, SQLiteEventWatcherStore)):
+        monkeypatch.setattr(clock_store, "_clock", lambda: now[0])
+    else:
+
+        async def database_now(_cursor):
+            return now[0]
+
+        monkeypatch.setattr(clock_store, "_watcher_database_now", database_now)
+    return now
+
+
 def record(number=1):
     return EventRecord(
         sequence=number,
@@ -126,16 +142,7 @@ def test_renewal_fences_expired_or_replaced_claims_and_replays_exact_settlement(
 ):
     async def run():
         store = watcher_store_factory()
-        now = [datetime(2026, 1, 1, tzinfo=UTC)]
-        clock_store = store.delegate if isinstance(store, CustomStore) else store
-        if isinstance(clock_store, (InMemoryEventWatcherStore, SQLiteEventWatcherStore)):
-            monkeypatch.setattr(clock_store, "_clock", lambda: now[0])
-        else:
-
-            async def database_now(_cursor):
-                return now[0]
-
-            monkeypatch.setattr(clock_store, "_watcher_database_now", database_now)
+        now = controlled_clock(store, monkeypatch)
         name = f"fence-{uuid4()}"
         try:
             first = await store.claim_event(
@@ -222,9 +229,21 @@ async def event_app(store):
     return CayuApp(session_store=sessions, event_watcher_store=store, enable_logging=False)
 
 
-def test_long_handler_renews_while_another_app_attempts_takeover(watcher_store_factory):
+def test_long_handler_renews_while_another_app_attempts_takeover(
+    watcher_store_factory, monkeypatch
+):
     async def run():
         store = watcher_store_factory()
+        now = controlled_clock(store, monkeypatch)
+        renew_claim = store.renew_claim
+        renewed_until = []
+
+        async def recorded_renewal(claim, *, lease_seconds):
+            renewed = await renew_claim(claim, lease_seconds=lease_seconds)
+            renewed_until.append(renewed.lease_expires_at)
+            return renewed
+
+        monkeypatch.setattr(store, "renew_claim", recorded_renewal)
         app = await event_app(store)
         competitor = CayuApp(
             session_store=app.session_store, event_watcher_store=store, enable_logging=False
@@ -238,16 +257,27 @@ def test_long_handler_renews_while_another_app_attempts_takeover(watcher_store_f
             started.set()
             await release.wait()
 
-        # Each renewal must answer within a third of the lease, which leaves a store
-        # write on a loaded runner headroom. The handler outlives the lease, so only
-        # renewal keeps the competitor out.
+        # Only the store's clock moves past the lease. A renewal has 30 real seconds to
+        # answer, so a slow store can't lose it, and the heartbeat doesn't wait for a third
+        # of the lease.
+        heartbeat = delivery_module.run_durable_lease_heartbeat
+
+        async def frequent_heartbeat(renew, **kwargs):
+            return await heartbeat(renew, **{**kwargs, "maximum_interval_s": 0.02})
+
+        monkeypatch.setattr(delivery_module, "run_durable_lease_heartbeat", frequent_heartbeat)
         watcher = EventWatcher(
-            name=f"long-{uuid4()}", query=EventQuery(), handler=handler, lease_seconds=3
+            name=f"long-{uuid4()}", query=EventQuery(), handler=handler, lease_seconds=300
         )
         task = asyncio.create_task(app.run_event_watchers([watcher]))
         try:
             await asyncio.wait_for(started.wait(), timeout=10)
-            await asyncio.sleep(3.5)
+            first_expiry = now[0] + timedelta(seconds=300)
+            now[0] += timedelta(seconds=200)
+            async with asyncio.timeout(30):
+                while renewed_until[-1] <= first_expiry:
+                    await asyncio.sleep(0.01)
+            now[0] = first_expiry + timedelta(seconds=1)
             result = await competitor.run_event_watchers([watcher])
             assert result[0].blocked_by_active_lease
             assert calls == 1

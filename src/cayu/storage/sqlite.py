@@ -46,6 +46,7 @@ from cayu.sessions._external_content import (
     closure_row,
     require_content_read,
 )
+from cayu.sessions._unreturned_claims import give_back_unreturned_claims
 from cayu.sessions.event_delivery import (
     PersistedEventSideEffectHealth,
     PersistedEventSideEffectPage,
@@ -5934,9 +5935,13 @@ class SQLiteSessionStore(
     async def claim_first_persisted_event_side_effect(
         self, expected: PersistedEventSideEffectDelivery
     ) -> PersistedEventSideEffectClaim | None:
-        return await event_delivery_ops.claim_first_persisted_event_side_effect(
-            self._run_write, expected, ownership_clock=self._ownership_clock
-        )
+        async with give_back_unreturned_claims(self.defer_persisted_event_side_effect) as leased:
+            return await event_delivery_ops.claim_first_persisted_event_side_effect(
+                self._run_write,
+                expected,
+                ownership_clock=self._ownership_clock,
+                leased=leased,
+            )
 
     async def claim_persisted_event_side_effect(
         self,
@@ -5945,13 +5950,15 @@ class SQLiteSessionStore(
         event_id: str | None = None,
         lease_seconds: float = 300.0,
     ) -> PersistedEventSideEffectClaim | None:
-        return await event_delivery_ops.claim_persisted_event_side_effect(
-            self._run_write,
-            session_id=session_id,
-            event_id=event_id,
-            lease_seconds=lease_seconds,
-            ownership_clock=self._ownership_clock,
-        )
+        async with give_back_unreturned_claims(self.defer_persisted_event_side_effect) as leased:
+            return await event_delivery_ops.claim_persisted_event_side_effect(
+                self._run_write,
+                session_id=session_id,
+                event_id=event_id,
+                lease_seconds=lease_seconds,
+                ownership_clock=self._ownership_clock,
+                leased=leased,
+            )
 
     async def get_persisted_event_side_effect_delivery(
         self, *, session_id: str, event_id: str
