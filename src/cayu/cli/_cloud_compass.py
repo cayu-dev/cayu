@@ -65,12 +65,6 @@ _ENROLL_FIELDS = (
     ("release", "release_id"),
     ("api_path", "api_path"),
 )
-# `enroll` options that let Compass run the model, which Cloud no longer takes.
-_RETIRED_ENROLL_OPTIONS = ("--allow-model-runs", "--fork-budget-usd")
-_RETIRED_MODEL_RUNS = (
-    "An enrollment can't allow model runs: it lets Compass read and prepare only, and a person "
-    "starts a fork that runs the model. Enroll without {options}."
-)
 # What `agents` and `show` say when Cloud answers from its own records because the
 # Organization's Compass is paused (`compass_error` `paused`).
 _COMPASS_PAUSED = (
@@ -167,13 +161,6 @@ def add_compass_parser(
             "doesn't start. Name every agent to keep: one left out is no longer watched."
         ),
     )
-    # Retired: an enrollment lets Compass read and prepare only, so Cloud refuses both. They stay
-    # hidden so a script that still passes one is told why, before anything is sent.
-    enroll.add_argument(
-        "--allow-model-runs", action="store_const", const=True, help=argparse.SUPPRESS
-    )
-    enroll.add_argument("--fork-budget-usd", help=argparse.SUPPRESS)
-    enroll.set_defaults(_cloud_preflight=refuse_retired_enroll_options)
     enroll.add_argument(
         "--max-forks",
         type=int,
@@ -349,18 +336,6 @@ def add_compass_parser(
     )
 
 
-def refuse_retired_enroll_options(arguments: argparse.Namespace) -> None:
-    """Refuse `--allow-model-runs` and `--fork-budget-usd` before anything is sent."""
-
-    given = [
-        option
-        for option in _RETIRED_ENROLL_OPTIONS
-        if getattr(arguments, option.removeprefix("--").replace("-", "_")) is not None
-    ]
-    if given:
-        raise ValueError(_RETIRED_MODEL_RUNS.format(options=" and ".join(given)))
-
-
 def _agent_path(application: str) -> str:
     return f"/v1/compass/agents/{quote(application, safe='')}"
 
@@ -471,7 +446,7 @@ def _run(
             for option, field in _ENROLL_FIELDS
             if getattr(arguments, option) is not None
         }
-        return _enroll(client, arguments, path, payload)
+        return _write(client, "enroll", arguments, "PUT", path, payload)
     if action in {"verify", "pass"}:
         if arguments.wait:
             validate_wait(arguments.poll_seconds, arguments.wait_seconds)
@@ -791,37 +766,6 @@ def _write(
     except CloudApiError as exc:
         raise CompassWriteError(exc, idempotency_key=key) from None
     return {**_answer(operation, result), "idempotency_key": key}
-
-
-def _enroll(
-    client: CloudApiClient, arguments: argparse.Namespace, path: str, payload: dict[str, object]
-) -> dict[str, Any]:
-    """Enroll with `agents`, falling back to `agent` on a Cloud that predates several agents.
-
-    Such a Cloud refuses the `agents` field while validating the request, before it records
-    anything under the key, so the same key is safe to send again with `agent`.
-    """
-
-    try:
-        return _write(client, "enroll", arguments, "PUT", path, payload)
-    except CompassWriteError as exc:
-        if ("body.agents", "extra_forbidden") not in exc.rejected_fields:
-            raise
-        agents = payload["agents"]
-        assert isinstance(agents, list)
-        if len(agents) != 1:
-            raise CompassWriteError(
-                CloudApiError(
-                    "api_request_rejected",
-                    "This Cayu Cloud lets Compass watch one agent per Agent; pass --agent once.",
-                    status_code=exc.status_code,
-                ),
-                idempotency_key=exc.idempotency_key,
-            ) from None
-        single = {key: value for key, value in payload.items() if key != "agents"}
-        single["agent"] = agents[0]
-        arguments.idempotency_key = exc.idempotency_key
-        return _write(client, "enroll", arguments, "PUT", path, single)
 
 
 def _job_ids(queued: dict[str, Any]) -> list[str]:

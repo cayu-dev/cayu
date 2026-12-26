@@ -133,35 +133,6 @@ def test_enroll_sends_only_the_given_options_with_the_login_and_prints_the_key(
     ]
 
 
-@pytest.mark.parametrize(
-    ("options", "named"),
-    [
-        (["--allow-model-runs"], "--allow-model-runs"),
-        (["--fork-budget-usd", "2.50"], "--fork-budget-usd"),
-        (
-            ["--allow-model-runs", "--fork-budget-usd", "2.50"],
-            "--allow-model-runs and --fork-budget-usd",
-        ),
-    ],
-)
-def test_enroll_refuses_the_retired_model_run_options_before_sending_anything(
-    cloud, capsys: pytest.CaptureFixture[str], options: list[str], named: str
-) -> None:
-    fake = cloud({})
-
-    code, output = _run(["enroll", "acme-agent", "--agent", "finder", *options], capsys)
-
-    assert code == 2
-    assert output["error"] == {
-        "category": "invalid_input",
-        "message": (
-            "An enrollment can't allow model runs: it lets Compass read and prepare only, and "
-            f"a person starts a fork that runs the model. Enroll without {named}."
-        ),
-    }
-    assert fake.requests == []
-
-
 def test_enroll_help_states_no_default_of_clouds(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as raised:
         main(["cloud", "compass", "enroll", "--help"])
@@ -179,7 +150,7 @@ def test_enroll_help_states_no_default_of_clouds(capsys: pytest.CaptureFixture[s
     assert "Set this to at least one mission's budget" in help_text
 
 
-def test_enroll_help_leaves_out_the_retired_options_and_says_who_runs_the_model(
+def test_enroll_help_says_who_runs_the_model(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     with pytest.raises(SystemExit) as raised:
@@ -187,32 +158,18 @@ def test_enroll_help_leaves_out_the_retired_options_and_says_who_runs_the_model(
 
     assert raised.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
-    assert "--allow-model-runs" not in help_text
-    assert "--fork-budget-usd" not in help_text
     assert "never run the model: a person starts a fork that does." in help_text
 
 
-@pytest.mark.parametrize(
-    ("code", "message"),
-    [
-        (
-            "model_runs_need_a_person",
-            "Enrolling an Agent lets Compass read its sessions and prepare findings and "
-            "missions, and nothing that spends: a fork that runs the model is started by a "
-            "person.",
-        ),
-        (
-            "over_organization_ceiling",
-            "The enrollment's mission budget (mission_budget_usd), 80 USD, is above this "
-            "Organization's ceiling for an enrollment's mission budget, 50 USD. An admin of "
-            "the Organization sets that ceiling and can raise it; ask within it.",
-        ),
-    ],
-)
 def test_enroll_reports_clouds_refusal_of_spending_in_its_own_words(
-    cloud, capsys: pytest.CaptureFixture[str], code: str, message: str
+    cloud, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    detail = {"code": code, "message": message}
+    message = (
+        "The enrollment's mission budget (mission_budget_usd), 80 USD, is above this "
+        "Organization's ceiling for an enrollment's mission budget, 50 USD. An admin of "
+        "the Organization sets that ceiling and can raise it; ask within it."
+    )
+    detail = {"code": "over_organization_ceiling", "message": message}
     cloud({("PUT", _AGENT): [httpx.Response(422, json={"detail": detail})]})
 
     exit_code, output = _run(
@@ -220,7 +177,7 @@ def test_enroll_reports_clouds_refusal_of_spending_in_its_own_words(
     )
 
     assert exit_code == 2
-    assert output["error"]["code"] == code
+    assert output["error"]["code"] == "over_organization_ceiling"
     assert output["error"]["message"] == f"Cayu Cloud API returned HTTP 422: {message}"
 
 
@@ -556,57 +513,6 @@ def test_a_paused_refusal_of_a_read_in_the_saved_organization_is_clouds_alone(
     assert exit_code == 2
     assert output["error"]["code"] == "compass_paused"
     assert output["error"]["message"] == f"Cayu Cloud API returned HTTP 409: {_PAUSED_MESSAGE}"
-
-
-# What a Cloud that predates several agents answers for `agents`: FastAPI's validation.
-_SINGLE_AGENT_CLOUD_REFUSAL = httpx.Response(
-    422,
-    json={
-        "detail": [
-            {"type": "missing", "loc": ["body", "agent"], "msg": "Field required"},
-            {"type": "extra_forbidden", "loc": ["body", "agents"], "msg": "Extra inputs"},
-        ]
-    },
-)
-
-
-def test_enroll_falls_back_to_one_agent_on_a_cloud_without_several_agents(
-    cloud, capsys: pytest.CaptureFixture[str]
-) -> None:
-    enrollment = {"application_id": "acme-agent", "enrollment": {"agent": "finder"}}
-    fake = cloud(
-        {("PUT", _AGENT): [_SINGLE_AGENT_CLOUD_REFUSAL, httpx.Response(200, json=enrollment)]}
-    )
-
-    code, output = _run(["enroll", "acme-agent", "--agent", "finder", "--min-runs", "3"], capsys)
-
-    assert code == 0
-    assert output["result"] == enrollment
-    assert fake.bodies() == [
-        {"agents": ["finder"], "min_runs": 3},
-        {"agent": "finder", "min_runs": 3},
-    ]
-    keys = {request.headers["Idempotency-Key"] for request in fake.requests}
-    assert keys == {output["idempotency_key"]}
-
-
-def test_enroll_of_several_agents_on_a_cloud_without_them_says_so(
-    cloud, capsys: pytest.CaptureFixture[str]
-) -> None:
-    fake = cloud({("PUT", _AGENT): [_SINGLE_AGENT_CLOUD_REFUSAL]})
-
-    code, output = _run(
-        ["enroll", "acme-agent", "--agent", "a1", "--agent", "a2", "--idempotency-key", "e-2"],
-        capsys,
-    )
-
-    assert code == 2
-    assert output["error"] == {
-        "category": "api_request_rejected",
-        "idempotency_key": "e-2",
-        "message": "This Cayu Cloud lets Compass watch one agent per Agent; pass --agent once.",
-    }
-    assert len(fake.requests) == 1
 
 
 def test_enroll_reports_agents_required(cloud, capsys: pytest.CaptureFixture[str]) -> None:

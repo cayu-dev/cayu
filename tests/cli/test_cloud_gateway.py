@@ -31,7 +31,6 @@ _IDENTITY = {
     "organization_id": "org_1",
     "gateway_keys_available": True,
     "gateway_policy_available": True,
-    "gateway_usage_available": True,
     "gateway_catalog_available": True,
 }
 _MAXIMUM = "max_key_lifetime_limit_nano_usd"
@@ -3569,6 +3568,7 @@ def test_usage_agent_month_says_when_the_summary_is_partial(
     [
         (_IDENTITY, "gateway_usage_summary_unavailable"),
         ({**_IDENTITY, "gateway_keys_available": False}, "gateway_management_off"),
+        ({**_IDENTITY, "gateway_policy_available": False}, "gateway_management_off"),
         ({"organization_id": "org_1"}, "gateway_management_unavailable"),
     ],
 )

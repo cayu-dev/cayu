@@ -125,7 +125,6 @@ _PERIOD_AMOUNT = re.compile(r"([a-z]+)=(.+)")
 # The `/v1/me` answer's flag for each part of Gateway management.
 _KEYS_FLAG = "gateway_keys_available"
 _POLICY_FLAG = "gateway_policy_available"
-_USAGE_FLAG = "gateway_usage_available"
 _CATALOG_FLAG = "gateway_catalog_available"
 # Where a Gateway key calls models from outside the install: absent from an older Cloud's
 # answer, null where the install has no public address, else an HTTPS origin.
@@ -138,8 +137,7 @@ _PUBLIC_ORIGIN = re.compile(
 _MAX_PUBLIC_HOST = 253
 _PARTS = {
     _KEYS_FLAG: "keys",
-    _POLICY_FLAG: "model policy and limits",
-    _USAGE_FLAG: "usage",
+    _POLICY_FLAG: "model policy, limits and usage",
     _CATALOG_FLAG: "model catalog",
     PERSONAL_FLAG: "personal keys or their delegations",
 }
@@ -2343,7 +2341,7 @@ def _agent_month(
             raise
         # Cloud refuses an Agent that isn't the Organization's with 403, never 404, so a
         # missing route is Gateway management turned off or an install older than the summary.
-        explained = _explained(exc, client, _USAGE_FLAG)
+        explained = _explained(exc, client, _POLICY_FLAG)
         if explained is not exc:
             raise explained from None
         raise _error("gateway_usage_summary_unavailable", AGENT_MONTH_UNAVAILABLE) from None
@@ -2416,8 +2414,8 @@ _ACTIONS: dict[tuple[str, str], tuple[_Action, str]] = {
     ("limits", "alerts"): (_set_alerts, _POLICY_FLAG),
     ("timezone", "show"): (_show_timezone, _POLICY_FLAG),
     ("timezone", "set"): (_set_timezone, _POLICY_FLAG),
-    ("usage", "agent"): (_agent_usage, _USAGE_FLAG),
-    ("usage", "agent-month"): (_agent_month, _USAGE_FLAG),
+    ("usage", "agent"): (_agent_usage, _POLICY_FLAG),
+    ("usage", "agent-month"): (_agent_month, _POLICY_FLAG),
     ("usage", "request"): (_request, _KEYS_FLAG),
 }
 

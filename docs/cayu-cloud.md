@@ -5928,24 +5928,15 @@ member is refused with `code` `developer_required`. They mirror Cloud's operator
   Agent that mounts Cayu with `mount_cayu` instead of running `cayu serve`.
 - **No model runs.** An enrollment lets Compass read the Agent's sessions and
   prepare findings and missions, never run the model: a person starts a fork
-  that runs the model. `enroll` doesn't take `--allow-model-runs` or
-  `--fork-budget-usd`; given either, it exits `2` with `invalid_input` saying
-  so, before anything is sent. Cloud refuses an enrollment that asks for model
-  runs with `model_runs_need_a_person`. An enrollment saved before may still
-  show `allow_model_runs` and its fork budget in `show` and `agents` until it is
-  saved again; the commands print what Cloud answers.
+  that runs the model, and `enroll` has no option for it. An enrollment saved
+  before may still show `allow_model_runs` and its fork budget in `show` and
+  `agents` until it is saved again; the commands print what Cloud answers.
 - **The Organization's ceiling.** An admin of the Organization may set a
   ceiling for an enrollment's mission budget
   ([Limits and ceilings](#limits-and-ceilings)). `--mission-budget-usd` above
   it is refused with `over_organization_ceiling`, whose message names the
   ceiling and who can raise it; left out, Cloud decides the mission budget
   within the ceiling.
-- **Several agents and older Cloud releases.** `enroll` always sends the agents
-  as `agents`. A Cloud release from before several agents refuses that field, so
-  with one `--agent` the command sends it again as `agent` under the same
-  idempotency key, and with several it fails saying that Cloud watches one agent
-  per Agent. Once an Agent watches several agents, Cloud refuses a single
-  `agent` with `agents_required`.
 - **Idempotency.** `enroll`, `verify`, `pass`, `findings accept`,
   `findings dismiss`, the `grants` decisions and `probe plan|run` take `--idempotency-key`. Without one the command chooses a
   key and prints it as `idempotency_key`, on an error too, so a write whose
