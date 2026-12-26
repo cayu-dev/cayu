@@ -508,6 +508,14 @@ async def native_stores(request, tmp_path):
             await prepared.close()
         collaboration = PostgresCollaborationStore(dsn, schema_mode=SchemaMode.CREATE)
         sessions = PostgresSessionStore(dsn, schema_mode=SchemaMode.CREATE)
+        # On first use this would count against the test's own time limits.
+        try:
+            await collaboration.ensure_schema()
+            await sessions.ensure_schema()
+        except BaseException:
+            await collaboration.close()
+            await sessions.close()
+            raise
 
         def factory():
             return PostgresCollaborationStore(dsn, schema_mode=SchemaMode.CREATE)
