@@ -32,7 +32,11 @@ from cayu.budgets._run_limit_accounting import (
 from cayu.budgets.base import BudgetLimit, copy_budget_limits, copy_request_budget_limits
 from cayu.budgets.run_limits import RunLimits, copy_run_limits
 from cayu.configuration import MAX_STEPS
-from cayu.context.structured_output import StructuredOutputSpec, copy_structured_output_spec
+from cayu.context.structured_output import (
+    StructuredOutputSpec,
+    copy_structured_output_spec,
+    public_structured_output_payload,
+)
 from cayu.context.thinking import ThinkingConfig
 from cayu.deadlines import ExecutionDeadline
 from cayu.events import (
@@ -801,6 +805,7 @@ def public_pending_user_input_event_payload(
     """Copy a pending-input payload without unproven prompt or policy output."""
 
     payload = pending.model_dump(mode="json")
+    payload["structured_output"] = public_structured_output_payload(pending.structured_output)
     payload.pop("run_limit_accounting", None)
     payload.pop("session_id", None)
     payload.pop("session_instance_id", None)

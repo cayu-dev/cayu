@@ -275,6 +275,17 @@ def _execution_profile_structured_output(
             if copied.check is None
             else {"check_sha256": hashlib.sha256(copied.check.encode("utf-8")).hexdigest()}
         ),
+        **(
+            {}
+            if copied.check_argument is None
+            else {
+                "check_argument_sha256": hashlib.sha256(
+                    canonical_durable_json_bytes(
+                        copied.check_argument, "structured_output.check_argument"
+                    )
+                ).hexdigest()
+            }
+        ),
     }
 
 

@@ -31,6 +31,7 @@ from cayu.approvals.user_input import (
     public_pending_user_input_prompt,
     user_input_lifecycle_authority_from_checkpoint,
 )
+from cayu.context.structured_output import public_structured_output_payload
 from cayu.events import Event, EventType
 from cayu.execution_units import ToolRoundIdentity
 from cayu.sessions import _pending_approval_reader as pending_approval_reader
@@ -765,6 +766,8 @@ def _approval_event_matches_checkpoint(
         payload.pop("run_limit_accounting", None)
         payload.pop("max_steps_unbounded", None)
         payload.pop("execution_profile_fingerprint", None)
+        # Events leave it out. The run continues with the checkpoint's own.
+        payload["structured_output"] = public_structured_output_payload(approval.structured_output)
         if omit_arguments:
             payload.pop("arguments", None)
         tool_calls = payload.get("tool_calls")

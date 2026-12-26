@@ -113,6 +113,7 @@ async def check_structured_output_tool_round(
     *,
     tool_calls: list[runtime_records.ToolCallRequest],
     spec: StructuredOutputSpec,
+    session: Session,
 ) -> StructuredOutputValidation | None:
     """The round's validation after the spec's check; ``None`` when no check applies.
 
@@ -126,7 +127,7 @@ async def check_structured_output_tool_round(
         validation = _validate_structured_output_tool_round(tool_calls=tool_calls, spec=spec)
     except (TypeError, ValueError):
         return None
-    return await checks.apply(spec, validation)
+    return await checks.apply(spec, validation, session_id=session.id, labels=session.labels)
 
 
 def _structured_output_tool_round_outcomes(

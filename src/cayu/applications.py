@@ -292,7 +292,11 @@ from cayu.context.footprints import (
     RequestFootprintConfig,
     copy_request_footprint_config,
 )
-from cayu.context.structured_output_checks import StructuredOutputCheck, StructuredOutputChecks
+from cayu.context.structured_output_checks import (
+    StructuredOutputCheck,
+    StructuredOutputChecks,
+    StructuredOutputContextCheck,
+)
 from cayu.deadlines import (
     ExecutionDeadline,
     ExecutionDeadlineExceeded,
@@ -6262,15 +6266,25 @@ class CayuApp(
         """Return detached public task declarations."""
         return self._task_types.list_types()
 
-    def register_structured_output_check(self, name: str, check: StructuredOutputCheck) -> None:
+    def register_structured_output_check(
+        self,
+        name: str,
+        check: StructuredOutputCheck | StructuredOutputContextCheck,
+        *,
+        with_context: bool = False,
+    ) -> None:
         """Let ``StructuredOutputSpec(check=name)`` refuse an output its schema accepts.
 
         ``check`` takes the output and returns why it is refused, or ``None`` to accept it;
         it may be async. The refusal text goes to the model in the same repair turn as a
         schema failure. Register it in every process that runs or resumes such sessions.
+
+        With ``with_context=True`` it is called with a second argument, a
+        ``StructuredOutputCheckContext``: the session's id and labels, and the spec's
+        ``check_argument``.
         """
 
-        self._structured_output_checks.register(name, check)
+        self._structured_output_checks.register(name, check, with_context=with_context)
 
     def register_completion_verifier(
         self,

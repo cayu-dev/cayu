@@ -81,6 +81,44 @@ holds the event loop. A refusal is a failed validation like any other: the model
 text in a repair turn, the turn counts toward `max_retries`, and
 `structured_output.failed` and `structured_output.retry` record it.
 
+A check often needs to know what was asked. Put that in the spec as `check_argument`, any
+JSON value, and register the check with `with_context=True`:
+
+```python
+def matches_figures(output, context):
+    expected = context.argument["figures"]
+    wrong = [n for n in output["summary_numbers"] if n not in expected]
+    return f"These numbers aren't among the figures: {wrong}" if wrong else None
+
+
+app.register_structured_output_check("matches_figures", matches_figures, with_context=True)
+spec = StructuredOutputSpec(
+    json_schema=schema, check="matches_figures", check_argument={"figures": [42.5, 7]}
+)
+```
+
+The second argument is a `StructuredOutputCheckContext` with `session_id`, `labels` and
+`argument`, all copies. The model never sees the argument: put what it needs in the
+messages too. Without `with_context=True` a check gets the output alone, and a spec that
+gives it an argument is refused before the run starts.
+
+- **The stored argument.** It is stored with the session, so a repair turn, a resume, a
+  recovery after a crash and a fork all check against the same one; a fork's context has
+  the fork's own session id. It is part of the run's structured output like the schema is:
+  a resume with a different argument is refused unless the application adopts the changed
+  profile, and `run_once` refuses the same session id with a different one. It must be free
+  of workload secrets and fit the size limits of the records that hold the run. The records
+  of each model step repeat it, so for something large store an id and let the check load it.
+- **Where it can be read.** Whoever can read the session's stored state can read it: its
+  checkpoint, a session export (which contains the checkpoint) and the input of the task
+  that holds a queued dispatch. Events, and so traces, logs, approvals and the inbox, leave
+  it out, also while a run waits for an approval, an answer or a wake. A decision on such a
+  run inherits the stored spec: leave `structured_output` out of the request instead of
+  copying it from an event.
+- **Who sets it.** Whoever starts the run. Over the HTTP API that is any caller the
+  application lets start or resume a run, because `structured_output` is part of the
+  request body. Such a caller can also send labels, or name another check or none. Treat
+  the argument as the caller's input: check its shape, and don't take a permission from it.
 - **Resume.** The spec is stored with the session, so it holds the check's name. Register
   the check in every process that runs, resumes or recovers the session. One that names an
   unregistered check is refused before it starts, and a background model call waiting to

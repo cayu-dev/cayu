@@ -2055,6 +2055,7 @@ class LiveModelAttempt:
                             self._structured_output_checks,
                             tool_calls=step_result.tool_calls,
                             spec=structured_output,
+                            session=session,
                         )
                 except (SessionInterruptedByRequest, asyncio.CancelledError) as exc:
                     terminal_failure = exc

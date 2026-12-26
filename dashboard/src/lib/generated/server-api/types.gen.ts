@@ -25524,12 +25524,21 @@ export type StructuredOutputPart = {
  * counts toward the same ``max_retries`` as a schema failure. It needs the ``tool``
  * strategy: a native answer is recorded as plain text, with no place for a refusal that
  * a resumed session could read back.
+ *
+ * ``check_argument`` is a JSON value for that check, such as the figures the answer must
+ * agree with. A check registered with ``with_context=True`` reads it from its
+ * ``StructuredOutputCheckContext``. It is stored with the session and never sent to the
+ * model.
  */
 export type StructuredOutputSpec = {
     /**
      * Check
      */
     check?: string | null;
+    /**
+     * Check Argument
+     */
+    check_argument?: unknown;
     /**
      * Json Schema
      */

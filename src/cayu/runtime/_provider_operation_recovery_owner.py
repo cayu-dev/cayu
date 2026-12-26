@@ -2226,7 +2226,10 @@ class ProviderOperationRecoveryOwner:
                 )
                 structured_output_validation = _redact_structured_output_validation(
                     await self._structured_output_checks.apply(
-                        recovery_context.structured_output, validation
+                        recovery_context.structured_output,
+                        validation,
+                        session_id=session.id,
+                        labels=session.labels,
                     ),
                     self._secret_redactor,
                 )

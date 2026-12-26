@@ -3,22 +3,62 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from typing import get_args
 
 import pytest
+from pydantic import BaseModel
+from tests.core.session_store_conformance.support import (
+    _close_store,
+    _open_store,
+    conformance_postgres_dsn,
+    session_store_case,
+)
 
 from cayu import AgentSpec, CayuApp, Message, RunRequest, SessionStatus
+from cayu.approvals.tools import (
+    PendingToolApproval,
+    PendingToolApprovalEventView,
+    PendingToolCallApproval,
+    ToolApprovalRequest,
+)
+from cayu.approvals.user_input import (
+    PendingUserInput,
+    UserInputResponse,
+    pending_user_input_interruption_payload,
+)
+from cayu.approvals.wakes import PendingSessionWake, public_pending_wake_payload
 from cayu.context import (
+    StructuredOutputCheckContext,
     StructuredOutputSpec,
     StructuredOutputStrategy,
     StructuredOutputValidation,
 )
 from cayu.evals import ScriptedModelProvider, scripted_structured_output
-from cayu.events import EventType
+from cayu.events import Event, EventType
+from cayu.providers.base import ModelStreamEvent
+from cayu.runtime._approval_support import bounded_pending_approval_event_payload
 from cayu.runtime._model_completion_contracts import ModelCompletionManualRecoveryRequired
-from cayu.sessions import InMemorySessionStore, ResumeRequest
+from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
+from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
+from cayu.sessions import ForkSessionRequest, InMemorySessionStore, ResumeRequest
+from cayu.sessions._pending_approval_reader import pending_approval_from_checkpoint
+from cayu.sessions._pending_tool_round import PendingToolRound
+from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.idempotent_runs import RunOnceMismatch, run_once
 from cayu.sessions.outcomes import run_to_completion
+from cayu.sessions.pending_action_contracts import PendingActionQuery
+from cayu.sessions.pending_actions import _approval_event_matches_checkpoint
+from cayu.sessions.records import PendingActionKind
 from cayu.sessions.recovery import IncompleteSessionRecoveryRequest
+from cayu.tasks import InMemoryTaskStore
+from cayu.tasks.session_wakes import SessionWakeOutcome, deliver_session_wake
+from cayu.tools import SleepUntilTool, Tool, ToolResult, ToolSpec, UserInputTool
+from cayu.tools.policy import AlwaysRequireApprovalToolPolicy
 from cayu.vaults.redaction import SecretRedactor
+
+__all__ = ["conformance_postgres_dsn", "session_store_case"]
 
 _SCHEMA = {
     "type": "object",
@@ -416,3 +456,568 @@ def test_registration_and_spec_rules() -> None:
         "output",
         "errors",
     }
+
+
+# A store may hand a number back in another spelling (JSONB turns 1e18 into an integer).
+_ARGUMENT = {"question": "q-1", "figures": [4, 2.5, 1e18], "session_id": None}
+
+
+def _go(session_id: str, **fields) -> ResumeRequest:
+    return ResumeRequest(session_id=session_id, messages=[Message.text("user", "go on")], **fields)
+
+
+def _context_app(outputs, check, **options):
+    app, provider = _app(outputs, None, **options)
+    app.register_structured_output_check("even", check, with_context=True)
+    return app, provider
+
+
+async def _drain(stream):
+    return [event async for event in stream]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_check_with_context_reads_the_run_and_the_stored_argument(asynchronous) -> None:
+    seen: list[StructuredOutputCheckContext] = []
+
+    def check(output, context):
+        seen.append(context)
+        figures = list(context.argument["figures"])
+        # What the check does to its copies stays with it.
+        context.labels["team"] = "changed"
+        context.argument["figures"].clear()
+        output["total"] += 1
+        return None if output["total"] - 1 in figures else f"not one of {figures}"
+
+    async def async_check(output, context):
+        await asyncio.sleep(0)
+        return check(output, context)
+
+    app, provider = _context_app(
+        [{"total": 3}, {"total": 4}], async_check if asynchronous else check
+    )
+    spec = _spec(check_argument={"figures": [4]})
+    request = _request(spec).model_copy(update={"labels": {"team": "billing"}})
+
+    async def scenario():
+        outcome = await run_to_completion(app, request)
+        return outcome, await app.session_store.load("s1")
+
+    outcome, session = asyncio.run(scenario())
+    assert outcome.ok and outcome.structured_output.output == {"total": 4}
+    # The repaired answer was judged against the untouched argument.
+    assert _outcomes(outcome.events)[0][2] == ["not one of [4]"]
+    assert [context.session_id for context in seen] == ["s1", "s1"]
+    assert session.labels == {"team": "billing"}
+    assert spec.check_argument == {"figures": [4]}
+    # The model is told what was refused, never the argument itself.
+    assert "check_argument" not in provider.requests[0].model_dump_json()
+
+
+def test_resumes_and_forks_check_against_the_stored_argument(session_store_case) -> None:
+    async def scenario():
+        store = await _open_store(session_store_case)
+        seen = []
+
+        def check(_output, context):
+            seen.append((context.session_id, context.labels, context.argument))
+
+        try:
+            first, _provider = _context_app([{"total": 2}], check, session_store=store)
+            request = _request(_spec(check_argument=_ARGUMENT))
+            await _drain(first.run(request.model_copy(update={"labels": {"team": "billing"}})))
+            # Another process, whose resumes don't repeat the spec.
+            second, _provider = _context_app(
+                [{"total": 2}, {"total": 2}, {"total": 2}], check, session_store=store
+            )
+            await _drain(
+                second.fork_session(ForkSessionRequest(source_session_id="s1", session_id="fork"))
+            )
+            await _drain(second.resume(_go("s1")))
+            await _drain(second.resume(_go("fork")))
+            changed = _spec(check_argument={"question": "q-2"})
+            with pytest.raises(ExecutionProfileMismatchError):
+                await _drain(second.resume(_go("s1", structured_output=changed)))
+            # Repeating the same spec is no change, however the store spelled its numbers.
+            await _drain(
+                second.resume(_go("s1", structured_output=_spec(check_argument=_ARGUMENT)))
+            )
+            return seen
+        finally:
+            await _close_store(store)
+
+    labels = {"team": "billing"}
+    assert asyncio.run(scenario()) == [
+        ("s1", labels, _ARGUMENT),
+        ("s1", labels, _ARGUMENT),
+        ("fork", labels, _ARGUMENT),
+        ("s1", labels, _ARGUMENT),
+    ]
+
+
+def test_a_crash_after_a_refusal_resumes_with_the_stored_argument(
+    session_store_case, monkeypatch
+) -> None:
+    from cayu.runtime._durable_tool_round import DurableToolRound
+
+    async def scenario():
+        store = await _open_store(session_store_case)
+        judged = []
+
+        def check(output, context):
+            judged.append((output["total"], context.argument))
+            return None if output["total"] in context.argument["figures"] else "not a figure"
+
+        async def die(self, **kwargs):
+            raise asyncio.CancelledError
+            yield
+
+        spec = _spec(check_argument=_ARGUMENT)
+        try:
+            first, _provider = _context_app([{"total": 3}], check, session_store=store)
+            with monkeypatch.context() as patched:
+                patched.setattr(DurableToolRound, "publish_structured", die)
+                with pytest.raises(asyncio.CancelledError):
+                    await _drain(first.run(_request(spec)))
+            second, _provider = _context_app([{"total": 4}], check, session_store=store)
+            events = await _drain(second.resume(_go("s1")))
+            return judged, events
+        finally:
+            await _close_store(store)
+
+    judged, events = asyncio.run(scenario())
+    assert judged == [(3, _ARGUMENT), (4, _ARGUMENT)]
+    assert events[-1].type == EventType.SESSION_COMPLETED
+
+
+class _Send(Tool):
+    spec = ToolSpec(
+        name="send",
+        description="Send it.",
+        input_schema={"type": "object"},
+        execution_profile_identity=ExecutionProfileBehaviorIdentity(
+            name="tests:send", behavior_version="1", implementation_version="1"
+        ),
+    )
+
+    async def run(self, ctx, args) -> ToolResult:
+        return ToolResult(content="sent")
+
+
+_PAUSING_CALLS = {
+    "approve": ("send", {}),
+    "deny": ("send", {}),
+    "answer": ("ask_user", {"question": "Which one?"}),
+    "wake": ("sleep_until", {"duration_seconds": 30}),
+}
+
+
+@pytest.mark.parametrize("ending", list(_PAUSING_CALLS))
+def test_a_pause_keeps_the_argument_stored_and_out_of_every_event(
+    session_store_case, ending
+) -> None:
+    marker = "argument-marker"
+    name, arguments = _PAUSING_CALLS[ending]
+    now = datetime(2030, 1, 1, tzinfo=UTC)
+    seen = []
+
+    def check(_output, context):
+        seen.append(context.argument)
+
+    async def scenario():
+        store = await _open_store(session_store_case)
+        tasks = InMemoryTaskStore(clock=lambda: now)
+
+        def process(*scripts):
+            app = CayuApp(
+                enable_logging=False, session_store=store, task_store=tasks, clock=lambda: now
+            )
+            app.register_provider(ScriptedModelProvider(scripts), default=True)
+            app.register_agent(
+                AgentSpec(name="assistant", model="model"),
+                tools=[_Send(), UserInputTool(), SleepUntilTool()],
+                tool_policy=AlwaysRequireApprovalToolPolicy(tools=["send"]),
+            )
+            app.register_structured_output_check("even", check, with_context=True)
+            return app
+
+        try:
+            call = ModelStreamEvent.tool_call(id="call", name=name, arguments=arguments)
+            paused = process((call, ModelStreamEvent.completed({"finish_reason": "tool_calls"})))
+            shown = await _drain(paused.run(_request(_spec(check_argument={"q": marker}))))
+            assert (await store.load("s1")).status is SessionStatus.INTERRUPTED
+            checkpoint = await store.load_checkpoint("s1")
+            assert marker in json.dumps(checkpoint)
+
+            # Another process, which has only what was stored.
+            after = process(scripted_structured_output({"total": 2}))
+            if ending in ("approve", "deny"):
+                [action] = (await store.query_pending_actions(PendingActionQuery())).actions
+                assert action.kind is PendingActionKind.TOOL_APPROVAL
+                assert marker not in action.model_dump_json()
+                pending = checkpoint["pending_tool_approval"]
+                shown += await _drain(
+                    after.resolve_tool_approval(
+                        ToolApprovalRequest(
+                            session_id="s1",
+                            approval_id=pending["approval_id"],
+                            tool_round_id=pending["tool_round_id"],
+                            tool_call_id=pending["tool_call_id"],
+                            decision=ending,
+                        )
+                    ),
+                )
+            elif ending == "answer":
+                pending = checkpoint["pending_user_input"]
+                shown += await _drain(
+                    after.resolve_user_input(
+                        UserInputResponse(
+                            session_id="s1", input_id=pending["input_id"], answer="this"
+                        )
+                    ),
+                )
+            else:
+                nonlocal now
+                now += timedelta(seconds=30)
+                wake_id = checkpoint["pending_wake"]["continuation"]["input_id"]
+                delivered = await deliver_session_wake(after, session_id="s1", wake_id=wake_id)
+                assert delivered is SessionWakeOutcome.CONTINUED
+            assert (await store.load("s1")).status is SessionStatus.COMPLETED
+            stored = [r.event for r in await store.query_events(EventQuery(session_id="s1"))]
+            return shown, stored
+        finally:
+            await _close_store(store)
+
+    shown, stored = asyncio.run(scenario())
+    assert seen == [{"q": marker}]
+    assert {e.type.value for e in [*shown, *stored] if marker in e.model_dump_json()} == set()
+
+
+def _paused_app(marker: str) -> CayuApp:
+    calls = [
+        ModelStreamEvent.tool_call(id="call", name=name, arguments=arguments)
+        for name, arguments in (_PAUSING_CALLS[key] for key in ("approve", "answer", "wake"))
+    ]
+    done = ModelStreamEvent.completed({"finish_reason": "tool_calls"})
+    app = CayuApp(enable_logging=False, task_store=InMemoryTaskStore())
+    app.register_provider(ScriptedModelProvider([(call, done) for call in calls]), default=True)
+    app.register_agent(
+        AgentSpec(name="assistant", model="model"),
+        tools=[_Send(), UserInputTool(), SleepUntilTool()],
+        tool_policy=AlwaysRequireApprovalToolPolicy(tools=["send"]),
+    )
+    app.register_structured_output_check("even", lambda output, context: None, with_context=True)
+    return app
+
+
+def _models_holding(*held: type) -> set[type[BaseModel]]:
+    """Every loaded Cayu model with a field whose type names each of ``held``."""
+
+    def named(annotation) -> set[type]:
+        found = {annotation} if isinstance(annotation, type) else set()
+        return found.union(*(named(argument) for argument in get_args(annotation)))
+
+    def subclasses(model):
+        return {model}.union(*(subclasses(child) for child in model.__subclasses__()))
+
+    return {
+        model
+        for model in subclasses(BaseModel)
+        if model.__module__.startswith("cayu.")
+        and set(held) <= set().union(*(named(f.annotation) for f in model.model_fields.values()))
+    }
+
+
+def test_every_public_form_of_a_pending_record_leaves_the_argument_out() -> None:
+    """A new kind of pending record fails here until its public form is named and checked."""
+
+    # A pending record holds the run's spec and the calls it waits on, or holds such a record.
+    pending = _models_holding(StructuredOutputSpec, PendingToolCallApproval)
+    pending |= set().union(*(_models_holding(record) for record in pending))
+    public_forms = {
+        PendingToolApproval: lambda record: bounded_pending_approval_event_payload(
+            record, redactor=SecretRedactor()
+        ),
+        PendingUserInput: pending_user_input_interruption_payload,
+        PendingSessionWake: public_pending_wake_payload,
+        # Never published: events carry only the round's ids.
+        PendingToolRound: None,
+    }
+    assert pending == set(public_forms)
+
+    marker = "argument-marker"
+
+    async def records():
+        app = _paused_app(marker)
+        stored = {}
+        for session_id in ("approve", "answer", "wake"):
+            request = _request(_spec(check_argument={"q": marker}))
+            await _drain(app.run(request.model_copy(update={"session_id": session_id})))
+            checkpoint = await app.session_store.load_checkpoint(session_id)
+            for key, model in (
+                ("pending_tool_approval", PendingToolApproval),
+                ("pending_user_input", PendingUserInput),
+                ("pending_wake", PendingSessionWake),
+            ):
+                if checkpoint.get(key) is not None:
+                    stored[model] = model.model_validate(checkpoint[key])
+        return stored
+
+    stored = asyncio.run(records())
+    published = {model for model, public_form in public_forms.items() if public_form is not None}
+    assert set(stored) == published
+    for model, record in stored.items():
+        assert marker in record.model_dump_json()
+        assert marker not in json.dumps(public_forms[model](record)), model
+
+
+# An application's own data may use the spec's field names, at any depth.
+_NAMED_LIKE_A_SPEC = {
+    "structured_output": {"name": "reading", "check": "even", "check_argument": 4},
+    "approval": {"structured_output": {"check_argument": [1]}},
+}
+
+
+@pytest.mark.parametrize("strategy", ["tool", "native"])
+def test_an_answer_with_the_specs_field_names_is_returned_whole(strategy) -> None:
+    schema = {"type": "object", "properties": {"structured_output": {"type": "object"}}}
+    spec = StructuredOutputSpec(json_schema=schema, strategy=strategy)
+    native = (
+        ModelStreamEvent.text_delta(json.dumps(_NAMED_LIKE_A_SPEC)),
+        ModelStreamEvent.completed({"finish_reason": "stop"}),
+    )
+    tool = scripted_structured_output(_NAMED_LIKE_A_SPEC)
+
+    async def scenario():
+        app = CayuApp(enable_logging=False)
+        provider = ScriptedModelProvider(
+            [tool if strategy == "tool" else native],
+            supports_native_structured_output=True,
+        )
+        app.register_provider(provider, default=True)
+        app.register_agent(AgentSpec(name="assistant", model="model"))
+        return await run_to_completion(app, _request(spec))
+
+    outcome = asyncio.run(scenario())
+    assert outcome.ok, outcome.events[-1].payload
+    assert outcome.structured_output.output == _NAMED_LIKE_A_SPEC
+    [validated] = [e for e in outcome.events if e.type == EventType.STRUCTURED_OUTPUT_VALIDATED]
+    assert validated.payload["output"] == _NAMED_LIKE_A_SPEC
+
+
+class _Echo(_Send):
+    spec = _Send.spec.model_copy(update={"name": "echo"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.received = []
+
+    async def run(self, ctx, args) -> ToolResult:
+        self.received.append(args)
+        return ToolResult(content=json.dumps(args, sort_keys=True), structured=args)
+
+
+def test_application_data_with_the_specs_field_names_is_never_touched(session_store_case) -> None:
+    text = json.dumps(_NAMED_LIKE_A_SPEC, sort_keys=True)
+    labels = {"structured_output": "yes", "check_argument": "4"}
+
+    async def scenario():
+        store = await _open_store(session_store_case)
+        echo = _Echo()
+        done = ModelStreamEvent.completed({"finish_reason": "tool_calls"})
+        turns = [
+            (ModelStreamEvent.tool_call(id="c1", name="echo", arguments=_NAMED_LIKE_A_SPEC), done),
+            (
+                ModelStreamEvent.tool_call(
+                    id="c2", name="ask_user", arguments={"question": text, "options": [text]}
+                ),
+                done,
+            ),
+            scripted_structured_output({"total": 2}),
+        ]
+        app = CayuApp(enable_logging=False, session_store=store)
+        app.register_provider(ScriptedModelProvider(turns), default=True)
+        app.register_agent(
+            AgentSpec(name="assistant", model="model"), tools=[echo, UserInputTool()]
+        )
+        app.register_structured_output_check(
+            "even", lambda output, context: None, with_context=True
+        )
+        try:
+            request = _request(_spec(check_argument={"q": "argument-marker"})).model_copy(
+                update={
+                    "messages": [Message.text("user", text)],
+                    "labels": labels,
+                    "metadata": _NAMED_LIKE_A_SPEC,
+                }
+            )
+            await _drain(app.run(request))
+            custom = Event(type="custom.app.saved", session_id="s1", payload=_NAMED_LIKE_A_SPEC)
+            await app.emit_event(custom)
+            pending = (await store.load_checkpoint("s1"))["pending_user_input"]
+            await _drain(
+                app.resolve_user_input(
+                    UserInputResponse(session_id="s1", input_id=pending["input_id"], answer=text)
+                )
+            )
+            events = [r.event for r in await store.query_events(EventQuery(session_id="s1"))]
+            return echo, await store.load("s1"), await store.load_transcript("s1"), events
+        finally:
+            await _close_store(store)
+
+    echo, session, transcript, events = asyncio.run(scenario())
+
+    def payload(event_type, **match):
+        [found] = [
+            e.payload for e in events if e.type == event_type and match.items() <= e.payload.items()
+        ]
+        return found
+
+    assert session.status is SessionStatus.COMPLETED
+    assert session.labels == labels
+    assert _NAMED_LIKE_A_SPEC.items() <= session.metadata.items()
+    assert echo.received == [_NAMED_LIKE_A_SPEC]
+    completed = payload(EventType.TOOL_CALL_COMPLETED, tool_call_id="c1")
+    assert completed["arguments"] == _NAMED_LIKE_A_SPEC
+    assert completed["result"]["structured"] == _NAMED_LIKE_A_SPEC
+    assert completed["result"]["content"] == text
+    assert payload("custom.app.saved") == _NAMED_LIKE_A_SPEC
+    asked = payload(EventType.SESSION_AWAITING_USER_INPUT)
+    assert (asked["question"], asked["options"]) == (text, [text])
+    paused = payload(EventType.SESSION_INTERRUPTED)["user_input"]
+    assert (paused["question"], paused["options"]) == (text, [text])
+    assert paused["structured_output"]["check"] == "even"
+    assert "check_argument" not in paused["structured_output"]
+    assert transcript[0].content[0].text == text
+    # A store may reorder an object's keys, so arguments are compared as values.
+    [call] = [
+        part
+        for message in transcript
+        for part in message.content
+        if getattr(part, "tool_call_id", None) == "c1" and hasattr(part, "arguments")
+    ]
+    assert call.arguments == _NAMED_LIKE_A_SPEC
+    answered = payload(EventType.TOOL_CALL_COMPLETED, tool_call_id="c2")["result"]
+    assert answered["content"] == text
+
+
+def test_an_approval_does_not_stand_for_a_run_with_another_argument() -> None:
+    async def scenario():
+        call = ModelStreamEvent.tool_call(id="call", name="send", arguments={})
+        turn = (call, ModelStreamEvent.completed({"finish_reason": "tool_calls"}))
+        app = CayuApp(enable_logging=False)
+        app.register_provider(ScriptedModelProvider([turn, turn]), default=True)
+        app.register_agent(
+            AgentSpec(name="assistant", model="model"),
+            tools=[_Send()],
+            tool_policy=AlwaysRequireApprovalToolPolicy(),
+        )
+        app.register_structured_output_check(
+            "even", lambda output, context: None, with_context=True
+        )
+        requested = []
+        for session_id in ("s1", "s2"):
+            request = _request(_spec(check_argument={"question": session_id}))
+            await _drain(app.run(request.model_copy(update={"session_id": session_id})))
+            [record] = await app.session_store.query_events(
+                EventQuery(session_id=session_id, event_type=EventType.TOOL_CALL_APPROVAL_REQUESTED)
+            )
+            requested.append(record.event)
+        first, second = (event.payload["approval"] for event in requested)
+        # The spec reads the same in both events; the profile still tells the runs apart.
+        assert first["structured_output"] == second["structured_output"]
+        assert first["structured_output"]["check"] == "even"
+        fingerprints = {event.payload["execution_profile_fingerprint"] for event in requested}
+        assert len(fingerprints) == 2
+        stored = [
+            pending_approval_from_checkpoint(await app.session_store.load_checkpoint(session_id))
+            for session_id in ("s1", "s2")
+        ]
+        views = [PendingToolApprovalEventView.from_event(event) for event in requested]
+        # A request event belongs to its own stored approval and to no other.
+        assert [
+            _approval_event_matches_checkpoint(view, pending, arguments_quarantined=True)
+            for view in views
+            for pending in stored
+        ] == [True, False, False, True]
+        pending = stored[0].model_dump()
+        with pytest.raises((RuntimeError, ValueError)) as refused:
+            await _drain(
+                app.resolve_tool_approval(
+                    ToolApprovalRequest(
+                        session_id="s2",
+                        approval_id=pending["approval_id"],
+                        tool_round_id=pending["tool_round_id"],
+                        tool_call_id=pending["tool_call_id"],
+                        decision="approve",
+                    )
+                )
+            )
+        assert "approval" in str(refused.value).lower()
+        assert (await app.session_store.load("s2")).status is SessionStatus.INTERRUPTED
+
+    asyncio.run(scenario())
+
+
+def test_run_once_refuses_another_argument_under_the_same_id() -> None:
+    async def scenario():
+        app, provider = _context_app([{"total": 2}], lambda output, context: None)
+        await run_once(app, _request(_spec(check_argument={"question": "q-1"})))
+        again = await run_once(app, _request(_spec(check_argument={"question": "q-1"})))
+        with pytest.raises(RunOnceMismatch, match="check argument"):
+            await run_once(app, _request(_spec(check_argument={"question": "q-2"})))
+        return again, provider
+
+    again, provider = asyncio.run(scenario())
+    assert again.ok and len(provider.requests) == 1
+
+
+def test_an_argument_the_check_would_ignore_is_refused_before_a_session_exists() -> None:
+    async def scenario():
+        app, provider = _app([], _even)
+        with pytest.raises(ValueError, match="with_context=True"):
+            await _drain(app.run(_request(_spec(check_argument=1))))
+        assert await app.session_store.load("s1") is None
+        assert provider.requests == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("as_key", [False, True])
+def test_an_argument_with_a_secret_is_refused(nested, as_key) -> None:
+    held = "held-" + "value-for-this-test"
+    # ``name`` and ``check`` are protocol fields of the spec, but only data in here.
+    argument = {held: 1} if as_key else {"name": held}
+    argument = {"check": [argument]} if nested else argument
+
+    async def scenario():
+        app, provider = _context_app(
+            [], lambda output, context: None, secret_redactor=SecretRedactor(held)
+        )
+        with pytest.raises(ValueError) as refused:
+            await _drain(app.run(_request(_spec(check_argument=argument))))
+        assert held not in str(refused.value)
+        assert await app.session_store.load("s1") is None
+        assert provider.requests == []
+
+    asyncio.run(scenario())
+
+
+def test_argument_rules() -> None:
+    with pytest.raises(ValueError, match="requires check"):
+        StructuredOutputSpec(json_schema=_SCHEMA, check_argument=1)
+    with pytest.raises(ValueError):
+        _spec(check_argument=object())
+    app, _provider = _app([], None)
+    with pytest.raises(TypeError, match="with_context"):
+        app.register_structured_output_check("even", _even, with_context=1)  # type: ignore[arg-type]
+    # A spec without one keeps the stored form it had, and falsy arguments are arguments.
+    assert "check_argument" not in _spec().model_dump()
+    for argument in (0, "", [], False):
+        stored = _spec(check_argument=argument).model_dump(mode="json")
+        assert StructuredOutputSpec.model_validate(stored).check_argument == argument
+    held = {"figures": [1]}
+    spec = _spec(check_argument=held)
+    held["figures"].append(2)
+    assert spec.check_argument == {"figures": [1]}

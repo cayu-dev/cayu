@@ -71,6 +71,14 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "RequestSize": ("cayu.context.footprints", "RequestSize"),
     "RequestVariant": ("cayu.context.footprints", "RequestVariant"),
     "StructuredOutputCheck": ("cayu.context.structured_output_checks", "StructuredOutputCheck"),
+    "StructuredOutputCheckContext": (
+        "cayu.context.structured_output_checks",
+        "StructuredOutputCheckContext",
+    ),
+    "StructuredOutputContextCheck": (
+        "cayu.context.structured_output_checks",
+        "StructuredOutputContextCheck",
+    ),
     "StructuredOutputError": ("cayu.context.structured_output", "StructuredOutputError"),
     "StructuredOutputSpec": ("cayu.context.structured_output", "StructuredOutputSpec"),
     "StructuredOutputStrategy": ("cayu.context.structured_output", "StructuredOutputStrategy"),
@@ -159,6 +167,8 @@ PUBLIC_NAMES = [
     "RequestSize",
     "RequestVariant",
     "StructuredOutputCheck",
+    "StructuredOutputCheckContext",
+    "StructuredOutputContextCheck",
     "StructuredOutputError",
     "StructuredOutputSpec",
     "StructuredOutputStrategy",

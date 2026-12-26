@@ -172,6 +172,11 @@ class StructuredOutputSpec(BaseModel):
     counts toward the same ``max_retries`` as a schema failure. It needs the ``tool``
     strategy: a native answer is recorded as plain text, with no place for a refusal that
     a resumed session could read back.
+
+    ``check_argument`` is a JSON value for that check, such as the figures the answer must
+    agree with. A check registered with ``with_context=True`` reads it from its
+    ``StructuredOutputCheckContext``. It is stored with the session and never sent to the
+    model.
     """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
@@ -183,12 +188,24 @@ class StructuredOutputSpec(BaseModel):
     strategy: StructuredOutputStrategy = StructuredOutputStrategy.TOOL
     # Stored only when set, so a spec without a check keeps its stored form.
     check: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    check_argument: Any = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def require_tool_strategy_for_check(self) -> StructuredOutputSpec:
         if self.check is not None and self.strategy is not StructuredOutputStrategy.TOOL:
             raise ValueError("A structured output check requires strategy='tool'.")
         return self
+
+    @model_validator(mode="after")
+    def require_check_for_argument(self) -> StructuredOutputSpec:
+        if self.check_argument is not None and self.check is None:
+            raise ValueError("check_argument requires check, the name of the check it is for.")
+        return self
+
+    @field_validator("check_argument", mode="before")
+    @classmethod
+    def copy_check_argument(cls, value: Any) -> Any:
+        return copy_durable_json_value(value, "check_argument")
 
     @field_validator("strategy", mode="before")
     @classmethod
@@ -323,7 +340,21 @@ def copy_structured_output_spec(
         repair_prompt=spec.repair_prompt,
         strategy=spec.strategy,
         check=spec.check,
+        check_argument=spec.check_argument,
     )
+
+
+def public_structured_output_payload(
+    spec: StructuredOutputSpec | None,
+) -> dict[str, Any] | None:
+    """The spec as an event may show it: without ``check_argument``, which stays stored.
+
+    Every public form of a stored record that holds a spec takes the spec from here.
+    """
+
+    if spec is None:
+        return None
+    return spec.model_dump(mode="json", exclude={"check_argument"})
 
 
 def require_secret_free_json_schema_keys(
@@ -481,6 +512,11 @@ def require_secret_free_structured_output_spec(
         spec.json_schema,
         redactor=redactor,
         field_name=f"{field_name}.json_schema",
+    )
+    redactor.require_no_secret_keys(
+        spec.check_argument,
+        field_name=f"{field_name}.check_argument",
+        match_short_substrings=True,
     )
     for authority_field in ("name", "strategy", "check"):
         value = payload.get(authority_field)

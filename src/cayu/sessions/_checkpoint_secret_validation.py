@@ -297,6 +297,7 @@ _DURABLE_STRUCTURE_KEYS = (_DURABLE_STRUCTURE_STRING_FIELDS | _DURABLE_SHA256_ST
     "repair_prompt",
     "repairable",
     "check",
+    "check_argument",
     "requires_cache_write_ttls",
     "reservation",
     "reserved_output_tokens",
@@ -475,6 +476,7 @@ _DURABLE_SUBAGENT_SHA256_STRING_FIELDS = frozenset(
 _DURABLE_UNTRUSTED_CONTAINERS = frozenset(
     {
         "arguments",
+        "check_argument",
         "dimensions",
         "effective_arguments",
         "environment_factory_allocation_owner",

@@ -8719,7 +8719,16 @@ def _broken_check(_output):
     raise ZeroDivisionError("division by zero")
 
 
-async def _lose_a_budgeted_call(check, *, answer, cancellable=False, task_store=None, task=None):
+async def _lose_a_budgeted_call(
+    check,
+    *,
+    answer,
+    cancellable=False,
+    task_store=None,
+    task=None,
+    spec=_CHECKED_SPEC,
+    labels=None,
+):
     """Run a priced background call, lose its worker, then let the provider finish it."""
 
     provider = (
@@ -8741,7 +8750,9 @@ async def _lose_a_budgeted_call(check, *, answer, cancellable=False, task_store=
         app.register_provider(provider, default=True)
         app.register_agent(AgentSpec(name="assistant", model="fake-model"))
         if registered:
-            app.register_structured_output_check("cited", check)
+            app.register_structured_output_check(
+                "cited", check, with_context=spec.check_argument is not None
+            )
         return app
 
     with pytest.raises(_SimulatedProcessLoss):
@@ -8750,7 +8761,8 @@ async def _lose_a_budgeted_call(check, *, answer, cancellable=False, task_store=
                 agent_name="assistant",
                 session_id="checked",
                 messages=[Message.text("user", "answer with a citation")],
-                structured_output=_CHECKED_SPEC,
+                structured_output=spec,
+                labels=labels or {},
                 **(
                     {}
                     if task is None
@@ -8822,6 +8834,28 @@ def test_recovery_settles_every_verdict_as_it_settles_a_schema_failure() -> None
         assert expected["reservation"][1] == Decimal("0.000011")
         assert expected["session"] is SessionStatus.INTERRUPTED
         assert EventType.STRUCTURED_OUTPUT_RETRY not in expected["events"]
+
+    asyncio.run(scenario())
+
+
+def test_recovery_checks_a_background_answer_against_the_stored_argument() -> None:
+    async def scenario() -> None:
+        seen = []
+
+        def check(output, context):
+            seen.append((output, context.session_id, context.labels, context.argument))
+
+        application, store, _ledger, _reservation = await _lose_a_budgeted_call(
+            check,
+            answer={"answer": "x"},
+            spec=_CHECKED_SPEC.model_copy(update={"check_argument": {"question": "q-1"}}),
+            labels={"team": "billing"},
+        )
+        assert seen == []
+        await application().recover_incomplete_session(_RECOVER_CHECKED)
+        assert seen == [({"answer": "x"}, "checked", {"team": "billing"}, {"question": "q-1"})]
+        events = await store.load_events("checked")
+        assert EventType.STRUCTURED_OUTPUT_VALIDATED in {event.type for event in events}
 
     asyncio.run(scenario())
 

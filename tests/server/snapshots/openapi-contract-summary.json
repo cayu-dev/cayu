@@ -34542,7 +34542,7 @@
     },
     "StructuredOutputSpec": {
       "additionalProperties": false,
-      "description": "Provider-neutral JSON structured output requirement.\n\n``check`` names a check registered with ``CayuApp.register_structured_output_check``.\nIt judges an output the schema accepts, and its refusal takes the same repair turn and\ncounts toward the same ``max_retries`` as a schema failure. It needs the ``tool``\nstrategy: a native answer is recorded as plain text, with no place for a refusal that\na resumed session could read back.",
+      "description": "Provider-neutral JSON structured output requirement.\n\n``check`` names a check registered with ``CayuApp.register_structured_output_check``.\nIt judges an output the schema accepts, and its refusal takes the same repair turn and\ncounts toward the same ``max_retries`` as a schema failure. It needs the ``tool``\nstrategy: a native answer is recorded as plain text, with no place for a refusal that\na resumed session could read back.\n\n``check_argument`` is a JSON value for that check, such as the figures the answer must\nagree with. A check registered with ``with_context=True`` reads it from its\n``StructuredOutputCheckContext``. It is stored with the session and never sent to the\nmodel.",
       "properties": {
         "check": {
           "anyOf": [
@@ -34554,6 +34554,9 @@
             }
           ],
           "title": "Check"
+        },
+        "check_argument": {
+          "title": "Check Argument"
         },
         "json_schema": {
           "additionalProperties": true,

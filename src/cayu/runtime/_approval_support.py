@@ -24,6 +24,7 @@ from cayu.approvals.tools import (
     pending_tool_call_for_approval_event,
     resolution_actor_payload,
 )
+from cayu.context.structured_output import public_structured_output_payload
 from cayu.events import (
     Event,
     EventType,
@@ -404,6 +405,7 @@ def bounded_pending_approval_event_payload(
         exclude={"publish_arguments"},
         warnings=False,
     )
+    payload["structured_output"] = public_structured_output_payload(approval.structured_output)
     # Secret-scope provenance is private checkpoint evidence, not public
     # approval content.  Only a positively static scope proves that a policy's
     # argument-derived output cannot become a late-resolved workload secret.

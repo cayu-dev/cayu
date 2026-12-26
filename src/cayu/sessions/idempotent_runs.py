@@ -186,7 +186,7 @@ def _require_matching_request(session: Session, request: RunRequest) -> None:
             "has no recorded structured output to compare with this request"
             if stored is None
             else "was run with a different structured output than this request (schema, "
-            "name, strategy, retries or repair prompt)"
+            "name, strategy, retries, repair prompt, check or check argument)"
         )
         raise RunOnceMismatch(
             session.id,
