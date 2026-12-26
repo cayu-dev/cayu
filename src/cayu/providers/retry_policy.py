@@ -9,14 +9,36 @@ from pydantic import (
     StrictBool,
     StrictFloat,
     StrictInt,
+    StrictStr,
     field_validator,
     model_validator,
 )
+
+from cayu._validation import require_clean_nonblank
 
 DEFAULT_RETRYABLE_STATUS_CODES = (429, 500, 502, 503, 504, 529)
 # Rate-limit and overload statuses: the ones `max_retry_elapsed_s` paces.
 RATE_LIMIT_STATUS_CODES = (429, 503, 529)
 DEFAULT_MAX_RETRY_ELAPSED_S = 300.0
+
+
+class RetryErrorCode(BaseModel):
+    """One provider error code a `RetryPolicy` retries.
+
+    `code` is compared exactly with the code the provider sent
+    (`ModelProviderError.error_code`). With `status_code`, only an error with that
+    HTTP status matches; without it, the code matches whatever the status.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    code: StrictStr
+    status_code: StrictInt | None = Field(default=None, ge=100, le=599)
+
+    @field_validator("code")
+    @classmethod
+    def validate_code(cls, value: str) -> str:
+        return require_clean_nonblank(value, "code")
 
 
 class RetryPolicy(BaseModel):
@@ -47,6 +69,13 @@ class RetryPolicy(BaseModel):
     most `max_delay_s`), the budget is off and that backoff applies as written.
     Set `max_retry_elapsed_s` to keep a budget for such a policy.
 
+    `retry_on_error_codes` names provider error codes to retry even when the
+    provider's adapter says the error is final, for a gateway that passes a
+    transient upstream failure through as a refusal. The attempt, time and delay
+    limits above apply as to any retry. It acts only on proof that a streamed
+    request was refused before it ran (HTTP 400, 401, 402, 403, 404 or 429 in place
+    of the stream), and not on a context overflow or a policy, quota or limit refusal.
+
     Frozen: policies are immutable value objects, so they can be shared across
     attempts and sessions without per-attempt defensive copies.
     """
@@ -73,6 +102,11 @@ class RetryPolicy(BaseModel):
     retry_on_timeout: StrictBool = True
     retry_on_connection_error: StrictBool = True
     retry_on_rate_limit: StrictBool = True
+    # Left out when empty, so a policy that names no codes serializes, and is
+    # fingerprinted, as it was before the field existed.
+    retry_on_error_codes: tuple[RetryErrorCode, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
     @field_validator("retry_on_status_codes")
     @classmethod

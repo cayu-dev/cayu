@@ -75,6 +75,12 @@ _IDEMPOTENCY_KEY_PREFIX = "cayu-"
 # Gateway error codes that prove the request was not admitted or ran nothing, so a
 # retry is safe even without an Idempotency-Key. Every other Gateway code is final.
 _RETRYABLE_GATEWAY_CODES = frozenset({"rate_limited", "gateway_unavailable", "upstream_overloaded"})
+# The codes the Gateway documents as nothing having run or been sent, among those it calls
+# retryable. ``upstream_overloaded`` is not one: the supplier may have declined on its stream,
+# which is left unpriced. ``rate_limited`` is documented only as a request rate limit.
+_NOTHING_RAN_GATEWAY_CODES = frozenset(
+    {"admission_stale", "capacity_exhausted", "gateway_unavailable"}
+)
 # The catalog lookup (prices and served limits) has no run, so it retries under the policy
 # a model step gets when its run sets none: the same attempts, backoff and time budget
 # (`max_retry_elapsed_s`).
@@ -196,6 +202,10 @@ class HttpxGatewayTransport(HttpxChatCompletionsTransport):
         error = decoded.get("error") if decoded is not None else None
         _apply_gateway_verdict(failure, error, should_retry_header(response))
         _apply_gateway_refusal(failure, error)
+        # The Gateway's own code, not the supplier's that ``error_code`` may hold, says
+        # whether the request may have run. A code of another type says nothing.
+        own_code = error.get("code") if isinstance(error, Mapping) else None
+        failure._request_refused = type(own_code) is str and own_code in _NOTHING_RAN_GATEWAY_CODES
         return failure
 
     async def stream_chat_completions(

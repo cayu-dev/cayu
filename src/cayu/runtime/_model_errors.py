@@ -875,7 +875,7 @@ def copy_model_provider_error_control(error: ModelProviderError) -> ModelProvide
             return ModelContextOverflowError(message, **error_kwargs)._with_transport_fields(
                 payload
             )
-        return ModelProviderError(
+        copied = ModelProviderError(
             message,
             **error_kwargs,
             rejection_diagnostic=rejection_fields(payload),
@@ -884,6 +884,8 @@ def copy_model_provider_error_control(error: ModelProviderError) -> ModelProvide
             retryable=payload.get("retryable"),
             retry_after_s=payload.get("retry_after_s"),
         )._with_transport_fields(payload)
+        copied._request_refused = error._request_refused is True
+        return copied
     except DurableValueError:
         raise
     except Exception:
@@ -1051,7 +1053,7 @@ def model_provider_error_from_payload(
             error_code=_clean_payload_string(payload.get("provider_error_code")),
             request_id=_clean_payload_string(payload.get("request_id")),
         )._with_transport_fields(payload)
-    return ModelProviderError(
+    failure = ModelProviderError(
         message,
         provider=provider,
         status_code=_payload_status_code(payload.get("status_code")),
@@ -1064,6 +1066,8 @@ def model_provider_error_from_payload(
         retryable=_payload_retryable(payload.get("retryable")),
         retry_after_s=_payload_retry_after_s(payload.get("retry_after_s")),
     )._with_transport_fields(payload)
+    failure._request_refused = payload.get("request_refused") is True
+    return failure
 
 
 def runtime_owned_model_stream_error_event(

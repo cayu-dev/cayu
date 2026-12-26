@@ -618,7 +618,10 @@ async def test_abandoned_stream_drops_its_connection() -> None:
     assert "previous_response_id" not in server.sent_bodies[1]
 
 
-async def test_refused_handshake_is_classified_like_the_http_response() -> None:
+@pytest.mark.parametrize(("status", "code"), [(401, "invalid_api_key"), (504, "gateway_timeout")])
+async def test_refused_handshake_is_classified_like_the_http_response(
+    status: int, code: str
+) -> None:
     from websockets.datastructures import Headers
     from websockets.http11 import Response
 
@@ -627,12 +630,12 @@ async def test_refused_handshake_is_classified_like_the_http_response() -> None:
             {
                 "error": {
                     "type": "invalid_request_error",
-                    "code": "invalid_api_key",
+                    "code": code,
                     "message": "bad",
                 }
             }
         ).encode()
-        return Response(401, "Unauthorized", Headers({"content-type": "application/json"}), body)
+        return Response(status, "Refused", Headers({"content-type": "application/json"}), body)
 
     async def never(websocket: ServerConnection) -> None:  # pragma: no cover - refused first
         raise AssertionError("handshake should be refused")
@@ -647,10 +650,12 @@ async def test_refused_handshake_is_classified_like_the_http_response() -> None:
 
     error = events[-1]
     assert error.type is ModelStreamEventType.ERROR
-    assert error.payload["status_code"] == 401
+    assert error.payload["status_code"] == status
     assert error.payload["provider_api_classification_origin"] == "http"
     assert error.payload["provider_api_request_mode"] == "streaming"
     assert error.payload["retryable"] is False
+    # The request was never sent, whatever the status, so a retry policy may name the code.
+    assert error.payload["request_refused"] is True
     assert "sk-test-websocket-key" not in json.dumps(error.payload)
 
 

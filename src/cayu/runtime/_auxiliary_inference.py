@@ -55,6 +55,7 @@ from cayu.providers._credential_boundary import (
     release_provider_stream_cleanup,
     reserve_provider_stream_cleanup,
 )
+from cayu.providers._retry_codes import policy_retryable_error_code
 from cayu.providers.base import _copy_auxiliary_request
 from cayu.providers.deadlines import ProviderStreamDeadlineAdmission
 from cayu.providers.response import ModelResponse
@@ -1055,6 +1056,7 @@ class AuxiliaryInferenceOwner:
                     unknown_provider_error=(
                         provider_failure.status_code is None and provider_failure.retryable is None
                     ),
+                    error_code=policy_retryable_error_code(provider_failure),
                 )
                 if conclusive_failure and provider_failure is not None
                 else None

@@ -264,6 +264,35 @@ each provider's codes. The step is not retried on that model; with a
 `RunRequest.failover` it moves to the next configured target (the "Policy refusals"
 section of `docs/provider-error-diagnostics.md`).
 
+A gateway in front of a provider can pass a failed upstream request through with a
+status that normally means a refusal, such as HTTP 403 with
+`{"error": {"type": "server_error", "code": "upstream_error"}}`. Cayu treats that as
+final. When you know the next request usually works, name the code:
+
+```python
+from cayu.providers import RetryErrorCode, RetryPolicy
+
+policy = RetryPolicy(
+    retry_on_error_codes=(RetryErrorCode(code="upstream_error", status_code=403),)
+)
+```
+
+The code is compared exactly with the provider's `error_code`. Without `status_code` it
+matches whatever the status. A named code wins over the adapter's or the server's "do
+not retry"; every other error, a plain 403 included, is classified as before. The
+policy's attempt, time and delay limits apply, and each retry reserves budget like any
+other. The `model.retry` event names the code in `matched_error_code`, with `reason`
+`error_code` when nothing else made the error retryable. Naming a code acts only
+on proof that the request was refused before it ran: HTTP 400, 401, 402, 403, 404 or 429
+in place of the stream. Any other status, an error inside a stream, and every error of a
+provider with `streaming=False` keep the provider's verdict, since the model may have run.
+Through the Cayu Gateway the proof is its own code instead: `admission_stale`,
+`capacity_exhausted` or `gateway_unavailable`. A context overflow and a policy, quota or
+limit refusal are never retried this way. A named code does not make the error eligible
+for a fallback target.
+Every release that reads a saved session must know the field, so roll out the release
+to all workers before you name a code.
+
 The default budget never shortens a policy's own backoff. If you don't set
 `max_retry_elapsed_s` and the policy's delays (each plus `jitter_s`, at most
 `max_delay_s`) can add up to more than 300 seconds across its attempts, the

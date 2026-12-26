@@ -28,6 +28,7 @@ from cayu.providers._credential_boundary import (
     release_provider_stream_cleanup,
     reserve_provider_stream_cleanup,
 )
+from cayu.providers._retry_codes import policy_retryable_error_code
 from cayu.providers.base import ModelStreamDeadlineError, _copy_auxiliary_request
 from cayu.providers.deadlines import ProviderStreamDeadlineAdmission
 from cayu.providers.response import ModelResponse
@@ -600,6 +601,7 @@ class ProviderCompletionVerifierRuntime:
                 unknown_provider_error=(
                     provider_failure.status_code is None and provider_failure.retryable is None
                 ),
+                error_code=policy_retryable_error_code(provider_failure),
             )
             settlement = unsuccessful(
                 CompletionVerifierDispatchOutcome.FAILED,

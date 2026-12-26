@@ -83,6 +83,7 @@ from cayu.messages import (
     copy_message_part,
 )
 from cayu.providers._api_error_diagnostics import PRE_OUTPUT_REFUSAL_STATUS_CODES, is_http_refusal
+from cayu.providers._retry_codes import policy_retryable_error_code
 from cayu.providers.base import (
     ModelCompletion,
     ModelContextOverflowError,
@@ -5220,6 +5221,7 @@ async def _run_compaction_model(
                         elapsed_s=max(
                             0.0, asyncio.get_running_loop().time() - retry_window_started_at
                         ),
+                        error_code=policy_retryable_error_code(provider_error),
                     )
                 # Classify every provider failure (except stream deadlines) so terminal
                 # compaction and session failure records retain provider_error_code even

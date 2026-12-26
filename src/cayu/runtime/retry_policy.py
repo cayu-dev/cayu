@@ -5,6 +5,7 @@ import random
 import re
 from typing import Any
 
+from cayu.providers._retry_codes import OTHER_RECOVERY_ERROR_CODES
 from cayu.providers._retry_decision import RetryDecision as RetryDecision
 from cayu.providers._retry_decision import RetryDisposition as RetryDisposition
 from cayu.providers._retry_decision import RetryReason as RetryReason
@@ -13,6 +14,7 @@ from cayu.providers.retry_policy import (
     DEFAULT_RETRYABLE_STATUS_CODES as DEFAULT_RETRYABLE_STATUS_CODES,
 )
 from cayu.providers.retry_policy import RATE_LIMIT_STATUS_CODES as RATE_LIMIT_STATUS_CODES
+from cayu.providers.retry_policy import RetryErrorCode as RetryErrorCode
 from cayu.providers.retry_policy import RetryPolicy as RetryPolicy
 from cayu.providers.retry_policy import copy_retry_policy as copy_retry_policy
 
@@ -63,6 +65,7 @@ def retry_decision(
     retryable_output: bool = False,
     suppression: RetrySuppression | None = None,
     elapsed_s: float | None = None,
+    error_code: str | None = None,
 ) -> RetryDecision:
     """Classify one failed model attempt into a retry decision.
 
@@ -84,6 +87,10 @@ def retry_decision(
     `elapsed_s` is the time since the model step's first attempt started. With
     it, a rate-limit or overload failure is paced by the policy's
     `max_retry_elapsed_s`; without it the budget does not apply.
+    `error_code` is the provider's own code, matched against the policy's
+    `retry_on_error_codes`. Pass it only for a request the provider refused instead of
+    answering. A match overrides `retryable=False` and is reported as
+    `matched_error_code`; suppression and every limit still apply.
     """
 
     policy = copy_retry_policy(policy)
@@ -118,6 +125,7 @@ def retry_decision(
         error=error,
         status_code=status_code,
         retryable=retryable,
+        error_code=error_code,
     )
     if (
         retryable_output
@@ -143,7 +151,7 @@ def retry_decision(
         effective_max_attempts = policy.max_attempts
     can_retry = reason is not None and attempt < effective_max_attempts
     budget_remaining_s = (
-        _rate_limit_budget_remaining(policy, reason, classified_status, elapsed_s)
+        _rate_limit_budget_remaining(policy, reason, classified_status, elapsed_s, error)
         if can_retry
         else None
     )
@@ -196,6 +204,12 @@ def retry_decision(
         next_attempt=attempt + 1 if can_retry else None,
         max_attempts=policy.max_attempts,
         effective_max_attempts=effective_max_attempts,
+        matched_error_code=(
+            error_code
+            if reason is not None
+            and _policy_names_error_code(policy, error_code, status_code, error)
+            else None
+        ),
     )
 
 
@@ -205,6 +219,7 @@ def classify_retryable_error(
     error: str,
     status_code: int | None = None,
     retryable: bool | None = None,
+    error_code: str | None = None,
 ) -> tuple[RetryReason | None, int | None]:
     """Classify a failure into a retry reason and effective HTTP status code.
 
@@ -213,8 +228,47 @@ def classify_retryable_error(
     provider's own tri-state verdict: `False` short-circuits to a terminal
     decision, `True` is honored as a transient failure when neither the status
     code nor the message text already matched a configured pattern.
+
+    An `error_code` the policy names in `retry_on_error_codes` is retried when
+    nothing else made the failure retryable, `retryable=False` included. It does
+    not override a permanent quota or billing error, a policy refusal or a context
+    overflow.
     """
 
+    reason, effective_status = _classify_without_error_code(
+        policy=policy, error=error, status_code=status_code, retryable=retryable
+    )
+    if error_code is not None and type(error_code) is not str:
+        raise TypeError("error_code must be a string or None.")
+    if reason is None and _policy_names_error_code(policy, error_code, status_code, error):
+        reason = RetryReason.ERROR_CODE
+    return reason, effective_status
+
+
+def _policy_names_error_code(
+    policy: RetryPolicy, error_code: str | None, status_code: int | None, error: str
+) -> bool:
+    return (
+        error_code is not None
+        and error_code not in OTHER_RECOVERY_ERROR_CODES
+        and any(
+            named.code == error_code and named.status_code in (None, status_code)
+            for named in policy.retry_on_error_codes
+        )
+        and not _is_permanent_provider_error(
+            status_code=status_code if status_code is not None else _http_status_code(error),
+            normalized_error=f"{error}\n{error_code}".lower(),
+        )
+    )
+
+
+def _classify_without_error_code(
+    *,
+    policy: RetryPolicy,
+    error: str,
+    status_code: int | None,
+    retryable: bool | None,
+) -> tuple[RetryReason | None, int | None]:
     policy = copy_retry_policy(policy)
     if type(error) is not str:
         raise TypeError("error must be a string.")
@@ -304,7 +358,9 @@ def retry_event_payload(
 
 def retry_diagnostic_payload(decision: RetryDecision) -> dict[str, Any]:
     """Content-free decision evidence shared by error, retry, and discard events."""
+    matched = decision.matched_error_code
     return {
+        **({} if matched is None else {"matched_error_code": matched}),
         "retry": decision.retry,
         "retry_disposition": decision.disposition.value,
         "retry_suppression": None if decision.suppression is None else decision.suppression.value,
@@ -333,11 +389,17 @@ def _rate_limit_budget_remaining(
     reason: RetryReason | None,
     status_code: int | None,
     elapsed_s: float | None,
+    error: str,
 ) -> float | None:
     """Seconds left in the rate-limit time budget, or None when it does not apply."""
 
     if policy.max_retry_elapsed_s is None or elapsed_s is None:
         return None
+    if reason is RetryReason.ERROR_CODE and (
+        RetryReason.RATE_LIMIT in _recognized_message_retry_reasons(error.lower())
+    ):
+        # Only the named code allowed the retry; the message still says what it waits for.
+        reason = RetryReason.RATE_LIMIT
     if reason is not RetryReason.RATE_LIMIT and status_code not in RATE_LIMIT_STATUS_CODES:
         return None
     return policy.max_retry_elapsed_s - float(elapsed_s)

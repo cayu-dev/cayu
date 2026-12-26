@@ -167,6 +167,7 @@ from cayu.providers._http import (
     bind_provider_error_workload_redactor,
     reset_provider_error_workload_redactor,
 )
+from cayu.providers._retry_codes import policy_retryable_error_code
 from cayu.providers._thinking import copy_preflight_thinking
 from cayu.providers.base import (
     CALL_TOOL_CORE_CALLABLE_OPTION,
@@ -2252,6 +2253,7 @@ class ModelStepExecutor:
                         unknown_provider_error=unknown_provider_error,
                         suppression=_attempt_retry_suppression(exc),
                         elapsed_s=retry_elapsed_s(),
+                        error_code=policy_retryable_error_code(exc.cause),
                     )
                 elif (
                     decision.attempt != attempt

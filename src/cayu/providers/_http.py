@@ -29,7 +29,11 @@ import httpx
 
 from cayu._exception_state import exception_state_contains
 from cayu._validation import require_clean_nonblank, require_nonblank
-from cayu.providers._api_error_diagnostics import api_error_diagnostic_fields, transport_fields
+from cayu.providers._api_error_diagnostics import (
+    PRE_OUTPUT_REFUSAL_STATUS_CODES,
+    api_error_diagnostic_fields,
+    transport_fields,
+)
 from cayu.providers._config import positive_finite_seconds
 from cayu.providers._credential_boundary import (
     ProviderStreamCleanupError,
@@ -651,6 +655,7 @@ async def request_json(
             exc.response,
             message,
             streaming=False,
+            method=method,
             api_error=api_error,
             api_error_from_response=api_error_from_response,
         ) from exc
@@ -866,6 +871,7 @@ async def stream_sse_json_events(
                         httpx.Response(response.status_code, headers=response.headers),
                         message,
                         streaming=True,
+                        method=method,
                         api_error=api_error,
                         api_error_from_response=None,
                         request_redactor=request_credential_redactor(response),
@@ -874,6 +880,7 @@ async def stream_sse_json_events(
                     error_response,
                     message,
                     streaming=True,
+                    method=method,
                     api_error=api_error,
                     api_error_from_response=api_error_from_response,
                     request_redactor=request_credential_redactor(response),
@@ -991,6 +998,7 @@ def _response_api_error(
     message: str,
     *,
     streaming: bool,
+    method: str,
     api_error: Callable[..., Exception],
     api_error_from_response: _ApiErrorFromResponse | None,
     request_redactor: SecretRedactor | None = None,
@@ -1009,6 +1017,14 @@ def _response_api_error(
     if isinstance(error, ModelProviderError):
         error._api_request_mode = "streaming" if streaming else "non_streaming"
         error._api_transport_origin = "http"
+        if error._request_refused is None:
+            # Only the POST that asks for a response, since a refused read says nothing
+            # about it, and only what the shared rule for a streamed request proves.
+            error._request_refused = (
+                streaming
+                and method == "POST"
+                and response.status_code in PRE_OUTPUT_REFUSAL_STATUS_CODES
+            )
         _PROVIDER_ERROR_REQUEST_REDACTORS[error] = (
             request_credential_redactor(response) if request_redactor is None else request_redactor
         )
@@ -1607,7 +1623,7 @@ def credential_safe_provider_exception(
             retryable=False,
             retry_after_s=source.retry_after_s if source is not None else None,
         )
-    return ModelProviderError(
+    safe = ModelProviderError(
         message,
         **common,
         rejection_diagnostic=rejection_fields(
@@ -1630,6 +1646,8 @@ def credential_safe_provider_exception(
         retryable=source.retryable if source is not None else None,
         retry_after_s=source.retry_after_s if source is not None else None,
     )
+    safe._request_refused = source._request_refused if source is not None else None
+    return safe
 
 
 def _public_error_redactor(

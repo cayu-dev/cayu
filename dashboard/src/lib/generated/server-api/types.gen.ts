@@ -21786,6 +21786,26 @@ export type RetireKnowledgeResponse = {
 };
 
 /**
+ * RetryErrorCode
+ *
+ * One provider error code a `RetryPolicy` retries.
+ *
+ * `code` is compared exactly with the code the provider sent
+ * (`ModelProviderError.error_code`). With `status_code`, only an error with that
+ * HTTP status matches; without it, the code matches whatever the status.
+ */
+export type RetryErrorCode = {
+    /**
+     * Code
+     */
+    code: string;
+    /**
+     * Status Code
+     */
+    status_code?: number | null;
+};
+
+/**
  * RetryPolicy
  *
  * Retry controls for one provider model step.
@@ -21814,6 +21834,13 @@ export type RetireKnowledgeResponse = {
  * `initial_delay_s` growing by `backoff_multiplier`, plus `jitter_s`, each at
  * most `max_delay_s`), the budget is off and that backoff applies as written.
  * Set `max_retry_elapsed_s` to keep a budget for such a policy.
+ *
+ * `retry_on_error_codes` names provider error codes to retry even when the
+ * provider's adapter says the error is final, for a gateway that passes a
+ * transient upstream failure through as a refusal. The attempt, time and delay
+ * limits above apply as to any retry. It acts only on proof that a streamed
+ * request was refused before it ran (HTTP 400, 401, 402, 403, 404 or 429 in place
+ * of the stream), and not on a context overflow or a policy, quota or limit refusal.
  *
  * Frozen: policies are immutable value objects, so they can be shared across
  * attempts and sessions without per-attempt defensive copies.
@@ -21851,6 +21878,10 @@ export type RetryPolicy = {
      * Retry On Connection Error
      */
     retry_on_connection_error?: boolean;
+    /**
+     * Retry On Error Codes
+     */
+    retry_on_error_codes?: Array<RetryErrorCode>;
     /**
      * Retry On Rate Limit
      */

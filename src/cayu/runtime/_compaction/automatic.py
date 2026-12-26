@@ -1466,6 +1466,7 @@ class AutomaticCompactionRun:
                             "retry_disposition",
                             "retry_suppression",
                             "provider_retryable",
+                            "matched_error_code",
                             "effective_max_attempts",
                             "reason",
                         )

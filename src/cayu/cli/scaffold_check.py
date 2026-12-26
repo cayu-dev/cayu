@@ -2959,8 +2959,10 @@ _RETRY_POLICY_FIELDS = frozenset(
         "retry_on_timeout",
         "retry_on_connection_error",
         "retry_on_rate_limit",
+        "retry_on_error_codes",
     }
 )
+_RETRY_ERROR_CODE_FIELDS = frozenset({"code", "status_code"})
 _TASK_RETRY_BUDGET_FIELDS = frozenset({"max_attempts", "max_elapsed_seconds"})
 _TASK_RETRY_POLICY_FIELDS = frozenset(
     {
@@ -2995,6 +2997,8 @@ _TASK_RETRY_BUDGET_IMPORTS = frozenset(
 _CAYU_CONFIGURATION_MODELS: Mapping[tuple[str, str | None], frozenset[str]] = {
     ("cayu.providers", "RetryPolicy"): _RETRY_POLICY_FIELDS,
     ("cayu.providers.retry_policy", "RetryPolicy"): _RETRY_POLICY_FIELDS,
+    ("cayu.providers", "RetryErrorCode"): _RETRY_ERROR_CODE_FIELDS,
+    ("cayu.providers.retry_policy", "RetryErrorCode"): _RETRY_ERROR_CODE_FIELDS,
     **dict.fromkeys(_TASK_RETRY_BUDGET_IMPORTS, _TASK_RETRY_BUDGET_FIELDS),
     ("cayu.tasks", "TaskRetryPolicy"): _TASK_RETRY_POLICY_FIELDS,
     ("cayu.tasks.records", "TaskRetryPolicy"): _TASK_RETRY_POLICY_FIELDS,
@@ -3110,6 +3114,20 @@ def _stdlib_declaration_is_inert(
                     and _trusted_symbol(keyword.value.func, imports, rebound, root)
                     == ("decimal", "Decimal")
                     and _stdlib_value_is_inert(keyword.value, imports, rebound, root)
+                )
+                or (
+                    # A tuple of nested models: RetryPolicy(retry_on_error_codes=(...)).
+                    keyword.arg == "retry_on_error_codes"
+                    and isinstance(keyword.value, ast.Tuple)
+                    and all(
+                        isinstance(item, ast.Call)
+                        and _CAYU_CONFIGURATION_MODELS.get(
+                            _trusted_symbol(item.func, imports, rebound, root) or ("", None)
+                        )
+                        is _RETRY_ERROR_CODE_FIELDS
+                        and _stdlib_declaration_is_inert(item, imports, rebound, root, proofs)
+                        for item in keyword.value.elts
+                    )
                 )
             )
             for keyword in call.keywords

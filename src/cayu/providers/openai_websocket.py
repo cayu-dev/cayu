@@ -52,7 +52,7 @@ from cayu.providers._http import (
 )
 from cayu.providers._openai_search_trace import ResponseStructureTrace
 from cayu.providers._sse import DEFAULT_SSE_MAX_EVENT_BYTES
-from cayu.providers.base import ModelStreamDeadlineError
+from cayu.providers.base import ModelProviderError, ModelStreamDeadlineError
 from cayu.providers.deadlines import (
     ProviderDeadlineKind,
     ProviderStreamDeadlineController,
@@ -403,13 +403,18 @@ def _handshake_status_error(
         f"OpenAI API request failed with HTTP {response.status_code}: "
         f"{_safe_error_response_text(response)}"
     )
-    return _response_api_error(
+    error = _response_api_error(
         response,
         message,
         streaming=True,
+        method="GET",
         api_error=OpenAIAPIError,
         api_error_from_response=_openai_api_error_from_response,
     )
+    if isinstance(error, ModelProviderError):
+        # The request is only sent once the handshake succeeds, so none was.
+        error._request_refused = True
+    return error
 
 
 class WebSocketOpenAITransport:

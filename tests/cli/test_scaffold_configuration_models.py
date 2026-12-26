@@ -11,7 +11,7 @@ from cayu.cli.scaffold_check import (
     _CAYU_CONFIGURATION_MODELS,
     _check_import_inertness,
 )
-from cayu.providers import RetryPolicy
+from cayu.providers import RetryErrorCode, RetryPolicy
 from cayu.tasks import TaskRetryBudget, TaskRetryPolicy
 
 
@@ -38,7 +38,7 @@ from decimal import Decimal
 
 from cayu.budgets import RunLimits
 from cayu.budgets.run_limits import RunLimits as Limits
-from cayu.providers import RetryPolicy
+from cayu.providers import RetryErrorCode, RetryPolicy
 from cayu.tasks import TaskRetryBudget, TaskRetryPolicy
 from cayu.tasks.retry_budgets import TaskRetryBudget as Budget
 
@@ -56,6 +56,9 @@ POLICY = TaskRetryPolicy(
 LIMITS = RunLimits(max_total_tokens=100_000, scope="session", on_limit="finish")
 ALIASED_LIMITS = Limits(max_tool_calls=20)
 PROVIDER_RETRY = RetryPolicy(max_attempts=3, retry_on_status_codes=(429, 503))
+CODED_RETRY = RetryPolicy(
+    retry_on_error_codes=(RetryErrorCode(code="upstream_error", status_code=403),)
+)
 """
     assert _findings(tmp_path, source) == []
 
@@ -116,7 +119,20 @@ def test_project_local_cayu_module_is_not_trusted(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("model", [RetryPolicy, TaskRetryBudget, TaskRetryPolicy, RunLimits])
+def test_computed_nested_error_code_stays_rejected(tmp_path):
+    source = (
+        "from cayu.providers import RetryErrorCode, RetryPolicy\n"
+        "from vendor import load\n"
+        "RETRY = RetryPolicy(retry_on_error_codes=(RetryErrorCode(code=load()),))\n"
+    )
+    assert ("SCAFFOLD_IMPORT_SIDE_EFFECT", "operations/task_health.py:3") in [
+        (code, path) for code, path, _reason in _findings(tmp_path, source)
+    ]
+
+
+@pytest.mark.parametrize(
+    "model", [RetryErrorCode, RetryPolicy, TaskRetryBudget, TaskRetryPolicy, RunLimits]
+)
 def test_reviewed_fields_match_each_configuration_model(model):
     # A new field must be reviewed in the check before literal construction admits it.
     reviewed = {

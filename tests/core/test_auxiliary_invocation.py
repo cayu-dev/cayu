@@ -26,7 +26,7 @@ from cayu.providers import (
 from cayu.providers.base import TargetedToolProjectionRequest, ToolDiscoveryProjectionRequest
 from cayu.providers.deadlines import ProviderStreamDeadlines
 from cayu.providers.response import ModelResponse
-from cayu.providers.retry_policy import RetryPolicy
+from cayu.providers.retry_policy import RetryErrorCode, RetryPolicy
 from cayu.runtime import _tool_execution
 from cayu.runtime._auxiliary_invocation import AuxiliaryInferenceScope, AuxiliaryInvocationPolicy
 from cayu.runtime._tool_invocation.invocation import ToolInvocation
@@ -1707,7 +1707,9 @@ def test_auxiliary_attempt_runs_provider_and_publishes_before_tool_returns(
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
-@pytest.mark.parametrize("scenario", ["retry", "exhausted", "budget", "backoff_deadline"])
+@pytest.mark.parametrize(
+    "scenario", ["retry", "coded", "coded_unproven", "exhausted", "budget", "backoff_deadline"]
+)
 def test_public_auxiliary_retry_retains_each_attempt_and_readmits(
     sqlite_resources, backend, scenario
 ):
@@ -1723,6 +1725,8 @@ def test_public_auxiliary_retry_retains_each_attempt_and_readmits(
         timeout_seconds=3 if scenario == "backoff_deadline" else 10,
     )
     failures = []
+    coded = scenario in {"coded", "coded_unproven"}
+    retried = scenario in {"retry", "coded"}
 
     class Summarize(Tool):
         spec = ToolSpec(
@@ -1762,9 +1766,13 @@ def test_public_auxiliary_retry_retains_each_attempt_and_readmits(
                         "temporary overload",
                         provider="fake",
                         status_code=503,
-                        retryable=True,
+                        error_code="upstream_error" if coded else None,
+                        retryable=not coded,
                         retry_after_s=10 if scenario == "backoff_deadline" else 0,
                     )
+                    if scenario == "coded":
+                        # As the HTTP code marks an error status in place of a response.
+                        error._request_refused = True
                     event = ModelStreamEvent.error("temporary overload", cause=error)
                     event.payload["usage"] = {"input_tokens": 3, "output_tokens": 2}
                     yield event
@@ -1850,13 +1858,16 @@ def test_public_auxiliary_retry_retains_each_attempt_and_readmits(
                         max_attempts=1 if scenario == "exhausted" else 2,
                         initial_delay_s=0.0,
                         jitter_s=0.0,
+                        retry_on_error_codes=(
+                            (RetryErrorCode(code="upstream_error"),) if coded else ()
+                        ),
                     ),
                     messages=[Message.text("user", "go")],
                     limits=RunLimits(max_total_tokens=26 if scenario == "budget" else 100),
                 )
             )
         ]
-        expected_attempts = 2 if scenario == "retry" else 1
+        expected_attempts = 2 if retried else 1
         assert provider.nested == expected_attempts, [
             (event.type, event.payload.get("error"), event.payload.get("message"))
             for event in events[-3:]
@@ -1867,11 +1878,16 @@ def test_public_auxiliary_retry_retains_each_attempt_and_readmits(
         ]
         assert len(auxiliary) == expected_attempts
         assert [event.payload["auxiliary_outcome"] for event in auxiliary] == (
-            ["failed", "completed"] if scenario == "retry" else ["failed"]
+            ["failed", "completed"] if retried else ["failed"]
         )
         assert auxiliary[0].payload["provider_error"]["status_code"] == 503
         assert auxiliary[0].payload["retry_decision"]["attempt"] == 1
-        assert auxiliary[0].payload["retry_decision"]["retry"] is (scenario != "exhausted")
+        assert auxiliary[0].payload["retry_decision"]["retry"] is (
+            scenario not in {"exhausted", "coded_unproven"}
+        )
+        assert auxiliary[0].payload["retry_decision"].get("matched_error_code") == (
+            "upstream_error" if scenario == "coded" else None
+        )
         assert auxiliary[0].payload["usage_status"] == "observed"
         # Public projection deliberately hides private authority. Distinct
         # attempt identity is asserted below against the durable observations.
@@ -1882,9 +1898,9 @@ def test_public_auxiliary_retry_retains_each_attempt_and_readmits(
             and event.payload["model_step_id"] == PRIVATE_EVENT_AUTHORITY
             for event in auxiliary
         )
-        if scenario == "retry":
+        if retried:
             assert not failures
-        elif scenario == "exhausted":
+        elif scenario in {"exhausted", "coded_unproven"}:
             assert len(failures) == 1 and isinstance(failures[0], ModelProviderError)
             assert failures[0].status_code == 503
         elif scenario == "backoff_deadline":
@@ -1923,7 +1939,7 @@ def test_public_auxiliary_retry_retains_each_attempt_and_readmits(
         assert len({event.id for event in stored_auxiliary}) == expected_attempts
         usage = await app.get_session_usage("auxiliary-retry")
         assert usage.model_steps == 2
-        assert usage.usage.total_tokens == (20 if scenario == "retry" else 9)
+        assert usage.usage.total_tokens == (20 if retried else 9)
         report = await runtime_evidence(
             app,
             RuntimeEvidenceRequest(

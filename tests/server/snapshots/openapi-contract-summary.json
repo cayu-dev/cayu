@@ -29069,9 +29069,37 @@
       "title": "RetireKnowledgeResponse",
       "type": "object"
     },
+    "RetryErrorCode": {
+      "additionalProperties": false,
+      "description": "One provider error code a `RetryPolicy` retries.\n\n`code` is compared exactly with the code the provider sent\n(`ModelProviderError.error_code`). With `status_code`, only an error with that\nHTTP status matches; without it, the code matches whatever the status.",
+      "properties": {
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "status_code": {
+          "anyOf": [
+            {
+              "maximum": 599.0,
+              "minimum": 100.0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Status Code"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "title": "RetryErrorCode",
+      "type": "object"
+    },
     "RetryPolicy": {
       "additionalProperties": false,
-      "description": "Retry controls for one provider model step.\n\n`max_attempts` includes the initial attempt. The default permits five total\nattempts for classified transient provider failures; other failures get 7.5\nto 9.5 seconds of backoff in all. `cayu guide providers#provider-retries`\nshows how to wait out longer outages. Unknown provider failures retain the\nstricter `max_unknown_attempts` ceiling.\n\n`max_retry_elapsed_s` is a time budget for rate-limit and overload failures\n(HTTP 429, 503 and 529, or a provider rate-limit message), counted from the\nstart of the model step's first attempt; 300 seconds by default, `None`\nturns it off. The first such retry uses ordinary backoff. Each later one\nwaits at least its share of the time left, spread over the attempts left\nand growing by `backoff_multiplier`, so a sustained limit is waited out\ninstead of exhausting the attempts in seconds. No retry waits longer than\n`max_delay_s` (60 seconds by default) or the time left, and once the budget\nis spent the step stops retrying them. `max_attempts` still bounds the\nattempts, and a zero `initial_delay_s` still never waits. The budget\napplies to agent model steps and automatic compaction.\n\nThe default budget never cuts a policy's own backoff short: when\n`max_retry_elapsed_s` is not set and the attempts and delays can wait\nlonger than 300 seconds in all (`max_attempts - 1` delays of\n`initial_delay_s` growing by `backoff_multiplier`, plus `jitter_s`, each at\nmost `max_delay_s`), the budget is off and that backoff applies as written.\nSet `max_retry_elapsed_s` to keep a budget for such a policy.\n\nFrozen: policies are immutable value objects, so they can be shared across\nattempts and sessions without per-attempt defensive copies.",
+      "description": "Retry controls for one provider model step.\n\n`max_attempts` includes the initial attempt. The default permits five total\nattempts for classified transient provider failures; other failures get 7.5\nto 9.5 seconds of backoff in all. `cayu guide providers#provider-retries`\nshows how to wait out longer outages. Unknown provider failures retain the\nstricter `max_unknown_attempts` ceiling.\n\n`max_retry_elapsed_s` is a time budget for rate-limit and overload failures\n(HTTP 429, 503 and 529, or a provider rate-limit message), counted from the\nstart of the model step's first attempt; 300 seconds by default, `None`\nturns it off. The first such retry uses ordinary backoff. Each later one\nwaits at least its share of the time left, spread over the attempts left\nand growing by `backoff_multiplier`, so a sustained limit is waited out\ninstead of exhausting the attempts in seconds. No retry waits longer than\n`max_delay_s` (60 seconds by default) or the time left, and once the budget\nis spent the step stops retrying them. `max_attempts` still bounds the\nattempts, and a zero `initial_delay_s` still never waits. The budget\napplies to agent model steps and automatic compaction.\n\nThe default budget never cuts a policy's own backoff short: when\n`max_retry_elapsed_s` is not set and the attempts and delays can wait\nlonger than 300 seconds in all (`max_attempts - 1` delays of\n`initial_delay_s` growing by `backoff_multiplier`, plus `jitter_s`, each at\nmost `max_delay_s`), the budget is off and that backoff applies as written.\nSet `max_retry_elapsed_s` to keep a budget for such a policy.\n\n`retry_on_error_codes` names provider error codes to retry even when the\nprovider's adapter says the error is final, for a gateway that passes a\ntransient upstream failure through as a refusal. The attempt, time and delay\nlimits above apply as to any retry. It acts only on proof that a streamed\nrequest was refused before it ran (HTTP 400, 401, 402, 403, 404 or 429 in place\nof the stream), and not on a context overflow or a policy, quota or limit refusal.\n\nFrozen: policies are immutable value objects, so they can be shared across\nattempts and sessions without per-attempt defensive copies.",
       "properties": {
         "backoff_multiplier": {
           "default": 2.0,
@@ -29133,6 +29161,14 @@
           "default": true,
           "title": "Retry On Connection Error",
           "type": "boolean"
+        },
+        "retry_on_error_codes": {
+          "default": [],
+          "items": {
+            "$ref": "#/components/schemas/RetryErrorCode"
+          },
+          "title": "Retry On Error Codes",
+          "type": "array"
         },
         "retry_on_rate_limit": {
           "default": true,

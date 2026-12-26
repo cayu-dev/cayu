@@ -280,6 +280,7 @@ def _append_retry_diagnostics(
         "retry_disposition",
         "retry_suppression",
         "provider_retryable",
+        "matched_error_code",
         "attempt",
         "max_attempts",
         "effective_max_attempts",

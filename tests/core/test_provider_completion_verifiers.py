@@ -18,7 +18,7 @@ from cayu.budgets.pricing import ModelPrice, PriceBook
 from cayu.budgets.usage import UsageMetrics
 from cayu.messages import Message, MessageRole, TextPart, ToolResultPart
 from cayu.providers import ModelProvider, ModelProviderError, ModelRequest, ModelStreamEvent
-from cayu.providers.retry_policy import RetryPolicy
+from cayu.providers.retry_policy import RetryErrorCode, RetryPolicy
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.storage.sqlite import SQLiteTaskStore
 from cayu.tasks.completion_verifier_dispatches import (
@@ -519,6 +519,43 @@ def test_retryable_provider_failure_retries_inside_one_execution(
             assert summary.outcomes == {"completed": 1, "failed": 1}
         finally:
             await _close(store)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_named_error_code_retries_only_a_proven_refusal(refused: bool) -> None:
+    async def scenario() -> None:
+        store = InMemoryTaskStore()
+        contract = _contract("coded")
+        proposal_id = await _proposal(store, contract, "coded")
+        error = ModelProviderError(
+            "refused",
+            provider="scripted",
+            status_code=403,
+            error_code="upstream_error",
+            retryable=False,
+        )
+        # As the HTTP code marks an error status in place of a response.
+        error._request_refused = refused
+        provider = CountingProvider(
+            [ModelStreamEvent.error("refused", cause=error)], _completion(_answer())
+        )
+        policy = RetryPolicy(
+            max_attempts=2,
+            max_unknown_attempts=1,
+            initial_delay_s=0.0,
+            jitter_s=0.0,
+            retry_on_error_codes=(RetryErrorCode(code="upstream_error"),),
+        )
+        app = _app(store, provider, Judge(_target(retry_policy=policy)))
+        if refused:
+            decision = await app.verify_completion_proposal(_execution(proposal_id))
+            assert decision.verdict is CompletionVerdict.ACCEPTED
+        else:
+            with pytest.raises(ProviderCompletionVerifierDispatchError):
+                await app.verify_completion_proposal(_execution(proposal_id))
+        assert provider.calls == (2 if refused else 1)
 
     asyncio.run(scenario())
 

@@ -692,7 +692,14 @@ def _retry_attempt_payload(
     decision: RetryDecision | None = None,
 ) -> dict[str, Any]:
     enriched = dict(payload)
-    for key in ("retry", "retry_disposition", "retry_suppression", "provider_retryable"):
+    for key in (
+        "request_refused",
+        "matched_error_code",
+        "retry",
+        "retry_disposition",
+        "retry_suppression",
+        "provider_retryable",
+    ):
         enriched.pop(key, None)
     strip_runtime_owned_execution_identity(enriched)
     enriched["step"] = step

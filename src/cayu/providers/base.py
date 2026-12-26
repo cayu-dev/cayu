@@ -413,6 +413,10 @@ class ModelProviderError(RuntimeError):
     # Only a transport that observed the request can supply this diagnostic.
     _api_request_mode: str | None = None
     _api_transport_origin: str | None = None
+    # True when the code that read the answer has proof that the provider refused the
+    # model request before running it. Without it, a retry policy cannot override
+    # ``retryable``.
+    _request_refused: bool | None = None
 
     def __init__(
         self,
@@ -1344,6 +1348,9 @@ class ModelStreamEvent(BaseModel):
             payload["error_type"] = type(cause).__name__
             if isinstance(cause, ModelProviderError):
                 payload.update(cause.error_payload_fields())
+                if cause._request_refused is True:
+                    # For the runtime's retry decision only; it is not published.
+                    payload["request_refused"] = True
             if isinstance(cause, ModelContextOverflowError):
                 payload["context_overflow"] = True
         return cls(
