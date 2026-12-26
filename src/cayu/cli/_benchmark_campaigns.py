@@ -40,11 +40,19 @@ def add_benchmark_arguments(run: argparse.ArgumentParser, inner) -> None:
         action="store_true",
         help="Persist a packaged campaign without dispatching it; use eval resume to start it.",
     )
-    run.add_argument("--trials", type=int, help="Independent trials per package case.")
+    run.add_argument(
+        "--trials",
+        type=int,
+        help=(
+            "Independent trials per case of a direct suite or a package; overrides the plan's "
+            "trial policy. Without --minimum-passed-trials, a direct suite's new count needs "
+            "every trial to pass."
+        ),
+    )
     run.add_argument(
         "--minimum-passed-trials",
         type=int,
-        help="Passed trials needed by the package's native trial policy.",
+        help="Passed trials each case of a direct suite or a package needs.",
     )
     run.add_argument(
         "--max-steps", type=int, help="Narrow the packaged target's per-trial model-step limit."
@@ -179,8 +187,6 @@ def require_package_for_benchmark_options(args) -> None:
         for name in (
             "benchmark_case_ids",
             "campaign_directory",
-            "trials",
-            "minimum_passed_trials",
             "max_steps",
             "max_total_tokens",
             "max_tool_calls",

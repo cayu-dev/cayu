@@ -66,9 +66,12 @@ overall deadlines still stop admission, without extending those deadlines.
 This experimental control paces trial starts, not provider requests, and does
 not establish the cause of provider failures.
 
-Direct JSON reports record `metadata.cayu_launch_scheduling`; corpus execution
-JSON reports record `launch_scheduling` (included in the result's content
-revision). Both include `stagger_seconds` and an `admissions` array with case ID,
+Direct JSON reports record a summary in `metadata.cayu_launch_scheduling`:
+`stagger_seconds`, `admission_count`, `first_admitted_at`, `last_admitted_at` and
+`minimum_interval_seconds`, the shortest measured time between two starts. Its size
+does not grow with the trials; each trial's `started_at` says when it began. Corpus
+execution JSON reports record `launch_scheduling` (included in the result's content
+revision), with `stagger_seconds` and an `admissions` array with case ID,
 trial number, UTC `admitted_at`, and host `monotonic_seconds`. Process directories
 also retain the interval in `launch.json` and incremental `admissions-N.json`
 worker evidence, including when a launch is interrupted. Monotonic timestamps
@@ -369,6 +372,9 @@ cayu eval report results.json --format html --output eval-report.html
 cayu eval compare baseline.json results.json --output comparison.json
 ```
 
+A suite in the project's own code can run each case several times; see [Several
+trials per case](#several-trials-per-case).
+
 Portable corpora use the same target discovery but must select corpus mode:
 
 ```bash
@@ -428,6 +434,85 @@ auto-detect direct `EvalRun`, captured `CapturedEvaluationResultV1`, and fresh
 compared with each other through the same compatibility projection and stable
 exit contract. These commands operate only on the supplied paths and do not
 perform project discovery.
+
+### Several trials per case
+
+A model's answers vary, so one trial says little about a case. A plan with its own
+suite, for an application or a workflow target, declares its trials:
+
+```python
+return EvalPlan(
+    app=app,
+    suite=suite,
+    trial_policy=EvalSuiteTrialPolicyV1.create(
+        trial_count=5, minimum_passed_trials=4, max_concurrency=2
+    ),
+)
+```
+
+`minimum_passed_trials` defaults to every trial. A plan without a policy runs one
+trial per case. `cayu eval run` can replace each setting for one run:
+
+```bash
+cayu eval run --trials 10 --minimum-passed-trials 8 --max-concurrency 4
+```
+
+The command line wins over the plan, and the plan over the defaults:
+
+| Options | Trials per case | Trials that must pass |
+| --- | --- | --- |
+| none | the plan's, or 1 | the plan's, or 1 |
+| `--trials N` | N | the plan's minimum if N is the plan's own count, otherwise all N |
+| `--minimum-passed-trials M` | the plan's, or 1 | M |
+| both | N | M |
+
+A plan's minimum holds only for the count it was chosen for: `--trials 5` on a plan
+that asks for 2 of 3 needs 5 of 5, never 2 of 5. A minimum above the trial count is
+refused with exit `2` before any trial starts. `--max-concurrency` replaces the
+policy's `max_concurrency`; without it the command uses the plan's, or 1 for a plan
+without a policy. `run_eval_plan(...)` takes the same three settings as `trials`,
+`minimum_passed_trials` and `max_concurrency`.
+
+The trials multiply the model calls: a suite of 20 cases with 5 trials runs 100
+trials, and a workflow trial can start several sessions. The options set no total.
+`--case-timeout-seconds` and a `MaxEstimatedCost` assertion each apply to one trial.
+
+- An application plan applies the case request's `limits` and `max_steps` to each trial.
+  Its causal budget covers one trial, or all of a case's trials together when the request
+  sets `causal_budget_id` or `session_id`. The application's own budgets count every
+  trial.
+- A workflow target receives the case's messages, not its limits. Set limits on the
+  workflow's own steps, or in the run defaults of the application each trial builds,
+  which is the place for `agent_run_eval_target`. A budget kept in an application's own
+  stores counts only the trials that share those stores.
+
+`--max-concurrency` and `--stagger-seconds` count trials, not cases, and the run's cost
+adds up every trial. A scripted provider with a fixed list of responses runs out on
+the second trial; give it a `response_factory`.
+
+A case passes when enough trials pass. A trial that errors or lacks evidence makes the
+case an error or unavailable, however many others passed. The report keeps every trial:
+
+- the HTML report's **Trials** column reads `3 of 5 passed, 3 required`;
+- the command prints the same line per case on standard error;
+- in JSON, each case has its `trial_policy` and `trials`, with a `status` per trial, and
+  each of the case's `assertions` counts its own passes in `metadata.pass_count`.
+
+Results of different trial counts or minimums are different measurements.
+`cayu eval compare` names such a case in `incomparable_cases` and exits `2`. A different
+`max_concurrency` alone does not prevent a comparison.
+
+The command checks that `--output` and `--html-output` can be written before the first
+trial, and creates their directory when it is missing. If a file still can't be written
+afterwards, the JSON result goes to standard output, the rest is written, standard error
+says what is missing, and the exit is `2`.
+
+A corpus and a benchmark package declare their own trials. A plan without a suite of its
+own can't set `trial_policy`, and `--trials` and `--minimum-passed-trials` are refused
+with `--corpus`. With `--package` they replace the package's settings, where `--trials`
+alone keeps the package's minimum. Process execution (`--processes`) runs each case once
+and refuses both options and a plan that asks for more trials; use `--max-concurrency` in
+one process. Its concurrency comes from the command line, never from the plan.
 
 To run a corpus suite against a deployed Agent instead, use `cayu cloud eval run
 --application NAME --corpus FILE --suite ID`: by default it runs isolated, against one of the
@@ -3535,7 +3620,8 @@ case's fixture is part of its case revision, so changing its revision or files
 makes the old and new results incomparable. `compare_eval_runs` names a direct
 case whose trials ran on a different fixture in `incomparable_cases` and
 `inconclusive_reasons`, compares neither it nor the run totals, and
-`cayu eval compare` exits `2`.
+`cayu eval compare` exits `2`. A direct case that ran under a different trial count or
+minimum is reported the same way.
 
 An authored suite's case (`EvalCaseDraftV2`, `EvalCaseDefinitionV2` and their V1
 forms) takes the same optional `workspace`, which its corpus case carries when

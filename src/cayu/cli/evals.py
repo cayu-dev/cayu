@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -69,9 +70,11 @@ def add_eval_parser(subparsers: Any) -> None:
     run.add_argument(
         "--max-concurrency",
         type=int,
-        default=1,
+        default=None,
         metavar="COUNT",
-        help="Maximum concurrently executing cases (default: 1).",
+        help=(
+            "Maximum concurrently executing trials (default: the plan's trial policy, otherwise 1)."
+        ),
     )
     run.add_argument(
         "--stagger-seconds",
@@ -452,20 +455,47 @@ async def _run(args: argparse.Namespace) -> int:
 
     if getattr(args, "package", None) is not None:
         prepare_report_request(args)
+        if args.max_concurrency is None:
+            args.max_concurrency = 1
         return await run_benchmark(args)
     require_package_for_benchmark_options(args)
+    _require_trial_options(args)
     admission = LaunchAdmission(getattr(args, "stagger_seconds", 0))
     with admission_scope(admission):
         return await _run_with_admission(args, admission)
 
 
+def _require_trial_options(args: argparse.Namespace) -> None:
+    """Refuse trial options this command can't honor, before any project code loads."""
+
+    from cayu.evals.trial_policy import EVAL_SUITE_MAX_TRIALS
+
+    options = (("--trials", args.trials), ("--minimum-passed-trials", args.minimum_passed_trials))
+    if all(value is None for _, value in options):
+        return
+    if args.corpus is not None:
+        raise ValueError(
+            "Corpus trials come from the corpus; omit --trials and --minimum-passed-trials."
+        )
+    if args.processes > 1:
+        raise ValueError(
+            "Process execution runs each case once; omit --processes to use --trials or "
+            "--minimum-passed-trials."
+        )
+    for option, value in options:
+        if value is not None and not 1 <= value <= EVAL_SUITE_MAX_TRIALS:
+            raise ValueError(f"{option} must be between 1 and {EVAL_SUITE_MAX_TRIALS}.")
+
+
 async def _run_with_admission(args: argparse.Namespace, admission: LaunchAdmission) -> int:
     from cayu.cli._eval_memory_key import MEMORY_EVIDENCE_KEY_METADATA, eval_memory_evidence_key
+    from cayu.cli._eval_output import prepare_output_files, require_metadata_room, write_results
     from cayu.cli._eval_reporting import (
         finish_report,
         prepare_report_request,
         report_request_context,
     )
+    from cayu.evals._admission import summarize_scheduling
     from cayu.evals.corpus import load_eval_corpus
     from cayu.evals.execution import CorpusExecutionResult
     from cayu.evals.execution_reporting import (
@@ -473,7 +503,7 @@ async def _run_with_admission(args: argparse.Namespace, admission: LaunchAdmissi
         render_corpus_execution_html,
     )
     from cayu.evals.models import EvalRun
-    from cayu.evals.reporting import eval_run_to_json, render_html_report
+    from cayu.evals.reporting import case_trials_text, eval_run_to_json, render_html_report
     from cayu.evals.runner import run_eval_plan
 
     project = resolve_eval_project(args.target)
@@ -505,6 +535,7 @@ async def _run_with_admission(args: argparse.Namespace, admission: LaunchAdmissi
                 ),
             ),
         )
+        result_files = (("--output", args.output), ("--html-output", args.html_output))
         if getattr(args, "processes", 1) > 1:
             if args.corpus is not None or args.suite is not None:
                 raise ValueError("Process eval execution currently supports native direct suites.")
@@ -522,13 +553,14 @@ async def _run_with_admission(args: argparse.Namespace, admission: LaunchAdmissi
                     raise ValueError(
                         "Eval report output must be outside its private process directory."
                     )
+            prepare_output_files(*result_files)
             process_result = await run_process_eval(
                 target=project.target,
                 project_root=project.root,
                 directory=directory,
                 processes=args.processes,
                 stagger_seconds=admission.stagger_seconds,
-                max_concurrency=args.max_concurrency,
+                max_concurrency=1 if args.max_concurrency is None else args.max_concurrency,
                 case_timeout_seconds=args.case_timeout_seconds,
                 reporting=report_request is not None,
                 reporting_context=None
@@ -542,23 +574,31 @@ async def _run_with_admission(args: argparse.Namespace, admission: LaunchAdmissi
             else:
                 run, projected = process_result, None
             run.metadata = _with_memory_key(run.metadata, memory_key)
-            _write_or_print(eval_run_to_json(run), args.output)
-            if args.html_output is not None:
-                Path(args.html_output).write_text(render_html_report(run), encoding="utf-8")
+            written = write_results(
+                eval_run_to_json(run),
+                output=args.output,
+                html_output=args.html_output,
+                render_html=partial(render_html_report, run),
+                write=_write_or_print,
+            )
             reported = await finish_report(
                 report_request,
                 run,
                 program_key=project.target,
                 projected=projected,
             )
-            return _status_exit_code(run.status) if reported else 2
+            return _status_exit_code(run.status) if reported and written else 2
         if getattr(args, "process_directory", None) is not None:
             raise ValueError("--process-directory requires --processes greater than one.")
         plan = await _load_eval_plan(project.target, label=label)
+        max_concurrency = args.max_concurrency
+        if max_concurrency is None and plan.trial_policy is None:
+            max_concurrency = 1
         if plan.suite is not None:
             for key in ("cayu_launch_scheduling", MEMORY_EVIDENCE_KEY_METADATA):
                 if key in plan.suite.metadata:
                     raise ValueError(f"Suite metadata reserves {key} for CLI evidence.")
+            require_metadata_room(plan.suite.metadata)
         if args.corpus is None:
             if plan.corpus_target is not None or (
                 plan.workflow_target is not None and plan.suite is None
@@ -568,10 +608,13 @@ async def _run_with_admission(args: argparse.Namespace, admission: LaunchAdmissi
                 raise ValueError("--suite requires --corpus FILE.")
             from cayu.cli.project_control_plane import project_eval_price_book
 
+            prepare_output_files(*result_files)
             run = await run_eval_plan(
                 plan,
-                max_concurrency=args.max_concurrency,
+                max_concurrency=max_concurrency,
                 case_timeout_seconds=args.case_timeout_seconds,
+                trials=args.trials,
+                minimum_passed_trials=args.minimum_passed_trials,
                 # A workflow target prices with its own price book.
                 price_book=None if plan.app is None else project_eval_price_book(project.root),
             )
@@ -580,18 +623,30 @@ async def _run_with_admission(args: argparse.Namespace, admission: LaunchAdmissi
             run.metadata = _with_memory_key(
                 {
                     **run.metadata,
-                    "cayu_launch_scheduling": admission.evidence().model_dump(mode="json"),
+                    "cayu_launch_scheduling": summarize_scheduling(admission.evidence()).model_dump(
+                        mode="json"
+                    ),
                 },
                 memory_key,
             )
-            output = eval_run_to_json(run)
-            _write_or_print(output, args.output)
-            if args.html_output is not None:
-                Path(args.html_output).write_text(render_html_report(run), encoding="utf-8")
+            written = write_results(
+                eval_run_to_json(run),
+                output=args.output,
+                html_output=args.html_output,
+                render_html=partial(render_html_report, run),
+                write=_write_or_print,
+            )
+            for case in run.cases:
+                if len(case.trials) > 1:
+                    print(
+                        f"{terminal_safe(case.case_id)}: {case.status.value}, trials: "
+                        f"{case_trials_text(case)}",
+                        file=sys.stderr,
+                    )
             reported = await finish_report(
                 report_request, run, program_key=project.target, plan=plan
             )
-            return _status_exit_code(run.status) if reported else 2
+            return _status_exit_code(run.status) if reported and written else 2
 
         if plan.corpus_target is None and plan.workflow_target is None:
             raise ValueError(
@@ -601,30 +656,44 @@ async def _run_with_admission(args: argparse.Namespace, admission: LaunchAdmissi
             raise ValueError("Corpus timeout comes from the corpus; omit --case-timeout-seconds.")
         corpus = load_eval_corpus(args.corpus)
         suite_id = _selected_suite_id(corpus, args.suite)
+        prepare_output_files(*result_files)
         result = await run_eval_plan(
             plan,
             corpus=corpus,
             suite_id=suite_id,
-            max_concurrency=args.max_concurrency,
+            max_concurrency=max_concurrency,
         )
         if type(result) is not CorpusExecutionResult:
             raise TypeError("Corpus EvalPlan returned an unexpected direct result.")
-        result = CorpusExecutionResult.create(
-            target=result.target,
-            run=result.run,
-            external_trials=result.external_trials,
-            launch_scheduling=admission.evidence(),
-        )
-        _write_or_print(corpus_execution_result_to_json(result), args.output)
-        if args.html_output is not None:
-            Path(args.html_output).write_text(
-                render_corpus_execution_html(result),
-                encoding="utf-8",
+        try:
+            scheduled = CorpusExecutionResult.create(
+                target=result.target,
+                run=result.run,
+                external_trials=result.external_trials,
+                launch_scheduling=admission.evidence(),
             )
+            content = corpus_execution_result_to_json(scheduled)
+        except ValueError as exc:
+            # The result itself may still fit the document's bound.
+            content = corpus_execution_result_to_json(result)
+            print(
+                "cayu eval run: the result leaves out launch_scheduling, which doesn't fit "
+                f"({terminal_safe(str(exc))}).",
+                file=sys.stderr,
+            )
+        else:
+            result = scheduled
+        written = write_results(
+            content,
+            output=args.output,
+            html_output=args.html_output,
+            render_html=partial(render_corpus_execution_html, result),
+            write=_write_or_print,
+        )
         reported = await finish_report(
             report_request, result, program_key=project.target, plan=plan
         )
-        return _status_exit_code(result.run.status) if reported else 2
+        return _status_exit_code(result.run.status) if reported and written else 2
 
 
 def _with_memory_key(metadata: dict[str, Any], source: str | None) -> dict[str, Any]:
@@ -757,7 +826,12 @@ def _compare(args: argparse.Namespace) -> int:
         render_corpus_execution_comparison_html,
     )
     from cayu.evals.models import EvalRun, EvalStatus
-    from cayu.evals.reporting import compare_eval_runs, comparison_to_json, render_comparison_html
+    from cayu.evals.reporting import (
+        compare_eval_runs,
+        comparison_to_json,
+        render_comparison_html,
+        trial_rules_differ,
+    )
     from cayu.evals.result_presentation import present_eval_result
     from cayu.evals.results import CapturedEvaluationResultV1
 
@@ -880,7 +954,12 @@ def _compare(args: argparse.Namespace) -> int:
             comparison.inconclusive_reasons,
             summary=(
                 f"{len(comparison.incomparable_cases)} of {len(comparison.cases)} cases ran on "
-                "a different workspace fixture, so the runs are not compared."
+                + (
+                    "different trial settings or a different workspace fixture, "
+                    if trial_rules_differ(baseline, current)
+                    else "a different workspace fixture, "
+                )
+                + "so the runs are not compared."
             ),
         )
     if _status_exit_code(baseline.status) == 2 or _status_exit_code(current.status) == 2:
@@ -1104,8 +1183,9 @@ def _coerce_plan(value: Any) -> EvalPlan:
                 workflow_target=value.workflow_target,
                 suite=value.suite,
                 execution_profile_policy=value.execution_profile_policy,
+                trial_policy=value.trial_policy,
             )
-        return _validate_plan(value.app, value.suite)
+        return _validate_plan(value.app, value.suite, value.trial_policy)
     if type(value) is WorkflowEvalTarget:
         return EvalPlan(workflow_target=value)
     if isinstance(value, tuple | list) and len(value) == 2:
@@ -1116,15 +1196,18 @@ def _coerce_plan(value: Any) -> EvalPlan:
     corpus_target = getattr(value, "corpus_target", None)
     workflow_target = getattr(value, "workflow_target", None)
     execution_profile_policy = getattr(value, "execution_profile_policy", None)
+    trial_policy = getattr(value, "trial_policy", None)
     configured = sum((app is not None, corpus_target is not None, workflow_target is not None))
     if configured > 1:
         raise ValueError("Eval target cannot configure multiple execution target modes.")
     if workflow_target is not None:
-        return _validate_workflow_plan(workflow_target, suite, execution_profile_policy)
+        return _validate_workflow_plan(
+            workflow_target, suite, execution_profile_policy, trial_policy
+        )
     if app is not None or suite is not None:
-        return _validate_plan(app, suite)
+        return _validate_plan(app, suite, trial_policy)
     if corpus_target is not None:
-        return _validate_corpus_plan(corpus_target, execution_profile_policy)
+        return _validate_corpus_plan(corpus_target, execution_profile_policy, trial_policy)
     if isinstance(value, dict):
         has_direct = "app" in value
         has_corpus = "corpus_target" in value
@@ -1136,12 +1219,15 @@ def _coerce_plan(value: Any) -> EvalPlan:
                 value["workflow_target"],
                 value.get("suite"),
                 value.get("execution_profile_policy"),
+                value.get("trial_policy"),
             )
         if has_direct:
-            return _validate_plan(value.get("app"), value.get("suite"))
+            return _validate_plan(value.get("app"), value.get("suite"), value.get("trial_policy"))
         if has_corpus:
             return _validate_corpus_plan(
-                value["corpus_target"], value.get("execution_profile_policy")
+                value["corpus_target"],
+                value.get("execution_profile_policy"),
+                value.get("trial_policy"),
             )
     raise TypeError(
         "Eval target must return EvalPlan, (CayuApp, EvalSuite), app/suite attributes, "
@@ -1149,7 +1235,7 @@ def _coerce_plan(value: Any) -> EvalPlan:
     )
 
 
-def _validate_plan(app: Any, suite: Any) -> EvalPlan:
+def _validate_plan(app: Any, suite: Any, trial_policy: Any = None) -> EvalPlan:
     from cayu.applications import CayuApp
     from cayu.evals.runner import EvalPlan, EvalSuite
 
@@ -1157,20 +1243,29 @@ def _validate_plan(app: Any, suite: Any) -> EvalPlan:
         raise TypeError("Eval plan app must be a CayuApp.")
     if type(suite) is not EvalSuite:
         suite = EvalSuite.model_validate(suite)
-    return EvalPlan(app=app, suite=suite)
+    return EvalPlan(app=app, suite=suite, trial_policy=trial_policy)
 
 
-def _validate_corpus_plan(target: Any, execution_profile_policy: Any = None) -> EvalPlan:
+def _validate_corpus_plan(
+    target: Any, execution_profile_policy: Any = None, trial_policy: Any = None
+) -> EvalPlan:
     from cayu.evals.execution import CorpusTarget
     from cayu.evals.runner import EvalPlan
 
     if type(target) is not CorpusTarget:
         raise TypeError("Eval plan corpus_target must be an exact CorpusTarget.")
-    return EvalPlan(corpus_target=target, execution_profile_policy=execution_profile_policy)
+    return EvalPlan(
+        corpus_target=target,
+        execution_profile_policy=execution_profile_policy,
+        trial_policy=trial_policy,
+    )
 
 
 def _validate_workflow_plan(
-    target: Any, suite: Any = None, execution_profile_policy: Any = None
+    target: Any,
+    suite: Any = None,
+    execution_profile_policy: Any = None,
+    trial_policy: Any = None,
 ) -> EvalPlan:
     from cayu.evals.execution import WorkflowEvalTarget
     from cayu.evals.runner import EvalPlan, EvalSuite
@@ -1180,7 +1275,10 @@ def _validate_workflow_plan(
     if suite is not None and type(suite) is not EvalSuite:
         suite = EvalSuite.model_validate(suite)
     return EvalPlan(
-        workflow_target=target, suite=suite, execution_profile_policy=execution_profile_policy
+        workflow_target=target,
+        suite=suite,
+        execution_profile_policy=execution_profile_policy,
+        trial_policy=trial_policy,
     )
 
 

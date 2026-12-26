@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 from time import monotonic
 
@@ -30,6 +31,38 @@ class LaunchScheduling(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     stagger_seconds: float = Field(ge=0, allow_inf_nan=False)
     admissions: tuple[TrialAdmission, ...] = ()
+
+
+class LaunchSchedulingSummary(BaseModel):
+    """A launch's pacing in a size that doesn't grow with its trials.
+
+    Each trial's own ``started_at`` says when it began.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    stagger_seconds: float = Field(ge=0, allow_inf_nan=False)
+    admission_count: int = Field(ge=0)
+    first_admitted_at: datetime | None
+    last_admitted_at: datetime | None
+    # The shortest time between two admissions, on the host's monotonic clock.
+    minimum_interval_seconds: float | None = Field(ge=0, allow_inf_nan=False)
+
+
+def summarize_scheduling(scheduling: LaunchScheduling) -> LaunchSchedulingSummary:
+    ordered = sorted(scheduling.admissions, key=lambda item: item.monotonic_seconds)
+    return LaunchSchedulingSummary(
+        stagger_seconds=scheduling.stagger_seconds,
+        admission_count=len(ordered),
+        first_admitted_at=ordered[0].admitted_at if ordered else None,
+        last_admitted_at=ordered[-1].admitted_at if ordered else None,
+        minimum_interval_seconds=min(
+            (
+                later.monotonic_seconds - earlier.monotonic_seconds
+                for earlier, later in pairwise(ordered)
+            ),
+            default=None,
+        ),
+    )
 
 
 def validate_stagger_seconds(value: float) -> float:

@@ -7,7 +7,6 @@ import signal
 import subprocess
 import sys
 import time
-from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -467,9 +466,8 @@ def test_native_eval_processes_preserve_complete_ordered_results(tmp_path, stagg
     result = json.loads((tmp_path / "result.json").read_text())
     evidence = result["metadata"]["cayu_launch_scheduling"]
     assert evidence["stagger_seconds"] == stagger
-    stamps = [item["monotonic_seconds"] for item in evidence["admissions"]]
-    assert len(stamps) == 4
-    assert all(b - a >= stagger for a, b in pairwise(stamps))
+    assert evidence["admission_count"] == 4
+    assert evidence["minimum_interval_seconds"] >= stagger
     assert json.loads((tmp_path / "workers/launch.json").read_text())["stagger_seconds"] == stagger
     assert result["status"] == "passed"
     assert [c["case_id"] for c in result["cases"]] == [f"case-{i}" for i in range(4)]

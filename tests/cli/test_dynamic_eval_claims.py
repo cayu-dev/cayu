@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from itertools import pairwise
 
 import pytest
 from test_process_execution import _finished, _project, _start
@@ -76,11 +75,7 @@ Provider.stream=uneven_stream
     result = json.loads((tmp_path / "result.json").read_text())
     assert result["status"] == "passed"
     assert [case["case_id"] for case in result["cases"]] == [f"case-{i}" for i in range(4)]
-    stamps = [
-        item["monotonic_seconds"]
-        for item in result["metadata"]["cayu_launch_scheduling"]["admissions"]
-    ]
-    assert all(b - a >= 0.02 for a, b in pairwise(stamps))
+    assert result["metadata"]["cayu_launch_scheduling"]["minimum_interval_seconds"] >= 0.02
     from cayu.evals.process_inspection import inspect_process_eval_run
 
     inspection = asyncio.run(inspect_process_eval_run(tmp_path / "workers"))

@@ -183,6 +183,8 @@ class _Ready(_Model):
     index: StrictInt = Field(ge=0, le=255)
     pid: StrictInt = Field(ge=1)
     identity: _Identity
+    # Present only when the plan asked for more trials than a process launch runs.
+    trial_count: StrictInt | None = Field(default=None, ge=2)
 
 
 class _Start(_Model):

@@ -571,8 +571,8 @@ def test_stagger_queue_does_not_consume_real_case_timeout(tmp_path):
     assert all(case.status == EvalStatus.PASSED for case in run.cases)
     scheduling = run.metadata["cayu_launch_scheduling"]
     assert scheduling["stagger_seconds"] == 4
-    first, second = scheduling["admissions"]
-    assert second["monotonic_seconds"] - first["monotonic_seconds"] >= 4
+    assert scheduling["admission_count"] == 2
+    assert scheduling["minimum_interval_seconds"] >= 4
 
 
 def test_eval_compare_says_why_it_is_inconclusive(

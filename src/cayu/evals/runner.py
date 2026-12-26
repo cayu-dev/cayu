@@ -877,13 +877,19 @@ def _detach_eval_suite(suite: EvalSuite) -> EvalSuite:
 
 @dataclass(frozen=True)
 class EvalPlan:
-    """Trusted project eval entry point in exactly one execution mode."""
+    """Trusted project eval entry point in exactly one execution mode.
+
+    `trial_policy` says how many trials each case of the plan's own `suite` runs,
+    how many must pass, and how many may run at once. A corpus or a benchmark
+    package declares its own trials, so a plan without a suite can't set one.
+    """
 
     app: CayuApp | None = None
     suite: EvalSuite | None = None
     corpus_target: CorpusTarget | None = None
     workflow_target: WorkflowEvalTarget | None = None
     execution_profile_policy: EvalExecutionProfilePolicyV1 | None = None
+    trial_policy: EvalSuiteTrialPolicyV1 | None = None
 
     def __post_init__(self) -> None:
         from cayu.evals.execution import CorpusTarget, WorkflowEvalTarget
@@ -894,6 +900,14 @@ class EvalPlan:
                 raise TypeError("execution_profile_policy must be an exact Evals profile policy.")
             if self.app is not None:
                 raise ValueError("Durable execution profiles require a corpus or workflow target.")
+        if self.trial_policy is not None:
+            if type(self.trial_policy) is not EvalSuiteTrialPolicyV1:
+                raise TypeError("EvalPlan trial_policy must be an exact EvalSuiteTrialPolicyV1.")
+            if self.suite is None:
+                raise ValueError(
+                    "EvalPlan trial_policy requires the plan's own suite; a corpus or package "
+                    "declares its own trials."
+                )
 
         direct_configured = self.app is not None
         corpus_configured = self.corpus_target is not None
@@ -1450,6 +1464,48 @@ async def _execute_eval_suite(
     )
 
 
+def _direct_plan_trials(
+    plan: EvalPlan,
+    *,
+    trials: int | None,
+    minimum_passed_trials: int | None,
+    max_concurrency: int | None,
+) -> tuple[int, EvalSuiteTrialPolicyV1 | None]:
+    """Resolve a direct plan's trials and policy; each argument wins over the plan."""
+
+    declared = plan.trial_policy
+    if declared is None and minimum_passed_trials is None:
+        return (1 if trials is None else trials), None
+    count = trials
+    if count is None:
+        count = 1 if declared is None else declared.trial_count
+    _validate_trials(count, "run_eval_plan trials")
+    # The plan chose its minimum for its own count. Under another count it would
+    # silently mean a weaker or an impossible rule, so there every trial must pass.
+    if minimum_passed_trials is None and declared is not None and count == declared.trial_count:
+        minimum_passed_trials = declared.minimum_passed_trials
+    if minimum_passed_trials is not None:
+        _validate_trials(minimum_passed_trials, "run_eval_plan minimum_passed_trials")
+        if minimum_passed_trials > count:
+            raise ValueError(
+                f"minimum_passed_trials {minimum_passed_trials} cannot be reached: "
+                f"trials is {count}."
+            )
+    if max_concurrency is None:
+        if declared is not None:
+            max_concurrency = declared.max_concurrency
+        else:
+            app = plan.app if plan.workflow_target is None else plan.workflow_target.app
+            assert app is not None
+            max_concurrency = app.config.evals.max_concurrency
+    policy = EvalSuiteTrialPolicyV1.create(
+        trial_count=count,
+        minimum_passed_trials=minimum_passed_trials,
+        max_concurrency=max_concurrency,
+    )
+    return count, policy
+
+
 async def run_eval_plan(
     plan: EvalPlan,
     *,
@@ -1461,8 +1517,15 @@ async def run_eval_plan(
     trials: int | None = None,
     execution_capacity: EvalExecutionCapacity | None = None,
     price_book: PriceBook | None = None,
+    minimum_passed_trials: int | None = None,
 ) -> EvalRun | CorpusExecutionResult:
     """Run a plan in its configured mode.
+
+    `trials`, `minimum_passed_trials` and `max_concurrency` each win over the
+    same setting in the plan's `trial_policy`. The plan's minimum holds only for
+    the plan's own trial count: with another `trials` and no
+    `minimum_passed_trials`, every trial must pass. A minimum above the trial
+    count is refused before any trial starts.
 
     `price_book` prices a direct app plan's run, as in `run_eval_suite`. A
     workflow or corpus target prices with its own `price_book`.
@@ -1487,7 +1550,11 @@ async def run_eval_plan(
             raise ValueError("Corpus EvalPlan execution requires suite_id.")
         if retain_trajectory:
             raise ValueError("Corpus EvalPlan execution never publishes raw trajectories.")
-        if case_timeout_seconds is not None or trials is not None:
+        if (
+            case_timeout_seconds is not None
+            or trials is not None
+            or minimum_passed_trials is not None
+        ):
             raise ValueError("Corpus trial count and timeout come only from the corpus contract.")
         return await run_corpus_suite(
             portable_target,
@@ -1498,6 +1565,12 @@ async def run_eval_plan(
         )
     if corpus is not None or suite_id is not None:
         raise ValueError("Direct EvalPlan execution does not accept corpus or suite_id.")
+    trial_count, trial_policy = _direct_plan_trials(
+        plan,
+        trials=trials,
+        minimum_passed_trials=minimum_passed_trials,
+        max_concurrency=max_concurrency,
+    )
     if plan.workflow_target is not None:
         if type(plan.suite) is not EvalSuite:
             raise TypeError("Workflow EvalPlan requires an exact EvalSuite or a corpus.")
@@ -1507,8 +1580,9 @@ async def run_eval_plan(
             retain_trajectory=retain_trajectory,
             max_concurrency=max_concurrency,
             case_timeout_seconds=case_timeout_seconds,
-            trials=1 if trials is None else trials,
+            trials=trial_count,
             execution_capacity=execution_capacity,
+            trial_policy=trial_policy,
         )
     if not isinstance(plan.app, CayuApp) or type(plan.suite) is not EvalSuite:
         raise TypeError("Direct EvalPlan requires a CayuApp and exact EvalSuite.")
@@ -1518,8 +1592,9 @@ async def run_eval_plan(
         retain_trajectory=retain_trajectory,
         max_concurrency=max_concurrency,
         case_timeout_seconds=case_timeout_seconds,
-        trials=1 if trials is None else trials,
+        trials=trial_count,
         execution_capacity=execution_capacity,
+        trial_policy=trial_policy,
         price_book=price_book,
     )
 

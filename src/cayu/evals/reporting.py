@@ -142,6 +142,7 @@ class EvalRunComparison(BaseModel):
     inconclusive_reasons: tuple[str, ...] = Field(default_factory=tuple)
     # Cases whose trials ran on different workspace fixtures, so neither they nor
     # the run totals that include them are compared.
+    # Cases that ran under a different trial count or minimum are left out too.
     incomparable_cases: tuple[str, ...] = Field(
         default_factory=tuple, exclude_if=lambda value: not value
     )
@@ -483,12 +484,20 @@ def compare_eval_runs(
                 )
             )
             continue
+        differences: list[str] = []
         if cur is not None and _case_workspaces(base) != _case_workspaces(cur):
-            incomparable_cases.append(case_id)
-            inconclusive["current"].append(
+            differences.append(
                 f"{case_id}: workspace fixture changed from {_workspaces_label(base)} "
                 f"to {_workspaces_label(cur)}"
             )
+        if cur is not None and _trial_rule(base) != _trial_rule(cur):
+            differences.append(
+                f"{case_id}: trials changed from {_trial_rule_label(base)} "
+                f"to {_trial_rule_label(cur)}"
+            )
+        if cur is not None and differences:
+            incomparable_cases.append(case_id)
+            inconclusive["current"].extend(differences)
             comparisons.append(
                 EvalCaseComparison(
                     case_id=case_id,
@@ -588,6 +597,36 @@ def _case_workspaces(case: EvalCaseResult) -> frozenset[WorkspaceFixtureIdentity
     """The workspace fixtures a case's trials were prepared from."""
 
     return frozenset(trial.workspace for trial in case.trials)
+
+
+def _trial_rule(case: EvalCaseResult) -> tuple[int, int]:
+    """How many trials a case ran and how many had to pass; concurrency isn't part of it."""
+
+    return case.trial_policy.trial_count, case.trial_policy.minimum_passed_trials
+
+
+def _trial_rule_label(case: EvalCaseResult) -> str:
+    count, minimum = _trial_rule(case)
+    return f"{minimum} of {count} required"
+
+
+def trial_rules_differ(baseline: EvalRun, current: EvalRun) -> bool:
+    """Whether a case of both runs ran under a different trial count or minimum."""
+
+    rules = {case.case_id: _trial_rule(case) for case in baseline.cases}
+    return any(
+        rules.get(case.case_id, _trial_rule(case)) != _trial_rule(case) for case in current.cases
+    )
+
+
+def case_trials_text(case: EvalCaseResult) -> str:
+    """A case's passed trials, for a report; a single trial stays a bare count."""
+
+    count, minimum = _trial_rule(case)
+    if count == 1:
+        return "1"
+    passed = sum(trial.status == EvalStatus.PASSED for trial in case.trials)
+    return f"{passed} of {count} passed, {minimum} required"
 
 
 def _workspaces_label(case: EvalCaseResult) -> str:
@@ -691,7 +730,7 @@ def _case_row(case: Any) -> str:
         f"<td>{_escape(case.case_id)}</td>"
         f"<td>{_status_badge(case.status)}</td>"
         f"<td>{_format_score(case.score)}</td>"
-        f"<td>{len(case.trials)}</td>"
+        f"<td>{case_trials_text(case)}</td>"
         f"<td>{passed}/{total}</td>"
         f"<td>{_escape(case.error or case.unavailable_reason or '')}</td>"
         "</tr>"

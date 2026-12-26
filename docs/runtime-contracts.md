@@ -3512,6 +3512,8 @@ carry it for every trial of a case with a fixture, prepared or not, and are
 omitted otherwise; published-run validation requires it to equal the corpus
 case's fixture. `EvalRunComparison.incomparable_cases` names the direct cases
 whose trials ran on different fixtures and is omitted when empty.
+It also names the direct cases whose `trial_policy` differs in `trial_count` or
+`minimum_passed_trials`.
 `EnvironmentFactory.source_workspace` (default `None`) names the
 `LocalWorkspace` every session of a factory copies in from, and
 `with_source_workspace(workspace)` (default `None`) returns a factory of the same

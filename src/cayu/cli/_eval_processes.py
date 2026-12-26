@@ -16,6 +16,7 @@ from uuid import uuid4
 from cayu.budgets.pricing import PriceBook
 from cayu.build_provenance import current_runtime_build_provenance
 from cayu.cli._eval_memory_key import MEMORY_EVIDENCE_KEY_METADATA
+from cayu.cli._eval_output import metadata_has_room, require_metadata_room
 from cayu.cli._eval_process_reporting import (
     ReportedProcessEvalRun,
     combine_worker_reports,
@@ -25,7 +26,9 @@ from cayu.cli.project_control_plane import project_eval_price_book
 from cayu.evals._admission import (
     LaunchAdmission,
     LaunchScheduling,
+    LaunchSchedulingSummary,
     admission_scope,
+    summarize_scheduling,
     validate_stagger_seconds,
 )
 from cayu.evals._inspection_documents import write_process_document as _write_json
@@ -140,6 +143,47 @@ async def _plan_identity(plan: EvalPlan, price_book: PriceBook | None) -> dict:
     }
 
 
+def _process_evidence(identity: dict, max_concurrency: int, workers: list[dict]) -> dict:
+    return {
+        _METADATA_KEY: {
+            "schema_version": 1,
+            "plan_fingerprint": identity["fingerprint"],
+            "max_concurrency": max_concurrency,
+            "workers": workers,
+        }
+    }
+
+
+def _process_run_metadata(
+    identity: dict,
+    scheduling: LaunchSchedulingSummary,
+    max_concurrency: int,
+    workers: list[dict],
+) -> dict:
+    """The run's metadata, without each worker's case ids when they don't fit in it."""
+
+    evidence = _process_evidence(identity, max_concurrency, workers)
+    if not metadata_has_room({**identity["metadata"], **evidence}):
+        print(
+            "cayu eval run: the result leaves out which cases each worker ran, because the list "
+            "is too long for run metadata; the process directory's result-N.json files have it.",
+            file=sys.stderr,
+        )
+        evidence = _process_evidence(
+            identity,
+            max_concurrency,
+            [
+                {key: value for key, value in worker.items() if key != "case_ids"}
+                for worker in workers
+            ],
+        )
+    return {
+        **identity["metadata"],
+        "cayu_launch_scheduling": scheduling.model_dump(mode="json"),
+        **evidence,
+    }
+
+
 async def run_process_eval(
     *,
     target: str,
@@ -218,6 +262,13 @@ async def run_process_eval(
                     raise RuntimeError("An eval worker exited during admission.")
                 await asyncio.sleep(0.02)
             prepared = [_read_json(path) for path in paths]
+            for item in prepared:
+                if "trial_count" in item:
+                    raise ValueError(
+                        f"The plan's trial_policy asks for {item['trial_count']} trials per case, "
+                        "and process execution runs each case once; omit --processes. "
+                        "Nothing dispatched."
+                    )
             identity = prepared[0]["identity"]
             for index, item in enumerate(prepared):
                 if (
@@ -229,6 +280,14 @@ async def run_process_eval(
                     raise RuntimeError(
                         "Eval worker target/case admission differs; nothing dispatched."
                     )
+            # Worker rows as long as any: process ids and run ids have a fixed longest form.
+            rows = [
+                {"index": index, "pid": sys.maxsize, "run_id": f"eval_run_{uuid4()}"}
+                for index in range(count)
+            ]
+            require_metadata_room(
+                {**identity["metadata"], **_process_evidence(identity, max_concurrency, rows)}
+            )
             from cayu.evals._process_claims import initialize_claims
 
             initialize_claims(directory, manifest, identity)
@@ -334,16 +393,9 @@ async def run_process_eval(
             started_at=started_at,
             completed_at=completed_at,
             duration_ms=int((completed_at - started_at).total_seconds() * 1000),
-            metadata={
-                **identity["metadata"],
-                "cayu_launch_scheduling": scheduling.model_dump(mode="json"),
-                _METADATA_KEY: {
-                    "schema_version": 1,
-                    "plan_fingerprint": identity["fingerprint"],
-                    "max_concurrency": max_concurrency,
-                    "workers": provenance,
-                },
-            },
+            metadata=_process_run_metadata(
+                identity, summarize_scheduling(scheduling), max_concurrency, provenance
+            ),
         )
         _write_json(directory / "completed.json", {"launch_id": launch_id})
         if reporting:
@@ -394,6 +446,12 @@ async def _worker(directory: Path, index: int) -> None:
                 "index": index,
                 "pid": os.getpid(),
                 "identity": identity,
+                # The launching process refuses it, where the person sees why.
+                **(
+                    {"trial_count": plan.trial_policy.trial_count}
+                    if plan.trial_policy is not None and plan.trial_policy.trial_count > 1
+                    else {}
+                ),
             },
         )
         async with asyncio.timeout(launch["startup_timeout_seconds"]):

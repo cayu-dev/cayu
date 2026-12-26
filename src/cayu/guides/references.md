@@ -395,6 +395,12 @@ An `EvalPlan` combines a `CayuApp` and `EvalSuite`. Use
 and bounded probes for hermetic regression proof. Scripted calls prove handling
 of predetermined behavior, not live prompt comprehension.
 
+For a live model, run each case several times: set
+`EvalPlan(trial_policy=EvalSuiteTrialPolicyV1.create(trial_count=5, minimum_passed_trials=4))`,
+or pass `cayu eval run --trials 5 --minimum-passed-trials 4`, which wins over the plan.
+Without a minimum every trial must pass. Each trial costs what a single run of the case
+costs. Compare only runs with the same trials and minimum.
+
 ## cost-control
 
 Usage events feed session summaries, pricing, budgets, and run limits. Estimated

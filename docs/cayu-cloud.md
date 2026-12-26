@@ -2781,7 +2781,9 @@ cayu cloud eval run --application my-agent --target evals.agent:build_eval --out
 ```
 
 The command states the allocation count, concurrency, environment and any `--max-run-cost`
-before it starts. The Release determines the cases and timeouts. Both forms use the same
+before it starts. Each of its `--trials` runs the whole plan, so a plan that sets several
+[trials per case](evals.md#several-trials-per-case) multiplies them.
+The Release determines the cases and timeouts. Both forms use the same
 Release selection, operation ID, continuation command and receipt handling.
 
 With `--corpus` and `--suite`, the command reads the corpus file (at most 8 MiB),

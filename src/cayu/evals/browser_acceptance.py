@@ -1929,6 +1929,8 @@ class BrowserAcceptancePlanV1:
             raise ValueError("Browser acceptance requires interactive browser identity.")
         if self.eval_plan.app is None or self.eval_plan.suite is None:
             raise ValueError("Browser acceptance requires a direct application EvalPlan.")
+        if self.eval_plan.trial_policy is not None:
+            raise ValueError("Browser acceptance trials come only from its manifest.")
         if self.manifest.mode is BrowserAcceptanceMode.LIVE_AUTHENTICATED:
             if type(
                 self.authenticated
