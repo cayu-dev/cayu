@@ -789,6 +789,19 @@ attempts; `PullRequestList.complete` is false when `max_pages` (10) stopped it.
 - **Author.** `author_association` is GitHub's word for who the author is to the repository
   (`OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, `NONE`, ...), in both reads at no extra
   request.
+- **A commit's checks.** `read_commit_checks(gh, repository, sha, reviewer_app=...)` reads the
+  checks of a commit with no pull request, such as the newest on a branch, by the same rules. It
+  answers `CommitChecks`: the `sha`, its `checks` (a `PullChecks`) and its `gaps`. It takes the
+  full sha only: a branch name or a short sha is a `ValueError`.
+- **Required checks.** `read_pull(..., required_checks=True)` asks GitHub which of the checks
+  the pull request needs to merge, for a GraphQL query per 100 checks, and sets
+  `PullCheck.required`: True, False, or None when GitHub gave no answer, with a
+  `required_checks` gap. Without it, and from every other read, `required` is None.
+  - A required check that hasn't reported on the head isn't in `checks` and isn't named, so the
+    listed ones all passing doesn't mean every required check passed.
+  - GitHub doesn't document which permission the answer needs. An App without
+    `administration: read` is told of a check a ruleset requires. For a classic branch
+    protection rule, try it with the credential you use before relying on False.
 - **Review threads.** `read_pull(..., review_threads=True)` adds `review_threads`, for a GraphQL
   query per 100 threads; otherwise it is None, as it always is from `list_pulls`.
   `read_review_threads(gh, repository, number)` reads them alone, as a `PullReviewThreads`: its
@@ -1115,6 +1128,9 @@ assert not fake.unanswered
   answers `read_review_threads`' query from them, paged; `forbid_graphql("reviewThreads")`
   makes that answer GraphQL's `FORBIDDEN`. An issue's or pull request's `author_association`
   is `NONE` unless the test says.
+- **Required checks.** `Repository.required_checks` holds the names of the check runs and commit
+  statuses a merge needs, which `read_pull(..., required_checks=True)` reads;
+  `forbid_graphql("isRequired")` refuses that. The fake's own merges don't enforce them.
 - **GraphQL.** There is no GraphQL engine: `on_graphql(name, answer)` answers the operation
   named `name` (the document's first definition, so not one that starts with a `fragment`) with
   `answer(variables, repository)`, the whole answer with its `data` and `errors`. The fake

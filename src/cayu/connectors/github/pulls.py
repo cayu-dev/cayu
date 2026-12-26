@@ -1,13 +1,14 @@
 """One pull request's facts as a typed record: its state, head, mergeability, CI checks with
 their workflow run attempts, the reviewer App's check kept apart, reviews and comments.
-Its review threads when asked for, or alone."""
+When asked for: its review threads, and which checks are required to merge. Also the checks of
+a commit with no pull request, and a pull request's review threads alone."""
 
 from __future__ import annotations
 
 import asyncio
 import re
 from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, TypeVar
@@ -57,6 +58,8 @@ _MERGEABLE_BATCH = 50
 _TOO_LARGE = "upstream_response_too_large"
 #: A GitHub Actions check run's page: its workflow run and job.
 _ACTIONS_JOB_URL = re.compile(r"/actions/runs/([0-9]+)/job/[0-9]+")
+#: A commit's full sha (SHA-1, or SHA-256 in a repository that uses it).
+_FULL_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _FINISHED = "completed"
 _STATUS_FINISHED = frozenset({"success", "failure", "error"})
 _GRAPHQL_MERGEABLE: dict[object, bool] = {"MERGEABLE": True, "CONFLICTING": False}
@@ -164,6 +167,30 @@ fragment ReviewThreadComment on PullRequestReviewComment {
 }
 """
 _THREADS_PATH = ("repository", "pullRequest", "reviewThreads")
+#: Read by the commit, not as the pull request's last one, so a head that moves during the read
+#: doesn't change whose checks these are.
+_REQUIRED_QUERY = """
+query PullRequestRequiredChecks(
+  $owner: String!, $name: String!, $number: Int!, $head: GitObjectID!, $first: Int!, $cursor: String
+) {
+  repository(owner: $owner, name: $name) {
+    object(oid: $head) {
+      ... on Commit {
+        statusCheckRollup {
+          contexts(first: $first, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              ... on CheckRun { databaseId isRequired(pullRequestNumber: $number) }
+              ... on StatusContext { context isRequired(pullRequestNumber: $number) }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+_REQUIRED_PATH = ("repository", "object", "statusCheckRollup", "contexts")
 _sleep = asyncio.sleep
 _Value = TypeVar("_Value")
 
@@ -225,6 +252,13 @@ class PullCheck:
     ``status`` is ``completed`` once it finished (else ``queued``, ``in_progress``,
     ``pending``, ...); ``conclusion`` is set only then. A GitHub Actions check run's ``id`` is
     its job's id. ``summary`` is read by ``read_pull`` only.
+
+    ``required`` is GitHub's answer to whether the pull request can't merge until this check
+    passes. False is GitHub saying it can; None is no answer: the read didn't ask (only
+    ``read_pull(required_checks=True)`` does), or couldn't tell, with a ``required_checks`` gap.
+    GitHub doesn't document which permission its answer needs. An App without
+    ``administration: read`` is told of a check a ruleset requires. For a classic branch
+    protection rule, try it with the credential you use before relying on False.
     """
 
     name: str
@@ -238,6 +272,7 @@ class PullCheck:
     url: str = ""
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    required: bool | None = None
 
     @property
     def finished(self) -> bool:
@@ -379,8 +414,8 @@ class PullReviewThread:
 @dataclass(frozen=True)
 class FactGap:
     """A fact read in part or not at all, and why: ``fact`` is ``checks``, ``workflow_runs``,
-    ``behind_by``, ``head_committed_at``, ``mergeable``, ``reviews``, ``comments`` or
-    ``review_threads``."""
+    ``behind_by``, ``head_committed_at``, ``mergeable``, ``reviews`` or ``comments``, or, where
+    the read asked for them, ``review_threads`` or ``required_checks``."""
 
     fact: str
     reason: str
@@ -392,6 +427,16 @@ class PullReviewThreads:
     ``gaps`` explains, as it does any part that wasn't."""
 
     threads: tuple[PullReviewThread, ...] | None
+    gaps: tuple[FactGap, ...] = ()
+
+
+@dataclass(frozen=True)
+class CommitChecks:
+    """The checks of commit ``sha``, and what of them wasn't read (``checks`` and
+    ``workflow_runs`` gaps)."""
+
+    sha: str
+    checks: PullChecks
     gaps: tuple[FactGap, ...] = ()
 
 
@@ -478,6 +523,7 @@ async def read_pull(
     comments: bool = True,
     checks: bool = True,
     review_threads: bool = False,
+    required_checks: bool = False,
 ) -> PullRequestFacts:
     """Every fact about pull request ``number`` of ``repository``, through GitHub's REST API.
 
@@ -491,12 +537,18 @@ async def read_pull(
     queries), so a read-only client reads it all. ``checks=False`` skips the check runs,
     workflow runs and statuses: ``checks`` is then empty and incomplete, with a ``checks`` gap.
 
-    ``review_threads=True`` also reads what ``read_review_threads`` does, a GraphQL query for
-    every 100 threads; without it the record's ``review_threads`` is None and nothing is sent.
+    Two facts cost a GraphQL query each (one more per 100 threads or checks), so they are read
+    only when asked for. ``review_threads=True`` reads what ``read_review_threads`` does.
+    ``required_checks=True`` sets each check's ``required`` (``PullCheck`` says how far to trust
+    it). A required check that hasn't reported on the head yet isn't in ``checks`` and nothing
+    here names it, so the required checks listed all passing doesn't mean every required check
+    passed.
     """
 
     if number < 1:
         raise ValueError(f"A pull request number is positive: {number}.")
+    if required_checks and not checks:
+        raise ValueError("required_checks=True needs checks=True.")
     if mergeable_wait_seconds < 0:
         raise ValueError("mergeable_wait_seconds can't be negative.")
     root = f"/repos/{repository}"
@@ -507,25 +559,20 @@ async def read_pull(
     head_sha = pull["head"]["sha"]
     base = pull["base"]["ref"]
     base_repository = pull["base"].get("repo") or {}
-    commit = f"{root}/commits/{head_sha}"
-    compared, committed, check_runs, runs, statuses, reviews, conversation, threads = await _all(
+    (
+        compared,
+        committed,
+        check_runs,
+        runs,
+        statuses,
+        reviews,
+        conversation,
+        threads,
+        required,
+    ) = await _all(
         _fact("behind_by", _compare(gh, repository, base, head_sha)),
         _fact("head_committed_at", gh.get(f"{root}/git/commits/{head_sha}")),
-        _fact(
-            "checks",
-            gh.list(
-                f"{commit}/check-runs", query={"per_page": _CHECK_RUNS_PAGE}, item_key="check_runs"
-            ),
-        )
-        if checks
-        else _nothing(),
-        _fact(
-            "workflow_runs",
-            gh.list(f"{root}/actions/runs", query={"head_sha": head_sha}, item_key="workflow_runs"),
-        )
-        if checks
-        else _nothing(),
-        _fact("checks", gh.list(f"{commit}/status", item_key="statuses")) if checks else _nothing(),
+        *(_check_reads(gh, root, head_sha) if checks else (_nothing(), _nothing(), _nothing())),
         _fact("reviews", gh.list(f"{root}/pulls/{number}/reviews"), missing=False),
         _fact("comments", gh.list(f"{root}/issues/{number}/comments"), missing=False)
         if comments
@@ -533,30 +580,26 @@ async def read_pull(
         _fact("review_threads", read_review_threads(gh, repository, number))
         if review_threads
         else _nothing(),
+        _fact("required_checks", _required(gh, repository, number, head_sha))
+        if required_checks
+        else _nothing(),
     )
-    gaps: list[FactGap] = [] if checks else [FactGap("checks", _CHECKS_NOT_READ)]
-    for fact in (compared, committed, check_runs, runs, statuses, reviews, conversation, threads):
-        if isinstance(fact, FactGap):
-            gaps.append(fact)
-    for page, fact, what in (
-        (check_runs, "checks", "check runs"),
-        (runs, "workflow_runs", "workflow runs"),
-        (statuses, "checks", "commit statuses"),
-        (reviews, "reviews", "reviews"),
-        (conversation, "comments", "comments"),
-    ):
-        if isinstance(page, Page) and not page.complete:
-            gaps.append(FactGap(fact, f"GitHub has more {what} than were read."))
+    gaps = [] if checks else [FactGap("checks", _CHECKS_NOT_READ)]
+    gaps += _gaps(
+        ("behind_by", "", compared),
+        ("head_committed_at", "", committed),
+        *_check_answers(check_runs, runs, statuses),
+        ("reviews", "reviews", reviews),
+        ("comments", "comments", conversation),
+        ("review_threads", "", threads),
+    )
     read_threads = threads if isinstance(threads, PullReviewThreads) else PullReviewThreads(None)
-    gaps.extend(read_threads.gaps)
+    gaps += read_threads.gaps
+    head_checks = _rest_checks(check_runs, runs, statuses, gaps, reviewer_app)
+    if required is not None:
+        head_checks, unsaid = _with_required(head_checks, required)
+        gaps += unsaid
     gaps = _merged(gaps)
-    suites = {run.get("check_suite_id"): run for run in _items(runs) if run.get("check_suite_id")}
-    by_id = {run.get("id"): run for run in _items(runs)}
-    ci, reviewer = _split(
-        [_rest_check_run(item, suites, by_id) for item in _items(check_runs)], reviewer_app
-    )
-    ci.extend(_status(item) for item in _items(statuses))
-    checks_complete = not any(gap.fact == "checks" for gap in gaps)
     numbers = compared if isinstance(compared, Mapping) else {}
     return PullRequestFacts(
         repository=repository,
@@ -588,7 +631,7 @@ async def read_pull(
         mergeable_state=(pull.get("mergeable_state") or "unknown").lower(),
         behind_by=_count(numbers.get("behindBy")),
         ahead_by=_count(numbers.get("aheadBy")),
-        checks=PullChecks(tuple(ci), tuple(reviewer), checks_complete),
+        checks=head_checks,
         reviews=tuple(
             sorted(
                 (_rest_review(item) for item in _items(reviews) if item.get("state") != "PENDING"),
@@ -606,6 +649,31 @@ async def read_pull(
         author_association=pull.get("author_association"),
         review_threads=read_threads.threads,
     )
+
+
+async def read_commit_checks(
+    gh: GitHubClient, repository: str, sha: str, *, reviewer_app: str | None = None
+) -> CommitChecks:
+    """The checks of a commit, with or without a pull request: the newest on a branch, for
+    instance. Read as ``read_pull`` reads its head's, with the same rules: check runs, workflow
+    runs and commit statuses through REST, the ``reviewer_app``'s apart, and a ``FactGap`` for
+    each part this credential can't read. ``sha`` is the commit's full sha, in lower case;
+    anything else is a ``ValueError``, as GitHub finds no workflow runs by a branch's name or a
+    short sha, and says nothing of it. A sha of no commit in the repository raises
+    ``GitHubConflict`` (GitHub's 422). A repository that isn't found, or a credential GitHub
+    doesn't accept (401), raises too."""
+
+    if not _FULL_SHA.fullmatch(sha):
+        raise ValueError(
+            f"read_commit_checks takes a commit's full sha, not {sha!r}: resolve a branch, a tag "
+            "or a short sha first."
+        )
+    check_runs, runs, statuses = await _all(
+        *_check_reads(gh, f"/repos/{repository}", sha, alone=True)
+    )
+    gaps = _merged(_gaps(*_check_answers(check_runs, runs, statuses)))
+    checks = _rest_checks(check_runs, runs, statuses, gaps, reviewer_app)
+    return CommitChecks(sha, checks, tuple(gaps))
 
 
 async def read_review_threads(gh: GitHubClient, repository: str, number: int) -> PullReviewThreads:
@@ -817,18 +885,88 @@ def _merged(gaps: list[FactGap]) -> list[FactGap]:
     return [FactGap(fact, "; ".join(said)) for fact, said in reasons.items()]
 
 
-async def _fact(name: str, read: Awaitable[_Value], *, missing: bool = True) -> _Value | FactGap:
+async def _fact(
+    name: str, read: Awaitable[_Value], *, missing: bool = True, alone: bool = False
+) -> _Value | FactGap:
     """A fact's read, or the gap it leaves when its answer is over the slot's size limit or,
-    when ``missing``, when this credential can't read or find it."""
+    when ``missing``, when this credential can't read or find it. ``alone``, with no read of the
+    pull request before it to fail on a bad credential (401) or a missing repository (404),
+    raises those: only a refusal (403) is a gap."""
 
     try:
         return await read
     except GitHubError as error:
         if _over_size(error) or (
-            missing and isinstance(error, GitHubPermissionDenied | GitHubNotFound)
+            missing
+            and isinstance(error, GitHubPermissionDenied | GitHubNotFound)
+            and (error.status == 403 or not alone)
         ):
             return FactGap(name, error.message)
         raise
+
+
+def _check_reads(
+    gh: GitHubClient, root: str, sha: str, *, alone: bool = False
+) -> tuple[Awaitable[Any], ...]:
+    """The reads of a commit's check runs, workflow runs and commit statuses."""
+
+    commit = f"{root}/commits/{sha}"
+    pages = {"per_page": _CHECK_RUNS_PAGE}
+    return (
+        _fact(
+            "checks",
+            gh.list(f"{commit}/check-runs", query=pages, item_key="check_runs"),
+            alone=alone,
+        ),
+        _fact(
+            "workflow_runs",
+            gh.list(f"{root}/actions/runs", query={"head_sha": sha}, item_key="workflow_runs"),
+            alone=alone,
+        ),
+        _fact("checks", gh.list(f"{commit}/status", item_key="statuses"), alone=alone),
+    )
+
+
+def _check_answers(
+    check_runs: object, runs: object, statuses: object
+) -> tuple[tuple[str, str, object], ...]:
+    """``_check_reads``' answers, as ``_gaps`` takes them."""
+
+    return (
+        ("checks", "check runs", check_runs),
+        ("workflow_runs", "workflow runs", runs),
+        ("checks", "commit statuses", statuses),
+    )
+
+
+def _gaps(*answers: tuple[str, str, object]) -> list[FactGap]:
+    """The gaps in these answers, each given with its fact and what it lists: the ones that
+    weren't read, then the listings that were cut off."""
+
+    unread = [answer for _, _, answer in answers if isinstance(answer, FactGap)]
+    return unread + [
+        FactGap(fact, f"GitHub has more {what} than were read.")
+        for fact, what, answer in answers
+        if isinstance(answer, Page) and not answer.complete
+    ]
+
+
+def _rest_checks(
+    check_runs: object,
+    runs: object,
+    statuses: object,
+    gaps: Iterable[FactGap],
+    reviewer_app: str | None,
+) -> PullChecks:
+    """A commit's checks from ``_check_reads``' answers, incomplete with a ``checks`` gap."""
+
+    suites = {run.get("check_suite_id"): run for run in _items(runs) if run.get("check_suite_id")}
+    by_id = {run.get("id"): run for run in _items(runs)}
+    ci, reviewer = _split(
+        [_rest_check_run(item, suites, by_id) for item in _items(check_runs)], reviewer_app
+    )
+    ci.extend(_status(item) for item in _items(statuses))
+    return PullChecks(tuple(ci), tuple(reviewer), all(gap.fact != "checks" for gap in gaps))
 
 
 async def _connection(
@@ -897,6 +1035,51 @@ async def _connection(
             return outcome()
         seen.add(cursor)
         sent["cursor"] = cursor
+
+
+@dataclass(frozen=True)
+class _Required:
+    """Whether GitHub requires each check, by a check run's id or a commit status's context,
+    and why any weren't answered."""
+
+    by_check: Mapping[int | str, bool] = field(default_factory=dict)
+    reasons: Sequence[str] = ()
+
+
+async def _required(gh: GitHubClient, repository: str, number: int, head_sha: str) -> _Required:
+    nodes, reasons = await _connection(
+        gh, _REQUIRED_QUERY, repository, _REQUIRED_PATH, {"number": number, "head": head_sha}
+    )
+    said: dict[int | str, bool] = {
+        node.get("databaseId") or node.get("context") or "": node["isRequired"]
+        for node in nodes or ()
+        if isinstance(node.get("isRequired"), bool)
+    }
+    return _Required(said, reasons)
+
+
+def _with_required(
+    checks: PullChecks, answer: _Required | FactGap
+) -> tuple[PullChecks, list[FactGap]]:
+    """The checks with what GitHub said of each. One it said nothing of, such as a check that
+    started between the two reads, stays None with a gap: that isn't "not required"."""
+
+    if isinstance(answer, FactGap):
+        answer = _Required(reasons=(answer.reason,))
+    by_check = answer.by_check
+
+    def marked(found: tuple[PullCheck, ...]) -> tuple[PullCheck, ...]:
+        return tuple(
+            replace(check, required=by_check.get(check.name if check.id is None else check.id))
+            for check in found
+        )
+
+    checks = replace(checks, ci=marked(checks.ci), reviewer=marked(checks.reviewer))
+    unsaid = sum(check.required is None for check in (*checks.ci, *checks.reviewer))
+    reasons = list(answer.reasons)
+    if unsaid:
+        reasons.append(f"GitHub didn't say whether {unsaid} check(s) are required to merge.")
+    return checks, [FactGap("required_checks", reason) for reason in reasons]
 
 
 async def _compare(

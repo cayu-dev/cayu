@@ -1539,3 +1539,228 @@ def test_the_fake_refuses_what_it_cant_model() -> None:
         fake.forbid_graphql("title")
     with pytest.raises(ValueError, match="isn't a pull request"):
         fake.add_review_thread(REPO, 8, "src/a.py", "Leaks.")
+
+
+# Which checks are required, and a commit's own checks.
+
+
+def _with_checks(**settings: Any) -> FakeGitHub:
+    """A pull request whose head has CI, the reviewer App's check and a commit status, and a
+    repository that requires one of each and a check that hasn't reported."""
+
+    fake = FakeGitHub(**settings)
+    fake.add_pull(REPO, 7, head_sha=SHA)
+    run = fake.add_workflow_run(REPO, SHA, workflow_id=77)
+    fake.add_check_run(REPO, SHA, "test", run=run)
+    fake.add_check_run(REPO, SHA, "lint", run=run, conclusion="failure")
+    fake.add_check_run(REPO, SHA, "Review", app_slug=REVIEWER)
+    fake.add_status(REPO, SHA, "ci/legacy")
+    fake.add_status(REPO, SHA, "ci/extra")
+    fake.repository(REPO).required_checks = {"test", "Review", "ci/legacy", "never reported"}
+    return fake
+
+
+def _facts(fake: FakeGitHub, **asked: Any) -> github.PullRequestFacts:
+    gh = fake.client(read_retries=0)
+    return asyncio.run(github.read_pull(gh, REPO, 7, reviewer_app=REVIEWER, **asked))
+
+
+def _required(facts: github.PullRequestFacts) -> dict[str, bool | None]:
+    return {c.name: c.required for c in (*facts.checks.ci, *facts.checks.reviewer)}
+
+
+def _sent(fake: FakeGitHub) -> list[tuple[str, str]]:
+    return sorted((call.method, call.path) for call in fake.requests)
+
+
+def test_required_checks_are_told_from_the_others_and_an_unreported_one_isnt_named() -> None:
+    facts = _facts(_with_checks(), required_checks=True)
+
+    assert facts.gaps == ()
+    assert _required(facts) == {
+        "test": True,
+        "lint": False,
+        "ci/legacy": True,
+        "ci/extra": False,
+        "Review": True,
+    }
+
+
+def test_required_checks_cost_one_request_and_only_when_asked_for() -> None:
+    plain_fake, asked_fake = _with_checks(), _with_checks()
+    plain, asked = _facts(plain_fake), _facts(asked_fake, required_checks=True)
+
+    assert _sent(plain_fake) == sorted(
+        [
+            ("GET", f"{ROOT}/pulls/7"),
+            ("POST", GRAPHQL),
+            ("GET", f"{ROOT}/git/commits/{SHA}"),
+            ("GET", f"{ROOT}/commits/{SHA}/check-runs"),
+            ("GET", f"{ROOT}/actions/runs"),
+            ("GET", f"{ROOT}/commits/{SHA}/status"),
+            ("GET", f"{ROOT}/pulls/7/reviews"),
+            ("GET", f"{ROOT}/issues/7/comments"),
+        ]
+    )
+    (compare,) = [call for call in plain_fake.requests if call.path == GRAPHQL]
+    assert "PullRequestCompare" in compare.json()["query"]
+    assert _sent(asked_fake) == sorted([*_sent(plain_fake), ("POST", GRAPHQL)])
+    # Not asked is None, and no gap: nothing went unread.
+    assert set(_required(plain).values()) == {None} and plain.gaps == ()
+    assert asked.checks.state is plain.checks.state is CheckState.FAILED
+    assert not asked_fake.writes() and not asked_fake.unanswered
+
+
+def test_a_credential_that_cant_tell_which_are_required_leaves_none_and_a_gap() -> None:
+    fake = _with_checks()
+    fake.forbid_graphql("isRequired")
+    facts = _facts(fake, required_checks=True)
+
+    assert set(_required(facts).values()) == {None}
+    (gap,) = facts.gaps
+    assert gap.fact == "required_checks"
+    assert "Resource not accessible" in gap.reason and "5 check(s)" in gap.reason
+    assert facts.checks.complete and facts.checks.failed_names == ("lint",)
+
+
+def test_a_check_github_gave_no_answer_for_is_unknown_and_the_others_stand() -> None:
+    fake = _with_checks()
+    answer = fake._required(REPO, {"head": SHA, "first": 100})
+    contexts = answer["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]
+    # The status that isn't required started after GitHub answered.
+    contexts["nodes"].pop()
+    fake.on_graphql("PullRequestRequiredChecks", lambda *_: answer)
+    facts = _facts(fake, required_checks=True)
+
+    assert _required(facts)["ci/extra"] is None and _required(facts)["lint"] is False
+    assert [gap.fact for gap in facts.gaps] == ["required_checks"]
+    assert "1 check(s)" in facts.gaps[0].reason
+
+
+@pytest.mark.parametrize("found", [None, {"statusCheckRollup": None}])
+def test_a_head_graphql_has_no_checks_for_leaves_every_one_unknown(found: Any) -> None:
+    fake = _with_checks()
+    fake.on_graphql(
+        "PullRequestRequiredChecks", lambda *_: {"data": {"repository": {"object": found}}}
+    )
+    facts = _facts(fake, required_checks=True)
+
+    assert set(_required(facts).values()) == {None}
+    assert [gap.fact for gap in facts.gaps] == ["required_checks"]
+
+
+def test_required_checks_on_several_pages_are_all_read_at_the_head() -> None:
+    fake = _with_checks(page_size=2)
+    facts = _facts(fake, required_checks=True)
+    asked = [call.json() for call in fake.requests if call.path == GRAPHQL]
+    pages = [sent["variables"] for sent in asked if "RequiredChecks" in sent["query"]]
+
+    assert None not in _required(facts).values() and facts.gaps == ()
+    assert [(page["cursor"], page["head"]) for page in pages] == [
+        (None, SHA),
+        ("2", SHA),
+        ("4", SHA),
+    ]
+
+
+def test_a_head_with_no_checks_has_nothing_unknown() -> None:
+    fake = FakeGitHub()
+    fake.add_pull(REPO, 7, head_sha=SHA)
+    facts = _facts(fake, required_checks=True)
+
+    assert facts.gaps == () and facts.checks.state is CheckState.NONE
+
+
+def test_required_checks_need_the_checks() -> None:
+    fake = _with_checks()
+    with pytest.raises(ValueError, match="needs checks=True"):
+        _facts(fake, checks=False, required_checks=True)
+    assert fake.requests == []
+
+
+def _commit(fake: FakeGitHub, sha: str = SHA, **asked: Any) -> github.CommitChecks:
+    return asyncio.run(github.read_commit_checks(fake.client(), REPO, sha, **asked))
+
+
+def test_a_commits_checks_read_as_its_pull_requests_do_with_three_requests() -> None:
+    fake = _with_checks()
+    facts = _facts(fake)
+    fake.requests.clear()
+    found = _commit(fake, reviewer_app=REVIEWER)
+
+    assert found == github.CommitChecks(SHA, facts.checks)
+    assert [check.name for check in found.checks.reviewer] == ["Review"]
+    assert _sent(fake) == [
+        ("GET", f"{ROOT}/actions/runs"),
+        ("GET", f"{ROOT}/commits/{SHA}/check-runs"),
+        ("GET", f"{ROOT}/commits/{SHA}/status"),
+    ]
+
+
+def test_a_commit_with_no_pull_request_has_checks_and_keeps_the_rerun_rules() -> None:
+    fake = FakeGitHub()
+    fake.add_repository(REPO)
+    for conclusion in ("cancelled", "success"):
+        run = fake.add_workflow_run(REPO, SHA, workflow_id=77, event="push")
+        fake.add_check_run(REPO, SHA, "test", run=run, conclusion=conclusion)
+    found = _commit(fake)
+
+    assert found.checks.state is CheckState.GREEN and found.gaps == ()
+    assert [check.conclusion for check in found.checks.superseded] == ["cancelled"]
+    other = _commit(fake, "b" * 40)
+    assert other.checks.state is CheckState.NONE and other.gaps == ()
+
+
+def test_a_commits_checks_this_credential_cant_read_are_unknown_with_a_gap() -> None:
+    fake = _with_checks()
+    fake.fail("GET", "*/check-runs", status=403)
+    fake.fail("GET", "*/actions/runs", status=403)
+    found = _commit(fake)
+
+    assert found.checks.state is CheckState.UNKNOWN
+    assert [gap.fact for gap in found.gaps] == ["checks", "workflow_runs"]
+
+
+@pytest.mark.parametrize("name", ["main", "refs/heads/main", SHA[:7], SHA[:39], "A" * 40, ""])
+def test_a_commits_checks_need_its_full_sha(name: str) -> None:
+    fake = _with_checks()
+    with pytest.raises(ValueError, match="full sha"):
+        _commit(fake, name)
+    assert fake.requests == []
+
+
+def test_a_sha_of_no_commit_fails_the_read() -> None:
+    fake = _with_checks()
+    # GitHub's answer for one; the fake doesn't refuse a sha.
+    fake.fail(
+        "GET", "*/check-runs", status=422, body={"message": f"No commit found for SHA: {SHA}"}
+    )
+    with pytest.raises(github.GitHubConflict, match="No commit found"):
+        _commit(fake)
+
+
+@pytest.mark.parametrize("part", ["*/check-runs", "*/actions/runs", "*/status"])
+def test_a_bad_credential_fails_the_read_of_a_commits_checks(part: str) -> None:
+    fake = _with_checks()
+    fake.fail("GET", part, status=401)
+    with pytest.raises(github.GitHubPermissionDenied) as raised:
+        _commit(fake)
+    assert raised.value.status == 401
+
+
+def test_a_missing_repository_fails_the_read_of_a_commits_checks() -> None:
+    with pytest.raises(github.GitHubNotFound):
+        _commit(FakeGitHub())
+
+
+@pytest.mark.parametrize("contexts", [None, {"nodes": None}, {"nodes": [None]}])
+def test_required_checks_graphql_left_out_are_unknown_with_a_gap(contexts: Any) -> None:
+    fake = _with_checks()
+    if contexts is not None:
+        contexts["pageInfo"] = {"hasNextPage": False}
+    found = {"object": {"statusCheckRollup": {"contexts": contexts}}}
+    fake.on_graphql("PullRequestRequiredChecks", lambda *_: {"data": {"repository": found}})
+    facts = _facts(fake, required_checks=True)
+
+    assert set(_required(facts).values()) == {None}
+    assert [gap.fact for gap in facts.gaps] == ["required_checks"]

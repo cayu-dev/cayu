@@ -20,8 +20,9 @@ has no GraphQL engine: it answers ``read_pull``'s ``PullRequestCompare`` query f
 ``on_graphql(name, answer)`` answers any other named operation, as the test writes it. Refusal texts and orders that GitHub's documentation doesn't give were checked
 against GitHub itself, and say so where they are made.
 
-It also answers ``read_review_threads``' query, from the threads ``add_review_thread`` made;
-``forbid_graphql("reviewThreads")`` answers it as to a credential that may not read them.
+It also answers, from the same data, ``read_review_threads``' query (``add_review_thread``) and
+``read_pull``'s for the required checks (``Repository.required_checks``); ``forbid_graphql`` makes
+either answer as to a credential that may not read it. ``read_commit_checks`` reads the routes.
 """
 
 from __future__ import annotations
@@ -80,8 +81,9 @@ _REF_FIELD = re.compile(
 _COMPARE_HEAD = re.compile(r"compare\(\s*headRef:\s*\$(\w+)\s*\)")
 _COMPARE_OPERATION = "PullRequestCompare"
 _THREADS_OPERATION = "PullRequestReviewThreads"
+_REQUIRED_OPERATION = "PullRequestRequiredChecks"
 #: The GraphQL fields ``forbid_graphql`` refuses, and GitHub's words for it.
-_FORBIDDABLE = frozenset({"reviewThreads"})
+_FORBIDDABLE = frozenset({"reviewThreads", "isRequired"})
 _FORBIDDEN = "Resource not accessible by integration"
 _PULL_REF = re.compile(r"refs/pull/(\d+)/head")
 #: What a merge method may be.
@@ -484,6 +486,9 @@ class Repository:
     trees: dict[str, dict[str, tuple[str, str]]] = field(default_factory=dict, kw_only=True)
     #: Each label by its name in lower case.
     labels: dict[str, Label] = field(default_factory=dict, kw_only=True)
+    #: The names of the check runs and commit statuses a pull request can't merge without, on
+    #: any base branch. Only GraphQL's ``isRequired`` reads it: a merge isn't refused for one.
+    required_checks: set[str] = field(default_factory=set, kw_only=True)
 
     @property
     def pulls(self) -> list[PullRequest]:
@@ -967,9 +972,9 @@ class FakeGitHub:
         self._graphql[operation] = answer
 
     def forbid_graphql(self, field_name: str) -> None:
-        """From now on, answer GraphQL's ``reviewThreads`` as to a credential that may not read
-        it: ``FORBIDDEN`` at the field's path. The field can't be null, so the pull request
-        that holds it is null in the data, as GraphQL specifies."""
+        """From now on, answer GraphQL's ``reviewThreads`` or ``isRequired`` as to a credential
+        that may not read it: ``FORBIDDEN`` at the field's path. Neither can be null, so what
+        holds the field is null in the data, as GraphQL specifies."""
 
         if field_name not in _FORBIDDABLE:
             raise ValueError(f"FakeGitHub forbids {', '.join(sorted(_FORBIDDABLE))} only.")
@@ -1102,9 +1107,10 @@ class FakeGitHub:
         answer = self._graphql.get(operation or "")
         if answer is None and operation == _COMPARE_OPERATION:
             return reply(200, self._compare_refs(document, call.repository or ""))
-        if answer is None and operation == _THREADS_OPERATION:
+        if answer is None and operation in (_THREADS_OPERATION, _REQUIRED_OPERATION):
             variables = document.get("variables") or {}
-            return reply(200, self._threads(call.repository or "", variables))
+            read = self._threads if operation == _THREADS_OPERATION else self._required
+            return reply(200, read(call.repository or "", variables))
         if answer is None:
             raise self.unanswerable(
                 call,
@@ -1162,6 +1168,35 @@ class FakeGitHub:
             variables, [_thread_node(url, thread) for thread in pull.review_threads]
         )
         return {"data": {"repository": {"pullRequest": {"reviewThreads": page}}}}
+
+    def _required(self, name: str, variables: Mapping[str, Any]) -> dict[str, Any]:
+        """``read_pull``'s query for the required checks: the commit's latest check runs and its
+        statuses, each required when ``Repository.required_checks`` names it. A commit with none
+        has no rollup."""
+
+        repository = self.repositories.get(name.lower())
+        if repository is None:
+            return _no_repository(name)
+        sha, required = variables["head"], repository.required_checks
+        contexts: list[Any] = [
+            {"databaseId": check.id, "isRequired": check.name in required}
+            for check in repository.check_runs
+            if check.head_sha == sha and not check.superseded
+        ]
+        statuses = dict.fromkeys(s.context for s in repository.statuses if s.sha == sha)
+        contexts += [{"context": status, "isRequired": status in required} for status in statuses]
+        page = self._connection(variables, contexts)
+        errors = []
+        if "isRequired" in self._forbidden:
+            path = ["repository", "object", "statusCheckRollup", "contexts", "nodes"]
+            errors = [
+                {"type": "FORBIDDEN", "path": [*path, at, "isRequired"], "message": _FORBIDDEN}
+                for at in range(len(page["nodes"]))
+            ]
+            page["nodes"] = [None] * len(errors)
+        rollup = {"contexts": page} if contexts else None
+        answer: dict[str, Any] = {"data": {"repository": {"object": {"statusCheckRollup": rollup}}}}
+        return {**answer, "errors": errors} if errors else answer
 
     def _connection(self, variables: Mapping[str, Any], nodes: list[Any]) -> dict[str, Any]:
         """The page of ``nodes`` a query's ``$first`` and ``$cursor`` ask for."""

@@ -54,6 +54,7 @@ from cayu.connectors.github.pulls import MERGEABLE_WAIT_SECONDS as MERGEABLE_WAI
 from cayu.connectors.github.pulls import PASSING_CONCLUSIONS as PASSING_CONCLUSIONS
 from cayu.connectors.github.pulls import CheckState as CheckState
 from cayu.connectors.github.pulls import CheckWorkflowRun as CheckWorkflowRun
+from cayu.connectors.github.pulls import CommitChecks as CommitChecks
 from cayu.connectors.github.pulls import FactGap as FactGap
 from cayu.connectors.github.pulls import PullCheck as PullCheck
 from cayu.connectors.github.pulls import PullChecks as PullChecks
@@ -69,6 +70,7 @@ from cayu.connectors.github.pulls import list_pulls as list_pulls
 from cayu.connectors.github.pulls import page_too_slow as page_too_slow
 from cayu.connectors.github.pulls import pull_facts_fragment as pull_facts_fragment
 from cayu.connectors.github.pulls import pull_facts_from_graphql as pull_facts_from_graphql
+from cayu.connectors.github.pulls import read_commit_checks as read_commit_checks
 from cayu.connectors.github.pulls import read_pull as read_pull
 from cayu.connectors.github.pulls import read_review_threads as read_review_threads
 from cayu.connectors.github.toolkit import approval_policy as approval_policy
