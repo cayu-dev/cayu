@@ -2981,15 +2981,33 @@ def test_http_total_deadline_remains_authoritative_during_response_processing(
     assert client_closed is True
 
 
+def _call_deadline_clock(
+    monkeypatch: pytest.MonkeyPatch, limits: McpTransportLimits
+) -> Callable[[], None]:
+    """Return a call that moves the running loop's clock past one total call deadline.
+
+    A short wall-clock limit would also bound the cleanup DELETE, which a loaded
+    worker can then miss before it is sent. Keep the idle limit above the total
+    one, so that the jump expires the total deadline and not an idle timer.
+    """
+
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    skipped_s = 0.0
+
+    def expire() -> None:
+        nonlocal skipped_s
+        skipped_s += limits.total_call_timeout_s
+
+    monkeypatch.setattr(loop, "time", lambda: real_time() + skipped_s)
+    return expire
+
+
 def test_http_processing_deadline_terminates_established_server_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     original_redact = mcp_http_module.safely_redact_jsonrpc_response
     methods: list[str] = []
-
-    def delayed_redaction(*args: Any, **kwargs: Any) -> Any:
-        time.sleep(0.04)
-        return original_redact(*args, **kwargs)
 
     def handler(request: httpx.Request) -> httpx.Response:
         methods.append(request.method)
@@ -3003,9 +3021,16 @@ def test_http_processing_deadline_terminates_established_server_session(
         )
 
     async def run() -> tuple[bool, bool, bool]:
+        limits = _limits(idle_timeout_s=120, total_call_timeout_s=60)
+        expire_call_deadline = _call_deadline_clock(monkeypatch, limits)
+
+        def expiring_redaction(*args: Any, **kwargs: Any) -> Any:
+            expire_call_deadline()
+            return original_redact(*args, **kwargs)
+
         session = _session(
             handler,
-            limits=_limits(idle_timeout_s=0.5, total_call_timeout_s=0.02),
+            limits=limits,
         )
         session._initialize_result = McpInitializeResult(protocol_version=MCP_PROTOCOL_VERSION)
         session._negotiated_protocol_version = MCP_PROTOCOL_VERSION
@@ -3014,7 +3039,7 @@ def test_http_processing_deadline_terminates_established_server_session(
             patcher.setattr(
                 mcp_http_module,
                 "safely_redact_jsonrpc_response",
-                delayed_redaction,
+                expiring_redaction,
             )
             with pytest.raises(McpCallDeadlineExceededError) as exc_info:
                 await session.call_tool("echo", {})
@@ -3049,11 +3074,14 @@ def test_http_processing_deadline_retains_established_cleanup_failures(
     )
     original_redact = mcp_http_module.safely_redact_jsonrpc_response
 
-    def delayed_redaction(*args: Any, **kwargs: Any) -> Any:
-        time.sleep(0.04)
-        return original_redact(*args, **kwargs)
-
     async def run() -> tuple[BaseException, BaseException, bool, bool]:
+        limits = _limits(idle_timeout_s=120, total_call_timeout_s=60)
+        expire_call_deadline = _call_deadline_clock(monkeypatch, limits)
+
+        def expiring_redaction(*args: Any, **kwargs: Any) -> Any:
+            expire_call_deadline()
+            return original_redact(*args, **kwargs)
+
         http_client = httpx.AsyncClient(transport=transport)
         session = HttpMcpSession(
             server=McpServerSpec(name="cleanup-failure", url="https://mcp.example/rpc"),
@@ -3061,7 +3089,7 @@ def test_http_processing_deadline_retains_established_cleanup_failures(
             url="https://mcp.example/rpc",
             client_name="cayu-test",
             client_version="1",
-            transport_limits=_limits(idle_timeout_s=0.5, total_call_timeout_s=0.02),
+            transport_limits=limits,
             secret_redactor=SecretRedactor([delete_secret, close_secret]),
         )
         session._initialize_result = McpInitializeResult(protocol_version=MCP_PROTOCOL_VERSION)
@@ -3071,7 +3099,7 @@ def test_http_processing_deadline_retains_established_cleanup_failures(
             patcher.setattr(
                 mcp_http_module,
                 "safely_redact_jsonrpc_response",
-                delayed_redaction,
+                expiring_redaction,
             )
             with pytest.raises(McpCallDeadlineExceededError) as exc_info:
                 await session.call_tool("echo", {})
@@ -3124,11 +3152,14 @@ def test_http_processing_deadline_settles_delete_response_before_client_close(
     transport = _EstablishedDeadlineCleanupTransport(delete_stream=delete_stream)
     original_redact = mcp_http_module.safely_redact_jsonrpc_response
 
-    def delayed_redaction(*args: Any, **kwargs: Any) -> Any:
-        time.sleep(0.04)
-        return original_redact(*args, **kwargs)
-
     async def run() -> tuple[list[str], list[str], bool]:
+        limits = _limits(idle_timeout_s=120, total_call_timeout_s=60)
+        expire_call_deadline = _call_deadline_clock(monkeypatch, limits)
+
+        def expiring_redaction(*args: Any, **kwargs: Any) -> Any:
+            expire_call_deadline()
+            return original_redact(*args, **kwargs)
+
         http_client = httpx.AsyncClient(transport=transport)
         session = HttpMcpSession(
             server=McpServerSpec(name="ordered-cleanup", url="https://mcp.example/rpc"),
@@ -3136,7 +3167,7 @@ def test_http_processing_deadline_settles_delete_response_before_client_close(
             url="https://mcp.example/rpc",
             client_name="cayu-test",
             client_version="1",
-            transport_limits=_limits(idle_timeout_s=0.5, total_call_timeout_s=0.02),
+            transport_limits=limits,
         )
         session._initialize_result = McpInitializeResult(protocol_version=MCP_PROTOCOL_VERSION)
         session._negotiated_protocol_version = MCP_PROTOCOL_VERSION
@@ -3145,16 +3176,16 @@ def test_http_processing_deadline_settles_delete_response_before_client_close(
             patcher.setattr(
                 mcp_http_module,
                 "safely_redact_jsonrpc_response",
-                delayed_redaction,
+                expiring_redaction,
             )
             with pytest.raises(McpCallDeadlineExceededError) as exc_info:
                 await session.call_tool("echo", {})
         settlement = _http_settlement_task(exc_info.value)
         assert settlement is not None
-        await asyncio.wait_for(delete_stream.close_started.wait(), timeout=0.1)
+        await asyncio.wait_for(delete_stream.close_started.wait(), timeout=10)
         events_before_release = list(transport.events)
         delete_stream.release_close.set()
-        await asyncio.wait_for(settlement, timeout=0.2)
+        await asyncio.wait_for(settlement, timeout=10)
         return events_before_release, list(transport.events), http_client.is_closed
 
     events_before_release, final_events, client_closed = asyncio.run(run())
@@ -3178,18 +3209,21 @@ def test_http_processing_deadline_reports_nested_delete_and_client_failures_once
     )
     original_redact = mcp_http_module.safely_redact_jsonrpc_response
 
-    def delayed_redaction(*args: Any, **kwargs: Any) -> Any:
-        time.sleep(0.04)
-        return original_redact(*args, **kwargs)
-
     async def run() -> BaseException:
+        limits = _limits(idle_timeout_s=120, total_call_timeout_s=60)
+        expire_call_deadline = _call_deadline_clock(monkeypatch, limits)
+
+        def expiring_redaction(*args: Any, **kwargs: Any) -> Any:
+            expire_call_deadline()
+            return original_redact(*args, **kwargs)
+
         session = HttpMcpSession(
             server=McpServerSpec(name="nested-failures", url="https://mcp.example/rpc"),
             http_client=httpx.AsyncClient(transport=transport),
             url="https://mcp.example/rpc",
             client_name="cayu-test",
             client_version="1",
-            transport_limits=_limits(idle_timeout_s=0.5, total_call_timeout_s=0.02),
+            transport_limits=limits,
         )
         session._initialize_result = McpInitializeResult(protocol_version=MCP_PROTOCOL_VERSION)
         session._negotiated_protocol_version = MCP_PROTOCOL_VERSION
@@ -3198,16 +3232,17 @@ def test_http_processing_deadline_reports_nested_delete_and_client_failures_once
             patcher.setattr(
                 mcp_http_module,
                 "safely_redact_jsonrpc_response",
-                delayed_redaction,
+                expiring_redaction,
             )
             with pytest.raises(McpCallDeadlineExceededError) as exc_info:
                 await session.call_tool("echo", {})
         settlement = _http_settlement_task(exc_info.value)
         assert settlement is not None
-        await asyncio.wait_for(delete_stream.close_started.wait(), timeout=0.1)
-        await asyncio.sleep(0.03)
-        delete_stream.release_close.set()
-        settlement_outcome = (await asyncio.gather(settlement, return_exceptions=True))[0]
+        await asyncio.wait_for(delete_stream.close_started.wait(), timeout=10)
+        # The first close stays blocked, so only the DELETE's own deadline can end it.
+        expire_call_deadline()
+        settled = asyncio.gather(settlement, return_exceptions=True)
+        settlement_outcome = (await asyncio.wait_for(settled, timeout=10))[0]
         assert isinstance(settlement_outcome, BaseException)
         return settlement_outcome
 

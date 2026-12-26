@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import subprocess
 import sys
@@ -2275,6 +2276,7 @@ def test_a_stop_after_an_abandoned_sleep_cleanup_starts_keeps_its_decision(
         session_id = f"s_late_{backend}_{stop_from}"
         stopping = asyncio.Event()
         stops: list[asyncio.Task] = []
+        caller = contextvars.copy_context()
         transition = type(sessions).transition_status_and_checkpoint
 
         async def note_stopping(store, stopped_id, **options):
@@ -2314,7 +2316,8 @@ def test_a_stop_after_an_abandoned_sleep_cleanup_starts_keeps_its_decision(
                     interrupt = InterruptSessionRequest(session_id=session_id)
                     return [event async for event in stopper.interrupt_session(interrupt)]
 
-                stops.append(asyncio.create_task(stop()))
+                # The stop's caller is not the run, so it must not inherit the run's fence.
+                stops.append(asyncio.create_task(stop(), context=caller))
                 await stopping.wait()
             return await finalize(self, recovery)
 
