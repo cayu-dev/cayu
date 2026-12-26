@@ -13,6 +13,7 @@ from collections.abc import Callable, Container, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, TypeVar
 
 from cayu._filesystem_lock import cooperative_path_lock
 from cayu._task_wait import run_thread_to_completion
@@ -21,6 +22,9 @@ from cayu.workspaces.revisions import (
     _deterministic_workspace_manifest_revision,
 )
 
+if TYPE_CHECKING:
+    from cayu.workspaces.local_branches import LocalBranch, LocalBranchList
+
 # The store's folder, which later kinds of entries extend without moving these:
 #
 #   format-1/                      says that this program's layout is used here
@@ -28,10 +32,10 @@ from cayu.workspaces.revisions import (
 #                   tree/          the files, read-only
 #   staging/<kind>-<uuid>/         not published yet, or being deleted
 #   locks/                         one file for each staging entry in use
-#   branches/                      reserved
+#   branches/                      made with the first branch, see ``local_branches``
 #
-# Only a rename puts an entry into ``revisions`` or takes it out, so nothing is
-# ever visible there half-made. The locks only tell a leftover of a dead process
+# Only a rename puts an entry into ``revisions`` or ``branches`` or takes it out, so
+# nothing is ever visible there half-made. The locks only tell a leftover of a dead process
 # from work in progress. A network disk can drop one while its owner still runs,
 # so no result depends on them: each entry has a name of its own, is renamed
 # away before it is deleted, and the files' digest decides what a revision is.
@@ -39,7 +43,7 @@ _FORMAT = "format-1"
 _FOLDERS = ("revisions", "staging", "locks")
 _RESERVED = (*_FOLDERS, "branches")
 _ID = re.compile(r"sha256:([0-9a-f]{64})")
-_STAGED = re.compile(r"(import|delete)-([0-9a-f]{32})")
+_STAGED = re.compile(r"(import|branch|delete)-([0-9a-f]{32})")
 
 # The points at which a killed process leaves a different state behind.
 _ADD_STEPS = (
@@ -53,7 +57,7 @@ _ADD_STEPS = (
     "revision_published",
     "publication_synced",
 )
-_DELETE_STEPS = ("revision_moved", "move_synced", "files_deleted")
+_DELETE_STEPS = ("entry_moved", "move_synced", "files_deleted")
 _LEFTOVER_STEPS = ("leftover_moved", "leftover_deleted")
 
 # Missing on Windows, where the module still has to import.
@@ -76,6 +80,7 @@ _READ_BYTES = 1024 * 1024
 _REPLACED = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ESTALE}
 
 IgnoreRule = Callable[[str, list[str]], Iterable[str]]
+_T = TypeVar("_T")
 
 
 class LocalRevisionStoreError(RuntimeError):
@@ -87,15 +92,15 @@ class LocalRevisionStoreError(RuntimeError):
 
 
 class LocalRevisionNotFoundError(LocalRevisionStoreError):
-    """The store holds no revision with that id."""
+    """The store holds no revision, or no branch, with that id."""
 
 
 class LocalRevisionDamagedError(LocalRevisionStoreError):
-    """The files stored under an id are not the files the id names."""
+    """What is stored under an id is not what the store put there."""
 
 
 class LocalRevisionRetryError(LocalRevisionStoreError):
-    """The folder, its unfinished copy or the store's folder changed meanwhile. Call again."""
+    """The folder, an unfinished copy or the store's folder changed meanwhile. Call again."""
 
 
 @dataclass(frozen=True)
@@ -142,14 +147,15 @@ class LocalRevisionLeftovers:
 
 @dataclass(frozen=True)
 class _Folders:
+    root: int
     revisions: int
     staging: int
 
-    def sync(self, done: str) -> None:
-        """Make a rename between the two last, or say what is ``done`` when it can't."""
+    def sync(self, folder: int, done: str) -> None:
+        """Make a rename between ``folder`` and staging last, or say it is ``done``."""
 
         try:
-            os.fsync(self.revisions)
+            os.fsync(folder)
             os.fsync(self.staging)
         except OSError as error:
             error.add_note(f"{done}, but the disk didn't confirm it. Calling again is safe.")
@@ -193,9 +199,9 @@ class LocalRevisionStore:
         Equal files give the same revision, which is stored once. ``ignore`` has
         the form ``shutil.copytree`` uses: it gets a folder, spelled the way
         ``folder`` was given, and the names in it, and returns the names to leave
-        out. It is asked twice for each folder and has to give the same answer. A cancelled call still finishes its copy. A disk
-        error is raised as it is. The revision may be there already, and calling
-        again is safe.
+        out. It is asked twice for each folder and has to give the same answer. A
+        cancelled call still finishes its copy. A disk error is raised as it is.
+        The revision may be there already, and calling again is safe.
         """
 
         given = os.fspath(folder)
@@ -224,9 +230,68 @@ class LocalRevisionStore:
 
         An entry whose lock is held is in use and stays. On a network disk a running
         process can lose its lock; call this there when nothing else uses the store.
+        An entry that can't be deleted, such as files of another user, doesn't stop
+        the others. Its error is raised at the end.
         """
 
         return await run_thread_to_completion(self._delete_leftovers)
+
+    async def create_branch(
+        self,
+        branch_id: str,
+        *,
+        parent: str,
+        prepare: Callable[[Path], object] | None = None,
+    ) -> LocalBranch:
+        """Return the branch ``branch_id``, made from the revision ``parent`` if it is new.
+
+        A branch that exists is opened, never copied afresh: it holds whatever was
+        written in it since, and ``prepare`` doesn't run, whichever is passed. With
+        another parent it raises ``LocalBranchExistsError``.
+
+        ``prepare(path)`` changes a new branch before anyone else can see it. It runs
+        in a worker thread, and again if an earlier call was killed or another process
+        makes the same branch, so it may only touch that folder. The folder gets its
+        final path afterwards. What ``prepare`` raises reaches the caller, and there
+        is no branch.
+        """
+
+        from cayu.workspaces import local_branches
+
+        if prepare is not None and not callable(prepare):
+            raise TypeError("prepare must be a function that takes the folder's path.")
+        name = local_branches.checked_branch_id(branch_id)
+        return await run_thread_to_completion(
+            local_branches.create_branch, self, name, _hex(parent), prepare
+        )
+
+    async def open_branch(self, branch_id: str) -> LocalBranch:
+        """Return a branch as it was left. Its files aren't read."""
+
+        from cayu.workspaces import local_branches
+
+        name = local_branches.checked_branch_id(branch_id)
+        return await run_thread_to_completion(local_branches.open_branch, self, name)
+
+    async def list_branches(self) -> LocalBranchList:
+        """List the branches by name. It doesn't read files; ``open_branch`` does."""
+
+        from cayu.workspaces import local_branches
+
+        return await run_thread_to_completion(local_branches.list_branches, self)
+
+    async def delete_branch(self, branch_id: str) -> bool:
+        """Delete a branch and the work in it. Return whether there was one.
+
+        The id is free at once. Files that can't be deleted, such as those of another
+        user, stay behind for ``delete_leftovers``, which raises their error. End the
+        work in the branch first.
+        """
+
+        from cayu.workspaces import local_branches
+
+        name = local_branches.checked_branch_id(branch_id)
+        return await run_thread_to_completion(local_branches.delete_branch, self, name)
 
     def _add(self, folder: Path, given: str, ignore: IgnoreRule | None) -> LocalRevision:
         if folder.is_symlink():
@@ -237,29 +302,42 @@ class LocalRevisionStore:
         try:
             with self._opened(create=True) as folders:
                 assert folders is not None
-                name = f"import-{uuid.uuid4().hex}"
-                # The lock comes first: an entry without one belongs to a dead process.
-                with self._claim(name):
-                    try:
-                        files = self._copy(folders, name, source, folder, given, ignore)
-                        target = _hex(_revision_id(files))
-                        self._publish(folders, name, target)
-                    except OSError as error:
-                        if error.errno in _REPLACED and _lstat(folders.staging, name) is None:
-                            raise LocalRevisionRetryError(
-                                "Another process removed the unfinished copy; call again."
-                            ) from error
-                        raise
-                    finally:
-                        # Whatever can't be deleted now is a leftover, not a failure.
-                        with suppress(OSError, _EntryChanged):
-                            _remove(folders.staging, name)
-                    _reached("revision_published")
-                    folders.sync("The revision is stored")
-                    _reached("publication_synced")
-                    return self._revision(target, files)
+                with self._staged(folders, "import") as name:
+                    files = self._copy(folders, name, source, folder, given, ignore)
+                    target = _hex(_revision_id(files))
+                    self._publish(
+                        folders,
+                        name,
+                        folders.revisions,
+                        target,
+                        lambda: self._load(folders, target),
+                    )
+                _reached("revision_published")
+                folders.sync(folders.revisions, "The revision is stored")
+                _reached("publication_synced")
+                return self._revision(target, files)
         finally:
             os.close(source)
+
+    @contextmanager
+    def _staged(self, folders: _Folders, kind: str) -> Iterator[str]:
+        """Give a name for an unfinished copy, and remove what is left of it."""
+
+        name = f"{kind}-{uuid.uuid4().hex}"
+        # The lock comes first: an entry without one belongs to a dead process.
+        with self._claim(name):
+            try:
+                yield name
+            except OSError as error:
+                if error.errno in _REPLACED and _lstat(folders.staging, name) is None:
+                    raise LocalRevisionRetryError(
+                        "Another process removed the unfinished copy; call again."
+                    ) from error
+                raise
+            finally:
+                # Whatever can't be deleted now is a leftover, not a failure.
+                with suppress(OSError, _EntryChanged):
+                    _remove(folders.staging, name)
 
     def _copy(
         self,
@@ -298,13 +376,19 @@ class LocalRevisionStore:
             os.close(staged)
         return files
 
-    def _publish(self, folders: _Folders, name: str, target: str) -> None:
-        """Rename the copy into place, or check the revision that is already there."""
+    @staticmethod
+    def _publish(
+        folders: _Folders, name: str, into: int, target: str, check: Callable[[], object]
+    ) -> None:
+        """Rename the copy to ``target``, or ``check`` the entry that is already there.
+
+        ``check`` raises "not found" when that entry is gone again.
+        """
 
         while True:
-            if _lstat(folders.revisions, target) is not None:
+            if _lstat(into, target) is not None:
                 try:
-                    self._load(folders, target)
+                    check()
                     return
                 except LocalRevisionNotFoundError:
                     pass  # Deleted since the look; ours can go in now.
@@ -312,50 +396,26 @@ class LocalRevisionStore:
                 # This rename fails on a folder with something in it, but replaces an
                 # empty one, hence the look above. Between the two nothing of ours makes
                 # an empty folder here: entries come and go whole, by rename.
-                os.rename(name, target, src_dir_fd=folders.staging, dst_dir_fd=folders.revisions)
+                os.rename(name, target, src_dir_fd=folders.staging, dst_dir_fd=into)
                 return
             except OSError as error:
                 if error.errno in {errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR}:
                     continue
                 # A network disk may repeat a rename that already worked.
-                if error.errno == errno.ENOENT and _lstat(folders.revisions, target) is not None:
+                if error.errno == errno.ENOENT and _lstat(into, target) is not None:
                     continue
                 raise
 
     def _open_revision(self, name: str) -> LocalRevision:
         with self._opened(create=False) as folders:
             if folders is None:
-                raise _not_found(name)
+                raise _not_found(_label(name))
             return self._revision(name, self._load(folders, name))
 
     def _load(self, folders: _Folders, name: str) -> tuple[LocalRevisionFile, ...]:
-        while True:
-            try:
-                entry = os.open(name, _OPEN_FOLDER, dir_fd=folders.revisions)
-            except FileNotFoundError:
-                raise _not_found(name) from None
-            except OSError as error:
-                if error.errno in {errno.ELOOP, errno.ENOTDIR}:
-                    raise _damaged(name, "it is not a folder") from None
-                raise
-            files, problem = None, ""
-            try:
-                identity = _identity(os.fstat(entry))
-                try:
-                    files = _read_entry(entry, name)
-                except (_EntryChanged, _EntryUnsupported) as error:
-                    problem = str(error)
-            finally:
-                os.close(entry)
-            # The open folder can be one that was moved away meanwhile to be deleted.
-            # It loses files after its rename, which isn't damage.
-            current = _lstat(folders.revisions, name)
-            if current is None:
-                raise _not_found(name)
-            if _identity(current) == identity:
-                if files is None:
-                    raise _damaged(name, problem)
-                return files
+        return _load_entry(
+            folders.revisions, name, _label(name), lambda entry: _read_entry(entry, name)
+        )
 
     def _revision(self, name: str, files: tuple[LocalRevisionFile, ...]) -> LocalRevision:
         path = self._root / "revisions" / name / "tree"
@@ -380,31 +440,35 @@ class LocalRevisionStore:
         with self._opened(create=False) as folders:
             if folders is None:
                 return False
-            info = _lstat(folders.revisions, name)
-            if info is not None and not stat.S_ISDIR(info.st_mode):
-                raise _damaged(name, "it is not a folder, so it is left alone")
-            doomed = f"delete-{uuid.uuid4().hex}"
-            with self._claim(doomed):
-                try:
-                    os.rename(
-                        name, doomed, src_dir_fd=folders.revisions, dst_dir_fd=folders.staging
-                    )
-                except FileNotFoundError:
-                    # A network disk may repeat a rename that already worked.
-                    if _lstat(folders.staging, doomed) is None:
-                        os.fsync(folders.revisions)
-                        return False
-                _reached("revision_moved")
-                folders.sync("The revision is deleted")
-                _reached("move_synced")
-                # The revision is gone; files that can't be deleted are leftovers.
-                with suppress(OSError, _EntryChanged):
-                    _remove(folders.staging, doomed)
-                _reached("files_deleted")
-            return True
+            return self._take_out(folders, folders.revisions, name, _label(name))
+
+    def _take_out(self, folders: _Folders, place: int, name: str, label: str) -> bool:
+        """Rename an entry away and delete it. Return whether there was one."""
+
+        info = _lstat(place, name)
+        if info is not None and not stat.S_ISDIR(info.st_mode):
+            raise _damaged(label, "it is not a folder, so it is left alone")
+        doomed = f"delete-{uuid.uuid4().hex}"
+        with self._claim(doomed):
+            try:
+                os.rename(name, doomed, src_dir_fd=place, dst_dir_fd=folders.staging)
+            except FileNotFoundError:
+                # A network disk may repeat a rename that already worked.
+                if _lstat(folders.staging, doomed) is None:
+                    os.fsync(place)
+                    return False
+            _reached("entry_moved")
+            folders.sync(place, f"The {label} is deleted")
+            _reached("move_synced")
+            # The entry is gone; files that can't be deleted are leftovers.
+            with suppress(OSError, _EntryChanged):
+                _remove(folders.staging, doomed)
+            _reached("files_deleted")
+        return True
 
     def _delete_leftovers(self) -> LocalRevisionLeftovers:
         deleted, in_use, unrecognized = [], [], []
+        failed: OSError | None = None
         with self._opened(create=False) as folders:
             if folders is None:
                 return LocalRevisionLeftovers((), (), ())
@@ -422,14 +486,20 @@ class LocalRevisionStore:
                 except BlockingIOError:
                     in_use.append(name)
                     continue
+                except OSError as error:
+                    failed = failed or error
+                    failed.add_note(f"The leftover {name} couldn't be deleted completely.")
+                    continue
                 if gone is not None:
                     (deleted if gone else in_use).append(name)
+            if failed is not None:
+                raise failed
         return LocalRevisionLeftovers(tuple(deleted), tuple(in_use), tuple(unrecognized))
 
     def _delete_leftover(self, folders: _Folders, name: str, kind: str) -> bool | None:
         """Return None when the entry's owner finished first, False when it is still written to."""
 
-        if kind == "import":
+        if kind != "delete":
             # Moved first, so an owner that lost its lock can't publish half of it.
             doomed = f"delete-{uuid.uuid4().hex}"
             with self._claim(doomed):
@@ -501,7 +571,7 @@ class LocalRevisionStore:
             # path, so it has to lead to the same store afterwards.
             replaced = f"{self._root} was replaced meanwhile; call again."
             try:
-                yield _Folders(revisions=opened[2], staging=opened[3])
+                yield _Folders(root=root, revisions=opened[2], staging=opened[3])
             except OSError as error:
                 if error.errno in _REPLACED and not _leads_to(self._root, root):
                     raise LocalRevisionRetryError(replaced) from error
@@ -535,12 +605,16 @@ def _hex(revision_id: str) -> str:
     return match[1]
 
 
-def _not_found(name: str) -> LocalRevisionNotFoundError:
-    return LocalRevisionNotFoundError(f"The store holds no revision sha256:{name}.")
+def _label(name: str) -> str:
+    return f"revision sha256:{name}"
 
 
-def _damaged(name: str, problem: str) -> LocalRevisionDamagedError:
-    return LocalRevisionDamagedError(f"Revision sha256:{name} is damaged: {problem}.")
+def _not_found(label: str) -> LocalRevisionNotFoundError:
+    return LocalRevisionNotFoundError(f"The store holds no {label}.")
+
+
+def _damaged(label: str, problem: str) -> LocalRevisionDamagedError:
+    return LocalRevisionDamagedError(f"The {label} is damaged: {problem}.")
 
 
 def _identity(info: os.stat_result) -> tuple[int, int]:
@@ -599,43 +673,83 @@ def _read_source(
     source: int,
     folder: str,
     ignore: IgnoreRule | None,
-    store: tuple[int, int],
+    store: tuple[int, int] | None,
     target: int | None = None,
 ) -> tuple[LocalRevisionFile, ...]:
     reader = _TreeReader(folder=folder, ignore=ignore, store=store)
     try:
         return reader.read(source, target)
     except _EntryChanged as error:
-        raise LocalRevisionRetryError(f"{folder} changed while it was copied: {error}.") from None
+        raise LocalRevisionRetryError(f"{folder} changed while it was read: {error}.") from None
     except _EntryUnsupported as error:
         raise LocalRevisionStoreError(
             f"{folder} can't be stored: {error}. Remove it or leave it out with ignore."
         ) from None
 
 
-def _read_entry(entry: int, name: str) -> tuple[LocalRevisionFile, ...]:
-    """Return an entry's files if they are the ones ``name`` stands for, else raise."""
+def _load_entry(folder: int, name: str, label: str, read: Callable[[int], _T]) -> _T:
+    """Return what ``read`` finds in an open entry, or say if it is gone or damaged."""
+
+    while True:
+        try:
+            entry = os.open(name, _OPEN_FOLDER, dir_fd=folder)
+        except FileNotFoundError:
+            raise _not_found(label) from None
+        except OSError as error:
+            if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+                raise _damaged(label, "it is not a folder") from None
+            raise
+        found: list[_T] = []
+        problem = ""
+        try:
+            identity = _identity(os.fstat(entry))
+            try:
+                found.append(read(entry))
+            except (_EntryChanged, _EntryUnsupported) as error:
+                problem = str(error)
+        finally:
+            os.close(entry)
+        # The open folder can be one that was moved away meanwhile to be deleted.
+        # It loses files after its rename, which isn't damage.
+        current = _lstat(folder, name)
+        if current is None:
+            raise _not_found(label)
+        if _identity(current) == identity:
+            if not found:
+                raise _damaged(label, problem)
+            return found[0]
+
+
+def _read_entry(entry: int, name: str, target: int | None = None) -> tuple[LocalRevisionFile, ...]:
+    """Return an entry's files if they are the ones ``name`` stands for, else raise.
+
+    With ``target`` they are also copied there, writable.
+    """
 
     with _noticing("an entry"):
         if sorted(os.listdir(entry)) != ["manifest.json", "tree"]:
             raise _EntryUnsupported("it doesn't hold exactly a manifest and a tree")
         tree = os.open("tree", _OPEN_FOLDER, dir_fd=entry)
-        try:
-            files = _TreeReader().read(tree, None)
-        finally:
-            os.close(tree)
-        if _revision_id(files) != f"sha256:{name}":
-            raise _EntryUnsupported("its files don't match its id")
-        manifest = _manifest(files)
-        info = os.stat("manifest.json", dir_fd=entry, follow_symlinks=False)
+    try:
+        # Not inside _noticing: an error of the target says nothing about the entry.
+        files = _TreeReader(added_mode=0o200).read(tree, target)
+    finally:
+        os.close(tree)
+    if _revision_id(files) != f"sha256:{name}":
+        raise _EntryUnsupported("its files don't match its id")
+    if _read_regular(entry, "manifest.json") != _manifest(files):
+        raise _EntryUnsupported("its manifest doesn't match its files")
+    return files
+
+
+def _read_regular(entry: int, name: str) -> bytes:
+    with _noticing(name):
+        info = os.stat(name, dir_fd=entry, follow_symlinks=False)
         # Checked before it is opened: a folder or a pipe opens too.
-        if not stat.S_ISREG(info.st_mode) or info.st_size != len(manifest):
-            raise _EntryUnsupported("its manifest doesn't match its files")
-        descriptor = _TreeReader._open(entry, "manifest.json", info, "manifest.json")
-        with os.fdopen(descriptor, "rb") as stream:
-            if stream.read() != manifest:
-                raise _EntryUnsupported("its manifest doesn't match its files")
-        return files
+        if not stat.S_ISREG(info.st_mode):
+            raise _EntryUnsupported(f"{name} is not a file")
+        with os.fdopen(_TreeReader._open(entry, name, info, name), "rb") as stream:
+            return stream.read()
 
 
 class _TreeReader:
@@ -644,7 +758,8 @@ class _TreeReader:
     Every entry is opened relative to its open parent without following links,
     so a name replaced meanwhile can't lead anywhere else. ``folder`` is the
     caller's own spelling, for ``ignore`` and messages only. Without it, this
-    reads one of the store's own trees, which hold no empty folders.
+    reads one of the store's own trees, which hold no empty folders. Copies are
+    read-only except for ``added_mode``.
     """
 
     def __init__(
@@ -653,10 +768,12 @@ class _TreeReader:
         folder: str | None = None,
         ignore: IgnoreRule | None = None,
         store: tuple[int, int] | None = None,
+        added_mode: int = 0,
     ) -> None:
         self._folder = folder
         self._ignore = ignore
         self._store = store
+        self._added_mode = added_mode
         self._files: list[LocalRevisionFile] = []
 
     def read(self, source: int, target: int | None) -> tuple[LocalRevisionFile, ...]:
@@ -694,7 +811,7 @@ class _TreeReader:
             try:
                 self._read_folder(child, copied, f"{path}/")
                 if len(self._files) != before:
-                    _seal_folder(copied)
+                    _seal_folder(copied, 0o555 | self._added_mode)
             finally:
                 os.close(copied)
         if len(self._files) == before:
@@ -706,6 +823,8 @@ class _TreeReader:
 
     def _read_file(self, stream, target: int | None, name: str, path: str) -> None:
         info = os.fstat(stream.fileno())
+        if self._folder is not None and info.st_nlink == 0:
+            raise _EntryChanged(f"{path!r} was deleted")
         if self._folder is not None and info.st_nlink != 1:
             raise _EntryUnsupported(f"{path!r} is a file with more than one name (a hard link)")
         executable = bool(info.st_mode & 0o111)
@@ -727,7 +846,8 @@ class _TreeReader:
             for _ in chunks():
                 pass
         else:
-            _write_file(target, name, chunks(), 0o555 if executable else 0o444)
+            mode = 0o555 if executable else 0o444
+            _write_file(target, name, chunks(), mode | self._added_mode)
             _reached("file_copied")
         self._files.append(
             LocalRevisionFile(path, digest.hexdigest(), size, "100755" if executable else "100644")
@@ -785,8 +905,8 @@ def _write_file(folder: int, name: str, chunks: Iterable[bytes], mode: int) -> N
         os.fsync(descriptor)
 
 
-def _seal_folder(folder: int) -> None:
-    os.fchmod(folder, 0o555)
+def _seal_folder(folder: int, mode: int = 0o555) -> None:
+    os.fchmod(folder, mode)
     os.fsync(folder)
 
 
@@ -804,7 +924,11 @@ def _removed(folder: int, name: str) -> bool:
 
 
 def _remove(folder: int, name: str) -> None:
-    """Delete one entry and all below it. Another process may be deleting it too."""
+    """Delete one entry and all below it. Another process may be deleting it too.
+
+    What can't be deleted stays, with the folders above it, and doesn't stop the rest.
+    The first error is raised at the end, so a return means that nothing is left.
+    """
 
     info = _lstat(folder, name)
     if info is None:
@@ -813,19 +937,26 @@ def _remove(folder: int, name: str) -> None:
         if not stat.S_ISDIR(info.st_mode):
             os.unlink(name, dir_fd=folder)
             return
+        failed: OSError | _EntryChanged | None = None
+        others = 0
         descriptor = os.open(name, _OPEN_FOLDER, dir_fd=folder)
         try:
             os.fchmod(descriptor, 0o700)
-            try:
-                for child in os.listdir(descriptor):
+            for child in os.listdir(descriptor):
+                try:
                     _remove(descriptor, child)
-            except PermissionError:
-                if os.fstat(descriptor).st_mode & 0o200:
-                    raise
+                except (OSError, _EntryChanged) as error:
+                    others += failed is not None
+                    failed = failed or error
+            if isinstance(failed, PermissionError) and not os.fstat(descriptor).st_mode & 0o200:
                 # An owner that lost its lock finished this folder: it is read-only again.
                 raise _EntryChanged(f"{name!r} is still being written") from None
         finally:
             os.close(descriptor)
+        if failed is not None:
+            if others:
+                failed.add_note(f"{others} more in {name!r} couldn't be deleted either.")
+            raise failed
         os.rmdir(name, dir_fd=folder)
 
 

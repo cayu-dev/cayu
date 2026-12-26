@@ -17712,8 +17712,8 @@ whole life of a revision without credentials.
   raises `LocalRevisionRetryError` when the two differ. `ignore` works as it does for
   `shutil.copytree` and is asked in both passes: it gets the folder as you spelled it
   (`agent`, then `agent/prompts`) and the names in it. What it raises reaches the caller
-  as it is, and nothing is stored. A single string as its answer is refused. Links, special files, files with more
-  than one hard link, names that are not UTF-8 and names that differ only in case are
+  as it is, and nothing is stored. A single string as its answer is refused. Links,
+  special files, files with more than one hard link, names that are not UTF-8 and names that differ only in case are
   refused by name unless `ignore` leaves them out. A path that leads to another folder
   after the copy counts as a change too. A cancelled call finishes first, so
   the revision may be there afterwards.
@@ -17737,7 +17737,8 @@ whole life of a revision without credentials.
   be deleted at once stay behind for `delete_leftovers()`.
 - **`delete_leftovers()`** deletes what a killed process left in `staging/`. An entry
   whose lock is held stays and is returned as `in_use`; an entry of an unknown kind
-  stays and is returned as `unrecognized`. A process killed just before it lets go of
+  stays and is returned as `unrecognized`. Files that can't be deleted, such as those of
+  another user, don't stop the others; their error is raised at the end. A process killed just before it lets go of
   its lock can also leave an empty file in `locks/`. It does no harm and stays.
 
 A revision appears and disappears by one rename, so a killed process leaves either a
@@ -17760,6 +17761,63 @@ On a network disk the store doesn't promise more than the disk does:
 - The second read of a folder can't notice another machine's write that this machine
   doesn't see yet. Add a folder on the machine that wrote it.
 - The disk has to rename folders atomically and sync them on request.
+
+### Branches: working folders made from a revision
+
+A branch is an ordinary folder with a copy of a revision's files, writable, under an id
+you choose. It has no lifetime and belongs to no session: any process finds it again by
+its id, until the application deletes it. Commands, editors and `LocalWorkspace` work in
+`branch.path` as in any folder.
+
+```python
+from cayu.workspaces import LocalRevisionStore, LocalWorkspace
+
+store = LocalRevisionStore("/data/revisions")
+branch = await store.create_branch("candidate-7", parent=revision.id)
+await LocalWorkspace(branch.path).write_bytes("prompts/system.md", b"Be kind.\n")
+
+# Later, in another process:
+branch = await store.open_branch("candidate-7")
+for change in await branch.changes():
+    print(change.operation, change.path)
+```
+
+[`examples/local_branches.py`](../examples/local_branches.py) runs this. `create_branch()`
+of a `Workspace` is something else: an overlay that belongs to a session and expires.
+
+- **`create_branch(id, parent=..., prepare=None)`** makes the branch, or opens it when the
+  id already exists with that parent. It is then as the last writer left it, never a fresh
+  copy. With another parent it raises `LocalBranchExistsError`. A branch appears whole, by
+  one rename, so after a killed process it is either there or not. The id is the name of
+  one folder; on a disk that ignores case, an id that differs from a stored one in case
+  only is refused.
+- **`prepare(path)`** is a plain function that changes a new branch before anyone else can
+  see it, for example to run `git init`. It doesn't run for a branch that exists, also when
+  an earlier call passed another function. It runs again after a killed process, or twice
+  when two processes make one id, so it may only touch that folder. The folder is moved
+  to its final path afterwards, so nothing in it should record the path it was given.
+- **`open_branch(id)`** reads the branch's record, not its files. The store doesn't sync
+  what is written in a branch; that is up to the writer, as in any folder.
+- **`branch.changes(ignore=None)`** compares the files with the parent's: paths, bytes and
+  whether they are executable. A renamed file is one `deleted` and one `created`, also when
+  only the case or the accent form of its name changed. Empty folders are not changes. What
+  `ignore` left out of the parent, such as `.venv` or caches, isn't in the parent, so it is
+  `created` here unless it is ignored again. A file of the parent that is ignored here is
+  `deleted`. Entries a revision can't hold are refused, as in `add_revision`. Each file is
+  read once, so the answer is exact only while nobody writes; a file or folder that
+  disappears during the read raises `LocalRevisionRetryError`.
+- **`add_revision(branch.path)`** turns the files into a new revision. The branch stays.
+- **`list_branches()`** goes by name, as `list_revisions()` does. A branch whose record is
+  damaged is listed and never replaced; only `delete_branch` removes it.
+- **`delete_branch(id)`** deletes the branch and the work in it, so end that work first. The
+  id is free at once, also when some files belong to another user and can't be deleted:
+  those stay in `staging/`, and `delete_leftovers()` raises their `PermissionError`.
+  Everything else of the branch is deleted; only those files and the folders above them
+  are left. A folder that can't be opened or changed stays with all that is in it.
+- **The parent** may be deleted while branches of it exist. They keep its list of files.
+
+Nothing locks a branch. Two processes that open one work in the same folder; an application
+that wants one writer at a time decides that itself.
 
 ## Workspace
 

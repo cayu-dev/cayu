@@ -948,6 +948,7 @@
           "WrittenOnce",
           "comment_once",
           "file_issue_once",
+          "keep_issue_current",
           "marker_of",
           "markers_of",
           "open_pull_request_once",
@@ -3416,6 +3417,7 @@
           "ModelResponse"
         ],
         "cayu.providers.retry_policy": [
+          "RetryErrorCode",
           "RetryPolicy",
           "copy_retry_policy"
         ],
@@ -5885,6 +5887,12 @@
         "cayu.workspaces.local": [
           "LocalWorkspace"
         ],
+        "cayu.workspaces.local_branches": [
+          "LocalBranch",
+          "LocalBranchChange",
+          "LocalBranchExistsError",
+          "LocalBranchList"
+        ],
         "cayu.workspaces.references": [
           "WorkspaceReferenceBinding",
           "WorkspaceReferenceBindingError"
@@ -7618,6 +7626,15 @@
       "identities": {},
       "present": []
     },
+    "cayu.standing_worker": {
+      "defined_in": {
+        "cayu.standing_worker": [
+          "run_standing_worker"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
     "cayu.storage.evals_sqlite": {
       "defined_in": {
         "cayu.storage.evals_sqlite": [
@@ -7925,6 +7942,15 @@
         "cayu.tools.named_checks": [
           "NamedCheck",
           "RunCheckTool"
+        ]
+      },
+      "identities": {},
+      "present": []
+    },
+    "cayu.tools.peer": {
+      "defined_in": {
+        "cayu.tools.peer": [
+          "peer_message_tool"
         ]
       },
       "identities": {},

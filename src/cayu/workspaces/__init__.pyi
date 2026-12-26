@@ -140,6 +140,10 @@ from cayu.workspaces.e2b import (
 )
 from cayu.workspaces.e2b import E2BWorkspace as E2BWorkspace
 from cayu.workspaces.local import LocalWorkspace as LocalWorkspace
+from cayu.workspaces.local_branches import LocalBranch as LocalBranch
+from cayu.workspaces.local_branches import LocalBranchChange as LocalBranchChange
+from cayu.workspaces.local_branches import LocalBranchExistsError as LocalBranchExistsError
+from cayu.workspaces.local_branches import LocalBranchList as LocalBranchList
 from cayu.workspaces.references import WorkspaceReferenceBinding as WorkspaceReferenceBinding
 from cayu.workspaces.references import (
     WorkspaceReferenceBindingError as WorkspaceReferenceBindingError,

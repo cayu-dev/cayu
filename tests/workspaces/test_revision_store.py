@@ -64,6 +64,15 @@ async def once(action):
         return (await store.open_revision(job["id"])).id
     if action == "delete":
         return await store.delete_revision(job["id"])
+    if action == "branch":
+        def prepare(path):
+            (path / "prepared").write_text("yes")
+        return (await store.create_branch("b", parent=job["id"], prepare=prepare)).id
+    if action == "changes":
+        branch = await store.open_branch("b")
+        return [change.path for change in await branch.changes()]
+    if action == "delete-branch":
+        return await store.delete_branch("b")
     return (await store.delete_leftovers()).deleted
 
 async def main():
@@ -864,7 +873,7 @@ async def test_a_failed_sync_says_that_the_rename_was_done(
 
     def fail_after_rename(step: str) -> None:
         nonlocal failing
-        failing = step in {"revision_published", "revision_moved"}
+        failing = step in {"revision_published", "entry_moved"}
 
     monkeypatch.setattr(os, "fsync", fail)
     monkeypatch.setattr(revision_store, "_reached", fail_after_rename)
