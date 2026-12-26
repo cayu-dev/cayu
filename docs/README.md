@@ -57,6 +57,7 @@ authoritative only where a maintained guide points to the implementation or the
 - [Exact immutable input resources](immutable-resources.md)
 - [Application-owned resource access](resource-access.md)
 - [Memberships and the membership access policy](memberships.md)
+- [The application database: plain SQL on PostgreSQL and SQLite](app-database.md)
 - [Memory foundation](memory-foundation.md)
 - [Search when automatic recall is insufficient](knowledge-search-fallback.md)
 - [Opt-in knowledge offers](knowledge-offers.md)

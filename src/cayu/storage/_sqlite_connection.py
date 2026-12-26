@@ -34,7 +34,7 @@ def _is_sqlite_busy_error(error: sqlite3.OperationalError) -> bool:
     return "database is locked" in str(error).lower()
 
 
-def _enable_wal_mode(connection: sqlite3.Connection) -> None:
+def _enable_wal_mode(connection: sqlite3.Connection, *, schema: str | None = None) -> None:
     """Enable WAL mode, retrying SQLITE_BUSY within the connection busy timeout.
 
     Switching a new file into WAL mode upgrades a shared lock to exclusive.
@@ -43,14 +43,18 @@ def _enable_wal_mode(connection: sqlite3.Connection) -> None:
     a lock-upgrade deadlock. Retry only that pragma on ``SQLITE_BUSY`` with
     short jittered backoff, clamping ``PRAGMA busy_timeout`` to the remaining
     budget on retry attempts so total wait stays within the existing timeout.
+    ``schema`` names an attached database; without it the pragma is for ``main``.
     """
+    pragma = "PRAGMA journal_mode = WAL"
+    if schema is not None:
+        pragma = f'PRAGMA "{schema}".journal_mode = WAL'
     deadline = time.monotonic() + (_SQLITE_BUSY_TIMEOUT_MS / 1000.0)
     delay = _WAL_RETRY_INITIAL_DELAY_SECONDS
     timeout_clamped = False
     try:
         while True:
             try:
-                connection.execute("PRAGMA journal_mode = WAL")
+                connection.execute(pragma)
                 if timeout_clamped:
                     connection.execute(f"PRAGMA busy_timeout = {_SQLITE_BUSY_TIMEOUT_MS}")
                 return

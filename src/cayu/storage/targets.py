@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
@@ -181,6 +181,31 @@ def parse_database_url(value: str, *, source: str) -> SessionStoreTarget:
     )
 
 
+def prefer_direct_server(target: SessionStoreTarget, direct_url: str | None) -> SessionStoreTarget:
+    """``target`` at ``CAYU_DATABASE_DIRECT_URL``'s address, for work a pooling proxy breaks.
+
+    The address is another way to the same server, so it can't turn a SQLite target into a
+    PostgreSQL one.
+    """
+
+    if direct_url is None:
+        return target
+    if target.backend is not SessionStoreBackend.POSTGRES:
+        raise SessionStoreTargetError(
+            f"{DATABASE_DIRECT_URL_ENV} is set, but the resolved session store is "
+            "SQLite; unset it or resolve a Postgres session store."
+        )
+    source = f"environment:{DATABASE_DIRECT_URL_ENV}"
+    message = f"{DATABASE_DIRECT_URL_ENV} must contain a Postgres URL."
+    try:
+        direct = parse_database_url(direct_url, source=source)
+    except SessionStoreTargetError:
+        raise SessionStoreTargetError(message) from None
+    if direct.postgres_dsn is None:
+        raise SessionStoreTargetError(message)
+    return replace(target, postgres_dsn=direct.postgres_dsn, source=source)
+
+
 def session_store_target_from_config(
     value: object,
     *,
@@ -302,6 +327,7 @@ __all__ = [
     "configured_database_url",
     "parse_database_url",
     "postgres_required",
+    "prefer_direct_server",
     "require_sqlite_store_allowed",
     "session_store_target_from_config",
 ]

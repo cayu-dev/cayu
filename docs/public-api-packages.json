@@ -1,5 +1,6 @@
 [
   "cayu",
+  "cayu.app_database",
   "cayu.approvals",
   "cayu.artifacts",
   "cayu.budgets",

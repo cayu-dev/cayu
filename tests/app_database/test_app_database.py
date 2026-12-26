@@ -1,0 +1,1119 @@
+"""The application database on PostgreSQL and SQLite, across threads and real processes."""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+import pytest
+
+from cayu.app_database import (
+    AppDatabase,
+    AppDatabaseError,
+    AppRevision,
+    CommitOutcomeUnknown,
+    TransactionBroken,
+    app_database_url,
+    lock,
+    try_lock,
+)
+from cayu.app_database._marker import UNMARK
+from cayu.app_database._sqlite import _commit
+from cayu.storage.migrations import SchemaTooNew
+from cayu.storage.targets import PostgresRequiredError, SessionStoreTargetError
+
+# Both databases are the point here: neither variant stands in for the other.
+pytestmark = pytest.mark.store_semantics
+
+NOTES = AppRevision("CREATE TABLE app.notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+ON_BOTH = pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+
+
+@pytest.fixture
+def url(backend: str, request: pytest.FixtureRequest, tmp_path: Path) -> str:
+    if backend == "sqlite":
+        return f"sqlite://{tmp_path}/app.db"
+    conninfo = pytest.importorskip("psycopg.conninfo")
+    dsn = request.getfixturevalue("postgres_test_dsn")
+    return f"postgresql:///?{urlencode(conninfo.conninfo_to_dict(dsn))}"
+
+
+@pytest.fixture
+def db(url: str) -> Iterator[AppDatabase]:
+    with AppDatabase(url) as database:
+        yield database
+
+
+def _bodies(db: AppDatabase) -> list[str]:
+    with db.transaction() as connection:
+        rows = connection.execute("SELECT body FROM app.notes ORDER BY id").fetchall()
+    return [row["body"] for row in rows]
+
+
+def _add(connection: Any, number: int, body: str = "x") -> None:
+    connection.execute(f"INSERT INTO app.notes (id, body) VALUES ({number}, '{body}')")
+
+
+def _start(source: str, *arguments: str) -> subprocess.Popen[str]:
+    program = (
+        "import os, sys, time\n"
+        "from cayu.app_database import AppDatabase, AppRevision, lock\n"
+        "db = AppDatabase(sys.argv[1])\n" + source
+    )
+    return subprocess.Popen(
+        [sys.executable, "-c", program, *arguments],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _finish(process: subprocess.Popen[str]) -> str:
+    output, errors = process.communicate(timeout=60)
+    assert process.returncode == 0, errors
+    return output
+
+
+def _line(process: subprocess.Popen[str]) -> str:
+    assert process.stdout is not None
+    return process.stdout.readline().strip()
+
+
+def _drop_connections(url: str) -> None:
+    import psycopg
+
+    with psycopg.connect(url, autocommit=True) as connection:
+        connection.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND pid <> pg_backend_pid()"
+        )
+
+
+# Transactions
+
+
+@ON_BOTH
+def test_a_block_commits_and_an_error_undoes_it(db: AppDatabase) -> None:
+    db.migrate([NOTES])
+    with db.transaction() as connection:
+        _add(connection, 1, "kept")
+    with pytest.raises(LookupError), db.transaction() as connection:
+        _add(connection, 2, "undone")
+        raise LookupError
+    assert _bodies(db) == ["kept"]
+
+
+@ON_BOTH
+def test_a_block_that_ends_its_own_transaction_is_told(db: AppDatabase) -> None:
+    db.migrate([NOTES])
+    with pytest.raises(TransactionBroken, match="ended its own"), db.transaction() as connection:
+        _add(connection, 1, "its own commit")
+        connection.execute("COMMIT")
+    assert _bodies(db) == ["its own commit"]
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_a_swallowed_failure_is_not_a_silent_rollback(db: AppDatabase) -> None:
+    import psycopg
+
+    db.migrate([NOTES])
+    with (
+        pytest.raises(TransactionBroken, match="Nothing was kept"),
+        db.transaction() as connection,
+    ):
+        _add(connection, 1)
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            _add(connection, 1)
+    assert _bodies(db) == []
+    with db.transaction() as connection:
+        _add(connection, 1)
+        with pytest.raises(psycopg.errors.UniqueViolation), connection.transaction():
+            _add(connection, 1)
+    assert _bodies(db) == ["x"]
+
+
+@ON_BOTH
+def test_a_second_transaction_on_one_thread_is_refused(db: AppDatabase, url: str) -> None:
+    db.migrate([NOTES])
+    other = AppDatabase(url, schema="other")
+    ways_to_end: list[Callable[[Any], None]] = [
+        lambda _connection: None,
+        lambda connection: connection.execute("not sql"),
+        lambda connection: connection.execute("COMMIT"),
+        lambda _connection: (_ for _ in ()).throw(KeyboardInterrupt()),
+    ]
+    for end in ways_to_end:
+        try:
+            with db.transaction() as connection:
+                for database in (db, other):
+                    with (
+                        pytest.raises(AppDatabaseError, match="already has a transaction"),
+                        database.transaction(),
+                    ):
+                        pass
+                    with pytest.raises(AppDatabaseError, match="already has a transaction"):
+                        asyncio.run(database.run(lambda _connection: None))
+                end(connection)
+        except BaseException:
+            pass
+        assert _bodies(db) == []
+    other.close()
+
+
+@ON_BOTH
+def test_close_lets_a_running_transaction_finish(db: AppDatabase, url: str) -> None:
+    db.migrate([NOTES])
+    with db.transaction() as connection:
+        _add(connection, 1, "finished")
+        db.close()
+        _add(connection, 2, "after close")
+    db.close()
+    with pytest.raises(AppDatabaseError, match="closed"), db.transaction():
+        pass
+    with AppDatabase(url) as again:
+        assert _bodies(again) == ["finished", "after close"]
+
+
+@ON_BOTH
+def test_threads_take_turns(db: AppDatabase) -> None:
+    db.migrate([NOTES])
+    with db.transaction() as connection:
+        _add(connection, 1, "0")
+
+    def count(connection: Any) -> None:
+        lock(connection, "count")
+        body = connection.execute("SELECT body FROM app.notes").fetchone()["body"]
+        connection.execute(f"UPDATE app.notes SET body = '{int(body) + 1}'")
+
+    async def many() -> None:
+        await asyncio.gather(*(db.run(count) for _ in range(60)))
+
+    asyncio.run(many())
+    assert _bodies(db) == ["60"]
+
+
+@ON_BOTH
+def test_cancelling_run_waits_and_notes_the_outcome(db: AppDatabase) -> None:
+    db.migrate([NOTES])
+
+    async def cancelled(fails: bool) -> asyncio.CancelledError:
+        started, go_on = threading.Event(), threading.Event()
+
+        def work(connection: Any) -> None:
+            _add(connection, 2 if fails else 1)
+            started.set()
+            assert go_on.wait(30)
+            if fails:
+                raise LookupError("late")
+
+        task = asyncio.create_task(db.run(work))
+        await asyncio.to_thread(started.wait, 30)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        go_on.set()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+        return caught.value
+
+    assert "committed before" in asyncio.run(cancelled(fails=False)).__notes__[0]
+    assert "LookupError" in asyncio.run(cancelled(fails=True)).__notes__[0]
+    assert _bodies(db) == ["x"]
+
+
+def test_run_takes_a_plain_function(tmp_path: Path) -> None:
+    async def work(connection: Any) -> None: ...
+
+    with pytest.raises(TypeError, match="synchronous"):
+        asyncio.run(AppDatabase(f"sqlite://{tmp_path}/app.db").run(work))
+
+
+# How a block can end, and who holds what afterwards
+
+
+class _Ending:
+    """One way out of a block: what it does, what leaves the block, and what is kept."""
+
+    def __init__(
+        self, act: Callable[[Any], object], raises: type[BaseException] | None, kept: int = 0
+    ) -> None:
+        self.act, self.raises, self.kept = act, raises, kept
+
+
+def _raises(error: BaseException) -> Callable[[Any], object]:
+    def act(_connection: Any) -> None:
+        raise error
+
+    return act
+
+
+def _says(*statements: str) -> Callable[[Any], object]:
+    return lambda connection: [connection.execute(statement) for statement in statements]
+
+
+def _swallows(connection: Any) -> None:
+    with pytest.raises(Exception, match=r"division|syntax"):
+        connection.execute("SELECT 1/0" if hasattr(connection, "closed") else "not sql")
+
+
+def _drops_itself(connection: Any) -> None:
+    with pytest.raises(Exception, match="terminat|closed|lost"):
+        connection.execute("SELECT pg_terminate_backend(pg_backend_pid())")
+
+
+def _rolls_back(_connection: Any) -> None:
+    import psycopg
+
+    raise psycopg.Rollback
+
+
+def _is_undone_by_sqlite(connection: Any) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute("INSERT OR ROLLBACK INTO app.notes VALUES (1, 'again')")
+
+
+def _streams(connection: Any) -> object:
+    rows = connection.cursor().stream("SELECT 1 UNION SELECT 2")
+    assert len([next(rows), next(rows)]) == 2
+    return rows
+
+
+def _streams_and_fails(connection: Any) -> None:
+    raise LookupError(_streams(connection))
+
+
+BOTH_ENDINGS = {
+    "it returns": _Ending(_says(), None, kept=1),
+    "an error": _Ending(_raises(LookupError()), LookupError),
+    "KeyboardInterrupt": _Ending(_raises(KeyboardInterrupt()), KeyboardInterrupt),
+    "SystemExit": _Ending(_raises(SystemExit()), SystemExit),
+    "GeneratorExit": _Ending(_raises(GeneratorExit()), GeneratorExit),
+    "StopIteration": _Ending(_raises(StopIteration()), StopIteration),
+    "a refused commit": _Ending(_says("INSERT INTO app.child VALUES (7)"), Exception),
+    "COMMIT": _Ending(_says("COMMIT"), TransactionBroken, kept=1),
+    "ROLLBACK": _Ending(_says("ROLLBACK"), TransactionBroken),
+    "COMMIT, BEGIN": _Ending(_says("COMMIT", "BEGIN"), TransactionBroken, kept=1),
+    "ROLLBACK, BEGIN": _Ending(_says("ROLLBACK", "BEGIN"), TransactionBroken),
+}
+ENDINGS = {
+    "sqlite": {
+        **BOTH_ENDINGS,
+        "executescript": _Ending(
+            lambda connection: connection.executescript("BEGIN; SELECT 1;"),
+            TransactionBroken,
+            kept=1,
+        ),
+        "commit()": _Ending(lambda connection: connection.commit(), TransactionBroken, kept=1),
+        "OR ROLLBACK": _Ending(
+            _is_undone_by_sqlite,
+            TransactionBroken,
+        ),
+        "a write left unread": _Ending(
+            lambda connection: connection.execute(
+                "INSERT INTO app.notes VALUES (8, ''), (9, '') RETURNING id"
+            ),
+            sqlite3.OperationalError,
+        ),
+        "a swallowed failure": _Ending(_swallows, None, kept=1),
+    },
+    "postgres": {
+        **BOTH_ENDINGS,
+        "COMMIT AND CHAIN": _Ending(_says("COMMIT AND CHAIN"), TransactionBroken, kept=1),
+        "ROLLBACK AND CHAIN": _Ending(_says("ROLLBACK AND CHAIN"), TransactionBroken),
+        "commit()": _Ending(lambda connection: connection.commit(), TransactionBroken, kept=1),
+        "a swallowed failure": _Ending(_swallows, TransactionBroken),
+        "a swallowed loss": _Ending(_drops_itself, TransactionBroken),
+        "Rollback": _Ending(_rolls_back, None),
+        "a stream left open": _Ending(_streams, AppDatabaseError),
+        "an error in a stream": _Ending(_streams_and_fails, LookupError),
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("backend", "ending"),
+    [(backend, ending) for backend, endings in ENDINGS.items() for ending in endings],
+)
+def test_however_a_block_ends_nothing_is_still_held(
+    db: AppDatabase, url: str, backend: str, ending: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("cayu.app_database._sqlite._SQLITE_BUSY_TIMEOUT_MS", 200)
+    way = ENDINGS[backend][ending]
+    parent = "app.notes" if backend == "postgres" else "notes"
+    child = (
+        f"CREATE TABLE app.child (note INTEGER REFERENCES {parent} (id) "
+        "DEFERRABLE INITIALLY DEFERRED)"
+    )
+    db.migrate([NOTES, AppRevision(child)])
+    kept_alive: list[object] = []
+
+    def block(database: AppDatabase) -> None:
+        with database.transaction() as connection:
+            lock(connection, "key")
+            _add(connection, 1)
+            # Still referred to, and not read to its end.
+            cursor = connection.execute("SELECT 1 UNION SELECT 2 UNION SELECT 3")
+            cursor.fetchone()
+            kept_alive.append(cursor)
+            kept_alive.append(way.act(connection))
+
+    def check(database: AppDatabase) -> None:
+        if way.raises is None:
+            block(database)
+        else:
+            with pytest.raises(way.raises) as caught:
+                block(database)
+            kept_alive.append(caught)
+        # Another connection gets the lock and may write at once, and this thread may begin.
+        with AppDatabase(url) as other, other.transaction() as connection:
+            assert try_lock(connection, "key")
+            rows = connection.execute("SELECT id FROM app.notes").fetchall()
+            assert len(rows) == way.kept
+            connection.execute("DELETE FROM app.notes")
+        with database.transaction() as connection:
+            _add(connection, 5)
+            connection.execute("DELETE FROM app.notes")
+
+    check(db)
+    if backend == "sqlite":
+        return
+    from psycopg import IsolationLevel
+    from psycopg.pq import TransactionStatus
+    from psycopg_pool import ConnectionPool
+
+    def configure(connection: Any) -> None:
+        connection.isolation_level = IsolationLevel.READ_COMMITTED
+        connection.prepare_threshold = 0
+
+    with ConnectionPool(url, min_size=1, max_size=1, open=True, configure=configure) as pool:
+        check(AppDatabase(pool=pool))
+        with pool.connection() as connection:
+            assert connection.info.transaction_status == TransactionStatus.IDLE
+            assert not connection.autocommit
+            assert connection.isolation_level == IsolationLevel.READ_COMMITTED
+
+
+@ON_BOTH
+def test_an_abandoned_block_holds_nothing(db: AppDatabase) -> None:
+    db.migrate([NOTES])
+
+    def rows() -> Iterator[Any]:
+        with db.transaction() as connection:
+            _add(connection, 1)
+            yield connection.execute("SELECT 1 UNION SELECT 2")
+
+    unfinished = rows()
+    cursor = next(unfinished)
+    unfinished.close()  # type: ignore[attr-defined]
+    assert _bodies(db) == []
+    del cursor
+
+
+@pytest.mark.parametrize("backend", ["sqlite"])
+def test_a_failure_while_beginning_holds_nothing(
+    db: AppDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db.migrate([NOTES])
+    with monkeypatch.context() as patch:
+        patch.setattr("cayu.app_database._sqlite.MARK", "not sql")
+        with pytest.raises(sqlite3.OperationalError, match="syntax") as caught, db.transaction():
+            pass
+    assert _bodies(db) == []
+    del caught
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_a_failure_while_beginning_gives_the_connection_back(
+    db: AppDatabase, url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import psycopg
+    from psycopg_pool import ConnectionPool
+
+    db.migrate([NOTES])
+    with ConnectionPool(url, min_size=1, max_size=1, open=True) as pool:
+        borrowed = AppDatabase(pool=pool)
+        with monkeypatch.context() as patch:
+            patch.setattr("cayu.app_database._postgres.MARK", "not sql")
+            with pytest.raises(psycopg.errors.SyntaxError), borrowed.transaction():
+                pass
+        assert _count(borrowed) == 0
+        with pool.connection() as connection:
+            assert not connection.autocommit
+
+
+def _count(db: AppDatabase) -> int:
+    with db.transaction() as connection:
+        return len(connection.execute("SELECT id FROM app.notes").fetchall())
+
+
+@ON_BOTH
+@pytest.mark.parametrize(
+    "error",
+    [
+        StopIteration(),
+        StopAsyncIteration(),
+        asyncio.CancelledError(),
+        concurrent.futures.CancelledError(),
+        concurrent.futures.InvalidStateError(),
+        GeneratorExit(),
+        TimeoutError(),
+    ],
+    ids=lambda error: f"{type(error).__module__}.{type(error).__name__}",
+)
+def test_run_ends_whatever_its_work_raises(db: AppDatabase, error: BaseException) -> None:
+    db.migrate([NOTES])
+
+    def work(connection: Any) -> None:
+        _add(connection, 1)
+        raise error
+
+    async def call() -> BaseException:
+        try:
+            await asyncio.wait_for(db.run(work), 20)
+        except BaseException as raised:
+            return raised
+        raise AssertionError("run returned")
+
+    raised = asyncio.run(call())
+    # A coroutine can't raise StopIteration: Python makes it the cause of a RuntimeError.
+    assert raised is error or raised.__cause__ is error
+    assert _bodies(db) == []
+
+
+@ON_BOTH
+def test_a_block_may_use_savepoints_of_its_own(db: AppDatabase, backend: str) -> None:
+    db.migrate([NOTES])
+    with db.transaction() as connection:
+        for statement in ("SAVEPOINT mine", "SAVEPOINT left_open"):
+            connection.execute(statement)
+            _add(connection, len(statement))
+        connection.execute("ROLLBACK TO mine")
+        _add(connection, 1)
+        if backend == "postgres":
+            import psycopg
+
+            with connection.transaction():
+                _add(connection, 2)
+                with connection.transaction():
+                    _add(connection, 3)
+                    raise psycopg.Rollback
+            with connection.cursor().copy("COPY app.notes FROM STDIN") as copy:
+                copy.write_row((4, "copied"))
+            with connection.pipeline():
+                _add(connection, 5)
+    assert _count(db) == (4 if backend == "postgres" else 1)
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+@pytest.mark.parametrize("level", ["repeatable read", "serializable"])
+@pytest.mark.parametrize("set_by", ["the database", "the pool"])
+def test_a_lock_never_reads_the_state_from_before_it(
+    db: AppDatabase, url: str, level: str, set_by: str
+) -> None:
+    import psycopg
+    from psycopg_pool import ConnectionPool
+
+    db.migrate([NOTES])
+    chosen = psycopg.IsolationLevel[level.replace(" ", "_").upper()]
+    if set_by == "the database":
+        with psycopg.connect(url, autocommit=True) as admin:
+            admin.execute(
+                "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET default_transaction_isolation "
+                f"= %L', current_database(), '{level}'); END $$"
+            )
+
+    def configure(connection: Any) -> None:
+        if set_by == "the pool":
+            connection.isolation_level = chosen
+
+    # A pool of our own begins at READ COMMITTED, so the second caller sees the first one's row.
+    with AppDatabase(url) as own:
+        waiting = threading.Event()
+        seen: list[int] = []
+
+        def second(connection: Any) -> None:
+            waiting.set()
+            lock(connection, "key")
+            seen.append(len(connection.execute("SELECT id FROM app.notes").fetchall()))
+
+        with own.transaction() as connection:
+            lock(connection, "key")
+            thread = threading.Thread(target=lambda: asyncio.run(own.run(second)))
+            thread.start()
+            assert waiting.wait(30)
+            _add(connection, 1)
+        thread.join(30)
+        assert seen == [1]
+
+    # A caller's pool keeps the level it chose, where a lock would not help: it is refused.
+    with ConnectionPool(url, min_size=1, max_size=1, open=True, configure=configure) as pool:
+        borrowed = AppDatabase(pool=pool)
+        with borrowed.transaction() as connection:
+            (current,) = connection.execute("SHOW transaction_isolation").fetchone()
+            assert current == level
+        for take in (lock, try_lock):
+            with (
+                pytest.raises(AppDatabaseError, match="needs READ COMMITTED"),
+                borrowed.transaction() as connection,
+            ):
+                take(connection, "key")
+        assert borrowed.migrate([NOTES, AppRevision("")]) == (2,)
+        with pool.connection() as connection:
+            assert not connection.autocommit
+            assert connection.isolation_level == (chosen if set_by == "the pool" else None)
+            assert connection.execute("SHOW transaction_isolation").fetchone() == (level,)
+
+
+# Processes and connections that go away
+
+
+@ON_BOTH
+def test_a_killed_process_leaves_nothing_and_frees_its_lock(db: AppDatabase, url: str) -> None:
+    db.migrate([NOTES])
+    process = _start(
+        "with db.transaction() as c:\n"
+        "    lock(c, 'job')\n"
+        "    c.execute(\"INSERT INTO app.notes (id, body) VALUES (1, 'lost')\")\n"
+        "    print('holding', flush=True)\n"
+        "    time.sleep(60)\n",
+        url,
+    )
+    try:
+        assert _line(process) == "holding"
+    finally:
+        process.send_signal(signal.SIGKILL)
+        process.communicate()
+    with db.transaction() as connection:
+        lock(connection, "job")
+        assert connection.execute("SELECT * FROM app.notes").fetchall() == []
+
+
+@ON_BOTH
+def test_two_processes_starting_at_once_apply_each_revision_once(db: AppDatabase, url: str) -> None:
+    source = (
+        "print('ready', flush=True)\n"
+        "sys.stdin.readline()\n"
+        "print(db.migrate([AppRevision('CREATE TABLE app.a (i INTEGER)'),\n"
+        "    AppRevision('INSERT INTO app.a VALUES (1)')]), flush=True)\n"
+    )
+    processes = [_start(source, url) for _ in range(4)]
+    for process in processes:
+        assert _line(process) == "ready"
+    for process in processes:
+        assert process.stdin is not None
+        process.stdin.write("\n")
+        process.stdin.flush()
+    applied = [number for process in processes for number in eval(_finish(process))]
+    assert sorted(applied) == [1, 2]
+    with db.transaction() as connection:
+        assert len(connection.execute("SELECT i FROM app.a").fetchall()) == 1
+
+
+@ON_BOTH
+def test_a_process_killed_inside_a_revision_leaves_the_earlier_ones(
+    db: AppDatabase, url: str
+) -> None:
+    process = _start(
+        "def stuck(c):\n"
+        "    c.execute('CREATE TABLE app.half (i INTEGER)')\n"
+        "    print('inside', flush=True)\n"
+        "    time.sleep(60)\n"
+        "db.migrate([AppRevision('CREATE TABLE app.a (i INTEGER)'), AppRevision(stuck)])\n",
+        url,
+    )
+    try:
+        assert _line(process) == "inside"
+    finally:
+        process.send_signal(signal.SIGKILL)
+        process.communicate()
+    revisions = [
+        AppRevision("CREATE TABLE app.a (i INTEGER)"),
+        AppRevision("CREATE TABLE app.half (i INTEGER)"),
+    ]
+    assert db.migrate(revisions) == (2,)
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_connections_that_died_while_idle_are_not_handed_out(db: AppDatabase, url: str) -> None:
+    from psycopg_pool import ConnectionPool
+
+    db.migrate([NOTES])
+    with ConnectionPool(url, min_size=3, max_size=3, open=True) as pool:
+        pool.wait()
+        borrowed = AppDatabase(pool=pool)
+        for database in (db, borrowed):
+            _drop_connections(url)
+            with database.transaction() as connection:
+                connection.execute("SELECT 1")
+        assert borrowed.migrate([NOTES, AppRevision("")]) == (2,)
+        borrowed.close()
+        # The caller's pool is as it was: open, with its own settings.
+        with pool.connection() as connection:
+            assert not connection.autocommit
+            assert connection.execute("SELECT 1").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_a_connection_lost_in_a_block_is_raised_and_undone(db: AppDatabase, url: str) -> None:
+    import psycopg
+
+    db.migrate([NOTES])
+    with pytest.raises(psycopg.OperationalError), db.transaction() as connection:
+        _add(connection, 1)
+        _drop_connections(url)
+        _add(connection, 2)
+    with pytest.raises(TransactionBroken, match="lost"), db.transaction() as connection:
+        _drop_connections(url)
+        with pytest.raises(psycopg.OperationalError):
+            _add(connection, 1)
+    assert _bodies(db) == []
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_a_connection_lost_during_commit_has_an_unknown_outcome(db: AppDatabase) -> None:
+    db.migrate(
+        [
+            NOTES,
+            AppRevision(
+                """
+                CREATE FUNCTION app.die() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL;
+                END $$;
+                CREATE CONSTRAINT TRIGGER die AFTER INSERT ON app.notes
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION app.die();
+                """
+            ),
+        ]
+    )
+    with pytest.raises(CommitOutcomeUnknown) as caught, db.transaction() as connection:
+        _add(connection, 1)
+    assert caught.value.__cause__ is not None
+    assert _bodies(db) == []
+
+
+def test_a_failed_sqlite_commit_is_unknown_only_when_the_transaction_is_gone() -> None:
+    class Failing:
+        in_transaction = True
+
+        def __init__(self, gone: bool) -> None:
+            self.gone = gone
+
+        def execute(self, statement: str) -> None:
+            if statement == UNMARK:
+                return
+            self.in_transaction = not self.gone
+            raise sqlite3.OperationalError("disk I/O error")
+
+    with pytest.raises(CommitOutcomeUnknown):
+        _commit(Failing(gone=True))  # type: ignore[arg-type]
+    with pytest.raises(sqlite3.OperationalError):
+        _commit(Failing(gone=False))  # type: ignore[arg-type]
+
+
+@ON_BOTH
+def test_a_commit_the_database_refuses_is_its_own_error(db: AppDatabase) -> None:
+    db.migrate(
+        [
+            AppRevision(
+                "CREATE TABLE app.p (id INTEGER PRIMARY KEY);"
+                "CREATE TABLE app.c (p INTEGER REFERENCES app.p (id) DEFERRABLE INITIALLY DEFERRED)",
+                sqlite="CREATE TABLE app.p (id INTEGER PRIMARY KEY);"
+                "CREATE TABLE app.c (p INTEGER REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED)",
+            )
+        ]
+    )
+    with pytest.raises(Exception) as caught, db.transaction() as connection:
+        connection.execute("INSERT INTO app.c VALUES (7)")
+    assert type(caught.value).__name__ in {"IntegrityError", "ForeignKeyViolation"}
+    with db.transaction() as connection:
+        assert connection.execute("SELECT * FROM app.c").fetchall() == []
+
+
+# Locks
+
+
+@ON_BOTH
+def test_a_lock_needs_an_open_transaction(url: str, backend: str) -> None:
+    if backend == "sqlite":
+        connection: Any = sqlite3.connect(":memory:")
+    else:
+        import psycopg
+
+        connection = psycopg.connect(url, autocommit=True)
+    with pytest.raises(AppDatabaseError, match="open transaction"):
+        lock(connection, "key")
+    connection.close()
+    with pytest.raises(TypeError, match="connection must be"):
+        lock(object(), "key")
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_try_lock_says_whether_another_transaction_holds_the_key(db: AppDatabase) -> None:
+    def held(connection: Any) -> list[bool]:
+        return [
+            try_lock(connection, "job"),
+            try_lock(connection, "other"),
+            try_lock(connection, "job", schema="elsewhere"),
+        ]
+
+    with db.transaction() as connection:
+        assert try_lock(connection, "job")
+        results: list[bool] = []
+        thread = threading.Thread(target=lambda: results.extend(asyncio.run(db.run(held))))
+        thread.start()
+        thread.join(30)
+    assert results == [False, True, True]
+    assert asyncio.run(db.run(held)) == [True, True, True]
+
+
+# Revisions
+
+
+@ON_BOTH
+def test_a_failing_revision_is_undone_and_earlier_ones_stay(db: AppDatabase) -> None:
+    def fails(connection: Any) -> None:
+        connection.execute("CREATE TABLE app.half (i INTEGER)")
+        raise LookupError
+
+    with pytest.raises(LookupError):
+        db.migrate([NOTES, AppRevision(fails)])
+    assert db.migrate([NOTES, AppRevision("CREATE TABLE app.half (i INTEGER)")]) == (2,)
+    assert db.migrate([NOTES, AppRevision("")]) == ()
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_asking_to_roll_back_ends_a_block_quietly_but_fails_a_revision(db: AppDatabase) -> None:
+    import psycopg
+
+    def gives_up(connection: Any) -> None:
+        _add(connection, 1)
+        raise psycopg.Rollback
+
+    db.migrate([NOTES])
+    with db.transaction() as connection:
+        gives_up(connection)
+    assert _bodies(db) == []
+    with pytest.raises(psycopg.Rollback):
+        db.migrate([NOTES, AppRevision(gives_up)])
+    assert db.migrate([NOTES, AppRevision("")]) == (2,)
+
+
+@ON_BOTH
+@pytest.mark.parametrize(
+    "step",
+    [
+        "CREATE TABLE app.z (i INTEGER); COMMIT;",
+        "CREATE TABLE app.z (i INTEGER); COMMIT; BEGIN;",
+        lambda connection: connection.execute("COMMIT"),
+        lambda connection: (connection.execute("COMMIT"), connection.execute("BEGIN")),
+    ],
+)
+def test_a_revision_may_not_end_its_transaction(db: AppDatabase, step: Any) -> None:
+    with pytest.raises(TransactionBroken, match="Revision 2 ended"):
+        db.migrate([NOTES, AppRevision(step)])
+    assert db.migrate([NOTES]) == ()
+
+
+@ON_BOTH
+def test_scripts_hold_several_statements_comments_and_bodies(db: AppDatabase) -> None:
+    script = AppRevision(
+        postgres="""
+        -- a comment; with a semicolon
+        CREATE TABLE app.log (body TEXT DEFAULT 'a;b%s');
+        /* another; one */
+        CREATE FUNCTION app.note() RETURNS trigger LANGUAGE plpgsql AS $body$
+        BEGIN INSERT INTO app.log VALUES ('one;'); INSERT INTO app.log VALUES ('two'); RETURN NULL;
+        END $body$;
+        CREATE TRIGGER note AFTER INSERT ON app.notes FOR EACH ROW EXECUTE FUNCTION app.note()
+        """,
+        sqlite="""
+        -- a comment; with a semicolon
+        CREATE TABLE app.log (body TEXT DEFAULT 'a;b%s');
+        /* another; one */
+        CREATE TRIGGER app.note AFTER INSERT ON notes BEGIN
+            INSERT INTO log VALUES ('one;');
+            INSERT INTO log VALUES ('two');
+        END;
+        -- the end
+        """,
+    )
+    assert db.migrate([NOTES, script]) == (1, 2)
+    with db.transaction() as connection:
+        _add(connection, 1)
+        rows = connection.execute("SELECT body FROM app.log ORDER BY body").fetchall()
+    assert [row["body"] for row in rows] == ["one;", "two"]
+
+
+@ON_BOTH
+def test_a_newer_database_and_a_damaged_history_are_refused(db: AppDatabase) -> None:
+    db.migrate([NOTES, AppRevision(""), AppRevision("")])
+    with pytest.raises(SchemaTooNew, match="revision 3 .* knows 1"):
+        db.migrate([NOTES])
+    assert db.migrate([NOTES], allow_newer=True) == ()
+    with db.transaction() as connection:
+        connection.execute("DELETE FROM app.schema_revisions WHERE revision = 2")
+    for allow_newer in (False, True):
+        with pytest.raises(AppDatabaseError, match="damaged"):
+            db.migrate([NOTES, AppRevision(""), AppRevision("")], allow_newer=allow_newer)
+
+
+@ON_BOTH
+def test_histories_are_separate_and_a_step_is_needed_for_each_database(db: AppDatabase) -> None:
+    assert db.migrate([NOTES]) == (1,)
+    assert db.migrate([AppRevision("")], history="other_revisions") == (1,)
+    with pytest.raises(ValueError, match="Revision 1 has no step"):
+        db.migrate([AppRevision()], history="third")
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_a_role_that_may_not_create_schemas_can_use_one_it_was_given(
+    url: str,
+) -> None:
+    import psycopg
+
+    with psycopg.connect(url, autocommit=True) as admin:
+        admin.execute("DROP ROLE IF EXISTS app_database_guest")
+        admin.execute("CREATE ROLE app_database_guest LOGIN PASSWORD 'guest'")
+        admin.execute("CREATE SCHEMA app AUTHORIZATION app_database_guest")
+        try:
+            with AppDatabase(f"{url}&options=-crole%3Dapp_database_guest") as guest:
+                assert guest.migrate([NOTES]) == (1,)
+        finally:
+            admin.execute("DROP OWNED BY app_database_guest")
+            admin.execute("DROP ROLE app_database_guest")
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_a_new_schema_may_not_become_the_default_one(url: str) -> None:
+    import psycopg
+
+    role = "app_database_named"
+    with psycopg.connect(url, autocommit=True) as admin:
+        admin.execute(f"DROP ROLE IF EXISTS {role}")
+        admin.execute(f"CREATE ROLE {role}")
+        admin.execute(
+            f"DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO {role}', "
+            "current_database()); END $$"
+        )
+        exists = "SELECT count(*) FROM pg_namespace WHERE nspname = %s"
+        try:
+            with AppDatabase(f"{url}&options=-crole%3D{role}", schema=role) as named:
+                with pytest.raises(AppDatabaseError, match="default schema"):
+                    named.migrate([AppRevision("")])
+                assert admin.execute(exists, (role,)).fetchone() == (0,)
+                # One that is there already was the default before, so nothing changes.
+                admin.execute(f"CREATE SCHEMA {role} AUTHORIZATION {role}")
+                assert named.migrate([AppRevision("")]) == (1,)
+        finally:
+            admin.execute(f"DROP OWNED BY {role}")
+            admin.execute(f"DROP ROLE {role}")
+    with AppDatabase(url, schema="public") as shared:
+        assert shared.migrate([AppRevision("")]) == (1,)
+
+
+# SQLite only
+
+
+@pytest.fixture
+def sqlite_db(tmp_path: Path) -> AppDatabase:
+    return AppDatabase(f"sqlite://{tmp_path}/new/folder/app.db")
+
+
+def test_sqlite_locks_are_the_transaction(sqlite_db: AppDatabase) -> None:
+    with sqlite_db.transaction() as connection:
+        lock(connection, "job")
+        assert try_lock(connection, "job")
+
+
+def test_sqlite_refuses_a_table_without_the_schema(sqlite_db: AppDatabase) -> None:
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        sqlite_db.migrate([AppRevision("CREATE TABLE notes (id INTEGER)")])
+
+
+def test_sqlite_rebuilds_a_table_others_refer_to(sqlite_db: AppDatabase) -> None:
+    tables = AppRevision(
+        "CREATE TABLE app.p (id INTEGER PRIMARY KEY);"
+        "CREATE TABLE app.c (p INTEGER REFERENCES p (id) ON DELETE CASCADE);"
+        "INSERT INTO app.p VALUES (1); INSERT INTO app.c VALUES (1);"
+    )
+    rebuild = AppRevision(
+        "CREATE TABLE app.new_p (id INTEGER PRIMARY KEY, name TEXT);"
+        "INSERT INTO app.new_p (id) SELECT id FROM app.p;"
+        "DROP TABLE app.p; ALTER TABLE app.new_p RENAME TO p;"
+    )
+    sqlite_db.migrate([tables, rebuild])
+    with pytest.raises(AppDatabaseError, match="Revision 3 leaves rows"):
+        sqlite_db.migrate([tables, rebuild, AppRevision("DELETE FROM app.p")])
+    with sqlite_db.transaction() as connection:
+        assert len(connection.execute("SELECT * FROM app.c").fetchall()) == 1
+        connection.execute("DELETE FROM app.p")
+        assert connection.execute("SELECT * FROM app.c").fetchall() == []
+
+
+def test_sqlite_keeps_nothing_from_a_cursor_left_unread(sqlite_db: AppDatabase) -> None:
+    sqlite_db.migrate([NOTES])
+    with sqlite_db.transaction() as connection:
+        for number in range(3):
+            _add(connection, number)
+    with sqlite_db.transaction() as connection:
+        rows = connection.execute("SELECT * FROM app.notes")
+        rows.fetchone()
+    with sqlite_db.transaction() as connection:
+        _add(connection, 9)
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        rows.fetchone()
+
+
+def test_sqlite_names_the_wait_when_another_process_holds_the_file(
+    sqlite_db: AppDatabase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sqlite_db.migrate([NOTES])
+    monkeypatch.setattr("cayu.app_database._sqlite._SQLITE_BUSY_TIMEOUT_MS", 50)
+    process = _start(
+        "with db.transaction():\n    print('holding', flush=True)\n    sys.stdin.readline()\n",
+        f"sqlite://{tmp_path}/new/folder/app.db",
+    )
+    assert _line(process) == "holding"
+    with (
+        pytest.raises(sqlite3.OperationalError, match="locked") as caught,
+        sqlite_db.transaction(),
+    ):
+        pass
+    assert "Nothing ran" in caught.value.__notes__[0]
+    process.communicate("\n", timeout=30)
+    assert _bodies(sqlite_db) == []
+
+
+# Addresses
+
+
+def test_the_url_names_one_defined_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("CAYU_DATABASE_URL", "CAYU_DATABASE_DIRECT_URL", "CAYU_REQUIRE_POSTGRES"):
+        monkeypatch.delenv(name, raising=False)
+    root = tmp_path / "a project"
+    local = app_database_url(root)
+    assert local.endswith("/a%20project/data/cayu-app.db")
+    AppDatabase(local).migrate([NOTES])
+    assert (root / "data" / "cayu-app.db").is_file()
+    with pytest.raises(SessionStoreTargetError, match="must name a PostgreSQL"):
+        app_database_url()
+
+    monkeypatch.setenv("CAYU_DATABASE_URL", f"sqlite://{tmp_path}/state.sqlite")
+    assert app_database_url(root) == f"sqlite://{tmp_path}/state-app.sqlite"
+    with pytest.raises(SessionStoreTargetError, match="must name a PostgreSQL"):
+        app_database_url()
+
+    monkeypatch.setenv("CAYU_DATABASE_URL", "postgresql://proxy/app?sslmode=require")
+    assert app_database_url() == "postgresql://proxy/app?sslmode=require"
+    assert app_database_url(root, direct=True) == "postgresql://proxy/app?sslmode=require"
+    monkeypatch.setenv("CAYU_DATABASE_URL", "sqlite:///:memory:")
+    with pytest.raises(SessionStoreTargetError, match=":memory:"):
+        app_database_url(root)
+
+
+PROXY, SERVER = "postgresql://proxy/app", "postgresql://server/app"
+NOT_POSTGRES = "must name a PostgreSQL"
+IS_SQLITE = "session store is SQLite"
+NOT_A_SERVER = "must contain a Postgres URL"
+
+
+@pytest.mark.parametrize(
+    ("url", "address", "at_root", "at_root_direct", "alone", "alone_direct"),
+    [
+        (None, None, "data/cayu-app.db", "data/cayu-app.db", NOT_POSTGRES, NOT_POSTGRES),
+        (None, SERVER, "data/cayu-app.db", IS_SQLITE, NOT_POSTGRES, NOT_POSTGRES),
+        (None, "sqlite", "data/cayu-app.db", IS_SQLITE, NOT_POSTGRES, NOT_POSTGRES),
+        ("sqlite", None, "state-app.db", "state-app.db", NOT_POSTGRES, NOT_POSTGRES),
+        ("sqlite", SERVER, "state-app.db", IS_SQLITE, NOT_POSTGRES, NOT_POSTGRES),
+        ("sqlite", "sqlite", "state-app.db", IS_SQLITE, NOT_POSTGRES, NOT_POSTGRES),
+        (PROXY, None, PROXY, PROXY, PROXY, PROXY),
+        (PROXY, SERVER, PROXY, SERVER, PROXY, SERVER),
+        (PROXY, "sqlite", PROXY, NOT_A_SERVER, PROXY, NOT_A_SERVER),
+        (PROXY, " ", PROXY, NOT_A_SERVER, PROXY, NOT_A_SERVER),
+    ],
+)
+def test_the_direct_address_never_names_another_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str | None,
+    address: str | None,
+    at_root: str,
+    at_root_direct: str,
+    alone: str,
+    alone_direct: str,
+) -> None:
+    file = f"sqlite://{tmp_path}/state.db"
+    for name, value in (("CAYU_DATABASE_URL", url), ("CAYU_DATABASE_DIRECT_URL", address)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, file if value == "sqlite" else value)
+    for root, direct, expected in (
+        (tmp_path, False, at_root),
+        (tmp_path, True, at_root_direct),
+        (None, False, alone),
+        (None, True, alone_direct),
+    ):
+        if expected in (NOT_POSTGRES, IS_SQLITE, NOT_A_SERVER):
+            with pytest.raises(SessionStoreTargetError, match=expected):
+                app_database_url(root, direct=direct)
+            continue
+        named = expected if "://" in expected else f"sqlite://{tmp_path}/{expected}"
+        assert app_database_url(root, direct=direct) == named
+
+
+@pytest.mark.parametrize(
+    "url", ["sqlite:///:memory:", "sqlite://data/app.db", "sqlite:////x/app.db?mode=ro", "app.db"]
+)
+def test_other_addresses_are_refused(url: str) -> None:
+    with pytest.raises(SessionStoreTargetError):
+        AppDatabase(url)
+
+
+def test_sqlite_is_refused_where_postgres_is_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CAYU_REQUIRE_POSTGRES", "1")
+    with pytest.raises(PostgresRequiredError):
+        AppDatabase(f"sqlite://{tmp_path}/app.db")
+
+
+@pytest.mark.parametrize("name", ['a"b', "App", "cayu_x", "pg_x", "sqlite_x", "a.b", "", "a" * 64])
+def test_names_that_go_into_sql_are_checked(tmp_path: Path, name: str) -> None:
+    url = f"sqlite://{tmp_path}/app.db"
+    with pytest.raises(ValueError, match="lower-case identifier"):
+        AppDatabase(url, schema=name)
+    with pytest.raises(ValueError, match="lower-case identifier"):
+        AppDatabase(url).migrate([], history=name)
+    for schema in ("main", "temp", "information_schema"):
+        with pytest.raises(ValueError, match="lower-case identifier"):
+            AppDatabase(url, schema=schema)
+
+
+def test_sqlite_needs_no_postgres_driver(tmp_path: Path) -> None:
+    process = _start(
+        "class Missing:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name.split('.')[0] in {'psycopg', 'psycopg_pool'}:\n"
+        "            raise ModuleNotFoundError(name, name=name)\n"
+        "sys.meta_path.insert(0, Missing())\n"
+        "db.migrate([AppRevision('CREATE TABLE app.a (i INTEGER)')])\n"
+        "assert not {'psycopg', 'psycopg_pool'} & set(sys.modules)\n"
+        "try: AppDatabase('postgresql://localhost/app')\n"
+        "except Exception as error: print(error)\n",
+        f"sqlite://{tmp_path}/app.db",
+    )
+    assert 'Install "cayu[postgres]"' in _finish(process)

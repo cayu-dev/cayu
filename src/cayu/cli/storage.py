@@ -35,6 +35,7 @@ from cayu.cli.store_targets import (
     SessionStoreTargetError,
     resolve_session_store_target,
 )
+from cayu.storage.targets import prefer_direct_server
 
 if TYPE_CHECKING:
     from cayu.sessions.exports import SessionExportLimits
@@ -371,27 +372,13 @@ def _resolve_storage_target(args: argparse.Namespace) -> None:
         args.target_source = "explicit"
         return
     target = resolve_session_store_target()
-    source = target.source
-    dsn = target.postgres_dsn
-    direct = os.environ.get(DIRECT_DATABASE_URL_ENV)
-    if args.storage_command in {"migrate", "status"} and direct is not None:
-        if target.backend is not SessionStoreBackend.POSTGRES:
-            raise SessionStoreTargetError(
-                f"{DIRECT_DATABASE_URL_ENV} is set, but the resolved session store is "
-                "SQLite; unset it or resolve a Postgres session store."
-            )
-        try:
-            dsn = resolve_session_store_target(postgres=direct).postgres_dsn
-        except SessionStoreTargetError:
-            raise SessionStoreTargetError(
-                f"{DIRECT_DATABASE_URL_ENV} must contain a Postgres URL."
-            ) from None
-        source = f"environment:{DIRECT_DATABASE_URL_ENV}"
+    if args.storage_command in {"migrate", "status"}:
+        target = prefer_direct_server(target, os.environ.get(DIRECT_DATABASE_URL_ENV))
     if target.backend is SessionStoreBackend.SQLITE:
         args.sqlite = str(target.sqlite_path)
     else:
-        args.postgres = dsn
-    args.target_source = source
+        args.postgres = target.postgres_dsn
+    args.target_source = target.source
 
 
 _RETENTION_DURATION = re.compile(r"([1-9][0-9]{0,8})([smhdw])")

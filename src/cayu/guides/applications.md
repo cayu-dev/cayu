@@ -690,6 +690,11 @@ or Alembic dependency: the generated project does.
   `--server`, else `CAYU_TEST_POSTGRES_DSN`, else the project's `cayu dev postgres up`
   server.
 
+An application that writes plain SQL needs neither SQLAlchemy nor Alembic:
+`cayu.app_database` has transactions, numbered revisions and the same locks as a library, on
+PostgreSQL or a local SQLite file. See
+[the application database](https://github.com/cayu-dev/cayu/blob/main/docs/app-database.md).
+
 `cayu check` reports `SCAFFOLD_PLAN_DRIFT` with field `storage` when the storage
 module constructs a fixed SQLite or Postgres store, or when
 `[tool.cayu.session_store]` names anything other than the local SQLite file.
