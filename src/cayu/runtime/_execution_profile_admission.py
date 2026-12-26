@@ -487,6 +487,15 @@ def resolve_execution_profile_identity(
     )
     context_components = _context_component_materials(
         registered_agent=registered_agent,
+        request_model=_RequestModel(
+            provider_name=provider_name,
+            billing_provider_name=(
+                None
+                if registered_provider is None
+                else registered_provider.provider.billing_provider_name
+            ),
+            model=model,
+        ),
         runtime_version=runtime_version,
         process_identity=process_identity,
         redactor=redactor,
@@ -1409,9 +1418,19 @@ class _ContextComponentMaterials:
     compaction_application_versioned: bool = False
 
 
+@dataclass(frozen=True)
+class _RequestModel:
+    """The model a profile's requests go to, as a context policy looks it up."""
+
+    provider_name: str
+    billing_provider_name: str | None
+    model: str
+
+
 def _context_component_materials(
     *,
     registered_agent: runtime_records.RegisteredAgentState,
+    request_model: _RequestModel,
     runtime_version: str | None,
     process_identity: str,
     redactor: SecretRedactor,
@@ -1420,6 +1439,7 @@ def _context_component_materials(
         registered_agent.context_policy,
         identity=registered_agent.context_policy_execution_profile_identity,
         behavior_identities=(registered_agent.context_behavior_execution_profile_identities),
+        request_model=request_model,
         runtime_version=runtime_version,
         process_identity=process_identity,
         slot="context-policy",
@@ -1437,6 +1457,7 @@ def _context_component_materials(
             overflow_policy,
             identity=registered_agent.context_overflow_policy_execution_profile_identity,
             behavior_identities=(registered_agent.context_behavior_execution_profile_identities),
+            request_model=request_model,
             runtime_version=runtime_version,
             process_identity=process_identity,
             slot="context-overflow-policy",
@@ -1477,6 +1498,7 @@ def _project_context_policy(
     *,
     identity: ExecutionProfileBehaviorIdentity | None,
     behavior_identities: Mapping[int, ExecutionProfileBehaviorIdentity | None],
+    request_model: _RequestModel,
     runtime_version: str | None,
     process_identity: str,
     slot: str,
@@ -1503,6 +1525,7 @@ def _project_context_policy(
     projected = _cayu_context_policy_material(
         policy,
         behavior_identities=behavior_identities,
+        request_model=request_model,
         process_identity=process_identity,
     )
     if projected is None:
@@ -1573,6 +1596,7 @@ def _cayu_context_policy_material(
     policy: object,
     *,
     behavior_identities: Mapping[int, ExecutionProfileBehaviorIdentity | None],
+    request_model: _RequestModel,
     process_identity: str,
 ) -> _ContextComponentMaterials | None:
     from cayu.context.adaptive import AdaptiveCompactionContextPolicy
@@ -1660,6 +1684,7 @@ def _cayu_context_policy_material(
         base = _cayu_context_policy_material(
             policy.base_policy,
             behavior_identities=behavior_identities,
+            request_model=request_model,
             process_identity=process_identity,
         )
         if base is None:
@@ -1679,6 +1704,7 @@ def _cayu_context_policy_material(
         base = _cayu_context_policy_material(
             policy.base_policy,
             behavior_identities=behavior_identities,
+            request_model=request_model,
             process_identity=process_identity,
         )
         if base is None:
@@ -1688,11 +1714,13 @@ def _cayu_context_policy_material(
         base = _cayu_context_policy_material(
             policy.base_policy,
             behavior_identities=behavior_identities,
+            request_model=request_model,
             process_identity=process_identity,
         )
         triggered = _cayu_context_policy_material(
             policy.triggered_policy,
             behavior_identities=behavior_identities,
+            request_model=request_model,
             process_identity=process_identity,
         )
         if base is None or triggered is None:
@@ -1740,8 +1768,16 @@ def _cayu_context_policy_material(
                 process_identity=process_identity,
             )
         )
+        adaptive_selection = policy.configuration_material()
+        model_limits = policy.bundled_model_limits(
+            provider_name=request_model.provider_name,
+            billing_provider_name=request_model.billing_provider_name,
+            model=request_model.model,
+        )
+        if model_limits is not None:
+            adaptive_selection["model_limits"] = model_limits
         return _ContextComponentMaterials(
-            selection=policy.configuration_material(),
+            selection=adaptive_selection,
             recall={"kind": "none", "version": 1},
             compaction=compaction,
             compaction_process_local=compaction_process_local,

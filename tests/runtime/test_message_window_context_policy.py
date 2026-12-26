@@ -19,7 +19,7 @@ from cayu.context.base import (
 from cayu.events import EventType
 from cayu.messages import Message
 from cayu.providers.base import ModelStreamEvent
-from cayu.runtime._execution_profile_admission import _cayu_context_policy_material
+from cayu.runtime._execution_profile_admission import _cayu_context_policy_material, _RequestModel
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.requests import RunRequest
 
@@ -123,7 +123,10 @@ def test_keeping_first_user_message_needs_room_for_a_tool_round(max_messages):
 def test_profile_identity_names_the_option_only_when_set():
     def selection(policy: MessageWindowContextPolicy) -> dict:
         materials = _cayu_context_policy_material(
-            policy, behavior_identities={}, process_identity="test"
+            policy,
+            behavior_identities={},
+            request_model=_RequestModel("fake", None, "fake-model"),
+            process_identity="test",
         )
         assert materials is not None
         return materials.selection
@@ -323,7 +326,10 @@ def test_profile_identity_names_the_keep_predicate_only_when_set():
 
     def selection(policy: MessageWindowContextPolicy, identities: dict) -> dict:
         materials = _cayu_context_policy_material(
-            policy, behavior_identities=identities, process_identity="test"
+            policy,
+            behavior_identities=identities,
+            request_model=_RequestModel("fake", None, "fake-model"),
+            process_identity="test",
         )
         assert materials is not None
         return materials.selection

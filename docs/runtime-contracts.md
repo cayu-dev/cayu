@@ -1122,9 +1122,29 @@ budgeted with a fallback emits `ContextWindowFallbackWarning`. Because the budge
 resolved per request, a session that switches to a smaller model compacts before its
 first request to it. `resolve_budget(request)` and `checkpoint_policy(budget)` show
 the numbers and the checkpoint policy one request uses. The policy's execution-profile
-identity is its configuration and a digest of its catalog, so with a compactor whose
+identity is its configuration and what it reads from its catalog, so with a compactor whose
 identity is portable (such as `ModelCompactor` with its default prompt on a built-in
 provider) a paused session resumes in a new process.
+
+What it reads from the catalog enters the profile's `context_selection` like this:
+
+- From the bundled catalog, only the `context_window` and `max_output_tokens` of the
+  model the session's requests go to, of each failover candidate in that candidate's own
+  profile, and the summary reserve, which comes from the compactor's model. A release that
+  adds a model, corrects another one, or changes a field the policy doesn't read (prices,
+  dates, capabilities) leaves the session's profile as it was. A changed limit of a model
+  the session uses changes it, and so does a first entry for a model that had none.
+- A catalog passed as `model_catalog=` enters whole, as its version and a digest of its
+  contents, so any edit to it changes the profile. That holds for a copy of the bundled
+  catalog too.
+
+A resume or fork that names another model therefore changes `context_selection` together
+with `provider_target` when the two models' limits differ. An explicit `ModelTarget` resume
+adopts both without a policy, as long as the application's registrations still give the
+stored profile for the model the session leaves and nothing else changes except
+`provider_adapter` or a narrowed tool ceiling. A model that changes `provider_request_policy`
+too, for example through another default output limit, still needs an explicit adoption. A
+configured `ExecutionProfilePolicy` sees every changed class.
 
 Compaction checkpoints store the summary and `compacted_transcript_cursor`, the provider-neutral transcript position covered by that summary. A compactor may advance this cursor only across a contiguous source prefix represented in the returned summary; omitted history remains eligible for a later compaction and is included verbatim between the synthetic summary and recent turns in every model-facing projection. Coverage boundaries may not split an assistant tool call from its matching tool result. A custom provider-backed prompt must cover at least one source message. When recompacting an existing checkpoint, every positive-coverage `CompactionResult` must set `represented_existing_summary_sha256` to the lowercase SHA-256 digest of the exact UTF-8 `CompactionRequest.existing_summary` it represents. A zero-coverage result instead must return that existing summary byte-for-byte unchanged. These checks prevent a valid old cursor from outliving the summary that represents its source range. A result may report zero coverage only as validated `progress_exhausted` state for the current compactor configuration; an ordinary zero-coverage success is rejected so it cannot trigger recurring paid work without cursor progress. Version-1 compaction checkpoints predate explicit source coverage and are invalidated on read; the next eligible compaction rebuilds them from the authoritative transcript as version 2. The model-facing summary is injected as synthetic user context, not as a system instruction, and is not appended to the durable transcript. The authoritative transcript remains immutable and complete, while the checkpoint controls only the model-facing projection. Compaction lifecycle events report requested and represented source ranges, coverage mode, source chunk count/mode, bounded-input state, and failure state through allowlisted scalar fields; they do not include summary, transcript, attachment, provider-state, or instruction content.
 

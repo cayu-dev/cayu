@@ -249,6 +249,11 @@ an unlisted model is an unknown model. `resolve_agent_budget` reads nothing, so 
 can't budget such a model before that request.
 `uncompacted_if_unsized=True` runs a request the policy can't size without
 compacting, with one logged warning per model, instead of raising.
+Changes to other models in the bundled catalog leave the `context_selection` of a stored
+session's execution profile as it was. The profile's other checks still apply: for a
+session with `failover`, a Cayu upgrade also changes `provider_request_policy`, because it
+holds each candidate's profile. A catalog you pass as `model_catalog=` is held whole, so
+editing it changes the profile.
 
 ## knowledge
 

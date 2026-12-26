@@ -185,6 +185,11 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
     earlier compaction's summary, and logs one warning per model instead of raising.
     An explicit compaction (``force_compaction``) still raises. A sized model is
     compacted exactly as without it, so it is not part of ``configuration_material``.
+
+    A session's execution profile holds a ``model_catalog`` the application passes
+    whole. Of the bundled catalog it holds only what this policy reads for the models
+    the session can use (``bundled_model_limits``), so a Cayu release that adds or
+    corrects other models doesn't stop stored sessions from resuming.
     """
 
     def __init__(
@@ -212,6 +217,7 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
         self._warned_unsized: set[tuple[str, str]] = set()
         # The provider whose served limits this policy reads on first need, if any.
         self._served_limits_provider: ModelProvider | None = None
+        self._uses_bundled_catalog = model_catalog is None
         if model_catalog is None:
             model_catalog = default_model_catalog()
             provider = getattr(compactor, "provider", None)
@@ -717,16 +723,44 @@ class AdaptiveCompactionContextPolicy(RuntimeManagedContextPolicy):
             cause=cause,
         )
 
+    def bundled_model_limits(
+        self, *, provider_name: str, billing_provider_name: str | None, model: str
+    ) -> dict[str, int | None] | None:
+        """What budgets read from the bundled catalog for one model, None where it is silent.
+
+        Returns None with an application's own catalog, which ``configuration_material``
+        already covers whole.
+        """
+
+        if not self._uses_bundled_catalog:
+            return None
+        info = self.model_catalog.resolve(
+            provider_name=self.catalog_provider_name(provider_name, billing_provider_name),
+            model=model,
+        )
+        return {
+            "context_window": None if info is None else info.context_window,
+            "max_output_tokens": None if info is None else info.max_output_tokens,
+        }
+
     def configuration_material(self) -> dict[str, Any]:
-        """Content-free configuration that identifies this policy's behaviour."""
+        """Content-free configuration that identifies this policy's behaviour.
+
+        It names the bundled catalog without its contents; ``bundled_model_limits``
+        gives the part of them that identifies the policy for one model.
+        """
 
         return {
             "kind": "adaptive_checkpoint_compaction",
             "version": 1,
-            "model_catalog": {
-                "catalog_version": self.model_catalog.catalog_version,
-                "sha256": self.model_catalog_sha256,
-            },
+            "model_catalog": (
+                {"kind": "bundled"}
+                if self._uses_bundled_catalog
+                else {
+                    "catalog_version": self.model_catalog.catalog_version,
+                    "sha256": self.model_catalog_sha256,
+                }
+            ),
             "catalog_provider_names": dict(sorted(self.catalog_provider_names.items())),
             "summary_reserve_tokens": self._configured_summary_reserve_tokens,
             "estimation_margin_tokens": self.estimation_margin_tokens,

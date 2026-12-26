@@ -2847,6 +2847,7 @@ def test_runtime_owned_private_context_commitments_survive_secret_collision() ->
             policy,
             identity=None,
             behavior_identities={id(policy): None, id(policy.base_policy): None},
+            request_model=execution_profile_admission._RequestModel("fake", None, "fake-model"),
             runtime_version="1",
             process_identity=process_identity,
             slot="context-policy",

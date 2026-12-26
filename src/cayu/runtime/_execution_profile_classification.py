@@ -59,8 +59,12 @@ _PROVIDER_IDENTITY_UPGRADE_COMPONENTS = frozenset(
         ExecutionProfileComponentClass.PROVIDER_ADAPTER,
     }
 )
+# The context component holds the limits a context policy reads for the model, so it
+# follows the target. The caller proves that this app's registrations still give the
+# stored profile for the source model, so nothing else about the context changed.
 _MODEL_TARGET_BUILT_IN_COMPONENTS = frozenset(
     {
+        ExecutionProfileComponentClass.CONTEXT_SELECTION,
         ExecutionProfileComponentClass.PROVIDER_ADAPTER,
         ExecutionProfileComponentClass.PROVIDER_TARGET,
     }
