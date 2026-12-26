@@ -26,6 +26,15 @@ the round with the unknown-outcome results instead.
 Interruption and ordinary recovery share staged-result validation, hook-state handling, and atomic
 round publication; unsafe or conflicting evidence remains fail-closed.
 
+A stop (`interrupt_session`) closes the open tool round whether the stream of the run
+is still read or its consumer closed it, and whether that run opened the round or
+recovered it. Calls that finished keep their results and the others get an interrupted
+result. An approval that the round was waiting for is retired with it, and a message
+that was held behind the round enters the transcript after the results. The one
+exception is a call whose outside effect is unknown: its round stays open until that
+effect is settled. A consumer that closes the stream without a stop only cuts the run
+off, and leaves the round to the next run.
+
 ## Public imports and optional dependencies
 
 The supported public packages resolve explicit imports lazily. Their `__all__`

@@ -591,6 +591,11 @@ def test_a_consumer_that_closes_inside_a_linked_failure_leaves_it_whole(
     assert closed == {**whole, "run": yielded}
 
 
+def _interaction_ends(events: list[EventType]) -> list[EventType]:
+    ends = {EventType.INTERACTION_PAUSED, EventType.INTERACTION_INTERRUPTED}
+    return [event for event in events if event in ends]
+
+
 async def _fail_while_a_round_is_open(
     stores, monkeypatch, *, where: str | None = None, timing: str = "cancels"
 ) -> dict:
@@ -701,6 +706,8 @@ _THE_ROUND_IS_RECOVERED = {
     "asked": [["use a tool", "wait for the round", "go on"]],
     "tool_calls": 1,
 }
+# A stop that wins closes the round itself, so nothing is left to recover.
+_THE_STOP_CLOSES_THE_ROUND = {**_THE_ROUND_IS_RECOVERED, "round_is_open": False, "decided": True}
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
@@ -743,7 +750,8 @@ def test_a_stop_of_a_late_failure_beside_an_open_tool_round_leaves_one_outcome(
     ended = EventType.SESSION_FAILED if failed_first else EventType.SESSION_INTERRUPTED
     terminal = {EventType.SESSION_FAILED, EventType.SESSION_INTERRUPTED}
     assert [event for event in raced["events"] if event in terminal] == [ended]
-    assert raced["events"].count(EventType.INTERACTION_PAUSED) == 1
+    settled = EventType.INTERACTION_PAUSED if failed_first else EventType.INTERACTION_INTERRUPTED
+    assert _interaction_ends(raced["events"]) == [settled]
     assert raced["status"] is (SessionStatus.FAILED if failed_first else SessionStatus.INTERRUPTED)
     refused = ["ValueError('Session cannot be interrupted from status: failed')"]
     assert raced["stop"] == (refused if failed_first else [[ended]])
@@ -755,7 +763,10 @@ def test_a_stop_of_a_late_failure_beside_an_open_tool_round_leaves_one_outcome(
     started = [] if unstarted else [EventType.TASK_STARTED]
     told = [] if unstarted or unannounced else [EventType.TASK_FAILED]
     assert [event for event in raced["events"] if event.startswith("task.")] == started + told
-    assert _THE_ROUND_IS_RECOVERED.items() <= raced.items()
+    left = _THE_ROUND_IS_RECOVERED if failed_first else _THE_STOP_CLOSES_THE_ROUND
+    assert left.items() <= raced.items()
+    # The call that had finished keeps its result when the stop closes its round.
+    assert raced["events"].count(EventType.TOOL_CALL_COMPLETED) == (not failed_first)
 
 
 async def _fail_beside_a_recovered_approval(
@@ -909,16 +920,22 @@ def test_a_stop_of_a_late_failure_beside_a_recovered_approval_leaves_one_outcome
     ended = EventType.SESSION_FAILED if failed_first else EventType.SESSION_INTERRUPTED
     terminal = {EventType.SESSION_FAILED, EventType.SESSION_INTERRUPTED}
     assert [event for event in raced["events"] if event in terminal] == [ended]
-    assert raced["events"].count(EventType.INTERACTION_PAUSED) == 1
+    settled = EventType.INTERACTION_PAUSED if failed_first else EventType.INTERACTION_INTERRUPTED
+    assert _interaction_ends(raced["events"]) == [settled]
     refused = ["ValueError('Session cannot be interrupted from status: failed')"]
     assert raced["stop"] == (refused if failed_first else [[ended]])
     unstarted = (where, timing) == ("before_task_start", "cancels")
     assert raced["task"] is (TaskStatus.PENDING if unstarted else TaskStatus.FAILED)
-    status = SessionStatus.FAILED if failed_first else SessionStatus.INTERRUPTED
-    assert raced["left"] == {"status": status, **_THE_APPROVAL_IS_HELD}
-    # Whoever won, the approval is still there to restore and to retire.
-    assert _THE_APPROVAL_IS_RESTORED.items() <= raced.items()
-    assert raced["retired"]["pending"] == []
+    if failed_first:
+        assert raced["left"] == {"status": SessionStatus.FAILED, **_THE_APPROVAL_IS_HELD}
+        # The approval is still there to restore and to retire.
+        assert _THE_APPROVAL_IS_RESTORED.items() <= raced.items()
+        assert raced["retired"]["pending"] == []
+        return
+    # The stop retired the approval with its round and delivered the message behind it.
+    closed = {"status": SessionStatus.INTERRUPTED, "pending": [], "message": False}
+    assert raced["left"] == raced["recovered"] == raced["retired"] == closed
+    assert raced["recovery"] == [IncompleteSessionRecoveryAction.SKIPPED_TERMINAL]
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])

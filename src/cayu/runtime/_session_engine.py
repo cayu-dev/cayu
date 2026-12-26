@@ -6312,10 +6312,12 @@ class SessionEngine(BeforeStopPolicies):
         stream at ``INTERACTION_COMPLETED`` keeps the session ``COMPLETED``; it
         is not an unfinished interaction.
 
-        A run closed while a new pending tool round is open can be settled as
-        ``INTERRUPTED`` with ``INTERACTION_PAUSED`` (pending action
+        A run closed without a stop while a new pending tool round is open can
+        be settled as ``INTERRUPTED`` with ``INTERACTION_PAUSED`` (pending action
         ``tool_recovery``) rather than a terminal interaction event, so the
-        round stays recoverable. A failure after the interaction already has a
+        round stays recoverable. A stop closes the round instead, whoever opened
+        it and whether or not the stream is still read; only a call whose outside
+        effect is unknown keeps it open. A failure after the interaction already has a
         terminal event changes only the session status and leaves that
         interaction's outcome as it is.
 
@@ -6708,6 +6710,7 @@ class SessionEngine(BeforeStopPolicies):
         turn_usage_tracker = self._run_limit_controller.usage_tracker(outcome_state.session.id)
         baseline_events: list[Event] = []
         request_budget_notify_events: list[Event] = []
+        # Whether a plain cancellation also closes the open round. A stop always does.
         close_new_pending_round_on_interrupt = False
         initial_provider_dispatch_started = False
 
@@ -6802,6 +6805,16 @@ class SessionEngine(BeforeStopPolicies):
                 ) or outcome_state.task_finished
             return terminal_event
 
+        async def close_open_tool_round() -> list[Event]:
+            closing = self._interruption_cleanup.close_durable_pending_tool_round_after_interrupt(
+                session=outcome_state.session,
+                registered_agent=registered_agent,
+                registered_environment=registered_environment,
+                execution_profile=execution_profile,
+                invocation_context=invocation_context,
+            )
+            return [event async for event in closing]
+
         async def abandon_cancelled_run(
             cancellation: BaseException,
             *,
@@ -6813,18 +6826,8 @@ class SessionEngine(BeforeStopPolicies):
             deadline_expired = expired_execution_deadline() is not None
 
             async def close_cancelled_tool_round() -> None:
-                if not close_new_pending_round_on_interrupt:
-                    return
-                async for (
-                    _
-                ) in self._interruption_cleanup.close_durable_pending_tool_round_after_interrupt(
-                    session=outcome_state.session,
-                    registered_agent=registered_agent,
-                    registered_environment=registered_environment,
-                    execution_profile=execution_profile,
-                    invocation_context=invocation_context,
-                ):
-                    pass
+                if close_new_pending_round_on_interrupt:
+                    await close_open_tool_round()
 
             async def finalize_cancelled_session() -> None:
                 nonlocal terminal_event
@@ -6851,19 +6854,16 @@ class SessionEngine(BeforeStopPolicies):
                 _mark_session_invocation_terminal_event(terminal_event)
             return failures
 
-        async def close_round_of_stopped_pause() -> list[Event]:
+        async def close_round_of_stopped_run() -> list[Event]:
+            """Close the open tool round of a run that a stop ends, as every stop must.
+
+            It does not matter whether this run opened the round or recovered it.
+            An approval the round was waiting for is retired with it. A round with
+            a call whose outside effect is unknown stays open.
+            """
             await materialize_deferred_messages_after_failure()
-            if not close_new_pending_round_on_interrupt:
-                return []
             await self._tool_round_executor.clear_interrupted_approval(outcome_state.session.id)
-            closing = self._interruption_cleanup.close_durable_pending_tool_round_after_interrupt(
-                session=outcome_state.session,
-                registered_agent=registered_agent,
-                registered_environment=registered_environment,
-                execution_profile=execution_profile,
-                invocation_context=invocation_context,
-            )
-            return [event async for event in closing]
+            return await close_open_tool_round()
 
         async def settle_stop_that_ended_pause(ended: BaseException, settled: list[Event]) -> None:
             """Publish a stop that ended a pause's write, as an ordinary await would.
@@ -6891,7 +6891,7 @@ class SessionEngine(BeforeStopPolicies):
                     stop_events.append(event)
 
             async def finish_stop() -> None:
-                await close_round_of_stopped_pause()
+                await close_round_of_stopped_run()
                 await publish_stop()
 
             stopped, promoted = await self._interruption_cleanup.stop_that_ended_pause(
@@ -6909,7 +6909,7 @@ class SessionEngine(BeforeStopPolicies):
                 )
                 raise ended
             clear_current_task_cancellation()
-            settled.extend(await close_round_of_stopped_pause())
+            settled.extend(await close_round_of_stopped_run())
             await publish_stop()
             settled.extend(stop_events)
 
@@ -7550,6 +7550,8 @@ class SessionEngine(BeforeStopPolicies):
                 finally:
                     del pending_snapshot
                 recovery_tail_message_count = len(messages) - pending_result_position
+                # A stop accepted before the round is recovered closes it instead.
+                await self._session_control.raise_if_interrupted(outcome_state.session.id)
             if (
                 has_run_limit_accounting_authority(limits, budget_limits)
                 and run_limit_accounting is None
@@ -9328,6 +9330,18 @@ class SessionEngine(BeforeStopPolicies):
                 if isinstance(unresolved, ToolEffectReconciliationCleanupFailure)
                 else unresolved
             )
+
+            async def prepare_unresolved_interruption() -> list[Event]:
+                if await self._session_control.interrupt_requested(outcome_state.session.id):
+                    # Recovery also refuses a call that never ran, for want of a record.
+                    # A stop closes that round, and keeps one whose effect is unknown.
+                    return await close_round_of_stopped_run()
+                return await (
+                    self._pending_tool_round_recovery.deliver_pending_tool_effect_uncertainty(
+                        outcome_state.session
+                    )
+                )
+
             (
                 events,
                 propagated,
@@ -9343,11 +9357,7 @@ class SessionEngine(BeforeStopPolicies):
                     if isinstance(unresolved, ForegroundSubagentRecoveryRequired)
                     else unresolved
                 ),
-                prepare_interruption=lambda: (
-                    self._pending_tool_round_recovery.deliver_pending_tool_effect_uncertainty(
-                        outcome_state.session
-                    )
-                ),
+                prepare_interruption=prepare_unresolved_interruption,
                 session=outcome_state.session,
                 registered_agent=registered_agent,
                 registered_environment=registered_environment,
@@ -9375,20 +9385,7 @@ class SessionEngine(BeforeStopPolicies):
                     await self._session_finalization.promote_rejected_completion_stop(
                         outcome_state.session
                     )
-                await materialize_deferred_messages_after_failure()
-                prepared_events: list[Event] = []
-                if close_new_pending_round_on_interrupt:
-                    async for event in (
-                        self._interruption_cleanup.close_durable_pending_tool_round_after_interrupt(
-                            session=outcome_state.session,
-                            registered_agent=registered_agent,
-                            registered_environment=registered_environment,
-                            execution_profile=execution_profile,
-                            invocation_context=invocation_context,
-                        )
-                    ):
-                        prepared_events.append(event)
-                return prepared_events
+                return await close_round_of_stopped_run()
 
             # A detached observer may redeliver its interrupt while terminal
             # publication is awaiting storage. Finish that owned publication
@@ -9543,17 +9540,7 @@ class SessionEngine(BeforeStopPolicies):
                 if interruption_requested:
                     clear_current_task_cancellation()
                     try:
-                        await materialize_deferred_messages_after_failure()
-                        interruption_events = []
-                        if close_new_pending_round_on_interrupt:
-                            async for event in self._interruption_cleanup.close_durable_pending_tool_round_after_interrupt(
-                                session=outcome_state.session,
-                                registered_agent=registered_agent,
-                                registered_environment=registered_environment,
-                                execution_profile=execution_profile,
-                                invocation_context=invocation_context,
-                            ):
-                                interruption_events.append(event)
+                        interruption_events = await close_round_of_stopped_run()
                         async for event in self._session_finalization.handle_session_interrupted(
                             session=outcome_state.session,
                             registered_agent=registered_agent,
@@ -9615,16 +9602,7 @@ class SessionEngine(BeforeStopPolicies):
                 interruption_events = []
 
                 async def finish_requested_interruption() -> None:
-                    await materialize_deferred_messages_after_failure()
-                    if close_new_pending_round_on_interrupt:
-                        async for event in self._interruption_cleanup.close_durable_pending_tool_round_after_interrupt(
-                            session=outcome_state.session,
-                            registered_agent=registered_agent,
-                            registered_environment=registered_environment,
-                            execution_profile=execution_profile,
-                            invocation_context=invocation_context,
-                        ):
-                            interruption_events.append(event)
+                    interruption_events.extend(await close_round_of_stopped_run())
                     async for event in self._session_finalization.handle_session_interrupted(
                         session=outcome_state.session,
                         registered_agent=registered_agent,
@@ -9695,17 +9673,18 @@ class SessionEngine(BeforeStopPolicies):
                 # Closing after an authoritative transition was exposed must
                 # not rewrite the completed/paused interaction decision.
                 raise
-            await materialize_deferred_messages_after_failure()
             if await self._session_control.interrupt_requested(outcome_state.session.id):
                 # A consumer may close while receiving interrupted tool outcomes.
                 # Preserve the accepted interruption identity, so its requester
                 # observes the same terminal receipt instead of timing out on an
                 # unrelated abandonment receipt. Cleanup cannot yield here.
+                # The stop closes the tool round as it does for a consumer that reads on.
                 (
                     _,
                     propagated_failure,
                 ) = await self._interruption_cleanup.handle_session_interrupted_preserving_failure(
                     authoritative_failure=abandonment,
+                    prepare_interruption=close_round_of_stopped_run,
                     session=outcome_state.session,
                     registered_agent=registered_agent,
                     registered_environment=registered_environment,
@@ -9719,6 +9698,7 @@ class SessionEngine(BeforeStopPolicies):
                 if propagated_failure is not abandonment:
                     raise propagated_failure from None
                 raise
+            await materialize_deferred_messages_after_failure()
 
             async def finalize_closed_session() -> None:
                 await finalize_abandoned_run(expired_execution_deadline() is not None)
@@ -9814,20 +9794,10 @@ class SessionEngine(BeforeStopPolicies):
                 raise
 
             async def prepare_group_interruption() -> list[Event]:
+                if await self._session_control.interrupt_requested(outcome_state.session.id):
+                    return await close_round_of_stopped_run()
                 await materialize_deferred_messages_after_failure()
-                prepared_events: list[Event] = []
-                if close_new_pending_round_on_interrupt:
-                    async for event in (
-                        self._interruption_cleanup.close_durable_pending_tool_round_after_interrupt(
-                            session=outcome_state.session,
-                            registered_agent=registered_agent,
-                            registered_environment=registered_environment,
-                            execution_profile=execution_profile,
-                            invocation_context=invocation_context,
-                        )
-                    ):
-                        prepared_events.append(event)
-                return prepared_events
+                return await close_open_tool_round() if close_new_pending_round_on_interrupt else []
 
             (
                 _interruption_events,
