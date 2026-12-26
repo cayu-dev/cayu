@@ -84,11 +84,11 @@ built files `cayu serve` serves at `/` (`[tool.cayu.serve] ui = "web/static"`).
 It is the app every preset but service generates (`cayu guide app-ui`), with the
 organizations' pages as areas in it and their member sign-in in place of operator sign-in:
 
-- **The shell** (`web/src/app/`, `web/src/main.tsx`): a sidebar with the Agent's areas, a
-  Runtime group linking to Cayu's Inbox and Developer dashboard, a profile menu with the
-  person's role and appearance, and the not-found, error and sign-in-again pages.
+- **The shell** (`web/src/app/`, `web/src/main.tsx`): a sidebar with the Agent's areas,
+  a profile menu with the person's role and appearance, and the not-found, error and
+  sign-in-again pages.
 - **Overview and Settings** (`web/src/generated/`): the Agent's metrics and what waits in
-  Cayu's inbox for it, then the Agent's own sections; its managed settings, where each value
+  the person's own conversations, then the Agent's own sections; its managed settings, where each value
   comes from, and the `cayu cloud settings` commands that change them.
 - **The Agent's own areas** (`web/src/agent/`): Conversations and Members, the Overview's
   sections, and the demonstration sign-in. Add an area by writing it there and listing it
@@ -128,16 +128,25 @@ The app calls only the application's API under `/app`, never Cayu's `/api`:
 | `GET /app/me` | The signed-in person, their memberships and the agent's name |
 | `POST /app/conversation-labels` | The labels for a new conversation, built from the person's membership |
 | `/app/resources/...` | Cayu's scoped routes: list and read conversations, start (`runs`) and continue (`resume`) one with a streamed reply |
+| `/app/resources/inbox` | What waits for the person: list and settle the approvals and questions of their own conversations |
 | `/app/organizations/{organization}/members` | Admins list, add, change and remove members |
 | `GET /app/whoami` | The signed-in person and their role: `admin` if they administer any of their organizations, else `member` |
 | `GET /app/settings` | The Agent's managed settings, where each value comes from and the `cayu cloud settings` commands that change it, and the settings it reads at start-up |
-| `GET /app/overview` | The Agent's metrics for the person (`integrations/http/overview_metrics.py`) and what waits in Cayu's inbox |
+| `GET /app/overview` | The Agent's metrics for the person (`integrations/http/overview_metrics.py`) and what waits for their own decision |
 | `GET /app/task-runs` | The person's Cayu tasks, one row per run of the Agent's work |
-| `/app/inbox` | Cayu's inbox for the whole application, listed and settled as the person; Cayu decides what they may see and do |
 
-The last five are generated (`integrations/http/generated/`, each file marked `GENERATED.`);
+The last four are generated (`integrations/http/generated/`, each file marked `GENERATED.`);
 the Agent supplies its people, metrics and start-up settings to `build_generated_router` in
 `integrations/http/__init__.py`. Each module's `router(...)` also works on its own.
+
+A person decides only what waits in their own conversations: nobody, an organization's admin
+included, decides in another person's, even one shared with the organization. The app has no
+Inbox page: the Overview counts what waits, and `POST /app/resources/inbox/{item_id}/settle`
+decides it.
+
+Notices, knowledge proposals and interrupted sessions stay with the Agent's operators, in
+Cayu's Inbox (`/cayu/inbox`) on the Developer dashboard. The app doesn't link there, since a
+deployment refuses members; under `cayu serve --dev` open http://127.0.0.1:8000/cayu/inbox.
 
 It doesn't use `/cayu/client.js` (`cayu guide app-ui`): that client calls Cayu's operator
 API, which `OPERATOR_ONLY_AUTH` keeps from the application's members. The app reads a

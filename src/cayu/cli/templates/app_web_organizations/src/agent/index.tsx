@@ -9,8 +9,8 @@ import { ProfileItems, SignIn } from "./sign-in";
 /**
  * THE AGENT'S OWN. What the generated shell shows for this Agent: its name, its areas in
  * navigation order (the generated Overview and Settings, and its own Conversations and
- * Members), and its own sign-in page for `cayu serve --dev`. The shell adds the links to
- * Cayu's Inbox and Developer dashboard.
+ * Members), and its own sign-in page for `cayu serve --dev`. The shell leaves out the links
+ * to Cayu's Inbox and Developer dashboard: deployed, only the Agent's operators open them.
  *
  * No area lists task runs: this Agent queues no Cayu tasks of its own yet. When it does, an
  * area built on the TaskRuns block (src/blocks/task-runs.tsx) reads `GET /app/task-runs`.
@@ -32,4 +32,4 @@ export const areas: AppArea[] = [
   settingsArea,
 ];
 
-export const shell: ShellParts = { SignIn, ProfileItems };
+export const shell: ShellParts = { SignIn, ProfileItems, operatorLinks: false };

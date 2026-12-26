@@ -477,8 +477,8 @@ CAPABILITIES: tuple[CapabilitySpec, ...] = (
             "/cayu/: Overview, Settings and the Agent's own areas, such as Task runs, with "
             "links to Cayu's Inbox. Its people are the Agent's operators: Cayu Cloud's, with "
             "their Cloud roles, when deployed, and you under `cayu serve --dev`; with "
-            "organizations, the organizations' members instead. Leave it out with --without "
-            "web-app."
+            "organizations, the organizations' members instead, without those links. Leave "
+            "it out with --without web-app."
         ),
         status="selectable",
         supported_presets=("agent", "coding", "b2b"),

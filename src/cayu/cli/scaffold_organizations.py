@@ -525,12 +525,14 @@ _HTTP_PY = '''"""THE AGENT'S OWN. The application's HTTP API, which `cayu serve`
 
 - /app/resources/...: Cayu's scoped routes for conversations, tasks and runs. Each answers
   only what the signed-in person may see; a foreign ID looks missing.
+- /app/resources/inbox: the approvals and questions of the person's own conversations, which
+  they list and decide here, deployed too.
 - /app/me and /app/conversation-labels: who is signed in, their memberships, and the labels a
   new conversation they share takes. The active organization a client shows is only a filter
   and a default: it never grants anything.
 - /app/organizations/{organization}/members: the members, which an organization's admins
   add, change and remove.
-- /app/whoami, /app/settings, /app/overview, /app/task-runs and /app/inbox: the routes every
+- /app/whoami, /app/settings, /app/overview and /app/task-runs: the routes every
   Agent's web app reads (integrations/http/generated/), given this application's people and
   roles (`person` below), its overview metrics (`overview_metrics.py`) and the settings it
   reads from its environment (`fixed_settings.py`).
@@ -600,7 +602,9 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
     # Raising cayu.server.app_errors.NotFound, Forbidden, Conflict or Invalid answers 404,
     # 403, 409 or 422 with its message; see `cayu guide app-ui`.
     router = APIRouter(prefix="/app", route_class=AppErrorRoute)
-    router.include_router(create_resource_router(app, authenticate=authenticate))
+    router.include_router(
+        create_resource_router(app, authenticate=authenticate, inbox=True)
+    )
 
     async def signed_in(request: Request) -> str:
         return await authenticate(request)
@@ -610,10 +614,8 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
         administer any of their organizations; changing members is still checked per
         organization.
 
-        They decide Cayu's inbox items through `/app/inbox` only under `cayu serve --dev`,
-        where Cayu's API is open. Deployed, `OPERATOR_ONLY_AUTH` refuses the members Cayu
-        Cloud signs in, so the Agent's operators decide on the Developer dashboard; Cayu
-        refuses or allows either way."""
+        Everyone decides the approvals and questions of their own conversations
+        (`/app/resources/inbox`), whatever their role."""
 
         subject = await authenticate(request)
         role = app_role(
@@ -622,7 +624,7 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
         return Person(
             subject=subject,
             role=role,
-            may_decide=development,
+            may_decide=True,
             may_change=role == "admin",
         )
 
@@ -900,7 +902,7 @@ async def _people(subject: str) -> tuple[list[Membership], int]:
 '''
 
 
-_TEST_GENERATED_ROUTES_PY = '''"""The generated web-app routes: whoami, settings, overview, task runs and the inbox.
+_TEST_GENERATED_ROUTES_PY = '''"""The generated web-app routes: whoami, settings, overview and task runs.
 
 These run without a database, on a stand-in person; `tests/test_http_api.py` checks them
 with this application's own people and metrics.
@@ -927,7 +929,6 @@ from cayu.managed_settings import (
     map_setting,
 )
 from cayu.server import ServerConfig, create_server
-from cayu.server.auth import AuthContext
 from cayu.server.config import OpenAccess
 from cayu.sessions import InMemorySessionStore
 from cayu.tasks import InMemoryTaskStore
@@ -987,7 +988,6 @@ def _routes(app: CayuApp):
         application="example-agent",
         overview_metrics=_metrics,
         fixed_settings=_fixed,
-        inbox_page="/inbox",
     )
 
 
@@ -1015,11 +1015,8 @@ def test_every_route_needs_a_signed_in_person() -> None:
             "settings",
             "overview",
             "task-runs",
-            "inbox",
-            "inbox/counts",
         ):
             assert client.get(f"/app/{path}").status_code == 401, path
-        assert client.post("/app/inbox/item/settle", json={}).status_code == 401
 
 
 def test_whoami_says_who_is_signed_in_and_what_they_may_do() -> None:
@@ -1219,46 +1216,41 @@ def test_a_value_from_the_environment_says_so_when_cayu_cloud_is_silent(
     )
 
 
-def test_the_overview_has_the_agents_metrics_and_cayus_inbox_counts() -> None:
-    app = _app()
-    server = create_server(app, config=ServerConfig(access=OpenAccess()))
-    with _client(app, server=server) as client:
+def test_the_overview_has_the_agents_metrics_and_the_persons_own_inbox() -> None:
+    with _client(_app()) as client:
         answer = client.get("/app/overview", headers={"x-person": "bob"}).json()
+        # Members' inbox is served by Cayu's scoped routes, not forwarded here.
+        assert client.get("/app/inbox", headers={"x-person": "bob"}).status_code == 404
     assert answer["metrics"] == [
         {"label": "Seen by", "value": "bob", "description": None}
     ]
-    assert answer["inbox"]["total"] == 0 and answer["inbox"]["unavailable"] is None
+    assert answer["inbox"] == {
+        "total": 0,
+        "by_kind": [],
+        "empty": "No approval or question is waiting in your conversations.",
+        "unavailable": None,
+    }
     datetime.fromisoformat(answer["as_of"])
 
 
-def test_the_overview_says_when_cayus_inbox_is_closed_to_the_person() -> None:
-    async def operators_only(request: Request) -> AuthContext:
-        raise HTTPException(401, "Operators only.")
-
-    app = _app()
-    server = create_server(app, config=ServerConfig.protected(operators_only))
-    with _client(app, server=server) as client:
-        response = client.get("/app/overview", headers={"x-person": "bob"})
-    assert response.status_code == 200
-    inbox = response.json()["inbox"]
-    assert inbox["by_kind"] == [] and "operators" in inbox["unavailable"]
-
-
-def test_the_overview_keeps_its_metrics_when_cayus_inbox_fails() -> None:
-    server = FastAPI()
-
-    @server.get("/api/inbox/counts")
-    async def broken() -> dict[str, Any]:
+def test_the_overview_keeps_its_metrics_when_cayus_inbox_fails(
+    monkeypatch, caplog
+) -> None:
+    async def broken(self, *args, **options) -> None:
         raise ConnectionError("database down")
 
-    with _client(_app(), server=server) as client:
+    monkeypatch.setattr(CayuApp, "access", broken)
+    with _client(_app()) as client:
         response = client.get("/app/overview", headers={"x-person": "bob"})
     assert response.status_code == 200
     answer = response.json()
     assert answer["metrics"] == [
         {"label": "Seen by", "value": "bob", "description": None}
     ]
-    assert answer["inbox"]["unavailable"] == "Cayu's inbox answered 500."
+    reason = "What waits for you couldn't be counted."
+    assert (answer["inbox"]["unavailable"], answer["inbox"]["total"]) == (reason, 0)
+    # The log names the kind of failure, never what it said.
+    assert "ConnectionError" in caplog.text and "database down" not in caplog.text
 
 
 def test_an_unchanged_answer_costs_a_304_with_no_body() -> None:
@@ -1520,127 +1512,6 @@ def test_task_runs_refuse_a_limit_out_of_range(limit: int) -> None:
             f"/app/task-runs?limit={limit}", headers={"x-person": "alice"}
         )
     assert response.status_code == 422
-
-
-def _cayu_inbox_stand_in(seen: list[tuple[str, str, dict[str, Any]]]) -> FastAPI:
-    """A server whose `/api/inbox` routes record what they were asked, standing in for Cayu's."""
-
-    server = FastAPI()
-    items = {"ours", "specialists", "for-carol"}
-
-    @server.get("/api/inbox")
-    async def listed(request: Request) -> dict[str, Any]:
-        seen.append(("GET", "/inbox", dict(request.query_params)))
-        return {"items": [], "next_cursor": None, "has_more": False, "issues": []}
-
-    @server.get("/api/inbox/counts")
-    async def counted(request: Request) -> dict[str, Any]:
-        seen.append(("GET", "/inbox/counts", dict(request.query_params)))
-        return {
-            "complete": True,
-            "total_count": 3,
-            "counts": {"approval": 2, "notice": 1},
-        }
-
-    @server.post("/api/inbox/{item_id}/settle")
-    async def settle(item_id: str, request: Request) -> dict[str, Any]:
-        if item_id == "forbidden":
-            raise HTTPException(
-                403, {"code": "role_forbidden", "message": "Your role can't use this."}
-            )
-        if item_id not in items:
-            raise HTTPException(404, "Pending action not found.")
-        if item_id == "for-carol":
-            raise HTTPException(
-                403, "Human-review recipient does not match authentication."
-            )
-        seen.append(("POST", f"/inbox/{item_id}/settle", await request.json()))
-        return {"replayed": False, "item": {"id": item_id, "status": "settled"}}
-
-    return server
-
-
-def test_the_inbox_is_cayus_for_the_whole_application() -> None:
-    seen: list[tuple[str, str, dict[str, Any]]] = []
-    app = _app()
-    with _client(app, server=_cayu_inbox_stand_in(seen)) as client:
-        bob = {"x-person": "bob"}
-        assert client.get("/app/inbox?kind=approval", headers=bob).status_code == 200
-        assert client.get("/app/inbox?agent_name=other", headers=bob).status_code == 200
-        assert client.get("/app/inbox/counts?q=invoice", headers=bob).status_code == 200
-        decision = {"decision": "approve", "reason": None}
-        settled = client.post("/app/inbox/ours/settle", json=decision, headers=bob)
-        specialists = client.post(
-            "/app/inbox/specialists/settle", json=decision, headers=bob
-        )
-        missing = client.post("/app/inbox/missing/settle", json=decision, headers=bob)
-    assert seen == [
-        ("GET", "/inbox", {"limit": "50", "kind": "approval"}),
-        ("GET", "/inbox", {"limit": "50", "agent_name": "other"}),
-        ("GET", "/inbox/counts", {"q": "invoice"}),
-        ("POST", "/inbox/ours/settle", decision),
-        ("POST", "/inbox/specialists/settle", decision),
-    ]
-    assert settled.json()["item"]["status"] == "settled"
-    assert (specialists.status_code, missing.status_code) == (200, 404)
-
-
-def test_the_inbox_keeps_cayus_reason_unless_it_refuses_the_person_outright() -> None:
-    with _client(_app(), server=_cayu_inbox_stand_in([])) as client:
-        bob = {"x-person": "bob"}
-        decision = {"decision": "approve"}
-        not_theirs = client.post(
-            "/app/inbox/for-carol/settle", json=decision, headers=bob
-        )
-        role = client.post("/app/inbox/forbidden/settle", json=decision, headers=bob)
-    assert not_theirs.status_code == 403
-    assert (
-        not_theirs.json()["detail"]
-        == "Human-review recipient does not match authentication."
-    )
-    assert role.status_code == 403 and "operators" in role.json()["detail"]
-
-
-def test_the_overview_counts_the_whole_application_and_names_each_kind() -> None:
-    seen: list[tuple[str, str, dict[str, Any]]] = []
-    with _client(_app(), server=_cayu_inbox_stand_in(seen)) as client:
-        answer = client.get("/app/overview", headers={"x-person": "bob"})
-    assert answer.status_code == 200
-    assert seen == [("GET", "/inbox/counts", {})]
-    inbox = answer.json()["inbox"]
-    assert inbox["total"] == 3
-    assert [(row["label"], row["count"]) for row in inbox["by_kind"]] == [
-        ("Approvals", 2),
-        ("Notices", 1),
-    ]
-
-
-def test_the_inbox_says_when_cayu_refuses_the_person() -> None:
-    async def operators_only(request: Request) -> AuthContext:
-        raise HTTPException(401, "Operators only.")
-
-    app = _app()
-    server = create_server(app, config=ServerConfig.protected(operators_only))
-    with _client(app, server=server) as client:
-        bob = {"x-person": "bob"}
-        answers = [
-            client.get("/app/inbox", headers=bob),
-            client.get("/app/inbox/counts", headers=bob),
-            client.post(
-                "/app/inbox/any/settle", json={"decision": "approve"}, headers=bob
-            ),
-        ]
-    # 403, not Cayu's 401, which the app would take for an expired sign-in.
-    assert [answer.status_code for answer in answers] == [403, 403, 403]
-    assert all("operators" in answer.json()["detail"] for answer in answers)
-
-
-def test_the_inbox_answers_from_cayus_own_routes() -> None:
-    app = _app()
-    server = create_server(app, config=ServerConfig(access=OpenAccess()))
-    with _client(app, server=server) as client:
-        answer = client.get("/app/inbox/counts", headers={"x-person": "bob"})
-    assert answer.status_code == 200 and answer.json()["complete"] is True
 '''
 
 
@@ -1896,8 +1767,8 @@ def test_whoami_and_the_overview_answer_for_the_signed_in_person(database) -> No
         _start(client, app, "personal")
         _start(client, app, "organization")
 
-        # An admin of any of their organizations is `admin`; others are members. Under
-        # `cayu serve --dev`, Cayu's inbox is open, so they may decide in the app's Inbox.
+        # An admin of any of their organizations is `admin`; others are members. Both decide
+        # what waits in their own conversations.
         _sign_in(client, "alice")
         alice = client.get("/app/whoami").json()
         assert (alice["role"], alice["may_change"], alice["may_decide"]) == (
@@ -1919,6 +1790,8 @@ def test_whoami_and_the_overview_answer_for_the_signed_in_person(database) -> No
         _sign_in(client, "carol")
         carol = client.get("/app/whoami").json()
         assert (carol["role"], carol["may_change"]) == ("member", False)
+        assert carol["may_decide"] is True
+        assert client.get("/app/resources/inbox").json()["items"] == []
         conversations = next(
             item
             for item in client.get("/app/overview").json()["metrics"]
@@ -2093,7 +1966,7 @@ who belongs where; Cayu enforces it.
 | `domain/organizations.py` | `app_role`: what this application's roles mean in the web app |
 | `integrations/sign_in.py` | The one place a request becomes a verified person |
 | `integrations/http/` | The API `cayu serve` serves under `/app` (`[tool.cayu.serve] routers`) |
-| `integrations/http/generated/` | The routes every Agent's web app reads: `/app/whoami`, `/app/settings`, `/app/overview`, `/app/task-runs`, `/app/inbox` |
+| `integrations/http/generated/` | The routes every Agent's web app reads: `/app/whoami`, `/app/settings`, `/app/overview`, `/app/task-runs` |
 | `web/` | The web app at `/`: its source, and the committed build in `web/static` that `cayu serve` serves (`[tool.cayu.serve] ui`; see "The web app" below) |
 
 - Start a conversation through `await app.access(subject)` with the labels
@@ -2170,11 +2043,14 @@ The app imports every component from `@kit/...`; `tsconfig.json` and `vite.confi
 `@kit` at `src/kit/shadcn`. Another kit is a folder next to it with the same entries; point
 both at it, and no page changes.
 
-The navigation's Runtime group links to Cayu's Inbox (`/cayu/inbox`), where approvals and
-questions are decided, and to the Developer dashboard (`/cayu/`); the Overview's "Waiting for
-a person" links there too. Both are for the Agent's operators: deployed, `OPERATOR_ONLY_AUTH`
-refuses the people Cayu Cloud signs in as members. `/app/inbox` serves Cayu's inbox for
-the application as the signed-in person, for an Inbox page of the app's own.
+A person decides the approvals and questions of their own conversations, whatever their role:
+nobody decides in another person's, an organization's admin included. `/app/resources/inbox`
+lists them, `/app/resources/inbox/{item_id}/settle` decides one, and the Overview counts them.
+
+Notices, knowledge proposals and interrupted sessions are for the Agent's operators, in
+Cayu's Inbox (`/cayu/inbox`) on the Developer dashboard. The app doesn't link there:
+deployed, `OPERATOR_ONLY_AUTH` refuses the people Cayu Cloud signs in as members. Under
+`cayu serve --dev` you open it at http://127.0.0.1:8000/cayu/inbox.
 """
 
 
@@ -2618,6 +2494,7 @@ def organizations_project_files(*, files: dict[str, str], plan: ApplicationPlan)
             # The npm package's name, which no build reads.
             package_name="b2b-web" if plan.preset == "b2b" else "web",
             knowledge=knowledge,
+            members=True,
         ),
         # The Developer dashboard login the organizations use (see pyproject.toml above).
         "README.md": files["README.md"].replace(

@@ -9,11 +9,14 @@ import { AppSignInAgainPage } from "./status-pages";
 
 /**
  * GENERATED. The navigation: the Agent's areas, then links to Cayu's Developer dashboard and
- * its Inbox, where what waits for a person (approvals, questions) is decided.
+ * its Inbox, where what waits for a person (approvals, questions) is decided, unless the
+ * app's people can't open them (`operatorLinks`).
  */
-export function navigation(agent: AgentIdentity, areas: readonly AppArea[]): AppNavGroup[] {
+export function navigation(agent: AgentIdentity, areas: readonly AppArea[], operatorLinks = true): AppNavGroup[] {
+  const own = { label: agent.group, items: areas.map((area) => ({ label: area.label, icon: area.icon, to: area.path, match: areaMatch(area) })) };
+  if (!operatorLinks) return [own];
   return [
-    { label: agent.group, items: areas.map((area) => ({ label: area.label, icon: area.icon, to: area.path, match: areaMatch(area) })) },
+    own,
     // Sessions, transcripts, traces, tasks and the inbox stay on Cayu's own dashboard; the app links there.
     {
       label: "Runtime",
@@ -28,7 +31,7 @@ export function navigation(agent: AgentIdentity, areas: readonly AppArea[]): App
 /** GENERATED. The shell every page renders in. */
 export function AppLayout({ agent, areas, shell = {} }: { agent: AgentIdentity; areas: readonly AppArea[]; shell?: ShellParts }) {
   const { me } = useWhoami();
-  const { SignIn = AppSignInAgainPage, ProfileItems } = shell;
+  const { SignIn = AppSignInAgainPage, ProfileItems, operatorLinks } = shell;
   if (session.useExpired()) return <SignIn />;
   const name = me ? (me.person.name ?? me.person.email ?? me.person.subject) : "Signed in";
   return (
@@ -36,7 +39,7 @@ export function AppLayout({ agent, areas, shell = {} }: { agent: AgentIdentity; 
       name={agent.name}
       home="/"
       brand={<SidebarBrand name={agent.name} mark render={<span />} />}
-      navigation={navigation(agent, areas)}
+      navigation={navigation(agent, areas, operatorLinks)}
       profile={{
         name,
         children: (

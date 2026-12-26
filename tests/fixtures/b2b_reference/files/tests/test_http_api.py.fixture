@@ -250,8 +250,8 @@ def test_whoami_and_the_overview_answer_for_the_signed_in_person(database) -> No
         _start(client, app, "personal")
         _start(client, app, "organization")
 
-        # An admin of any of their organizations is `admin`; others are members. Under
-        # `cayu serve --dev`, Cayu's inbox is open, so they may decide in the app's Inbox.
+        # An admin of any of their organizations is `admin`; others are members. Both decide
+        # what waits in their own conversations.
         _sign_in(client, "alice")
         alice = client.get("/app/whoami").json()
         assert (alice["role"], alice["may_change"], alice["may_decide"]) == (
@@ -273,6 +273,8 @@ def test_whoami_and_the_overview_answer_for_the_signed_in_person(database) -> No
         _sign_in(client, "carol")
         carol = client.get("/app/whoami").json()
         assert (carol["role"], carol["may_change"]) == ("member", False)
+        assert carol["may_decide"] is True
+        assert client.get("/app/resources/inbox").json()["items"] == []
         conversations = next(
             item
             for item in client.get("/app/overview").json()["metrics"]

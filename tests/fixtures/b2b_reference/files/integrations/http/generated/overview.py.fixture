@@ -3,10 +3,9 @@
 - `metrics` come from the Agent's `OverviewMetrics` hook, the one function it writes for
   this page. It gets the signed-in person, so an Agent that several people or
   organizations share counts only what that person may see.
-- `inbox` counts the items waiting in Cayu's inbox by kind, read from Cayu's own route
-  (`GET /api/inbox/counts`) in this process as the person (`cayu_api`), so the counts are
-  the ones `cayu inbox list` and the Developer dashboard show them. When Cayu doesn't let
-  the person read the inbox, or can't count it, `unavailable` says so instead of a total.
+- `inbox` counts the items waiting in Cayu's inbox by kind, as far as Cayu lets the person
+  see them (`inbox.py`). When it doesn't, or can't count them, `unavailable` says so instead
+  of a total.
 
 The answer carries an ETag (`cayu.server.etag`) of everything but `as_of`, which changes on
 every read, so an overview that hasn't changed costs a 304 with no body. A client that gets
@@ -16,24 +15,19 @@ the 304 keeps the answer it has, `as_of` included: `as_of` is when that answer w
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
-import httpx
 from cayu import CayuApp
 from cayu.server.etag import tagged_json
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
 
-from integrations.http.generated.cayu_api import (
-    INBOX_CLOSED,
-    INBOX_SILENT,
-    cayu_api_client,
-)
 from integrations.http.generated.whoami import Person, PersonDependency
 
-logger = logging.getLogger(__name__)
+_LOG = logging.getLogger(__name__)
 
 INBOX_KINDS = {
     "approval": "Approvals",
@@ -42,9 +36,6 @@ INBOX_KINDS = {
     "knowledge": "Knowledge proposals",
     "notice": "Notices",
 }
-# Where a person decides inbox items by default: the Developer dashboard's Inbox. An app
-# with its own Inbox passes its path instead (`router(inbox_page=...)`).
-INBOX_PAGE = "/cayu/inbox"
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +67,7 @@ class InboxKind(BaseModel):
     kind: str
     label: str
     count: int
-    # Where to decide them: an app path, or the Developer dashboard's (`/cayu/...`).
+    # Where to decide them: an app path, the Developer dashboard's (`/cayu/...`), or None.
     to: str | None
 
 
@@ -95,24 +86,16 @@ class OverviewView(BaseModel):
     inbox: InboxView
 
 
-async def inbox_counts(request: Request, *, inbox_page: str = INBOX_PAGE) -> InboxView:
-    """Cayu's inbox counts for the whole application, as the person behind ``request`` may
-    read them. Each kind links to ``inbox_page`` filtered to it."""
+InboxCounter = Callable[[Request, Person], Awaitable[InboxView]]
 
-    try:
-        async with cayu_api_client(request) as client:
-            response = await client.get("/inbox/counts")
-    except httpx.HTTPError as exc:
-        logger.warning("%s %s", INBOX_SILENT, type(exc).__name__)
-        return _unavailable(INBOX_SILENT)
-    if response.status_code in (401, 403):
-        return _unavailable(INBOX_CLOSED)
-    if response.status_code >= 400:
-        return _unavailable(f"Cayu's inbox answered {response.status_code}.")
-    answer = response.json()
+
+def inbox_view(answer: Mapping[str, Any], *, page: str | None, empty: str) -> InboxView:
+    """Cayu's answer to an inbox count, as the Overview shows it. Each kind links to
+    ``page`` filtered to it."""
+
     if not answer.get("complete"):
         reason = answer.get("unavailable_reason")
-        return _unavailable(
+        return no_counts(
             "Cayu shows you only part of the inbox, so it gives no totals."
             if reason == "access_limited"
             else "Cayu couldn't count the whole inbox just now."
@@ -123,7 +106,7 @@ async def inbox_counts(request: Request, *, inbox_page: str = INBOX_PAGE) -> Inb
             kind=kind,
             label=label,
             count=counts.get(kind, 0),
-            to=f"{inbox_page}?kind={kind}",
+            to=None if page is None else f"{page}?kind={kind}",
         )
         for kind, label in INBOX_KINDS.items()
         if counts.get(kind)
@@ -131,15 +114,12 @@ async def inbox_counts(request: Request, *, inbox_page: str = INBOX_PAGE) -> Inb
     return InboxView(
         total=answer.get("total_count") or 0,
         by_kind=by_kind,
-        empty=(
-            "No approval, question, interrupted session, knowledge proposal or notice "
-            "is waiting."
-        ),
+        empty=empty,
         unavailable=None,
     )
 
 
-def _unavailable(reason: str) -> InboxView:
+def no_counts(reason: str) -> InboxView:
     return InboxView(total=0, by_kind=[], empty=reason, unavailable=reason)
 
 
@@ -148,9 +128,9 @@ def router(
     *,
     person: PersonDependency,
     metrics: OverviewMetrics,
-    inbox_page: str = INBOX_PAGE,
+    inbox: InboxCounter,
 ) -> APIRouter:
-    """`GET /overview`, relative to /app. Its inbox counts are of what `/app/inbox` lists."""
+    """`GET /overview`, relative to /app. ``inbox`` counts what waits for the person."""
 
     routes = APIRouter()
 
@@ -163,6 +143,12 @@ def router(
         found = await metrics(
             OverviewContext(app=app, person=signed_in, request=request)
         )
+        try:
+            waiting = await inbox(request, signed_in)
+        except Exception as error:
+            # Whatever it fails with, the page keeps the Agent's metrics.
+            _LOG.warning("The inbox couldn't be counted: %s", type(error).__name__)
+            waiting = no_counts("What waits for you couldn't be counted.")
         view = OverviewView(
             as_of=datetime.now(UTC).isoformat(),
             metrics=[
@@ -171,7 +157,7 @@ def router(
                 )
                 for item in found
             ],
-            inbox=await inbox_counts(request, inbox_page=inbox_page),
+            inbox=waiting,
         )
         # `as_of` changes on every read: tagged with it, the overview would never be unchanged.
         return tagged_json(

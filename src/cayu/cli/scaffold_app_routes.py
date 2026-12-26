@@ -7,7 +7,7 @@ settings it reads from its environment, how its tasks group into runs) as argume
 `build_generated_router`. A preset that has people composes them into its own `/app` router:
 the `web-app` capability does with the Agent's operators (`scaffold_web_app.py`), and
 the `organizations` capability (the b2b preset) with the organizations' members
-(`scaffold_organizations.py`). The read routes the web app follows tag their
+(`scaffold_organizations.py`), who get no `/app/inbox`: theirs is Cayu's scoped inbox. The read routes the web app follows tag their
 answer with Cayu's `cayu.server.etag`, so a read of an unchanged answer costs a 304.
 """
 
@@ -22,8 +22,7 @@ _INIT_PY = '''"""GENERATED. The routes every Agent's web app reads, under /app, 
 - `GET /app/settings`: the Agent's managed settings (`settings`);
 - `GET /app/overview`: the Agent's metrics and Cayu's inbox counts (`overview`);
 - `GET /app/task-runs`: the Agent's Cayu tasks, one row per run (`task_runs`);
-- `/app/inbox`: Cayu's inbox for this Agent, read and settled as the person (`inbox`).
-
+__INBOX_LINE__
 The Agent supplies what only it knows, as arguments to `build_generated_router`: who a
 request's person is and their role, its overview metrics, the settings it reads from its
 environment, and how its tasks group into runs. Each module's `router` is usable on its
@@ -66,10 +65,7 @@ def build_generated_router(
     """The generated routes, relative to /app. ``application`` is the Agent's name in Cayu
     Cloud, for the `cayu cloud settings` commands the Settings page shows.
 
-    `/app/inbox` and the Overview's counts cover the whole application: every agent it
-    registers, its knowledge proposals and its notices, as far as Cayu lets the person see
-    them. ``inbox_page`` is where the Overview sends a person to decide what waits: the
-    app's own Inbox (for example `/inbox`), or by default the Developer dashboard's.
+__INBOX_COVERS__
     ``read_tasks`` reads the tasks `/app/task-runs` groups: by default as the person, through
     Cayu's resource-access policy; `task_runs.operator_tasks` reads every task, for an Agent
     whose people are its operators."""
@@ -86,11 +82,10 @@ def build_generated_router(
             app,
             person=person,
             metrics=overview_metrics,
-            inbox_page=inbox_page or overview.INBOX_PAGE,
+            inbox=inbox.counter(app, inbox_page),
         )
     )
-    routes.include_router(inbox.router(person=person))
-    routes.include_router(
+__INBOX_ROUTES__    routes.include_router(
         task_runs.router(
             app,
             person=person,
@@ -548,10 +543,9 @@ _OVERVIEW_PY = '''"""GENERATED. `GET /app/overview`: the Agent's metrics and wha
 - `metrics` come from the Agent's `OverviewMetrics` hook, the one function it writes for
   this page. It gets the signed-in person, so an Agent that several people or
   organizations share counts only what that person may see.
-- `inbox` counts the items waiting in Cayu's inbox by kind, read from Cayu's own route
-  (`GET /api/inbox/counts`) in this process as the person (`cayu_api`), so the counts are
-  the ones `cayu inbox list` and the Developer dashboard show them. When Cayu doesn't let
-  the person read the inbox, or can't count it, `unavailable` says so instead of a total.
+- `inbox` counts the items waiting in Cayu's inbox by kind, as far as Cayu lets the person
+  see them (`inbox.py`). When it doesn't, or can't count them, `unavailable` says so instead
+  of a total.
 
 The answer carries an ETag (`cayu.server.etag`) of everything but `as_of`, which changes on
 every read, so an overview that hasn't changed costs a 304 with no body. A client that gets
@@ -561,24 +555,19 @@ the 304 keeps the answer it has, `as_of` included: `as_of` is when that answer w
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
-import httpx
 from cayu import CayuApp
 from cayu.server.etag import tagged_json
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
 
-from integrations.http.generated.cayu_api import (
-    INBOX_CLOSED,
-    INBOX_SILENT,
-    cayu_api_client,
-)
 from integrations.http.generated.whoami import Person, PersonDependency
 
-logger = logging.getLogger(__name__)
+_LOG = logging.getLogger(__name__)
 
 INBOX_KINDS = {
     "approval": "Approvals",
@@ -587,9 +576,6 @@ INBOX_KINDS = {
     "knowledge": "Knowledge proposals",
     "notice": "Notices",
 }
-# Where a person decides inbox items by default: the Developer dashboard's Inbox. An app
-# with its own Inbox passes its path instead (`router(inbox_page=...)`).
-INBOX_PAGE = "/cayu/inbox"
 
 
 @dataclass(frozen=True, slots=True)
@@ -621,7 +607,7 @@ class InboxKind(BaseModel):
     kind: str
     label: str
     count: int
-    # Where to decide them: an app path, or the Developer dashboard's (`/cayu/...`).
+    # Where to decide them: an app path, the Developer dashboard's (`/cayu/...`), or None.
     to: str | None
 
 
@@ -640,24 +626,16 @@ class OverviewView(BaseModel):
     inbox: InboxView
 
 
-async def inbox_counts(request: Request, *, inbox_page: str = INBOX_PAGE) -> InboxView:
-    """Cayu's inbox counts for the whole application, as the person behind ``request`` may
-    read them. Each kind links to ``inbox_page`` filtered to it."""
+InboxCounter = Callable[[Request, Person], Awaitable[InboxView]]
 
-    try:
-        async with cayu_api_client(request) as client:
-            response = await client.get("/inbox/counts")
-    except httpx.HTTPError as exc:
-        logger.warning("%s %s", INBOX_SILENT, type(exc).__name__)
-        return _unavailable(INBOX_SILENT)
-    if response.status_code in (401, 403):
-        return _unavailable(INBOX_CLOSED)
-    if response.status_code >= 400:
-        return _unavailable(f"Cayu's inbox answered {response.status_code}.")
-    answer = response.json()
+
+def inbox_view(answer: Mapping[str, Any], *, page: str | None, empty: str) -> InboxView:
+    """Cayu's answer to an inbox count, as the Overview shows it. Each kind links to
+    ``page`` filtered to it."""
+
     if not answer.get("complete"):
         reason = answer.get("unavailable_reason")
-        return _unavailable(
+        return no_counts(
             "Cayu shows you only part of the inbox, so it gives no totals."
             if reason == "access_limited"
             else "Cayu couldn't count the whole inbox just now."
@@ -668,7 +646,7 @@ async def inbox_counts(request: Request, *, inbox_page: str = INBOX_PAGE) -> Inb
             kind=kind,
             label=label,
             count=counts.get(kind, 0),
-            to=f"{inbox_page}?kind={kind}",
+            to=None if page is None else f"{page}?kind={kind}",
         )
         for kind, label in INBOX_KINDS.items()
         if counts.get(kind)
@@ -676,15 +654,12 @@ async def inbox_counts(request: Request, *, inbox_page: str = INBOX_PAGE) -> Inb
     return InboxView(
         total=answer.get("total_count") or 0,
         by_kind=by_kind,
-        empty=(
-            "No approval, question, interrupted session, knowledge proposal or notice "
-            "is waiting."
-        ),
+        empty=empty,
         unavailable=None,
     )
 
 
-def _unavailable(reason: str) -> InboxView:
+def no_counts(reason: str) -> InboxView:
     return InboxView(total=0, by_kind=[], empty=reason, unavailable=reason)
 
 
@@ -693,9 +668,9 @@ def router(
     *,
     person: PersonDependency,
     metrics: OverviewMetrics,
-    inbox_page: str = INBOX_PAGE,
+    inbox: InboxCounter,
 ) -> APIRouter:
-    """`GET /overview`, relative to /app. Its inbox counts are of what `/app/inbox` lists."""
+    """`GET /overview`, relative to /app. ``inbox`` counts what waits for the person."""
 
     routes = APIRouter()
 
@@ -708,6 +683,12 @@ def router(
         found = await metrics(
             OverviewContext(app=app, person=signed_in, request=request)
         )
+        try:
+            waiting = await inbox(request, signed_in)
+        except Exception as error:
+            # Whatever it fails with, the page keeps the Agent's metrics.
+            _LOG.warning("The inbox couldn't be counted: %s", type(error).__name__)
+            waiting = no_counts("What waits for you couldn't be counted.")
         view = OverviewView(
             as_of=datetime.now(UTC).isoformat(),
             metrics=[
@@ -716,7 +697,7 @@ def router(
                 )
                 for item in found
             ],
-            inbox=await inbox_counts(request, inbox_page=inbox_page),
+            inbox=waiting,
         )
         # `as_of` changes on every read: tagged with it, the overview would never be unchanged.
         return tagged_json(
@@ -1043,6 +1024,7 @@ import logging
 from typing import Any
 
 import httpx
+from cayu import CayuApp
 from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import JSONResponse
 
@@ -1051,9 +1033,46 @@ from integrations.http.generated.cayu_api import (
     INBOX_SILENT,
     cayu_api_client,
 )
-from integrations.http.generated.whoami import PersonDependency
+from integrations.http.generated.overview import (
+    InboxCounter,
+    InboxView,
+    inbox_view,
+    no_counts,
+)
+from integrations.http.generated.whoami import Person, PersonDependency
 
 logger = logging.getLogger(__name__)
+
+# Where a person decides inbox items by default: the Developer dashboard's Inbox. An app
+# with its own Inbox passes its path instead (`build_generated_router(inbox_page=...)`).
+INBOX_PAGE = "/cayu/inbox"
+
+
+def counter(app: CayuApp, inbox_page: str | None = None) -> InboxCounter:
+    """The Overview's counts: Cayu's for the whole application, as the person may read them,
+    so they are the ones `cayu inbox list` and the Developer dashboard show them."""
+
+    async def counts(request: Request, person: Person) -> InboxView:
+        try:
+            async with cayu_api_client(request) as client:
+                response = await client.get("/inbox/counts")
+        except httpx.HTTPError as exc:
+            logger.warning("%s %s", INBOX_SILENT, type(exc).__name__)
+            return no_counts(INBOX_SILENT)
+        if response.status_code in (401, 403):
+            return no_counts(INBOX_CLOSED)
+        if response.status_code >= 400:
+            return no_counts(f"Cayu's inbox answered {response.status_code}.")
+        return inbox_view(
+            response.json(),
+            page=inbox_page or INBOX_PAGE,
+            empty=(
+                "No approval, question, interrupted session, knowledge proposal or notice "
+                "is waiting."
+            ),
+        )
+
+    return counts
 
 
 def router(*, person: PersonDependency) -> APIRouter:
@@ -1150,6 +1169,59 @@ def _role_forbidden(content: Any) -> bool:
     detail = content.get("detail") if isinstance(content, dict) else None
     return isinstance(detail, dict) and detail.get("code") == "role_forbidden"
 '''
+
+_MEMBER_INBOX_PY = '''"""GENERATED. What waits for the signed-in person, for the Overview's counts.
+
+An organization's member decides the approvals and questions of their own conversations.
+Cayu's scoped routes list and settle those (`create_resource_router(inbox=True)`), so this
+adds no route: it only counts them, by the same rule. Notices, knowledge proposals and
+interrupted sessions are the operators', on the Developer dashboard.
+"""
+
+from __future__ import annotations
+
+from cayu import CayuApp
+from fastapi import Request
+
+from integrations.http.generated.overview import InboxCounter, InboxView, inbox_view
+from integrations.http.generated.whoami import Person
+
+
+def counter(app: CayuApp, inbox_page: str | None = None) -> InboxCounter:
+    """The Overview's counts of what the person may decide. Without ``inbox_page``, a page
+    of the app's own, they link nowhere."""
+
+    async def counts(request: Request, person: Person) -> InboxView:
+        access = await app.access(person.subject)
+        answer = await access.inbox.counts()
+        return inbox_view(
+            answer.model_dump(mode="json"),
+            page=inbox_page,
+            empty="No approval or question is waiting in your conversations.",
+        )
+
+    return counts
+'''
+
+# What the package says and serves of the inbox: an Agent whose people are its operators
+# forwards Cayu's; organizations' members have the scoped routes.
+_OPERATOR_INBOX = {
+    "__INBOX_LINE__": "- `/app/inbox`: Cayu's inbox for this Agent, read and settled as the person (`inbox`).\n",
+    "__INBOX_COVERS__": """\
+    `/app/inbox` and the Overview's counts cover the whole application: every agent it
+    registers, its knowledge proposals and its notices, as far as Cayu lets the person see
+    them. ``inbox_page`` is where the Overview sends a person to decide what waits: the
+    app's own Inbox (for example `/inbox`), or by default the Developer dashboard's.""",
+    "__INBOX_ROUTES__": "    routes.include_router(inbox.router(person=person))\n",
+}
+_MEMBER_INBOX = {
+    "__INBOX_LINE__": "",
+    "__INBOX_COVERS__": """\
+    The Overview counts what the person may decide: the approvals and questions of their own
+    conversations, which `/app/resources/inbox` lists and settles. ``inbox_page`` is the app's
+    page where they decide them; without one, the counts link nowhere.""",
+    "__INBOX_ROUTES__": "",
+}
 
 
 _TASK_SERIES_PY = '''"""GENERATED. `/app/task-series`: the Agent's recurring work, as its task store keeps it.
@@ -1453,19 +1525,24 @@ def task_series_route_files() -> dict[str, str]:
     return {f"{APP_ROUTES_PACKAGE}/task_series.py": _TASK_SERIES_PY}
 
 
-def app_route_files() -> dict[str, str]:
-    """The generated route modules, by their path in the project."""
+def app_route_files(*, members: bool = False) -> dict[str, str]:
+    """The generated route modules, by their path in the project. With ``members``, the app's
+    people are organizations' members, who can't use Cayu's operator API: nothing forwards
+    to it, and the Overview counts each person's own inbox."""
 
+    init = _INIT_PY
+    for placeholder, text in (_MEMBER_INBOX if members else _OPERATOR_INBOX).items():
+        init = init.replace(placeholder, text)
     return {
         f"{APP_ROUTES_PACKAGE}/{name}": text
         for name, text in (
-            ("__init__.py", _INIT_PY),
-            ("cayu_api.py", _CAYU_API_PY),
+            ("__init__.py", init),
+            *(() if members else (("cayu_api.py", _CAYU_API_PY),)),
             ("whoami.py", _WHOAMI_PY),
             ("settings.py", _SETTINGS_PY),
             ("overview.py", _OVERVIEW_PY),
             ("task_runs.py", _TASK_RUNS_PY),
-            ("inbox.py", _INBOX_PY),
+            ("inbox.py", _MEMBER_INBOX_PY if members else _INBOX_PY),
         )
     }
 

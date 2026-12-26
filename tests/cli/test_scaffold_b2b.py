@@ -21,7 +21,6 @@ B2B_FILES = (
     "integrations/sign_in.py",
     "integrations/http/__init__.py",
     "integrations/http/generated/__init__.py",
-    "integrations/http/generated/cayu_api.py",
     "integrations/http/generated/inbox.py",
     "integrations/http/generated/overview.py",
     "integrations/http/generated/settings.py",
@@ -180,13 +179,8 @@ def test_the_web_app_is_the_generated_shell_with_b2bs_pages_as_areas() -> None:
     agent = files["web/src/agent/index.tsx"]
     for area in ("overviewArea(", "conversationsArea", "membersArea", "settingsArea"):
         assert area in agent
-    assert "shell: ShellParts = { SignIn, ProfileItems }" in agent
-    # Until Cayu ships its Inbox as a part an app imports, the shell links to the Developer
-    # dashboard's.
-    assert (
-        '{ label: "Inbox", icon: InboxIcon, href: "/cayu/inbox" }'
-        in files["web/src/app/layout.tsx"]
-    )
+    # A deployment refuses members the Developer dashboard, so the shell leaves its links out.
+    assert "shell: ShellParts = { SignIn, ProfileItems, operatorLinks: false }" in agent
     # Only the stock shadcn kit ships; nothing names a private package or registry.
     everything = "\n".join(text for name, text in files.items() if name.startswith("web/"))
     for private in ("cayu-tech", "@cayu/design", "npm.pkg.github.com"):
@@ -210,9 +204,13 @@ def test_the_generated_web_app_routes_are_composed_with_b2bs_people_and_metrics(
     assert "build_generated_router(" in http
     assert "overview_metrics=overview_metrics" in http
     assert "fixed_settings=fixed_settings" in http
-    # Without an Inbox page of its own, the Overview sends people to the Developer dashboard's.
+    # The Overview counts what waits in the member's own conversations. Without an Inbox page
+    # of its own it links nowhere: members can't open the Developer dashboard's.
     assert "inbox_page=" not in http
-    assert 'INBOX_PAGE = "/cayu/inbox"' in generated["integrations/http/generated/overview.py"]
+    inbox = generated["integrations/http/generated/inbox.py"]
+    assert ".inbox.counts()" in inbox
+    assert not any("/cayu/inbox" in text for text in generated.values())
+    assert "integrations/http/generated/cayu_api.py" not in files
     assert "def app_role(" in files["domain/organizations.py"]
     # The Settings page's `cayu cloud settings` commands name the Cloud application, which
     # `cayu cloud init` makes from the project's name, never the specialist's name.

@@ -45,7 +45,11 @@ limits gets no counts. To list one agent's items, pass `agent_name` to `/app/inb
 leaves out knowledge proposals and notices, which belong to no agent. Pass `role` for the notices
 the application raised for that role.
 
-Every app has the generated Overview and Settings, and its navigation links to
+With organizations the people are members, not operators, so there is no `/app/inbox` and
+the navigation has no links to Cayu's Inbox and Developer dashboard: the Overview counts what
+waits in the person's own conversations, served at `/app/resources/inbox` (`cayu guide b2b`).
+
+Every app has the generated Overview and Settings, and an operators' app's navigation links to
 Cayu's Inbox (`/cayu/inbox`), where approvals and questions are decided, and to the
 Developer dashboard. What `web/src/agent/` adds depends on the preset: the agent
 preset has Conversations, which start and continue the agent's sessions through

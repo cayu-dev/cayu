@@ -3,8 +3,9 @@ import { expect, test } from "@playwright/test";
 /**
  * THE AGENT'S OWN. A demonstration person signs in, and every page the app's navigation links
  * to opens without an error: each area's own page, read from the navigation so an area added in
- * src/agent/index.tsx is covered too, and Cayu's Inbox and Developer dashboard, which `cayu
- * serve` serves under /cayu/. Add a test here for what an area of your own must show.
+ * src/agent/index.tsx is covered too. None leads to Cayu's Inbox or Developer dashboard under
+ * /cayu/, which a deployed app keeps for its operators. Add a test here for what an area of
+ * your own must show.
  *
  * The app reads the organizations from its own tables, so the server needs CAYU_DATABASE_URL:
  * a PostgreSQL database with `uv run --no-sync cayu storage migrate`, `uv run --no-sync alembic
@@ -31,10 +32,9 @@ test("a demonstration person signs in, and every area in the navigation opens", 
     if (message.type() === "error") failures.push(`${page.url()}: ${message.text()}`);
   });
   const targets = [...new Set(await links.evaluateAll((items) => items.map((item) => item.getAttribute("href") ?? "")))];
-  const areas = targets.filter((href) => href.startsWith("/") && !href.startsWith("/cayu"));
-  const cayu = targets.filter((href) => href.startsWith("/cayu"));
+  const areas = targets.filter((href) => href.startsWith("/"));
   expect(areas).toContain("/");
-  expect(cayu).toEqual(expect.arrayContaining(["/cayu/inbox", "/cayu/"]));
+  expect(areas.filter((href) => href.startsWith("/cayu"))).toEqual([]);
 
   for (const href of areas) {
     await test.step(`the area at ${href}`, async () => {
@@ -43,11 +43,6 @@ test("a demonstration person signs in, and every area in the navigation opens", 
       await page.waitForLoadState("networkidle");
       await expect(page.getByText(/Couldn't load|Content unavailable|Page not found|No access|Sign in again|Something went wrong/)).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
-    });
-  }
-  for (const href of cayu) {
-    await test.step(`Cayu's page at ${href}`, async () => {
-      expect((await request.get(href)).status()).toBe(200);
     });
   }
   expect(failures).toEqual([]);

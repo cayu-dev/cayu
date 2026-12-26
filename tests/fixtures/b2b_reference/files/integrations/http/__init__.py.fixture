@@ -3,12 +3,14 @@
 
 - /app/resources/...: Cayu's scoped routes for conversations, tasks and runs. Each answers
   only what the signed-in person may see; a foreign ID looks missing.
+- /app/resources/inbox: the approvals and questions of the person's own conversations, which
+  they list and decide here, deployed too.
 - /app/me and /app/conversation-labels: who is signed in, their memberships, and the labels a
   new conversation they share takes. The active organization a client shows is only a filter
   and a default: it never grants anything.
 - /app/organizations/{organization}/members: the members, which an organization's admins
   add, change and remove.
-- /app/whoami, /app/settings, /app/overview, /app/task-runs and /app/inbox: the routes every
+- /app/whoami, /app/settings, /app/overview and /app/task-runs: the routes every
   Agent's web app reads (integrations/http/generated/), given this application's people and
   roles (`person` below), its overview metrics (`overview_metrics.py`) and the settings it
   reads from its environment (`fixed_settings.py`).
@@ -78,7 +80,9 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
     # Raising cayu.server.app_errors.NotFound, Forbidden, Conflict or Invalid answers 404,
     # 403, 409 or 422 with its message; see `cayu guide app-ui`.
     router = APIRouter(prefix="/app", route_class=AppErrorRoute)
-    router.include_router(create_resource_router(app, authenticate=authenticate))
+    router.include_router(
+        create_resource_router(app, authenticate=authenticate, inbox=True)
+    )
 
     async def signed_in(request: Request) -> str:
         return await authenticate(request)
@@ -88,10 +92,8 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
         administer any of their organizations; changing members is still checked per
         organization.
 
-        They decide Cayu's inbox items through `/app/inbox` only under `cayu serve --dev`,
-        where Cayu's API is open. Deployed, `OPERATOR_ONLY_AUTH` refuses the members Cayu
-        Cloud signs in, so the Agent's operators decide on the Developer dashboard; Cayu
-        refuses or allows either way."""
+        Everyone decides the approvals and questions of their own conversations
+        (`/app/resources/inbox`), whatever their role."""
 
         subject = await authenticate(request)
         role = app_role(
@@ -100,7 +102,7 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
         return Person(
             subject=subject,
             role=role,
-            may_decide=development,
+            may_decide=True,
             may_change=role == "admin",
         )
 

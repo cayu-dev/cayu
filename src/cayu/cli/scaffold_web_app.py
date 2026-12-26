@@ -540,11 +540,13 @@ def served_app_files(
     auth: str = ENVIRONMENT_OPERATOR_AUTH_TARGET,
     package_name: str = "web",
     knowledge: bool = False,
+    members: bool = False,
 ) -> dict[str, str]:
     """What every web app adds, whoever its people are: `web/` with ``layers`` on the generic
     app, the generated routes in `integrations/http/generated/`, and `[tool.cayu.serve]`
     serving the Agent's router at /app and the app at /, behind ``auth``. With ``knowledge``,
-    the app has the Knowledge area and its generated routes too. The Agent's router in
+    the app has the Knowledge area and its generated routes too. With ``members``, its people
+    are organizations' members (`app_route_files`). The Agent's router in
     `integrations/http/__init__.py`, which says who its people are, is the caller's."""
 
     serve = _SERVE_AUTH.format(auth=ENVIRONMENT_OPERATOR_AUTH_TARGET)
@@ -557,7 +559,7 @@ def served_app_files(
         # Installed packages and build output of web/ and of a Developer dashboard ejected
         # with `cayu dashboard eject`, which writes no .gitignore of its own.
         ".gitignore": files[".gitignore"] + "node_modules/\ndist/\n",
-        **app_route_files(),
+        **app_route_files(members=members),
         **(scaffold_app_knowledge.knowledge_route_files() if knowledge else {}),
         **web_app_files(
             title,

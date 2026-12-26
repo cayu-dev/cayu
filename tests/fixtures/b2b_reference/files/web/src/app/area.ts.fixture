@@ -34,6 +34,7 @@ export type AgentIdentity = { name: string; group: string; description: string }
 /**
  * GENERATED. What the Agent adds to the shell: its own page for when nobody is signed in
  * (without one, the app asks the person to reload and sign in again), and items at the end
- * of the profile menu.
+ * of the profile menu. `operatorLinks: false` leaves out the links to Cayu's Inbox and
+ * Developer dashboard, for an app whose people can't open them.
  */
-export type ShellParts = { SignIn?: React.ComponentType; ProfileItems?: React.ComponentType };
+export type ShellParts = { SignIn?: React.ComponentType; ProfileItems?: React.ComponentType; operatorLinks?: boolean };

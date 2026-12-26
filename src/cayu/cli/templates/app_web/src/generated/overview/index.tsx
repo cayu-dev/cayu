@@ -73,7 +73,7 @@ function OverviewContent({ data }: { data: Overview }) {
           ))}
         </MetricGroup>
       </div>
-      <AppPageSection title="Waiting for a person" description="Items in Cayu's inbox for this Agent, by kind, and where to decide them.">
+      <AppPageSection title="Waiting for a person" description="Items in Cayu's inbox for this Agent, by kind.">
         {data.inbox.unavailable ? (
           <Alert variant="info">
             <AlertTitle>No inbox counts for you</AlertTitle>

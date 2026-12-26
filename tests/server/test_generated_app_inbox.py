@@ -13,7 +13,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 
-from fastapi import FastAPI, Request  # noqa: TC002 - FastAPI reads the annotations
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 from tests.server.test_server_inbox import _app, _as, _authenticate, _pause, _portal
 
@@ -143,3 +143,71 @@ def test_the_access_rule_hides_the_same_items_as_on_cayus_own_inbox(generated) -
                 headers=_as("bystander"),
             )
             assert refused.status_code == 404, refused.text
+
+
+def _over(generated, server: FastAPI) -> FastAPI:
+    """The generated routes on ``server``, whose own `/api` stands in for Cayu's."""
+
+    async def person(request: Request):
+        return generated.Person(subject="ada", role="member", may_decide=True, may_change=False)
+
+    async def metrics(context):
+        return [generated.Metric(label="Seen by", value=context.person.subject)]
+
+    server.include_router(
+        generated.build_generated_router(
+            _app(), person=person, application="example", overview_metrics=metrics
+        ),
+        prefix="/app",
+    )
+    return server
+
+
+def test_a_person_cayu_refuses_gets_403_and_never_its_401(generated) -> None:
+    async def operators_only(request: Request):
+        raise HTTPException(401, "Operators only.")
+
+    server = create_server(_app(), config=ServerConfig.protected(operators_only))
+    with TestClient(_over(generated, server)) as client:
+        answers = [
+            client.get("/app/inbox"),
+            client.get("/app/inbox/counts"),
+            client.post("/app/inbox/any/settle", json={"decision": "approve"}),
+        ]
+        overview = client.get("/app/overview")
+    # The app would take a 401 for an expired sign-in.
+    assert [answer.status_code for answer in answers] == [403, 403, 403]
+    assert all("operators" in answer.json()["detail"] for answer in answers)
+    assert overview.status_code == 200
+    assert "operators" in overview.json()["inbox"]["unavailable"]
+
+
+def test_cayus_own_reason_is_kept_unless_it_refuses_the_role(generated) -> None:
+    server = FastAPI()
+
+    @server.post("/api/inbox/{item_id}/settle")
+    async def settle(item_id: str):
+        if item_id == "role":
+            raise HTTPException(403, {"code": "role_forbidden", "message": "No."})
+        raise HTTPException(403, "Human-review recipient does not match authentication.")
+
+    decision = {"decision": "approve"}
+    with TestClient(_over(generated, server)) as client:
+        other = client.post("/app/inbox/other/settle", json=decision)
+        role = client.post("/app/inbox/role/settle", json=decision)
+    assert (other.status_code, role.status_code) == (403, 403)
+    assert other.json()["detail"] == "Human-review recipient does not match authentication."
+    assert "operators" in role.json()["detail"]
+
+
+def test_the_overview_keeps_its_metrics_when_cayus_inbox_fails(generated) -> None:
+    server = FastAPI()
+
+    @server.get("/api/inbox/counts")
+    async def broken():
+        raise ConnectionError("database down")
+
+    with TestClient(_over(generated, server)) as client:
+        answer = client.get("/app/overview").json()
+    assert [metric["value"] for metric in answer["metrics"]] == ["ada"]
+    assert answer["inbox"]["unavailable"] == "Cayu's inbox answered 500."

@@ -4,7 +4,6 @@
 - `GET /app/settings`: the Agent's managed settings (`settings`);
 - `GET /app/overview`: the Agent's metrics and Cayu's inbox counts (`overview`);
 - `GET /app/task-runs`: the Agent's Cayu tasks, one row per run (`task_runs`);
-- `/app/inbox`: Cayu's inbox for this Agent, read and settled as the person (`inbox`).
 
 The Agent supplies what only it knows, as arguments to `build_generated_router`: who a
 request's person is and their role, its overview metrics, the settings it reads from its
@@ -48,10 +47,9 @@ def build_generated_router(
     """The generated routes, relative to /app. ``application`` is the Agent's name in Cayu
     Cloud, for the `cayu cloud settings` commands the Settings page shows.
 
-    `/app/inbox` and the Overview's counts cover the whole application: every agent it
-    registers, its knowledge proposals and its notices, as far as Cayu lets the person see
-    them. ``inbox_page`` is where the Overview sends a person to decide what waits: the
-    app's own Inbox (for example `/inbox`), or by default the Developer dashboard's.
+    The Overview counts what the person may decide: the approvals and questions of their own
+    conversations, which `/app/resources/inbox` lists and settles. ``inbox_page`` is the app's
+    page where they decide them; without one, the counts link nowhere.
     ``read_tasks`` reads the tasks `/app/task-runs` groups: by default as the person, through
     Cayu's resource-access policy; `task_runs.operator_tasks` reads every task, for an Agent
     whose people are its operators."""
@@ -68,10 +66,9 @@ def build_generated_router(
             app,
             person=person,
             metrics=overview_metrics,
-            inbox_page=inbox_page or overview.INBOX_PAGE,
+            inbox=inbox.counter(app, inbox_page),
         )
     )
-    routes.include_router(inbox.router(person=person))
     routes.include_router(
         task_runs.router(
             app,
