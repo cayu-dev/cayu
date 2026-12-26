@@ -28,7 +28,10 @@ version than the installed Cayu.
   an optional `onSettled`, optional `drafts` (where an Inbox card keeps an answer, reason or
   edited arguments until sent), an optional `holdUnsentInput` (while protected review holds
   text it must not store, so a browser host can ask before a reload drops it), and an `inbox` section (its `api` and what the person may
-  do). `inboxApiFromCayuClient(client)` builds the `api` from client.js.
+  do). `inboxApiFromCayuClient(client)` builds the `api` from client.js. Its optional
+  `roleFilter` offers the filter by a notice's role (`client.inboxRoleFilterAvailable`), and
+  its optional `sitePage(path)` says where a path on the application's own site leads;
+  without it a notice's path is shown as text.
 
 ## Entries
 

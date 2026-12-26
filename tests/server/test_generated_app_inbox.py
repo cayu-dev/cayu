@@ -79,7 +79,9 @@ def _fill(client, app) -> None:
     _pause(client, app, "specialist-session", "approver")
 
     async def raise_notice() -> None:
-        await app.raise_notice("nightly-scan", title="The nightly scan failed", text="Disk full.")
+        await app.raise_notice(
+            "nightly-scan", title="The nightly scan failed", text="Disk full.", role="analyst"
+        )
 
     _portal(client).call(raise_notice)
 
@@ -96,6 +98,11 @@ def test_every_agents_items_proposals_and_notices_are_listed_and_counted(generat
             "Knowledge proposals": 1,
             "Notices": 1,
         }
+
+        for role, found in (("analyst", 1), ("trader", 0)):
+            of_role = client.get(f"/app/inbox?role={role}", headers=_as("signer")).json()["items"]
+            counted = client.get(f"/app/inbox/counts?role={role}", headers=_as("signer")).json()
+            assert len(of_role) == counted["total_count"] == found
 
         listed = client.get("/app/inbox?kind=notice", headers=_as("signer")).json()["items"]
         assert [item["kind"] for item in listed] == ["notice"]

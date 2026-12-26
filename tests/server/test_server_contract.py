@@ -412,6 +412,11 @@ def test_contract_endpoint_declares_versioning_sse_and_client_generation() -> No
             "read": {"enabled": True, "unavailable_reason": None},
             "mutate": {"enabled": False, "unavailable_reason": "unsupported"},
         },
+        "inbox_role_filter": {
+            "configured": True,
+            "read": {"enabled": True, "unavailable_reason": None},
+            "mutate": {"enabled": False, "unavailable_reason": "unsupported"},
+        },
         "inbox": {
             "configured": True,
             "read": {"enabled": True, "unavailable_reason": None},
@@ -722,6 +727,72 @@ def test_system_diagnostics_bounds_dynamic_artifact_registrations(tmp_path) -> N
         f"sha256:{sha256(raw_store_ids[0].encode()).hexdigest()}"
     )
     assert all(store_id not in response.text for store_id in raw_store_ids)
+
+
+# The surfaces a CLI released with server contract 95 knows. It refuses system diagnostics that
+# hold any other, even as null, so a surface added under 95 is either left out of diagnostics,
+# as SystemDiagnosticsSnapshot.project does, or comes with a new contract version. A new version
+# also stops every ejected dashboard until it is upgraded. Don't just add the name here.
+_DIAGNOSTICS_SURFACES_OF_CONTRACT_95 = frozenset(
+    {
+        "app_info",
+        "artifact_search",
+        "artifacts",
+        "browser_recordings",
+        "dashboard",
+        "deployment_kind",
+        "environment_details",
+        "eval_reported_views",
+        "eval_suite_views",
+        "evals",
+        "evaluation_promotion",
+        "inbox",
+        "inbox_queries",
+        "kept_knowledge",
+        "pricing",
+        "reviewed_knowledge",
+        "session_display_metadata",
+        "session_follow",
+        "session_followups",
+        "session_overview",
+        "session_overview_count_filters",
+        "session_overview_first_message",
+        "session_overview_queries",
+        "session_overview_series",
+        "session_trace",
+        "shared_allocations",
+        "structured_output_transcript",
+        "supervision",
+        "task_creation",
+        "task_graph_creation",
+        "task_index",
+        "task_label_filters",
+        "task_operation_ids",
+        "task_value_filters",
+        "tasks",
+        "tool_authorization_grants",
+        "tool_display",
+        "tool_inventory",
+        "tool_usage",
+        "usage",
+        "usage_cost_details",
+        "usage_series",
+        "workflow",
+    }
+)
+
+
+def test_system_diagnostics_hold_only_surfaces_released_with_the_contract() -> None:
+    client = TestClient(create_server(CayuApp(), config=ServerConfig.local_development()))
+
+    contract = client.get("/api/contract").json()["capabilities"]["surfaces"]
+    diagnostics = client.get("/api/system/diagnostics").json()["capabilities"]["surfaces"]
+
+    assert SERVER_CONTRACT_VERSION == "95"
+    assert set(diagnostics) - _DIAGNOSTICS_SURFACES_OF_CONTRACT_95 == set()
+    # The server contract still says what diagnostics leave out.
+    assert contract.pop("inbox_role_filter")["read"]["enabled"] is True
+    assert diagnostics == contract
 
 
 def test_system_diagnostics_omits_oversized_optional_provenance() -> None:

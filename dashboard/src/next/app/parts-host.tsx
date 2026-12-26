@@ -8,6 +8,7 @@ import { useQueryClient } from "@tanstack/react-query"
 import { type ReactNode, useMemo } from "react"
 import { useViewer } from "@/components/dashboard/viewer"
 import { fetchPendingKnowledgeEntry } from "@/lib/api"
+import { applicationPage } from "@/lib/application-page"
 import { dashboardConfig } from "@/lib/config"
 import { dashboardReviewApi } from "@/lib/human-review"
 import { fetchSessionRecovery } from "@/lib/session-recovery"
@@ -56,6 +57,7 @@ export function DashboardPartsHost({ children }: { children: ReactNode }) {
   const viewer = useViewer()
   const queryClient = useQueryClient()
   const { api, now, prototype, inboxEnabled, decisionsEnabled, knowledgeReviewEnabled } = services
+  const { inboxRoleFilterEnabled } = services
   const fullAccess = viewer?.full_access === true
   const host = useMemo<PartsHost>(() => {
     const inboxApi: InboxApi = {
@@ -65,6 +67,8 @@ export function DashboardPartsHost({ children }: { children: ReactNode }) {
       item: (id, signal) => api.inboxItem(id, signal),
       sessionTitles: (ids, signal) => api.overviews(ids, signal),
     }
+    const sitePage = (path: string) =>
+      applicationPage(path, dashboardConfig.apiBaseUrl, window.location.origin)
     return {
       now,
       Link: DashboardLink,
@@ -85,6 +89,8 @@ export function DashboardPartsHost({ children }: { children: ReactNode }) {
             decide: true,
             reviewKnowledge: true,
             fullAccess: true,
+            roleFilter: true,
+            sitePage,
             ProtectedReview: DashboardProtectedReview,
           }
         : {
@@ -97,6 +103,8 @@ export function DashboardPartsHost({ children }: { children: ReactNode }) {
             decide: decisionsEnabled === true,
             reviewKnowledge: knowledgeReviewEnabled === true,
             fullAccess,
+            roleFilter: inboxRoleFilterEnabled === true,
+            sitePage,
             ProtectedReview: DashboardProtectedReview,
           },
     }
@@ -105,6 +113,7 @@ export function DashboardPartsHost({ children }: { children: ReactNode }) {
     now,
     prototype,
     inboxEnabled,
+    inboxRoleFilterEnabled,
     decisionsEnabled,
     knowledgeReviewEnabled,
     fullAccess,

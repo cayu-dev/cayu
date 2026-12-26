@@ -32,6 +32,8 @@ type Services = {
   taskMutationsEnabled?: boolean
   executionEnabled?: boolean
   inboxEnabled?: boolean
+  /** `role` on the inbox and its counts; older servers ignore it. */
+  inboxRoleFilterEnabled?: boolean
   decisionsEnabled?: boolean
   knowledgeReviewEnabled?: boolean
 }

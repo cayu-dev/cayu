@@ -197,6 +197,8 @@ class ControlPlaneCapabilitySnapshot:
                     mutation_supported=False,
                 ),
                 inbox_queries=_optional_surface(True, mutation_supported=False),
+                # `role` on the inbox and its counts; a server without it ignores it.
+                inbox_role_filter=_optional_surface(True, mutation_supported=False),
                 inbox=_optional_surface(
                     True,
                     mutation_supported=True,

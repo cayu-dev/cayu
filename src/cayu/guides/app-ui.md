@@ -42,7 +42,8 @@ what waits in the sessions of every agent it registers (an approval a specialist
 for, too), its knowledge proposals and its notices. Cayu answers them as the signed-in
 person, so an inbox access rule hides the same items as on `/api/inbox`, and a person it
 limits gets no counts. To list one agent's items, pass `agent_name` to `/app/inbox`; that
-leaves out knowledge proposals and notices, which belong to no agent.
+leaves out knowledge proposals and notices, which belong to no agent. Pass `role` for the notices
+the application raised for that role.
 
 Every app has the generated Overview and Settings, and its navigation links to
 Cayu's Inbox (`/cayu/inbox`), where approvals and questions are decided, and to the
@@ -257,7 +258,8 @@ It provides:
   that doesn't advertise `task_value_filters`, which would ignore them.
 - `watchInbox({ onChange, onError, onStop, intervalMs, signal })`,
   `listInbox`, `getInboxItem` and `settleInboxItem` read and settle the agent's
-  inbox; see [Show the agent's inbox](#show-the-agents-inbox).
+  inbox; see [Show the agent's inbox](#show-the-agents-inbox). A `role` filter throws
+  `unavailable` on a server that doesn't advertise `inbox_role_filter`, which would ignore it.
 - `getAppInfo()` reads `GET /api/app`: the Agent's name, the person's access, and
   whether deciding needs protected human review (`human_review_required`) with which
   `human_review_purpose`.
@@ -583,7 +585,10 @@ and shows images as their description, and it needs no host.
 work on their own. `useInbox(query)` reads one page through the host's client
 and refreshes it while it shows, backing off while nothing changes. Set
 `decide`, `reviewKnowledge` and `fullAccess` from what the signed-in person may
-do. A card settles through the same inbox routes, so the decision is recorded
+do. Set `roleFilter` to the client's `inboxRoleFilterAvailable` to offer the filter by a
+notice's role, and `sitePage: (path) => path` when the page is on the application's own
+site, so a notice's path is a link; without it the card shows the path as text.
+A card settles through the same inbox routes, so the decision is recorded
 with the person, and the item shows as settled everywhere. `cayu check` warns
 when `web/package-lock.json` resolves the package to another version than the
 installed Cayu. See

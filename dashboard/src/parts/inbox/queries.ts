@@ -6,9 +6,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useUnchangedBackoff } from "../backoff"
-import { type InboxCountsQuery, useInboxHost } from "../host"
+import { type InboxCountsQuery, type InboxHost, useInboxHost } from "../host"
 import type { InboxQuery } from "../types"
 import { inboxKeys } from "./keys"
+
+/** Refuses a `role` the server would ignore: it would answer with everything that waits. */
+export function requireRoleFilter(host: Pick<InboxHost, "roleFilter">, role?: string): void {
+  if (role && !host.roleFilter) throw new Error("This server can't filter the Inbox by role.")
+}
 
 /**
  * One page of the Inbox. `poll` refreshes the newest page while it shows: every
@@ -16,7 +21,8 @@ import { inboxKeys } from "./keys"
  * same, and on each change `api.watch` reports when the host passes it.
  */
 export function useInbox(query: InboxQuery = {}, poll = true) {
-  const { api, pollMs = 10_000 } = useInboxHost().inbox
+  const host = useInboxHost().inbox
+  const { api, pollMs = 10_000 } = host
   const client = useQueryClient()
   const backoff = useUnchangedBackoff(pollMs)
   const key = useMemo(
@@ -26,9 +32,10 @@ export function useInbox(query: InboxQuery = {}, poll = true) {
         agent_name: query.agent_name,
         q: query.q,
         kind: query.kind,
+        role: query.role,
         limit: query.limit,
       }),
-    [query.session_id, query.agent_name, query.q, query.kind, query.limit],
+    [query.session_id, query.agent_name, query.q, query.kind, query.role, query.limit],
   )
   const identity = JSON.stringify(key)
   const [position, setPosition] = useState({
@@ -41,7 +48,10 @@ export function useInbox(query: InboxQuery = {}, poll = true) {
     position.identity === identity ? position : { identity, cursor: null, visited: [], number: 1 }
   const result = useQuery({
     queryKey: [...key, current.cursor],
-    queryFn: ({ signal }) => api.list({ limit: 50, ...query, cursor: current.cursor }, signal),
+    queryFn: async ({ signal }) => {
+      requireRoleFilter(host, query.role)
+      return api.list({ limit: 50, ...query, cursor: current.cursor }, signal)
+    },
     retry: false,
     refetchInterval: (query) => (poll && current.cursor === null ? backoff(query) : false),
     refetchOnWindowFocus: false,
@@ -62,15 +72,16 @@ export function useInbox(query: InboxQuery = {}, poll = true) {
         number: current.number + 1,
       })
   }
-  const watching = poll && current.cursor === null && !!api.watch
-  const { session_id, agent_name, q, kind } = query
+  const watching =
+    poll && current.cursor === null && !!api.watch && (!query.role || !!host.roleFilter)
+  const { session_id, agent_name, q, kind, role } = query
   useEffect(() => {
     if (!watching || !api.watch) return
     return api.watch(
-      { session_id, agent_name, q, kind },
+      { session_id, agent_name, q, kind, role },
       () => void client.invalidateQueries({ queryKey: inboxKeys.all }),
     )
-  }, [watching, api, client, session_id, agent_name, q, kind])
+  }, [watching, api, client, session_id, agent_name, q, kind, role])
   const restarted = useRef<string | null>(null)
   useEffect(() => {
     if (
@@ -107,11 +118,15 @@ export const INBOX_COUNTS_POLL_MS = 60_000
 
 /** Exact counts are separate from list pagination and may deliberately be unavailable. */
 export function useInboxCounts(query: InboxCountsQuery = {}) {
-  const { api, enabled } = useInboxHost().inbox
+  const host = useInboxHost().inbox
+  const { api, enabled } = host
   return useQuery({
     enabled,
     queryKey: inboxKeys.counts(query),
-    queryFn: ({ signal }) => api.counts(query, signal),
+    queryFn: async ({ signal }) => {
+      requireRoleFilter(host, query.role)
+      return api.counts(query, signal)
+    },
     // The badge: once a minute (a 304 when the server sends an ETag), and on focus.
     refetchInterval: INBOX_COUNTS_POLL_MS,
     refetchOnWindowFocus: true,

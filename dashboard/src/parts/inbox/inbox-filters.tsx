@@ -4,7 +4,7 @@
  */
 
 import { cn } from "@kit/lib"
-import type { InboxSearch } from "../host"
+import { type InboxSearch, useInboxHost } from "../host"
 import { selectClassName } from "../styles"
 import type { InboxItem } from "../types"
 import { useInboxCounts } from "./queries"
@@ -28,16 +28,19 @@ export function InboxFilters({
   search: InboxSearch
   /** Show other filters; the host navigates, or keeps them in state. */
   onSearch: (next: InboxSearch) => void
-  /** The session, specialist and page-size filters. An app for one Agent can leave them out. */
+  /** The session, specialist, role and page-size filters. An app for one Agent can leave them out. */
   advancedFilters?: boolean
   /** The page size the advanced filters offer; without `onPageSize` there's no choice. */
   pageSize?: number
   onPageSize?: (size: number) => void
 }) {
+  // One already in the URL stays shown, so the person can clear it.
+  const byRole = useInboxHost().inbox.roleFilter === true || !!search.role
   const all = useInboxCounts({
     q: search.q,
     session_id: search.session_id,
     agent_name: search.agent_name,
+    role: search.role,
   })
   const countFor = (kind: InboxItem["kind"] | undefined) =>
     all.data?.complete === true ? (kind ? all.data.counts?.[kind] : all.data.total_count) : null
@@ -55,7 +58,11 @@ export function InboxFilters({
             ...search,
             q: text("q"),
             ...(advancedFilters
-              ? { session_id: text("session_id"), agent_name: text("agent_name") }
+              ? {
+                  session_id: text("session_id"),
+                  agent_name: text("agent_name"),
+                  role: text("role"),
+                }
               : {}),
           })
         }}
@@ -71,7 +78,10 @@ export function InboxFilters({
           Filter
         </button>
         {advancedFilters && (
-          <details className="w-full text-sm" open={!!search.session_id || !!search.agent_name}>
+          <details
+            className="w-full text-sm"
+            open={!!search.session_id || !!search.agent_name || !!search.role}
+          >
             <summary className="cursor-pointer text-muted-foreground">Advanced filters</summary>
             <div className="mt-3 flex flex-wrap items-end gap-3">
               <label className="text-xs">
@@ -90,6 +100,16 @@ export function InboxFilters({
                   className={cn("ml-2", selectClassName)}
                 />
               </label>
+              {byRole && (
+                <label className="text-xs">
+                  Notices for role
+                  <input
+                    name="role"
+                    defaultValue={search.role}
+                    className={cn("ml-2", selectClassName)}
+                  />
+                </label>
+              )}
               {onPageSize && (
                 <label className="mt-3 block text-xs">
                   Inbox page size

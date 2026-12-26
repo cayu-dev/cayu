@@ -275,13 +275,16 @@ class InboxClient(Protocol):
         kind: str | None,
         session_id: str | None,
         agent_name: str | None,
+        role: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> InboxListing:
         """Every item, oldest first; with ``limit`` one page, from ``cursor``."""
         ...
 
-    async def counts(self, *, session_id: str | None, agent_name: str | None) -> InboxCounts:
+    async def counts(
+        self, *, session_id: str | None, agent_name: str | None, role: str | None = None
+    ) -> InboxCounts:
         """How many items of each kind wait, without listing them."""
         ...
 
@@ -510,10 +513,11 @@ class LocalInbox:
         kind: str | None,
         session_id: str | None,
         agent_name: str | None,
+        role: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> InboxListing:
-        filters = _filters(kind, session_id, agent_name)
+        filters = _filters(kind, session_id, agent_name, role)
         items: list[dict[str, Any]] = []
         notes: list[str] = []
         while True:
@@ -537,9 +541,11 @@ class LocalInbox:
                 items.sort(key=_oldest_first)
                 return InboxListing(items[:MAX_LISTED_ITEMS], complete=not notes, notes=notes)
 
-    async def counts(self, *, session_id: str | None, agent_name: str | None) -> InboxCounts:
+    async def counts(
+        self, *, session_id: str | None, agent_name: str | None, role: str | None = None
+    ) -> InboxCounts:
         answer = await self._json(
-            "GET", "/inbox/counts", params=_filters(None, session_id, agent_name)
+            "GET", "/inbox/counts", params=_filters(None, session_id, agent_name, role)
         )
         return InboxCounts.read(answer)
 
@@ -789,6 +795,7 @@ class CloudInbox:
         kind: str | None,
         session_id: str | None,
         agent_name: str | None,
+        role: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
     ) -> InboxListing:
@@ -805,7 +812,7 @@ class CloudInbox:
         (``agents[].earlier_release_items``), so each is read by its id.
         """
 
-        query = _filters(kind, session_id, agent_name)
+        query = _filters(kind, session_id, agent_name, role)
         rows: list[Any] = []
         agents: list[dict[str, Any]] = []
         complete = True
@@ -847,6 +854,7 @@ class CloudInbox:
                 (kind is None or row.get("kind") == kind)
                 and (session_id is None or row.get("session_id") == session_id)
                 and (agent_name is None or row.get("agent_name") == agent_name)
+                and (role is None or notice_detail(row, "role") == role)
             )
 
         items = [row for row in rows if wanted(row)]
@@ -886,7 +894,12 @@ class CloudInbox:
             items, complete=complete and not unread, notes=notes, next_cursor=cursor
         )
 
-    async def counts(self, *, session_id: str | None, agent_name: str | None) -> InboxCounts:
+    async def counts(
+        self, *, session_id: str | None, agent_name: str | None, role: str | None = None
+    ) -> InboxCounts:
+        if role is not None:
+            # Nothing in Cloud's answer says whether it counted that role only.
+            return InboxCounts(None, "not_served")
         try:
             answer = await asyncio.to_thread(
                 self._request,
@@ -1198,12 +1211,38 @@ def _review_unsupported() -> InboxClientError:
     )
 
 
-def _filters(kind: str | None, session_id: str | None, agent_name: str | None) -> dict[str, str]:
+def notice_detail(item: Mapping[str, Any], name: str) -> Any:
+    """A notice's ``role``, ``fields`` and so on; ``None`` for an item that isn't a notice.
+
+    A Cayu Cloud that doesn't pass them on leaves the name out. That is refused, so a notice
+    is never shown as having none.
+    """
+
+    if item.get("kind") != "notice":
+        return None
+    notice = item.get("notice")
+    if not isinstance(notice, dict) or name not in notice:
+        raise InboxClientError(
+            "notice_details_unsupported",
+            "This Cayu Cloud doesn't pass on whom a notice is for or its fields yet, so its "
+            "notices can't be listed by them. List them without --role and --sort.",
+        )
+    return notice[name]
+
+
+def _filters(
+    kind: str | None, session_id: str | None, agent_name: str | None, role: str | None = None
+) -> dict[str, str]:
     """The listing filters sent upstream, those given."""
 
     return {
         name: value
-        for name, value in (("kind", kind), ("session_id", session_id), ("agent_name", agent_name))
+        for name, value in (
+            ("kind", kind),
+            ("session_id", session_id),
+            ("agent_name", agent_name),
+            ("role", role),
+        )
         if value is not None
     }
 

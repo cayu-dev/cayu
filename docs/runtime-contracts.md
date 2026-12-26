@@ -2088,7 +2088,7 @@ deployed application, workflow targets included, stay out of the receiver.
 
 | Call | Request | Response |
 | --- | --- | --- |
-| `GET state` | | `{"scan_cursor": str or null, "reconcile_interval_seconds": number, "notices"?: bool, "notice_pages"?: bool, "knowledge"?: bool, "knowledge_sequence"?: int or null, "knowledge_version"?: str or null, "knowledge_newest"?: int or null}` |
+| `GET state` | | `{"scan_cursor": str or null, "reconcile_interval_seconds": number, "notices"?: bool, "notice_pages"?: bool, "notice_details"?: bool, "knowledge"?: bool, "knowledge_sequence"?: int or null, "knowledge_version"?: str or null, "knowledge_newest"?: int or null}` |
 | `POST observations` | `{"observations": [observation, ...], "session_scope"?: {"session_id", "complete"}, "scan"?: {"cursor", "complete"}}`, at most 200 observations | `{"verify": [reference, ...]}`; other fields are the receiver's |
 | `GET references?after=&session_id=&limit=` | | `{"items": [reference, ...], "next_after": str or null}`, open requests ordered by `attention_id` |
 | `POST notices` | `{"notices": [notice, ...], "complete": bool}`, plus `"after": str or null` for a receiver that takes pages; at most 200 notices; sent only when `GET state` returned `"notices": true` | any JSON object |
@@ -2117,6 +2117,16 @@ the open notices ordered by key, up to the same 200 per call as `POST observatio
   that the call doesn't list. Otherwise `complete` is false, the receiver closes nothing,
   and the pass reports the issue `notices_unpaged`: the notices after the first 200 aren't
   handed over until the receiver takes pages.
+
+A receiver whose `GET state` also returns `"notice_details": true` gets four more keys on
+each notice, always all four: `"role"`, `"agent"` and `"link"` (str or null) and `"fields"`,
+a list of `{"name", "type", "value", "currency"}`. `type` is `text`, `number`, `amount` or
+`date`, `value` is a string holding the exact value, and `currency` is null except for an
+`amount`. Any other receiver gets the notice without them. A path in `link` is on the
+application's own site, never the receiver's. Every `link` is an `https://` address or starts
+with one `/`, so a leading `/` tells the two apart: a receiver that doesn't know the
+application's address shows a path as text. Check a link again before showing it, and
+show where it leads. Configured secrets are redacted; a link that holds one is null.
 
 Notices carry no title or text; the receiver reads them from the
 inbox. Raising, resolving or acknowledging a notice wakes the repair loop.

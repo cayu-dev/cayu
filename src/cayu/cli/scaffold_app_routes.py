@@ -1025,6 +1025,7 @@ client of the Agent's own API that lists or decides what waits for a person.
   `GET /api/inbox/counts` answer: what waits in the sessions of every agent the application
   registers, its knowledge proposals and its notices. `agent_name` narrows them to one
   agent's sessions, which leaves out proposals and notices: they belong to no agent.
+  `role` narrows them to the notices the application raised for that role.
 - `POST /app/inbox/{item_id}/settle` settles an item through Cayu's
   `POST /api/inbox/{item_id}/settle`; one Cayu doesn't show the person looks missing.
 
@@ -1070,6 +1071,7 @@ def router(*, person: PersonDependency) -> APIRouter:
         q: str | None = None,
         session_id: str | None = None,
         agent_name: str | None = None,
+        role: str | None = None,
     ) -> JSONResponse:
         query = {
             "limit": limit,
@@ -1078,6 +1080,7 @@ def router(*, person: PersonDependency) -> APIRouter:
             "q": q,
             "session_id": session_id,
             "agent_name": agent_name,
+            "role": role,
         }
         return await _forward(request, "GET", "/inbox", params=_given(query))
 
@@ -1087,8 +1090,14 @@ def router(*, person: PersonDependency) -> APIRouter:
         q: str | None = None,
         session_id: str | None = None,
         agent_name: str | None = None,
+        role: str | None = None,
     ) -> JSONResponse:
-        query = {"q": q, "session_id": session_id, "agent_name": agent_name}
+        query = {
+            "q": q,
+            "session_id": session_id,
+            "agent_name": agent_name,
+            "role": role,
+        }
         return await _forward(request, "GET", "/inbox/counts", params=_given(query))
 
     @routes.post("/inbox/{item_id}/settle")

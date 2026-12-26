@@ -50,6 +50,7 @@ function makeContract({
   follow = sessionFollowContract(),
   usage = true,
   inbox = true,
+  inboxRoleFilter = inbox,
   tasks = true,
   taskValueFilters = tasks,
   contractVersion = CONTRACT_VERSION,
@@ -62,6 +63,7 @@ function makeContract({
       : { configured: false, read: { enabled: false, unavailable_reason: "not_configured" } },
   }
   if (inbox) surfaces.inbox = enabled()
+  if (inboxRoleFilter) surfaces.inbox_role_filter = enabled()
   if (tasks) surfaces.tasks = enabled()
   if (taskValueFilters) surfaces.task_value_filters = enabled()
   if (stream) {
@@ -1149,6 +1151,25 @@ test("the inbox methods refuse a server that has no inbox without a request", as
     (error) => error.kind === "unavailable",
   )
   assert.equal(server.requests.length, 1)
+})
+
+test("a role is refused by a server that would ignore it, and sent to one that filters", async () => {
+  const older = new FakeServer(makeContract({ inboxRoleFilter: false }))
+  const before = await connect({ apiBaseUrl: API, fetch: older.fetch })
+  const refused = (error) => error.kind === "unavailable" && /by role/.test(error.message)
+  assert.equal(before.inboxRoleFilterAvailable, false)
+  await assert.rejects(before.listInbox({ role: "analyst" }), refused)
+  await assert.rejects(before.getInboxCounts({ role: "analyst" }), refused)
+  assert.throws(() => before.watchInbox({ role: "analyst" }), refused)
+  assert.equal(older.requests.length, 1)
+  await before.listInbox({ kind: "notice" })
+  assert.equal(older.requests.length, 2)
+
+  const server = new FakeServer()
+  const client = await connect({ apiBaseUrl: API, fetch: server.fetch })
+  assert.equal(client.inboxRoleFilterAvailable, true)
+  await client.listInbox({ role: "analyst" })
+  assert.equal(server.requestsTo("/inbox")[0].query.get("role"), "analyst")
 })
 
 test("watchInbox reads every page, backs off while unchanged and never stops as idle", async () => {

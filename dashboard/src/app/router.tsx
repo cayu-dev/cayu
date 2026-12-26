@@ -301,11 +301,19 @@ export function createDashboardRouter(history?: RouterHistory) {
     path: "/inbox",
     validateSearch: (
       search: Record<string, unknown>,
-    ): { kind?: string; q?: string; session_id?: string; agent_name?: string } => ({
+    ): {
+      kind?: string
+      q?: string
+      session_id?: string
+      agent_name?: string
+      role?: string
+    } => ({
       kind: typeof search.kind === "string" ? search.kind : undefined,
       q: typeof search.q === "string" ? search.q : undefined,
       session_id: typeof search.session_id === "string" ? search.session_id : undefined,
       agent_name: typeof search.agent_name === "string" ? search.agent_name : undefined,
+      // The URL's `role=123` is read as a number; dropping it would list everything.
+      role: search.role === undefined ? undefined : String(search.role),
     }),
     component: () => (
       <CapabilityRoute requirement={{ kind: "surface", surface: "inbox_queries" }} title="Inbox">

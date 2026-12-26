@@ -130,7 +130,13 @@ class InboxAccessGate:
         return InboxItemScope(
             kind="notice",
             notice=InboxNotice(
-                key=notice.key, occurrence=notice.occurrence, severity=notice.severity
+                key=notice.key,
+                occurrence=notice.occurrence,
+                severity=notice.severity,
+                role=notice.role,
+                agent=notice.agent,
+                link=notice.link,
+                fields=list(notice.fields),
             ),
         )
 

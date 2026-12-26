@@ -41,7 +41,7 @@ from cayu.execution_profiles import (
     EXECUTION_PROFILE_ADOPTION_ID_MAX_CHARS,
     EXECUTION_PROFILE_ADOPTION_TEXT_MAX_CHARS,
 )
-from cayu.notices import NoticeSeverity
+from cayu.notices import NoticeField, NoticeSeverity
 from cayu.server.auth import AuthContext
 
 InboxItemKind = Literal["approval", "question", "recovery", "knowledge", "notice"]
@@ -157,6 +157,21 @@ class InboxNotice(_InboxModel):
     key: str
     occurrence: int = Field(ge=1)
     severity: NoticeSeverity
+    role: str | None = Field(
+        default=None,
+        description="Who the application raised it for. An address: it hides the item from no one.",
+    )
+    agent: str | None = Field(default=None, description="The Agent it is about.")
+    link: str | None = Field(
+        default=None,
+        description=(
+            "The application's own page for it: an https address, or a path on the site the "
+            "application serves. Show where it leads."
+        ),
+    )
+    fields: list[NoticeField] = Field(
+        default_factory=list, description="Its named values, in the application's order."
+    )
 
 
 class InboxTaintSource(_InboxModel):

@@ -244,7 +244,8 @@ Pass `HumanAttentionReceiver(url=..., token=...)` to name a receiver in code.
   child inherits its nearest ancestor's. Delegated parents are never handed off.
 - When the receiver takes them, open notices and pending knowledge proposals are handed
   over too, by their ids and times only: on each repair pass, when a session's run ends,
-  and when an until-idle worker returns. Knowledge is listed only when it changed. In a
+  and when an until-idle worker returns. A receiver that also takes notice details gets each
+  notice's role, agent, link and fields, redacted. Knowledge is listed only when it changed. In a
   process of your own that stops without either, call `await handoff.hand_off_changes()`.
 - A receiver that can reach the Agent's protected server can also confirm settlement
   itself with `GET /api/human-attention/{attention_id}` and a reference it was handed
@@ -366,7 +367,8 @@ A notice can also say who it is for and what it is about: `role=`, `agent=`, a `
 your own page (`https://...`, or a path such as `/claims/1042`), and `fields=`, a few exact
 values (`str`, `int`, `Decimal`, `date`, or `NoticeAmount(amount, currency)`; never a
 `float`). `await app.notice_store.list_notices(role="analyst", limit=50)` reads one role's
-notices, and `sort_notices(notices, "due")` (from `cayu.notices`, like `NoticeAmount`) orders them
+notices (`cayu inbox list --role analyst --sort due` from a terminal, `role=analyst` over
+HTTP), and `sort_notices(notices, "due")` (from `cayu.notices`, like `NoticeAmount`) orders them
 by a field. A role is an address, not an access rule: it hides the notice from nobody. Each
 raise replaces all four. Update every worker before you use them, because one on an earlier
 release leaves the earlier values when it raises the notice again.

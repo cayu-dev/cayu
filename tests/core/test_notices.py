@@ -323,3 +323,32 @@ async def test_a_receiver_that_does_not_page_gets_one_honest_call(count: int) ->
         assert ("notices_unpaged" in reports[-1]["issues"]) is not everything
     finally:
         await app.aclose()
+
+
+async def test_only_a_receiver_that_takes_details_is_sent_them() -> None:
+    posted: list[dict] = []
+    state: dict = {"notices": True, "notice_pages": True}
+    handoff = HumanAttentionHandoff(_receiver(posted, [], state))
+    app = CayuApp(
+        enable_logging=False, notice_store=InMemoryNoticeStore(), human_attention_handoff=handoff
+    )
+    try:
+        await app.raise_notice(
+            "claim", "Ready", role="analyst", agent="claims", link="/claims/1", fields={"days": 3}
+        )
+        await handoff.reconcile_once()
+        # One that refuses names it doesn't know still gets every notice.
+        known = {"item_id", "key", "occurrence", "raised_at", "severity"}
+        assert set(posted[-1]["notices"][0]) == known
+        state["notice_details"] = True
+        await handoff.reconcile_once()
+        [notice] = posted[-1]["notices"]
+        assert {name: notice[name] for name in set(notice) - known} == {
+            "role": "analyst",
+            "agent": "claims",
+            "link": "/claims/1",
+            "fields": [{"name": "days", "type": "number", "value": "3", "currency": None}],
+        }
+        assert "Ready" not in json.dumps(posted)
+    finally:
+        await app.aclose()

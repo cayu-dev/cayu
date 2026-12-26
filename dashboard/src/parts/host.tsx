@@ -52,9 +52,11 @@ export type InboxSearch = {
   kind?: InboxQuery["kind"]
   session_id?: string
   agent_name?: string
+  /** Only the notices raised for this role. */
+  role?: string
 }
 
-export type InboxCountsQuery = Pick<InboxQuery, "session_id" | "agent_name" | "q">
+export type InboxCountsQuery = Pick<InboxQuery, "session_id" | "agent_name" | "q" | "role">
 
 /** Cayu's inbox, as the host reaches it: the dashboard's `/api`, or an app's own routes. */
 export interface InboxApi {
@@ -125,6 +127,17 @@ export interface InboxHost {
   reviewKnowledge: boolean
   /** The viewer has full access: may approve with changed arguments, and recover in a session. */
   fullAccess: boolean
+  /**
+   * The server filters the inbox by a notice's role (`inbox_role_filter`; client.js's
+   * `inboxRoleFilterAvailable`). Without it the filter isn't offered, and reading with a
+   * `role` is an error, since an older server would ignore it and list everything.
+   */
+  roleFilter?: boolean
+  /**
+   * Where a path on the application's own site leads, for a notice's link: the path itself
+   * when these parts are on that site. Null, or no `sitePage`, shows the path as text.
+   */
+  sitePage?(path: string): string | null
   /** When the deployment configures protected human review. */
   ProtectedReview?: ProtectedReview
   /**

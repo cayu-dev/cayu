@@ -25,7 +25,9 @@ receiver's state says it takes them (``"notices": true``), each repair pass also
 the open notices ordered by key: their inbox item id, key, occurrence, severity and when
 they opened. A receiver that also says it takes pages (``"notice_pages": true``) gets every
 open notice, ``MAX_OBSERVATIONS`` per call; any other gets one call with the first page,
-marked incomplete when more are open, and the pass reports ``notices_unpaged``. A notice
+marked incomplete when more are open, and the pass reports ``notices_unpaged``. A receiver
+that says it takes them (``"notice_details": true``) also gets each notice's role, agent,
+link and fields; any other gets the notices without them. A notice
 raised, resolved or acknowledged wakes the repair loop.
 
 When the application keeps knowledge and the receiver's state says it takes it
@@ -44,8 +46,10 @@ when a session's run ends and when an until-idle worker returns.
 Only identities and Runtime-owned facts leave the process: the exact attention reference,
 Runtime's fixed summary, the observed state and reason, the agent name, and an
 application-owned requester reference read from a session label. Never question text,
-choices, tool arguments or exception text. Nothing here answers, approves, retries a tool
-or resumes a session; resolution stays with Runtime's exact-action APIs.
+choices, tool arguments or exception text. A notice's role, agent, link and fields are the
+application's own words, redacted, and go only to a receiver that says it takes them.
+Nothing here answers, approves, retries a tool or resumes a session; resolution stays with
+Runtime's exact-action APIs.
 """
 
 from __future__ import annotations
@@ -80,6 +84,7 @@ if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.events import Event
     from cayu.knowledge.base import KnowledgeStore
+    from cayu.notices import Notice
 
 PROTOCOL = "cayu.human-attention-handoff/v1"
 URL_ENVIRONMENT = "CAYU_ATTENTION_HANDOFF_URL"
@@ -815,23 +820,28 @@ class HumanAttentionHandoff:
             return True
         try:
             return await self._hand_off_notices(
-                receiver, app, paged=state.get("notice_pages") is True
+                receiver,
+                app,
+                paged=state.get("notice_pages") is True,
+                detailed=state.get("notice_details") is True,
             )
         except BaseException:
             self._notices_pending = True
             raise
 
     async def _hand_off_notices(
-        self, receiver: HumanAttentionReceiver, app: CayuApp, *, paged: bool
+        self, receiver: HumanAttentionReceiver, app: CayuApp, *, paged: bool, detailed: bool
     ) -> bool:
         """Hand the receiver the open notices in key order; whether that was all of them.
 
         Paged, each call says its notices are all the open ones with a key after
         ``after`` up to its last one, or to the end when ``complete``; the last non-empty
         page carries ``complete``. Unpaged, one call holds the first page, and
-        ``complete`` is true only when that is every open notice.
+        ``complete`` is true only when that is every open notice. ``detailed`` adds each
+        one's role, agent, link and fields, which a receiver that doesn't know them refuses.
         """
 
+        from cayu._notice_details import shown_details
         from cayu.knowledge._flag_views import PERSON_CONFIRMED_REASON
         from cayu.knowledge.flags import parse_knowledge_flag_key
         from cayu.sessions._inbox_item_ids import inbox_notice_item_id
@@ -840,6 +850,12 @@ class HumanAttentionHandoff:
             # A person's confirmation mark answers nothing, even if one was left open.
             parsed = parse_knowledge_flag_key(key)
             return parsed is None or parsed[1] != PERSON_CONFIRMED_REASON
+
+        def details(notice: Notice) -> dict[str, Any]:
+            if not detailed:
+                return {}
+            shown = shown_details(notice, app.redact_json)
+            return {**shown, "fields": [field.model_dump() for field in shown["fields"]]}
 
         store = app.notice_store
         assert store is not None
@@ -862,6 +878,7 @@ class HumanAttentionHandoff:
                     "occurrence": notice.occurrence,
                     "raised_at": notice.raised_at.isoformat(),
                     "severity": notice.severity,
+                    **details(notice),
                 }
                 for notice in page
                 if handed(notice.key)

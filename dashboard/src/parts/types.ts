@@ -44,6 +44,8 @@ export type InboxQuery = {
   session_id?: string
   agent_name?: string
   kind?: InboxItem["kind"]
+  /** Only the notices raised for this role. */
+  role?: string
 }
 
 /**

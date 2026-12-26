@@ -117,6 +117,7 @@ export function filterInboxItems(items: InboxItem[], query: InboxQuery): InboxIt
       (!query.session_id || i.session_id === query.session_id) &&
       (!query.agent_name || i.agent_name === query.agent_name) &&
       (!query.kind || i.kind === query.kind) &&
+      (!query.role || i.notice?.role === query.role) &&
       (!query.q ||
         [i.title, i.detail, i.question, i.session_id, i.agent_name, i.tool_name].some((value) =>
           value?.toLocaleLowerCase().includes(query.q!.toLocaleLowerCase()),

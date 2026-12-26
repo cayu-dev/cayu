@@ -35,6 +35,7 @@ const MEMBER_READ_SURFACES = new Set([
   "dashboard",
   "inbox",
   "inbox_queries",
+  "inbox_role_filter",
   "pricing",
   "reviewed_knowledge",
   "kept_knowledge",

@@ -172,6 +172,8 @@ function IdentityGate() {
           taskMutationsEnabled: serverContract.capabilities.mutations.task_lifecycle.enabled,
           executionEnabled: serverContract.capabilities.mutations.session_execution.enabled,
           inboxEnabled: serverContract.capabilities.surfaces.inbox_queries?.read.enabled === true,
+          inboxRoleFilterEnabled:
+            serverContract.capabilities.surfaces.inbox_role_filter?.read.enabled === true,
           decisionsEnabled: serverContract.capabilities.mutations.pending_action_resolution.enabled,
           knowledgeReviewEnabled: serverContract.capabilities.mutations.knowledge_review.enabled,
         }}

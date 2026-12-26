@@ -274,6 +274,11 @@ class ControlPlaneSurfaceCapabilities(_DiagnosticsModel):
     supervision: OptionalSurfaceCapability | None = None
     inbox: OptionalSurfaceCapability | None = None
     inbox_queries: OptionalSurfaceCapability | None = None
+    # Only the server contract says it. A released CLI refuses system diagnostics that hold a
+    # surface it doesn't know, so they leave this one out.
+    inbox_role_filter: OptionalSurfaceCapability | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     tool_authorization_grants: OptionalSurfaceCapability | None = None
     tasks: OptionalSurfaceCapability
     reviewed_knowledge: OptionalSurfaceCapability

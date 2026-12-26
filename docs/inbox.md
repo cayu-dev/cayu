@@ -32,7 +32,7 @@ An item has an `id`, a `kind` (`approval`, `question`, `recovery`, `notice` or `
 | `approval` | A tool call a `ToolPolicy` sent for approval. `detail` is the policy's `reason`; `tool_name` names the tool; `approval` says what kind of action it is and why it was asked (see [What an approval is for](#what-an-approval-is-for)). | `approve`, `deny` |
 | `question` | An `ask_user` call. `question` and `options` hold what the agent asked. | `answer` |
 | `recovery` | A tool call whose outcome is unknown after an interruption. `recovery` says what recovering it takes. | `recover`, when the call can be checked or has no effect record (see [Recovering a recovery item](#recovering-a-recovery-item)); `dismiss`, when the session will never continue (see [Dismissing a recovery item](#dismissing-a-recovery-item)) |
-| `notice` | A notice the application raised (see [Notices](#notices)). `notice` names its `key`, `occurrence` and `severity` (`info`, `warning` or `error`); `title` is the notice's title and `detail` its whole text. | `acknowledge` |
+| `notice` | A notice the application raised (see [Notices](#notices)). `notice` names its `key`, `occurrence` and `severity` (`info`, `warning` or `error`), and its `role`, `agent`, `link` and `fields` (see [Who a notice is for, and what it is about](#who-a-notice-is-for-and-what-it-is-about)); `title` is the notice's title and `detail` its whole text. | `acknowledge` |
 | `knowledge` | A knowledge entry waiting for review. `knowledge` names its `entry_id`, `revision` and `kind`; `title` is the entry's title, or the start of its text when it has none, and `detail` is the start of its text (up to 500 characters). | `keep`, `drop` |
 
 When a role policy gives you read-and-decide access, recovery items stay visible
@@ -88,6 +88,18 @@ specialist identity, so session/specialist filters exclude them. Blank filters
 and unknown kinds return 422. A cursor belongs to its filters; changing them
 requires starting without a cursor. The browser client's `listInbox` and
 `watchInbox` accept these same filters.
+
+`role` lists the notices the application raised for exactly that role, and nothing else,
+since only a notice names one. It narrows what the caller may see and never widens it.
+When an [inbox access rule](#who-decides-and-who-may) limits the caller, a page of a role's
+notices reads on until it has one the caller may see or the list ends, so an empty page
+never hints at hidden ones. `GET /api/inbox/counts` takes `role` too, and then counts by
+reading the list. A server that takes it advertises the contract's `inbox_role_filter`
+surface. One that doesn't would ignore the parameter and answer with everything that waits,
+so `client.js` refuses to send it there and the dashboard doesn't offer it. System
+diagnostics leave that surface out, because an older `cayu diagnostics system` refuses
+surfaces it doesn't know. A person's
+[scoped inbox](resource-access.md) holds no notices, so with a `role` it is empty.
 
 `GET /api/inbox/counts` accepts `session_id`, `agent_name` and `q` and returns
 `counts` for all four kinds, `total_count`, `complete`, and `unavailable_reason`.
@@ -528,7 +540,11 @@ the acknowledgement replays. A notice the application resolved before anyone
 acknowledged it reads as settled with `decision: "resolve"`, and an occurrence followed
 by a newer one reads as `superseded`. The inbox lists open notices by key, after the
 session items and before knowledge proposals, and only when the listing isn't filtered
-by session or agent. `GET /api/inbox/counts` counts them under `notice`. An inbox access
+by session or agent. The dashboard and `client.js` items carry the role, agent, link and
+fields; the dashboard shows a link by its address, so its text can't claim another
+destination. A path is a link there only when the application's API is on the dashboard's own
+origin; otherwise it is shown as text, since nothing says which site it is on.
+`GET /api/inbox/counts` counts them under `notice`. An inbox access
 rule sees each one as `InboxItemScope(kind="notice", notice=...)`;
 `resource_access_rule` hides notices from every caller it limits, as it hides knowledge
 proposals. When the attention receiver takes notices, the handoff hands it the open ones
@@ -947,6 +963,9 @@ server = create_server(app, config=ServerConfig.protected(auth), inbox_access=in
 The rule sees an `InboxItemScope`: the item's `kind`, `agent_name`, `session_id`
 (public alias), `attention_id` and `origin_tenant` (the tenant its session was
 started under), or `knowledge` (`entry_id`, `revision`, `kind`) for a proposal.
+A notice's scope is `notice`, with its `key`, `severity`, `role`, `agent`, `link` and
+`fields`. A notice nobody addressed has `role=None`, so a rule that reads the role has to
+say who sees those.
 Every route describes a session item with that same complete scope, including
 its exact `attention_id` during recovery and when retrying a settled decision.
 Returning anything but `True` hides the item from that caller. The rule needs
@@ -1149,6 +1168,22 @@ also says how many items of each kind wait (`counts` in `--json`): a whole listi
 counts what it listed, and a page asks `GET /api/inbox/counts`, so `cayu inbox list
 --limit 1` answers whether anything is waiting without listing every item. When the
 inbox can't count exactly, `counts` is null and `counts_unavailable_reason` says why.
+
+`--role ROLE` lists the notices raised for that role. `--sort FIELD` orders a whole listing
+by a notice's field, with `--descending` for the largest or latest first, in the order
+`sort_notices` gives; items without the field come last. It can't go with `--limit` or
+`--cursor`, because a page is in the inbox's own order:
+
+```console
+$ cayu inbox list --role analyst --sort claimed --descending
+```
+
+When no listed item has the field, a note says that nothing was sorted. `--as` refuses both
+options, because a person's own inbox holds no notices. `show` prints a link that is a path
+as a path on the application's own site.
+
+A Cayu Cloud that doesn't pass a notice's role and fields on is refused with
+`notice_details_unsupported` when a listing that needs them has a notice in it.
 
 `show`, `approve`, `deny`, `answer`, `recover` and `dismiss` take the item's id, or `--session ID` instead:
 the session's pending actions are then read directly (as `list --session` reads them,

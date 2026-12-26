@@ -113,6 +113,19 @@ def test_as_cant_be_combined_with_a_reviewer(capsys) -> None:
     assert "--as" in _json(capsys)["error"]["message"]
 
 
+@pytest.mark.parametrize("option", [["--role", "analyst"], ["--sort", "days"]])
+def test_as_refuses_options_about_notices_before_the_project_opens(
+    monkeypatch, capsys, option
+) -> None:
+    def opened(*_args, **_kwargs):
+        raise AssertionError("The project was opened.")
+
+    monkeypatch.setattr(inbox_cli, "resolve_project", opened)
+    assert main(["inbox", "list", "--as", "alice", *option, "--json"]) == 1
+    error = _json(capsys)["error"]
+    assert error["code"] == "invalid_input" and "only approvals and questions" in error["message"]
+
+
 def test_as_follows_a_session_named_by_its_public_alias(monkeypatch, tmp_path, capsys) -> None:
     # Started before its ID's secret was configured, the session is listed by an alias.
     secret = "inbox-as-secret-canary"

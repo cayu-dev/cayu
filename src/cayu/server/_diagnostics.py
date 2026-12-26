@@ -59,6 +59,12 @@ class SystemDiagnosticsSnapshot:
             raise ValueError("Artifact store fingerprints cannot exceed the total count.")
 
         artifacts_configured = artifact_store_total_count > 0
+        capabilities = self.capabilities.project(
+            actor,
+            artifacts_configured=artifacts_configured,
+            artifact_search_supported=artifact_search_supported,
+        )
+        surfaces = capabilities.surfaces.model_copy(update={"inbox_role_filter": None})
         return SystemDiagnosticsResponse(
             observed_at=datetime.now(UTC),
             deployment=SystemDeploymentDiagnostics(
@@ -74,11 +80,7 @@ class SystemDiagnosticsSnapshot:
                 cayu=self.capabilities.cayu_version,
                 server_contract=SERVER_CONTRACT_VERSION,
             ),
-            capabilities=self.capabilities.project(
-                actor,
-                artifacts_configured=artifacts_configured,
-                artifact_search_supported=artifact_search_supported,
-            ),
+            capabilities=capabilities.model_copy(update={"surfaces": surfaces}),
             artifact_stores=ArtifactStoreDiagnostics(
                 registrations=tuple(
                     ArtifactStoreDiagnostic(

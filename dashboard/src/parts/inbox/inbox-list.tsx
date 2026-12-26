@@ -22,6 +22,7 @@ export function InboxList({ search, pageSize = 50 }: { search: InboxSearch; page
     kind: search.kind,
     session_id: search.session_id,
     agent_name: search.agent_name,
+    role: search.role,
   })
   const items = inbox.data?.items ?? []
   // Items carry their session's title; ask the host only for sessions they don't name.
@@ -44,6 +45,7 @@ export function InboxList({ search, pageSize = 50 }: { search: InboxSearch; page
     q: search.q,
     session_id: search.session_id,
     agent_name: search.agent_name,
+    role: search.role,
   })
 
   return (
@@ -54,7 +56,7 @@ export function InboxList({ search, pageSize = 50 }: { search: InboxSearch; page
         </p>
       )}
       {inbox.error && <ErrorState error={inbox.error} />}
-      {all.error && <ErrorState error={all.error} />}
+      {all.error && all.error.message !== inbox.error?.message && <ErrorState error={all.error} />}
       {all.data && all.data.complete !== true && (
         <p role="status" className="text-sm text-muted-foreground">
           Counts unavailable:{" "}

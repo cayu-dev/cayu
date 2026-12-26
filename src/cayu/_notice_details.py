@@ -271,6 +271,26 @@ def redacted_details(
     return {**given, "fields": clean}
 
 
+def shown_details(notice: Notice, redact: Callable[[Any], Any]) -> dict[str, Any]:
+    """The details as they leave the process, redacted for the secrets known now.
+
+    A link that holds one is left out, and a number or date that holds one becomes text.
+    """
+
+    def shown(field: NoticeField) -> NoticeField:
+        value = redact(field.value)
+        if value == field.value and redact(field.currency) == field.currency:
+            return field.model_copy(update={"name": redact(field.name)})
+        return NoticeField(name=redact(field.name), type="text", value=value)
+
+    return {
+        "role": redact(notice.role),
+        "agent": redact(notice.agent),
+        "link": notice.link if redact(notice.link) == notice.link else None,
+        "fields": [shown(field) for field in notice.fields],
+    }
+
+
 def sorted_by_field(
     rows: Iterable[_T],
     name: str,

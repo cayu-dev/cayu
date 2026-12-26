@@ -236,6 +236,21 @@ def test_alice_approves_her_approval_as_herself() -> None:
         assert conflict.json()["detail"]["code"] == "already_settled"
 
 
+def test_a_role_selects_notices_which_a_persons_inbox_never_holds() -> None:
+    app, _policy, _tool, _provider = _app()
+    with _client(app) as client:
+        _pause(client, app, "alice", "alice-1")
+        assert len(_items(client, "alice")) == 1
+        # Not the whole inbox, as an ignored filter would answer.
+        for narrowed in ({}, {"session_id": "alice-1"}, {"kind": "approval"}):
+            assert _items(client, "alice", role="analyst", **narrowed) == []
+        counts = client.get(
+            f"{PREFIX}/inbox/counts", headers=_as("alice"), params={"role": "analyst"}
+        ).json()
+        assert counts["complete"] is True and counts["total_count"] == 0
+        assert counts["counts"] == {"approval": 0, "question": 0}
+
+
 def test_alice_answers_her_question() -> None:
     app, _policy, _tool, _provider = _app()
     with _client(app) as client:

@@ -41,7 +41,7 @@
     },
     "integrations/http/generated/inbox.py": {
       "reference_sha256": "61da01208e2d026b32b02734de27f5888abaa606091700911e1d9bac0caec479",
-      "deviation": "Lists and settles the whole application's inbox, with agent_name as an optional filter. The docstring no longer says the route is for an Inbox imported from the Developer dashboard. Only a 401 or Cayu's role_forbidden becomes the closed-inbox 403; another 403 keeps Cayu's reason. The person dependency is declared once on the router. Formatted at ruff's default line length, so `ruff format --check` passes in a project without ruff settings."
+      "deviation": "Lists and settles the whole application's inbox, with agent_name and role as optional filters. The docstring no longer says the route is for an Inbox imported from the Developer dashboard. Only a 401 or Cayu's role_forbidden becomes the closed-inbox 403; another 403 keeps Cayu's reason. The person dependency is declared once on the router. Formatted at ruff's default line length, so `ruff format --check` passes in a project without ruff settings."
     },
     "integrations/http/generated/overview.py": {
       "reference_sha256": "05ea3c3217d4d135d3b723059b4341a8a296e9bb18bc2ad06786e72209f909b7",

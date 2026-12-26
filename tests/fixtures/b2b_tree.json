@@ -76,7 +76,7 @@
     "integrations/http/generated/settings.py": "936e89887d26054ea4858904e06d40c37126759a6ca4b1a8b8026d754afa87d6",
     "integrations/http/generated/overview.py": "4766f09cb49dd14d8faafbfe037535478b15a415355606c3b47e00735995279f",
     "integrations/http/generated/task_runs.py": "2480364f4d0687211e76360cba13d2cf808c7f9b2c8d176c1a2087ca82e8530c",
-    "integrations/http/generated/inbox.py": "51294276e1be49cd1654ed194705302e06713915f3142d41dc2b86a3d7026dd9",
+    "integrations/http/generated/inbox.py": "e6b3a7dc00fc2a8b4970358372458d1a9d4e86e78c18f567af7cb5ad43ffd7f7",
     "web/.gitignore": "790e3169bc19b046fe55ba1da6d13b976c28363c8c00462a2195fe5faf260910",
     "web/e2e/.gitignore": "a1b9b3aabbabe90958f5b13afee01981b529713cc1a54d5109e4ba88c5b0c77f",
     "web/e2e/package-lock.json": "233dccc8a37d836435573d13a2863e1e3c729cbfdf3f7208257b35c4d045cb0d",

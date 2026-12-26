@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import json
+from decimal import Decimal
+
 import pytest
 
 pytest.importorskip("fastapi")
 
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
+from tests.core.test_notices import _receiver
 from tests.server.test_server_inbox import _app, _as, _pause, _settle
 
-from cayu.notices import InMemoryNoticeStore
+from cayu.human_attention_handoff import HumanAttentionHandoff
+from cayu.notices import InMemoryNoticeStore, NoticeAmount
 from cayu.server import AuthContext, ServerConfig, create_server
 from cayu.server.inbox import InboxItemScope
+from cayu.vaults.redaction import SecretRedactor
 
 # Neutral callers; `_as(name)` sends `<name>-token`.
 _CALLERS = {"operator-a-token": "operator-a", "operator-b-token": "operator-b"}
@@ -64,7 +70,15 @@ def test_notices_are_listed_counted_and_acknowledged_once() -> None:
         assert [item["kind"] for item in items] == ["question", "notice", "notice"]
         quota, scan = items[1], items[2]
         assert scan["title"] == "Scans are failing" and scan["detail"] == "disk full"
-        assert scan["notice"] == {"key": "scan", "occurrence": 1, "severity": "warning"}
+        assert scan["notice"] == {
+            "key": "scan",
+            "occurrence": 1,
+            "severity": "warning",
+            "role": None,
+            "agent": None,
+            "link": None,
+            "fields": [],
+        }
         assert scan["decisions"] == ["acknowledge"] and scan["session_id"] is None
         assert quota["notice"]["severity"] == "info"
 
@@ -153,3 +167,147 @@ def test_a_notice_is_listed_and_read_with_its_whole_text() -> None:
         assert item["detail"] == text
         state = client.get(f"/api/inbox/{item['id']}", headers=_as("operator-a")).json()
         assert state["item"]["detail"] == text
+
+
+def test_a_role_lists_only_what_the_caller_may_see_and_reveals_nothing_else() -> None:
+    async def not_hidden(person, scope: InboxItemScope) -> bool:
+        assert scope.notice is not None and scope.notice.role == "analyst"
+        return person.subject == "operator-a" and not scope.notice.key.startswith("hidden")
+
+    app = _app(notice_store=InMemoryNoticeStore())
+    with _client(app, inbox_access=not_hidden) as client:
+        for n in range(30):
+            _call(client, app.raise_notice, f"hidden-{n:02d}", "Hidden", role="analyst")
+        _call(client, app.raise_notice, "shown", "Shown", role="analyst")
+        _call(client, app.raise_notice, "other", "Other", role="trader")
+
+        def page(person: str, **params) -> dict:
+            return client.get(
+                "/api/inbox", params={"role": "analyst", "limit": 1, **params}, headers=_as(person)
+            ).json()
+
+        # Thirty hidden notices, read one a page, leave no empty page behind.
+        first = page("operator-a")
+        assert [item["notice"]["key"] for item in first["items"]] == ["shown"]
+        assert page("operator-a", cursor=first["next_cursor"]) == {
+            "items": [],
+            "next_cursor": None,
+            "has_more": False,
+            "issues": [],
+        }
+        nobody = page("operator-b")
+        assert nobody["items"] == [] and nobody["next_cursor"] is None
+        counts = client.get(
+            "/api/inbox/counts", params={"role": "analyst"}, headers=_as("operator-a")
+        ).json()
+        assert counts["counts"] is None and counts["unavailable_reason"] == "access_limited"
+        # A cursor belongs to the role it was given for.
+        moved = client.get(
+            "/api/inbox",
+            params={"role": "trader", "cursor": first["next_cursor"]},
+            headers=_as("operator-a"),
+        )
+        assert moved.status_code == 422
+
+
+def test_a_notice_is_listed_by_role_with_its_details() -> None:
+    app = _app(notice_store=InMemoryNoticeStore())
+    with _client(app) as client:
+        _pause(client, app, "deploy-question", "asker")
+        _call(
+            client,
+            app.raise_notice,
+            "claim",
+            "Ready",
+            role="analyst",
+            agent="claims",
+            link="/claims/1",
+            fields={"claimed": NoticeAmount(Decimal("1250.10"), "USD")},
+        )
+        _call(client, app.raise_notice, "scan", "Scans are failing")
+        [item] = _items(client, "operator-a", role="analyst")
+        assert item["notice"] == {
+            "key": "claim",
+            "occurrence": 1,
+            "severity": "warning",
+            "role": "analyst",
+            "agent": "claims",
+            "link": "/claims/1",
+            "fields": [
+                {"name": "claimed", "type": "amount", "value": "1250.10", "currency": "USD"}
+            ],
+        }
+        assert _items(client, "operator-a", role="analyst", kind="approval") == []
+        assert len(_items(client, "operator-a")) == 3
+        counts = client.get(
+            "/api/inbox/counts", params={"role": "analyst"}, headers=_as("operator-a")
+        ).json()
+        assert counts["total_count"] == counts["counts"]["notice"] == 1
+        # A role notice can name is refused.
+        too_long = client.get("/api/inbox", params={"role": "x" * 700}, headers=_as("operator-a"))
+        assert too_long.status_code == 422
+
+
+def test_an_access_rule_that_reads_the_role_decides_about_a_notice_without_one() -> None:
+    seen = []
+
+    async def own_role_or_nobodys(person, scope: InboxItemScope) -> bool:
+        assert scope.notice is not None
+        seen.append((scope.notice.key, scope.notice.role))
+        role = {"operator-a": "analyst", "operator-b": "trader"}[person.subject]
+        return scope.notice.role in (None, role)
+
+    app = _app(notice_store=InMemoryNoticeStore())
+    with _client(app, inbox_access=own_role_or_nobodys) as client:
+        _call(client, app.raise_notice, "claim", "Ready", role="analyst")
+        _call(client, app.raise_notice, "scan", "Scans are failing")
+        for person, keys in (("operator-a", ["claim", "scan"]), ("operator-b", ["scan"])):
+            assert [item["notice"]["key"] for item in _items(client, person)] == keys
+        assert set(seen) == {("claim", "analyst"), ("scan", None)}
+
+
+def test_no_path_serves_a_secret_in_a_notices_details() -> None:
+    secret = "fake-test-secret-" + "0" * 12
+    posted: list[dict] = []
+    state = {"notices": True, "notice_pages": True, "notice_details": True}
+    handoff = HumanAttentionHandoff(_receiver(posted, [], state))
+    store = InMemoryNoticeStore()
+    app = _app(
+        notice_store=store,
+        secret_redactor=SecretRedactor(secret),
+        human_attention_handoff=handoff,
+    )
+    with _client(app) as client:
+        # Stored before the secret was configured, so only what is served can hide it.
+        for key, role in (("claim", f"analyst {secret}"), ("scan", "analyst")):
+            _call(
+                client,
+                store.raise_notice,
+                key,
+                f"Ready {secret}",
+                text=f"See {secret}",
+                role=role,
+                agent=f"claims {secret}",
+                link=f"/claims/{secret}",
+                fields={f"by {secret}": secret, "note": f"key {secret}"},
+            )
+        headers = _as("operator-a")
+        listed = client.get("/api/inbox", headers=headers)
+        ids = [item["id"] for item in listed.json()["items"]]
+        assert len(ids) == 2
+        assert [item["notice"]["link"] for item in listed.json()["items"]] == [None, None]
+        answers = [
+            listed.text,
+            client.get("/api/inbox", params={"role": "analyst"}, headers=headers).text,
+            client.get("/api/inbox", params={"q": "claims"}, headers=headers).text,
+            *(client.get(f"/api/inbox/{item_id}", headers=headers).text for item_id in ids),
+        ]
+        _call(client, handoff.reconcile_once)
+        assert len(posted[-1]["notices"]) == 2
+        answers.append(json.dumps(posted))
+        settled = _settle(client, ids[0], "operator-a", decision="acknowledge")
+        assert settled.status_code == 200, settled.text
+        answers += [settled.text, client.get(f"/api/inbox/{ids[0]}", headers=headers).text]
+        assert all(secret not in answer for answer in answers)
+        # Nor does a search tell that an item holds it.
+        assert client.get("/api/inbox", params={"q": secret}, headers=headers).json()["items"] == []

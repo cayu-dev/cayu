@@ -6686,6 +6686,7 @@ export type ControlPlaneSurfaceCapabilities = {
     evaluation_promotion: OptionalSurfaceCapability;
     inbox?: OptionalSurfaceCapability | null;
     inbox_queries?: OptionalSurfaceCapability | null;
+    inbox_role_filter?: OptionalSurfaceCapability | null;
     kept_knowledge?: OptionalSurfaceCapability | null;
     pricing: OptionalSurfaceCapability;
     reviewed_knowledge: OptionalSurfaceCapability;
@@ -15285,13 +15286,37 @@ export type InboxKnowledgeRevision = {
  */
 export type InboxNotice = {
     /**
+     * Agent
+     *
+     * The Agent it is about.
+     */
+    agent?: string | null;
+    /**
+     * Fields
+     *
+     * Its named values, in the application's order.
+     */
+    fields?: Array<NoticeField>;
+    /**
      * Key
      */
     key: string;
     /**
+     * Link
+     *
+     * The application's own page for it: an https address, or a path on the site the application serves. Show where it leads.
+     */
+    link?: string | null;
+    /**
      * Occurrence
      */
     occurrence: number;
+    /**
+     * Role
+     *
+     * Who the application raised it for. An address: it hides the item from no one.
+     */
+    role?: string | null;
     /**
      * Severity
      */
@@ -18511,6 +18536,31 @@ export type NamedCheckManifest = {
      * Timeout S
      */
     timeout_s: number;
+};
+
+/**
+ * NoticeField
+ *
+ * One named value of a notice. ``value`` is its exact text: a plain decimal for a
+ * ``number`` or an ``amount``, ``YYYY-MM-DD`` for a ``date``.
+ */
+export type NoticeField = {
+    /**
+     * Currency
+     */
+    currency?: string | null;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Type
+     */
+    type: 'text' | 'number' | 'amount' | 'date';
+    /**
+     * Value
+     */
+    value: string;
 };
 
 /**
@@ -32838,6 +32888,10 @@ export type ListInboxApiInboxGetData = {
          * Review Purpose
          */
         review_purpose?: string | null;
+        /**
+         * Role
+         */
+        role?: string | null;
     };
     url: '/api/inbox';
 };
@@ -32890,6 +32944,10 @@ export type InboxCountsApiInboxCountsGetData = {
          * Q
          */
         q?: string | null;
+        /**
+         * Role
+         */
+        role?: string | null;
     };
     url: '/api/inbox/counts';
 };

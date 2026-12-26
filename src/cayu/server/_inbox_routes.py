@@ -22,6 +22,7 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import count
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Header, HTTPException, Path, Query, Response
@@ -30,6 +31,7 @@ from pydantic import ValidationError
 from cayu._application_provider_registry import ProviderNotRegistered
 from cayu._command_summary import merged_command_summary, stored_command_summary
 from cayu._event_schema import private_event_linkage_value
+from cayu._notice_details import shown_details
 from cayu.approvals.actors import (
     RESOLUTION_DECISION_DIGEST_FIELD,
     ResolutionActor,
@@ -65,7 +67,7 @@ from cayu.knowledge.corrections import knowledge_correction_target, proposed_edi
 from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 from cayu.knowledge.records import KnowledgeRevisionConflict, KnowledgeStatus
 from cayu.knowledge.search import decode_knowledge_list_cursor, encode_knowledge_list_cursor
-from cayu.notices import NoticeConflict
+from cayu.notices import NOTICE_ROLE_MAX_BYTES, NoticeConflict, notice_role
 from cayu.runtime._approval_support import approval_resolution_request_digest
 from cayu.runtime._event_projection import public_event_id
 from cayu.runtime._inbox_continuation import controlled_inbox_continuation
@@ -121,6 +123,7 @@ from cayu.server.inbox import (
     InboxItemState,
     InboxItemStatus,
     InboxKnowledgeEntry,
+    InboxNotice,
     InboxPage,
     InboxProfileAdoption,
     InboxRecovery,
@@ -226,6 +229,7 @@ _ZERO_COUNTS: dict[InboxItemKind, int] = {
 }
 
 ItemIdPath = Annotated[str, Path(pattern=_ITEM_ID_PATTERN)]
+InboxRoleQuery = Annotated[str | None, Query(max_length=NOTICE_ROLE_MAX_BYTES)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -634,7 +638,12 @@ def _notice_item(notice: Notice, cayu_app: Any) -> InboxItem:
         title=cayu_app.redact_json(notice.title),
         # The whole text: a notice is one bounded record (``NOTICE_RECORD_MAX_BYTES``).
         detail=text,
-        notice=InboxAccessGate.notice_scope(notice).notice,
+        notice=InboxNotice(
+            key=notice.key,
+            occurrence=notice.occurrence,
+            severity=notice.severity,
+            **shown_details(notice, cayu_app.redact_json),
+        ),
         decisions=list(INBOX_DECISIONS["notice"]),
     )
 
@@ -708,7 +717,8 @@ def _inbox_item_matches_query(item: InboxItem, q: str | None) -> bool:
     if item.knowledge is not None:
         values.extend((item.knowledge.entry_id, item.knowledge.kind))
     if item.notice is not None:
-        values.append(item.notice.key)
+        values.extend((item.notice.key, item.notice.role, item.notice.agent))
+        values.extend(field.value for field in item.notice.fields)
     folded_query = q.casefold()
     return any(value is not None and folded_query in value.casefold() for value in values)
 
@@ -2597,8 +2607,14 @@ def inbox_operations(
         sealed: bool = False,
         filters: list[str | None] | None = None,
         q: str | None = None,
+        role: str | None = None,
     ) -> tuple[list[InboxItem], str | None]:
-        """Open notices by key, scanning bounded store pages as ``knowledge_items`` does."""
+        """Open notices by key, scanning bounded store pages as ``knowledge_items`` does.
+
+        A limited caller's page of one role's notices reads on to the next one it may see,
+        or to the end, so an empty page with a cursor never tells it that the role has
+        notices it may not see.
+        """
 
         assert notice_store is not None
         limited = inbox_gate.applies(auth_context)
@@ -2616,9 +2632,10 @@ def inbox_operations(
             )
 
         items: list[InboxItem] = []
-        for _page in range(_KNOWLEDGE_SCAN_PAGES):
-            wanted = min(_PENDING_SCAN_LIMIT, limit - len(items))
-            listed = await notice_store.list_notices(after=position, limit=wanted)
+        whole = limited and role is not None
+        for _page in count() if whole else range(_KNOWLEDGE_SCAN_PAGES):
+            wanted = _PENDING_SCAN_LIMIT if whole else min(_PENDING_SCAN_LIMIT, limit - len(items))
+            listed = await notice_store.list_notices(after=position, limit=wanted, role=role)
             for notice in listed:
                 position = notice.key
                 if await inbox_gate.permits(auth_context, inbox_gate.notice_scope(notice)):
@@ -2678,11 +2695,13 @@ def inbox_operations(
         sealed: bool,
         filters: list[str | None],
         q: str | None,
+        role: str | None,
     ) -> tuple[list[InboxItem], str | None]:
         """One page of the phases after the session items: notices, then knowledge."""
 
-        read = notice_items if phase == "notices" else knowledge_items
-        return await read(auth_context, limit, after, sealed, filters, q)
+        if phase == "notices":
+            return await notice_items(auth_context, limit, after, sealed, filters, q, role)
+        return await knowledge_items(auth_context, limit, after, sealed, filters, q)
 
     # ── Routes ───────────────────────────────────────────────────────────────
 
@@ -2728,6 +2747,15 @@ def inbox_operations(
             return item.model_copy(update={"decisions": []})
         return item
 
+    def clean_role(role: str | None) -> str | None:
+        """The role to list, as a notice may name it."""
+
+        role = _clean_optional_query_value(role, "role")
+        try:
+            return None if role is None else notice_role(role)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc), headers=_NO_STORE) from exc
+
     async def inbox_page(
         auth_context: AuthContext | None,
         limit: int,
@@ -2737,11 +2765,14 @@ def inbox_operations(
         kind: InboxItemKind | None,
         q: str | None,
         review_purpose: str | None = None,
+        role: str | None = None,
     ) -> InboxPage:
         public_session = _clean_optional_query_value(session_id, "session_id")
         agent_name = _clean_optional_query_value(agent_name, "agent_name")
         q = _clean_optional_query_value(q, "q")
-        filters = [public_session, agent_name, kind, q]
+        role = clean_role(role)
+        # A cursor of a list without a role stays the one it was.
+        filters = [public_session, agent_name, kind, q, *(() if role is None else (role,))]
         phase, after, sealed = (
             ("actions", None, False)
             if cursor is None
@@ -2749,7 +2780,10 @@ def inbox_operations(
         )
         sessionless = public_session is None and agent_name is None
         knowledge = (
-            knowledge_review_workflow is not None and kind in (None, "knowledge") and sessionless
+            knowledge_review_workflow is not None
+            and kind in (None, "knowledge")
+            and sessionless
+            and role is None
         )
         notices = notice_store is not None and kind in (None, "notice") and sessionless
         # The phases after the session items, in the order the inbox lists them.
@@ -2777,11 +2811,12 @@ def inbox_operations(
             if phase not in tails:
                 return InboxPage(items=[], next_cursor=None, has_more=False)
             items, next_cursor = await tail_items(
-                phase, auth_context, limit, after, sealed, filters, q
+                phase, auth_context, limit, after, sealed, filters, q, role
             )
             following = tails[tails.index(phase) + 1 :]
         else:
-            if kind in {"knowledge", "notice"}:
+            if kind in {"knowledge", "notice"} or role is not None:
+                # Only a notice names a role.
                 items, next_cursor = [], None
             else:
                 items, issues, next_cursor = await session_items(
@@ -2802,7 +2837,7 @@ def inbox_operations(
                 next_cursor = _encode_cursor(tail, None)
                 break
             items, next_cursor = await tail_items(
-                tail, auth_context, limit, None, False, filters, q
+                tail, auth_context, limit, None, False, filters, q, role
             )
         return InboxPage(
             items=[choices_for(item, auth_context) for item in items],
@@ -2816,19 +2851,29 @@ def inbox_operations(
         session_id: str | None = None,
         agent_name: str | None = None,
         q: str | None = None,
+        role: str | None = None,
     ) -> InboxCounts:
+        role = clean_role(role)
         session_id = _clean_optional_query_value(session_id, "session_id")
         agent_name = _clean_optional_query_value(agent_name, "agent_name")
         q = _clean_optional_query_value(q, "q")
         if inbox_gate.applies(auth_context):
             return InboxCounts.unavailable("access_limited")
-        stored = None if q is not None else await stored_counts(session_id, agent_name)
+        filtered = q is not None or role is not None
+        stored = None if filtered else await stored_counts(session_id, agent_name)
         if stored is not None:
             return stored
 
         async def read_page(cursor: str | None) -> InboxPage:
             return await inbox_page(
-                auth_context, _PENDING_SCAN_LIMIT, cursor, session_id, agent_name, None, q
+                auth_context,
+                _PENDING_SCAN_LIMIT,
+                cursor,
+                session_id,
+                agent_name,
+                None,
+                q,
+                role=role,
             )
 
         return await count_inbox(read_page)
@@ -3064,7 +3109,8 @@ def register_inbox_routes(
             "here and on every other route that lists or settles them. Follow "
             "`next_cursor` until it is null. With `review_purpose`, each approval's `review` "
             "says in one line what it is about, as the caller's own human review for that "
-            "purpose shows it."
+            "purpose shows it. `role` lists only the notices raised for that role; it narrows "
+            "what the caller may see and never widens it."
         ),
     )
     async def list_inbox(
@@ -3076,11 +3122,12 @@ def register_inbox_routes(
         kind: InboxItemKind | None = None,
         q: Annotated[str | None, Query(max_length=4096)] = None,
         review_purpose: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+        role: InboxRoleQuery = None,
         auth_context: AuthContext | None = inbox_auth_context,
     ) -> InboxPage:
         response.headers.update(_NO_STORE)
         return await operations.page(
-            auth_context, limit, cursor, session_id, agent_name, kind, q, review_purpose
+            auth_context, limit, cursor, session_id, agent_name, kind, q, review_purpose, role
         )
 
     @router.get(
@@ -3094,7 +3141,7 @@ def register_inbox_routes(
             "Count every pending inbox kind independently of list page size. "
             "Limited callers receive unavailable counts, never hidden totals. Without `q`, "
             "counts come from the stores' stored pending-action flags and pending-knowledge "
-            "count when they keep them; otherwise, and with `q`, this reads bounded source "
+            "count when they keep them; otherwise, and with `q` or `role`, this reads bounded source "
             "pages to exhaustion, and source issues yield unavailable counts. The response "
             "carries a weak ETag; send it back as If-None-Match to get 304 when nothing changed."
         ),
@@ -3104,11 +3151,12 @@ def register_inbox_routes(
         session_id: Annotated[str | None, Query(max_length=4096)] = None,
         agent_name: Annotated[str | None, Query(max_length=4096)] = None,
         q: Annotated[str | None, Query(max_length=4096)] = None,
+        role: InboxRoleQuery = None,
         if_none_match: Annotated[str | None, Header(max_length=1024)] = None,
         auth_context: AuthContext | None = inbox_auth_context,
     ) -> Response | InboxCounts:
         response.headers.update(_NO_STORE)
-        counts = await operations.counts(auth_context, session_id, agent_name, q)
+        counts = await operations.counts(auth_context, session_id, agent_name, q, role)
         return conditional_counts(counts, response, if_none_match)
 
     @router.get(

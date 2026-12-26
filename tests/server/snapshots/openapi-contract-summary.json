@@ -10958,6 +10958,16 @@
             }
           ]
         },
+        "inbox_role_filter": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/OptionalSurfaceCapability"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "kept_knowledge": {
           "anyOf": [
             {
@@ -20904,14 +20914,58 @@
       "additionalProperties": false,
       "description": "The occurrence of an application notice an item names (``cayu.notices``).",
       "properties": {
+        "agent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Agent it is about.",
+          "title": "Agent"
+        },
+        "fields": {
+          "description": "Its named values, in the application's order.",
+          "items": {
+            "$ref": "#/components/schemas/NoticeField"
+          },
+          "title": "Fields",
+          "type": "array"
+        },
         "key": {
           "title": "Key",
           "type": "string"
+        },
+        "link": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The application's own page for it: an https address, or a path on the site the application serves. Show where it leads.",
+          "title": "Link"
         },
         "occurrence": {
           "minimum": 1.0,
           "title": "Occurrence",
           "type": "integer"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Who the application raised it for. An address: it hides the item from no one.",
+          "title": "Role"
         },
         "severity": {
           "enum": [
@@ -24024,6 +24078,48 @@
         "profile_fingerprint"
       ],
       "title": "NamedCheckManifest",
+      "type": "object"
+    },
+    "NoticeField": {
+      "additionalProperties": false,
+      "description": "One named value of a notice. ``value`` is its exact text: a plain decimal for a\n``number`` or an ``amount``, ``YYYY-MM-DD`` for a ``date``.",
+      "properties": {
+        "currency": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Currency"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "text",
+            "number",
+            "amount",
+            "date"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "value": {
+          "title": "Value",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "value"
+      ],
+      "title": "NoticeField",
       "type": "object"
     },
     "OperationOutcomeCounts": {
@@ -42577,6 +42673,23 @@
           },
           {
             "in": "query",
+            "name": "role",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 615,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Role"
+            }
+          },
+          {
+            "in": "query",
             "name": "session_id",
             "required": false,
             "schema": {
@@ -42681,6 +42794,23 @@
                 }
               ],
               "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "role",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 615,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Role"
             }
           },
           {

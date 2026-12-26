@@ -31,7 +31,7 @@ import type {
 } from "../types"
 import { isProfileChangedConflict, withProfileAdoption } from "./inbox-adoption"
 import { approvalMarks } from "./inbox-approval"
-import { noticeLines } from "./inbox-notice"
+import { noticeFields, noticeLines, noticeLink } from "./inbox-notice"
 import { isKnowledgeChangedConflict, relianceNotes, withKnowledgeSeen } from "./inbox-reliance"
 import { inboxKeys, refreshAfterChange } from "./keys"
 
@@ -76,6 +76,7 @@ export function InboxCard({
   const host = useInboxHost()
   const { now, Link } = host
   const { api, decide: decisionsEnabled, reviewKnowledge, fullAccess, ProtectedReview } = host.inbox
+  const { sitePage } = host.inbox
   const available = item.kind === "knowledge" ? reviewKnowledge : decisionsEnabled
   // Without the full text, the card shows the listed summary and decides from that.
   const readsKnowledge = !!api.knowledgeEntry
@@ -310,10 +311,45 @@ export function InboxCard({
     )
   } else if (item.kind === "notice") {
     const [heading, text] = noticeLines(item)
+    const link = item.notice?.link
+    const href = noticeLink(link, sitePage)
+    // A field may be named "For" too, so each row's key says which kind it is.
+    const values = [
+      ...(item.notice?.role ? [["role", "For", item.notice.role]] : []),
+      ...(item.notice?.agent ? [["agent", "About", item.notice.agent]] : []),
+      ...noticeFields(item.notice?.fields).map(([name, value]) => [`field:${name}`, name, value]),
+    ]
     body = (
       <>
         <p className="whitespace-pre-wrap break-words font-medium">{heading}</p>
         {text && <p className="whitespace-pre-wrap break-words">{text}</p>}
+        {values.length > 0 && (
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-xs">
+            {values.map(([key, name, value]) => (
+              <Fragment key={key}>
+                <dt className="text-muted-foreground [overflow-wrap:anywhere]">{name}</dt>
+                <dd className="whitespace-pre-wrap [overflow-wrap:anywhere]">{value}</dd>
+              </Fragment>
+            ))}
+          </dl>
+        )}
+        {link && href && (
+          // Its text is its address, so it can't claim to lead somewhere else.
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-xs underline [overflow-wrap:anywhere]"
+          >
+            {link}
+          </a>
+        )}
+        {link && !href && (
+          <p className="text-xs text-muted-foreground">
+            {link.startsWith("/") && "On the application's site: "}
+            <span className="[overflow-wrap:anywhere]">{link}</span>
+          </p>
+        )}
       </>
     )
     actions = (

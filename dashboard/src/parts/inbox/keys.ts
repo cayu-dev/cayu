@@ -10,7 +10,7 @@ import type { InboxQuery } from "../types.ts"
 /** The filters a list is read with; the cursor is the last element of a page's key. */
 export type InboxListFilters = Pick<
   InboxQuery,
-  "session_id" | "agent_name" | "q" | "kind" | "limit"
+  "session_id" | "agent_name" | "q" | "kind" | "role" | "limit"
 >
 
 const all = [...partKeys.all, "inbox"] as const

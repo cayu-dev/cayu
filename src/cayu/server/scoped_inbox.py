@@ -250,6 +250,7 @@ class ScopedInboxAccess:
         *,
         agent_name: str | None = None,
         q: str | None = None,
+        role: str | None = None,
         review_purpose: str | None = None,
         tenant: str | None = None,
     ) -> InboxPage:
@@ -266,12 +267,15 @@ class ScopedInboxAccess:
 
         With ``review_purpose``, each approval's ``review`` says in one line what it is
         about, as ``review(session_id, review_purpose, tenant=tenant)`` shows this subject.
+
+        ``role`` selects notices, which stay with operators, so with it the page is empty,
+        as it is for a ``kind`` this inbox doesn't serve.
         """
 
         reviewer = review_context(self._person(tenant), review_purpose)
         if type(limit) is not int or not 1 <= limit <= _MAX_LIMIT:
             raise ValueError(f"limit must be from 1 to {_MAX_LIMIT}.")
-        if kind is not None and kind not in MEMBER_INBOX_KINDS:
+        if role is not None or (kind is not None and kind not in MEMBER_INBOX_KINDS):
             return InboxPage(items=[], next_cursor=None, has_more=False)
         if session_id is not None:
             try:
@@ -321,14 +325,18 @@ class ScopedInboxAccess:
         session_id: str | None = None,
         agent_name: str | None = None,
         q: str | None = None,
+        role: str | None = None,
     ) -> InboxCounts:
         """How many approvals and questions wait on this subject, matching ``q`` as ``list`` does.
 
         ``unavailable_reason`` is ``source_incomplete`` when a session's actions
-        couldn't be read or the scan budget ran out before the last session.
+        couldn't be read or the scan budget ran out before the last session. With
+        ``role`` every count is zero, since only notices have one.
         """
 
         counts: dict[InboxItemKind, int] = {kind: 0 for kind in MEMBER_INBOX_KINDS}
+        if role is not None:
+            return InboxCounts(counts=counts, total_count=0, complete=True)
         if session_id is not None:
             page = await self.list(
                 session_id=session_id, limit=_MAX_LIMIT, agent_name=agent_name, q=q

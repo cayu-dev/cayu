@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 from cayu._resource_access_errors import ResourceAccessDenied
 from cayu.approvals.review import HumanReviewLongFieldView, HumanReviewView
 from cayu.resource_access import ScopedCayuAccess
-from cayu.server._inbox_routes import ItemIdPath
+from cayu.server._inbox_routes import InboxRoleQuery, ItemIdPath
 from cayu.server.contracts import ApiErrorResponse
 from cayu.server.inbox import (
     InboxConflictResponse,
@@ -73,6 +73,7 @@ def register_scoped_inbox_routes(
         agent_name: Annotated[str | None, Query(max_length=4096)] = None,
         kind: InboxItemKind | None = None,
         q: Annotated[str | None, Query(max_length=4096)] = None,
+        role: InboxRoleQuery = None,
         review_purpose: Annotated[str | None, Query(min_length=1, max_length=128)] = None,
         who: tuple[str, str | None] = person_dependency,
         handle: ScopedCayuAccess = access_dependency,
@@ -87,6 +88,7 @@ def register_scoped_inbox_routes(
                     limit=limit,
                     agent_name=agent_name,
                     q=q,
+                    role=role,
                     review_purpose=review_purpose,
                     tenant=who[1],
                 )
@@ -100,10 +102,13 @@ def register_scoped_inbox_routes(
         session_id: Annotated[str | None, Query(max_length=4096)] = None,
         agent_name: Annotated[str | None, Query(max_length=4096)] = None,
         q: Annotated[str | None, Query(max_length=4096)] = None,
+        role: InboxRoleQuery = None,
         handle: ScopedCayuAccess = access_dependency,
     ) -> InboxCounts:
         response.headers.update(_NO_STORE)
-        return await _answer(handle.inbox.counts(session_id=session_id, agent_name=agent_name, q=q))
+        return await _answer(
+            handle.inbox.counts(session_id=session_id, agent_name=agent_name, q=q, role=role)
+        )
 
     @router.get(
         "/inbox/{item_id}",

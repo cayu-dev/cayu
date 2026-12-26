@@ -20,10 +20,12 @@ import sys
 import unicodedata
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from cayu._notice_details import NoticeField, notice_role, sorted_by_field
 from cayu.cli._agent_commands import organization_words
 from cayu.cli._cloud_actor import (
     actor_headers,
@@ -43,6 +45,7 @@ from cayu.cli._inbox_client import (
     LocalInbox,
     add_recovery_evidence_arguments,
     check_reason,
+    notice_detail,
     recovery_evidence,
 )
 from cayu.cli._output import add_output_options, output_destination
@@ -114,6 +117,22 @@ def add_inbox_parser(subparsers: Any) -> None:
     listing.add_argument("--kind", choices=_KINDS, help="Only items of this kind.")
     listing.add_argument("--agent", help="Only this agent's items (exact name).")
     listing.add_argument("--session", help="Only this session's items (public session id).")
+    listing.add_argument(
+        "--role",
+        help="Only the notices the application raised for this role (exact name).",
+    )
+    listing.add_argument(
+        "--sort",
+        metavar="FIELD",
+        help=(
+            "Order the notices by this field of theirs, such as an amount or a due date. "
+            "Amounts come first, by currency, then numbers, dates and texts; items without "
+            "the field come last. It needs the whole listing, so no --limit or --cursor."
+        ),
+    )
+    listing.add_argument(
+        "--descending", action="store_true", help="With --sort, the largest or latest first."
+    )
     listing.add_argument(
         "--limit",
         type=_limit(_MAX_PAGE_LIMIT),
@@ -636,6 +655,20 @@ async def _run(args: argparse.Namespace) -> int:
             raise ValueError("Name the item with ITEM_ID or its session with --session.")
         if getattr(args, "adopt_profile", False) and reason is None:
             raise ValueError("--adopt-profile needs --reason, recorded with the adoption.")
+        if args.inbox_command == "list":
+            if args.as_subject is not None and (args.role is not None or args.sort is not None):
+                raise ValueError(
+                    "--role and --sort select and order notices, and a person's own inbox (--as) "
+                    "holds only approvals and questions. List notices without --as."
+                )
+            if args.role is not None:
+                notice_role(args.role)
+            if args.sort is None and args.descending:
+                raise ValueError("--descending applies with --sort.")
+            if args.sort is not None and (args.limit is not None or args.cursor is not None):
+                raise ValueError(
+                    "--sort orders the whole listing, so it can't go with --limit or --cursor."
+                )
         if args.inbox_command == "approve":
             # Before the application is opened: a wrong combination changes nothing.
             _grant_request(args)
@@ -745,9 +778,22 @@ async def _list(args: argparse.Namespace, inbox: InboxClient) -> int:
         kind=args.kind,
         session_id=args.session,
         agent_name=args.agent,
+        role=args.role,
         limit=limit,
         cursor=args.cursor,
     )
+    if args.sort is not None:
+        listing = replace(
+            listing,
+            items=sorted_by_field(
+                listing.items, args.sort, fields=_notice_fields, descending=args.descending
+            ),
+        )
+        if listing.items and not any(
+            field.name == args.sort for item in listing.items for field in _notice_fields(item)
+        ):
+            note = f"No listed item has the field {args.sort!r}, so nothing was sorted."
+            listing = replace(listing, notes=[*listing.notes, note])
     if limit is None:
         # A whole listing counts what it listed: every kind, or the one --kind names.
         counts = (
@@ -758,7 +804,9 @@ async def _list(args: argparse.Namespace, inbox: InboxClient) -> int:
     else:
         # One page can't say how many wait; the inbox counts them without listing them.
         try:
-            counts = await inbox.counts(session_id=args.session, agent_name=args.agent)
+            counts = await inbox.counts(
+                session_id=args.session, agent_name=args.agent, role=args.role
+            )
         except InboxClientError as exc:
             counts = InboxCounts(None, exc.code)
     if args.output_format == "json":
@@ -859,6 +907,23 @@ async def _decisions(args: argparse.Namespace, inbox: InboxClient) -> int:
             file=sys.stderr,
         )
     return 0
+
+
+def _notice_fields(item: dict[str, Any]) -> list[NoticeField]:
+    return [NoticeField.model_validate(field) for field in notice_detail(item, "fields") or ()]
+
+
+def _field_texts(item: dict[str, Any]) -> list[str]:
+    """A notice's fields as ``name: value``, each on one line, so a value can't pass for
+    another field."""
+
+    return [
+        _plain(
+            f"{field['name']}: {field['value']}"
+            + (f" {field['currency']}" if field.get("currency") else "")
+        ).replace("\n", " ")
+        for field in (item.get("notice") or {}).get("fields") or ()
+    ]
 
 
 def _print_items(items: list[dict[str, Any]]) -> None:
@@ -1356,6 +1421,14 @@ def _public_review(review: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in review.items() if key != "reference"}
 
 
+def _link_text(link: str | None) -> str | None:
+    """A notice's link as printed: a bare path has no host here, so it says whose path it is."""
+
+    if link is None or not link.startswith("/"):
+        return link
+    return f"{link} (a path on the application's own site)"
+
+
 def _print_state(state: dict[str, Any]) -> None:
     item = state.get("item") if isinstance(state.get("item"), dict) else {}
     rows: list[tuple[str, object]] = [
@@ -1366,9 +1439,14 @@ def _print_state(state: dict[str, Any]) -> None:
         ("session", state.get("session_id")),
     ]
     if item:
+        notice = item.get("notice") or {}
         rows += [
             ("title", item.get("title")),
-            ("severity", (item.get("notice") or {}).get("severity")),
+            ("severity", notice.get("severity")),
+            ("for role", notice.get("role")),
+            ("about", notice.get("agent")),
+            ("link", _link_text(notice.get("link"))),
+            ("fields", "\n".join(_field_texts(item)) or None),
             ("tool", item.get("tool_name")),
             ("command", _command_summary_text(item.get("command_summary"))),
             *_approval_rows(item),
@@ -1565,6 +1643,11 @@ def _summary(item: dict[str, Any]) -> str:
         text = f"{tool}: {_about(item) or item.get('detail') or item.get('title') or ''}"
     elif kind == "question" and item.get("question"):
         text = str(item["question"])
+    elif kind == "notice":
+        role = (item.get("notice") or {}).get("role")
+        # The values go first, where a long title can't push them out of the cell.
+        about = ", ".join(([f"for {role}"] if role else []) + _field_texts(item))
+        text = f"[{about}] {item.get('title')}" if about else str(item.get("title") or "")
     else:
         text = str(item.get("title") or "")
     text = _plain(text).replace("\n", " ").replace("\t", " ").strip(" :")

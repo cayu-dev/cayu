@@ -334,9 +334,29 @@ export interface InboxItem {
   question: string | null
   options: string[]
   knowledge: { entry_id: string; revision: number; kind: string } | null
-  notice: { key: string; occurrence: number; severity: "info" | "warning" | "error" } | null
+  notice: InboxNotice | null
   /** What the item accepts; empty for recovery items, settled in the Developer dashboard. */
   decisions: InboxDecision[]
+}
+
+/** An application notice. An older server leaves out `role` and what follows it. */
+export interface InboxNotice {
+  key: string
+  occurrence: number
+  severity: "info" | "warning" | "error"
+  /** Who it is for. An address: it hides the item from no one. */
+  role?: string | null
+  /** The Agent it is about. */
+  agent?: string | null
+  /** An https address, or a path on the application's own site. Show where it leads. */
+  link?: string | null
+  /** `value` is exact text: a plain decimal, or YYYY-MM-DD for a date. */
+  fields?: {
+    name: string
+    type: "text" | "number" | "amount" | "date"
+    value: string
+    currency: string | null
+  }[]
 }
 
 export interface InboxSettlement {
@@ -472,6 +492,11 @@ export interface InboxFilters {
   session_id?: string
   agent_name?: string
   kind?: InboxItemKind
+  /**
+   * Only the notices raised for this role. A server that doesn't advertise
+   * `inbox_role_filter` would ignore it, so the inbox methods throw `unavailable` there.
+   */
+  role?: string
 }
 
 export interface InboxCounts {
@@ -566,6 +591,8 @@ export interface CayuClient {
   getSessionUsage(sessionId: string, options?: { signal?: AbortSignal }): Promise<CayuSessionUsage>
   /** Whether the server serves the agent's inbox. The inbox methods throw `unavailable` otherwise. */
   readonly inboxAvailable: boolean
+  /** Whether the inbox can be filtered by a notice's `role`. */
+  readonly inboxRoleFilterAvailable: boolean
   listInbox(
     options?: InboxFilters & {
       limit?: number

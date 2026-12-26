@@ -27,6 +27,7 @@ const SURFACE: Partial<Record<keyof ControlPlaneSurfaceCapabilities, string>> = 
   evaluation_promotion: "Turning sessions into eval cases",
   inbox: "Inbox",
   inbox_queries: "Inbox search and counts",
+  inbox_role_filter: "Inbox role filter",
   kept_knowledge: "Kept knowledge",
   pricing: "Cost estimates",
   reviewed_knowledge: "Knowledge review",
