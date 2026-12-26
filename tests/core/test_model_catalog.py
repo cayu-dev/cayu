@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from cayu import AgentSpec, CayuApp, Event, EventType, Message, RunRequest
 from cayu.budgets import (
+    BudgetLimit,
     ModelCatalog,
     ModelInfo,
     ModelPrice,
@@ -578,8 +579,59 @@ def test_gpt6_hosted_search_prices_tokens_and_search_calls(model, expected):
     assert summary.total_cost == Decimal(expected)
 
 
+@pytest.mark.parametrize(
+    ("model", "when", "expected"),
+    [
+        ("claude-fable-5-2", "2026-11-09", "0.772"),
+        ("claude-opus-5-6", "2026-12-21", "0.387"),
+        ("claude-sonnet-5-6", "2026-12-21", "0.1935"),
+    ],
+)
+def test_december_claude_prices_include_cache_reads_and_writes(model, when, expected):
+    info = default_model_catalog().resolve(provider_name="anthropic", model=model)
+    assert info is not None and info.model == model and info.tool_calling
+    assert (info.context_window, info.max_output_tokens) == (1_000_000, 128_000)
+    event = _completed(
+        model=model,
+        input_tokens=100_000,
+        cache_read_input_tokens=10_000,
+        cache_write_input_tokens=5_000,
+        output_tokens=1_000,
+    ).model_copy(update={"timestamp": datetime.fromisoformat(when).replace(tzinfo=UTC)})
+    summary = estimate_session_cost(
+        session_id="session-1", events=[event], pricing=default_price_book()
+    )
+    assert summary.priced_model_steps == 1
+    assert summary.total_cost == Decimal(expected)
+
+
+@pytest.mark.parametrize("model", ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6"])
+def test_strict_spend_cap_admits_december_claude_models(model):
+    completed = ModelStreamEvent.completed(
+        payload={"usage": {"input_tokens": 1000, "output_tokens": 100}}
+    )
+    app = CayuApp(enable_logging=False)
+    provider = ScriptedModelProvider(
+        [[completed]], billing_provider_name="anthropic", usage_dialect=UsageDialect.ANTHROPIC
+    )
+    app.register_provider(provider, default=True)
+    app.register_agent(AgentSpec(name="assistant", model=model))
+
+    async def run() -> list[Event]:
+        request = RunRequest(
+            agent_name="assistant",
+            messages=[Message.text("user", "hello")],
+            budget_limits=[BudgetLimit.usd(5)],
+        )
+        return [event async for event in app.run(request)]
+
+    events = asyncio.run(run())
+    assert EventType.MODEL_COMPLETED in {event.type for event in events}
+    assert events[-1].type == EventType.SESSION_COMPLETED
+
+
 def test_bundled_hosted_search_prices_cover_every_active_first_party_entry():
-    today = date(2026, 12, 20)
+    today = date(2026, 12, 21)
     rates: dict[str, set[Decimal | None]] = {}
     for price in default_price_book().prices:
         schedule = price.schedule_on(today)

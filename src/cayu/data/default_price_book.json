@@ -47,6 +47,46 @@
       "aliases": [],
       "cache_write_ttls": [],
       "match": "exact",
+      "match_prefixes": [],
+      "model": "claude-fable-5-2",
+      "pricing_context": null,
+      "provider_name": "anthropic",
+      "schedules": [
+        {
+          "effective_from": "2026-11-09",
+          "effective_through": null,
+          "pricing": {
+            "batch": {
+              "cache_read_input_per_million": null,
+              "input_per_million": "4",
+              "max_input_tokens": null,
+              "output_per_million": "20"
+            },
+            "cache_write_1h_per_million": "16",
+            "cache_write_5m_per_million": "10",
+            "currency": "USD",
+            "standard": [
+              {
+                "cache_read_input_per_million": "0.2",
+                "input_per_million": "8",
+                "max_input_tokens": null,
+                "output_per_million": "40"
+              }
+            ],
+            "web_search_per_thousand": "10"
+          },
+          "provenance": {
+            "as_of": "2026-12-26",
+            "source": "official",
+            "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
+          }
+        }
+      ]
+    },
+    {
+      "aliases": [],
+      "cache_write_ttls": [],
+      "match": "exact",
       "match_prefixes": [
         "claude-haiku-4-5-20"
       ],
@@ -254,6 +294,46 @@
       "aliases": [],
       "cache_write_ttls": [],
       "match": "exact",
+      "match_prefixes": [],
+      "model": "claude-opus-5-6",
+      "pricing_context": null,
+      "provider_name": "anthropic",
+      "schedules": [
+        {
+          "effective_from": "2026-12-21",
+          "effective_through": null,
+          "pricing": {
+            "batch": {
+              "cache_read_input_per_million": null,
+              "input_per_million": "2",
+              "max_input_tokens": null,
+              "output_per_million": "10"
+            },
+            "cache_write_1h_per_million": "8",
+            "cache_write_5m_per_million": "5",
+            "currency": "USD",
+            "standard": [
+              {
+                "cache_read_input_per_million": "0.2",
+                "input_per_million": "4",
+                "max_input_tokens": null,
+                "output_per_million": "20"
+              }
+            ],
+            "web_search_per_thousand": "10"
+          },
+          "provenance": {
+            "as_of": "2026-12-26",
+            "source": "official",
+            "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
+          }
+        }
+      ]
+    },
+    {
+      "aliases": [],
+      "cache_write_ttls": [],
+      "match": "exact",
       "match_prefixes": [
         "claude-sonnet-4-6-20"
       ],
@@ -373,6 +453,46 @@
         },
         {
           "effective_from": "2026-10-09",
+          "effective_through": null,
+          "pricing": {
+            "batch": {
+              "cache_read_input_per_million": null,
+              "input_per_million": "1",
+              "max_input_tokens": null,
+              "output_per_million": "5"
+            },
+            "cache_write_1h_per_million": "4",
+            "cache_write_5m_per_million": "2.5",
+            "currency": "USD",
+            "standard": [
+              {
+                "cache_read_input_per_million": "0.1",
+                "input_per_million": "2",
+                "max_input_tokens": null,
+                "output_per_million": "10"
+              }
+            ],
+            "web_search_per_thousand": "10"
+          },
+          "provenance": {
+            "as_of": "2026-12-26",
+            "source": "official",
+            "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
+          }
+        }
+      ]
+    },
+    {
+      "aliases": [],
+      "cache_write_ttls": [],
+      "match": "exact",
+      "match_prefixes": [],
+      "model": "claude-sonnet-5-6",
+      "pricing_context": null,
+      "provider_name": "anthropic",
+      "schedules": [
+        {
+          "effective_from": "2026-12-21",
           "effective_through": null,
           "pricing": {
             "batch": {
