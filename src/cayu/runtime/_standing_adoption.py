@@ -40,6 +40,7 @@ from cayu.runtime.execution_profiles import ExecutionProfilePolicy
 from cayu.sessions._completion_finalization import PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
+    execution_profile_from_session_metadata,
     session_execution_profiles,
 )
 from cayu.sessions._invocation_lifecycle import AdmitInvocationCommand, InvocationMutationResult
@@ -73,6 +74,39 @@ class _StandingEnrollment:
     source_catalogue: tuple[str, ...]
     source_ceiling: tuple[str, ...]
     source_profile: str
+    excluded: tuple[str, ...]
+
+    def validate(self, previous: _CompletedDeliveryProof) -> None:
+        creation = self.creation
+        catalogue, ceiling = set(self.source_catalogue), set(self.source_ceiling)
+        if (
+            creation.session_id != previous.session_id
+            or creation.session_instance_id != previous.session_instance_id
+            or creation.admitted_run_epoch != 1
+            or not creation.valid_epochs()
+            or not previous.valid_epochs()
+            or (
+                creation != previous
+                and (
+                    creation.interaction_id == previous.interaction_id
+                    or creation.released_run_epoch >= previous.admitted_run_epoch
+                )
+            )
+            or ceiling != catalogue.difference(self.excluded)
+        ):
+            raise PermissionError("Standing deployment lacks exact host enrollment.")
+
+    def eligible_additions(self, names: tuple[str, ...]) -> tuple[str, ...]:
+        known = set(self.source_catalogue).union(self.excluded)
+        return tuple(name for name in names if name not in known)
+
+    def target_ceiling(
+        self, catalogue: tuple[str, ...], additions: tuple[str, ...]
+    ) -> ToolCapabilityCeiling:
+        if additions != self.eligible_additions(catalogue):
+            raise PermissionError("Standing deployment cannot add unapproved tools.")
+        allowed = set(self.source_ceiling).union(additions).difference(self.excluded)
+        return ToolCapabilityCeiling(tool_names=tuple(n for n in catalogue if n in allowed))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -104,28 +138,12 @@ class _StandingDeployment(ExecutionProfilePolicy):
             or prior.agent_name != self.pin.agent_name
             or prior.creation.session_id != session.id
             or prior.creation.session_instance_id != session.instance_id
-            or prior.creation.admitted_run_epoch != 1
-            or not prior.creation.valid_epochs()
-            or not self.previous.valid_epochs()
-            or (
-                prior.creation != self.previous
-                and (
-                    prior.creation.interaction_id == self.previous.interaction_id
-                    or prior.creation.released_run_epoch >= self.previous.admitted_run_epoch
-                )
-            )
             or prior.source_profile != self.source_profile
             or prior.source_ceiling != session.tool_capability_ceiling.tool_names
-            or not set(prior.source_ceiling) <= set(prior.source_catalogue)
         ):
             raise PermissionError("Standing deployment lacks exact host enrollment.")
-        added = tuple(name for name in self.catalogue if name not in prior.source_catalogue)
-        if self.additions != added:
-            raise PermissionError("Standing deployment cannot add unapproved tools.")
-        allowed = set(prior.source_ceiling).union(added)
-        return ToolCapabilityCeiling(
-            tool_names=tuple(name for name in self.catalogue if name in allowed)
-        )
+        prior.validate(self.previous)
+        return prior.target_ceiling(self.catalogue, self.additions)
 
     @property
     def identity(self) -> str:
@@ -138,6 +156,7 @@ class _StandingDeployment(ExecutionProfilePolicy):
             "creation": asdict(self.enrollment.creation),
             "source_catalogue": list(self.enrollment.source_catalogue),
             "source_ceiling": list(self.enrollment.source_ceiling),
+            "excluded": list(self.enrollment.excluded),
             "additions": list(self.additions),
             "event": self.event_key,
             "intent": self.pin.intent_sha256,
@@ -307,11 +326,20 @@ class _StandingDeployment(ExecutionProfilePolicy):
             is not None,
         )
         active = active_invocation_execution_profile_from_checkpoint(checkpoint)
+        expected = profiles.expected
         if (
             profiles.boundary is not ExecutionProfileAdmissionBoundary.RESUME
             or active is None
-            or active.profile != profiles.expected
-            or active.profile.fingerprint != self.source_profile
+            or expected is None
+            or expected.fingerprint != self.source_profile
+            or (
+                active.profile != expected
+                and (
+                    active.profile.runtime_build_provenance != expected.runtime_build_provenance
+                    or changed_execution_profile_components(expected, active.profile)
+                    != (Component.RUNTIME,)
+                )
+            )
             or unsettled_owed_decision(checkpoint) is not None
             or any(
                 key in (checkpoint or {})
@@ -364,8 +392,13 @@ class _StandingDeployment(ExecutionProfilePolicy):
             return latest[0], latest[1]
 
         origin = self.previous.original_admission(checkpoint)
-        if origin is None or active != origin.active_profile.model_copy(
-            update={"run_epoch": session.run_epoch - 1}
+        # A compatible runtime can differ from the durable expectation. The
+        # same admission must prove both the expected source and what ran.
+        if (
+            origin is None
+            or execution_profile_from_session_metadata(origin.result_session.metadata) != expected
+            or active
+            != origin.active_profile.model_copy(update={"run_epoch": session.run_epoch - 1})
         ):
             raise PermissionError("Standing predecessor admission does not match its endpoint.")
         proof = await _probe_original_interaction_completion(

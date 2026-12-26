@@ -37,7 +37,10 @@ from cayu.runtime._execution_profile_comparison import SessionExecutionProfileUn
 from cayu.runtime._first_delivery import _first_delivery_request, _FirstDeliveryPin
 from cayu.runtime._settled_delivery import _load_authorized_no_write_snapshot, _SettledDeliveryPin
 from cayu.runtime._standing_adoption import _StandingDeployment, _StandingEnrollment
-from cayu.sessions._execution_profile_checkpoint import ActiveInvocationExecutionProfile
+from cayu.sessions._execution_profile_checkpoint import (
+    ActiveInvocationExecutionProfile,
+    execution_profile_from_session_metadata,
+)
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.records import Session
 from cayu.tasks._execution_settlement import has_task_execution_settlement_pending
@@ -238,6 +241,58 @@ async def _check_predecessor(
         raise SessionRunFenced("Standing session regressed behind its pinned predecessor.")
 
 
+def _prior_enrollment(
+    baseline: str,
+    scope: _Scope,
+    pin: _SettledDeliveryPin,
+    previous: _CompletedDeliveryProof | None,
+) -> _StandingEnrollment | None:
+    """Only an unbroken enrollment may authorize or stage another turn."""
+    prior = json.loads(baseline)
+    latest = _CompletedDeliveryProof(**prior["latest"])
+    creation = _CompletedDeliveryProof(**prior["creation"])
+    if (
+        latest != previous
+        or latest.released_run_epoch != pin.expected_run_epoch
+        or latest.session_id != pin.session_id
+        or latest.session_instance_id != pin.session_instance_id
+    ):
+        return None
+    catalogue, ceiling = prior["catalogue"], prior["ceiling"]
+    if any(
+        type(names) is not list
+        or any(type(name) is not str for name in names)
+        or len(set(names)) != len(names)
+        for names in (catalogue, ceiling)
+    ):
+        raise PermissionError("Invalid standing enrollment catalogue.")
+    if "excluded" not in prior:
+        # Only the first turn's complete catalogue can prove all exclusions
+        # without a cumulative record. Later snapshots have forgotten removals.
+        if creation != latest:
+            return None
+        excluded = sorted(set(catalogue).difference(ceiling))
+    else:
+        excluded = prior["excluded"]
+    if (
+        type(excluded) is not list
+        or any(type(name) is not str for name in excluded)
+        or excluded != sorted(set(excluded))
+    ):
+        raise PermissionError("Invalid standing tool exclusions.")
+    enrollment = _StandingEnrollment(
+        scope=scope,
+        agent_name=pin.agent_name,
+        creation=creation,
+        source_catalogue=tuple(catalogue),
+        source_ceiling=tuple(ceiling),
+        source_profile=prior["profile"],
+        excluded=tuple(excluded),
+    )
+    enrollment.validate(latest)
+    return enrollment
+
+
 @asynccontextmanager
 async def _prepare_deployment(
     app: CayuApp,
@@ -297,6 +352,7 @@ async def _prepare_deployment(
 
         grant = None
         baseline = None
+        enrollment = None
         if isinstance(pin, _FirstDeliveryPin):
             profile = (
                 await app.inspect_effective_run_configuration(
@@ -319,34 +375,25 @@ async def _prepare_deployment(
                 _key(scope, pin, instance=pin.session_instance_id)
             )
             await _check_predecessor(app, pin, current=is_current)
+            if baseline is not None:
+                enrollment = _prior_enrollment(baseline, scope, pin, previous)
+                if enrollment is not None and (
+                    enrollment.source_profile != comparison.stored_profile.fingerprint
+                    or enrollment.source_ceiling
+                    != comparison.session.tool_capability_ceiling.tool_names
+                ):
+                    raise PermissionError("Standing enrollment differs from the saved session.")
         if (
             execution_profile_with_tool_capability_ceiling(profile, names).fingerprint
             != deployment.profile_fingerprint
         ):
             raise PermissionError("Standing deployment profile differs from approval.")
         if tools_changed:
-            if not baseline or not previous or not isinstance(pin, _SettledDeliveryPin):
-                raise PermissionError("Standing deployment requires prior enrollment.")
-            prior = json.loads(baseline)
-            if (
-                previous != _CompletedDeliveryProof(**prior["latest"])
-                or previous.released_run_epoch != pin.expected_run_epoch
-            ):
-                raise PermissionError("Standing deployment requires the last verified completion.")
-            enrollment = _StandingEnrollment(
-                scope=scope,
-                agent_name=pin.agent_name,
-                creation=_CompletedDeliveryProof(**prior["creation"]),
-                source_catalogue=tuple(prior["catalogue"]),
-                source_ceiling=tuple(prior["ceiling"]),
-                source_profile=prior["profile"],
-            )
-            additions = tuple(
-                n for n in deployment.additions if n not in enrollment.source_catalogue
-            )
-            approved = set(enrollment.source_ceiling).union(additions)
-            ceiling = tuple(n for n in names if n in approved)
-            profile = execution_profile_with_tool_capability_ceiling(profile, ceiling)
+            if enrollment is None or previous is None or not isinstance(pin, _SettledDeliveryPin):
+                raise PermissionError("Standing deployment requires continuous prior enrollment.")
+            additions = enrollment.eligible_additions(deployment.additions)
+            ceiling = enrollment.target_ceiling(names, additions)
+            profile = execution_profile_with_tool_capability_ceiling(profile, ceiling.tool_names)
             grant = _StandingDeployment(
                 app=app,
                 scope=scope,
@@ -376,10 +423,11 @@ async def _prepare_deployment(
             else profile.fingerprint
         )
         stage = None
-        if baseline is not None or isinstance(pin, _FirstDeliveryPin):
+        if enrollment is not None or isinstance(pin, _FirstDeliveryPin):
             record = {
                 "revision": deployment.revision,
                 "catalogue": list(names),
+                "excluded": list(enrollment.excluded) if enrollment else [],
                 "profile": target,
                 "prior": baseline,
                 "grant": grant.grant_sha256 if grant else None,
@@ -461,8 +509,10 @@ async def _publish_enrollment(
     stage: str | None,
 ) -> None:
     """Publish only the managed owner's verified proof, including after lost replies."""
-    if stage is None or not isinstance(deployment, StandingDeployment):
+    if stage is None:
         return
+    if not isinstance(deployment, StandingDeployment):
+        raise _EnrollmentUnavailable("The winning stage needs its deployment registry.")
     registry = deployment.registry
     staged = await _load_registry(
         registry, _key(scope, pin, event=event_key, stage=stage), publishing=True
@@ -509,10 +559,23 @@ async def _publish_enrollment(
         )
     ):
         raise PermissionError("Standing enrollment lacks matching admission evidence.")
-    record["profile"] = origin.active_profile.profile.fingerprint
     record["ceiling"] = list(origin.result_session.tool_capability_ceiling.tool_names)
     if not set(record["ceiling"]).issubset(record["catalogue"]):
         raise PermissionError("Standing admission exceeds the approved catalogue.")
+    if "excluded" in record:
+        # Compatible reuse can run the approved candidate while retaining the
+        # previous expectation. Read both from the winning admission receipt.
+        record["profile"] = execution_profile_from_session_metadata(
+            origin.result_session.metadata
+        ).fingerprint
+        excluded = set(record["excluded"])
+        if not excluded.isdisjoint(record["ceiling"]):
+            raise PermissionError("Standing admission restored an excluded tool.")
+        excluded.update(set(record["catalogue"]).difference(record["ceiling"]))
+        record["excluded"] = sorted(excluded)
+    else:
+        # A lost reply must replay the exact value written for an older stage.
+        record["profile"] = origin.active_profile.profile.fingerprint
     record["latest"] = asdict(proof)
     record["creation"] = asdict(proof) if first else json.loads(prior)["creation"]
     await _write(

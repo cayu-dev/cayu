@@ -6,13 +6,14 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from hashlib import sha256
 from unittest.mock import patch
 
 import pytest
 from tests.core.test_execution_profiles import RecordingExecutionProfilePolicy
 from tests.core.test_standing_deployment import _SCOPE, _app, _approved, _Provider, _Registry, _Tool
 
-from cayu import AgentSpec, CayuApp
+from cayu import AgentSpec, CayuApp, EventType
 from cayu._resource_access_errors import ResourceAccessDenied
 from cayu.budgets import BudgetLimit, BudgetPolicy
 from cayu.context.thinking import ThinkingConfig
@@ -27,16 +28,19 @@ from cayu.runtime import (
     _execution_profile_continuation,
     _settled_delivery,
 )
+from cayu.runtime._delivery_outcome import _CompletedDeliveryProof
 from cayu.runtime._first_delivery import _FirstDeliveryHandoff, _FirstDeliveryPin
 from cayu.runtime.execution_profiles import ExecutionProfileMismatchError
 from cayu.sessions import InMemorySessionStore
+from cayu.sessions._execution_profile_checkpoint import execution_profile_from_session_metadata
 from cayu.standing import (
     StandingDeliveryError,
     StandingScope,
     register_standing_agent,
+    register_standing_deployment,
     standing_session_id,
 )
-from cayu.standing_deployment import _prepare_deployment, _write
+from cayu.standing_deployment import _json, _key, _prepare_deployment, _publish_enrollment, _write
 from cayu.tasks import InMemoryTaskStepStore, InMemoryTaskStore, TaskStatus, run_task_worker
 from cayu.tasks.steps import TaskSteps
 
@@ -286,6 +290,149 @@ def test_approved_runtime_upgrade_keeps_the_thread_enrolled(monkeypatch):
             await host.deliver(app, agent, "tools")
             assert len(provider.requests) == 1
             assert host.enrollments()[sid]["ceiling"] == ["read", "write"]
+
+    asyncio.run(scenario())
+
+
+async def _check_compatible_replay(app, approved, task, current):
+    # Replay after a committed publication whose acknowledgement was lost.
+    proof = _CompletedDeliveryProof(**current["latest"])
+    pin = _settled_delivery._SettledDeliveryPin(
+        proof.session_id,
+        proof.session_instance_id,
+        proof.admitted_run_epoch - 1,
+        "plain",
+        task.input["text"],
+    )
+    event = task.input["event_key"]
+    claim = next(
+        s for s in await app.task_step_store.list_steps(task.id) if s.step.startswith("cayu:claim:")
+    )
+    stage = claim.result["data"]["stage"]
+    key = _key(_SCOPE, pin, event=event, stage=stage)
+    winning = json.loads(approved.registry.records[key])
+    assert winning["profile"] == approved.profile_fingerprint != current["profile"]
+    for legacy in (False, True):
+        registry = _Registry()
+        published = current.copy()
+        if legacy:
+            # Older writers used the active profile and had no exclusion history.
+            del winning["excluded"], published["excluded"]
+            prior = json.loads(winning["prior"])
+            del prior["excluded"]
+            winning["prior"] = _json(prior)
+            published["profile"] = winning["profile"]
+        encoded = _json(winning)
+        digest = sha256(encoded.encode()).hexdigest()
+        registry.records[_key(_SCOPE, pin, event=event, stage=digest)] = encoded
+        registry.records[_key(_SCOPE, pin, instance=proof.session_instance_id)] = _json(published)
+        before = registry.records.copy()
+        await _publish_enrollment(
+            app,
+            replace(approved, registry=registry),
+            scope=_SCOPE,
+            event_key=event,
+            pin=pin,
+            proof=proof,
+            stage=digest,
+        )
+        assert registry.records == before
+
+
+def test_compatible_runtime_reuse_then_approved_tool_change(monkeypatch):
+    async def scenario():
+        host = _Host()
+        sid, _ = await _enroll_before_runtime_upgrade(host, monkeypatch)
+        original = host.enrollments()[sid]
+        scope = StandingScope(*_SCOPE)
+        for event in ("upgrade", "repeat"):
+            policy = RecordingExecutionProfilePolicy(
+                ExecutionProfilePolicyResult(
+                    action=ExecutionProfilePolicyAction.COMPATIBLE_REUSE, reason="Same build."
+                )
+            )
+            provider = _Provider()
+            async with host.app(["read"], provider, policy=policy) as app:
+                approved = await _approved(app, host.registry, "upgrade")
+                register_standing_deployment(app, "plain", scope=scope, deployment=approved)
+                agent = register_standing_agent(app, "plain", scope=scope, defer_seconds=1)
+                task = await host.deliver(app, agent, event)
+                (request,) = policy.requests
+                assert request.changed_component_classes == (
+                    ExecutionProfileComponentClass.RUNTIME,
+                )
+                assert request.intent is None
+                current = host.enrollments()[sid]
+                assert current["creation"] == original["creation"]
+                assert current["excluded"] == original["excluded"] and current["grant"] is None
+                assert (
+                    current["latest"]["completion_event_id"] == task.result["completion_event_id"]
+                )
+                proof = _CompletedDeliveryProof(**current["latest"])
+                receipt = proof.original_admission(await host.sessions.load_checkpoint(sid))
+                assert receipt and receipt.active_profile.profile == request.candidate_profile
+                expected = execution_profile_from_session_metadata(receipt.result_session.metadata)
+                assert expected == request.expected_profile != request.candidate_profile
+                assert expected.fingerprint == current["profile"] == original["profile"]
+                if event == "upgrade":
+                    await _check_compatible_replay(app, approved, task, current)
+                assert len(provider.requests) == 1
+
+        provider = _Provider("write")
+        async with host.app(["read", "write"], provider) as app:
+            approved = await _approved(app, host.registry, "tools", ("write",))
+            register_standing_deployment(app, "plain", scope=scope, deployment=approved)
+            agent = register_standing_agent(app, "plain", scope=scope, defer_seconds=1)
+            task = await agent.enqueue(app, thread_key="thread", event_id="tools", text="tools")
+            claimed = await host.tasks.claim_task("worker", query=agent.query)
+            assert claimed and claimed.id == task.id
+            # Neither a different receipt expectation nor a different active
+            # invocation may pass on the strength of the other matching profile.
+            with (
+                patch(
+                    "cayu.runtime._standing_adoption.execution_profile_from_session_metadata",
+                    return_value=request.candidate_profile,
+                ),
+                pytest.raises(PermissionError, match="predecessor admission"),
+            ):
+                await agent.handler(app, claimed, "worker")
+            changed_tools = await app.inspect_candidate_execution_profile("plain")
+            for profile, reason in (
+                (expected, "predecessor admission"),
+                (changed_tools.execution_profile, "settled profile"),
+            ):
+                with (
+                    patch(
+                        "cayu.runtime._standing_adoption.active_invocation_execution_profile_from_checkpoint",
+                        return_value=receipt.active_profile.model_copy(update={"profile": profile}),
+                    ),
+                    pytest.raises(PermissionError, match=reason),
+                ):
+                    await agent.handler(app, claimed, "worker")
+            assert not provider.requests and host.enrollments()[sid] == current
+            assert not any(
+                s.step.startswith("cayu:claim:") for s in await host.steps.list_steps(task.id)
+            )
+            await agent.handler(app, claimed, "worker")
+            done = await host.tasks.load_task(task.id)
+            assert done and done.status is TaskStatus.COMPLETED
+            assert len(provider.requests) == 2 and "ran write" in str(provider.requests[1].messages)
+            decisions = [
+                e.payload
+                for e in await host.sessions.load_events(sid)
+                if e.type == EventType.SESSION_EXECUTION_PROFILE_DECIDED
+            ]
+            assert [d["decision"] for d in decisions] == [
+                "compatible_reuse",
+                "compatible_reuse",
+                "adopted",
+            ]
+            assert decisions[-1]["authority_decision"] == "authorized"
+            assert decisions[-1]["expected_profile"]["fingerprint"] == original["profile"]
+            assert (
+                decisions[-1]["candidate_profile"]["fingerprint"]
+                == host.enrollments()[sid]["profile"]
+            )
 
     asyncio.run(scenario())
 

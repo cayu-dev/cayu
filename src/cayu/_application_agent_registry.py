@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import datetime
 from itertools import islice
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from cayu._application_environment_registry import ApplicationEnvironmentRegistry
 from cayu._application_registration import (
@@ -101,6 +102,10 @@ from cayu.tools.policy import AllowAllToolPolicy, ToolPolicy
 from cayu.tools.targeted_projection import TargetedToolMode, copy_targeted_tool_mode
 from cayu.vaults.redaction import SecretRedactor
 
+if TYPE_CHECKING:
+    from cayu.standing import StandingScope
+    from cayu.standing_deployment import StandingDeployment
+
 logger = logging.getLogger(__name__)
 
 
@@ -160,6 +165,8 @@ class ApplicationAgentRegistry:
         self._tool_timeout_seconds = tool_timeout_seconds
         self._mcp_manifest_policy = mcp_manifest_policy
         self._agents: dict[str, runtime_records.RegisteredAgentState] = {}
+        self.standing_defaults: dict[tuple[str, StandingScope], StandingDeployment] = {}
+        self.standing_registrations: dict[tuple[str, StandingScope], StandingDeployment | None] = {}
         self._agent_thinking_sources: dict[str, CayuConfigSource] = {}
         self._unbounded_tools_reported: set[str] = set()
         self._mcp_refresh_owner = object()

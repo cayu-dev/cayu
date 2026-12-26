@@ -79,6 +79,7 @@ __all__ = [
     "StandingScope",
     "StandingSessionConflictError",
     "register_standing_agent",
+    "register_standing_deployment",
     "standing_concurrency_key",
     "standing_event_key",
     "standing_session_id",
@@ -611,6 +612,31 @@ class StandingAgent:
         return await app.create_task_operation(req, op)
 
 
+def register_standing_deployment(
+    app: CayuApp,
+    agent_name: str,
+    *,
+    scope: StandingScope,
+    deployment: StandingDeployment,
+) -> None:
+    """Install the host's reviewed build before registering any handlers for this scope.
+
+    Configure each worker from thread creation onward. Never infer approval from
+    task input or from the worker's local catalogue.
+    """
+    name = _clean(agent_name, "agent_name")
+    if type(scope) is not StandingScope:
+        raise StandingInputError("scope must be an exact StandingScope.")
+    if type(deployment) is not StandingDeployment:
+        raise StandingInputError("Expected a host deployment.")
+    app.get_agent(name)
+    registry = app._agent_registry
+    key = (name, scope)
+    if key in registry.standing_defaults or key in registry.standing_registrations:
+        raise StandingInputError("Install a deployment once, before registering standing handlers.")
+    registry.standing_defaults[key] = deployment
+
+
 def register_standing_agent(
     app: CayuApp,
     agent_name: str,
@@ -625,10 +651,10 @@ def register_standing_agent(
 ) -> StandingAgent:
     """Register a standing-agent task type and return its enqueue/handler surface.
 
-    Omit ``deployment`` for native admission or use ``"strict"`` to refuse tool
-    drift before election. For approved changes the host must register a
-    ``StandingDeployment`` from creation onward and hold its revision lease
-    through native commit. Never derive approval from task input.
+    Omit ``deployment`` or pass None to inherit the scoped host deployment,
+    falling back to native admission if none is installed. Use ``"strict"``
+    to refuse tool drift before election. An explicit deployment applies only
+    to this handler. Keep the same approval and lease through native commit.
 
     ``on_outcome`` is a repeatable best-effort observer (deduplicate by
     ``(event_id, status, completion_event_id)``); sync/async exceptions are
@@ -658,6 +684,20 @@ def register_standing_agent(
     except (TypeError, ValueError) as exc:
         raise StandingInputError("defer_seconds must be a valid positive finite duration.") from exc
     app.get_agent(clean_agent)
+    key = (clean_agent, scope)
+    registry = app._agent_registry
+    default = registry.standing_defaults.get(key)
+    if deployment is None:
+        deployment = default
+    elif isinstance(deployment, StandingDeployment):
+        prior = registry.standing_registrations.get(key)
+        if (default is not None and default is not deployment) or (
+            prior is not None and prior is not deployment
+        ):
+            raise StandingInputError("Conflicting standing deployment.")
+    # Strict controls fresh admission. A replay can still publish the winner's
+    # existing stage through the host registry without granting another turn.
+    publication = deployment if isinstance(deployment, StandingDeployment) else default
 
     tname = (
         f"cayu.standing.{_shash('cayu.standing.type.v1', scope, clean_agent)[:16]}"
@@ -684,6 +724,10 @@ def register_standing_agent(
             ),
         )
     )
+    # Membership closes default installation. A strict or native handler
+    # neither selects nor replaces a sibling's explicit deployment.
+    if registry.standing_registrations.get(key) is None:
+        registry.standing_registrations[key] = publication
     delay = float(defer_seconds)
     managed_scope = _ManagedDeliveryScope(*astuple(scope))
 
@@ -762,7 +806,7 @@ def register_standing_agent(
                 try:
                     await _publish_enrollment(
                         app_,
-                        deployment,
+                        publication,
                         scope=astuple(scope),
                         event_key=ev["event_key"],
                         pin=pin,

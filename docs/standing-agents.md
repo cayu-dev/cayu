@@ -32,6 +32,9 @@ Call `agent = register(app, retry_seconds)` once per app. Run `serve` with a uni
 an `asyncio.Event` for shutdown. Scope identifies the task store, session store, caller and access
 boundary, in that order. Authenticate the sender and authorize the route before calling `receive`.
 
+Keep one task type per thread across all workers and restarts. Handlers with different task
+types share the session ID for a thread, but each sees only its own event history.
+
 Within a scope and agent, the thread key selects a session and concurrency key. An event ID
 identifies a task **across all threads**. After a lost acknowledgement, repeat the exact ID,
 thread key and text. Give new messages fresh IDs even if the text repeats. Check completion with
@@ -123,8 +126,18 @@ all handler work has stopped and joined, while the claim is live. This cannot re
 
 ## Review direct tool changes
 
-Omit `deployment` for native admission. Pass `deployment="strict"` to `register` to refuse direct
-tool or implementation changes before election. For reviewed changes, enroll from the first turn.
+The deploying host can install an approved build once per app, agent and exact scope.
+Call `register_standing_deployment` after registering the agent and before its first standing
+handler, including handlers with custom task type names. Repeat this setup in every worker
+from the thread's first turn. Duplicate, late or conflicting approvals are rejected.
+
+Omitting `deployment` or passing `None` inherits that build. Without a default, native admission
+applies. Cayu never treats a worker's installed tools as approval. You can also pass an approved
+deployment directly to one handler. Use the same approval object across explicit registrations
+and any installed default. With distinct task types you can register strict and explicit
+handlers in either order. A handler's explicit approval never becomes a sibling's default.
+Pass `deployment="strict"` to refuse direct tool or implementation changes before election,
+even with a default. Strict turns do not create or advance enrollment.
 
 Before approving a build, inspect the actual first request with the same scope, thread key,
 user message and agent defaults. The session ID can affect the budget and the agent can
@@ -132,7 +145,7 @@ select an environment. Inspection does not create a session.
 
 ```python
 from cayu import Message, RunRequest
-from cayu.standing import StandingDeployment
+from cayu.standing import StandingDeployment, register_standing_deployment
 
 async def inspect_build(app, thread_key, text):
     request = RunRequest(
@@ -149,23 +162,42 @@ def enroll(app, retry_seconds, build, actor, registry, lease):
         profile_fingerprint=build.fingerprint, catalogue=build.catalogue,
         additions=build.additions, registry=registry, lease=lease,
     )
-    return register(app, retry_seconds, deployment=approved)
+    register_standing_deployment(app, "triage", scope=scope, deployment=approved)
+    return register(app, retry_seconds)
 ```
 
 Pin the reviewed fingerprint and ordered catalogue in the build. The host supplies the
 approval and a sourced actor independently of incoming tasks. Keep `additions` cumulative
 across revisions. Include only names still in the catalogue, in registration order.
 If one revision added `write` and the next adds `list`, use `("write", "list")`
-so threads can skip versions. Cayu filters out names already in each thread's catalogue.
+so threads can skip versions. To restore a removed tool, include its name in `additions`
+again. Cayu filters out names already in each thread's catalogue and names previously
+excluded from that thread's capability ceiling. Removing and restoring an excluded tool
+leaves it excluded. A previously permitted tool can return with approval.
 
 Workers share a private durable registry with async `load` and atomic `compare_and_set`.
 The async context manager `lease(deployment, event_key)` must authorize both and yield a
 synchronous predicate that checks whether approval is current. Hold the revision and
 enrollment stable through commit. Revocation must wait for in-flight commits.
 
+Finish pending work and publish staged completions under the original build before switching
+writers. Drain workers that do not track exclusions or share the registry. An older worker
+can lose exclusion history or advance enrollment across a gap. If a completed turn has a
+staged enrollment, a worker without a configured registry defers completion so a configured
+worker can publish the original result without rerunning it.
+
+Enrollment must cover every turn from creation. A native or strict turn can leave a gap.
+Compatible turns can still run after a gap, but they cannot restore eligibility for tool
+changes. For older records without exclusion history, only a verified creation record
+still at the first turn proves the original exclusions. If history is incomplete, keep
+using a compatible build or start a new thread for the changed tools.
+
 Changes require the enrolled root's exact last completion, no pending actions or queued input,
 and stable direct tool identities. Additions require the all-registered-tools exposure policy.
 Hosted, discovered, targeted, proposal, environment and MCP tools are unsupported here.
+At the next eligible event Cayu records each adoption with the approving actor and reason.
+An application policy can still refuse the change. Registration leaves ordinary resumes
+and runtime-only upgrades under their existing rules.
 
 ## Monitor an authorized read
 

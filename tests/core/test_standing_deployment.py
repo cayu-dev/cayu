@@ -12,7 +12,7 @@ import pytest
 from tests.core.test_delivery_completion_proof import _SQLiteOwner
 from tests.core.test_runtime_tool_exposure import _RecordingTool, _tool_names
 
-from cayu import AgentSpec, CayuApp
+from cayu import AgentSpec, CayuApp, EventType
 from cayu.approvals.actors import ResolutionActor, ResolutionActorSource
 from cayu.evals import ScriptedModelProvider
 from cayu.providers import ModelStreamEvent
@@ -20,6 +20,7 @@ from cayu.runtime._first_delivery import _deliver_first_text_run, _FirstDelivery
 from cayu.runtime._settled_delivery import _deliver_settled_text_resume, _SettledDeliveryPin
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.sessions import InMemorySessionStore
+from cayu.standing import StandingScope, register_standing_agent, register_standing_deployment
 from cayu.standing_deployment import (
     StandingDeployment,
     _key,
@@ -239,8 +240,164 @@ def test_refusal_before_election_and_compatible_strict_turn(tmp_path):
     asyncio.run(scenario())
 
 
+def test_inherited_build_across_reopened_workers(tmp_path):
+    from tests.core.test_standing import _Clock, _stores, _work_once
+    from tests.core.test_standing_adoption import _Tool as ConfiguredTool
+
+    from cayu.tasks import TaskStatus
+
+    async def scenario():
+        clock, registry = _Clock(), _Registry()
+        original = None
+        for event, names, setting, invoke, count in (
+            ("start", ("read", "old"), "first", "read", 0),
+            ("add", ("read", "old", "new"), "first", "new", 1),
+            ("remove", ("read", "new"), "first", "read", 2),
+            ("change", ("read", "new"), "changed", "read", 3),
+            ("repeat", ("read", "new"), "changed", "read", 3),
+        ):
+            store, tasks, steps = _stores("sqlite", tmp_path, clock)
+            tools = {n: ConfiguredTool(n, setting if n == "read" else "stable") for n in names}
+            provider = _Provider(invoke)
+            async with _app(
+                store,
+                list(tools.values()),
+                provider,
+                task_store=tasks,
+                task_step_store=steps,
+                owned_resources=(store, tasks, steps),
+            ) as app:
+                approved = await _approved(
+                    app,
+                    registry,
+                    "change" if event == "repeat" else event,
+                    ("new",) if "new" in names else (),
+                )
+                register_standing_deployment(
+                    app, "plain", scope=StandingScope(*_SCOPE), deployment=approved
+                )
+                agent = register_standing_agent(
+                    app, "plain", scope=StandingScope(*_SCOPE), defer_seconds=1
+                )
+                task = await agent.enqueue(app, thread_key="thread", event_id=event, text=event)
+                await _work_once(app, tasks, agent, event)
+                done = await tasks.load_task(task.id)
+                assert done.status is TaskStatus.COMPLETED
+                sid = agent.session_id("thread")
+                session = await store.load(sid)
+                original = original or session.instance_id
+                assert session.instance_id == original
+                assert session.tool_capability_ceiling.tool_names == names
+                assert _tool_names(provider.requests[0]) == list(names)
+                assert tools[invoke].calls == [{"value": "go"}]
+                assert tools[invoke].setting in str(provider.requests[1].messages)
+                decisions = [
+                    e.payload
+                    for e in await store.load_events(sid)
+                    if e.type == EventType.SESSION_EXECUTION_PROFILE_DECIDED
+                    and e.payload["decision"] == "adopted"
+                ]
+                assert len(decisions) == count
+                assert len({d["idempotency_identity"] for d in decisions}) == count
+                for decision in decisions:
+                    assert decision["actor"]["subject"] == approved.actor.subject
+                    assert decision["reason"] == approved.reason
+                    assert decision["authority_decision"] == "authorized"
+                assert app.execution_profile_policy_identity is None
+            clock.advance(1)
+
+    asyncio.run(scenario())
+
+
+def test_default_is_local_to_the_app_agent_and_exact_scope(tmp_path):
+    from tests.core.test_standing import _Clock, _stores, _work_once
+
+    from cayu.standing import StandingInputError
+    from cayu.tasks import TaskStatus
+
+    async def scenario():
+        registry, scope = _Registry(), StandingScope(*_SCOPE)
+        registry.current = False
+        store, tasks, steps = _stores("memory", tmp_path, _Clock())
+        for fresh in (False, True):
+            async with _app(
+                store, [], _Provider(turns=5), task_store=tasks, task_step_store=steps
+            ) as app:
+                approved = await _approved(app, registry, "approved")
+                if fresh:
+                    cases = [("plain", scope)]
+                else:
+                    app.register_agent(AgentSpec(name="second", model="plain"))
+                    register_standing_deployment(app, "plain", scope=scope, deployment=approved)
+                    with pytest.raises(StandingInputError, match="once"):
+                        register_standing_deployment(app, "plain", scope=scope, deployment=approved)
+                    with pytest.raises(StandingInputError, match="Conflicting"):
+                        register_standing_agent(
+                            app,
+                            "plain",
+                            scope=scope,
+                            defer_seconds=1,
+                            deployment=replace(approved, revision="different"),
+                        )
+                    cases = [("second", scope)]
+                    cases.extend(
+                        ("plain", replace(scope, **{name: "other"})) for name in scope.__slots__
+                    )
+                for name, target in cases:
+                    agent = register_standing_agent(app, name, scope=target, defer_seconds=1)
+                    with pytest.raises(StandingInputError, match="before"):
+                        register_standing_deployment(app, name, scope=target, deployment=approved)
+                    task = await agent.enqueue(app, thread_key="thread", event_id="one", text="go")
+                    await _work_once(app, tasks, agent, "worker")
+                    assert (await tasks.load_task(task.id)).status is TaskStatus.COMPLETED
+                assert not registry.records
+
+    asyncio.run(scenario())
+
+
+def test_inherited_build_waits_for_the_original_question(tmp_path):
+    from tests.core.test_standing import _Clock, _stores, _work_once
+    from tests.core.test_standing_adoption import _Provider as QuestionProvider
+
+    from cayu.tasks import TaskStatus
+    from cayu.tools import UserInputTool
+
+    async def scenario():
+        clock, registry = _Clock(), _Registry()
+        store, tasks, steps = _stores("memory", tmp_path, clock)
+        for event in ("question", "followup"):
+            provider = QuestionProvider("ask_user")
+            tools: list[UserInputTool | _Tool] = [UserInputTool()]
+            if event == "followup":
+                tools.append(_Tool("new"))
+            async with _app(store, tools, provider, task_store=tasks, task_step_store=steps) as app:
+                scope = StandingScope(*_SCOPE)
+                approved = await _approved(
+                    app, registry, event, ("new",) if event == "followup" else ()
+                )
+                register_standing_deployment(app, "plain", scope=scope, deployment=approved)
+                agent = register_standing_agent(
+                    app, "plain", scope=scope, defer_seconds=10, deployment=None
+                )
+                task = await agent.enqueue(app, thread_key="thread", event_id=event, text=event)
+                await _work_once(app, tasks, agent, event)
+                assert (await tasks.load_task(task.id)).status is TaskStatus.PENDING
+                sid = agent.session_id("thread")
+                (pending,) = (await store.query_pending_actions_for_sessions([sid])).actions
+                if event == "question":
+                    assert pending.input_id and len(provider.requests) == 1
+                    question, staged = pending.input_id, registry.records.copy()
+                    assert len(staged) == 1
+                else:
+                    assert not provider.requests and not await steps.list_steps(task.id)
+                    assert pending.input_id == question and registry.records == staged
+            clock.advance(1)
+
+    asyncio.run(scenario())
+
+
 def test_public_standing_registration_replays_without_fresh_authority():
-    from cayu.standing import StandingScope, _pin_from_record, register_standing_agent
+    from cayu.standing import _pin_from_record
     from cayu.tasks import InMemoryTaskStepStore, InMemoryTaskStore, TaskDeferred, TaskStatus
 
     async def scenario():
@@ -317,7 +474,6 @@ def test_public_standing_registration_replays_without_fresh_authority():
 def test_standing_completion_disconnect_preserves_delivery(backend, committed, tmp_path):
     from tests.core.test_standing import _Clock, _stores, _work_once
 
-    from cayu.standing import StandingScope, register_standing_agent
     from cayu.tasks import TaskStatus
 
     async def scenario():
@@ -372,7 +528,6 @@ def test_standing_completion_disconnect_preserves_delivery(backend, committed, t
 def test_registry_outage_replays_only_publication_after_restart(tmp_path):
     from tests.core.test_standing import _Clock, _stores, _work_once
 
-    from cayu.standing import StandingScope, register_standing_agent
     from cayu.tasks import TaskStatus
 
     async def scenario():
@@ -384,17 +539,23 @@ def test_registry_outage_replays_only_publication_after_restart(tmp_path):
             assert await commit(*args)
             raise TimeoutError("lost enrollment reply")
 
-        for revision in ("winner", "replacement"):
+        for revision in ("winner", "unconfigured", "replacement"):
             store, tasks, steps = _stores("sqlite", tmp_path, clock)
             provider = _Provider("write" if revision == "winner" else None)
             async with _app(
                 store, [tool], provider, task_store=tasks, task_step_store=steps
             ) as app:
+                if revision != "unconfigured":
+                    register_standing_deployment(
+                        app,
+                        "plain",
+                        scope=StandingScope(*_SCOPE),
+                        deployment=await _approved(app, registry, revision),
+                    )
                 agent = register_standing_agent(
                     app,
                     "plain",
                     scope=StandingScope(*_SCOPE),
-                    deployment=await _approved(app, registry, revision),
                     defer_seconds=10,
                     on_outcome=outcomes.append,
                 )
@@ -409,6 +570,13 @@ def test_registry_outage_replays_only_publication_after_restart(tmp_path):
                     clock.now = saved.available_at
                     continue
 
+                if revision == "unconfigured":
+                    await _work_once(app, tasks, agent, revision)
+                    saved = await tasks.load_task(first.id)
+                    assert saved.status is TaskStatus.PENDING and not provider.requests
+                    assert not outcomes and len(registry.records) == 1
+                    clock.now = saved.available_at
+                    continue
                 registry.current = False
                 (stage,) = registry.records.values()
                 with (
@@ -504,19 +672,21 @@ def test_strict_registration_blocks_new_tools_before_claim():
     from cayu.standing import (
         StandingDeliveryError,
         StandingInputError,
-        StandingScope,
-        register_standing_agent,
     )
     from cayu.tasks import InMemoryTaskStepStore, InMemoryTaskStore
 
     async def scenario():
         store, tasks, steps = InMemorySessionStore(), InMemoryTaskStore(), InMemoryTaskStepStore()
-        other = None
+        other, registry = None, _Registry()
         for event in ("first", "next"):
             tools = [_Tool("read")] if event == "first" else [_Tool("read"), _Tool("write")]
             provider = _Provider()
             async with _app(store, tools, provider, task_store=tasks, task_step_store=steps) as app:
                 scope = StandingScope(*_SCOPE)
+                approved = await _approved(
+                    app, registry, event, ("write",) if event == "next" else ()
+                )
+                register_standing_deployment(app, "plain", scope=scope, deployment=approved)
                 with pytest.raises(StandingInputError):
                     register_standing_agent(
                         app,
@@ -526,7 +696,11 @@ def test_strict_registration_blocks_new_tools_before_claim():
                         deployment="auto",  # ty: ignore[invalid-argument-type]
                     )
                 agent = register_standing_agent(
-                    app, "plain", scope=scope, defer_seconds=1, deployment="strict"
+                    app,
+                    "plain",
+                    scope=scope,
+                    defer_seconds=1,
+                    deployment="strict" if event == "next" else None,
                 )
                 task = await agent.enqueue(app, thread_key="thread", event_id=event, text=event)
                 claimed = await tasks.claim_task("worker", query=agent.query)

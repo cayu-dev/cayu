@@ -126,6 +126,9 @@ async def _grant(app, previous, *, additions=(), source_catalogue=("read", "old"
         source_catalogue=source_catalogue,
         source_ceiling=session.tool_capability_ceiling.tool_names,
         source_profile=comparison.stored_profile.fingerprint,
+        excluded=tuple(
+            sorted(set(source_catalogue) - set(session.tool_capability_ceiling.tool_names))
+        ),
     )
     target = execution_profile_with_tool_capability_ceiling(
         comparison.candidate_profile,
@@ -628,9 +631,15 @@ def test_authorized_addition_requires_live_scope_and_atomic_store_state(tmp_path
                 }
             )
             restricted = replace(
-                grant, enrollment=replace(grant.enrollment, source_ceiling=("read",))
+                grant,
+                enrollment=replace(grant.enrollment, source_ceiling=("read",), excluded=("old",)),
             )
             assert restricted.ceiling(narrowed).tool_names == ("read", "new")
+            withheld = replace(grant, enrollment=replace(grant.enrollment, excluded=("new",)))
+            assert withheld.grant_sha256 != grant.grant_sha256
+            with pytest.raises(PermissionError, match="unapproved"):
+                withheld.ceiling(session)
+            assert replace(withheld, additions=()).ceiling(session).tool_names == ("read", "old")
             with pytest.raises(PermissionError):
                 replace(restricted, additions=("new", "old")).ceiling(narrowed)
             for bad in (
