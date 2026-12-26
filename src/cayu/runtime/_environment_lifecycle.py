@@ -78,6 +78,7 @@ from cayu.environments.base import (
     load_workspace_instructions,
 )
 from cayu.environments.bindings import (
+    _PARKED_COMPLETED_OUTCOME,
     BoundWorkspace,
     WorkspaceBinding,
     WorkspaceSnapshot,
@@ -7108,7 +7109,9 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 max_parked_allocations=self._max_environment_lifecycle_owners,
             )
         outcome = (
-            _EGRESS_AUTHORITY_PARKED_OUTCOME
+            _PARKED_COMPLETED_OUTCOME
+            if park_for_egress_adoption and terminal_outcome == "completed"
+            else _EGRESS_AUTHORITY_PARKED_OUTCOME
             if park_for_egress_adoption
             else "interrupted"
             if preserve_factory_allocation

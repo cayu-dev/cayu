@@ -110,7 +110,7 @@ from cayu.egress.credential_kinds import (
 from cayu.egress.destinations import validate_approved_destinations
 from cayu.egress.grants import _normalize_credential_destinations
 from cayu.egress.transitions import (
-    _EGRESS_AUTHORITY_PARKED_OUTCOME,
+    _EGRESS_AUTHORITY_PARKED_OUTCOMES,
     EgressAuthorityAdoptionHandler,
     EgressAuthorityAdoptionResult,
     EgressAuthorityTransitionConflict,
@@ -4131,7 +4131,7 @@ class _EgressManagedRunner(Runner):
     ) -> None:
         if type(require_workspace_mutations_quiescent) is not bool:
             raise TypeError("Managed runner quiescence requirement must be a bool.")
-        if outcome == _EGRESS_AUTHORITY_PARKED_OUTCOME:
+        if outcome in _EGRESS_AUTHORITY_PARKED_OUTCOMES:
             if not require_workspace_mutations_quiescent:
                 raise RuntimeError(
                     "Egress authority parking requires workspace mutation quiescence."
@@ -5630,7 +5630,7 @@ class _EgressTeardownBinding(WorkspaceBinding):
         inner_error: BaseException | None = None
         revoke_cancelled = False
         dispatch_cancellation: asyncio.CancelledError | None = None
-        parking_requested = outcome == _EGRESS_AUTHORITY_PARKED_OUTCOME
+        parking_requested = outcome in _EGRESS_AUTHORITY_PARKED_OUTCOMES
         requires_mutation_quiescence = self._inner._requires_mutation_quiescence(bound)
         runner_bound_target = isinstance(
             bound.workspace, RunnerBoundWorkspace
@@ -6038,7 +6038,7 @@ class _EgressTeardownBinding(WorkspaceBinding):
                 workspace_owner_key=workspace_owner_key,
             )
 
-        if outcome == _EGRESS_AUTHORITY_PARKED_OUTCOME:
+        if outcome in _EGRESS_AUTHORITY_PARKED_OUTCOMES:
             # Parking transfers the exact live allocation to the adoption
             # registry.  Keep caller cancellation owned while that transfer
             # crosses the nested runner-finalization task; re-raising it here

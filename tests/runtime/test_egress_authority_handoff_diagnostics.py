@@ -17,8 +17,8 @@ from tests.runtime.test_runtime_egress_authority_handoff import (
 )
 
 from cayu.egress.broker import EgressDecision
-from cayu.egress.runtime import _EGRESS_AUTHORITY_PARKED_OUTCOME
 from cayu.egress.transitions import (
+    _EGRESS_AUTHORITY_PARKED_OUTCOME,
     EgressAuthorityTransitionCoordinator,
     SessionCheckpointEgressAuthorityTransitionStore,
     authorized_egress_authority_transition,

@@ -80,6 +80,7 @@ from cayu.egress.transitions import (
     egress_authority_owner_fingerprint,
 )
 from cayu.environments.base import Environment, EnvironmentSpec
+from cayu.environments.bindings import WorkspaceBinding
 from cayu.environments.factory import (
     EnvironmentFactory,
     EnvironmentFactoryReleaseAction,
@@ -192,6 +193,7 @@ from cayu.tools.web import WebFetchTool
 from cayu.vaults.base import SecretRef
 from cayu.vaults.redaction import SecretRedactor
 from cayu.vaults.static import StaticVault
+from cayu.workspaces import Workspace
 
 
 def _test_runtime_build_provenance() -> RuntimeBuildProvenance:
@@ -648,6 +650,8 @@ def _adoption_handoff_factory(
     policy_version: str | None = None,
     policy_name: str = "provider",
     credential_kind: str = "stripe_bearer",
+    inner_binding: WorkspaceBinding | None = None,
+    workspace_factory: Callable[[Runner], Workspace] | None = None,
 ) -> VirtualEgressEnvironmentFactory:
     endpoints = [("GET", "/v1/items")]
     if allow_post:
@@ -675,6 +679,8 @@ def _adoption_handoff_factory(
         egress_authority_scope="session",
         egress_policy_version=(f"v{generation}" if policy_version is None else policy_version),
         execution_profile_identity=execution_profile_identity,
+        inner_binding=inner_binding,
+        workspace_factory=workspace_factory,
     )
 
 

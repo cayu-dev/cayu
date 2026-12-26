@@ -45,6 +45,7 @@ from cayu.egress.authority import (
     _egress_authority_cutover_receipt_is_adapter_verified,
 )
 from cayu.egress.errors import EgressAuthorityCutoverNeedsAttention
+from cayu.environments.bindings import _PARKED_COMPLETED_OUTCOME
 from cayu.environments.factory import (
     EnvironmentFactoryReleaseAction,
     EnvironmentFactoryResult,
@@ -67,6 +68,10 @@ from cayu.vaults.redaction import SecretRedactor
 EGRESS_AUTHORITY_TRANSITION_CHECKPOINT_KEY = "cayu:egress_authority_transition"
 EGRESS_AUTHORITY_TRANSITION_SCHEMA_VERSION = 3
 _EGRESS_AUTHORITY_PARKED_OUTCOME = "cayu_egress_authority_parked"
+# Both park the sandbox. They differ only in whether ``on_success`` copies edits back.
+_EGRESS_AUTHORITY_PARKED_OUTCOMES = frozenset(
+    {_EGRESS_AUTHORITY_PARKED_OUTCOME, _PARKED_COMPLETED_OUTCOME}
+)
 _TEXT_MAX_CHARS = 4096
 
 

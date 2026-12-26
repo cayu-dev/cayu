@@ -1027,6 +1027,10 @@ durably refuses the transition. Every invocation admission also atomically compa
 its profile with the durable transition revision, so an interrupted or concurrent
 cutover cannot be bypassed by an ordinary resume under another generation.
 
+Parking does not change what is copied back: the session's own outcome decides. With
+`sync_back="on_success"`, a completed session's edits reach the source workspace before
+its sandbox is parked, and those of a failed or interrupted session do not.
+
 Parked allocations remain owned until an exact resume claims them or an explicit cleanup
 settles provider deletion. `CayuApp.drain_environment_cleanups()` drains them during
 application shutdown, while `discard_parked_egress_allocations(session_id)` handles

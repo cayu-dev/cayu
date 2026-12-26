@@ -2339,6 +2339,9 @@ class SyncBinding(WorkspaceBinding):
             note_workspace_saved()
             return None
         outcome = copy_back_outcome(outcome)
+        if outcome == _PARKED_COMPLETED_OUTCOME:
+            # Parking concerns the sandbox. The snapshot describes the session's work.
+            outcome = "completed"
         if bound.source_workspace is None:
             raise ValueError("SyncBinding finalize requires a source workspace.")
         if bound.workspace is None:
@@ -5331,12 +5334,17 @@ def _reject_reserved_sync_finalize_metadata(metadata: dict[str, Any]) -> None:
         raise ValueError(f"SyncBinding finalize metadata key is reserved: {names}.")
 
 
+# A completed session whose sandbox is parked for egress adoption instead of closed.
+# Cayu passes it to ``finalize``: the sandbox stays, and the edits are final.
+_PARKED_COMPLETED_OUTCOME = "cayu_egress_authority_parked_completed"
+
+
 def _should_sync_back(policy: SyncBackPolicy, outcome: str | None) -> bool:
     if policy == "never":
         return False
     if policy == "always":
         return True
-    return copy_back_outcome(outcome) == "completed"
+    return copy_back_outcome(outcome) in ("completed", _PARKED_COMPLETED_OUTCOME)
 
 
 def _binding_copies_back(binding: WorkspaceBinding, outcome: str | None) -> bool:
