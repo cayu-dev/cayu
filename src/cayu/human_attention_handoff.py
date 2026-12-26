@@ -846,9 +846,11 @@ class HumanAttentionHandoff:
         from cayu.knowledge.flags import parse_knowledge_flag_key
         from cayu.sessions._inbox_item_ids import inbox_notice_item_id
 
-        def handed(key: str) -> bool:
+        def handed(notice: Notice) -> bool:
+            if not notice.waits_on_person:
+                return False
             # A person's confirmation mark answers nothing, even if one was left open.
-            parsed = parse_knowledge_flag_key(key)
+            parsed = parse_knowledge_flag_key(notice.key)
             return parsed is None or parsed[1] != PERSON_CONFIRMED_REASON
 
         def details(notice: Notice) -> dict[str, Any]:
@@ -859,18 +861,24 @@ class HumanAttentionHandoff:
 
         store = app.notice_store
         assert store is not None
+        # Pages are made of the notices handed over, not of the store's: a call's range ends at
+        # the last one it lists and the next begins there, so one left out is always inside
+        # a range, where the receiver closes it.
         after: str | None = None
-        page = await store.list_notices(limit=MAX_OBSERVATIONS)
+        waiting: list[Notice] = []
+        read: str | None = None
+        more = True
         while True:
-            # Read one page ahead, so the last non-empty page can say it is the last.
-            following = (
-                await store.list_notices(after=page[-1].key, limit=MAX_OBSERVATIONS)
-                if len(page) == MAX_OBSERVATIONS
-                else []
-            )
-            if following and following[0].key <= page[-1].key:
-                raise RuntimeError("The notice store's pages did not advance by key.")
-            complete = not following
+            # Read past one page, so the last non-empty page can say it is the last.
+            while more and len(waiting) <= MAX_OBSERVATIONS:
+                listed = await store.list_notices(after=read, limit=MAX_OBSERVATIONS)
+                if read is not None and listed and listed[0].key <= read:
+                    raise RuntimeError("The notice store's pages did not advance by key.")
+                waiting += [notice for notice in listed if handed(notice)]
+                more = len(listed) == MAX_OBSERVATIONS
+                read = listed[-1].key if listed else read
+            page, waiting = waiting[:MAX_OBSERVATIONS], waiting[MAX_OBSERVATIONS:]
+            complete = not waiting
             notices = [
                 {
                     "item_id": inbox_notice_item_id(notice.key, notice.occurrence),
@@ -881,14 +889,13 @@ class HumanAttentionHandoff:
                     **details(notice),
                 }
                 for notice in page
-                if handed(notice.key)
             ]
             await self._guarded(
                 receiver.notices(notices, complete=complete, paged=paged, after=after)
             )
             if complete or not paged:
                 return complete
-            after, page = page[-1].key, following
+            after = page[-1].key
 
     async def run(self, *, interval_seconds: float | None = None) -> None:
         """Repair forever: once at start-up (enrollment backfill), then on a cadence.

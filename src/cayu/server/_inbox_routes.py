@@ -596,6 +596,8 @@ def _require_review_recipient(body: InboxSettleRequest, auth_context: AuthContex
 
 def _state_conflict(state: InboxItemState) -> HTTPException:
     if state.settlement is not None and state.settlement.decision == "expire":
+        if state.kind == "notice":
+            return _conflict("expired", "The question expired before anyone answered it.", state)
         return _conflict("expired", "The approval expired before anyone decided it.", state)
     if state.settlement is not None:
         return _conflict("already_settled", "This item was already settled.", state)
@@ -644,7 +646,8 @@ def _notice_item(notice: Notice, cayu_app: Any) -> InboxItem:
             severity=notice.severity,
             **shown_details(notice, cayu_app.redact_json),
         ),
-        decisions=list(INBOX_DECISIONS["notice"]),
+        # A question takes an answer, through ``app.answer_notice``.
+        decisions=[] if notice.question is not None else list(INBOX_DECISIONS["notice"]),
     )
 
 
@@ -659,11 +662,14 @@ def _notice_state(
     if notice.occurrence > locator.occurrence:
         # It was resolved and raised again; the store keeps only the newest occurrence.
         return InboxItemState(id=item_id, kind="notice", status="superseded")
-    if notice.status == "open":
+    if notice.waits_on_person:
         return _pending_state(_notice_item(notice, cayu_app))
-    if notice.acknowledged_at is not None:
+    if notice.question_state == "expired":
+        assert notice.question is not None and notice.question.answer_by is not None
+        settlement = InboxSettlement(decision="expire", decided_at=notice.question.answer_by)
+    elif notice.acknowledged_at is not None:
         settlement = InboxSettlement(
-            decision="acknowledge",
+            decision="acknowledge" if notice.answer is None else "answer",
             reason=notice.acknowledged_reason,
             decided_by=None
             if notice.acknowledged_by is None
@@ -2638,6 +2644,9 @@ def inbox_operations(
             listed = await notice_store.list_notices(after=position, limit=wanted, role=role)
             for notice in listed:
                 position = notice.key
+                if not notice.waits_on_person:
+                    # Nobody can answer it any more, and the counts leave it out too.
+                    continue
                 if await inbox_gate.permits(auth_context, inbox_gate.notice_scope(notice)):
                     item = _notice_item(notice, cayu_app)
                     if _inbox_item_matches_query(item, q):
@@ -2681,6 +2690,12 @@ def inbox_operations(
                 raise HTTPException(status_code=404, detail=_NOT_FOUND) from exc
             if current.settlement is not None and current.settlement.decision == "acknowledge":
                 return InboxSettleResponse(replayed=True, item=current)
+            if current.status == "pending":
+                raise _conflict(
+                    "not_settleable",
+                    "This notice asks a question, which takes an answer, not an acknowledgement.",
+                    current,
+                ) from exc
             raise _state_conflict(current) from exc
         current = await notice_state(locator)
         if current is None:

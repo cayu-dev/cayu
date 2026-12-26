@@ -40,6 +40,19 @@ cleared. An acknowledgement stands when they change, also when the role does; pa
 ``reopen`` to ask again. Update every worker before you use them: one on a release without
 them that raises the notice again leaves the earlier values, until a newer one raises it.
 
+A notice can also ask for an answer, while no session waits::
+
+    notice = await app.raise_notice(
+        "limit",
+        "Raise the spending limit?",
+        question=NoticeQuestion(choices=("Raise it", "Stop"), answer_by=deadline),
+    )
+    if notice.question_state == "answered":
+        decide(notice.answer.text, by=notice.answer.by)
+
+``app.answer_notice`` records the answer, ``resolve_notice`` withdraws the question, and a
+question nobody answered by its deadline reads as expired (``NoticeStore.raise_notice``).
+
 The parts stand alone. :class:`NoticeStore` is the storage contract,
 :class:`InMemoryNoticeStore` is a process-local store for tests, and
 ``SQLiteNoticeStore`` (``cayu.storage.notices_sqlite``) and ``PostgresNoticeStore``
@@ -81,6 +94,14 @@ from cayu._notice_details import (
     stored_notice_details,
     with_notice_details,
 )
+from cayu._notice_questions import (
+    NoticeAnswer,
+    NoticeQuestion,
+    NoticeQuestionState,
+    question_identity,
+    question_state,
+    waits_on_person,
+)
 from cayu._validation import (
     DURABLE_EVENT_LIMITS,
     MAX_SESSION_ID_BYTES,
@@ -106,6 +127,8 @@ _CUT_MARK = (
 )
 #: What may be cut to fit a raised notice; the largest goes first.
 _CUTTABLE = ("text", "title")
+#: Notices one read of :meth:`NoticeStore._open_with_deadline`'s default takes.
+_DEADLINE_PAGE = 200
 _LOG = logging.getLogger(__name__)
 
 
@@ -142,6 +165,30 @@ class Notice(BaseModel):
     agent: str | None = Field(default=None, exclude=True)
     link: str | None = Field(default=None, exclude=True)
     fields: tuple[NoticeField, ...] = Field(default=(), exclude=True)
+    #: What it asks a person and what they answered, kept beside the record like the
+    #: values above; ``question_state`` says what has come of it.
+    question: NoticeQuestion | None = Field(default=None, exclude=True)
+    answer: NoticeAnswer | None = Field(default=None, exclude=True)
+    #: Tells one question from another; a store keeps it with the question.
+    question_identity: str | None = Field(default=None, exclude=True)
+    #: Why the application resolved it, when it said so.
+    resolved_reason: str | None = Field(default=None, exclude=True)
+
+    @property
+    def question_state(self) -> NoticeQuestionState | None:
+        """``open``, ``answered``, ``withdrawn`` (resolved without an answer), ``expired``
+        or ``acknowledged`` (by a release without questions); ``None`` when the notice
+        asks nothing. A question expires by the clock: nothing writes that down, and
+        nothing announces it."""
+
+        return question_state(self, _now())
+
+    @property
+    def waits_on_person(self) -> bool:
+        """Whether the notice waits on a person now: it is open, and its question, if it
+        asks one, hasn't expired. ``status`` alone still says ``open`` after that."""
+
+        return waits_on_person(self, _now())
 
 
 #: What :func:`notice_text_audience` gives for an audience recorded for other text than the
@@ -192,8 +239,9 @@ def notice_text_audience(notice: Notice) -> str | None:
 
 
 class NoticeConflict(RuntimeError):
-    """An acknowledgement named an occurrence that is no longer open, or a resolution a
-    notice that changed since it was read."""
+    """An acknowledgement or answer named an occurrence that no longer takes one, a
+    resolution a notice that changed since it was read, or a raise another question than
+    the one a person answered. ``notice`` is the notice as it now stands."""
 
     def __init__(self, message: str, notice: Notice | None) -> None:
         super().__init__(message)
@@ -238,8 +286,8 @@ def _fitted(notice: Notice, fields: tuple[str, ...]) -> Notice:
         if not present:
             raise ValueError(
                 f"Notice {notice.key!r} can't fit the {NOTICE_RECORD_MAX_BYTES}-byte durable "
-                f"record limit even with its {', '.join(fields)} cut. A role, agent, link and "
-                "fields are never cut."
+                f"record limit even with its {', '.join(fields)} cut. A role, agent, link, "
+                "fields, question and answer are never cut."
             )
         field = max(present, key=lambda name: len(getattr(notice, name)))
         remaining.remove(field)
@@ -257,7 +305,7 @@ def _fitted(notice: Notice, fields: tuple[str, ...]) -> Notice:
         _LOG.warning(
             "Notice %r: its %s was cut to fit the %d-byte durable record limit.",
             notice.key,
-            field.removeprefix("acknowledged_"),
+            field.removeprefix("acknowledged_").removeprefix("resolved_"),
             NOTICE_RECORD_MAX_BYTES,
         )
     return notice
@@ -265,6 +313,17 @@ def _fitted(notice: Notice, fields: tuple[str, ...]) -> Notice:
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _closed_question(notice: Notice, state: NoticeQuestionState | None) -> str:
+    if state == "answered":
+        return "This question was already answered."
+    if state == "expired":
+        return "This question expired before it was answered."
+    if state == "withdrawn":
+        because = "" if notice.resolved_reason is None else f" {notice.resolved_reason}"
+        return f"The application withdrew this question.{because}"
+    return "This question was acknowledged without an answer."
 
 
 def _key_order(key: str) -> bytes:
@@ -299,7 +358,8 @@ def _statuses(statuses: Collection[NoticeStatus]) -> tuple[NoticeStatus, ...]:
 class NoticeStore(ABC):
     """Storage contract for notices, keyed by the application's ``key``."""
 
-    #: Whether the store keeps a notice's role, agent, link and fields. A store of your own
+    #: Whether the store keeps a notice's role, agent, link and fields, what it asks and
+    #: what came of that. A store of your own
     #: that writes ``stored_notice_details`` and reads ``with_notice_details`` sets it; one
     #: that doesn't say so refuses to raise a notice with any of them, rather than lose them.
     keeps_details: ClassVar[bool] = False
@@ -425,8 +485,35 @@ class NoticeStore(ABC):
             ranges, _statuses(statuses), None if after is None else notice_key(after), limit
         )
 
+    async def _open_with_deadline(self) -> list[Notice]:
+        """The open notices whose question has a deadline, for :meth:`count_notices`.
+
+        This default pages through every open notice. The durable stores Cayu ships read
+        only the rows that hold a deadline."""
+
+        found: list[Notice] = []
+        after: str | None = None
+        while page := await self._list(("open",), after, _DEADLINE_PAGE):
+            found += [n for n in page if n.question is not None and n.question.answer_by]
+            if len(page) < _DEADLINE_PAGE:
+                break
+            after = page[-1].key
+        return found
+
     async def count_notices(self, *, statuses: Collection[NoticeStatus] = ("open",)) -> int:
-        return await self._count(_statuses(statuses))
+        """How many notices are in ``statuses``, leaving out the open ones whose question
+        expired: nobody can answer those any more. ``list_notices`` still returns them, so
+        an application can find what went unanswered."""
+
+        chosen = _statuses(statuses)
+        counted = await self._count(chosen)
+        if "open" not in chosen or not self.keeps_details:
+            return counted
+        now = _now()
+        waiting = await self._open_with_deadline()
+        expired = sum(not waits_on_person(notice, now) for notice in waiting)
+        # Two reads: a notice settled between them may be missing from the first.
+        return max(0, counted - expired)
 
     async def raise_notice(
         self,
@@ -441,6 +528,7 @@ class NoticeStore(ABC):
         agent: str | None = None,
         link: str | None = None,
         fields: Mapping[str, NoticeFieldValue] | None = None,
+        question: NoticeQuestion | None = None,
     ) -> Notice:
         """Open the notice, or update the open or acknowledged occurrence of it.
 
@@ -451,6 +539,13 @@ class NoticeStore(ABC):
         bound to the text as stored. ``role``, ``agent``, ``link`` and ``fields`` are
         replaced every time too, and are never cut: they are refused when they leave no
         room in the record.
+
+        With ``question`` the notice asks a person for an answer. One occurrence is one
+        question: its title, text, choices, link and fields. Raising the same question
+        again keeps its first deadline and returns what came of it: the answer, or that it
+        expired. ``reopen`` asks an answered or expired one again. Another question opens
+        the next occurrence, except over an answer, which it would erase: that raises
+        :class:`NoticeConflict` unless ``reopen`` names the answered occurrence.
         """
 
         key = notice_key(key)
@@ -470,41 +565,59 @@ class NoticeStore(ABC):
             )
 
         details = checked_details(role=role, agent=agent, link=link, fields=fields)
-        if any(details.values()) and not self.keeps_details:
+        if question is not None and type(question) is not NoticeQuestion:
+            raise TypeError("question must be a NoticeQuestion.")
+        if (any(details.values()) or question is not None) and not self.keeps_details:
             raise NotImplementedError(
-                f"{type(self).__name__} doesn't keep a notice's role, agent, link or fields "
-                "(NoticeStore.keeps_details)."
+                f"{type(self).__name__} doesn't keep a notice's role, agent, link, fields or "
+                "question (NoticeStore.keeps_details)."
             )
+        identity = question_identity(question, title=title, text=text, details=details)
 
         def bound(notice: Notice) -> Notice:
             return notice.model_copy(
                 update={"text_audience": bound_text_audience(text_audience, notice.text)}
             )
 
+        def updated_occurrence(current: Notice, now: datetime) -> Notice | None:
+            updated = bound(
+                _fitted(
+                    current.model_copy(
+                        update={
+                            "title": title,
+                            "text": text,
+                            "severity": severity,
+                            **details,
+                        }
+                    ),
+                    _CUTTABLE,
+                )
+            )
+            if updated == current:
+                return None
+            return updated.model_copy(update={"updated_at": now})
+
         def change(current: Notice | None) -> Notice | None:
             now = _now()
+            state = None if current is None else question_state(current, now)
             asked_again = (
                 current is not None
-                and current.status == "acknowledged"
+                and (current.status == "acknowledged" or state == "expired")
                 and current.occurrence == reopen
             )
             if current is not None and current.status != "resolved" and not asked_again:
-                updated = bound(
-                    _fitted(
-                        current.model_copy(
-                            update={
-                                "title": title,
-                                "text": text,
-                                "severity": severity,
-                                **details,
-                            }
-                        ),
-                        _CUTTABLE,
+                same = current.question_identity == identity
+                if state == "answered" and not same:
+                    raise NoticeConflict(
+                        "A person answered this notice's question. Resolve the notice once "
+                        "the answer is used, or name its occurrence in reopen, to ask "
+                        "another.",
+                        current,
                     )
-                )
-                if updated == current:
+                if same and state in ("answered", "expired"):
                     return None
-                return updated.model_copy(update={"updated_at": now})
+                if same and state != "acknowledged":
+                    return updated_occurrence(current, now)
             fresh = Notice(
                 key=key,
                 occurrence=1 if current is None else current.occurrence + 1,
@@ -514,6 +627,8 @@ class NoticeStore(ABC):
                 text=text,
                 raised_at=now,
                 updated_at=now,
+                question=question,
+                question_identity=identity,
                 **details,
             )
             return bound(_fitted(fresh, _CUTTABLE))
@@ -522,14 +637,25 @@ class NoticeStore(ABC):
         assert changed is not None
         return changed
 
-    async def resolve_notice(self, key: str, *, seen: Notice | None = None) -> Notice | None:
+    async def resolve_notice(
+        self, key: str, *, seen: Notice | None = None, reason: str | None = None
+    ) -> Notice | None:
         """Resolve the notice; ``None`` when it was never raised.
+
+        This withdraws a question nobody answered, and ``reason`` says why to whoever
+        still tries. An answer stays readable until the notice is raised again.
 
         ``seen`` is the notice as the caller read it when it decided to resolve it. One that
         was raised again, updated, acknowledged or resolved since is left as it is, checked
         in the same transaction, and :class:`NoticeConflict` raised with it as it now stands.
         """
 
+        reason = None if reason is None else _text(reason, "reason")
+        if reason is not None and not self.keeps_details:
+            raise NotImplementedError(
+                f"{type(self).__name__} doesn't keep why a notice was resolved "
+                "(NoticeStore.keeps_details)."
+            )
         changed_since = False
 
         def change(current: Notice | None) -> Notice | None:
@@ -538,9 +664,17 @@ class NoticeStore(ABC):
             if current is None or current.status == "resolved" or changed_since:
                 return None
             now = _now()
-            return current.model_copy(
-                update={"status": "resolved", "resolved_at": now, "updated_at": now}
+            resolved = current.model_copy(
+                update={
+                    "status": "resolved",
+                    "resolved_at": now,
+                    "resolved_reason": reason,
+                    "updated_at": now,
+                }
             )
+            if reason is None:
+                return resolved
+            return _fitted(resolved, (*_CUTTABLE, "resolved_reason"))
 
         notice = await self._change(notice_key(key), change)
         if changed_since:
@@ -553,7 +687,8 @@ class NoticeStore(ABC):
         """Record that a person saw this open occurrence; it then leaves the inbox.
 
         Acknowledging an occurrence that is already acknowledged returns it unchanged.
-        Any other occurrence, or a resolved one, raises :class:`NoticeConflict`.
+        Any other occurrence, or a resolved one, raises :class:`NoticeConflict`, and so
+        does one that asks a question: seeing it is no answer.
         """
 
         key = notice_key(key)
@@ -561,7 +696,16 @@ class NoticeStore(ABC):
         reason = None if reason is None else _text(reason, "reason")
 
         def change(current: Notice | None) -> Notice | None:
-            if current is None or current.occurrence != occurrence or current.status != "open":
+            if current is None or current.occurrence != occurrence:
+                return None
+            if current.question is not None and (
+                current.status == "open" or current.answer is not None
+            ):
+                raise NoticeConflict(
+                    "This notice asks a question, which takes an answer, not an acknowledgement.",
+                    current,
+                )
+            if current.status != "open":
                 return None
             now = _now()
             acknowledged = current.model_copy(
@@ -580,6 +724,52 @@ class NoticeStore(ABC):
         changed = await self._change(key, change)
         if changed is None or changed.occurrence != occurrence or changed.status != "acknowledged":
             raise NoticeConflict("This notice occurrence is no longer open.", changed)
+        return changed
+
+    async def answer_notice(
+        self, key: str, occurrence: int, text: str, *, by: str | None = None
+    ) -> Notice:
+        """Record a person's answer to the question this occurrence asks.
+
+        The first answer counts: the same answer again returns it unchanged, and another
+        one raises :class:`NoticeConflict`, as does a question that was withdrawn, has
+        expired or was replaced; the conflict's ``notice`` holds what was recorded. With
+        choices, ``text`` must be one of them, or :class:`ValueError` is raised. The
+        deadline is checked in the transaction that writes the answer, by this process's
+        clock.
+        """
+
+        key = notice_key(key)
+        text = _text(text, "text")
+        by = None if by is None else _text(by, "by")
+
+        def change(current: Notice | None) -> Notice | None:
+            now = _now()
+            if current is None or current.occurrence != occurrence:
+                raise NoticeConflict("This notice occurrence is no longer open.", current)
+            if current.question is None:
+                raise NoticeConflict("This notice asks no question.", current)
+            state = question_state(current, now)
+            if current.answer is not None and current.answer.text == text:
+                return None
+            if state != "open":
+                raise NoticeConflict(_closed_question(current, state), current)
+            choices = current.question.choices
+            if choices and text not in choices:
+                raise ValueError("The answer must be one of the question's choices.")
+            answered = current.model_copy(
+                update={
+                    "status": "acknowledged",
+                    "answer": NoticeAnswer(text=text, by=by, at=now),
+                    "acknowledged_by": by,
+                    "acknowledged_at": now,
+                    "updated_at": now,
+                }
+            )
+            return _fitted(answered, _CUTTABLE)
+
+        changed = await self._change(key, change)
+        assert changed is not None
         return changed
 
     async def close(self) -> None:  # noqa: B027 - optional hook; stores without resources skip it
@@ -646,10 +836,13 @@ __all__ = [
     "InMemoryNoticeStore",
     "Notice",
     "NoticeAmount",
+    "NoticeAnswer",
     "NoticeConflict",
     "NoticeField",
     "NoticeFieldType",
     "NoticeFieldValue",
+    "NoticeQuestion",
+    "NoticeQuestionState",
     "NoticeSeverity",
     "NoticeStatus",
     "NoticeStore",

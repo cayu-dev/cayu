@@ -532,6 +532,84 @@ Update every worker before you use them. A worker on a release without them that
 same notice again changes the title and text but leaves the earlier role, agent, link and
 fields in place, until a worker that has them raises it again.
 
+### Asking a person a question
+
+A notice can ask for an answer while no session is waiting: a limit to raise, a choice only an
+operator can make. The title and text are the question.
+
+```python
+from datetime import UTC, datetime, timedelta
+
+from cayu.notices import NoticeQuestion
+
+notice = await app.raise_notice(
+    "limit",
+    "Raise the spending limit?",
+    text="90 of 100 USD are spent.",
+    question=NoticeQuestion(
+        choices=("Raise it", "Stop"), answer_by=datetime.now(UTC) + timedelta(hours=8)
+    ),
+)
+if notice.question_state == "answered":
+    decide(notice.answer.text, by=notice.answer.by)
+    await app.resolve_notice(notice.key)
+```
+
+Without `choices` the answer is free text, and without `answer_by` the question never expires.
+`app.answer_notice(key, occurrence, text, by=...)` records an answer. The inbox, its counts and
+the CLI show an open question but don't take its answer: `decisions` is empty for it. Your
+application takes it, from people it has checked.
+
+`notice.question_state` says what came of the question:
+
+| State | Meaning | Raising the same question again |
+| --- | --- | --- |
+| `open` | Waiting for an answer | Changes nothing; the first deadline stays |
+| `answered` | `notice.answer` holds the `text`, `by` and `at` | Returns the answer |
+| `expired` | `answer_by` passed without an answer | Returns it as expired |
+| `withdrawn` | Resolved without an answer, with `resolved_reason` when one was given | Asks again |
+| `acknowledged` | A worker on a release without questions acknowledged it | Asks again |
+
+- **One occurrence is one question:** its title, text, choices, link and fields. Raising other
+  ones opens the next occurrence, so nobody's answer is read as the answer to something else. Over
+  an answer that raises `NoticeConflict`, since it would erase the answer: resolve the notice once
+  you have used it, or pass `reopen=` with its occurrence. `reopen=` is also the only way to ask
+  an answered or expired question again. Put a value that changes on every pass, such as the time,
+  in neither the text nor the fields.
+- **The first answer counts.** The same answer again replays. Another one, or one to a question
+  that was withdrawn, expired or replaced, raises `NoticeConflict`, which says so and holds the
+  notice as recorded. Text that isn't one of the choices raises `ValueError`.
+- **Acknowledging a question is refused**: seeing it is no answer.
+- **Nothing announces that a question expired.** It is read from the clock, so your next pass sees
+  it. An expired question leaves the inbox's list and `count_notices`; `list_notices` still
+  returns it, and the inbox item, read by its id, is settled with the decision `expire`.
+  `notice.waits_on_person` says whether an open notice can still be acted on; `status` stays
+  `open`. A receiver of the attention handoff learns of it at the next reconciliation.
+- **`resolve_notice(key, reason=...)`** withdraws a question. If an answer came first, the notice
+  it returns carries the answer.
+
+A session can sleep until the answer. A wake tool whose `may_wake_early` reads the notice wakes
+when it is answered or withdrawn, and at its deadline otherwise
+([sleeping](task-scheduling.md)):
+
+```python
+from cayu.tools import SleepUntilTool
+
+
+class WaitForLimit(SleepUntilTool):
+    def wakes_early_on(self, notice_key: str) -> bool:
+        return notice_key == "limit"
+
+    async def may_wake_early(self, arguments, *, app) -> bool:
+        notice = await app.notice_store.get_notice("limit")
+        return notice is not None and notice.question_state != "open"
+```
+
+Update every worker before you ask questions. A worker on a release without them shows a question
+as a plain notice, which a person can acknowledge, and one that raises the notice again with other
+words or as a new occurrence turns it into one that asks nothing. No answer is ever shown for
+words it wasn't given to. After a rollback the older release reads every notice.
+
 ### Acknowledging a notice
 
 A person acknowledges a notice with `{"decision": "acknowledge", "reason"?: "..."}` (or

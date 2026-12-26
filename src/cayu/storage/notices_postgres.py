@@ -6,7 +6,8 @@ from collections.abc import Callable
 
 from psycopg.rows import tuple_row
 
-from cayu._notice_details import only_settled
+from cayu._notice_details import only_settled, settled_details
+from cayu._notice_questions import STORED_DEADLINE
 from cayu.notices import (
     Notice,
     NoticeStatus,
@@ -103,6 +104,15 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
         assert row is not None
         return int(row[0])
 
+    async def _open_with_deadline(self) -> list[Notice]:
+        async with self._ready_connection() as conn, conn.cursor(row_factory=tuple_row) as cur:
+            await cur.execute(
+                f"{_SELECT} WHERE status = 'open' AND details_json LIKE %s", (STORED_DEADLINE,)
+            )
+            rows = await cur.fetchall()
+            await conn.commit()
+        return [_notice(row) for row in rows]
+
     async def _change(
         self, key: str, change: Callable[[Notice | None], Notice | None]
     ) -> Notice | None:
@@ -127,16 +137,16 @@ class PostgresNoticeStore(_PostgresStoreBase, NoticeStore):
                             "status = EXCLUDED.status, notice_json = EXCLUDED.notice_json, "
                             "text_audience = EXCLUDED.text_audience, "
                             f"role = CASE WHEN %s THEN {NOTICES_TABLE}.role ELSE EXCLUDED.role END, "
-                            f"details_json = CASE WHEN %s THEN {NOTICES_TABLE}.details_json "
-                            "ELSE EXCLUDED.details_json END",
+                            "details_json = EXCLUDED.details_json",
                             (
                                 key,
                                 changed.status,
                                 changed.model_dump_json(),
                                 changed.text_audience,
                                 changed.role,
-                                stored_notice_details(changed),
-                                settled,
+                                settled_details(row[2], changed)
+                                if settled and row is not None
+                                else stored_notice_details(changed),
                                 settled,
                             ),
                         )

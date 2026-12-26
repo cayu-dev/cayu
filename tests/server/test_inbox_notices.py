@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -15,7 +16,7 @@ from tests.core.test_notices import _receiver
 from tests.server.test_server_inbox import _app, _as, _pause, _settle
 
 from cayu.human_attention_handoff import HumanAttentionHandoff
-from cayu.notices import InMemoryNoticeStore, NoticeAmount
+from cayu.notices import InMemoryNoticeStore, NoticeAmount, NoticeQuestion
 from cayu.server import AuthContext, ServerConfig, create_server
 from cayu.server.inbox import InboxItemScope
 from cayu.vaults.redaction import SecretRedactor
@@ -311,3 +312,103 @@ def test_no_path_serves_a_secret_in_a_notices_details() -> None:
         assert all(secret not in answer for answer in answers)
         # Nor does a search tell that an item holds it.
         assert client.get("/api/inbox", params={"q": secret}, headers=headers).json()["items"] == []
+
+
+def test_a_question_is_shown_until_it_is_answered_or_expires(monkeypatch) -> None:
+    now = datetime(2030, 1, 5, tzinfo=UTC)
+    monkeypatch.setattr("cayu.notices._now", lambda: now)
+    app = _app(notice_store=InMemoryNoticeStore())
+    question = NoticeQuestion(choices=("Yes", "No"), answer_by=now + timedelta(hours=1))
+    with _client(app) as client:
+        for key in ("answered", "expired"):
+            _call(client, app.raise_notice, key, "Go on?", question=question)
+        items = _items(client, "operator-a")
+        assert [item["notice"]["key"] for item in items] == ["answered", "expired"]
+        # The application takes the answer; seeing the question settles nothing.
+        assert all(item["decisions"] == [] for item in items)
+        path = f"/api/inbox/{items[0]['id']}"
+        acknowledged = _settle(client, items[0]["id"], "operator-a", decision="acknowledge")
+        assert acknowledged.status_code == 409
+        # Trying again wouldn't help, so it doesn't say so.
+        refused = acknowledged.json()["detail"]
+        assert refused["code"] == "not_settleable" and "takes an answer" in refused["message"]
+        assert client.get(path, headers=_as("operator-a")).json()["status"] == "pending"
+
+        _call(client, app.answer_notice, "answered", 1, "Yes", by="person")
+        settlement = client.get(path, headers=_as("operator-a")).json()["settlement"]
+        assert (settlement["decision"], settlement["decided_by"]["subject"]) == ("answer", "person")
+        now += timedelta(hours=1)
+        assert _items(client, "operator-a") == []
+        counts = client.get("/api/inbox/counts", headers=_as("operator-a")).json()
+        assert counts["counts"]["notice"] == 0
+        # Whoever kept the item's id learns that it ended, also once it is resolved.
+        for _read in range(2):
+            path = f"/api/inbox/{items[1]['id']}"
+            state = client.get(path, headers=_as("operator-a")).json()
+            assert (state["status"], state["settlement"]["decision"]) == ("settled", "expire")
+            late = _settle(client, items[1]["id"], "operator-a", decision="acknowledge")
+            assert late.status_code == 409 and late.json()["detail"]["code"] == "expired"
+            _call(client, app.resolve_notice, "expired")
+
+
+def test_every_inbox_read_agrees_around_a_questions_deadline(monkeypatch) -> None:
+    clock = [datetime(2030, 1, 5, tzinfo=UTC)]
+    monkeypatch.setattr("cayu.notices._now", lambda: clock[0])
+    answer_by = clock[0] + timedelta(hours=1)
+    app = _app(notice_store=InMemoryNoticeStore())
+    question = NoticeQuestion(answer_by=answer_by)
+    with _client(app) as client:
+        for key in ("a", "b", "c"):
+            _call(client, app.raise_notice, key, "Go on?", question=question)
+        ids = [item["id"] for item in _items(client, "operator-a")]
+
+        def read() -> tuple:
+            counts = client.get("/api/inbox/counts", headers=_as("operator-a")).json()
+            states = [
+                client.get(f"/api/inbox/{i}", headers=_as("operator-a")).json()["status"]
+                for i in ids
+            ]
+            listed = [item["id"] for item in _items(client, "operator-a", kind="notice")]
+            return counts["counts"]["notice"], listed, states
+
+        for now, waits in (
+            (answer_by - timedelta(microseconds=1), True),
+            (answer_by, False),
+            (answer_by + timedelta(days=1), False),
+        ):
+            clock[0] = now
+            expected = (3, ids, ["pending"] * 3) if waits else (0, [], ["settled"] * 3)
+            assert read() == expected
+
+        # Asked again, it is a new item and the old one is replaced.
+        later = NoticeQuestion(answer_by=clock[0] + timedelta(hours=1))
+        _call(client, app.raise_notice, "b", "Go on?", question=later, reopen=1)
+        count, [again], states = read()
+        assert count == 1 and again not in ids and states == ["settled", "superseded", "settled"]
+
+
+def test_a_question_that_expires_between_two_pages_or_after_the_count_is_not_listed(
+    monkeypatch,
+) -> None:
+    clock = [datetime(2030, 1, 5, tzinfo=UTC)]
+    monkeypatch.setattr("cayu.notices._now", lambda: clock[0])
+    app = _app(notice_store=InMemoryNoticeStore())
+    question = NoticeQuestion(answer_by=clock[0] + timedelta(hours=1))
+    with _client(app) as client:
+        for key in ("a", "b", "c", "d"):
+            asks = question if key in "bc" else None
+            _call(client, app.raise_notice, key, "Go on?", question=asks)
+        counts = client.get("/api/inbox/counts", headers=_as("operator-a")).json()
+        assert counts["counts"]["notice"] == 4
+        params: dict = {"kind": "notice", "limit": 1}
+        keys = []
+        for _ in range(10):
+            page = client.get("/api/inbox", params=params, headers=_as("operator-a")).json()
+            keys += [item["notice"]["key"] for item in page["items"]]
+            clock[0] = question.answer_by
+            if page["next_cursor"] is None:
+                break
+            params["cursor"] = page["next_cursor"]
+        assert keys == ["a", "d"]
+        counts = client.get("/api/inbox/counts", headers=_as("operator-a")).json()
+        assert counts["counts"]["notice"] == 2

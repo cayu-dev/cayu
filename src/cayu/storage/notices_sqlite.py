@@ -7,7 +7,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
 
-from cayu._notice_details import only_settled
+from cayu._notice_details import only_settled, settled_details
+from cayu._notice_questions import STORED_DEADLINE
 from cayu.notices import (
     Notice,
     NoticeStatus,
@@ -180,6 +181,17 @@ class SQLiteNoticeStore(NoticeStore):
 
         return await self._run(count)
 
+    async def _open_with_deadline(self) -> list[Notice]:
+        def load(connection: sqlite3.Connection) -> list[Notice]:
+            with sqlite_connection._transaction(connection, begin_immediate=False):
+                rows = connection.execute(
+                    f"{_SELECT} WHERE status = 'open' AND details_json LIKE ?",
+                    (STORED_DEADLINE,),
+                ).fetchall()
+            return [_notice(row) for row in rows]
+
+        return await self._run(load)
+
     async def _change(
         self, key: str, change: Callable[[Notice | None], Notice | None]
     ) -> Notice | None:
@@ -201,16 +213,16 @@ class SQLiteNoticeStore(NoticeStore):
                     "status = excluded.status, notice_json = excluded.notice_json, "
                     "text_audience = excluded.text_audience, "
                     f"role = CASE WHEN ? THEN {NOTICES_TABLE}.role ELSE excluded.role END, "
-                    f"details_json = CASE WHEN ? THEN {NOTICES_TABLE}.details_json "
-                    "ELSE excluded.details_json END",
+                    "details_json = excluded.details_json",
                     (
                         key,
                         changed.status,
                         changed.model_dump_json(),
                         changed.text_audience,
                         changed.role,
-                        stored_notice_details(changed),
-                        settled,
+                        settled_details(row[2], changed)
+                        if settled and row is not None
+                        else stored_notice_details(changed),
                         settled,
                     ),
                 )

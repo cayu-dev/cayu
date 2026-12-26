@@ -1718,7 +1718,9 @@ def _render_error(
         return
     print(f"error: {_plain(message)}", file=sys.stderr)
     settlement = (item or {}).get("settlement")
-    if isinstance(settlement, dict):
+    if isinstance(settlement, dict) and settlement.get("decision") == "expire":
+        print(f"It expired at {_plain(settlement.get('decided_at'))}.", file=sys.stderr)
+    elif isinstance(settlement, dict):
         who = (settlement.get("decided_by") or {}).get("subject") or "someone"
         print(
             f"It was settled: {_plain(settlement.get('decision'))} by {_plain(who)} at "

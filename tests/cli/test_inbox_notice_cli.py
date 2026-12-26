@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,7 @@ import cayu.cli.inbox as inbox_cli
 from cayu import CayuApp
 from cayu.cli import main
 from cayu.cli._inbox_client import InboxClientError, notice_detail
+from cayu.notices import NoticeQuestion
 from cayu.storage.notices_sqlite import SQLiteNoticeStore
 
 TEXT = "disk full\n" + "".join(f"frame {n}: scan step failed\n" for n in range(400)) + "end"
@@ -111,3 +113,34 @@ def test_a_cloud_that_does_not_pass_roles_on_is_not_read_as_having_none() -> Non
         notice_detail(notice, "role")
     assert refused.value.code == "notice_details_unsupported"
     assert notice_detail({"id": "a", "kind": "approval"}, "role") is None
+
+
+def test_the_inbox_shows_a_question_until_its_deadline(monkeypatch, tmp_path, capsys) -> None:
+    path = tmp_path / "notices.sqlite"
+    clock = [datetime(2030, 1, 5, tzinfo=UTC)]
+    monkeypatch.setattr("cayu.notices._now", lambda: clock[0])
+    question = NoticeQuestion(choices=("Yes", "No"), answer_by=clock[0] + timedelta(hours=1))
+
+    async def raised() -> None:
+        store = SQLiteNoticeStore(path)
+        await store.raise_notice("limit", "Raise the limit?", question=question)
+        await store.close()
+
+    asyncio.run(raised())
+    _project(monkeypatch, tmp_path, path)
+
+    def listing() -> dict:
+        assert main(["inbox", "list", "--kind", "notice", "--json"]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    [item] = listing()["items"]
+    assert main(["inbox", "acknowledge", item["id"]]) == 1
+    assert "takes an answer" in capsys.readouterr().err
+    clock[0] = question.answer_by
+    after = listing()
+    assert after["items"] == [] and not after["counts"].get("notice")
+    assert main(["inbox", "show", item["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["item"]["settlement"]["decision"] == "expire"
+    assert main(["inbox", "acknowledge", item["id"]]) == 1
+    refused = capsys.readouterr().err
+    assert "It expired at" in refused and "by someone" not in refused

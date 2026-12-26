@@ -373,6 +373,13 @@ by a field. A role is an address, not an access rule: it hides the notice from n
 raise replaces all four. Update every worker before you use them, because one on an earlier
 release leaves the earlier values when it raises the notice again.
 
+A notice can ask a person for an answer while no session waits: pass
+`question=NoticeQuestion(choices=("Raise it", "Stop"), answer_by=deadline)` (from
+`cayu.notices`), record what they say with `app.answer_notice(key, occurrence, text, by=...)`,
+and read `notice.question_state` and `notice.answer` on a later pass. Both arguments of the
+question are optional. See
+[asking a person a question](https://github.com/cayu-dev/cayu/blob/main/docs/inbox.md#asking-a-person-a-question).
+
 The notice store keeps the latest occurrence under your key, with its status
 and who acknowledged it. A newer occurrence replaces it, and the older inbox
 item reads as `superseded`, so the store is not a history of acknowledgements.

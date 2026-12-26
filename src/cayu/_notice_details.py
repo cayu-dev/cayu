@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from cayu._notice_questions import read_question, stored_question
 from cayu._validation import (
     DURABLE_EVENT_LIMITS,
     MAX_SESSION_ID_BYTES,
@@ -176,8 +177,8 @@ def checked_details(
 
 
 def stored_notice_details(notice: Notice) -> str | None:
-    """The role, agent, link and fields as a store keeps them beside the record; ``None``
-    when the notice has none."""
+    """The role, agent, link, fields, question and answer as a store keeps them beside the
+    record; ``None`` when the notice has none."""
 
     details = {
         "role": notice.role,
@@ -186,6 +187,7 @@ def stored_notice_details(notice: Notice) -> str | None:
         "fields": [field.model_dump(exclude_none=True) for field in notice.fields] or None,
     }
     details = {name: value for name, value in details.items() if value is not None}
+    details |= stored_question(notice)
     return json.dumps(details, ensure_ascii=False, separators=(",", ":")) if details else None
 
 
@@ -211,14 +213,19 @@ def with_notice_details(notice: Notice, stored: str | None) -> Notice:
             fields.append(NoticeField.model_validate(field))
         except ValueError:
             _LOG.warning("Notice %r has a field this release can't read.", notice.key)
-    return notice.model_copy(update={**known, "fields": tuple(fields)})
+    try:
+        asked = read_question(notice, details)
+    except (ValueError, TypeError, KeyError):
+        _LOG.warning("Notice %r asks a question this release can't read.", notice.key)
+        asked = {}
+    return notice.model_copy(update={**known, "fields": tuple(fields), **asked})
 
 
 def only_settled(current: Notice | None, changed: Notice) -> bool:
     """Whether ``changed`` acknowledges or resolves ``current``.
 
-    A store then leaves the stored details as they are, with any it can't read. Raising the
-    notice replaces them, and either keeps the status or opens another occurrence.
+    A store then writes ``settled_details``. Raising the notice replaces the details, and
+    either keeps the status or opens another occurrence.
     """
 
     return (
@@ -226,6 +233,21 @@ def only_settled(current: Notice | None, changed: Notice) -> bool:
         and changed.occurrence == current.occurrence
         and changed.status != current.status
     )
+
+
+def settled_details(stored: str | None, changed: Notice) -> str | None:
+    """The details ``stored`` for a notice, with what ``changed`` settles: the answer or the
+    reason, and the words the question now goes with. The rest stays as it is, with
+    whatever this release can't read."""
+
+    asked = stored_question(changed)
+    if not asked:
+        return stored
+    try:
+        details = {} if stored is None else dict(json.loads(stored))
+    except (ValueError, TypeError):
+        return stored
+    return json.dumps({**details, **asked}, ensure_ascii=False, separators=(",", ":"))
 
 
 def redacted_details(

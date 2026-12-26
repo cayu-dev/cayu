@@ -2151,6 +2151,11 @@ show where it leads. Configured secrets are redacted; a link that holds one is n
 Notices carry no title or text; the receiver reads them from the
 inbox. Raising, resolving or acknowledging a notice wakes the repair loop.
 
+A notice whose question expired is no longer handed over. Nothing is written or sent when the
+deadline passes, so the receiver learns of it at the next reconciliation, whatever woke that
+one, at the latest after the receiver's reconcile interval. Until then the inbox item, read by
+its `item_id`, already says that it is settled, with the decision `expire`.
+
 A receiver that also takes knowledge adds four fields to `GET state`: `"knowledge": true`,
 `"knowledge_sequence"` and `"knowledge_version"`, the `sequence` and `version` of the last
 list it holds whole, and `"knowledge_newest"`, the highest `sequence` it keeps, whole or not
