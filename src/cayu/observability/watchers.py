@@ -6,7 +6,7 @@ import inspect
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Literal
@@ -41,6 +41,13 @@ class EventWatcherDeliveryStatus(StrEnum):
     LEASED = "leased"
     LEASE_LOST = "lease_lost"
     PUBLICATION_FAILED = "publication_failed"
+
+
+# The one rule for progress: a delivery that ended so moved the watcher's cursor past its
+# event. Any other ending leaves the event to be delivered again.
+SETTLED_DELIVERY_STATUSES = frozenset(
+    {EventWatcherDeliveryStatus.SUCCEEDED, EventWatcherDeliveryStatus.DEAD_LETTERED}
+)
 
 
 class EventWatcherState(BaseModel):
@@ -241,6 +248,34 @@ class EventWatcherRunResult(BaseModel):
             else EventWatcherDelivery.model_validate(delivery)
             for delivery in value
         ]
+
+
+class EventWatcherIdleReason(StrEnum):
+    """Why ``run_event_watchers_until_idle`` stopped delivering to a watcher."""
+
+    # A read after the call's last delivery found no event for the watcher.
+    NOTHING_WAITING = "nothing_waiting"
+    # Another process, or another call in this one, is delivering to the watcher.
+    HELD_ELSEWHERE = "held_elsewhere"
+    # A delivery, the watcher or a store failed; ``error`` says what.
+    FAILED = "failed"
+    # Events that arrived during the call, such as ones a handler of this watcher
+    # appended, are left for the next call.
+    LATER_EVENTS = "later_events"
+    # ``stop`` was set or the application is closing; events may be waiting.
+    STOPPED = "stopped"
+
+
+class EventWatcherIdleResult(BaseModel):
+    """What ``run_event_watchers_until_idle`` did for one watcher and why it stopped."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    watcher_name: str
+    reason: EventWatcherIdleReason
+    delivered: StrictInt = Field(default=0, ge=0)
+    dead_lettered: StrictInt = Field(default=0, ge=0)
+    error: str | None = None
 
 
 class EventWatcherStore(ABC):
@@ -871,9 +906,40 @@ def _clean_error(value: str) -> str:
 
 
 _WATCHER_LOOP_LOGGER = logging.getLogger("cayu.observability.watchers")
-_PROGRESS_STATUSES = frozenset(
-    {EventWatcherDeliveryStatus.SUCCEEDED, EventWatcherDeliveryStatus.DEAD_LETTERED}
-)
+
+
+async def _run_watcher_pass(
+    app: CayuApp, watcher: EventWatcher, *, limit: int
+) -> EventWatcherRunResult:
+    """Run one watcher's batch and log what went wrong; only a sealed application raises."""
+    from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed
+
+    try:
+        [result] = await app.run_event_watchers([watcher], limit=limit)
+    except ApplicationAdmissionsSealed:
+        raise
+    except Exception as exc:
+        return _failed_watcher_pass(watcher, exc)
+    if result.error is not None:
+        _WATCHER_LOOP_LOGGER.warning(
+            "Event watcher %s did not run: %s", result.watcher_name, result.error
+        )
+    for delivery in result.deliveries:
+        if delivery.status not in SETTLED_DELIVERY_STATUSES and delivery.error is not None:
+            _WATCHER_LOOP_LOGGER.warning(
+                "Event watcher %s delivery %s: %s",
+                result.watcher_name,
+                delivery.status.value,
+                delivery.error,
+            )
+    return result
+
+
+def _failed_watcher_pass(watcher: EventWatcher, exc: Exception) -> EventWatcherRunResult:
+    # The type alone: an arbitrary store message may carry secrets.
+    error = type(exc).__name__
+    _WATCHER_LOOP_LOGGER.warning("Event watcher %s pass failed: %s", watcher.name, error)
+    return EventWatcherRunResult(watcher_name=watcher.name, error=error)
 
 
 async def serve_event_watchers(
@@ -921,36 +987,154 @@ async def serve_event_watchers(
             if resting_until.get(watcher.name, 0.0) > loop.time():
                 continue
             try:
-                [result] = await app.run_event_watchers([watcher], limit=limit)
+                result = await _run_watcher_pass(app, watcher, limit=limit)
             except ApplicationAdmissionsSealed:
                 return
-            except Exception as exc:
-                # The type alone: an arbitrary store message may carry secrets.
-                _WATCHER_LOOP_LOGGER.warning(
-                    "Event watcher %s pass failed: %s", watcher.name, type(exc).__name__
-                )
-                resting_until[watcher.name] = loop.time() + interval
-                continue
             failed = result.error is not None or result.blocked_by_active_lease
-            if result.error is not None:
-                _WATCHER_LOOP_LOGGER.warning(
-                    "Event watcher %s did not run: %s", result.watcher_name, result.error
-                )
             for delivery in result.deliveries:
-                if delivery.status in _PROGRESS_STATUSES:
+                if delivery.status in SETTLED_DELIVERY_STATUSES:
                     progressed = True
-                    continue
-                failed = True
-                if delivery.error is not None:
-                    _WATCHER_LOOP_LOGGER.warning(
-                        "Event watcher %s delivery %s: %s",
-                        result.watcher_name,
-                        delivery.status.value,
-                        delivery.error,
-                    )
+                else:
+                    failed = True
             if failed:
                 resting_until[watcher.name] = loop.time() + interval
         if progressed:
             continue
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=interval)
+
+
+@dataclass
+class _WatcherTurns:
+    """One watcher's progress in a ``run_event_watchers_until_idle`` call."""
+
+    watcher: EventWatcher
+    # None while the watcher may still have events to deliver.
+    reason: EventWatcherIdleReason | None = None
+    delivered: int = 0
+    dead_lettered: int = 0
+    error: str | None = None
+
+    def record(self, result: EventWatcherRunResult) -> None:
+        if result.blocked_by_active_lease:
+            self.reason = EventWatcherIdleReason.HELD_ELSEWHERE
+        if result.error is not None:
+            self.fail(result.error)
+        for delivery in result.deliveries:
+            if delivery.status not in SETTLED_DELIVERY_STATUSES:
+                self.fail(delivery.error)
+            elif delivery.status is EventWatcherDeliveryStatus.DEAD_LETTERED:
+                self.dead_lettered += 1
+            else:
+                self.delivered += 1
+
+    def fail(self, error: str | None) -> None:
+        self.reason, self.error = EventWatcherIdleReason.FAILED, error
+
+
+async def run_event_watchers_until_idle(
+    app: CayuApp,
+    *,
+    watchers: Iterable[EventWatcher] | None = None,
+    stop: asyncio.Event | None = None,
+    limit: int = 100,
+) -> list[EventWatcherIdleResult]:
+    """Deliver to each event watcher until nothing is waiting, then return.
+
+    For a worker that runs what is due and exits; ``serve_event_watchers`` is
+    the one that keeps running. Without ``watchers`` it takes the ones
+    registered when it is called. Returns one result per watcher, in order,
+    with the ``reason`` its deliveries ended. It never waits or sleeps, and
+    watcher and store errors are logged and reported, not raised.
+
+    A watcher whose delivery failed or that is held elsewhere is left for the
+    next call while the others go on, so one call tries a failing event once.
+    An event that is dead-lettered counts as settled, as everywhere: the
+    watcher continues with the next one.
+
+    The watchers take turns. A turn delivers the events that existed when it
+    began, and there are as many turns each as there are watchers: enough for
+    events that handlers append for other watchers, however they chain, unless
+    the chain comes back to a watcher it already went through. Such a watcher,
+    or one that others keep feeding, ends as ``later_events``. So
+    ``nothing_waiting`` holds for all watchers that report it together: each
+    was looked at again after the call's last delivery.
+
+    ``stop`` and the application's shutdown are noticed between passes of at
+    most ``limit`` deliveries (fewer with a smaller ``batch_size``); the
+    watchers not finished by then report ``stopped``. With nothing waiting a
+    call costs one cursor read and one event query per watcher.
+    """
+    from cayu.runtime._event_watcher_delivery import validate_event_watchers
+    from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed
+
+    if stop is not None and not isinstance(stop, asyncio.Event):
+        raise TypeError("stop must be an asyncio.Event.")
+    if type(limit) is not int or limit < 1:
+        raise ValueError("limit must be an integer greater than or equal to 1.")
+    selected = validate_event_watchers(
+        app.event_watchers if watchers is None else watchers, redactor=app._secret_redactor
+    )
+    turns = [_WatcherTurns(watcher) for watcher in selected]
+
+    def stopping() -> bool:
+        return stop is not None and stop.is_set()
+
+    async def take_turn(turn: _WatcherTurns, *, deliver: bool) -> None:
+        # The newest event when the turn began to deliver. Without it a watcher whose
+        # handler appends events that match its own query would never end its turn.
+        newest: int | None = None
+        while turn.reason is None and not stopping():
+            waiting = await app._next_event_watcher_sequence(turn.watcher)
+            if waiting is None:
+                turn.reason = EventWatcherIdleReason.NOTHING_WAITING
+                return
+            if not deliver:
+                turn.reason = EventWatcherIdleReason.LATER_EVENTS
+                return
+            if newest is None:
+                newest = max(waiting, await app._newest_event_sequence())
+            elif waiting > newest:
+                return
+            if stopping():  # It may have been set during the reads.
+                return
+            result = await _run_watcher_pass(app, _watcher_up_to(turn.watcher, newest), limit=limit)
+            turn.record(result)
+            if result.deliveries:
+                # A handler ran, and even one that failed may have appended events: look again.
+                for other in turns:
+                    if other.reason is EventWatcherIdleReason.NOTHING_WAITING:
+                        other.reason = None
+
+    async def take_reported_turn(turn: _WatcherTurns, *, deliver: bool) -> None:
+        try:
+            await take_turn(turn, deliver=deliver)
+        except ApplicationAdmissionsSealed:
+            raise
+        except Exception as exc:
+            turn.fail(_failed_watcher_pass(turn.watcher, exc).error)
+
+    with contextlib.suppress(ApplicationAdmissionsSealed):
+        for _ in turns:
+            for turn in turns:
+                await take_reported_turn(turn, deliver=True)
+        for turn in turns:
+            await take_reported_turn(turn, deliver=False)
+    return [
+        EventWatcherIdleResult(
+            watcher_name=turn.watcher.name,
+            reason=turn.reason or EventWatcherIdleReason.STOPPED,
+            delivered=turn.delivered,
+            dead_lettered=turn.dead_lettered,
+            error=turn.error,
+        )
+        for turn in turns
+    ]
+
+
+def _watcher_up_to(watcher: EventWatcher, sequence: int) -> EventWatcher:
+    before = watcher.query.before_sequence
+    bound = sequence + 1 if before is None else min(before, sequence + 1)
+    return replace(
+        watcher, query=copy_event_query(watcher.query, update={"before_sequence": bound})
+    )

@@ -28,9 +28,14 @@ from cayu.observability.watchers import EventWatcherContext as EventWatcherConte
 from cayu.observability.watchers import EventWatcherDeadLetter as EventWatcherDeadLetter
 from cayu.observability.watchers import EventWatcherDelivery as EventWatcherDelivery
 from cayu.observability.watchers import EventWatcherDeliveryStatus as EventWatcherDeliveryStatus
+from cayu.observability.watchers import EventWatcherIdleReason as EventWatcherIdleReason
+from cayu.observability.watchers import EventWatcherIdleResult as EventWatcherIdleResult
 from cayu.observability.watchers import EventWatcherLeaseLost as EventWatcherLeaseLost
 from cayu.observability.watchers import EventWatcherRunResult as EventWatcherRunResult
 from cayu.observability.watchers import EventWatcherState as EventWatcherState
 from cayu.observability.watchers import EventWatcherStore as EventWatcherStore
 from cayu.observability.watchers import InMemoryEventWatcherStore as InMemoryEventWatcherStore
+from cayu.observability.watchers import (
+    run_event_watchers_until_idle as run_event_watchers_until_idle,
+)
 from cayu.observability.watchers import serve_event_watchers as serve_event_watchers

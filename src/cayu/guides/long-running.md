@@ -173,6 +173,13 @@ Otherwise pass `CayuApp(event_watcher_store=SQLiteEventWatcherStore(path))` or
 memory, so a restart delivers every old matching event again; the example keeps
 it only because its test app is too.
 
+A worker that exits when it has nothing to do calls
+`await run_event_watchers_until_idle(app)` instead, before its tasks, so what the
+handlers queue runs in the same visit. It delivers until nothing is waiting and
+returns a result per watcher: `reason` is `nothing_waiting`, or says why events may
+be left (`held_elsewhere`, `failed`, `later_events`, `stopped`). A failing event is
+tried once per call.
+
 ## Remember what a person denied
 
 An agent that proposes the same thing after a person said no wastes that person's time.

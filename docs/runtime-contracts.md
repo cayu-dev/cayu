@@ -10103,6 +10103,36 @@ retried at that pace while other watchers keep running. The loop waits
 `poll_interval_seconds` after a pass that settled nothing, and logs watcher and
 store errors instead of raising.
 
+`cayu.observability.run_event_watchers_until_idle(app, watchers=None, stop=None, limit=100)`
+delivers until nothing is waiting and returns, for a worker that runs what is due
+and exits. It uses the same passes, never waits or sleeps, and returns one
+`EventWatcherIdleResult` per watcher, in order: how many events it `delivered` and
+`dead_lettered`, and the `reason` it stopped.
+
+| `reason` | Meaning |
+| --- | --- |
+| `nothing_waiting` | A read made after the call's last delivery found no event for the watcher. |
+| `held_elsewhere` | Another process, or another call in this one, has the watcher's lease. After a crash that lasts until the lease expires. |
+| `failed` | A delivery didn't succeed or dead-letter, or the watcher or a store failed. `error` says what: redacted, or only the exception's type when the call itself raised. |
+| `later_events` | Events that arrived during the call are left for the next one. |
+| `stopped` | `stop` was set or the application began to shut down first. |
+
+- Progress has one meaning in all three calls: a delivery that succeeded or was
+  dead-lettered moved the cursor. Any other delivery ends that watcher's part of the
+  call, so one call tries a failing event once, and the other watchers go on.
+- The watchers take turns, one turn each per round. A turn delivers the events that
+  existed when it began to deliver. After a delivery, every watcher that had nothing
+  waiting is looked at again, because the handler may have appended events for it.
+- There are as many rounds as watchers. That is enough for handlers that append
+  events for other watchers, in whatever order they are listed, until the chain comes
+  back to a watcher it already went through. A watcher that feeds itself, two that
+  feed each other, or one that other processes keep feeding ends as `later_events`.
+- `stop` and shutdown are noticed between passes of at most `limit` deliveries, or
+  `batch_size` when that is smaller. Cancelling the call cancels its delivery as
+  cancelling `run_event_watchers` does.
+- With nothing waiting, a call costs one cursor read and one event query for each
+  watcher.
+
 Changing a watcher filter while reusing the same watcher name changes the
 meaning of its cursor. Use a new watcher name when the event selection changes
 semantically.

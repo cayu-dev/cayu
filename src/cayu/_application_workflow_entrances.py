@@ -14,7 +14,11 @@ from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from cayu.observability.watchers import EventWatcher, EventWatcherRunResult
-from cayu.runtime._event_watcher_delivery import dispatch_event_watchers
+from cayu.runtime._event_watcher_delivery import (
+    dispatch_event_watchers,
+    newest_event_sequence,
+    next_event_watcher_sequence,
+)
 from cayu.runtime.application_lifecycle import _admitted_entrance, _tracked_entrance
 
 if TYPE_CHECKING:
@@ -87,6 +91,23 @@ class WorkflowEntrances:
             supervisor=self._event_watcher_supervisor,
             redactor=self._secret_redactor,
             project_record=self._project_persisted_event_record_for_exposure,
+        )
+
+    # The two reads run_event_watchers_until_idle adds to run_event_watchers. Admitted, so
+    # shutdown ends that call between passes and no read outlives the stores.
+    @_admitted_entrance
+    async def _next_event_watcher_sequence(self: CayuApp, watcher: EventWatcher) -> int | None:
+        return await next_event_watcher_sequence(
+            watcher,
+            get_session_store=lambda: self.session_store,
+            get_watcher_store=lambda: self.event_watcher_store,
+            supervisor=self._event_watcher_supervisor,
+        )
+
+    @_admitted_entrance
+    async def _newest_event_sequence(self: CayuApp) -> int:
+        return await newest_event_sequence(
+            lambda: self.session_store, self._event_watcher_supervisor
         )
 
     @_admitted_entrance
