@@ -15,7 +15,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from threading import Lock
+from threading import RLock
 from typing import Any, TypeVar, cast
 from weakref import finalize
 
@@ -246,7 +246,13 @@ _CURRENT_PROVIDER_DEADLINE_CONTROLLER: ContextVar[ProviderStreamDeadlineControll
 _CURRENT_PROVIDER_DEADLINE_ADMISSION: ContextVar[ProviderStreamDeadlineAdmission | None] = (
     ContextVar("cayu_provider_deadline_admission", default=None)
 )
-_PROVIDER_DEADLINE_AWAIT_OWNERS_LOCK = Lock()
+# Reentrant because garbage collection can start on a thread that holds this lock.
+# Collecting an abandoned admission or controller releases its ownership, and
+# closing an abandoned suspended read retains its operation; both take the lock
+# again on that thread. Every critical section must therefore tolerate a nested
+# release or retain at any allocation or Python call. Nothing nested reserves, so
+# a capacity check stays valid until the add that follows it.
+_PROVIDER_DEADLINE_AWAIT_OWNERS_LOCK = RLock()
 _PROVIDER_DEADLINE_AWAIT_OWNERS: set[_ProviderDeadlineAwaitOwnership] = set()
 
 

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import threading
 from collections.abc import AsyncIterator, Callable, Mapping
+from concurrent.futures import Future
 from contextlib import suppress
 from typing import Any
 
@@ -39,6 +41,7 @@ from cayu.providers.deadlines import (
     ProviderDeadlineKind,
     ProviderProgressKind,
     ProviderStreamCapacityExhausted,
+    ProviderStreamDeadlineAdmission,
     ProviderStreamDeadlineController,
     ProviderStreamDeadlineExceeded,
     ProviderStreamDeadlines,
@@ -1273,6 +1276,160 @@ async def test_configured_capacity_still_refuses_live_cleanup_ownership() -> Non
             reserve_provider_stream_cleanup(1)
     finally:
         release_provider_stream_cleanup(first)
+
+
+@pytest.fixture
+def isolated_deadline_ownership(monkeypatch: pytest.MonkeyPatch):
+    """Give the test its own owner set and lock, and collect only where it asks.
+
+    The lock is a new one of the production type, so a worker that deadlocks on
+    it fails its own test and leaves the process-wide lock usable.
+    """
+
+    was_enabled = gc.isenabled()
+    # Before the owner set is replaced: what an earlier test abandoned must be
+    # released from the real set, or its slot stays taken after this test.
+    gc.collect()
+    owners: set[Any] = set()
+    lock = provider_deadlines_module._PROVIDER_DEADLINE_AWAIT_OWNERS_LOCK
+    monkeypatch.setattr(provider_deadlines_module, "_PROVIDER_DEADLINE_AWAIT_OWNERS", owners)
+    monkeypatch.setattr(
+        provider_deadlines_module, "_PROVIDER_DEADLINE_AWAIT_OWNERS_LOCK", type(lock)()
+    )
+    gc.disable()
+    try:
+        yield owners
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def _collect_while_reserving(monkeypatch: pytest.MonkeyPatch) -> None:
+    ownership_type = provider_deadlines_module._ProviderDeadlineAwaitOwnership
+
+    def collect_then_create() -> Any:
+        gc.collect()
+        return ownership_type()
+
+    monkeypatch.setattr(
+        provider_deadlines_module, "_ProviderDeadlineAwaitOwnership", collect_then_create
+    )
+
+
+def _run_without_deadlock(operation: Callable[[], Any]) -> Any:
+    outcome: Future[Any] = Future()
+
+    def run() -> None:
+        try:
+            outcome.set_result(operation())
+        except BaseException as failure:
+            outcome.set_exception(failure)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    if worker.is_alive():
+        # The worker is stuck inside the collector, which would leave garbage
+        # collection off for the rest of the process. Let it finish, then fail.
+        with suppress(RuntimeError):
+            provider_deadlines_module._PROVIDER_DEADLINE_AWAIT_OWNERS_LOCK.release()
+        worker.join(timeout=5)
+        pytest.fail("garbage collection deadlocked on the ownership lock")
+    return outcome.result(timeout=0)
+
+
+def _abandon_in_cycle(value: object) -> None:
+    cycle: list[object] = [value]
+    cycle.append(cycle)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("abandoned", ["admission", "controller"])
+async def test_collecting_abandoned_stream_owner_during_reservation_frees_its_slot(
+    abandoned: str,
+    isolated_deadline_ownership: set[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owners = isolated_deadline_ownership
+    deadlines = ProviderStreamDeadlines(max_concurrent_streams=2)
+    if abandoned == "admission":
+        _abandon_in_cycle(ProviderStreamDeadlineAdmission(deadlines))
+    else:
+        _abandon_in_cycle(ProviderStreamDeadlineController(deadlines))
+    (abandoned_owner,) = owners
+
+    with monkeypatch.context() as patch:
+        _collect_while_reserving(patch)
+        admission = _run_without_deadlock(lambda: ProviderStreamDeadlineAdmission(deadlines))
+
+    assert abandoned_owner._released
+    assert owners == {admission._ownership}
+    second = ProviderStreamDeadlineAdmission(deadlines)
+    with pytest.raises(ProviderStreamCapacityExhausted):
+        ProviderStreamDeadlineAdmission(deadlines)
+    second.close()
+    admission.close()
+    assert not owners
+
+
+@pytest.mark.anyio
+async def test_collecting_abandoned_admission_while_retaining_read_keeps_the_read(
+    isolated_deadline_ownership: set[Any],
+) -> None:
+    class CollectingSet(set[Any]):
+        def __contains__(self, item: object) -> bool:
+            gc.collect()
+            return super().__contains__(item)
+
+    owners = isolated_deadline_ownership
+    controller = ProviderStreamDeadlineController(ProviderStreamDeadlines())
+    owner = controller._await_ownership
+    owner._awaits = CollectingSet()
+    _abandon_in_cycle(ProviderStreamDeadlineAdmission(ProviderStreamDeadlines()))
+    assert len(owners) == 2
+    read = asyncio.get_running_loop().create_future()
+
+    _run_without_deadlock(lambda: controller.retain_dispatched_operation(read))
+
+    assert owners == {owner}
+    controller.close()
+    assert owners == {owner}
+    read.set_result(None)
+    await asyncio.sleep(0)
+    assert not owners
+
+
+@pytest.mark.anyio
+async def test_collecting_suspended_read_during_reservation_retains_its_operation(
+    isolated_deadline_ownership: set[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CancellationResistantRead(asyncio.Future[None]):
+        def cancel(self, msg: Any | None = None) -> bool:
+            return False
+
+    owners = isolated_deadline_ownership
+    deadlines = ProviderStreamDeadlines(transport_idle_timeout_s=None)
+    controller = ProviderStreamDeadlineController(deadlines)
+    owner = controller._await_ownership
+    read = CancellationResistantRead()
+    waiting = controller.wait_for(read, kinds=(ProviderDeadlineKind.TRANSPORT_IDLE,))
+    waiting.send(None)
+    _abandon_in_cycle(waiting)
+    del waiting
+
+    with monkeypatch.context() as patch:
+        _collect_while_reserving(patch)
+        admission = _run_without_deadlock(lambda: ProviderStreamDeadlineAdmission(deadlines))
+
+    assert owner._awaits == {read}
+    controller.close()
+    assert owners == {owner, admission._ownership}
+    read.set_result(None)
+    await asyncio.sleep(0)
+    assert owners == {admission._ownership}
+    admission.close()
+    assert not owners
 
 
 def test_deadline_admission_rejects_capacity_drift() -> None:
