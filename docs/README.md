@@ -84,6 +84,8 @@ authoritative only where a maintained guide points to the implementation or the
 - [Data moves](data-moves.md)
 - [Storage retention](storage-retention.md)
 - [Standing agents](standing-agents.md)
+- [Send a message to a standing teammate](standing-peer-messages.md)
+- [Serve several standing inboxes](standing-worker.md)
 - [Durable one-shot task scheduling](task-scheduling.md)
 - [Durable external-event waits](external-event-waits.md)
 - [Durable task dependencies](task-graphs.md)
