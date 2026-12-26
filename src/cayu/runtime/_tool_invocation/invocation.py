@@ -161,6 +161,7 @@ from cayu.runtime._tool_invocation.terminal import (
 )
 from cayu.runtime._tool_invocation.workspace_capture import (
     _MAX_RETAINED_WORKSPACE_CAPTURE_OPERATIONS,
+    _finalize_captured_stage,
     _observe_workspace_revision,
     _record_workspace_mutation_after,
     _workspace_binding_generation_id,
@@ -1753,12 +1754,18 @@ class ToolInvocation:
                             ),
                         )
                     try:
-                        staged_event = await deferred_terminal_stager(
-                            event,
-                            outcome,
-                            allow_modification,
-                            publish_before_hooks,
-                            snapshot,
+                        staged_event = _restore_targeted_tool_invocation_event_authority(
+                            await deferred_terminal_stager(
+                                _restore_targeted_tool_invocation_event_authority(
+                                    event, tool_call, redactor=snapshot.redactor
+                                ),
+                                outcome,
+                                allow_modification,
+                                publish_before_hooks,
+                                snapshot,
+                            ),
+                            tool_call,
+                            redactor=snapshot.redactor,
                         )
                     except ToolEffectReconciliationRequired as exc:
                         uncertainty_error = exc
@@ -1914,25 +1921,15 @@ class ToolInvocation:
                         }
 
                     if capture is None:
-                        final_payload = dict(staged_event.payload)
-                        final_payload.update(workspace_capture_payload)
                         finalized_stage = (
                             staged_event
                             if uncertainty_error is not None
-                            else await deferred_terminal_capture_recorder(
-                                staged_event.model_copy(
-                                    update={"payload": final_payload}, deep=True
-                                )
+                            else await _finalize_captured_stage(
+                                staged_event,
+                                workspace_capture_payload,
+                                recorder=deferred_terminal_capture_recorder,
                             )
                         )
-                        if (
-                            finalized_stage.id != staged_event.id
-                            or workspace_observation_event_digest(finalized_stage)
-                            != staged_lifecycle.tool_outcome_event_digest
-                        ):
-                            raise RuntimeError(
-                                "Workspace capture changed the authoritative tool outcome."
-                            )
                         checkpoint = await await_workspace_observation_store_read(
                             lambda: self._session_store.load_checkpoint(session.id),
                             operation="Workspace observation failure-closure checkpoint read",
@@ -2015,23 +2012,15 @@ class ToolInvocation:
                             phase="delta-publication",
                             events=(capture.receipt_event,),
                         )
-                    final_payload = dict(staged_event.payload)
-                    final_payload.update(workspace_capture_payload)
                     finalized_stage = (
                         staged_event
                         if uncertainty_error is not None
-                        else await deferred_terminal_capture_recorder(
-                            staged_event.model_copy(update={"payload": final_payload}, deep=True)
+                        else await _finalize_captured_stage(
+                            staged_event,
+                            workspace_capture_payload,
+                            recorder=deferred_terminal_capture_recorder,
                         )
                     )
-                    if (
-                        finalized_stage.id != staged_event.id
-                        or workspace_observation_event_digest(finalized_stage)
-                        != staged_lifecycle.tool_outcome_event_digest
-                    ):
-                        raise RuntimeError(
-                            "Workspace capture changed the authoritative tool outcome."
-                        )
                     terminal_lifecycle = _workspace_observation_terminal_view(delta_published)
                     finalized_event = prepare_runtime_event(
                         _workspace_mutation_incomplete_event(

@@ -82,6 +82,7 @@ from cayu.workspaces.observation_recovery import (
     raise_workspace_observation_concurrent_control,
     restore_workspace_observation_cancellation_requests,
     workspace_observation_artifact_metadata_matches,
+    workspace_observation_event_digest,
     workspace_observation_terminal_from_delta_status,
 )
 from cayu.workspaces.revisions import (
@@ -845,6 +846,29 @@ async def _record_workspace_mutation_after(
         terminal_detail_code=terminal_detail_code,
         unsupported=unsupported,
     )
+
+
+async def _finalize_captured_stage(
+    staged: Event,
+    capture_payload: dict[str, Any],
+    *,
+    recorder: Callable[[Event], Awaitable[Event]],
+) -> Event:
+    """Record how the capture ended on the staged outcome, and nothing else.
+
+    ``staged`` must carry the runtime's authority for every field that names its
+    call: the recorder drops a claim nobody attests, and the outcome then no
+    longer equals the staged one.
+    """
+
+    finalized = await recorder(
+        staged.model_copy(update={"payload": {**staged.payload, **capture_payload}}, deep=True)
+    )
+    if finalized.id != staged.id or workspace_observation_event_digest(
+        finalized
+    ) != workspace_observation_event_digest(staged):
+        raise RuntimeError("Workspace capture changed the authoritative tool outcome.")
+    return finalized
 
 
 def _unsupported_evidence(
