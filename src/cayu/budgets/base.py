@@ -7,8 +7,9 @@ from bisect import bisect_right, insort
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal, DecimalException, Inexact, localcontext
+from decimal import MAX_PREC, Decimal, DecimalException, Inexact, localcontext
 from hashlib import sha256
+from heapq import nsmallest
 from itertools import chain
 from pathlib import Path
 from threading import Lock
@@ -84,6 +85,13 @@ from cayu.runtime._cost_accounting import CostAccountingSnapshot
 BudgetScope = Literal["app", "agent", "causal", "session", "run"]
 if TYPE_CHECKING:
     from cayu.budgets._batch import BudgetBatchMember, BudgetBatchResult
+    from cayu.budgets.reservation_reads import (
+        BudgetKeyTotal,
+        BudgetReservationCursor,
+        BudgetReservationPage,
+        ReservationListQuery,
+        ReservationRows,
+    )
 BudgetWindowKind = Literal["all_time", "rolling", "calendar"]
 BudgetCalendarPeriod = Literal["day", "week", "month"]
 BudgetAction = Literal["interrupt", "notify"]
@@ -2365,6 +2373,63 @@ class BudgetLedger(ABC):
         """
         raise NotImplementedError("Budget reservation inventory is not qualified.")
 
+    async def total_reservations(self, *, scope: BudgetScope, key: str | None) -> BudgetKeyTotal:
+        """Total what is settled and still reserved under one budget key, per limit.
+
+        Amounts are what the ledger itself counts when it admits a reservation, read
+        from one consistent snapshot. The read changes nothing: a hold whose lease ran
+        out before dispatch is reported as ``expired`` and left for the next reservation
+        to release. ``key`` is ``None`` for the scopes whose limits have no key.
+        A custom ledger that doesn't implement this read raises ``NotImplementedError``.
+        """
+
+        from cayu.budgets.reservation_reads import key_total, reservation_read_key
+
+        scope, key = reservation_read_key(scope, key)
+        return key_total(scope, key, await self._count_key_reservations(scope, key))
+
+    async def _count_key_reservations(
+        self, scope: BudgetScope, key: str | None
+    ) -> dict[tuple[str, str, str], _CountedReservations]:
+        """Count a key's reservations by limit id, stored window and currency."""
+
+        raise NotImplementedError("This budget ledger does not total reservations by key.")
+
+    async def list_reservations(
+        self,
+        *,
+        scope: BudgetScope,
+        key: str | None,
+        agent_name: str | None = None,
+        status: BudgetReservationStatus | None = None,
+        after: BudgetReservationCursor | None = None,
+        limit: int = 100,
+    ) -> BudgetReservationPage:
+        """List the reservations under one budget key, oldest first.
+
+        Pass a page's ``next_cursor`` as ``after`` for the next one. A walk returns every
+        reservation that existed when it began exactly once, whatever is reserved or
+        settled meanwhile, and one added during the walk at most once. A ``status``
+        filter reads each reservation's status as its page is read.
+        A custom ledger that doesn't implement this read raises ``NotImplementedError``.
+        """
+
+        from cayu.budgets.reservation_reads import reservation_list_query, reservation_page
+
+        query = reservation_list_query(
+            scope=scope, key=key, agent_name=agent_name, status=status, after=after, limit=limit
+        )
+        return reservation_page(
+            await self._read_key_reservations(query),
+            limit=query.limit,
+            ttl_seconds=self.reservation_ttl_seconds,
+        )
+
+    async def _read_key_reservations(self, query: ReservationListQuery) -> ReservationRows:
+        """Read a page's rows and, when there is a next page, that page's first row."""
+
+        raise NotImplementedError("This budget ledger does not list reservations by key.")
+
     @abstractmethod
     async def load_settlement(self, settlement_id: str) -> BudgetSettlementRecord | None:
         """Load one exact durable terminal transition by stable identity."""
@@ -3060,6 +3125,57 @@ class InMemoryBudgetLedger(BudgetLedger):
             start = 0 if after is None else bisect_right(indexed, after)
             keys = indexed[start : start + limit]
             return tuple(self._records[key].model_copy(deep=True) for key in keys)
+
+    async def _count_key_reservations(
+        self, scope: BudgetScope, key: str | None
+    ) -> dict[tuple[str, str, str], _CountedReservations]:
+        async with self._lock:
+            now = self._clock()
+            by_limit: dict[tuple[str, str, str], list[BudgetReservationRecord]] = {}
+            for record in self._records.values():
+                if record.scope == scope and record.key == key:
+                    limit = (record.budget_limit_id, record.window.storage_key, record.currency)
+                    by_limit.setdefault(limit, []).append(record)
+            return {
+                limit: _counted_reservations(
+                    records,
+                    window=records[0].window,
+                    now=now,
+                    expired_before=_expired_before(now, self._reservation_ttl_seconds),
+                )
+                for limit, records in by_limit.items()
+            }
+
+    async def _read_key_reservations(self, query: ReservationListQuery) -> ReservationRows:
+        from cayu.budgets.reservation_reads import ReservationRows
+
+        def position(record: BudgetReservationRecord) -> tuple[datetime, str]:
+            return record.created_at, record.reservation_id
+
+        async with self._lock:
+            now = self._clock()
+            records = nsmallest(
+                query.limit + 1,
+                (
+                    record
+                    for record in self._records.values()
+                    if record.scope == query.scope
+                    and record.key == query.key
+                    and query.agent_name in (None, record.agent_name)
+                    and query.status in (None, record.status)
+                    and (
+                        query.after is None
+                        or position(record) > (query.after.created_at, query.after.reservation_id)
+                    )
+                ),
+                key=position,
+            )
+            rows = []
+            for record in records:
+                settled = self._settlements.get(budget_settlement_id(record.reservation_id))
+                kind = None if settled is None else settled.settlement_kind
+                rows.append((record.model_copy(deep=True), kind))
+            return ReservationRows(rows, accounting_now=now, lease_now=now)
 
     async def list_pending_settlements(
         self,
@@ -4744,26 +4860,98 @@ def budget_price(
     )
 
 
+class _CountedReservations(NamedTuple):
+    """What a limit's reservations come to, by how each one counts."""
+
+    settled: Decimal
+    reserved: Decimal
+    expired: Decimal
+
+    @property
+    def used(self) -> Decimal:
+        """What counts against the limit."""
+
+        return _exact_sum((self.settled, self.reserved))
+
+
+def _exact_sum(amounts: Iterable[Decimal]) -> Decimal:
+    """Add amounts without rounding to the caller's Decimal precision."""
+
+    with localcontext(prec=MAX_PREC):
+        return sum(amounts, Decimal("0"))
+
+
+def _reservation_share(
+    record: BudgetReservationRecord,
+    *,
+    since: datetime | None,
+    until: datetime | None,
+    expired_before: datetime | None,
+) -> tuple[Literal["settled", "reserved", "expired", "none"], Decimal]:
+    """How one reservation counts against its limit, and for how much.
+
+    The SQL ledgers apply the same rule in ``_counted_reservations``. ``expired_before``
+    is ``None`` where expired holds were already released, as admission does first.
+    """
+
+    if record.status == "active":
+        if (
+            expired_before is not None
+            and record.dispatch_id is None
+            and record.updated_at <= expired_before
+        ):
+            return "expired", record.reserved_amount
+        return "reserved", record.reserved_amount
+    if (
+        record.status != "reconciled"
+        or (since is not None and record.updated_at < since)
+        or (until is not None and record.updated_at >= until)
+    ):
+        return "none", Decimal("0")
+    return "settled", record.actual_amount or Decimal("0")
+
+
+def _counted_reservations(
+    records: Iterable[BudgetReservationRecord],
+    *,
+    window: BudgetWindow,
+    now: datetime | None,
+    expired_before: datetime | None = None,
+) -> _CountedReservations:
+    since, until = window.bounds(now=now)
+    totals = dict.fromkeys(("settled", "reserved", "expired", "none"), Decimal("0"))
+    with localcontext(prec=MAX_PREC):
+        for record in records:
+            share, amount = _reservation_share(
+                record, since=since, until=until, expired_before=expired_before
+            )
+            totals[share] += amount
+    return _CountedReservations(totals["settled"], totals["reserved"], totals["expired"])
+
+
+def _require_limit_identities(unidentified: bool) -> None:
+    if unidentified:
+        raise RuntimeError(
+            "Budget ledger contains pre-identity reservations for this key; "
+            "exact totals cannot be verified."
+        )
+
+
+def _expired_before(now: datetime, ttl_seconds: int | None) -> datetime | None:
+    return None if ttl_seconds is None else utc_duration_cutoff(now, ttl_seconds)
+
+
 def _ledger_used_amount(
     records: Iterable[BudgetReservationRecord],
     *,
     limit: _EffectiveBudgetLimit,
     now: datetime | None = None,
 ) -> Decimal:
-    total = Decimal("0")
-    since, until = limit.window.bounds(now=now)
-    for record in records:
-        if not _reservation_matches_limit(record, limit):
-            continue
-        if record.status == "active":
-            total += record.reserved_amount
-        elif record.status == "reconciled":
-            if since is not None and record.updated_at < since:
-                continue
-            if until is not None and record.updated_at >= until:
-                continue
-            total += record.actual_amount or Decimal("0")
-    return total
+    return _counted_reservations(
+        (record for record in records if _reservation_matches_limit(record, limit)),
+        window=limit.window,
+        now=now,
+    ).used
 
 
 def _reservation_matches_limit(record: BudgetReservationRecord, limit: BudgetLimit) -> bool:

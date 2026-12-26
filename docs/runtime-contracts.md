@@ -12887,6 +12887,47 @@ settlement queries must honor `BudgetSettlementCursor` as a strict,
 deterministically ordered keyset boundary and return no more than the requested
 page size.
 
+Two reads answer for a budget key, on every built-in ledger alike:
+
+- `total_reservations(scope=..., key=...)` returns a `BudgetKeyTotal` with one
+  `BudgetLimitTotal` per limit reserved against: its window, currency, and the
+  `settled`, `reserved` and `expired` amounts. `counted` is `settled` plus
+  `reserved`, which is what the ledger adds the next reservation to.
+- `list_reservations(scope=..., key=..., agent_name=..., status=...)` returns a page
+  of `BudgetReservationEntry` values, oldest first, each with its reservation
+  record, settlement kind and `counted` amount. Pass `next_cursor` back as `after`.
+
+Both count as admission does. An active reservation counts at what it reserved,
+also when it was dispatched and its worker was lost. A reconciled one counts at what
+it settled, a conservative settlement included, while that lies inside the limit's
+window. A released one counts for nothing, and so does a hold whose lease ran out
+before dispatch: the reads report it as `expired`, and leave releasing it to the next
+reservation. Totals are exact decimals read from one snapshot.
+
+Limits are never added together, because they can differ in currency and window, and
+a call covered by two limits of one key reserves against both. When no two limits
+covered the same call, add them for one currency:
+
+```python
+total = await ledger.total_reservations(scope="causal", key=causal_budget_id)
+charged = sum((line.counted for line in total.limits if line.currency == "USD"), Decimal(0))
+```
+
+A key with nothing recorded has no limits, so it has no currency either, and this sum
+is zero. A walk through the pages returns every reservation that existed when it began
+exactly once, whatever is reserved or settled meanwhile. Each read goes through the
+key's own reservations, and no others. Like every other ledger read, these cover the
+whole ledger and apply no per-caller access scope; an application that shows them to a
+user checks first that the key is theirs. A custom ledger that doesn't implement them
+raises `NotImplementedError`.
+
+To read a SQLite ledger another process writes, open it with
+`SQLiteBudgetLedger(path, schema_mode=SchemaMode.VALIDATE, read_only=True)`. It never
+creates or migrates the file, and answers as an empty ledger only while the file has no
+budget ledger table and no recorded schema revision. A missing file, ledger tables without a
+recorded revision, and an older or half-applied schema are errors, never zero. Give it the
+writer's `reservation_ttl_seconds`.
+
 `InMemoryBudgetLedger` is the default and is only strict inside one process.
 Multi-worker apps that need hard shared caps should pass `SQLiteBudgetLedger`
 or their own `BudgetLedger` implementation. Reservation amounts are

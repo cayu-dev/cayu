@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections.abc import Callable
 from datetime import datetime
-from decimal import Decimal
+from decimal import MAX_PREC, Decimal, localcontext
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,18 +27,23 @@ from cayu.budgets.base import (
     BudgetReservationIdentityConflict,
     BudgetReservationRecord,
     BudgetReservationResult,
+    BudgetScope,
     BudgetSettlementCursor,
     BudgetSettlementFallback,
     BudgetSettlementRecord,
+    BudgetWindow,
     _budget_reservation_amount,
     _budget_settlement_record,
     _copy_budget_settlement_cursor,
+    _CountedReservations,
     _EffectiveBudgetLimit,
     _ensure_effective_budget_limit,
+    _expired_before,
     _expired_reservation_reason,
     _reconciled_record,
     _reconciliation_from_record,
     _released_record,
+    _require_limit_identities,
     _reservation_is_expired,
     _reservation_result,
     _utc_datetime,
@@ -47,9 +52,11 @@ from cayu.budgets.base import (
     _validate_reservation_ttl,
     _validate_settlement_page_limit,
     copy_budget_settlement_fallback,
+    copy_budget_window,
     new_budget_reservation_id,
 )
 from cayu.budgets.billing import BillingIdentity, copy_billing_identity
+from cayu.budgets.reservation_reads import ReservationListQuery, ReservationRows
 from cayu.execution_units import (
     ModelAttemptIdentity,
     copy_model_attempt_identity,
@@ -63,6 +70,20 @@ from . import _sqlite_support as sqlite_support
 from . import migrations as schema
 
 _SQLITE_MIN_REQUIRED_REVISION = 109
+_RECORD_COLUMNS = """
+    reservation_id, budget_limit_id, model_step_id, model_attempt_id,
+    scope, budget_key, budget_window, currency, session_id,
+    agent_name, environment_name, provider_name, model,
+    billing_identity_json, settlement_event_payload_json, settlement_fallback_json,
+    dispatch_id, dispatched_at, reserved_amount, actual_amount,
+    status, reason, created_at, updated_at
+"""
+
+
+def _key_filter(scope: BudgetScope, key: str | None) -> tuple[str, list[str]]:
+    if key is None:
+        return "scope = ? AND budget_key IS NULL", [scope]
+    return "scope = ? AND budget_key = ?", [scope, key]
 
 
 class SQLiteBudgetLedger(BudgetLedger):
@@ -81,7 +102,18 @@ class SQLiteBudgetLedger(BudgetLedger):
         clock: Callable[[], datetime] | None = None,
         reservation_ttl_seconds: int | None = DEFAULT_RESERVATION_TTL_SECONDS,
         schema_mode: schema.SchemaMode = schema.SchemaMode.CREATE,
+        read_only: bool = False,
     ) -> None:
+        """Open the ledger at ``path``.
+
+        ``read_only=True`` reads a ledger another process writes. It never creates or
+        migrates the file, requires ``schema_mode=SchemaMode.VALIDATE``, and its writes
+        fail. While the file has no ledger table and no recorded schema revision, its
+        reads answer as an empty ledger does. A missing file is an error, since the path
+        may be wrong, and so are ledger tables without a recorded revision. Pass the writer's
+        ``reservation_ttl_seconds``, which decides which holds count as expired.
+        """
+
         require_sqlite_store_allowed("SQLiteBudgetLedger")
         if isinstance(path, Path):
             db_path = path
@@ -91,11 +123,28 @@ class SQLiteBudgetLedger(BudgetLedger):
             raise TypeError("SQLiteBudgetLedger path must be a string or Path.")
         if not isinstance(schema_mode, schema.SchemaMode):
             raise TypeError("schema_mode must be a SchemaMode.")
+        if type(read_only) is not bool:
+            raise TypeError("read_only must be a bool.")
+        if read_only and schema_mode is not schema.SchemaMode.VALIDATE:
+            raise ValueError("read_only SQLite stores require schema_mode=validate.")
 
         self.path = db_path
         self._lock = TimedStoreLock()
         self._clock = utc_clock(clock)
         self._reservation_ttl_seconds = _validate_reservation_ttl(reservation_ttl_seconds)
+        self._awaiting_schema = read_only
+        if read_only:
+            self._connection = (
+                sqlite_connection.connect(db_path, read_only=True)
+                if sqlite_support.current_diagnostic_store_inspection() is None
+                else sqlite_connection.connect_read_only_inspection(db_path)
+            )
+            try:
+                self._has_no_tables_unlocked()
+            except BaseException:
+                self._connection.close()
+                raise
+            return
         self._connection = sqlite_connection.connect(db_path)
         self._connection.row_factory = sqlite3.Row
         sqlite_support.reconcile_schema(
@@ -103,6 +152,45 @@ class SQLiteBudgetLedger(BudgetLedger):
             schema_mode,
             app_min_supported=_SQLITE_MIN_REQUIRED_REVISION,
         )
+
+    def _has_no_tables_unlocked(self) -> bool:
+        """Whether a read-only ledger's file still waits for its writer to create tables.
+
+        Only a file without any ledger table proves that nothing was reserved. Both checks
+        read one snapshot, so a writer creating the tables between them can't look like a
+        ledger that lost its schema record.
+        """
+
+        if not self._awaiting_schema:
+            return False
+        with sqlite_connection._transaction(self._connection, begin_immediate=False):
+            try:
+                sqlite_support.reconcile_schema(
+                    self._connection,
+                    schema.SchemaMode.VALIDATE,
+                    app_min_supported=_SQLITE_MIN_REQUIRED_REVISION,
+                )
+            except schema.SchemaUninitialized as error:
+                table = self._connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND (name GLOB 'cayu_budget_*' OR name = 'budget_reservations') LIMIT 1"
+                ).fetchone()
+                if table is None:
+                    return True
+                raise schema.SchemaUninitialized(
+                    f"Budget ledger table {table[0]} exists, but the file has no record of its "
+                    "Cayu schema revision, so its reservations cannot be read. Restore a copy "
+                    "that has its cayu_schema_migrations rows. For a ledger from before "
+                    "revisions were recorded, back up the file and run `cayu storage migrate`."
+                ) from error
+        self._awaiting_schema = False
+        return False
+
+    def _pin_snapshot_unlocked(self) -> datetime:
+        """Fix what the open read transaction sees, and return the time it is judged at."""
+
+        self._connection.execute("SELECT 1 FROM cayu_budget_reservations LIMIT 1").fetchone()
+        return self._clock()
 
     @property
     def reservation_ttl_seconds(self) -> int | None:
@@ -659,6 +747,8 @@ class SQLiteBudgetLedger(BudgetLedger):
     async def load_settlement(self, settlement_id: str) -> BudgetSettlementRecord | None:
         settlement_id = require_clean_nonblank(settlement_id, "settlement_id")
         async with self._lock:
+            if self._has_no_tables_unlocked():
+                return None
             row = self._connection.execute(
                 """
                 SELECT settlement_json, event_published
@@ -675,6 +765,8 @@ class SQLiteBudgetLedger(BudgetLedger):
     ) -> BudgetReservationRecord | None:
         reservation_id = require_clean_nonblank(reservation_id, "reservation_id")
         async with self._lock:
+            if self._has_no_tables_unlocked():
+                return None
             try:
                 record = self._load_record_unlocked(reservation_id)
             except KeyError:
@@ -698,6 +790,85 @@ class SQLiteBudgetLedger(BudgetLedger):
                 ).fetchall()
                 return tuple(self._load_record_unlocked(row[0]) for row in rows)
 
+    async def _count_key_reservations(
+        self, scope: BudgetScope, key: str | None
+    ) -> dict[tuple[str, str, str], _CountedReservations]:
+        where, parameters = _key_filter(scope, key)
+
+        def count(
+            connection: sqlite3.Connection,
+        ) -> dict[tuple[str, str, str], _CountedReservations]:
+            if self._has_no_tables_unlocked():
+                return {}
+            with sqlite_connection._transaction(connection, begin_immediate=False):
+                now = self._pin_snapshot_unlocked()
+                limits = connection.execute(
+                    "SELECT DISTINCT budget_limit_id, budget_window, currency, "
+                    "budget_limit_id IS NULL AND status IN ('active', 'reconciled') "
+                    f"FROM cayu_budget_reservations WHERE {where}",
+                    parameters,
+                ).fetchall()
+                _require_limit_identities(any(row[3] for row in limits))
+                return {
+                    (limit_id, window, currency): self._counted_reservations_unlocked(
+                        limit_id,
+                        copy_budget_window(window),
+                        now=now,
+                        expired_before=_expired_before(now, self._reservation_ttl_seconds),
+                        recorded_as=(window, currency),
+                    )
+                    for limit_id, window, currency, _ in limits
+                    if limit_id is not None
+                }
+
+        return await sqlite_connection._run_off_thread_with_connection_ownership(
+            self._lock, self._connection, count, interrupt_on_cancellation=True
+        )
+
+    async def _read_key_reservations(self, query: ReservationListQuery) -> ReservationRows:
+        where, parameters = _key_filter(query.scope, query.key)
+        if query.agent_name is not None:
+            where += " AND agent_name = ?"
+            parameters.append(query.agent_name)
+        if query.status is not None:
+            where += " AND status = ?"
+            parameters.append(query.status)
+        if query.after is not None:
+            where += " AND (created_at, reservation_id) > (?, ?)"
+            parameters.append(sqlite_records.format_datetime(query.after.created_at))
+            parameters.append(query.after.reservation_id)
+
+        def read(connection: sqlite3.Connection) -> ReservationRows:
+            if self._has_no_tables_unlocked():
+                return ReservationRows((), accounting_now=self._clock(), lease_now=self._clock())
+            with sqlite_connection._transaction(connection, begin_immediate=False):
+                now = self._pin_snapshot_unlocked()
+                rows = connection.execute(
+                    f"""
+                    SELECT {_RECORD_COLUMNS},
+                           (SELECT json_extract(settlement_json, '$.settlement_kind')
+                            FROM cayu_budget_settlements
+                            WHERE cayu_budget_settlements.reservation_id
+                                  = cayu_budget_reservations.reservation_id) AS settlement_kind
+                    FROM cayu_budget_reservations
+                    WHERE reservation_id IN (
+                        SELECT reservation_id FROM cayu_budget_reservations
+                        WHERE {where} ORDER BY created_at, reservation_id LIMIT ?
+                    )
+                    ORDER BY created_at, reservation_id
+                    """,
+                    (*parameters, query.limit + 1),
+                ).fetchall()
+            return ReservationRows(
+                [(self._record_from_row(row), row["settlement_kind"]) for row in rows],
+                accounting_now=now,
+                lease_now=now,
+            )
+
+        return await sqlite_connection._run_off_thread_with_connection_ownership(
+            self._lock, self._connection, read, interrupt_on_cancellation=True
+        )
+
     async def list_pending_settlements(
         self,
         *,
@@ -710,6 +881,8 @@ class SQLiteBudgetLedger(BudgetLedger):
         after = _copy_budget_settlement_cursor(after)
         limit = _validate_settlement_page_limit(limit)
         async with self._lock:
+            if self._has_no_tables_unlocked():
+                return []
             filters = ["event_published = 0"]
             parameters: list[object] = []
             if session_id is not None:
@@ -834,9 +1007,33 @@ class SQLiteBudgetLedger(BudgetLedger):
                 "Budget ledger contains pre-identity reservations for this limit; "
                 "exact capacity cannot be verified."
             )
+        return self._counted_reservations_unlocked(
+            limit.budget_limit_id, limit.window, now=now
+        ).used
+
+    def _counted_reservations_unlocked(
+        self,
+        budget_limit_id: str,
+        window: BudgetWindow,
+        *,
+        now: datetime,
+        expired_before: datetime | None = None,
+        recorded_as: tuple[str, str] | None = None,
+    ) -> _CountedReservations:
+        """Apply ``_reservation_share`` to one limit's rows without holding them all.
+
+        ``recorded_as`` keeps to the rows recorded with that window and currency.
+        """
+
+        since, until = window.bounds(now=now)
+        cutoff = sqlite_records.format_optional_datetime(since)
+        upper_cutoff = sqlite_records.format_optional_datetime(until)
+        lease_cutoff = sqlite_records.format_optional_datetime(expired_before)
+        recorded_window, recorded_currency = recorded_as or (None, None)
         rows = self._connection.execute(
             """
-            SELECT reserved_amount, actual_amount, status
+            SELECT reserved_amount, actual_amount, status,
+                   dispatch_id IS NULL AND updated_at <= ? AS expired
             FROM cayu_budget_reservations
             WHERE budget_limit_id = ?
               AND status IN ('active', 'reconciled')
@@ -848,22 +1045,30 @@ class SQLiteBudgetLedger(BudgetLedger):
                         AND (? IS NULL OR updated_at < ?)
                     )
               )
+              AND (? IS NULL OR (budget_window = ? AND currency = ?))
             """,
             (
-                limit.budget_limit_id,
+                lease_cutoff,
+                budget_limit_id,
                 cutoff,
                 cutoff,
                 upper_cutoff,
                 upper_cutoff,
+                recorded_window,
+                recorded_window,
+                recorded_currency,
             ),
-        ).fetchall()
-        total = Decimal("0")
-        for row in rows:
-            if row["status"] == "active":
-                total += Decimal(row["reserved_amount"])
-            elif row["status"] == "reconciled":
-                total += Decimal(row["actual_amount"] or "0")
-        return total
+        )
+        settled = reserved = expired = Decimal("0")
+        with localcontext(prec=MAX_PREC):
+            for row in rows:
+                if row["status"] == "reconciled":
+                    settled += Decimal(row["actual_amount"] or "0")
+                elif row["expired"]:
+                    expired += Decimal(row["reserved_amount"])
+                else:
+                    reserved += Decimal(row["reserved_amount"])
+        return _CountedReservations(settled=settled, reserved=reserved, expired=expired)
 
     def _reap_expired_unlocked(
         self,
@@ -1017,15 +1222,8 @@ class SQLiteBudgetLedger(BudgetLedger):
 
     def _load_record_unlocked(self, reservation_id: str) -> BudgetReservationRecord:
         row = self._connection.execute(
-            """
-            SELECT reservation_id, budget_limit_id, model_step_id, model_attempt_id,
-                   scope, budget_key, budget_window,
-                   currency, session_id,
-                   agent_name, environment_name, provider_name, model,
-                   billing_identity_json, settlement_event_payload_json,
-                   settlement_fallback_json, dispatch_id, dispatched_at,
-                   reserved_amount, actual_amount,
-                   status, reason, created_at, updated_at
+            f"""
+            SELECT {_RECORD_COLUMNS}
             FROM cayu_budget_reservations
             WHERE reservation_id = ?
             """,
@@ -1033,6 +1231,10 @@ class SQLiteBudgetLedger(BudgetLedger):
         ).fetchone()
         if row is None:
             raise KeyError(f"Budget reservation not found: {reservation_id}")
+        return self._record_from_row(row)
+
+    @staticmethod
+    def _record_from_row(row: sqlite3.Row) -> BudgetReservationRecord:
         if row["budget_limit_id"] is None:
             raise RuntimeError(
                 "Budget reservation predates durable budget-limit identity and "

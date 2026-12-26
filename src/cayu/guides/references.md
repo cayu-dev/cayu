@@ -481,6 +481,11 @@ starting a new count: what it has reserved and spent in its window counts agains
 the new amount. Without a reservation, or with the default
 in-memory ledger, an app-scope limit is not a hard cap across processes.
 
+To see what a shared budget has spent and still holds, ask the ledger, not its tables:
+`await app.budget_ledger.total_reservations(scope="causal", key=budget_id)` gives the
+settled, reserved and expired amounts of each limit under the key, and
+`list_reservations(...)` pages through the reservations, by agent or status.
+
 A call your code makes through a provider's own SDK spends the same money. Charge
 it to the same budgets with `BudgetCharges`: reserve its worst case before you send
 it, then settle what the provider reported:

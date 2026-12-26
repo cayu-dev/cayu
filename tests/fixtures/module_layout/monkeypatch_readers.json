@@ -3177,7 +3177,7 @@
     "cayu.storage._producer_retirement:postgres_retirement",
     "cayu.storage._stored_event_verification:verify_postgres_events",
     "cayu.storage._zero_work_interruption:postgres_terminalize",
-    "cayu.storage.budget_postgres:PostgresBudgetLedger._load_record",
+    "cayu.storage.budget_postgres:PostgresBudgetLedger._record_from_row",
     "cayu.storage.budget_postgres:PostgresBudgetLedger._settlement_from_row",
     "cayu.storage.knowledge_postgres:_knowledge_chunk_from_row",
     "cayu.storage.knowledge_postgres:_knowledge_entry_from_row",
