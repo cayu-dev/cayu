@@ -134,6 +134,45 @@ def _sealed_publication_scope() -> KnowledgePublicationScope:
 _SEALED_OVERLAY_PUBLICATION_SCOPE = _sealed_publication_scope()
 
 
+def bind_resource_handles(
+    *,
+    workspace: Any,
+    runner: Any,
+    secret_scope: invocation_secrets.InvocationSecretTracker,
+    mutation_owner: InvocationWorkspaceMutationOwner | None,
+    observe_runner_execution: Callable[
+        [Literal["started", "completed"], dict[str, Any], int], Awaitable[None]
+    ],
+    publish_arguments: bool,
+    unconfirmed_stops: set[_InvocationInteractiveProcesses],
+    observe_direct_mutation: Callable[[str, str, object], None] | None = None,
+    allow_private_browser_profile_io: bool = False,
+    allow_private_browser_control_io: bool = False,
+) -> tuple[Any, Any]:
+    """Wrap one workspace and one runner as the handles a tool gets."""
+
+    return (
+        invocation_workspace_handle(
+            workspace,
+            redactor_snapshot_provider=secret_scope.snapshot,
+            capture_observer=secret_scope.record_ambiguous_output_capture,
+            mutation_owner=mutation_owner,
+            direct_mutation_observer=observe_direct_mutation,
+        ),
+        invocation_runner_handle(
+            runner,
+            redactor_snapshot_provider=secret_scope.snapshot,
+            ambiguous_capture_observer=secret_scope.record_ambiguous_output_capture,
+            mutation_owner=mutation_owner,
+            execution_observer=observe_runner_execution,
+            publish_execution_arguments=publish_arguments,
+            unconfirmed_stops=unconfirmed_stops,
+            allow_private_browser_profile_io=allow_private_browser_profile_io,
+            allow_private_browser_control_io=allow_private_browser_control_io,
+        ),
+    )
+
+
 class ToolInvocationResources:
     """Create scoped resource handles and retain abandoned secret resolutions."""
 
@@ -257,6 +296,23 @@ class ToolInvocationResources:
             type(registered_tool.tool) is BrowserSessionTool
             and registered_tool.tool.browser_profile is not None
         )
+        workspace_handle, runner_handle = bind_resource_handles(
+            workspace=raw_workspace,
+            runner=_runner(registered_environment),
+            secret_scope=invocation_secret_scope,
+            mutation_owner=workspace_mutation_owner,
+            observe_runner_execution=observe_runner_execution,
+            publish_arguments=registered_tool.publish_arguments,
+            unconfirmed_stops=self._unconfirmed_process_stops,
+            observe_direct_mutation=direct_workspace_mutations.record,
+            allow_private_browser_profile_io=allow_private_browser_profile_io,
+            allow_private_browser_control_io=(
+                type(registered_tool.tool) is BrowserSessionTool
+                and invocation_context is not None
+                and registered_environment is not None
+                and registered_environment.live_allocation_fingerprint is not None
+            ),
+        )
         tool_context = ToolContext(
             image_decode_limits=(
                 self._image_decode_policy.as_dict() if self._image_decode_policy else None
@@ -269,36 +325,13 @@ class ToolInvocationResources:
             workspace_id=_workspace_id(registered_environment),
             artifact_store_id=_artifact_store_id(registered_environment),
             idempotency_key=idempotency_key,
-            workspace=invocation_workspace_handle(
-                raw_workspace,
-                redactor_snapshot_provider=invocation_secret_scope.snapshot,
-                capture_observer=invocation_secret_scope.record_ambiguous_output_capture,
-                mutation_owner=workspace_mutation_owner,
-                direct_mutation_observer=direct_workspace_mutations.record,
-            ),
+            workspace=workspace_handle,
             artifact_store=invocation_artifact_store_handle(
                 raw_artifact_store,
                 redactor_snapshot_provider=invocation_secret_scope.snapshot,
                 capture_observer=invocation_secret_scope.record_ambiguous_output_capture,
             ),
-            runner=invocation_runner_handle(
-                _runner(registered_environment),
-                redactor_snapshot_provider=invocation_secret_scope.snapshot,
-                ambiguous_capture_observer=(
-                    invocation_secret_scope.record_ambiguous_output_capture
-                ),
-                mutation_owner=workspace_mutation_owner,
-                execution_observer=observe_runner_execution,
-                publish_execution_arguments=registered_tool.publish_arguments,
-                unconfirmed_stops=self._unconfirmed_process_stops,
-                allow_private_browser_profile_io=allow_private_browser_profile_io,
-                allow_private_browser_control_io=(
-                    type(registered_tool.tool) is BrowserSessionTool
-                    and invocation_context is not None
-                    and registered_environment is not None
-                    and registered_environment.live_allocation_fingerprint is not None
-                ),
-            ),
+            runner=runner_handle,
             invocation_secret_redactor=redactor_provider,
             invocation_secret_snapshot_provider=invocation_secret_scope.snapshot,
             invocation_secret_capture_observer=(
