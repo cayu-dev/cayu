@@ -1,0 +1,77 @@
+"""Where a proposed call stands, for ``CayuApp.read_tool_call_proposal``.
+
+The session's events say what happened to the call. Ending the session, by a close, a
+stop or a denial that can't continue it, is written to its checkpoint before the events
+that say so, and a process can die in between. Until they are all there, only the
+checkpoint says how the session ended.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from cayu.approvals.proposals import ToolCallProposalOutcome, ToolCallProposalStatus
+from cayu.runtime._approval_refusal import approval_refusal
+from cayu.runtime._session_abandonment import (
+    abandoned_session_from_checkpoint,
+    with_recorded_ending,
+)
+from cayu.runtime._session_queries import query_all_event_records
+from cayu.runtime._tool_call_proposals import TOOL_CALL_PROPOSAL_PROVIDER_NAME
+from cayu.sessions._pending_approval_reader import PENDING_TOOL_APPROVAL_CHECKPOINT_KEY
+from cayu.sessions.event_queries import EventQuery
+from cayu.sessions.records import SessionStatus
+
+if TYPE_CHECKING:
+    from cayu.applications import CayuApp
+    from cayu.events import Event
+
+
+async def _public_events(app: CayuApp, session_id: str) -> list[Event]:
+    records = await query_all_event_records(
+        app.session_store, EventQuery(session_id=session_id, limit=1000)
+    )
+    return [app._project_persisted_event_record_for_exposure(record).event for record in records]
+
+
+async def read_tool_call_proposal(app: CayuApp, session_id: str) -> ToolCallProposalOutcome | None:
+    """See ``CayuApp.read_tool_call_proposal``."""
+
+    if type(session_id) is not str or not session_id.strip():
+        raise ValueError("session_id must be a non-blank string.")
+    session = await app.session_store.load(session_id)
+    if session is None:
+        return None
+    if session.provider_name != TOOL_CALL_PROPOSAL_PROVIDER_NAME:
+        raise ValueError(f"Session {session_id} is not a tool-call proposal.")
+    events = await _public_events(app, session_id)
+    outcome = ToolCallProposalOutcome.from_events(events)
+    pending = outcome.status is ToolCallProposalStatus.PENDING_APPROVAL
+    if outcome.status is not ToolCallProposalStatus.UNSETTLED and (
+        outcome.abandoned or session.status is SessionStatus.COMPLETED
+    ):
+        # The events tell all of it: what a settled call ordinarily reads as.
+        return outcome
+    checkpoint = await app.session_store.load_checkpoint(session_id) or {}
+    if pending and PENDING_TOOL_APPROVAL_CHECKPOINT_KEY in checkpoint:
+        return outcome.model_copy(update={"approval_refusal": await approval_refusal(app, session)})
+    record = abandoned_session_from_checkpoint(checkpoint)
+    if record is not None:
+        session = await app.session_store.load(session_id) or session
+    if record is not None or pending:
+        # The wait ended after the events were read, or its events aren't all written yet.
+        events = await _public_events(app, session_id)
+        if record is not None:
+            events = [
+                event.model_copy(update={"payload": app.redact_json(event.payload)})
+                for event in with_recorded_ending(events, session, record)
+            ]
+        outcome = ToolCallProposalOutcome.from_events(events)
+    if record is not None:
+        outcome = outcome.model_copy(update={"abandoned": True})
+    if outcome.status is ToolCallProposalStatus.PENDING_APPROVAL:
+        return outcome.model_copy(update={"status": ToolCallProposalStatus.UNSETTLED})
+    return outcome
+
+
+__all__ = ["read_tool_call_proposal"]

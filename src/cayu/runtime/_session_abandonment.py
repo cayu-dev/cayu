@@ -521,6 +521,52 @@ def _recorded_close(record: dict[str, Any]) -> tuple[str, ResolutionActor | None
     )
 
 
+def with_recorded_ending(
+    events: list[Event], session: Session, record: dict[str, Any]
+) -> list[Event]:
+    """``events`` of an ended session, with all that its record says was still to publish.
+
+    Abandoning a session ends it in one write and publishes the events in later ones: a
+    denial that could not continue its session has two, and whoever finishes for a process
+    that died may write the second one first. Whichever are there count, once, in the order
+    of the ending. Those added here are never stored. They leave out private identifiers,
+    and the denial's result that holds them. ``session`` is read after ``record``.
+    """
+
+    if abandoned_after_failure(record):
+        # Its earlier failure stays its last event.
+        return events
+    ending = [
+        Event(
+            type=EventType.SESSION_FAILED,
+            session_id=session.id,
+            timestamp=session.updated_at,
+            payload=abandoned_session_failure_payload(record),
+        )
+    ]
+    denial = record.get("denied_approval")
+    if denial is not None:
+        denied = Event(
+            type=EventType.TOOL_CALL_APPROVAL_DENIED,
+            session_id=session.id,
+            timestamp=datetime.fromisoformat(denial["denied_at"]),
+            payload={key: denial.get(key) for key in ("reason", "resolved_by")},
+        )
+        ending.insert(0, denied)
+
+    def publishes(event: Event, recorded: Event) -> bool:
+        if event.type != recorded.type:
+            return False
+        if event.type == EventType.SESSION_FAILED:
+            return event.payload.get("abandoned") is True
+        return event.timestamp == recorded.timestamp
+
+    before = [event for event in events if not any(publishes(event, end) for end in ending)]
+    return before + [
+        next((event for event in events if publishes(event, end)), end) for end in ending
+    ]
+
+
 # The session belongs to somebody else, who finishes what this pass left.
 _SKIPPED_FOR_AN_OWNER = frozenset(
     {

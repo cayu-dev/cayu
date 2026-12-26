@@ -83,7 +83,7 @@ class ToolCallProposalStatus(StrEnum):
     CLOSED = "closed"
     """``close_session`` ended the session before the call ran; it never will."""
     UNSETTLED = "unsettled"
-    """The session stopped before the call settled, for example on an interruption."""
+    """The session stopped, or someone answered the approval, before the call settled."""
 
 
 _TERMINAL_STATUS: dict[str, ToolCallProposalStatus] = {
@@ -115,6 +115,14 @@ def _actor(value: object) -> ResolutionActor | None:
         return None
 
 
+def _records_a_decision(event: Event) -> bool:
+    """Whether the session continued to carry out a decision on the call's approval."""
+
+    return event.type == EventType.SESSION_RESUMED and (
+        type(event.payload.get("approval_id")) is str and type(event.payload.get("decision")) is str
+    )
+
+
 def _is_deliberate_close(payload: Mapping[str, Any]) -> bool:
     """Whether ``close_session`` ended the session, unknown tool outcome or not."""
 
@@ -131,7 +139,9 @@ class ToolCallProposalOutcome(BaseModel):
 
     ``decided_by`` and ``decided_at`` say who answered the approval and when, on an
     approved call too, whatever became of it. An expiry is decided by a ``SYSTEM``
-    actor. ``decided_by`` is ``None`` when the decision named nobody.
+    actor. ``decided_by`` is ``None`` when the decision named nobody. An ``unsettled``
+    call with ``decided_at`` was answered, and stopped before the answer was carried out
+    or before the tool's result was recorded.
 
     ``closed_by`` and ``closed_at`` are set when ``close_session`` ended the session
     before the call settled, with that close's ``reason``. The status is ``closed``
@@ -153,8 +163,10 @@ class ToolCallProposalOutcome(BaseModel):
 
     ``approval_refusal`` says why approving a ``pending_approval`` call would be
     refused by the application that read it, for example after a deploy changed the
-    tool's ``behavior_version``. Denying or closing it still works, and so does
-    approving it from a build that matches. Only ``read_tool_call_proposal`` sets it;
+    tool's ``behavior_version`` or after the session's execution deadline passed.
+    A build that matches can still approve it, and so can an approval with a new
+    ``execution_deadline`` once the session's own passed. ``docs/runtime-contracts.md``
+    says when it can be denied or closed. Only ``read_tool_call_proposal`` sets it;
     ``from_events`` has no application to ask.
     """
 
@@ -214,6 +226,22 @@ class ToolCallProposalOutcome(BaseModel):
                         session_error = reason
                     if not started and not payload.get("tool_effect_outcome_unknown"):
                         status = ToolCallProposalStatus.CLOSED
+                continue
+            waits = status is ToolCallProposalStatus.PENDING_APPROVAL
+            if (
+                event.type == EventType.SESSION_INTERRUPTED
+                and waits
+                and payload.get("interruption_type") == "operator_requested"
+            ):
+                # Someone stopped the session, which ended the approval with it.
+                status = ToolCallProposalStatus.UNSETTLED
+                continue
+            if waits and _records_a_decision(event):
+                # The call's own events follow; a run limit can stop them from coming.
+                status = ToolCallProposalStatus.UNSETTLED
+                if payload.get("expired") is not True:
+                    fields["decided_by"] = _actor(payload.get("resolved_by"))
+                    fields["decided_at"] = event.timestamp
                 continue
             if event.type == EventType.TOOL_CALL_APPROVAL_REQUESTED:
                 status = ToolCallProposalStatus.PENDING_APPROVAL
