@@ -426,41 +426,41 @@ def test_cancelled_factory_checkpoint_reports_fallback_cleanup_failure(
     )
 
 
-def test_cancelled_factory_checkpoint_read_discards_uncommitted_allocation(tmp_path):
-    class BlockingCheckpointReadStore(InMemorySessionStore):
+def test_cancelled_factory_checkpoint_write_discards_uncommitted_allocation(tmp_path):
+    class BlockingCheckpointWriteStore(InMemorySessionStore):
         invocation_lifecycle_command_version = 1
 
         def __init__(self) -> None:
             super().__init__()
-            self.block_next_checkpoint_read = False
-            self.checkpoint_read_started = asyncio.Event()
+            self.block_next_checkpoint_write = False
+            self.checkpoint_write_started = asyncio.Event()
 
-        async def load_checkpoint(self, session_id: str) -> dict[str, Any] | None:
-            if self.block_next_checkpoint_read:
-                self.block_next_checkpoint_read = False
-                self.checkpoint_read_started.set()
+        async def transform_checkpoint(self, session_id, checkpoint_transform) -> None:
+            if self.block_next_checkpoint_write:
+                self.block_next_checkpoint_write = False
+                self.checkpoint_write_started.set()
                 await asyncio.Event().wait()
-            return await super().load_checkpoint(session_id)
+            await super().transform_checkpoint(session_id, checkpoint_transform)
 
     async def run() -> tuple[list[EnvironmentFactoryReleaseAction], dict[str, Any] | None]:
-        store = BlockingCheckpointReadStore()
+        store = BlockingCheckpointWriteStore()
         release_actions: list[EnvironmentFactoryReleaseAction] = []
 
         async def release(action: EnvironmentFactoryReleaseAction) -> None:
             release_actions.append(action)
 
-        class BlockingReadFactory(RecordingEnvironmentFactory):
+        class BlockingWriteFactory(RecordingEnvironmentFactory):
             async def create(
                 self,
                 request: EnvironmentFactoryRequest,
             ) -> EnvironmentFactoryResult:
                 result = await super().create(request)
-                store.block_next_checkpoint_read = True
+                store.block_next_checkpoint_write = True
                 return result
 
-        workspace_root = tmp_path / "checkpoint-read-workspace"
+        workspace_root = tmp_path / "checkpoint-write-workspace"
         workspace_root.mkdir()
-        factory = BlockingReadFactory(
+        factory = BlockingWriteFactory(
             Environment(
                 EnvironmentSpec(name="dynamic"),
                 workspace=LocalWorkspace(workspace_root),
@@ -482,16 +482,16 @@ def test_cancelled_factory_checkpoint_read_discards_uncommitted_allocation(tmp_p
                 app,
                 RunRequest(
                     agent_name="assistant",
-                    session_id="sess_cancelled_factory_checkpoint_read",
+                    session_id="sess_cancelled_factory_checkpoint_write",
                     messages=[Message.text("user", "run")],
                 ),
             )
         )
-        await asyncio.wait_for(store.checkpoint_read_started.wait(), timeout=10)
+        await asyncio.wait_for(store.checkpoint_write_started.wait(), timeout=10)
         run_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await run_task
-        checkpoint = await store.load_checkpoint("sess_cancelled_factory_checkpoint_read")
+        checkpoint = await store.load_checkpoint("sess_cancelled_factory_checkpoint_write")
         return release_actions, checkpoint
 
     release_actions, checkpoint = asyncio.run(run())

@@ -1229,6 +1229,41 @@ def test_checkpoint_preserves_factory_reconnect_state_and_current_control_state(
     }
 
 
+def test_factory_reconnect_checkpoint_keeps_a_change_made_just_before_its_write() -> None:
+    class ChangingStore(InMemorySessionStore):
+        async def transform_checkpoint(self, session_id, checkpoint_transform) -> None:
+            await self.checkpoint(session_id, {"context_compaction": {"summary": "newer"}})
+            await super().transform_checkpoint(session_id, checkpoint_transform)
+
+    async def scenario() -> dict[str, Any] | None:
+        session_id = "factory-reconnect-checkpoint"
+        store = ChangingStore()
+        await store.create(
+            RunRequest(
+                agent_name="assistant",
+                session_id=session_id,
+                messages=[Message.text("user", "run")],
+            ),
+            identity=SessionIdentity(provider_name="fake", model="fake-model"),
+        )
+        await store.checkpoint(session_id, {"context_compaction": {"summary": "older"}})
+        await _lifecycle(store)._checkpoint_factory_reconnect_metadata(
+            session_id=session_id,
+            environment_name="sandbox",
+            reconnect_metadata={"sandbox_id": "sandbox-1"},
+            allocation_fingerprint=None,
+        )
+        return await store.load_checkpoint(session_id)
+
+    assert asyncio.run(scenario()) == {
+        "context_compaction": {"summary": "newer"},
+        ENVIRONMENT_FACTORY_RECONNECT_CHECKPOINT_KEY: {"sandbox": {"sandbox_id": "sandbox-1"}},
+        ENVIRONMENT_FACTORY_ALLOCATION_OWNER_CHECKPOINT_KEY: {
+            "sandbox": "factory-reconnect-checkpoint"
+        },
+    }
+
+
 def test_checkpoint_cancellation_does_not_redeliver_after_timeout_is_handled() -> None:
     class BlockingStore(InMemorySessionStore):
         async def transform_checkpoint(self, session_id, checkpoint_transform) -> None:

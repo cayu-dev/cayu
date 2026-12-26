@@ -199,6 +199,7 @@ from cayu.runtime._environment_allocation import (
     EnvironmentAllocationCoordinator,
     EnvironmentAllocationReceipt,
     EnvironmentAllocationRecord,
+    checkpoint_object_map,
     environment_allocation_parent_session_id,
     environment_allocation_source_owner_session_id,
     set_checkpoint_allocation_identity,
@@ -8368,39 +8369,32 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         reconnect_metadata: dict[str, Any],
         allocation_fingerprint: str | None,
     ) -> None:
-        checkpoint = await self._session_store.load_checkpoint(session_id)
-        copied_checkpoint = (
-            {} if checkpoint is None else copy_durable_record(checkpoint, "checkpoint")
-        )
-        state = copied_checkpoint.get(ENVIRONMENT_FACTORY_RECONNECT_CHECKPOINT_KEY)
-        if state is None:
-            state = {}
-        elif type(state) is not dict:
-            raise ValueError("Environment factory reconnect checkpoint must be an object.")
-        else:
-            state = copy_durable_record(state, "environment_factory_reconnect")
-        state[environment_name] = copy_durable_metadata(reconnect_metadata, "reconnect_metadata")
-        copied_checkpoint[ENVIRONMENT_FACTORY_RECONNECT_CHECKPOINT_KEY] = state
-        owners = copied_checkpoint.get(ENVIRONMENT_FACTORY_ALLOCATION_OWNER_CHECKPOINT_KEY)
-        if owners is None:
-            owners = {}
-        elif type(owners) is not dict:
-            raise ValueError("Environment factory allocation owners must be an object.")
-        else:
-            owners = copy_durable_record(owners, "environment_factory_allocation_owner")
-        owners[environment_name] = session_id
-        copied_checkpoint[ENVIRONMENT_FACTORY_ALLOCATION_OWNER_CHECKPOINT_KEY] = owners
-        set_checkpoint_allocation_identity(
-            copied_checkpoint,
-            environment_name=environment_name,
-            allocation_fingerprint=allocation_fingerprint,
-            reconnect_metadata=state[environment_name],
-        )
-        try:
-            await self._session_store.transform_checkpoint(
-                session_id,
-                self._checkpoint_transform(copied_checkpoint),
+        def record(session: Session, current: dict[str, Any] | None) -> dict[str, Any] | None:
+            # Change only what the transform is given. A copy loaded earlier could
+            # undo newer writes, and holds entries the store hides from transforms.
+            checkpoint = {} if current is None else copy_durable_record(current, "checkpoint")
+            reconnects = checkpoint_object_map(
+                checkpoint, ENVIRONMENT_FACTORY_RECONNECT_CHECKPOINT_KEY
             )
+            reconnects[environment_name] = copy_durable_metadata(
+                reconnect_metadata, "reconnect_metadata"
+            )
+            checkpoint[ENVIRONMENT_FACTORY_RECONNECT_CHECKPOINT_KEY] = reconnects
+            owners = checkpoint_object_map(
+                checkpoint, ENVIRONMENT_FACTORY_ALLOCATION_OWNER_CHECKPOINT_KEY
+            )
+            owners[environment_name] = session_id
+            checkpoint[ENVIRONMENT_FACTORY_ALLOCATION_OWNER_CHECKPOINT_KEY] = owners
+            set_checkpoint_allocation_identity(
+                checkpoint,
+                environment_name=environment_name,
+                allocation_fingerprint=allocation_fingerprint,
+                reconnect_metadata=reconnects[environment_name],
+            )
+            return self._checkpoint_transform(checkpoint)(session, current)
+
+        try:
+            await self._session_store.transform_checkpoint(session_id, record)
         except BaseException as exc:
             current_task = asyncio.current_task()
             caller_cancellation = (
