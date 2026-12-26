@@ -61,6 +61,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "file_issue_once": ("cayu.connectors.github.markers", "file_issue_once"),
     "forbidden_under": ("cayu.connectors.github._graphql", "forbidden_under"),
     "is_mutation": ("cayu.connectors.github._graphql", "is_mutation"),
+    "keep_issue_current": ("cayu.connectors.github.markers", "keep_issue_current"),
     "link_sub_issue": ("cayu.connectors.github.issues", "link_sub_issue"),
     "list_pulls": ("cayu.connectors.github.pulls", "list_pulls"),
     "marker_of": ("cayu.connectors.github.markers", "marker_of"),

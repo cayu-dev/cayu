@@ -207,9 +207,15 @@ from a read-only client. `file_issue_once(gh, repository, title, body, marker,
 login=..., labels=..., assignees=...)` does the same among the issues `login`
 opened, open or closed. A write whose answer was lost is looked for again, never
 resent. Take `login` from `await gh.login()`, never by hand. GitHub lists a new write a few
-seconds late, so work that may repeat the same write right after a restart keeps
-the `id` (an issue's `number`) it was answered, for example as a `task_steps`
-result, and passes it as `known=`.
+seconds late. For a comment the call checks the thread's own count and waits, or
+raises `GitHubLookupIncomplete` and posts nothing. An issue has no such count, so
+work that may file the same issue right after a restart keeps the `number` it was
+answered, for example as a `task_steps` result, and passes it as `known=`.
+
+For a report that changes, `keep_issue_current(..., closed="leave")` finds its
+issue the same way and edits the body when the text differs. `closed` says what
+to do once a person closed it (`leave`, `reopen` or `new`), and `comment=` tells
+of an edit once.
 
 For a dry run, pass `gh.read_only_view()` to the same code. It reads as usual,
 refuses every write before it leaves, and lists each one in the view's `refused`.

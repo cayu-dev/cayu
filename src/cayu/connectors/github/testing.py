@@ -501,6 +501,8 @@ class _Fault:
     path: str
     times: int
     answer: Callable[[], ConnectionResponse]
+    #: The call is served first, and its answer lost.
+    lands: bool = False
 
 
 #: Answers a route ``route()`` adds: from the call and its pattern's groups.
@@ -514,7 +516,8 @@ class FakeGitHub:
     at most, with GitHub's next-page links, so a test of paging needs only a few items.
     ``listing_lag`` leaves an issue or comment out of the issues and comments listings until
     it is that old by ``clock``, as GitHub's listings show a new one seconds late; reading it
-    directly finds it at once."""
+    directly finds it at once. Times are answered, filtered and sorted in whole seconds, and a
+    ``since`` with a fraction leaves out a comment of that second, but no issue, as on GitHub."""
 
     def __init__(
         self,
@@ -902,13 +905,15 @@ class FakeGitHub:
         body: Any = None,
         headers: Mapping[str, str] | None = None,
         times: int = 1,
+        lands: bool = False,
     ) -> None:
         """The next ``times`` calls matching ``method`` and the glob ``path`` (matched against
         the path without its query) answer ``status`` instead of being served. Of the faults
-        set up, the first one set up that matches answers."""
+        set up, the first one set up that matches answers. With ``lands`` a call is served
+        first, so a write takes effect and only its answer is lost."""
 
         answer = body if body is not None else {"message": f"Injected {status}"}
-        self._fault(method, path, times, lambda: reply(status, answer, headers))
+        self._fault(method, path, times, lambda: reply(status, answer, headers), lands=lands)
 
     def rate_limit(
         self,
@@ -1035,7 +1040,15 @@ class FakeGitHub:
                 fault.times -= 1
                 if fault.times == 0:
                     self._faults.remove(fault)
+                if fault.lands:
+                    self._serve(call, named)
                 return fault.answer()
+        return self._serve(call, named)
+
+    def _serve(self, call: Call, named: str | None) -> ConnectionResponse:
+        """The answer to ``call``, about the repository ``named``, that no fault takes."""
+
+        path = call.path
         if path == GRAPHQL_PATH and call.method == "POST":
             return self._answer_graphql(call)
         if named is None:
@@ -1062,11 +1075,17 @@ class FakeGitHub:
     # -------------------------------------------------------------- helpers
 
     def _fault(
-        self, method: str, path: str, times: int, answer: Callable[[], ConnectionResponse]
+        self,
+        method: str,
+        path: str,
+        times: int,
+        answer: Callable[[], ConnectionResponse],
+        *,
+        lands: bool = False,
     ) -> None:
         if times < 1:
             raise ValueError("times is at least 1.")
-        self._faults.append(_Fault(method.upper(), path, times, answer))
+        self._faults.append(_Fault(method.upper(), path, times, answer, lands))
 
     def _add(
         self, repository: str, kind: type[Any], number: int | None, settings: dict[str, Any]
@@ -1297,6 +1316,12 @@ def _when(value: str) -> datetime:
     return when if when.tzinfo is not None else when.replace(tzinfo=UTC)
 
 
+def _second(when: datetime) -> datetime:
+    """``when`` as GitHub keeps it for its filters and orders: in whole seconds."""
+
+    return when.replace(microsecond=0)
+
+
 def _sorted(r: _Served, items: Iterable[_Item], *, pulls: bool = False) -> list[_Item]:
     """``items`` in the listing's order. Issues default to newest first; pulls too when sorted
     by ``created``, and oldest first for any other sort, as GitHub documents."""
@@ -1307,7 +1332,7 @@ def _sorted(r: _Served, items: Iterable[_Item], *, pulls: bool = False) -> list[
     default = "desc" if not pulls or key == "created" else "asc"
     return sorted(
         items,
-        key=lambda item: (getattr(item, f"{key}_at") or item.created_at, item.number),
+        key=lambda item: (_second(getattr(item, f"{key}_at") or item.created_at), item.number),
         reverse=r.call.query.get("direction", default) == "desc",
     )
 
@@ -1428,6 +1453,7 @@ def _pull_body(repository: Repository, pull: PullRequest, *, full: bool) -> dict
         behind = _pull_counts(repository, pull)[0] > 0 and pull.requires_up_to_date
         state = "dirty" if not pull.mergeable else "behind" if behind else "clean"
         body.update(
+            comments=len(pull.comments),
             merged=pull.merged,
             merged_by=_user(pull.merged_by) if pull.merged_by else None,
             mergeable=None if unknown else pull.mergeable,
@@ -2485,7 +2511,7 @@ def _list_issues(r: _Served) -> ConnectionResponse:
         if state in ("all", issue.state)
         and {label.casefold() for label in wanted} <= {label.casefold() for label in issue.labels}
         and query.get("creator", issue.author).casefold() == issue.author.casefold()
-        and (since is None or (issue.updated_at or issue.created_at) >= since)
+        and (since is None or _second(issue.updated_at or issue.created_at) >= _second(since))
         and r.fake.listed(issue.created_at)
     ]
     return r.page([_issue_body(r.fake, r.repository, issue) for issue in _sorted(r, issues)])
@@ -2600,7 +2626,8 @@ def _list_comments(r: _Served) -> ConnectionResponse:
     comments = [
         _comment_body(r.repository, issue.number, comment)
         for comment in issue.comments
-        if (since is None or comment.updated_at >= since) and r.fake.listed(comment.created_at)
+        if (since is None or _second(comment.updated_at) >= since)
+        and r.fake.listed(comment.created_at)
     ]
     return r.page(comments)
 
@@ -2616,10 +2643,11 @@ def _list_repository_comments(r: _Served) -> ConnectionResponse:
         raise r.fake.unanswerable(r.call, f"FakeGitHub doesn't sort comments by {key}.")
     listed = sorted(
         (
-            (getattr(comment, f"{key}_at"), comment.id, number, comment)
+            (_second(getattr(comment, f"{key}_at")), comment.id, number, comment)
             for number, issue in r.repository.issues.items()
             for comment in issue.comments
-            if (since is None or comment.updated_at >= since) and r.fake.listed(comment.created_at)
+            if (since is None or _second(comment.updated_at) >= since)
+            and r.fake.listed(comment.created_at)
         ),
         key=lambda found: found[:2],
         reverse="sort" in query and query.get("direction", "desc") == "desc",

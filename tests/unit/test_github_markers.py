@@ -371,11 +371,52 @@ def test_since_narrows_the_lookup_to_comments_updated_since(fakes: Fakes) -> Non
         _comment_once(fake, since=datetime(2026, 11, 5))
 
 
+@pytest.mark.parametrize("later", [timedelta(0), timedelta(microseconds=500_000)])
+def test_a_comment_made_in_the_second_of_since_is_found(
+    fakes: Fakes, now: list[datetime], waits: list[float], later: timedelta
+) -> None:
+    fake = fakes()
+    since = now[0] = now[0].replace(microsecond=250_000)
+    now[0] += later
+    posted = _comment_once(fake, since=since)
+    again = _comment_once(fake, since=since)
+    assert (again.outcome, again.id) == (github.WriteOutcome.FOUND, posted.id)
+    assert (len(fake.writes()), waits) == (1, [])
+    # Found by the narrow listing itself: GitHub's filter compares its whole seconds too.
+    assert fake.requests[-1].query["since"] == "2026-11-12T09:00:00Z"
+
+
+def test_since_doesnt_wait_for_the_older_comments_it_left_out(
+    fakes: Fakes, now: list[datetime], waits: list[float]
+) -> None:
+    fake = fakes()
+    fake.add_comment(REPO, 7, "Hello.", author="octocat")
+    now[0] += timedelta(days=2)
+    posted = _comment_once(fake, since=now[0] - timedelta(days=1))
+    assert (posted.outcome, waits) == (github.WriteOutcome.CREATED, [])
+
+
+def test_a_marked_comment_older_than_since_is_still_found(
+    fakes: Fakes, now: list[datetime]
+) -> None:
+    fake = fakes()
+    posted = _comment_once(fake)
+    # A key older than thought, or this clock ahead of GitHub's.
+    again = _comment_once(fake, since=now[0] + timedelta(seconds=30))
+    assert (again.outcome, again.id) == (github.WriteOutcome.FOUND, posted.id)
+    # A lost answer is looked for whatever the clocks say.
+    fake.fail("POST", COMMENTS, lands=True)
+    lost = _comment_once(fake, "other", since=now[0] + timedelta(minutes=5))
+    assert (lost.outcome, len(_comments(fake))) == (github.WriteOutcome.CREATED, 2)
+
+
 def test_update_edits_the_found_comment_in_place_only_when_it_differs(fakes: Fakes) -> None:
     fake = fakes()
     first = _comment_once(fake, body="Draft")
     same = _comment_once(fake, body="Draft", update=True)
     assert same.outcome is github.WriteOutcome.FOUND
+    _comments(fake)[0].body = _comments(fake)[0].body.replace("\n", "\r\n")
+    assert _comment_once(fake, body="Draft", update=True).outcome is github.WriteOutcome.FOUND
     changed = _comment_once(fake, body="Final", update=True)
     assert (changed.outcome, changed.id) == (github.WriteOutcome.UPDATED, first.id)
     assert [(call.method, call.path) for call in fake.writes()] == [
@@ -515,7 +556,7 @@ def test_a_read_only_client_looks_up_and_reports_the_refused_write(fakes: Fakes)
     gh = fake.client(read_retries=0).read_only_view()
     written = _comment_once(fake, gh=gh)
     assert (written.outcome, written.id) == (github.WriteOutcome.REFUSED, None)
-    assert [call.method for call in fake.requests] == ["GET"]
+    assert [call.method for call in fake.requests] == ["GET", "GET"]
     assert gh.refused == (github.RefusedWrite("POST", COMMENTS, REPO),)
 
 
@@ -726,7 +767,7 @@ def test_a_new_process_finds_a_just_filed_issue_by_its_known_number(fakes: Fakes
     # A fresh client: no memory, and the listing doesn't show the issue yet.
     again = _file(fake, known=first.number)
     assert (again.outcome, again.number) == (github.WriteOutcome.FOUND, first.number)
-    assert [call.path for call in fake.requests][-2:] == [f"{ISSUES}/{first.number}", ISSUES]
+    assert [call.path for call in fake.requests][-2:] == [ISSUES, f"{ISSUES}/{first.number}"]
     assert len(fake.writes()) == 1
     # Without it, that window can file a duplicate, which a later call reports.
     assert _file(fake).outcome is github.WriteOutcome.CREATED
@@ -830,6 +871,69 @@ def test_a_known_id_that_isnt_this_write_is_ignored(fakes: Fakes, case: str) -> 
     if case == "deleted":
         _comments(fake).remove(comment)
     assert _comment_once(fake, known=known).outcome is github.WriteOutcome.CREATED
+
+
+# A listing only says where to look for a comment.
+
+
+@pytest.mark.parametrize("since", [None, datetime(2026, 11, 1, tzinfo=UTC)])
+def test_a_new_process_waits_for_a_comment_the_thread_counts(
+    fakes: Fakes, waits: list[float], since: datetime | None
+) -> None:
+    fake = fakes(listing_lag=timedelta(seconds=6))
+    posted = _comment_once(fake, since=since)
+    # A fresh client, without known=.
+    again = _comment_once(fake, since=since)
+    assert (again.outcome, again.id) == (github.WriteOutcome.FOUND, posted.id)
+    assert len(fake.writes()) == 1
+    assert waits == [1.0, 2.0, 4.0]
+
+
+def test_a_comment_counted_but_never_listed_stops_the_post(
+    fakes: Fakes, waits: list[float]
+) -> None:
+    fake = fakes(listing_lag=timedelta(minutes=5))
+    _comment_once(fake)
+    with pytest.raises(github.GitHubLookupIncomplete, match="counts 1; nothing was posted"):
+        _comment_once(fake)
+    assert sum(waits) == 20.0
+    assert len(fake.writes()) == 1
+
+
+def test_a_pull_requests_own_count_serves_a_credential_that_cant_read_issues(
+    fakes: Fakes, waits: list[float]
+) -> None:
+    fake = fakes(listing_lag=timedelta(seconds=6))
+    pull = fake.add_pull(REPO)
+    fake.fail("GET", f"{ISSUES}/{pull.number}", status=403, times=20)
+
+    def comment() -> github.WrittenOnce:
+        gh, marker = fake.client(read_retries=0), github.Marker("k")
+        return run(github.comment_once(gh, REPO, pull.number, "x", marker, login=COURIER))
+
+    assert comment().id == comment().id
+    assert len(pull.comments) == 1
+    # An issue has no pull request to ask: the refusal stands.
+    fake.fail("GET", f"{ISSUES}/7", status=403)
+    with pytest.raises(github.GitHubPermissionDenied):
+        _comment_once(fake)
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_a_comments_own_read_wins_over_the_listings_older_text(fakes: Fakes, known: bool) -> None:
+    fake = fakes()
+    posted = _comment_once(fake, body="Green")
+    listed = run(fake.client().get(COMMENTS))
+    _comment_once(fake, body="Red", update=True)
+    fake.route("GET", r"issues/(\d+)/comments", lambda call, groups: reply(200, listed))
+
+    restored = _comment_once(fake, body="Green", update=True, known=posted.id if known else None)
+
+    assert (restored.outcome, restored.id) == (github.WriteOutcome.UPDATED, posted.id)
+    assert _comments(fake)[0].body.startswith("Green")
+    # Deleted since it was listed: there is none to edit.
+    _comments(fake).clear()
+    assert _comment_once(fake, update=True).outcome is github.WriteOutcome.CREATED
 
 
 def test_an_issue_whose_answer_was_lost_is_found_not_filed_again(fakes: Fakes) -> None:

@@ -707,6 +707,19 @@ def test_pulls_sorted_by_update_default_to_oldest_first_and_issues_to_newest() -
     assert first.number == 1
 
 
+def test_a_write_that_lands_can_lose_its_answer() -> None:
+    fake = _fake()
+    issue = fake.add_issue(REPO, 5)
+    gh = fake.client()
+    fake.fail("PATCH", f"/repos/{REPO}/issues/5", status=504, lands=True)
+
+    with pytest.raises(github.GitHubUnavailable) as lost:
+        run(gh.patch(f"/repos/{REPO}/issues/5", json={"title": "Landed"}))
+
+    assert (lost.value.status, lost.value.ambiguous, issue.title) == (504, True, "Landed")
+    assert run(gh.patch(f"/repos/{REPO}/issues/5", json={"title": "Next"}))["title"] == "Next"
+
+
 def test_a_reopened_issue_says_so() -> None:
     fake = _fake()
     fake.add_issue(REPO, 5)
@@ -730,6 +743,23 @@ def test_a_since_with_no_offset_is_read_as_utc() -> None:
 
     assert [issue["number"] for issue in issues] == [1]
     assert later == []
+
+
+def test_a_since_is_compared_with_whole_seconds() -> None:
+    made = datetime(2026, 11, 12, 8, 0, 0, 750_000, tzinfo=UTC)
+    fake = _fake(clock=lambda: made)
+    fake.add_issue(REPO, 1)
+    fake.add_comment(REPO, 1, "hi")
+    gh = fake.client()
+
+    def found(path: str, since: str) -> int:
+        return len(run(gh.get(f"/repos/{REPO}/{path}", query={"since": since})))
+
+    # Within the second the comment was made in, GitHub leaves it out and keeps the issue.
+    for path, within in (("issues/1/comments", 0), ("issues/comments", 0), ("issues", 1)):
+        assert found(path, "2026-11-12T08:00:00Z") == 1
+        assert found(path, "2026-11-12T08:00:00.250Z") == within
+        assert found(path, "2026-11-12T08:00:01Z") == 0
 
 
 def test_labels_are_added_from_an_array_and_kept_once() -> None:

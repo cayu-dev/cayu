@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -1207,6 +1207,19 @@ def test_halving_keeps_updated_since_and_stops_past_it() -> None:
     assert [pull.number for pull in listing.pulls] == [5, 4, 3] and listing.complete
     assert [query["variables"]["first"] for query in _queries(broker)] == [4, 2, 2]
     assert [query["variables"]["cursor"] for query in _queries(broker)] == [None, None, "c1"]
+
+
+@pytest.mark.parametrize(("fraction", "kept"), [(0, [9]), (250_000, [9, 8])])
+def test_updated_since_a_fraction_keeps_those_dated_in_its_second(
+    fraction: int, kept: list[int]
+) -> None:
+    nodes = [_node(9, _at(12)), _node(8, _at(11)), _node(7, _at(10))]
+    listing = _list(
+        _graphql([{"data": _page(nodes, more=True, cursor="c1")}]),
+        updated_since=_when(11) + timedelta(microseconds=fraction),
+    )
+    assert [pull.number for pull in listing.pulls] == kept
+    assert listing.complete
 
 
 def test_each_size_is_retried_by_the_client_before_it_is_halved(waits: list[float]) -> None:

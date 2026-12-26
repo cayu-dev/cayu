@@ -8,7 +8,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Collection, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, ClassVar
 from urllib.parse import quote
 
@@ -33,6 +33,7 @@ from cayu.connectors.github.client import (
 )
 from cayu.connectors.github.markers import Marker, plain_text, with_marker
 from cayu.connectors.github.pulls import (
+    _FULL_SHA,
     PullCheck,
     PullRequestFacts,
     PullState,
@@ -102,7 +103,6 @@ _SUMMARY_CHARACTERS = 500
 _SHORT_SHA = 7
 #: GitHub's answer to a merge it can't make as things stand.
 _NOT_MERGEABLE = 405
-_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 #: Control characters other than tab and line breaks, shown as escapes in a log's text.
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -412,7 +412,7 @@ def _number(args: Mapping[str, Any], name: str = "number") -> int:
 
 def _sha(args: Mapping[str, Any]) -> str:
     value = args.get("head_sha")
-    if not isinstance(value, str) or not _SHA.fullmatch(value):
+    if not isinstance(value, str) or not _FULL_SHA.fullmatch(value):
         raise _InvalidArguments(
             "head_sha is the full head commit: 40 (or 64) lowercase hex characters."
         )
@@ -1127,15 +1127,13 @@ def _choice(args: Mapping[str, Any], name: str, choices: tuple[str, ...]) -> str
 
 
 def _since(value: object) -> str:
-    """``value`` as GitHub takes it, in whole seconds. Its own dates are whole seconds too, so
-    the next one lists exactly what a fraction of a second asks for."""
+    """``value`` as GitHub takes it, in whole seconds. Its own dates are whole seconds too, so a
+    fraction is dropped: an issue updated later in that second is dated at its start."""
 
     try:
         moment = datetime.fromisoformat(value) if isinstance(value, str) else None
         if moment is not None and moment.tzinfo is not None:
             whole = moment.astimezone(UTC).replace(microsecond=0)
-            if moment.microsecond:
-                whole += timedelta(seconds=1)
             return whole.strftime("%Y-%m-%dT%H:%M:%SZ")
     except (ValueError, OverflowError):
         pass

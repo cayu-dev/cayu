@@ -871,18 +871,27 @@ written = await github.comment_once(gh, repo, 42, text, marker, login=await gh.l
   422). An assignment that fails never loses the issue just filed: the call answers `created`
   with its `number`, re-reading the issue when the assignment may have landed, and when it
   isn't `assigned`, `assignment_error` holds the failure, for the caller to keep the `number`
-  for `known=` and retry the assignment. `since=` reads only comments updated since then, so use it only when
-  the marked comment can't be older, as for a key naming its own day. A listing that reaches
+  for `known=` and retry the assignment. `since=` looks first
+  only at comments updated since then, which saves reading a long thread when the marked comment
+  is recent; before posting, the whole thread is read. A listing that reaches
   `max_pages` (50) without finding the marker raises `GitHubLookupIncomplete` and writes
-  nothing. A found comment is left, or with `update=True` edited in place when its body
-  differs.
+  nothing. A found comment is left, or with `update=True` read directly and edited in place when
+  its body differs.
 - **Listings lag.** GitHub's listings show a just-written item seconds late: an issue has
   taken 3 seconds to appear in its creator's listing and 15 in the whole repository's. A
   repeat through the same client finds its write directly, and `known=` covers a new process
-  that kept the answer, so an application that may run the same write again within seconds
-  of a restart stores the `id` or `number` it was answered and passes it. A new process
-  without it, within about 15 seconds of another's write, can write again; the duplicate is
-  then reported in `duplicates` by every later call.
+  that kept the answer. Where a listing and a direct read show the same item, the direct read
+  counts.
+  - *Comments.* Before posting, the comments listed are counted against the `comments` the issue
+    or pull request itself counts. While the listing shows fewer, it is read again after 1, 2,
+    4, 8 and 5 seconds, then `GitHubLookupIncomplete` is raised and nothing is posted. So a
+    restart that kept no `id` posts no second comment, as long as that count is current:
+    GitHub's documentation doesn't say whether it can lag too. A post costs one read more, and with
+    `since=` the whole thread's listing.
+  - *Issues.* GitHub has no count of one creator's issues to check, so an application that may
+    file the same issue again within seconds of a restart stores the `number` it was answered
+    and passes it. A new process without it, within about 15 seconds of another's filing, can
+    file again; every later call then reports the duplicate in `duplicates`.
 - **Races and retries.** One client's writes of the same marker take turns. Writers in other
   processes can both write; every later call then answers the earliest, and the others in
   `duplicates` (comments' ids, issues' numbers), which are reported and never deleted. A write
@@ -896,6 +905,59 @@ written = await github.comment_once(gh, repo, 42, text, marker, login=await gh.l
   `<!--` and `-->`, so a comment's text shows instead of hiding. Other HTML is left as it is.
   A character reference to `@`, numeric or named (`&commat;`), gets the same space, since
   GitHub renders it as a live mention.
+
+#### One issue kept up to date
+
+`keep_issue_current(gh, repository, title, body, marker, login=..., closed=...)` is for a report
+that changes: it files the issue, edits its body when the text differs, or does nothing, and
+answers `created`, `updated`, `unchanged` or `reopened`. An unchanged pass costs the issues
+listing, the issue's own read and no write.
+
+```python
+kept = await github.keep_issue_current(
+    gh, repo, f"Rollout of {version}", report, github.Marker(f"rollout/{version}", {"run": run}),
+    login=await gh.login(), closed="reopen", comment="A repository failed.",
+    replaces=lambda there: there.data.get("run", 0) < run,
+)
+```
+
+- **Which issue.** The marker, trust, lookup and `known=` rules above decide, so an issue anyone
+  else opened, or one that only quotes the marker, is never edited. Of several matches the
+  earliest open one is kept, and the other open ones are `duplicates`; close one to settle it.
+- **Closed.** `closed` has no default. When every match is closed, `"leave"` writes nothing,
+  `"reopen"` opens the earliest again (`reopened`), with the body when it differs, and does so on
+  each call even when a person closed it, and `"new"` files another issue. `state` says whether
+  the issue is open.
+- **People's changes.** The whole body is the caller's. Text a person added above the marker is
+  replaced by the next call (GitHub keeps the body's edit history), and text added below the
+  marker hides it, so the next call files a new issue: ask people to comment instead. The
+  `title`, `labels` and `assignees` only go on a new issue, so a renamed issue keeps its name.
+- **What differs.** The bodies are compared whole, the marker's data included, with line endings
+  (`\r\n`) and trailing whitespace ignored, after the cut to `MAX_BODY_BYTES`. A body holding the
+  time of the call differs on every call: leave the time out, or put a digest of the rest in the
+  marker's data and compare it in `replaces`.
+- **Older and newer.** Without `replaces`, the last call wins, whichever report is older. With
+  it, a differing body is written only when `replaces(marker)` is true for the marker the issue
+  has now; otherwise nothing is written (`unchanged`).
+- **The comment.** `comment` is posted before the body is edited, and never when the issue is
+  filed, unchanged, or reopened with the same text. A call that stopped between the two leaves
+  the comment and the old body: the next call that edits the body finds the comment, changes its
+  text if that differs, and posts no second one. The marker's data counts the body's edits
+  under `cayu.update`, so the same text coming back later has a comment of its own; `replaces`
+  isn't shown the count, and code that edits the body by other means must keep it. A comment GitHub refuses is raised and the body
+  isn't edited: a locked issue needs a call with no comment.
+- **Races.** The listing only says where to look. The issue is read directly before the call
+  writes to it or answers `unchanged`, and only that read is acted on. The states of the other
+  matches, so `duplicates` too, are the listing's, which can be seconds old: one a person has
+  just reopened can be missed, and a later call sees it. GitHub's REST API supports no conditional `PATCH`, so an edit made between that
+  read and the write is overwritten, with what it held in the body's edit history, and the next
+  call of either writer edits it again if its text differs. Two processes that comment at once
+  can both comment, or one can change the other's comment, and two that file within the
+  listing's lag both file: later calls keep the earliest and name the other in `duplicates`.
+- **Failures.** A write whose answer was lost is looked for for about 20 seconds, never resent:
+  a filing in the listing, an edit by reading the issue. Not found by then, its `ambiguous` error
+  is raised; call again. A read-only client answers `refused`, with `would` naming what it would
+  have done, and its `refused` lists each write.
 
 #### A pull request once
 

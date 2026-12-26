@@ -724,8 +724,9 @@ async def list_pulls(
     through one GraphQL query a page of ``page_size`` (20), at most ``max_pages`` pages of it.
 
     ``updated_since`` (timezone-aware) keeps only those updated after it and stops at the first
-    page that reaches past it. Open pull requests whose ``mergeable`` GitHub hasn't worked out
-    are read again together, once, after ``mergeable_wait_seconds`` (0: never). A check run this
+    page that reaches past it. GitHub dates an update in whole seconds, so with a fraction of a
+    second those updated in that same second are kept too. Open pull requests whose
+    ``mergeable`` GitHub hasn't worked out are read again together, once, after ``mergeable_wait_seconds`` (0: never). A check run this
     credential can't read (``FORBIDDEN``) leaves that pull request's checks incomplete, with a
     ``FactGap``; one whose workflow run it can't read (no ``actions: read``) leaves only a
     ``workflow_runs`` gap. ``checks=False`` reads no checks, which makes a page of a busy
@@ -1399,7 +1400,11 @@ def _counted(found: tuple[int, int], path: Sequence[str | int]) -> tuple[int, in
 
 
 def _updated_after(pull: PullRequestFacts, since: datetime | None) -> bool:
-    return since is None or (pull.updated_at is not None and pull.updated_at > since)
+    if since is None or pull.updated_at is None:
+        return since is None
+    # GitHub gives whole seconds: an update dated the second a fraction falls in may be after it.
+    second = since.replace(microsecond=0)
+    return pull.updated_at > since or (second != since and pull.updated_at == second)
 
 
 def _graphql_pull(

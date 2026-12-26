@@ -25,7 +25,8 @@ from typing import Any
 from cayu.connectors.github._errors import GitHubNotFound
 from cayu.connectors.github._reconciler import LOOKUP_TIMEOUT_SECONDS, _settled, _unknown
 from cayu.connectors.github.client import GitHubClient, _checked_repository
-from cayu.connectors.github.toolkit import _SHA, MERGE_PULL, RERUN_FAILED_JOBS, UPDATE_BRANCH
+from cayu.connectors.github.pulls import _FULL_SHA
+from cayu.connectors.github.toolkit import MERGE_PULL, RERUN_FAILED_JOBS, UPDATE_BRANCH
 from cayu.runtime.execution_identity import ExecutionProfileBehaviorIdentity
 from cayu.runtime.tool_effects import (
     MAX_RECONCILER_TIMEOUT_SECONDS,
@@ -198,7 +199,7 @@ def _positive(value: Any) -> int | None:
 
 
 def _sha(value: Any) -> str | None:
-    return value if isinstance(value, str) and _SHA.fullmatch(value) else None
+    return value if isinstance(value, str) and _FULL_SHA.fullmatch(value) else None
 
 
 def _login(user: Any) -> str | None:

@@ -311,10 +311,11 @@ def test_issues_are_listed_by_state_labels_and_date_without_pull_requests() -> N
     assert numbers(labels=["bug", "ui"]) == [2]
     assert numbers(since="2026-01-01T02:00:00+01:00") == [2]
     assert fake.requests[-1].query["since"] == "2026-01-01T01:00:00Z"
-    # GitHub's dates are whole seconds: past the old issue's by a fraction leaves it out.
+    # GitHub's dates are whole seconds: an issue dated at that second may be from later in it.
     assert numbers(since="2026-01-01T00:00:00Z", sort="updated")[-1] == 1
-    assert numbers(since="2026-01-01T00:00:00.5Z") == [2]
-    assert fake.requests[-1].query["since"] == "2026-01-01T00:00:01Z"
+    assert sorted(numbers(since="2026-01-01T00:00:00.5Z")) == [1, 2]
+    assert fake.requests[-1].query["since"] == "2026-01-01T00:00:00Z"
+    assert numbers(since="2026-01-01T00:00:01Z") == [2]
 
     answer = _run(fake, "github_list_issues", labels=["ui"]).structured
     assert answer is not None

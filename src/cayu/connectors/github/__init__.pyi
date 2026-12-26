@@ -43,6 +43,7 @@ from cayu.connectors.github.markers import WriteOutcome as WriteOutcome
 from cayu.connectors.github.markers import WrittenOnce as WrittenOnce
 from cayu.connectors.github.markers import comment_once as comment_once
 from cayu.connectors.github.markers import file_issue_once as file_issue_once
+from cayu.connectors.github.markers import keep_issue_current as keep_issue_current
 from cayu.connectors.github.markers import marker_of as marker_of
 from cayu.connectors.github.markers import markers_of as markers_of
 from cayu.connectors.github.markers import open_pull_request_once as open_pull_request_once
