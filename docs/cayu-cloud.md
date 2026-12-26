@@ -3629,7 +3629,7 @@ and people sign in through WorkOS or OIDC). Every command needs a signed-in pers
 |---|---|---|---|
 | Keys for the Organization and its Agents: create, list, show, audit, rotate, restrict, revoke | yes | no | no |
 | Organization, Agent and key models and limits; alert budgets; the policy timezone | yes | no | no |
-| Catalog, usage, requests, Runtime model status | yes | no | no |
+| Catalog, usage, requests | yes | no | no |
 | Members' personal-key delegations: show, grant, revoke | yes | no | no |
 | Personal keys, within an admin's allowance, where the install offers them | yes | yes | no |
 
@@ -3972,7 +3972,6 @@ cayu cloud gateway models set --model claude-sonnet --model claude-haiku --defau
 cayu cloud gateway models set --application my-agent --default claude-haiku
 cayu cloud gateway models set --follow-catalog
 cayu cloud gateway models set --application my-agent --follow-catalog
-cayu cloud gateway models status --application my-agent
 ```
 
 On installs with provider fallback enabled, `providers` previews the configured order.
@@ -4019,8 +4018,7 @@ Cloud too old for an Agent's policy that follows, `limits set` and `models set -
 models with `--model` first. A key's new policy, which can't follow, copies the models
 allowed above it. An existing policy keeps its models when only its caps or default change.
 When a scope has several policies, `--policy POLICY_ID` names the one to change. A key's models
-are its own (`keys restrict`). `status` shows which model each of the Agent's Runtime replicas
-installed and why it refused a policy, if it did.
+are its own (`keys restrict`).
 
 ### Providers
 

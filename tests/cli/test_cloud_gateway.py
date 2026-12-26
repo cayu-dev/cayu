@@ -3332,24 +3332,24 @@ def test_usage_agent_prints_one_page_as_text(cloud, capsys: pytest.CaptureFixtur
     assert lines[-1] == f"More: --cursor {'b' * 64}"
 
 
-def test_usage_request_and_model_status_read_their_routes(
-    cloud, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_usage_request_reads_its_route(cloud, capsys: pytest.CaptureFixture[str]) -> None:
     fake = cloud(
-        {
-            ("GET", _APPS): httpx.Response(200, json=_AGENTS),
-            ("GET", "/v1/gateway/requests/req_1/evidence"): httpx.Response(200, json={"a": 1}),
-            ("GET", "/v1/gateway/agents/my-agent/replicas?limit=5"): httpx.Response(
-                200, json={"items": []}
-            ),
-        }
+        {("GET", "/v1/gateway/requests/req_1/evidence"): httpx.Response(200, json={"a": 1})}
     )
 
     code, output = _run(["usage", "request", "req_1", "--evidence"], capsys)
     assert (code, output["result"]) == (0, {"a": 1})
-    code, output = _run(["models", "status", "--application", "my-agent", "--limit", "5"], capsys)
-    assert (code, output["operation"]) == (0, "gateway.models.status")
-    assert len(fake.requests) == 3
+    assert len(fake.requests) == 1
+
+
+def test_models_status_is_an_unknown_command(cloud, capsys: pytest.CaptureFixture[str]) -> None:
+    fake = cloud({})
+
+    code, output = _run(["models", "status", "--application", "my-agent"], capsys)
+
+    assert code == 2
+    assert "invalid choice: 'status'" in output["error"]["message"]
+    assert fake.requests == []
 
 
 def test_usage_month_reads_the_organizations_monthly_report(
