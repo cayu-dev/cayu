@@ -117,6 +117,17 @@ variable raises `AuthConfigurationError` (a `ValueError`) that names the
 variable and never includes its value. Pass `environ=` to read from a mapping
 instead of `os.environ`.
 
+A browser sends a saved Basic login on requests that other sites make too. So
+`BasicAuth` refuses a write (any method but `GET`, `HEAD` and `OPTIONS`) with 403
+when `Sec-Fetch-Site` says another origin made it, or, from a browser that doesn't
+send that header, when the `Origin` host isn't the request's `Host`. This holds
+wherever `BasicAuth` is the dependency: `cayu serve`, `create_server`, `mount_cayu`,
+and the fallback of `ProxyIdentityAuth`. Scripts and the CLI send neither header
+and are unaffected. A proxy in front should pass the browser's `Host` on. If a
+page on another origin has to write with this login, pass
+`same_origin_writes=False` and restrict the allowed origins yourself; allowing an
+origin in the server's CORS settings doesn't lift the refusal.
+
 ### Use your own authentication
 
 `[tool.cayu.serve].auth` accepts any request-to-`AuthContext` dependency.

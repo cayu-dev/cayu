@@ -14,7 +14,7 @@ import pytest
 fastapi = pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.testclient import TestClient
 
 from cayu.agents import AgentSpec
@@ -798,6 +798,108 @@ def test_mount_cayu_authenticates_embedded_api_and_dashboard() -> None:
     assert denied_deep_link.status_code == 401
     denied_asset = client.get("/cayu/assets/missing.js")
     assert denied_asset.status_code == 401
+
+
+_OPERATOR = ("operator", "secret-password")
+
+
+def _basic_mount(**options: bool) -> TestClient:
+    server = FastAPI()
+    mount_cayu(
+        server,
+        CayuApp(task_store=InMemoryTaskStore()),
+        access=AuthenticatedAccess(
+            dependency=BasicAuth(username=_OPERATOR[0], password=_OPERATOR[1], **options)
+        ),
+    )
+    return TestClient(server, base_url="http://agent.example")
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"sec-fetch-site": "cross-site"},
+        {"sec-fetch-site": "same-site"},
+        {"sec-fetch-site": "cross-site", "origin": "http://agent.example"},
+        {"origin": "https://attacker.example"},
+        {"origin": "null"},
+        {"origin": "http://["},
+    ],
+)
+def test_mounted_basic_auth_refuses_a_write_from_another_site(headers: dict[str, str]) -> None:
+    client = _basic_mount()
+    interrupt = "/cayu/api/sessions/missing/interrupt"
+
+    refused = client.post(interrupt, auth=_OPERATOR, headers=headers, json={})
+
+    assert refused.status_code == 403
+    assert refused.json() == {"detail": "Cross-origin request refused."}
+    # Without a valid login the answer is still the login challenge, and reads stay open.
+    assert client.post(interrupt, headers=headers, json={}).status_code == 401
+    assert client.get("/cayu/api/sessions", auth=_OPERATOR, headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"sec-fetch-site": "same-origin", "origin": "https://agent.example"},
+        {"sec-fetch-site": "none"},
+        # Behind a proxy that ends TLS the browser's scheme differs from the server's.
+        {"origin": "https://agent.example"},
+        # A script, not a browser.
+        {},
+    ],
+)
+def test_mounted_basic_auth_admits_same_origin_and_script_writes(headers: dict[str, str]) -> None:
+    answer = _basic_mount().post(
+        "/cayu/api/sessions/missing/interrupt", auth=_OPERATOR, headers=headers, json={}
+    )
+
+    assert answer.status_code == 404
+
+
+def test_basic_auth_can_leave_the_origin_check_to_the_host() -> None:
+    answer = _basic_mount(same_origin_writes=False).post(
+        "/cayu/api/sessions/missing/interrupt",
+        auth=_OPERATOR,
+        headers={"sec-fetch-site": "cross-site"},
+        json={},
+    )
+
+    assert answer.status_code == 404
+    with pytest.raises(ValueError, match="same_origin_writes"):
+        BasicAuth(username="operator", password="secret", same_origin_writes="no")  # type: ignore[arg-type]
+
+
+def test_basic_auth_refuses_a_websocket_from_another_site() -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    auth = BasicAuth(username=_OPERATOR[0], password=_OPERATOR[1])
+    server = FastAPI()
+
+    @server.websocket("/live")
+    async def live(socket: WebSocket) -> None:
+        try:
+            await auth(socket)
+        except HTTPException as exc:
+            await socket.close(code=1008, reason=str(exc.status_code))
+            return
+        await socket.accept()
+        await socket.close()
+
+    client = TestClient(server)
+    # The test client takes a WebSocket's host from its URL, not from its base URL.
+    url = "ws://agent.example/live"
+    login = {"authorization": "Basic " + base64.b64encode(":".join(_OPERATOR).encode()).decode()}
+
+    with client.websocket_connect(url, headers={**login, "origin": "https://agent.example"}):
+        pass
+    with (
+        pytest.raises(WebSocketDisconnect) as refused,
+        client.websocket_connect(url, headers={**login, "origin": "https://attacker.example"}),
+    ):
+        pass
+    assert refused.value.reason == "403"
 
 
 def test_custom_auth_dependency_may_return_mapping_context() -> None:

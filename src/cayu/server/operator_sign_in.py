@@ -46,7 +46,7 @@ The parts, each usable on its own:
   ``authenticate``, so its Developer dashboard route rule doesn't refuse a ``member`` on the
   Agent's own routes. A write (any method but ``GET``, ``HEAD`` and ``OPTIONS``) from
   another site is refused with 403; ``ProxyIdentityAuth`` refuses one with its identity
-  itself, and a browser's saved operator login has no such check of its own. With
+  itself, ``BasicAuth`` makes this same check, and it holds here for any other sign-in. With
   ``auth=None`` and ``development=True`` the caller is the ``LocalOperator``.
 - ``OperatorRoles``: Cayu Cloud's role rule, the default. Every role (``admin``,
   ``developer``, ``member``) may use the routes and decide what waits for a person in Cayu's
@@ -75,7 +75,6 @@ import getpass
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Generic, Protocol, TypeVar, overload
-from urllib.parse import urlsplit
 
 from fastapi import Depends, HTTPException, Request
 
@@ -83,6 +82,7 @@ from cayu.server.auth import (
     AuthContext,
     AuthDependency,
     TrustedLocalAuth,
+    _cross_site_write,
     resolve_auth_context,
 )
 from cayu.server.proxy_identity import PROXY_IDENTITY_ROLES, ControlPlaneRoles
@@ -105,9 +105,6 @@ OPERATOR_ROLES = PROXY_IDENTITY_ROLES
 #: The roles that may change an Agent's state or settings, beyond deciding.
 CHANGE_ROLES = ("admin", "developer")
 
-_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-# What a browser sends for a request its page's own origin made, or one typed by hand.
-_SAME_ORIGIN_FETCH_SITES = frozenset({"same-origin", "none"})
 _PROXY_IDENTITY_AUTH = "proxy-identity"
 
 PersonT = TypeVar("PersonT")
@@ -395,30 +392,6 @@ def operator_roles(
         unnamed_role="admin" if "admin" in roles else None,
         person=person,
     )
-
-
-def _cross_site_write(request: Request) -> bool:
-    """Whether a write came from another site, as far as the browser says.
-
-    Fetch Metadata decides when the browser sends it. Otherwise an ``Origin`` must name this
-    server's host: a browser without Fetch Metadata still sends one on a cross-origin write.
-    Only the host is compared, because behind a proxy that ends TLS this server sees another
-    scheme than the browser. A caller that sends neither, such as a script, isn't a browser
-    whose saved sign-in another site could use.
-    """
-
-    if request.method in _SAFE_METHODS:
-        return False
-    sites = request.headers.getlist("sec-fetch-site")
-    if sites:
-        return len(sites) != 1 or sites[0].strip().lower() not in _SAME_ORIGIN_FETCH_SITES
-    origins = request.headers.getlist("origin")
-    if not origins:
-        return False
-    if len(origins) != 1:
-        return True
-    host = request.headers.get("host", "").strip().lower()
-    return not host or urlsplit(origins[0].strip()).netloc.lower() != host
 
 
 def _role_names(values: Iterable[str], field: str) -> tuple[str, ...]:

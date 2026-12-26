@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from ipaddress import ip_address
 from typing import Any, Self, cast
+from urllib.parse import urlsplit
 
 from fastapi import Request  # noqa: TC002 - FastAPI inspects this annotation at runtime.
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -29,6 +30,10 @@ from cayu._validation import (
 )
 
 AUTH_IDENTITY_MAX_CHARS = 512
+
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# What a browser sends for a request its page's own origin made, or one typed by hand.
+_SAME_ORIGIN_FETCH_SITES = frozenset({"same-origin", "none"})
 
 
 class AuthContext(BaseModel):
@@ -182,6 +187,13 @@ class BasicAuth:
 
     ``tenant``, when configured, is copied into ``AuthContext`` as authenticated
     actor provenance only. It does not scope or authorize access to Cayu data.
+
+    A browser replays a saved Basic login on requests other sites make, so a write (any
+    method but ``GET``, ``HEAD`` and ``OPTIONS``, and every WebSocket) with a valid login is
+    refused with 403 when its ``Sec-Fetch-Site``, or without one its ``Origin``, names
+    another origin. Clients that send neither, such as scripts, are unaffected. Pass
+    ``same_origin_writes=False`` when pages on another origin write with this login on
+    purpose, and something else decides which origins may.
     """
 
     @classmethod
@@ -195,6 +207,7 @@ class BasicAuth:
         subject: str | None = None,
         tenant: str | None = None,
         claims: dict[str, Any] | None = None,
+        same_origin_writes: bool = True,
     ) -> Self:
         """Build Basic authentication from two environment variables.
 
@@ -242,6 +255,7 @@ class BasicAuth:
             subject=subject,
             tenant=tenant,
             claims=claims,
+            same_origin_writes=same_origin_writes,
         )
 
     def __init__(
@@ -253,6 +267,7 @@ class BasicAuth:
         subject: str | None = None,
         tenant: str | None = None,
         claims: dict[str, Any] | None = None,
+        same_origin_writes: bool = True,
     ) -> None:
         self.username = _require_basic_auth_username(username)
         self.password = _require_basic_auth_text(password, "password")
@@ -266,6 +281,9 @@ class BasicAuth:
         if type(copied_claims) is not dict:
             raise ValueError("claims must be an object.")
         self.claims = copied_claims
+        if type(same_origin_writes) is not bool:
+            raise ValueError("`same_origin_writes` must be a boolean.")
+        self.same_origin_writes = same_origin_writes
 
     async def __call__(self, request: Request) -> AuthContext:
         authorization = request.headers.get("authorization", "")
@@ -290,6 +308,10 @@ class BasicAuth:
         )
         if not (username_matches and password_matches):
             raise self._unauthorized()
+        if self.same_origin_writes and _cross_site_write(request):
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=403, detail="Cross-origin request refused.")
         return AuthContext(
             subject=self.subject or self.username,
             tenant=self.tenant,
@@ -327,6 +349,33 @@ class TrustedLocalAuth:
                 detail="This local development surface accepts only loopback requests.",
             )
         return AuthContext(subject=self.subject)
+
+
+def _cross_site_write(request: HTTPConnection) -> bool:
+    """Whether a write came from another site, as far as the browser says.
+
+    Fetch Metadata decides when the browser sends it. Otherwise an ``Origin`` must name this
+    server's host: a browser without Fetch Metadata still sends one on a cross-origin write.
+    Only the host is compared, because behind a proxy that ends TLS this server sees another
+    scheme than the browser. A caller that sends neither, such as a script, isn't a browser
+    whose saved sign-in another site could use. A WebSocket handshake counts as a write.
+    """
+
+    if request.scope["type"] == "http" and request.scope["method"] in _SAFE_METHODS:
+        return False
+    sites = request.headers.getlist("sec-fetch-site")
+    if sites:
+        return len(sites) != 1 or sites[0].strip().lower() not in _SAME_ORIGIN_FETCH_SITES
+    origins = request.headers.getlist("origin")
+    if not origins:
+        return False
+    if len(origins) != 1:
+        return True
+    host = request.headers.get("host", "").strip().lower()
+    try:
+        return not host or urlsplit(origins[0].strip()).netloc.lower() != host
+    except ValueError:
+        return True
 
 
 def _is_loopback_host(host: str | None) -> bool:

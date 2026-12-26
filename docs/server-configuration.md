@@ -578,6 +578,10 @@ mount_cayu(
 ```
 
 The host continues to own its documentation and CORS configuration.
+With `BasicAuth` as the dependency, Cayu's routes refuse
+[writes from another origin](project-server.md#developer-dashboard-credentials-from-the-environment);
+the host's own routes are the host's to protect, for example with
+`operator_context_dependency(auth)` from `cayu.server.operator_sign_in`.
 `mount_dashboard()` remains a lower-level helper and does not protect a
 separately mounted API automatically.
 
