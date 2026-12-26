@@ -65,7 +65,17 @@ def test_every_preset_gets_a_pinned_workflow_that_needs_no_secrets(
     # A Docker coding app needs its image before `cayu check` can build the app.
     docker_coding = (preset, execution) == ("coding", "docker")
     image = ["uv run --no-sync python build_coding_image.py"] if docker_coding else []
-    checks = [install, "uv run --no-sync pytest -q", *image, plan.ci_check_command()]
+    # Only a project whose dev dependencies include Ruff can run its format and lint checks.
+    has_ruff = '"ruff>=' in files["pyproject.toml"]
+    assert has_ruff == (preset == "service" or docker_coding)
+    style = ["uv run --no-sync ruff format --check .", "uv run --no-sync ruff check ."]
+    checks = [
+        install,
+        *(style if has_ruff else []),
+        "uv run --no-sync pytest -q",
+        *image,
+        plan.ci_check_command(),
+    ]
     assert commands[: len(checks)] == checks
     assert not any("cayu eval run" in command for command in commands)
     if "evals" in plan.capabilities:

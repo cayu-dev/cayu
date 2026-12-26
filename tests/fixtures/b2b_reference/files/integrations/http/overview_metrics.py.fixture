@@ -24,7 +24,9 @@ async def overview_metrics(context: OverviewContext) -> list[Metric]:
     subject = context.person.subject
     organizations, members = await _people(subject)
     access = await context.app.access(subject)
-    visible = await access.sessions.list_sessions(SessionQuery(limit=1, include_total_count=True))
+    visible = await access.sessions.list_sessions(
+        SessionQuery(limit=1, include_total_count=True)
+    )
     own = await access.sessions.list_sessions(
         SessionQuery(limit=1, include_total_count=True, labels={"owner": subject})
     )
@@ -37,7 +39,8 @@ async def overview_metrics(context: OverviewContext) -> list[Metric]:
         Metric(
             label="Organizations",
             value=str(len(organizations)),
-            description=", ".join(item.organization for item in organizations) or "No organization has added you yet.",
+            description=", ".join(item.organization for item in organizations)
+            or "No organization has added you yet.",
         ),
         Metric(
             label="Members",

@@ -20,6 +20,7 @@ from cayu.cli import main
 from cayu.cli.project import project_context
 from cayu.cli.scaffold import project_files
 from cayu.cli.scaffold_check import check_scaffold_capabilities
+from cayu.cli.scaffold_plan import CAPABILITIES, PRESETS, PresetSpec, ScaffoldPlanError
 from cayu.evals import ScriptedModelProvider
 from cayu.providers import ModelStreamEvent
 from cayu.runners import DockerImageIdentity
@@ -126,61 +127,67 @@ def _write_project(root: Path, **options) -> Path:
     return root
 
 
-@pytest.mark.parametrize("preset", ("agent", "service", "coding"))
-def test_rendered_capability_owners_are_formatted(preset):
-    files = project_files("profile", preset=preset)
-    paths = ["environments/local.py", "configuration/storage.py"]
-    if preset == "coding":
-        paths += ["configuration/coding_storage.py", "operations/coding.py", "tools/coding.py"]
-    for path in paths:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "ruff",
-                "format",
-                "--isolated",
-                "--check",
-                "--stdin-filename",
-                path,
-            ],
-            input=files[path],
-            text=True,
-            capture_output=True,
-            timeout=30,
-        )
-        assert result.returncode == 0, path + ": " + result.stdout + result.stderr
+def _choices(preset: PresetSpec, execution: str) -> list[dict[str, object]]:
+    """The preset as it comes, with each `--with` option, with all of them, and without each default.
+
+    The names are the shortest, one whose project and agent names together overflow a line, and
+    one that overflows a line alone: a name must not decide whether its project is formatted.
+    """
+
+    options = tuple(
+        spec.name
+        for spec in CAPABILITIES
+        if spec.status == "selectable"
+        and preset.name in spec.supported_presets
+        and execution in spec.supported_executions
+    )
+    choices: list[dict[str, object]] = [{}]
+    choices += [{"with_capabilities": (option,)} for option in options]
+    choices += [
+        {"name": name, "with_capabilities": options}
+        for name in ("a", "a-customer-support-desk", "a" * 63)
+    ]
+    choices += [{"without_capabilities": (name,)} for name in preset.default_capabilities]
+    return choices
 
 
 @pytest.mark.parametrize(
-    ("preset", "execution", "capabilities"),
-    (
-        ("agent", None, ()),
-        ("service", None, ()),
-        ("b2b", None, ()),
-        ("coding", None, ()),
-        ("coding", "docker", ()),
-        ("agent", None, ("app-database",)),
-        ("coding", "docker", ("app-database",)),
-    ),
+    ("preset", "execution"),
+    [
+        pytest.param(preset, execution, id=f"{preset.name}-{execution}")
+        for preset in PRESETS
+        for execution in preset.supported_executions
+    ],
 )
-def test_rendered_projects_pass_default_ruff_checks(tmp_path, preset, execution, capabilities):
-    # Generated projects add ruff without a [tool.ruff] section, so check with its defaults.
-    for relative, content in project_files(
-        "profile", preset=preset, execution=execution, with_capabilities=capabilities
-    ).items():
-        if relative.endswith(".py"):
-            path = tmp_path / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, "-m", "ruff", "check", "--isolated", "--no-cache", "."],
-        cwd=tmp_path,
-        text=True,
-        capture_output=True,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+def test_every_generated_project_passes_ruffs_format_and_lint_checks(
+    tmp_path: Path, preset: PresetSpec, execution: str
+) -> None:
+    # Generated projects set no Ruff style of their own, so check with its defaults.
+    choices = _choices(preset, execution)
+    for index, choice in enumerate(choices):
+        try:
+            files = project_files(
+                **{"name": "profile", **choice}, preset=preset.name, execution=execution
+            )
+        except ScaffoldPlanError:
+            # Only leaving out a capability can be refused: another one needs it.
+            assert "without_capabilities" in choice
+            continue
+        for relative, content in files.items():
+            if relative.endswith(".py"):
+                path = tmp_path / str(index) / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+    for command in (["format", "--diff"], ["check"]):
+        result = subprocess.run(
+            [sys.executable, "-m", "ruff", *command, "--isolated", "--no-cache", "."],
+            cwd=tmp_path,
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+        # A path starts with its choice's position in this list.
+        assert result.returncode == 0, f"{choices}\n{result.stdout}{result.stderr}"
 
 
 _EXCLUSIONS = (

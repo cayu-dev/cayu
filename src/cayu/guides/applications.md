@@ -447,7 +447,9 @@ workflow that runs `uv sync`, the tests and `cayu check --fail-on warning` (with
 `--deploy` and throwaway local credentials for the service preset) on every pull
 request and push to `main`. A Docker coding project first builds its coding
 image from the pins committed in `docker-coding-build.json`, and a preset with a
-web app also runs `npm ci`, lint, type checks and `check:build`. It needs no
+web app also runs `npm ci`, lint, type checks and `check:build`. The service preset
+and a Docker coding project include Ruff, so theirs also runs `ruff format --check .`
+and `ruff check .` before the tests. It needs no
 secrets and pins its actions to commits. `cayu eval run` is a commented step
 until evals run in a fresh checkout without a memory evidence key. The workflow
 is an ordinary project file, and `--ci none` leaves it out. `cayu generate preset`

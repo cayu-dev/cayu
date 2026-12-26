@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from cayu.cli._ruff_layout import string_literal, wrap_long_constants
+
 
 def portable_files(agent: str, tool: str, *, knowledge: bool) -> dict[str, str]:
     scope_import = "from knowledge.retrieval import build_knowledge_scope\n" if knowledge else ""
@@ -15,11 +17,11 @@ from cayu.evals.portable import PortableAdapter
 from agents.registration import register_agents
 from configuration import configured_provider
 {scope_import}
-REQUIRED_TOOL = {tool!r}
+REQUIRED_TOOL = {string_literal(tool)}
 
 
 _adapter = PortableAdapter(
-    agent_name={agent!r},
+    agent_name={string_literal(agent)},
     answer_tool=REQUIRED_TOOL,
     binding=Path(__file__),
     register=lambda app, provider: register_agents(app, provider_override=provider),
@@ -32,7 +34,10 @@ recordable_tools = _adapter.recordable_tools
 run_portable_question = _adapter.run_portable_question
 project_portable_evidence = _adapter.project_portable_evidence
 '''
-    return {"evals/portable.py": binding, "tests/test_portable_adapter.py": _TEST}
+    return {
+        "evals/portable.py": wrap_long_constants(binding),
+        "tests/test_portable_adapter.py": _TEST,
+    }
 
 
 _TEST = '''"""Exercise the portable answer path without a model or a real submission."""
@@ -53,7 +58,9 @@ def test_portable_answer():
     def respond(request):
         if len(provider.requests) > 1:
             raise AssertionError("Supply a valid example for the answer tool schema.")
-        schema = next(tool["input_schema"] for tool in request.tools if tool["name"] == name)
+        schema = next(
+            tool["input_schema"] for tool in request.tools if tool["name"] == name
+        )
         # For structured arguments, replace this example with one valid submission.
         arguments = {key: "example" for key in schema.get("required", ())}
         return [

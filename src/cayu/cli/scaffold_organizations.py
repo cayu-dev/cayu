@@ -347,7 +347,9 @@ def test_the_tables_are_the_shape_cayu_memberships_needs(database) -> None:
         connection.close()
     seed()
     seed()
-    assert [item.subject for item in asyncio.run(memberships().of_organization("acme"))] == [
+    assert [
+        item.subject for item in asyncio.run(memberships().of_organization("acme"))
+    ] == [
         "alice",
         "carol",
     ]
@@ -407,7 +409,6 @@ def downgrade() -> None:
 '''
 
 _SETTINGS_APPEND = """
-
 
 def configured_sign_in() -> str:
     \"\"\"How people sign in to the application's routes outside `cayu serve --dev`: `cloud`,
@@ -615,7 +616,9 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
         refuses or allows either way."""
 
         subject = await authenticate(request)
-        role = app_role(record.role for record in await memberships().of_subject(subject))
+        role = app_role(
+            record.role for record in await memberships().of_subject(subject)
+        )
         return Person(
             subject=subject,
             role=role,
@@ -660,7 +663,9 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
     ) -> list[dict]:
         if await _membership(subject, organization) is None:
             raise HTTPException(404, "Organization unavailable.")
-        return [_member(item) for item in await memberships().of_organization(organization)]
+        return [
+            _member(item) for item in await memberships().of_organization(organization)
+        ]
 
     # A member ID is the identity provider's opaque subject, which may contain '/'.
     @router.put("/organizations/{organization}/members/{member:path}")
@@ -843,7 +848,9 @@ async def overview_metrics(context: OverviewContext) -> list[Metric]:
     subject = context.person.subject
     organizations, members = await _people(subject)
     access = await context.app.access(subject)
-    visible = await access.sessions.list_sessions(SessionQuery(limit=1, include_total_count=True))
+    visible = await access.sessions.list_sessions(
+        SessionQuery(limit=1, include_total_count=True)
+    )
     own = await access.sessions.list_sessions(
         SessionQuery(limit=1, include_total_count=True, labels={"owner": subject})
     )
@@ -856,7 +863,8 @@ async def overview_metrics(context: OverviewContext) -> list[Metric]:
         Metric(
             label="Organizations",
             value=str(len(organizations)),
-            description=", ".join(item.organization for item in organizations) or "No organization has added you yet.",
+            description=", ".join(item.organization for item in organizations)
+            or "No organization has added you yet.",
         ),
         Metric(
             label="Members",
@@ -990,7 +998,9 @@ def _client(app: CayuApp, *, server: FastAPI | None = None) -> TestClient:
 
 
 def _app(**stores: Any) -> CayuApp:
-    directory = InMemoryMembershipDirectory({"alice": [ALICE], "bob": [Membership("globex")]})
+    directory = InMemoryMembershipDirectory(
+        {"alice": [ALICE], "bob": [Membership("globex")]}
+    )
     return CayuApp(
         session_store=InMemorySessionStore(),
         resource_access_policy=MembershipAccessPolicy(directory),
@@ -1000,7 +1010,14 @@ def _app(**stores: Any) -> CayuApp:
 
 def test_every_route_needs_a_signed_in_person() -> None:
     with _client(_app(task_store=InMemoryTaskStore())) as client:
-        for path in ("whoami", "settings", "overview", "task-runs", "inbox", "inbox/counts"):
+        for path in (
+            "whoami",
+            "settings",
+            "overview",
+            "task-runs",
+            "inbox",
+            "inbox/counts",
+        ):
             assert client.get(f"/app/{path}").status_code == 401, path
         assert client.post("/app/inbox/item/settle", json={}).status_code == 401
 
@@ -1021,7 +1038,11 @@ def test_settings_list_cayus_settings_with_their_release_values() -> None:
         view = client.get("/app/settings", headers={"x-person": "bob"}).json()
     rows = {row["key"]: row for row in view["settings"]}
     steps = rows["config.run.max_steps"]
-    assert steps["value"] == 1000 and steps["source"] == "default" and steps["kind"] == "int"
+    assert (
+        steps["value"] == 1000
+        and steps["source"] == "default"
+        and steps["kind"] == "int"
+    )
     assert steps["group"] == "Runs"
     assert steps["change"] == (
         "cayu cloud settings set --application example-agent config.run.max_steps=1000"
@@ -1030,7 +1051,11 @@ def test_settings_list_cayus_settings_with_their_release_values() -> None:
         "cayu cloud settings unset --application example-agent config.run.max_steps"
     )
     unset = rows["config.run.limits.max_tool_calls"]
-    assert unset["value"] is None and unset["error"] is None and unset["group"] == "Run limits"
+    assert (
+        unset["value"] is None
+        and unset["error"] is None
+        and unset["group"] == "Run limits"
+    )
     assert rows["config.run.thinking.effort"]["kind"] == "choice"
     assert "high" in rows["config.run.thinking.effort"]["choices"]
     assert view["managed"] is False
@@ -1083,9 +1108,13 @@ def test_settings_say_which_values_come_from_cayu_cloud_and_which_it_refused() -
     cloud = _Cloud(
         {"config.run.max_steps": 40, "config.run.retry_policy.max_attempts": 99},
         conflicts=[
-            ManagedSettingsConflict(key="config.run.retry_policy.max_attempts", reason="too many"),
+            ManagedSettingsConflict(
+                key="config.run.retry_policy.max_attempts", reason="too many"
+            ),
             # Refused outright: Cloud leaves it out of the values it applies.
-            ManagedSettingsConflict(key="config.run.limits.max_tool_calls", reason="out of range"),
+            ManagedSettingsConflict(
+                key="config.run.limits.max_tool_calls", reason="out of range"
+            ),
         ],
     )
     app = _app(managed_settings=ManagedSettings(cloud))
@@ -1101,7 +1130,9 @@ def test_settings_say_which_values_come_from_cayu_cloud_and_which_it_refused() -
     assert attempts["error"].startswith("Refused: Cayu Cloud's value: ")
     tool_calls = rows["config.run.limits.max_tool_calls"]
     assert tool_calls["source"] == "default"
-    assert tool_calls["error"] == "The value set in Cayu Cloud is refused: out of range."
+    assert (
+        tool_calls["error"] == "The value set in Cayu Cloud is refused: out of range."
+    )
 
 
 def test_settings_show_lists_and_maps_as_text_and_name_the_environment(
@@ -1193,7 +1224,9 @@ def test_the_overview_has_the_agents_metrics_and_cayus_inbox_counts() -> None:
     server = create_server(app, config=ServerConfig(access=OpenAccess()))
     with _client(app, server=server) as client:
         answer = client.get("/app/overview", headers={"x-person": "bob"}).json()
-    assert answer["metrics"] == [{"label": "Seen by", "value": "bob", "description": None}]
+    assert answer["metrics"] == [
+        {"label": "Seen by", "value": "bob", "description": None}
+    ]
     assert answer["inbox"]["total"] == 0 and answer["inbox"]["unavailable"] is None
     datetime.fromisoformat(answer["as_of"])
 
@@ -1222,7 +1255,9 @@ def test_the_overview_keeps_its_metrics_when_cayus_inbox_fails() -> None:
         response = client.get("/app/overview", headers={"x-person": "bob"})
     assert response.status_code == 200
     answer = response.json()
-    assert answer["metrics"] == [{"label": "Seen by", "value": "bob", "description": None}]
+    assert answer["metrics"] == [
+        {"label": "Seen by", "value": "bob", "description": None}
+    ]
     assert answer["inbox"]["unavailable"] == "Cayu's inbox answered 500."
 
 
@@ -1237,20 +1272,28 @@ def test_an_unchanged_answer_costs_a_304_with_no_body() -> None:
             first = client.get(f"/app/{path}", headers=alice)
             assert first.headers["cache-control"] == "private, no-cache", path
             tags[path] = first.headers["etag"]
-            again = client.get(f"/app/{path}", headers={**alice, "if-none-match": tags[path]})
+            again = client.get(
+                f"/app/{path}", headers={**alice, "if-none-match": tags[path]}
+            )
             assert again.status_code == 304 and again.content == b"", path
             assert again.headers["etag"] == tags[path], path
 
         _queue(app, client, "alice", ALICE, type="report", title="May")
-        changed = client.get("/app/task-runs", headers={**alice, "if-none-match": tags["task-runs"]})
+        changed = client.get(
+            "/app/task-runs", headers={**alice, "if-none-match": tags["task-runs"]}
+        )
     assert changed.status_code == 200 and changed.headers["etag"] != tags["task-runs"]
     assert [run["title"] for run in changed.json()] == ["May"]
 
 
-def _queue(app: CayuApp, client: TestClient, subject: str, membership: Membership, **task: Any) -> str:
+def _queue(
+    app: CayuApp, client: TestClient, subject: str, membership: Membership, **task: Any
+) -> str:
     async def create() -> str:
         access = await app.access(subject)
-        labels = conversation_labels(subject=subject, membership=membership, sharing="personal")
+        labels = conversation_labels(
+            subject=subject, membership=membership, sharing="personal"
+        )
         created = await access.tasks.create(TaskCreate(**task), labels=labels)
         return created.id
 
@@ -1261,17 +1304,43 @@ def test_task_runs_group_the_persons_tasks_by_run() -> None:
     store = InMemoryTaskStore()
     app = _app(task_store=store)
     with _client(app) as client:
-        first = _queue(app, client, "alice", ALICE, type="report", title="March", metadata={"run": "march"})
-        _queue(app, client, "alice", ALICE, type="report", title="March", metadata={"run": "march"})
+        first = _queue(
+            app,
+            client,
+            "alice",
+            ALICE,
+            type="report",
+            title="March",
+            metadata={"run": "march"},
+        )
+        _queue(
+            app,
+            client,
+            "alice",
+            ALICE,
+            type="report",
+            title="March",
+            metadata={"run": "march"},
+        )
         alone = _queue(app, client, "alice", ALICE, type="report", title="April")
-        _queue(app, client, "bob", Membership("globex"), type="report", title="Globex's own")
+        _queue(
+            app,
+            client,
+            "bob",
+            Membership("globex"),
+            type="report",
+            title="Globex's own",
+        )
 
         async def work() -> None:
             async def handler(app, task, worker_id) -> None:
                 if task.id == first:
                     raise RuntimeError("lost the printer")
                 await store.complete_task(
-                    task.id, {}, worker_id=worker_id, claim_generation=task.claim_generation
+                    task.id,
+                    {},
+                    worker_id=worker_id,
+                    claim_generation=task.claim_generation,
                 )
 
             await run_task_worker(app, store, handler, worker_id="worker", max_tasks=3)
@@ -1302,10 +1371,15 @@ def test_a_running_run_says_how_far_it_got() -> None:
 
         async def work() -> list[TaskRun]:
             async def handler(app, task, worker_id) -> None:
-                await report_task_progress(app, total=40, done=12, note="grading trial 3")
+                await report_task_progress(
+                    app, total=40, done=12, note="grading trial 3"
+                )
                 seen.extend(await list_task_runs(app, "alice"))
                 await store.complete_task(
-                    task.id, {}, worker_id=worker_id, claim_generation=task.claim_generation
+                    task.id,
+                    {},
+                    worker_id=worker_id,
+                    claim_generation=task.claim_generation,
                 )
 
             await run_task_worker(app, store, handler, worker_id="worker", max_tasks=1)
@@ -1313,7 +1387,11 @@ def test_a_running_run_says_how_far_it_got() -> None:
 
         [ended] = client.portal.call(work)
     assert seen[0].status == "running" and seen[0].progress is not None
-    assert seen[0].progress.model_dump() == {"done": 12, "total": 40, "note": "grading trial 3"}
+    assert seen[0].progress.model_dump() == {
+        "done": 12,
+        "total": 40,
+        "note": "grading trial 3",
+    }
     # A run that ended has none, and its progress isn't read.
     assert ended.status == "completed" and ended.progress is None and reads == [task_id]
 
@@ -1324,14 +1402,42 @@ def test_a_run_with_open_work_beyond_the_window_is_never_reported_ended() -> Non
     later = datetime.now(UTC) + timedelta(days=1)
     with _client(app) as client:
         # March's first task waits for tomorrow; its second, and April's, finish now.
-        _queue(app, client, "alice", ALICE, type="report", title="March", metadata={"run": "march"}, available_at=later)
-        _queue(app, client, "alice", ALICE, type="report", title="March", metadata={"run": "march"})
-        _queue(app, client, "alice", ALICE, type="report", title="April", metadata={"run": "april"})
+        _queue(
+            app,
+            client,
+            "alice",
+            ALICE,
+            type="report",
+            title="March",
+            metadata={"run": "march"},
+            available_at=later,
+        )
+        _queue(
+            app,
+            client,
+            "alice",
+            ALICE,
+            type="report",
+            title="March",
+            metadata={"run": "march"},
+        )
+        _queue(
+            app,
+            client,
+            "alice",
+            ALICE,
+            type="report",
+            title="April",
+            metadata={"run": "april"},
+        )
 
         async def work() -> list[TaskRun]:
             async def handler(app, task, worker_id) -> None:
                 await store.complete_task(
-                    task.id, {}, worker_id=worker_id, claim_generation=task.claim_generation
+                    task.id,
+                    {},
+                    worker_id=worker_id,
+                    claim_generation=task.claim_generation,
                 )
 
             await run_task_worker(app, store, handler, worker_id="worker", max_tasks=2)
@@ -1350,14 +1456,42 @@ def test_a_run_whose_open_task_is_missed_is_not_reported_ended() -> None:
     app = _app(task_store=store)
     later = datetime.now(UTC) + timedelta(days=1)
     with _client(app) as client:
-        _queue(app, client, "alice", ALICE, type="report", title="March", metadata={"run": "march"}, available_at=later)
-        _queue(app, client, "alice", ALICE, type="report", title="March", metadata={"run": "march"})
-        _queue(app, client, "alice", ALICE, type="report", title="April", metadata={"run": "april"})
+        _queue(
+            app,
+            client,
+            "alice",
+            ALICE,
+            type="report",
+            title="March",
+            metadata={"run": "march"},
+            available_at=later,
+        )
+        _queue(
+            app,
+            client,
+            "alice",
+            ALICE,
+            type="report",
+            title="March",
+            metadata={"run": "march"},
+        )
+        _queue(
+            app,
+            client,
+            "alice",
+            ALICE,
+            type="report",
+            title="April",
+            metadata={"run": "april"},
+        )
 
         async def work() -> list[TaskRun]:
             async def handler(app, task, worker_id) -> None:
                 await store.complete_task(
-                    task.id, {}, worker_id=worker_id, claim_generation=task.claim_generation
+                    task.id,
+                    {},
+                    worker_id=worker_id,
+                    claim_generation=task.claim_generation,
                 )
 
             await run_task_worker(app, store, handler, worker_id="worker", max_tasks=2)
@@ -1382,7 +1516,9 @@ def test_a_run_whose_open_task_is_missed_is_not_reported_ended() -> None:
 @pytest.mark.parametrize("limit", [0, 501])
 def test_task_runs_refuse_a_limit_out_of_range(limit: int) -> None:
     with _client(_app(task_store=InMemoryTaskStore())) as client:
-        response = client.get(f"/app/task-runs?limit={limit}", headers={"x-person": "alice"})
+        response = client.get(
+            f"/app/task-runs?limit={limit}", headers={"x-person": "alice"}
+        )
     assert response.status_code == 422
 
 
@@ -1400,7 +1536,11 @@ def _cayu_inbox_stand_in(seen: list[tuple[str, str, dict[str, Any]]]) -> FastAPI
     @server.get("/api/inbox/counts")
     async def counted(request: Request) -> dict[str, Any]:
         seen.append(("GET", "/inbox/counts", dict(request.query_params)))
-        return {"complete": True, "total_count": 3, "counts": {"approval": 2, "notice": 1}}
+        return {
+            "complete": True,
+            "total_count": 3,
+            "counts": {"approval": 2, "notice": 1},
+        }
 
     @server.post("/api/inbox/{item_id}/settle")
     async def settle(item_id: str, request: Request) -> dict[str, Any]:
@@ -1411,7 +1551,9 @@ def _cayu_inbox_stand_in(seen: list[tuple[str, str, dict[str, Any]]]) -> FastAPI
         if item_id not in items:
             raise HTTPException(404, "Pending action not found.")
         if item_id == "for-carol":
-            raise HTTPException(403, "Human-review recipient does not match authentication.")
+            raise HTTPException(
+                403, "Human-review recipient does not match authentication."
+            )
         seen.append(("POST", f"/inbox/{item_id}/settle", await request.json()))
         return {"replayed": False, "item": {"id": item_id, "status": "settled"}}
 
@@ -1447,10 +1589,15 @@ def test_the_inbox_keeps_cayus_reason_unless_it_refuses_the_person_outright() ->
     with _client(_app(), server=_cayu_inbox_stand_in([])) as client:
         bob = {"x-person": "bob"}
         decision = {"decision": "approve"}
-        not_theirs = client.post("/app/inbox/for-carol/settle", json=decision, headers=bob)
+        not_theirs = client.post(
+            "/app/inbox/for-carol/settle", json=decision, headers=bob
+        )
         role = client.post("/app/inbox/forbidden/settle", json=decision, headers=bob)
     assert not_theirs.status_code == 403
-    assert not_theirs.json()["detail"] == "Human-review recipient does not match authentication."
+    assert (
+        not_theirs.json()["detail"]
+        == "Human-review recipient does not match authentication."
+    )
     assert role.status_code == 403 and "operators" in role.json()["detail"]
 
 
@@ -1479,7 +1626,9 @@ def test_the_inbox_says_when_cayu_refuses_the_person() -> None:
         answers = [
             client.get("/app/inbox", headers=bob),
             client.get("/app/inbox/counts", headers=bob),
-            client.post("/app/inbox/any/settle", json={"decision": "approve"}, headers=bob),
+            client.post(
+                "/app/inbox/any/settle", json={"decision": "approve"}, headers=bob
+            ),
         ]
     # 403, not Cayu's 401, which the app would take for an expired sign-in.
     assert [answer.status_code for answer in answers] == [403, 403, 403]
@@ -1722,7 +1871,9 @@ def test_admins_manage_members_and_a_removed_member_loses_access_at_once(
         assert client.delete("/app/organizations/acme/members/alice").status_code == 409
         # An identity provider's subject may contain '/'.
         assert (
-            client.put("/app/organizations/acme/members/staff/erin", json={}).status_code
+            client.put(
+                "/app/organizations/acme/members/staff/erin", json={}
+            ).status_code
             == 200
         )
         assert (
@@ -1749,7 +1900,11 @@ def test_whoami_and_the_overview_answer_for_the_signed_in_person(database) -> No
         # `cayu serve --dev`, Cayu's inbox is open, so they may decide in the app's Inbox.
         _sign_in(client, "alice")
         alice = client.get("/app/whoami").json()
-        assert (alice["role"], alice["may_change"], alice["may_decide"]) == ("admin", True, True)
+        assert (alice["role"], alice["may_change"], alice["may_decide"]) == (
+            "admin",
+            True,
+            True,
+        )
         metrics = {
             item["label"]: item["value"]
             for item in client.get("/app/overview").json()["metrics"]
@@ -2077,7 +2232,7 @@ def _tests_conftest(existing: str | None) -> str:
     head, separator, rest = existing.partition("\n\n\n")
     if not separator:
         raise RuntimeError("tests/conftest.py isn't the one the agent preset generates.")
-    return f"{head}\n{_CONFTEST_IMPORTS}\n\n{rest.rstrip()}\n\n\n{_CONFTEST_HOOKS}"
+    return f"{head}\n\n{_CONFTEST_IMPORTS}\n\n{rest.rstrip()}\n\n\n{_CONFTEST_HOOKS}"
 
 
 def _replace_once(text: str, old: str, new: str, path: str) -> str:
@@ -2162,7 +2317,9 @@ async def _conversation(
     searches knowledge and reads `note` by its ID. With `as_member=False` the application
     starts it itself, as a schedule or an operator task does, rather than for `subject`."""
 
-    directory = InMemoryMembershipDirectory({"alice": [ALICE], "carol": [CAROL], "dave": [DAVE]})
+    directory = InMemoryMembershipDirectory(
+        {"alice": [ALICE], "carol": [CAROL], "dave": [DAVE]}
+    )
     monkeypatch.setattr(policies.access, "memberships", lambda: directory)
     provider = ScriptedModelProvider(
         [
@@ -2191,12 +2348,20 @@ async def _conversation(
         access_policy=policies.access.build_access_policy(),
     ) as app:
         runner = await app.access(subject) if as_member else app
-        labels = conversation_labels(subject=subject, membership=membership, sharing="personal")
-        question = Message.text("user", "Do invoices over ten thousand need a second approver?")
+        labels = conversation_labels(
+            subject=subject, membership=membership, sharing="personal"
+        )
+        question = Message.text(
+            "user", "Do invoices over ten thousand need a second approver?"
+        )
         failed = [
             event
             async for event in runner.run(
-                RunRequest(agent_name="__AGENT_NAME__", messages=[question], labels=labels)
+                RunRequest(
+                    agent_name="__AGENT_NAME__",
+                    messages=[question],
+                    labels=labels,
+                )
             )
             if event.type in (EventType.TOOL_CALL_FAILED, EventType.SESSION_FAILED)
         ]
@@ -2227,7 +2392,9 @@ def test_one_organizations_knowledge_never_reaches_another_organizations_member(
 
         # A colleague in acme gets the kept note from automatic recall (memory) before the
         # model's first step, and both notes from the knowledge tools...
-        recalled, answered = await _conversation(store, monkeypatch, "carol", CAROL, note)
+        recalled, answered = await _conversation(
+            store, monkeypatch, "carol", CAROL, note
+        )
         assert KEPT in recalled
         assert NOTE in answered and KEPT in answered
         # ...and a member of globex gets neither, though the model asked for one by its ID.
@@ -2236,9 +2403,13 @@ def test_one_organizations_knowledge_never_reaches_another_organizations_member(
 
         # Work the application starts itself for an organization (a schedule, an operator
         # task, `app.run`) is pinned to its `organization` label the same way.
-        steps = await _conversation(store, monkeypatch, "carol", CAROL, note, as_member=False)
+        steps = await _conversation(
+            store, monkeypatch, "carol", CAROL, note, as_member=False
+        )
         assert NOTE in steps[-1] and KEPT in steps[-1]
-        for step in await _conversation(store, monkeypatch, "dave", DAVE, note, as_member=False):
+        for step in await _conversation(
+            store, monkeypatch, "dave", DAVE, note, as_member=False
+        ):
             assert KEPT not in step and NOTE not in step
 
     asyncio.run(run())

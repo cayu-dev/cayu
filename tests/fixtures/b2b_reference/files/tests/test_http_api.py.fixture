@@ -225,7 +225,9 @@ def test_admins_manage_members_and_a_removed_member_loses_access_at_once(
         assert client.delete("/app/organizations/acme/members/alice").status_code == 409
         # An identity provider's subject may contain '/'.
         assert (
-            client.put("/app/organizations/acme/members/staff/erin", json={}).status_code
+            client.put(
+                "/app/organizations/acme/members/staff/erin", json={}
+            ).status_code
             == 200
         )
         assert (
@@ -252,7 +254,11 @@ def test_whoami_and_the_overview_answer_for_the_signed_in_person(database) -> No
         # `cayu serve --dev`, Cayu's inbox is open, so they may decide in the app's Inbox.
         _sign_in(client, "alice")
         alice = client.get("/app/whoami").json()
-        assert (alice["role"], alice["may_change"], alice["may_decide"]) == ("admin", True, True)
+        assert (alice["role"], alice["may_change"], alice["may_decide"]) == (
+            "admin",
+            True,
+            True,
+        )
         metrics = {
             item["label"]: item["value"]
             for item in client.get("/app/overview").json()["metrics"]

@@ -592,6 +592,82 @@ def test_coding_tool_plan_pins_app_wiring_precondition(
     assert _stable_files(project) == before
 
 
+def _assert_passes_the_generated_style_checks(project: Path) -> None:
+    """Run what the generated CI runs: Ruff with the project's own settings."""
+
+    for command in (["format", "--diff"], ["check"]):
+        result = subprocess.run(
+            [sys.executable, "-m", "ruff", *command, "--no-cache", "."],
+            cwd=project,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+# The project, agent, slice and tool names: the shortest, one whose combinations overflow a
+# line, and one of 64 characters, which overflows most lines alone.
+@pytest.mark.parametrize("size", (1, 28, 64))
+@pytest.mark.parametrize(
+    "new",
+    (
+        ("--preset", "service"),
+        ("--preset", "coding", "--execution", "docker"),
+    ),
+    ids=("service", "coding-docker"),
+)
+def test_a_project_with_ruff_in_its_ci_still_passes_after_every_generator(
+    tmp_path: Path, monkeypatch, capsys, new: tuple[str, ...], size: int
+) -> None:
+    _bypass_coding_dependency_preflight(monkeypatch)
+    name = "p" * size
+    service = "service" in new
+    assert main(["new", name, *new, "--dir", str(tmp_path)]) == 0
+    project = tmp_path / name
+    assert "ruff format --check ." in (project / ".github/workflows/ci.yml").read_text()
+    monkeypatch.chdir(project)
+
+    def generated(kind: str) -> str:
+        return (kind + "_long_name" * 7)[:size].rstrip("_")
+
+    commands = [
+        # The coding agent's own policy admits no external tool.
+        ["tool", generated("t"), "--agent", name, "--effect", "external" if service else "none"],
+        ["slice", generated("a"), "--tool", generated("b"), "--effect", "none"],
+        ["slice", generated("c"), "--tool", generated("d"), "--effect", "external"],
+        [
+            *("slice", generated("e"), "--tool", generated("f"), "--effect", "idempotent"),
+            *("--environment", "default"),
+        ],
+    ]
+    if service:
+        commands.append(["portable", "--agent", name, "--answer-tool", generated("t")])
+    for command in commands:
+        assert main(["generate", *command]) == 0, capsys.readouterr()
+        _assert_passes_the_generated_style_checks(project)
+        # The same command finds its own work, however its lines were laid out.
+        capsys.readouterr()
+        assert main(["generate", *command, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "already_present"
+
+
+@pytest.mark.parametrize(
+    "target", (("service",), ("coding", "--execution", "docker")), ids=("service", "coding-docker")
+)
+def test_a_project_converted_to_a_preset_with_ruff_passes_its_style_checks(
+    tmp_path: Path, monkeypatch, target: tuple[str, ...]
+) -> None:
+    _bypass_coding_dependency_preflight(monkeypatch)
+    assert main(["new", "converted", "--dir", str(tmp_path)]) == 0
+    project = tmp_path / "converted"
+    monkeypatch.chdir(project)
+
+    assert main(["generate", "preset", *target]) == 0
+    assert "ruff format --check ." in (project / ".github/workflows/ci.yml").read_text()
+    _assert_passes_the_generated_style_checks(project)
+
+
 def test_generate_tool_requires_intact_starter_markers_without_writes(
     tmp_path: Path,
     monkeypatch,
@@ -1396,7 +1472,7 @@ def test_generate_slice_completion_is_explicit_and_preserves_customized_files(
         source = path.read_text(encoding="utf-8")
         source = source.replace('"input": "sample"', '"document": "proposal"')
         source = source.replace("Process sample", "Review proposal")
-        source = source.replace("analyst completed sample.", "analyst completed review.")
+        source = source.replace("Completed sample.", "Completed review.")
         source = source.replace('FinalOutputContains("sample")', 'FinalOutputContains("review")')
         path.write_text(source, encoding="utf-8")
 

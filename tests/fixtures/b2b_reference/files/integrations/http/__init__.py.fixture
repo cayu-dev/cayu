@@ -94,7 +94,9 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
         refuses or allows either way."""
 
         subject = await authenticate(request)
-        role = app_role(record.role for record in await memberships().of_subject(subject))
+        role = app_role(
+            record.role for record in await memberships().of_subject(subject)
+        )
         return Person(
             subject=subject,
             role=role,
@@ -139,7 +141,9 @@ def build_router(app: CayuApp, *, development: bool) -> APIRouter:
     ) -> list[dict]:
         if await _membership(subject, organization) is None:
             raise HTTPException(404, "Organization unavailable.")
-        return [_member(item) for item in await memberships().of_organization(organization)]
+        return [
+            _member(item) for item in await memberships().of_organization(organization)
+        ]
 
     # A member ID is the identity provider's opaque subject, which may contain '/'.
     @router.put("/organizations/{organization}/members/{member:path}")

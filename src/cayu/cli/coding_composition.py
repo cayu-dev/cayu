@@ -1764,7 +1764,6 @@ def require_coding_tool_policy(policy: ToolPolicy) -> ToolPolicy:
 
 _CODING_SETTINGS_APPEND = '''
 
-
 _CODING_COMMAND_ENVIRONMENT_KEYS = (
     "PATH",
     "HOME",
@@ -1812,9 +1811,7 @@ def workspace_candidate(
 ) -> Path:
     """Resolve the configured candidate; semantic Git checks remain in composition."""
 
-    selected = (
-        override if override is not None else configured_coding_workspace_root()
-    )
+    selected = override if override is not None else configured_coding_workspace_root()
     candidate = Path(selected).expanduser()
     return candidate if candidate.is_absolute() else project_root / candidate
 '''
@@ -2281,9 +2278,13 @@ class CodingProductApplication:
         """Run or recover one stable product identity without external delivery."""
 
         runner, request, run_request = await self._prepare(task, require_existing=False)
-        return await runner.run(request, run_request, review_settlement=task.review_settlement)
+        return await runner.run(
+            request, run_request, review_settlement=task.review_settlement
+        )
 
-    async def recover_settled(self, task: CodingProductTask) -> CodingProductPublication:
+    async def recover_settled(
+        self, task: CodingProductTask
+    ) -> CodingProductPublication:
         """Reconstruct settled execution; never dispatch or resume the session."""
 
         runner, request, _ = await self._prepare(task, require_existing=True)
@@ -2307,7 +2308,9 @@ class CodingProductApplication:
 
     async def inspect_execution_profile(self, task: CodingProductTask) -> str:
         """Inspect exact runtime controls without product admission or dispatch."""
-        return await self.app.inspect_run_execution_profile(self._build_run_request(task))
+        return await self.app.inspect_run_execution_profile(
+            self._build_run_request(task)
+        )
 
     async def _prepare(
         self,
@@ -2336,7 +2339,9 @@ class CodingProductApplication:
                 "command_policy_execution_profile_identity": (
                     None
                     if tool.command_policy_execution_profile_identity is None
-                    else tool.command_policy_execution_profile_identity.model_dump(mode="json")
+                    else tool.command_policy_execution_profile_identity.model_dump(
+                        mode="json"
+                    )
                 ),
             }
             for _, tool in sorted(primary.tools.items())
@@ -3008,7 +3013,14 @@ def _read_project_input(relative_path: str, *, max_bytes: int) -> bytes:
         raise RuntimeError("trusted build input is unavailable") from None
     if len(content) > max_bytes:
         raise RuntimeError("trusted build input exceeds its byte limit")
-    identity_fields = ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")
+    identity_fields = (
+        "st_dev",
+        "st_ino",
+        "st_mode",
+        "st_size",
+        "st_mtime_ns",
+        "st_ctime_ns",
+    )
     observations = (metadata, opened_metadata, final_opened_metadata, final_metadata)
     if any(
         getattr(observation, field) != getattr(metadata, field)
@@ -3031,7 +3043,9 @@ def _build_context_input_limits(raw_build_configuration: bytes) -> dict[str, int
     limits = dict(_BASE_BUILD_CONTEXT_INPUT_LIMITS)
     for item in _validated_extra_inputs(value.get("extra_build_inputs")):
         limits[item["path"]] = item["max_bytes"]
-    for path, limit in _uv_project_input_limits(value.get("extra_uv_projects", [])).items():
+    for path, limit in _uv_project_input_limits(
+        value.get("extra_uv_projects", [])
+    ).items():
         if path in limits:
             raise RuntimeError(f"build input {path!r} is declared twice")
         limits[path] = limit
@@ -3065,14 +3079,19 @@ def _validated_uv_projects(value: object) -> list[dict]:
             or parts[0] in {".cayu", ".git", ".runtime"}
             or not _UV_PROJECT_NAME.fullmatch(name)
         ):
-            raise RuntimeError(f"extra uv project {path!r} is not a project subdirectory")
+            raise RuntimeError(
+                f"extra uv project {path!r} is not a project subdirectory"
+            )
         if name in names:
             raise RuntimeError(f"extra uv projects share the directory name {name!r}")
         names.add(name)
         extras = item["extras"]
         if (
             len(extras) > _MAX_UV_EXTRAS
-            or any(type(extra) is not str or not _UV_EXTRA.fullmatch(extra) for extra in extras)
+            or any(
+                type(extra) is not str or not _UV_EXTRA.fullmatch(extra)
+                for extra in extras
+            )
             or len(set(extras)) != len(extras)
         ):
             raise RuntimeError(
@@ -3134,7 +3153,9 @@ def _validated_extra_inputs(value: object) -> list[dict]:
             or relative.parts[0] in {".cayu", ".git", ".runtime"}
             or any(character.isspace() for character in item["path"])
         ):
-            raise RuntimeError(f"extra build input {item['path']!r} is not a project path")
+            raise RuntimeError(
+                f"extra build input {item['path']!r} is not a project path"
+            )
         if item["path"] in _BASE_BUILD_CONTEXT_INPUT_LIMITS or item["path"] in paths:
             raise RuntimeError(f"extra build input {item['path']!r} is declared twice")
         paths.add(item["path"])
@@ -3491,9 +3512,7 @@ def main() -> int:
     if sys.argv[1:] == ["--resolve-pins"]:
         return resolve_pins()
     build_context_snapshot = _trusted_build_context_snapshot()
-    configuration = _configuration(
-        build_context_snapshot["docker-coding-build.json"]
-    )
+    configuration = _configuration(build_context_snapshot["docker-coding-build.json"])
     cayu_wheel = _verified_cayu_wheel(configuration)
     trusted_input_snapshot = dict(build_context_snapshot)
     if cayu_wheel is not None:
@@ -3879,8 +3898,12 @@ def _required_dependency_paths(build_configuration: object) -> tuple[str, ...]:
     ):
         raise RuntimeError("docker-coding-build.json has invalid extra_build_inputs")
     paths = [*_BASE_DEPENDENCY_PATHS, *(item["path"] for item in extra)]
-    for project in _validated_uv_projects(build_configuration.get("extra_uv_projects", [])):
-        paths.extend(f"{project['path']}/{name}" for name in ("pyproject.toml", "uv.lock"))
+    for project in _validated_uv_projects(
+        build_configuration.get("extra_uv_projects", [])
+    ):
+        paths.extend(
+            f"{project['path']}/{name}" for name in ("pyproject.toml", "uv.lock")
+        )
     if len(set(paths)) != len(paths):
         raise RuntimeError("docker-coding-build.json declares a build input twice")
     return tuple(sorted(paths))
@@ -3910,7 +3933,10 @@ def _validated_uv_projects(value: object) -> list[dict]:
             or _UV_PROJECT_NAME.fullmatch(name) is None
             or name in names
             or len(extras) > 16
-            or any(type(extra) is not str or _UV_EXTRA.fullmatch(extra) is None for extra in extras)
+            or any(
+                type(extra) is not str or _UV_EXTRA.fullmatch(extra) is None
+                for extra in extras
+            )
             or len(set(extras)) != len(extras)
         ):
             raise RuntimeError(
@@ -4222,7 +4248,9 @@ def build_coding_composition(
         raise ValueError("artifact_store requires the artifacts capability")
     LocalWorkspace.require_path_operations_supported()
     receipt = (
-        read_coding_image_receipt() if TEST_IMAGE_RECEIPT is None else TEST_IMAGE_RECEIPT
+        read_coding_image_receipt()
+        if TEST_IMAGE_RECEIPT is None
+        else TEST_IMAGE_RECEIPT
     )
     toolchain_profile = _python_toolchain_profile(receipt)
     backend = _coding_backend(toolchain_profile, receipt)
@@ -5083,6 +5111,7 @@ def test_source_git_authority_rejects_gitlinks(tmp_path: Path) -> None:
         composition.observe_clean_coding_product_git_baseline(repository)
 
 
+_PROFILE_ID = "__PROJECT_NAME__-python"
 _TEST_RECEIPT = composition.CodingImageReceipt(
     image_identity=DockerImageIdentity(
         reference="generated-coding:test",
@@ -5151,7 +5180,9 @@ def _admit_test_image(
             ),
         )
     if custom_profile:
-        monkeypatch.setattr(composition, "_python_toolchain_profile", _custom_toolchain_profile)
+        monkeypatch.setattr(
+            composition, "_python_toolchain_profile", _custom_toolchain_profile
+        )
     monkeypatch.setattr(composition, "_verify_coding_dependencies", lambda root: None)
 
 
@@ -5179,7 +5210,9 @@ def test_generated_docker_composition_is_finite_trusted_and_factory_backed(
         composition._SOURCE_EXCLUDED_PATH_PATTERNS
     )
     assert "docker-coding-image.json" in factory.source_workspace.excluded_path_patterns
-    assert "**/docker-coding-image.json" in factory.source_workspace.excluded_path_patterns
+    assert (
+        "**/docker-coding-image.json" in factory.source_workspace.excluded_path_patterns
+    )
     assert registered_environment.spec.metadata["network"] == "none"
     assert registered_environment.spec.metadata["binding_profile_identity"]
     untrusted = evaluate_execution_admission(
@@ -5194,8 +5227,8 @@ def test_generated_docker_composition_is_finite_trusted_and_factory_backed(
         for refusal in untrusted.refusals
     )
 
-    primary = app._agents["__AGENT_NAME__"]
-    reviewer = app._agents["__REVIEWER_NAME__"]
+    primary = app._agents[AGENT.name]
+    reviewer = app._agents[REVIEWER.name]
     assert reviewer.tools == {}
     assert "run_check" in primary.tools
     assert "run_command" in primary.tools
@@ -5280,7 +5313,9 @@ def test_image_receipt_requires_the_build_inputs_its_build_config_declares(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    build = json.loads(composition._DOCKER_BUILD_CONFIGURATION.read_text(encoding="utf-8"))
+    build = json.loads(
+        composition._DOCKER_BUILD_CONFIGURATION.read_text(encoding="utf-8")
+    )
     build["extra_build_inputs"] = [{"path": "targets/app/uv.lock", "max_bytes": 4096}]
     build_raw = json.dumps(build).encode("utf-8")
     build_path = tmp_path / "docker-coding-build.json"
@@ -5319,7 +5354,9 @@ def test_image_receipt_requires_the_build_inputs_its_build_config_declares(
     assert profile.rebuild_command == "uv run --no-sync python build_coding_image.py"
     assert profile.platform_architecture is None
 
-    receipt_path.write_text(json.dumps({**receipt, "schema_version": "3"}), encoding="utf-8")
+    receipt_path.write_text(
+        json.dumps({**receipt, "schema_version": "3"}), encoding="utf-8"
+    )
     with pytest.raises(RuntimeError, match="current schema version 4"):
         composition.read_coding_image_receipt()
 
@@ -5334,7 +5371,9 @@ def test_image_receipt_requires_the_build_inputs_its_build_config_declares(
     build_path.write_bytes(build_raw + b"\n")
     with pytest.raises(RuntimeError, match="changed after the image was built"):
         composition.read_coding_image_receipt()
-    build_path.write_bytes(json.dumps({**build, "profile_revision": "9"}).encode("utf-8"))
+    build_path.write_bytes(
+        json.dumps({**build, "profile_revision": "9"}).encode("utf-8")
+    )
     with pytest.raises(RuntimeError, match="invalid toolchain identity"):
         composition.read_coding_image_receipt()
 
@@ -5352,7 +5391,9 @@ def test_cloud_variables_select_the_brokered_backend_with_the_same_tools(
     # A source uploaded to Cayu Cloud has no .git directory.
     source = tmp_path / "source"
     source.mkdir()
-    (source / "pyproject.toml").write_text("[project]\nname = 'uploaded'\n", encoding="utf-8")
+    (source / "pyproject.toml").write_text(
+        "[project]\nname = 'uploaded'\n", encoding="utf-8"
+    )
     app = build_app(
         provider=ScriptedModelProvider([]),
         session_store=InMemorySessionStore(),
@@ -5365,7 +5406,7 @@ def test_cloud_variables_select_the_brokered_backend_with_the_same_tools(
     assert type(factory).__name__ == "BrokeredSandboxCodingEnvironmentFactory"
     assert factory.egress == "none"
     assert registered.spec.metadata["coding_backend"] == "cayu-cloud"
-    primary = app._agents["__AGENT_NAME__"]
+    primary = app._agents[AGENT.name]
     # The broker reports its sandbox guarantees as available; executables stay live.
     assert primary.execution_requirements.minimum_evidence == "available"
     assert primary.execution_requirements.code_trust == "trusted"
@@ -5445,7 +5486,7 @@ def test_exact_check_policy_denies_changed_argv(
         task_store=InMemoryTaskStore(),
         workspace_root=_repository(tmp_path / "source"),
     )
-    run_check = app._agents["__AGENT_NAME__"].tools["run_check"].tool
+    run_check = app._agents[AGENT.name].tools["run_check"].tool
     assert isinstance(run_check, RunCheckTool)
     policy = run_check.command_policy
     request = CommandRequest(
@@ -5726,7 +5767,9 @@ class _RepairProvider(ModelProvider):
                             "path": "example.py",
                             "expected_revision": "sha256:"
                             + hashlib.sha256(b"VALUE = 1\n").hexdigest(),
-                            "edits": [{"old_text": "VALUE = 1", "new_text": "VALUE = 2"}],
+                            "edits": [
+                                {"old_text": "VALUE = 1", "new_text": "VALUE = 2"}
+                            ],
                         },
                         {
                             "type": "create",
@@ -5826,7 +5869,9 @@ def _install_fake_docker_factory(
         )
 
     # This fixture creates a local runner, not an external provider allocation.
-    monkeypatch.setattr(DockerCodingEnvironmentFactory, "allocation_scope", lambda self, request: None)
+    monkeypatch.setattr(
+        DockerCodingEnvironmentFactory, "allocation_scope", lambda self, request: None
+    )
     monkeypatch.setattr(DockerCodingEnvironmentFactory, "create", fake_create)
 
 
@@ -5924,7 +5969,9 @@ def test_knowledge_tool_finds_an_entry_in_the_registered_coding_environment(
     target = tmp_path / "target"
     target.mkdir()
     created_runners: list[_LocalDockerRunner] = []
-    _install_fake_docker_factory(monkeypatch, target=target, created_runners=created_runners)
+    _install_fake_docker_factory(
+        monkeypatch, target=target, created_runners=created_runners
+    )
     provider = ScriptedModelProvider(
         [
             [
@@ -5985,7 +6032,8 @@ def test_knowledge_tool_finds_an_entry_in_the_registered_coding_environment(
     searched = [
         event
         for event in events
-        if event.type is EventType.TOOL_CALL_COMPLETED and event.tool_name == "search_knowledge"
+        if event.type is EventType.TOOL_CALL_COMPLETED
+        and event.tool_name == "search_knowledge"
     ]
     assert len(searched) == 1
     result = searched[0].payload["result"]
@@ -6045,7 +6093,9 @@ def test_background_reviewer_runs_beside_the_bound_primary_and_close_releases_st
     target = tmp_path / "target"
     target.mkdir()
     created_runners: list[_LocalDockerRunner] = []
-    _install_fake_docker_factory(monkeypatch, target=target, created_runners=created_runners)
+    _install_fake_docker_factory(
+        monkeypatch, target=target, created_runners=created_runners
+    )
     provider = _ReviewerProvider()
 
     async def scenario():
@@ -6164,15 +6214,17 @@ def test_public_coding_product_path_reaches_patch_ready_and_recovers(
     recovered = asyncio.run(product.run(task))
     assert asyncio.run(product.app.drain_environment_cleanups()) is True
 
-    assert (
-        publication.candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY
-    ), publication.candidate.model_dump_json(indent=2)
+    assert publication.candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY, (
+        publication.candidate.model_dump_json(indent=2)
+    )
     assert publication.candidate.external_delivery_performed is False
     assert publication.candidate.git_status is not None
     assert publication.candidate.git_summary is not None
     assert publication.candidate.git is not None
     retained_diff = asyncio.run(
-        product.artifact_store.read_bytes(publication.candidate.git.artifact.artifact_id)
+        product.artifact_store.read_bytes(
+            publication.candidate.git.artifact.artifact_id
+        )
     )
     assert b"+created by coherent patch" in retained_diff.content
     assert publication.candidate.publication.outcome == "copied"
@@ -6183,7 +6235,7 @@ def test_public_coding_product_path_reaches_patch_ready_and_recovers(
         "test",
     }
     assert publication.candidate.runtime.toolchain_profile_id == (
-        "generated-custom-toolchain" if custom_profile else "__PROJECT_NAME__-python"
+        "generated-custom-toolchain" if custom_profile else _PROFILE_ID
     )
     if custom_profile:
         custom_commands = {
@@ -6231,7 +6283,9 @@ def test_public_coding_product_path_reaches_patch_ready_in_a_brokered_sandbox(
 ) -> None:
     broker = FakeSandboxBroker(tmp_path / "cloud")
     broker.catalog.add("release")
-    broker.guest_paths["/opt/cayu-project"] = _brokered_toolchain(tmp_path / "toolchain")
+    broker.guest_paths["/opt/cayu-project"] = _brokered_toolchain(
+        tmp_path / "toolchain"
+    )
     # What Cayu Cloud reports for the image it built from this project's inputs.
     broker.image_identities["release"] = {
         "name": "release",
@@ -6291,9 +6345,9 @@ def test_public_coding_product_path_reaches_patch_ready_in_a_brokered_sandbox(
     assert asyncio.run(product.app.drain_environment_cleanups()) is True
 
     candidate = publication.candidate
-    assert (
-        candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY
-    ), candidate.model_dump_json(indent=2)
+    assert candidate.state is CodingProductState.PATCH_READY_FOR_DELIVERY, (
+        candidate.model_dump_json(indent=2)
+    )
     assert candidate.runtime.execution_kind == "trusted_repository_brokered_sandbox"
     assert candidate.runtime.image_fingerprint is None
     assert (
@@ -6340,6 +6394,7 @@ from cayu import Message, RunRequest, run_to_completion
 from cayu.providers import ModelStreamEvent
 from cayu.evals import ScriptedModelProvider
 
+from agents.agent import AGENT
 from app import build_app
 from operations import coding as composition
 
@@ -6381,12 +6436,13 @@ def test_reduced_coding_profile_matches_the_declared_capabilities(
     assert (manifest.stores.knowledge is not None) is __CODING_KNOWLEDGE_ENABLED__
     assert (manifest.stores.task is not None) is __CODING_TASKS_ENABLED__
     assert (manifest.environments[0].artifact_store is not None) is __CODING_ARTIFACTS_ENABLED__
-    primary = next(
-        agent for agent in manifest.agents if agent.name == "__AGENT_NAME__"
-    )
+    primary = next(agent for agent in manifest.agents if agent.name == AGENT.name)
     from tools.coding import LOCAL_TOOL_NAMES
+
     # current_time is registered beside this inventory, in agents/registration.py.
-    assert {tool.name for tool in primary.tools} - {"current_time"} == set(LOCAL_TOOL_NAMES)
+    assert {tool.name for tool in primary.tools} - {"current_time"} == set(
+        LOCAL_TOOL_NAMES
+    )
 
     outcome = asyncio.run(
         run_to_completion(
@@ -6408,13 +6464,15 @@ import subprocess
 
 from cayu.sessions import InMemorySessionStore
 from cayu.tasks import InMemoryTaskStore
+from agents.agent import AGENT
 from app import build_app
 from operations import coding as composition
 from tools.coding import DOCKER_TOOL_NAMES
 
 
 def test_reduced_docker_profile_matches_the_declared_capabilities(
-    tmp_path, monkeypatch,
+    tmp_path,
+    monkeypatch,
 ) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -6430,9 +6488,11 @@ def test_reduced_docker_profile_matches_the_declared_capabilities(
     assert (manifest.stores.knowledge is not None) is __CODING_KNOWLEDGE_ENABLED__
     assert (manifest.stores.task is not None) is __CODING_TASKS_ENABLED__
     assert len(manifest.agents) == (2 if __CODING_DELEGATION_ENABLED__ else 1)
-    primary = next(agent for agent in manifest.agents if agent.name == "__AGENT_NAME__")
+    primary = next(agent for agent in manifest.agents if agent.name == AGENT.name)
     # current_time is registered beside this inventory, in agents/registration.py.
-    assert {tool.name for tool in primary.tools} - {"current_time"} == set(DOCKER_TOOL_NAMES)
+    assert {tool.name for tool in primary.tools} - {"current_time"} == set(
+        DOCKER_TOOL_NAMES
+    )
     # Knowledge tools get their store from the environment, so the factory carries the app's.
     factory = app._environment_registry.registrations["coding"].factory
     assert factory.configured_knowledge_store is app.knowledge_store
@@ -6457,6 +6517,7 @@ from environments import command_probe
 from operations import coding as composition
 import pytest
 import run as project_run
+from agents.agent import AGENT
 from app import build_app
 
 from cayu import AgentSpec, EventType, Message, RunRequest, SessionStatus
@@ -6832,7 +6893,7 @@ def test_documented_run_entrypoint_from_generated_project(
 
     assert result == 0
     assert build_calls == 1
-    assert validated_agents == ["__AGENT_NAME__"]
+    assert validated_agents == [AGENT.name]
     assert len(provider.requests) == 1
     assert provider.requests[0].messages[-1].content[0].text == (
         "Run the coding agent."
@@ -7250,7 +7311,12 @@ def test_coding_execution_identities_fail_closed_and_bind_reviewer_version(
         artifact_store=LocalArtifactStore(tmp_path / "identity-artifacts"),
         knowledge_store=custom_clock_store,
     )
-    assert app._environment_registry.registrations["coding"].spec.execution_profile_identity is None
+    assert (
+        app._environment_registry.registrations[
+            "coding"
+        ].spec.execution_profile_identity
+        is None
+    )
 
     reviewer = AgentSpec(name="reviewer", model="model")
     first = composition._subagent_tool_identity(
@@ -7294,11 +7360,14 @@ def test_coding_execution_identities_fail_closed_and_bind_reviewer_version(
         )
         is None
     )
-    primary = app._agents["__AGENT_NAME__"]
+    primary = app._agents[AGENT.name]
     # Two apps over in-memory stores, such as an eval's trials, share the subagent
     # tools' identities. A store of another class gives them none.
     assert primary.tools["subagent"].tool.spec.execution_profile_identity is not None
-    assert primary.tools["subagent_result"].tool.spec.execution_profile_identity is not None
+    assert (
+        primary.tools["subagent_result"].tool.spec.execution_profile_identity
+        is not None
+    )
 
     class CustomSessionStore(InMemorySessionStore):
         pass
@@ -7310,7 +7379,7 @@ def test_coding_execution_identities_fail_closed_and_bind_reviewer_version(
         workspace_root=workspace,
         artifact_store=LocalArtifactStore(tmp_path / "custom-artifacts"),
         knowledge_store=InMemoryKnowledgeStore(access_scope=scope),
-    )._agents["__AGENT_NAME__"]
+    )._agents[AGENT.name]
     assert custom.tools["subagent"].tool.spec.execution_profile_identity is None
     assert custom.tools["subagent_result"].tool.spec.execution_profile_identity is None
 
@@ -7526,9 +7595,8 @@ def _docker_composition_source(source: str) -> str:
     source = source.replace(
         "    if _KNOWLEDGE_ENABLED:\n",
         (
-            '    rules["run_check"] = (\n'
-            '        RequiredAllowlistRule("check", values=list(check_names)),\n'
-            "    )\n"
+            '    rules["run_check"] = (RequiredAllowlistRule("check", '
+            "values=list(check_names)),)\n"
             '    rules["run_command"] = (\n'
             '        RequiredAllowlistRule("selector", values=list(command_selectors)),\n'
             "    )\n"

@@ -89,7 +89,9 @@ def database_url(*, direct: bool = False) -> str:
         )
     scheme, _, rest = url.partition("://")
     # The psycopg 3 driver Cayu already installs.
-    return f"postgresql+psycopg://{rest}" if scheme in ("postgresql", "postgres") else url
+    return (
+        f"postgresql+psycopg://{rest}" if scheme in ("postgresql", "postgres") else url
+    )
 
 
 @cache
@@ -172,7 +174,9 @@ def _key(key: str) -> dict[str, str]:
 def lock(db: Session, key: str) -> None:
     """Wait for, then hold, the lock on `key` until `db`'s transaction ends."""
 
-    db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), _key(key))
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), _key(key)
+    )
 
 
 def try_lock(db: Session, key: str) -> bool:
@@ -180,7 +184,8 @@ def try_lock(db: Session, key: str) -> bool:
 
     return bool(
         db.execute(
-            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"), _key(key)
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),
+            _key(key),
         ).scalar()
     )
 '''
@@ -231,7 +236,11 @@ def _configure(**options) -> None:
 
 def run_migrations_offline() -> None:
     # Named parameters, so offline SQL has no DBAPI percent escaping ('100%', not '100%%').
-    _configure(dialect_name="postgresql", literal_binds=True, dialect_opts={"paramstyle": "named"})
+    _configure(
+        dialect_name="postgresql",
+        literal_binds=True,
+        dialect_opts={"paramstyle": "named"},
+    )
     with context.begin_transaction():
         context.execute(f\'CREATE SCHEMA IF NOT EXISTS "{SCHEMA}"\')
         context.run_migrations()
@@ -240,7 +249,9 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     engine = create_engine(database_url(direct=True), poolclass=pool.NullPool)
     with engine.connect() as connection:
-        connection.execute(text("SELECT pg_advisory_lock(:key)"), {"key": _MIGRATION_LOCK})
+        connection.execute(
+            text("SELECT pg_advisory_lock(:key)"), {"key": _MIGRATION_LOCK}
+        )
         # Create the schema only when it's missing: a least-privilege role may use a schema
         # provisioned for it without the right to create one.
         missing = connection.execute(
@@ -466,7 +477,10 @@ def _tables(schema: str) -> set[str]:
 @requires_postgres
 def test_migrations_create_the_app_tables_on_an_empty_database(database) -> None:
     _app_migrate()
-    assert {"alembic_version", *(t.name for t in Base.metadata.tables.values())} <= _tables(SCHEMA)
+    assert {
+        "alembic_version",
+        *(t.name for t in Base.metadata.tables.values()),
+    } <= _tables(SCHEMA)
     with session.session() as db:
         db.add(Note(body="first"))
         db.commit()
@@ -478,7 +492,9 @@ def test_migrations_create_the_app_tables_on_an_empty_database(database) -> None
 def test_cayu_and_application_migrations_share_one_database_in_either_order(
     database, cayu_first: bool
 ) -> None:
-    steps = (_cayu_migrate, _app_migrate) if cayu_first else (_app_migrate, _cayu_migrate)
+    steps = (
+        (_cayu_migrate, _app_migrate) if cayu_first else (_app_migrate, _cayu_migrate)
+    )
     for step in steps:
         step()
     assert "cayu_schema_migrations" in _tables("public")
@@ -521,7 +537,6 @@ def test_autogenerate_sees_no_changes_and_never_touches_cayu_tables(database) ->
     _app_migrate()
     # Fails on any autogenerate operation, such as dropping a Cayu table it shouldn't see.
     command.check(ALEMBIC)
-
 '''
 
 # Replaces the default "share it with your own table prefix" line in the storage guidance.
@@ -567,7 +582,11 @@ def configured_app_database_url(*, direct: bool = False) -> str | None:
     """
 
     # The same variables, in the same order, as `cayu storage migrate` reads.
-    names = ("CAYU_DATABASE_DIRECT_URL", "CAYU_DATABASE_URL") if direct else ("CAYU_DATABASE_URL",)
+    names = (
+        ("CAYU_DATABASE_DIRECT_URL", "CAYU_DATABASE_URL")
+        if direct
+        else ("CAYU_DATABASE_URL",)
+    )
     for name in names:
         value = os.environ.get(name, "").strip()
         if value:

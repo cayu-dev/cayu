@@ -38,6 +38,7 @@ from cayu.cli._generator_transaction import (
 )
 from cayu.cli._output import output_destination
 from cayu.cli._python_source import source_recursion_message
+from cayu.cli._ruff_layout import bracketed, from_import, wrap_long_constants
 from cayu.cli.project import ProjectError, resolve_project
 from cayu.cli.scaffold import (
     GENERATED_AGENT_CONFIG_END,
@@ -608,16 +609,22 @@ def plan_tool(*, tool_name: str, agent_name: str, effect: str) -> GeneratorPlan:
 
     tool_class = f"{_class_name(tool_name)}Tool"
     tool_constant = f"{_constant_name(tool_name)}_TOOL_NAME"
-    app_imports = [f"from tools.{tool_name} import {tool_class}"]
-    app_tool_statements = [f"starter_tools.append({tool_class}())"]
+    app_imports = [from_import(f"tools.{tool_name}", tool_class)]
+    # These statements are in the body of register_agents.
+    app_tool_statements = [bracketed("starter_tools.append(", [f"{tool_class}()"], ")", indent=4)]
     if effect == "external":
-        app_imports = [f"from tools.{tool_name} import {tool_class}, {tool_constant}"]
-        app_tool_statements.append(f"starter_external_tool_names.append({tool_constant})")
-    agent_imports = [f"from tools.{tool_name} import {tool_constant}"]
+        app_imports = [from_import(f"tools.{tool_name}", tool_class, tool_constant)]
+        app_tool_statements.append(
+            bracketed("starter_external_tool_names.append(", [tool_constant], ")", indent=4)
+        )
+    agent_imports = [from_import(f"tools.{tool_name}", tool_constant)]
     agent_config = [
-        '_SYSTEM_PROMPT_PARTS.append("Use the generated tool when it directly answers '
-        "the user's request.\")",
-        f"_WORKFLOW_TOOL_NAMES.append({tool_constant})",
+        bracketed(
+            "_SYSTEM_PROMPT_PARTS.append(",
+            ['"Use the generated tool when it directly answers the user\'s request."'],
+            ")",
+        ),
+        bracketed("_WORKFLOW_TOOL_NAMES.append(", [tool_constant], ")"),
         '_AUTHORING_STATE = "unfinished_generated_tracer_bullet"',
     ]
     generated_regions = (
@@ -778,8 +785,8 @@ def plan_slice(
     if effect == "external":
         tool_imports.append(tool_name_constant)
     import_lines = [
-        f"from agents.{name} import {_constant_name(name)}_AGENT",
-        f"from tools.{tool_name} import {', '.join(tool_imports)}",
+        from_import(f"agents.{name}", f"{_constant_name(name)}_AGENT"),
+        from_import(f"tools.{tool_name}", *tool_imports),
     ]
     if effect == "external" and registration_relative != "app.py":
         import_lines.append("from cayu.tools import AlwaysRequireApprovalToolPolicy")
@@ -788,23 +795,34 @@ def plan_slice(
     agent_constant = f"{_constant_name(name)}_AGENT"
     tool_instance = f"{_class_name(tool_name)}Tool()"
     provider_variable = "provider_override" if registration_relative != "app.py" else "provider"
-    registration_lines = [
-        "app.register_agent(",
-        f"    {PROVIDER_OVERRIDE_AGENT_HELPER}({agent_constant}, {provider_variable}),",
-        f"    tools=[{tool_instance}],",
+    # The arguments of a call in the body of the function that registers agents.
+    arguments = [
+        bracketed(
+            f"{PROVIDER_OVERRIDE_AGENT_HELPER}(",
+            [agent_constant, provider_variable],
+            "),",
+            indent=8,
+        ),
+        bracketed("tools=[", [tool_instance], "],", indent=8),
     ]
     if effect == "external":
-        registration_lines.append(
-            f"    tool_policy=AlwaysRequireApprovalToolPolicy(tools=[{tool_name_constant}]),"
+        arguments.append(
+            bracketed(
+                "tool_policy=AlwaysRequireApprovalToolPolicy(",
+                [bracketed("tools=[", [tool_name_constant], "]", indent=12)],
+                "),",
+                indent=8,
+            )
         )
     if environment == SLICE_NO_ENVIRONMENT:
         # The generated tool needs no workspace, so the slice must not inherit an
         # application default such as the coding preset's sandbox.
-        registration_lines.append("    environment_name=NO_ENVIRONMENT,")
+        arguments.append("environment_name=NO_ENVIRONMENT,")
     elif environment != SLICE_APPLICATION_ENVIRONMENT:
-        registration_lines.append(f'    environment_name="{environment}",')
-    registration_lines.append(")")
-    registration = "\n".join(registration_lines)
+        arguments.append(f'environment_name="{environment}",')
+    registration = "\n".join(
+        ("app.register_agent(", textwrap.indent("\n".join(arguments), "    "), ")")
+    )
 
     conflicts: list[dict[str, str]] = []
     edits: list[GeneratorEdit] = []
@@ -1772,11 +1790,27 @@ def _tracer_imports(names: set[str]) -> str:
     )
 
 
+def _tool_lines(tool_name: str, tool_constant: str, tool_class: str) -> tuple[str, str, str]:
+    """The eval's assertion, the class line and the final return, laid out for the tool's name."""
+
+    called = bracketed("ToolCalled(", [tool_constant], "),", indent=24)
+    result = bracketed(
+        "return ToolResult(", [f"content=f\"{tool_name}: {{args['input']}}\""], ")", indent=8
+    )
+    return (
+        textwrap.indent(called, " " * 24),
+        bracketed(f"class {tool_class}(", ["Tool"], "):"),
+        textwrap.indent(result, " " * 8),
+    )
+
+
 def _slice_files(*, name: str, tool_name: str, effect: str) -> dict[str, str]:
     agent_constant = f"{_constant_name(name)}_AGENT"
     tool_name_constant = f"{_constant_name(tool_name)}_TOOL_NAME"
     tool_class = f"{_class_name(tool_name)}Tool"
     effect_constant = effect.upper()
+    name_import = from_import(f"tools.{tool_name}", tool_name_constant)
+    tool_called, class_line, return_line = _tool_lines(tool_name, tool_name_constant, tool_class)
     if effect == "external":
         test_assertions = """    assert outcome.status is SessionStatus.INTERRUPTED
     assert any(
@@ -1787,10 +1821,10 @@ def _slice_files(*, name: str, tool_name: str, effect: str) -> dict[str, str]:
         test_effect_imports = {"EventType", "SessionStatus"}
         eval_effect_imports = {"EventOccurred", "EventType", "SessionInterrupted"}
     else:
-        test_assertions = f'''    assert outcome.ok
-    assert outcome.final_text == "{name} completed sample."'''
+        test_assertions = '''    assert outcome.ok
+    assert outcome.final_text == "Completed sample."'''
         eval_assertions = f"""                        SessionCompleted(),
-                        ToolCalled({tool_name_constant}),
+{tool_called}
                         FinalOutputContains("sample"),"""
         test_effect_imports = set()
         eval_effect_imports = {"FinalOutputContains", "SessionCompleted", "ToolCalled"}
@@ -1820,12 +1854,16 @@ def _slice_files(*, name: str, tool_name: str, effect: str) -> dict[str, str]:
             *eval_effect_imports,
         }
     )
+    workflow_tool_names = textwrap.indent(
+        bracketed("workflow_tool_names=(", [tool_name_constant], ",),", indent=4, comma=True),
+        "    ",
+    )
     agent = f'''from cayu.agents import AgentAuthoringState
 from cayu import AgentSpec
 
 from configuration import configured_model, configured_provider_name
 
-from tools.{tool_name} import {tool_name_constant}
+{name_import}
 
 
 {agent_constant} = AgentSpec(
@@ -1833,7 +1871,7 @@ from tools.{tool_name} import {tool_name_constant}
     model=configured_model(),
     provider_name=configured_provider_name(),
     system_prompt=f"Use {{{tool_name_constant}}} when it directly answers the user's request.",
-    workflow_tool_names=({tool_name_constant},),
+{workflow_tool_names}
     authoring_state=AgentAuthoringState.UNFINISHED_GENERATED_TRACER_BULLET,
 )
 '''
@@ -1844,7 +1882,7 @@ from cayu import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 {tool_name_constant} = "{tool_name}"
 
 
-class {tool_class}(Tool):
+{class_line}
     spec = ToolSpec(
         name={tool_name_constant},
         effect=ToolEffect.{effect_constant},
@@ -1873,7 +1911,7 @@ class {tool_class}(Tool):
             return ToolResult(
                 content="Input exceeds the 8192-character limit.", is_error=True
             )
-        return ToolResult(content=f"{tool_name}: {{args['input']}}")
+{return_line}
 '''
     test = f'''from __future__ import annotations
 
@@ -1882,20 +1920,21 @@ import asyncio
 {test_imports}
 
 from app import build_app
-from tools.{tool_name} import {tool_name_constant}
+{name_import}
 
 
-def test_{name}_slice_runs_through_public_runtime_seams() -> None:
+def test_slice_runs_through_public_runtime_seams() -> None:
     provider = ScriptedModelProvider(
         [
             [
                 ModelStreamEvent.tool_call(
-                    name={tool_name_constant}, arguments={{"input": "sample"}}
+                    name={tool_name_constant},
+                    arguments={{"input": "sample"}},
                 ),
                 ModelStreamEvent.completed({{"finish_reason": "tool_calls"}}),
             ],
             [
-                ModelStreamEvent.text_delta("{name} completed sample."),
+                ModelStreamEvent.text_delta("Completed sample."),
                 ModelStreamEvent.completed({{"finish_reason": "stop"}}),
             ],
         ]
@@ -1920,7 +1959,7 @@ def test_{name}_slice_runs_through_public_runtime_seams() -> None:
     eval_source = f'''{eval_imports}
 
 from app import build_app
-from tools.{tool_name} import {tool_name_constant}
+{name_import}
 
 
 def build_eval() -> EvalPlan:
@@ -1928,12 +1967,13 @@ def build_eval() -> EvalPlan:
         [
             [
                 ModelStreamEvent.tool_call(
-                    name={tool_name_constant}, arguments={{"input": "sample"}}
+                    name={tool_name_constant},
+                    arguments={{"input": "sample"}},
                 ),
                 ModelStreamEvent.completed({{"finish_reason": "tool_calls"}}),
             ],
             [
-                ModelStreamEvent.text_delta("{name} completed sample."),
+                ModelStreamEvent.text_delta("Completed sample."),
                 ModelStreamEvent.completed({{"finish_reason": "stop"}}),
             ],
         ]
@@ -1965,7 +2005,7 @@ def build_eval() -> EvalPlan:
 '''
     return {
         f"agents/{name}.py": agent,
-        f"tools/{tool_name}.py": tool,
+        f"tools/{tool_name}.py": wrap_long_constants(tool),
         f"tests/test_{name}.py": test,
         f"evals/{name}.py": eval_source,
     }
@@ -1977,6 +2017,8 @@ def _first_tool_files(*, agent_name: str, tool_name: str, effect: str) -> dict[s
     tool_name_constant = f"{_constant_name(tool_name)}_TOOL_NAME"
     tool_class = f"{_class_name(tool_name)}Tool"
     effect_constant = effect.upper()
+    name_import = from_import(f"tools.{tool_name}", tool_name_constant)
+    tool_called, class_line, return_line = _tool_lines(tool_name, tool_name_constant, tool_class)
     if effect == "external":
         test_assertions = """    assert outcome.status is SessionStatus.INTERRUPTED
     assert any(
@@ -1987,10 +2029,10 @@ def _first_tool_files(*, agent_name: str, tool_name: str, effect: str) -> dict[s
         test_effect_imports = {"EventType", "SessionStatus"}
         eval_effect_imports = {"EventOccurred", "EventType", "SessionInterrupted"}
     else:
-        test_assertions = f'''    assert outcome.ok
-    assert outcome.final_text == "{agent_name} completed sample."'''
+        test_assertions = '''    assert outcome.ok
+    assert outcome.final_text == "Completed sample."'''
         eval_assertions = f"""                        SessionCompleted(),
-                        ToolCalled({tool_name_constant}),
+{tool_called}
                         FinalOutputContains("sample"),"""
         test_effect_imports = set()
         eval_effect_imports = {"FinalOutputContains", "SessionCompleted", "ToolCalled"}
@@ -2027,7 +2069,7 @@ from cayu import Tool, ToolContext, ToolEffect, ToolResult, ToolSpec
 {tool_name_constant} = "{tool_name}"
 
 
-class {tool_class}(Tool):
+{class_line}
     spec = ToolSpec(
         name={tool_name_constant},
         effect=ToolEffect.{effect_constant},
@@ -2056,7 +2098,7 @@ class {tool_class}(Tool):
             return ToolResult(
                 content="Input exceeds the 8192-character limit.", is_error=True
             )
-        return ToolResult(content=f"{tool_name}: {{args['input']}}")
+{return_line}
 '''
     test = f'''from __future__ import annotations
 
@@ -2065,20 +2107,21 @@ import asyncio
 {test_imports}
 
 from app import build_app
-from tools.{tool_name} import {tool_name_constant}
+{name_import}
 
 
-def test_{tool_name}_runs_through_public_runtime_seams() -> None:
+def test_tool_runs_through_public_runtime_seams() -> None:
     provider = ScriptedModelProvider(
         [
             [
                 ModelStreamEvent.tool_call(
-                    name={tool_name_constant}, arguments={{"input": "sample"}}
+                    name={tool_name_constant},
+                    arguments={{"input": "sample"}},
                 ),
                 ModelStreamEvent.completed({{"finish_reason": "tool_calls"}}),
             ],
             [
-                ModelStreamEvent.text_delta("{agent_name} completed sample."),
+                ModelStreamEvent.text_delta("Completed sample."),
                 ModelStreamEvent.completed({{"finish_reason": "stop"}}),
             ],
         ]
@@ -2103,7 +2146,7 @@ def test_{tool_name}_runs_through_public_runtime_seams() -> None:
     eval_source = f'''{eval_imports}
 
 from app import build_app
-from tools.{tool_name} import {tool_name_constant}
+{name_import}
 
 
 def build_eval() -> EvalPlan:
@@ -2111,12 +2154,13 @@ def build_eval() -> EvalPlan:
         [
             [
                 ModelStreamEvent.tool_call(
-                    name={tool_name_constant}, arguments={{"input": "sample"}}
+                    name={tool_name_constant},
+                    arguments={{"input": "sample"}},
                 ),
                 ModelStreamEvent.completed({{"finish_reason": "tool_calls"}}),
             ],
             [
-                ModelStreamEvent.text_delta("{agent_name} completed sample."),
+                ModelStreamEvent.text_delta("Completed sample."),
                 ModelStreamEvent.completed({{"finish_reason": "stop"}}),
             ],
         ]
@@ -2147,7 +2191,7 @@ def build_eval() -> EvalPlan:
     )
 '''
     return {
-        f"tools/{tool_name}.py": tool,
+        f"tools/{tool_name}.py": wrap_long_constants(tool),
         f"tests/test_{tool_name}.py": test,
         f"evals/{tool_name}.py": eval_source,
     }

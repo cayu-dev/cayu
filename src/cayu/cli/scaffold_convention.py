@@ -1671,7 +1671,9 @@ def build_unsandboxed_environment(collaborators: Environment | None) -> Environm
         sandbox_environment_spec(),
         workspace=LocalWorkspace(root, workspace_id="sandbox"),
         artifact_store=None if collaborators is None else collaborators.artifact_store,
-        knowledge_store=None if collaborators is None else collaborators.knowledge_store,
+        knowledge_store=(
+            None if collaborators is None else collaborators.knowledge_store
+        ),
         knowledge_access_scope=(
             None if collaborators is None else collaborators.knowledge_access_scope
         ),

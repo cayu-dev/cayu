@@ -3,7 +3,8 @@
 Each case is a `cayu new` choice: every preset as it comes, every preset that has the web app
 without it (`--without web-app`; b2b refuses that), and the agent preset with organizations.
 For a case, this makes the project, then runs the commands its generated
-`.github/workflows/ci.yml` runs, in that order: `uv sync`, its tests, `cayu check`, the web
+`.github/workflows/ci.yml` runs, in that order: `uv sync`, Ruff's format and lint checks for
+a project that has Ruff, its tests, `cayu check`, the web
 app's smoke test in a browser, and the web app's install, lint, typecheck and
 `npm run check:build`, which builds `web/src` and fails unless `web/static` is that build. A
 case with application tables gets a throwaway PostgreSQL server in Docker, as its CI does.
@@ -103,6 +104,7 @@ def project_steps(plan: ApplicationPlan, paths: Collection[str], *, database: st
     postgres = APP_DATABASE in plan.capabilities
     steps = [
         Step("Install", "if [ -f uv.lock ]; then uv sync --locked; else uv sync; fi"),
+        *(Step("Style", command) for command in plan.ci_style_commands()),
         Step(
             "Tests",
             "uv run --no-sync pytest -q",

@@ -594,6 +594,18 @@ class ApplicationPlan:
     def provider_alias(self) -> str | None:
         return None if self.provider == "neutral" else self.provider
 
+    def installs_ruff(self) -> bool:
+        """Whether the project's dev dependencies include Ruff, which its CI then runs."""
+
+        return self.preset == "service" or (self.preset == "coding" and self.execution == "docker")
+
+    def ci_style_commands(self) -> tuple[str, ...]:
+        """The format and lint commands the generated CI runs, for a project with Ruff."""
+
+        if not self.installs_ruff():
+            return ()
+        return ("uv run --no-sync ruff format --check .", "uv run --no-sync ruff check .")
+
     def check_command(self) -> str:
         """The `cayu check` a fresh checkout of this plan passes as it is, without `--json`.
 

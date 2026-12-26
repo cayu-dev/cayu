@@ -40,6 +40,7 @@ from cayu.cli._guarded_tree_publication import (
     publish_guarded_tree,
 )
 from cayu.cli._identity import identity_markdown
+from cayu.cli._ruff_layout import wrap_long_constants
 from cayu.cli.scaffold_plan import (
     ADAPTERS,
     CAPABILITIES,
@@ -790,7 +791,9 @@ def build_eval() -> EvalPlan:
     # Cayu Cloud's evaluator decides a case itself only when a workflow runs it; this one
     # runs the agent once per trial.
     target = agent_run_eval_target(
-        build_trial_app, key="agent-output", agent_name="__AGENT_NAME__"
+        build_trial_app,
+        key="agent-output",
+        agent_name="__AGENT_NAME__",
     )
     return EvalPlan(workflow_target=target, suite=suite)
 """
@@ -819,7 +822,7 @@ __SESSION_STORE__
 [tool.pytest.ini_options]
 pythonpath = ["."]
 
-[tool.uv]
+__RUFF_SETTINGS__[tool.uv]
 cache-dir = ".cayu/uv-cache"
 __UV_SOURCES__"""
 
@@ -2474,7 +2477,12 @@ def test_workload_secret_is_rejected_before_generated_store_write(tmp_path) -> N
         enable_logging=False,
     )
     app.register_provider(provider, default=True)
-    app.register_agent(AgentSpec(name="__AGENT_NAME__", model="scripted-model"))
+    app.register_agent(
+        AgentSpec(
+            name="__AGENT_NAME__",
+            model="scripted-model",
+        )
+    )
     store = SQLiteProductOperationStore(str(tmp_path / "secret-boundary.db"))
     service = create_agent_service(
         app,
@@ -2524,7 +2532,12 @@ def test_split_model_secret_is_redacted_before_generated_store_write(tmp_path) -
         enable_logging=False,
     )
     app.register_provider(provider, default=True)
-    app.register_agent(AgentSpec(name="__AGENT_NAME__", model="scripted-model"))
+    app.register_agent(
+        AgentSpec(
+            name="__AGENT_NAME__",
+            model="scripted-model",
+        )
+    )
     store = SQLiteProductOperationStore(str(tmp_path / "result-secret-boundary.db"))
     service = create_agent_service(
         app,
@@ -3035,7 +3048,7 @@ def project_files(
             simplified[relative] = content
             continue
         try:
-            simplified[relative] = simplify_constant_branches(content)
+            simplified[relative] = wrap_long_constants(simplify_constant_branches(content))
         except ConstantBranchError as exc:
             raise ConstantBranchError(f"{relative}: {exc}") from exc
     return simplified
@@ -3167,8 +3180,11 @@ def _rendered_preset_files(
     # environment names a collector.
     runtime_extra = "[otel,postgres,server]"
     dev_dependencies = ["pytest"]
-    if plan.preset == "service" or (plan.preset == "coding" and plan.execution == "docker"):
+    ruff_settings = ""
+    if plan.installs_ruff():
         dev_dependencies.append("ruff>=0.15.15,<0.16")
+        # uv's cache is in .cayu/, and Ruff reads .gitignore only inside a Git repository.
+        ruff_settings = '[tool.ruff]\nextend-exclude = [".cayu"]\n\n'
 
     def render(
         template: str,
@@ -3275,6 +3291,7 @@ def _rendered_preset_files(
                 ]
             ),
             "__DEV_DEPENDENCIES__": json.dumps(dev_dependencies),
+            "__RUFF_SETTINGS__": ruff_settings,
             "__UV_SOURCES__": uv_sources,
             "__SERVICE_FACTORY__": (
                 'service_factory = "service:build_service"\n' if plan.preset == "service" else ""
