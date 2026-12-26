@@ -115,6 +115,15 @@ postgres = [
   "psycopg[binary]>=3.2",
   "psycopg_pool>=3.2",
 ]
+sqlalchemy = [
+  # cayu.app_database.sqlalchemy: an application's own ORM models.
+  "sqlalchemy>=2,<3",
+]
+alembic = [
+  # cayu.app_database.alembic: migrations of those models.
+  "alembic>=1.13,<2",
+  "sqlalchemy>=2,<3",
+]
 files = [
   "pillow>=13.0.0",
   "pypdf>=6.21.4",
@@ -167,6 +176,7 @@ oidc = [
   "websockets>=17.0.1,<17.1",
 ]
 all = [
+  "alembic>=1.13,<2",
   "boto3[crt]>=1.43.44,<2",
   "cryptography>=42",
   "e2b>=2.45.1,<3",
@@ -183,6 +193,7 @@ all = [
   "pydantic-settings>=2.7,<3",
   "pyjwt[crypto]>=2.15.0,<3",
   "python-multipart>=0.0.20,<0.1",
+  "sqlalchemy>=2,<3",
   "uvicorn>=0.30",
   "watchfiles>=1.1,<2",
   "websockets>=17.0.1,<17.1",
@@ -192,6 +203,7 @@ all = [
 [tool.cayu.optional-dependency-policy]
 # Classify every extra except the derived `all` aggregate exactly once.
 all-runtime-extras = [
+  "alembic",
   "aws",
   "console",
   "e2b",
@@ -204,6 +216,7 @@ all-runtime-extras = [
   "recording",
   "server",
   "server-settings",
+  "sqlalchemy",
   "vertex",
 ]
 excluded-from-all = { browser = "Dashboard and browser verification tooling is opt-in.", claude-agent-sdk = "External-agent vendor SDKs and bundled CLI binaries are explicit opt-ins.", codex = "External-agent vendor SDKs and bundled CLI binaries are explicit opt-ins." }

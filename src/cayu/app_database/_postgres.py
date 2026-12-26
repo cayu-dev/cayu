@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
+from weakref import WeakSet
 
 from cayu.app_database._marker import MARK, UNMARK, broken
 from cayu.app_database.errors import AppDatabaseError, CommitOutcomeUnknown, TransactionBroken
@@ -13,7 +14,7 @@ from cayu.storage.targets import SessionStoreTargetError, configured_database_po
 
 try:
     import psycopg
-    from psycopg.pq import TransactionStatus
+    from psycopg.pq import PipelineStatus, TransactionStatus
     from psycopg.rows import dict_row, tuple_row
     from psycopg_pool import ConnectionPool
 except ModuleNotFoundError as exc:
@@ -40,15 +41,18 @@ class PostgresBackend:
     def transaction(self, *, migrating: bool) -> Iterator[psycopg.Connection[Any]]:
         pool = self._ready()
         connection, autocommit = self._begin(pool, migrating or self._url is not None)
+        cursors = _Cursors(connection, own_pool=self._url is not None)
         try:
             yield connection
-            _commit(connection)
+            _commit(connection, close_held=cursors.held)
+            cursors.held = False
         except BaseException as error:
             _undo(connection, error)
             # As in psycopg, Rollback only asks for this. A revision that raises it has failed.
             if migrating or not isinstance(error, psycopg.Rollback):
                 raise
         finally:
+            cursors.close()
             _give_back(pool, connection, autocommit)
 
     def close(self) -> None:
@@ -88,6 +92,8 @@ class PostgresBackend:
         for remaining in range(pool.max_size, -1, -1):
             connection = pool.getconn()
             autocommit = connection.autocommit
+            if self._url is not None:
+                connection.cursor_factory = psycopg.Cursor
             try:
                 # Without autocommit psycopg would begin a transaction of its own.
                 connection.autocommit = True
@@ -100,6 +106,58 @@ class PostgresBackend:
                 if not (dead and remaining and isinstance(error, psycopg.OperationalError)):
                     raise
         raise AssertionError("unreachable")
+
+
+class _Cursors:
+    """The cursors of one transaction. One left open would run in the next user's transaction,
+    because the connection goes back to a pool.
+
+    Weakly, because a cursor keeps its last page after it is closed. A forgotten one runs no
+    more, and the server closes it with the transaction, unless it was made ``WITH HOLD``.
+    """
+
+    def __init__(self, connection: psycopg.Connection[Any], *, own_pool: bool) -> None:
+        self._connection = connection
+        self._cursors: WeakSet[Any] = WeakSet()
+        self._named: WeakSet[psycopg.ServerCursor[Any]] = WeakSet()
+        # Whether one made WITH HOLD may be open on the server after the transaction.
+        self.held = False
+        before = connection.cursor_factory, connection.server_cursor_factory
+        # The library's own pool has no other user: there, a connection kept after its
+        # transaction makes no cursor until the next one begins.
+        self._after = (_no_cursor, psycopg.ServerCursor) if own_pool else before
+        connection.cursor_factory = self._remembering(before[0], self._cursors.add)
+        connection.server_cursor_factory = self._remembering(before[1], self._add_named)
+
+    def _add_named(self, cursor: psycopg.ServerCursor[Any]) -> None:
+        self._named.add(cursor)
+        self.held = self.held or cursor.withhold
+
+    @staticmethod
+    def _remembering(factory: Callable[..., Any], remember: Callable[[Any], None]) -> Any:
+        def make(*args: Any, **options: Any) -> Any:
+            cursor = factory(*args, **options)
+            remember(cursor)
+            return cursor
+
+        return make
+
+    def close(self) -> None:
+        connection: Any = self._connection
+        connection.cursor_factory, connection.server_cursor_factory = self._after
+        left_open = [cursor for cursor in self._named if not cursor.closed]
+        if left_open or self.held:
+            # Closing one takes the connection's lock, which a stream left open holds, and used
+            # again it would send a query first. Without its connection it can't.
+            _drop(connection)
+        for cursor in (*self._cursors, *left_open):
+            psycopg.Cursor.close(cursor)  # Only marks it: no lock and no query.
+
+
+def _no_cursor(*_args: Any, **_options: Any) -> Any:
+    raise AppDatabaseError(
+        "This connection's transaction has ended. Use it only inside its `transaction()` block."
+    )
 
 
 def _begin_statement(connection: psycopg.Connection[Any], read_committed: bool) -> str:
@@ -126,18 +184,18 @@ def _run(connection: psycopg.Connection[Any], statements: str) -> None:
         cursor.execute(statements.encode(), prepare=False)
 
 
-def _commit(connection: psycopg.Connection[Any]) -> None:
+def _commit(connection: psycopg.Connection[Any], *, close_held: bool) -> None:
     if connection.closed:
         raise TransactionBroken(
             "The connection was lost and the block caught the error. Nothing was kept."
         )
-    if connection.info.transaction_status == TransactionStatus.ACTIVE:
+    if _is_busy(connection):
         raise AppDatabaseError(
-            "The block left a query running: read a stream or a copy to its end, or close it. "
-            "Nothing was kept."
+            "The block left a query running: read a stream or a copy to its end, or close it, "
+            "and leave a pipeline. Nothing was kept."
         )
     try:
-        _run(connection, f"{UNMARK}; COMMIT")
+        _run(connection, f"{UNMARK}; {'CLOSE ALL; ' if close_held else ''}COMMIT")
     except psycopg.Error as error:
         if connection.closed:
             raise CommitOutcomeUnknown(
@@ -151,17 +209,35 @@ def _commit(connection: psycopg.Connection[Any]) -> None:
 def _undo(connection: psycopg.Connection[Any], error: BaseException) -> None:
     """Leave no transaction on ``connection``; one that can't roll back is closed."""
 
-    if connection.closed or connection.info.transaction_status == TransactionStatus.IDLE:
+    if connection.closed:
         return
-    if connection.info.transaction_status == TransactionStatus.ACTIVE:
+    if _is_busy(connection):
         # A statement would wait forever for the one that is running. The server rolls back.
-        connection.close()
+        _drop(connection)
+        return
+    if connection.info.transaction_status == TransactionStatus.IDLE:
         return
     try:
         _run(connection, "ROLLBACK")
     except BaseException as failure:
-        connection.close()
+        _drop(connection)
         error.add_note(f"Rolling back failed too, so the connection was closed: {failure!r}")
+
+
+def _is_busy(connection: psycopg.Connection[Any]) -> bool:
+    """Whether a statement would wait for something that the block left open."""
+
+    return (
+        connection.info.transaction_status == TransactionStatus.ACTIVE
+        or connection.info.pipeline_status != PipelineStatus.OFF
+        or connection.lock.locked()  # By a generator of psycopg's, such as `notifies()`.
+    )
+
+
+def _drop(connection: psycopg.Connection[Any]) -> None:
+    """Close the connection itself; ``close()`` may only give it back to its pool."""
+
+    connection.pgconn.finish()
 
 
 def _give_back(

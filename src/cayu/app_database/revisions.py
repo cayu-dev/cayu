@@ -91,21 +91,8 @@ def _current_revision(
             "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
     else:
-        lock(connection, "schema", schema=schema)
-        # After the lock, whose wait it would bound too.
-        timeout = configured_database_migration_lock_timeout()
-        _values(connection, "SELECT set_config('lock_timeout', %s, true)", (f"{timeout}s",))
-        # Created only when missing: a role may use a schema it has no right to create.
-        if not _values(connection, "SELECT 1 FROM pg_namespace WHERE nspname = %s", (schema,)):
-            connection.execute(f"CREATE SCHEMA {quoted(schema)}")
-            # Raised in this transaction, so the new schema is gone again.
-            if _values(connection, "SELECT current_schema()") == [schema]:
-                raise AppDatabaseError(
-                    f"Creating schema {schema!r} would make it this role's default schema, where "
-                    "Cayu's stores would look for their tables. Use a role or a schema with "
-                    "another name. If no Cayu store uses this role, create the schema yourself."
-                )
-        if not _values(
+        prepare_schema(connection, schema)
+        if not scalars(
             connection,
             "SELECT 1 FROM pg_tables WHERE schemaname = %s AND tablename = %s",
             (schema, history),
@@ -114,7 +101,7 @@ def _current_revision(
                 f"CREATE TABLE {table} (revision INTEGER PRIMARY KEY, "
                 "applied_at TIMESTAMPTZ NOT NULL DEFAULT now())"
             )
-    found = _values(connection, f"SELECT revision FROM {table} ORDER BY revision")
+    found = scalars(connection, f"SELECT revision FROM {table} ORDER BY revision")
     if found != list(range(1, len(found) + 1)):
         raise AppDatabaseError(
             f"The history in {table} is damaged: its revisions must run from 1 without a gap, "
@@ -123,7 +110,26 @@ def _current_revision(
     return len(found)
 
 
-def _values(connection: Any, statement: str, parameters: tuple[Any, ...] = ()) -> list[Any]:
+def prepare_schema(connection: Any, schema: str) -> None:
+    """Take a PostgreSQL migration's turn, and create the schema if it is missing."""
+
+    lock(connection, "schema", schema=schema)
+    # After the lock, whose wait it would bound too.
+    timeout = configured_database_migration_lock_timeout()
+    scalars(connection, "SELECT set_config('lock_timeout', %s, true)", (f"{timeout}s",))
+    # Created only when missing: a role may use a schema it has no right to create.
+    if not scalars(connection, "SELECT 1 FROM pg_namespace WHERE nspname = %s", (schema,)):
+        connection.execute(f"CREATE SCHEMA {quoted(schema)}")
+        # Raised in this transaction, so the new schema is gone again.
+        if scalars(connection, "SELECT current_schema()") == [schema]:
+            raise AppDatabaseError(
+                f"Creating schema {schema!r} would make it this role's default schema, where "
+                "Cayu's stores would look for their tables. Use a role or a schema with "
+                "another name. If no Cayu store uses this role, create the schema yourself."
+            )
+
+
+def scalars(connection: Any, statement: str, parameters: tuple[Any, ...] = ()) -> list[Any]:
     if isinstance(connection, sqlite3.Connection):
         rows = connection.execute(statement, parameters)
     else:
@@ -136,7 +142,7 @@ def _values(connection: Any, statement: str, parameters: tuple[Any, ...] = ()) -
 
 
 def _apply(connection: Any, step: RevisionStep, number: int, schema: str, on_sqlite: bool) -> None:
-    violations = _foreign_key_violations(connection, schema) if on_sqlite else 0
+    violations = foreign_key_violations(connection, schema) if on_sqlite else 0
     if not isinstance(step, str):
         step(connection)
     elif on_sqlite:
@@ -146,13 +152,13 @@ def _apply(connection: Any, step: RevisionStep, number: int, schema: str, on_sql
         connection.execute(step, prepare=False)  # Prepared, a script may hold one statement.
     # Before the history is written: the step may have left no transaction to write it in.
     check_still_marked(connection, f"Revision {number}")
-    if on_sqlite and _foreign_key_violations(connection, schema) > violations:
+    if on_sqlite and foreign_key_violations(connection, schema) > violations:
         raise AppDatabaseError(
             f"Revision {number} leaves rows whose foreign key names no row. It was undone."
         )
 
 
-def _foreign_key_violations(connection: sqlite3.Connection, schema: str) -> int:
+def foreign_key_violations(connection: sqlite3.Connection, schema: str) -> int:
     return len(connection.execute(f"PRAGMA {quoted(schema)}.foreign_key_check").fetchall())
 
 

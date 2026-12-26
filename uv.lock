@@ -252,7 +252,12 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+alembic = [
+    { name = "alembic" },
+    { name = "sqlalchemy" },
+]
 all = [
+    { name = "alembic" },
     { name = "boto3", extra = ["crt"] },
     { name = "cryptography" },
     { name = "e2b" },
@@ -269,6 +274,7 @@ all = [
     { name = "pyjwt", extra = ["crypto"] },
     { name = "pypdf" },
     { name = "python-multipart" },
+    { name = "sqlalchemy" },
     { name = "sse-starlette" },
     { name = "uvicorn" },
     { name = "watchfiles" },
@@ -373,6 +379,9 @@ server-settings = [
     { name = "watchfiles" },
     { name = "websockets" },
 ]
+sqlalchemy = [
+    { name = "sqlalchemy" },
+]
 vertex = [
     { name = "google-auth", extra = ["requests"] },
 ]
@@ -385,6 +394,8 @@ nightly = [
 
 [package.metadata]
 requires-dist = [
+    { name = "alembic", marker = "extra == 'alembic'", specifier = ">=1.13,<2" },
+    { name = "alembic", marker = "extra == 'all'", specifier = ">=1.13,<2" },
     { name = "alembic", marker = "extra == 'dev'", specifier = ">=1.13,<2" },
     { name = "anyio", specifier = ">=4.14.2" },
     { name = "boto3", extras = ["crt"], marker = "extra == 'all'", specifier = ">=1.43.44,<2" },
@@ -455,7 +466,10 @@ requires-dist = [
     { name = "python-multipart", marker = "extra == 'server-settings'", specifier = ">=0.0.20,<0.1" },
     { name = "referencing", specifier = ">=0.35" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.11" },
+    { name = "sqlalchemy", marker = "extra == 'alembic'", specifier = ">=2,<3" },
+    { name = "sqlalchemy", marker = "extra == 'all'", specifier = ">=2,<3" },
     { name = "sqlalchemy", marker = "extra == 'dev'", specifier = ">=2,<3" },
+    { name = "sqlalchemy", marker = "extra == 'sqlalchemy'", specifier = ">=2,<3" },
     { name = "sse-starlette", marker = "extra == 'all'", specifier = ">=2.0" },
     { name = "sse-starlette", marker = "extra == 'dev'", specifier = ">=2.0" },
     { name = "sse-starlette", marker = "extra == 'oidc'", specifier = ">=2.0" },
@@ -483,7 +497,7 @@ requires-dist = [
     { name = "websockets", marker = "extra == 'server'", specifier = ">=17.0.1,<17.1" },
     { name = "websockets", marker = "extra == 'server-settings'", specifier = ">=17.0.1,<17.1" },
 ]
-provides-extras = ["claude-agent-sdk", "codex", "dev", "console", "recording", "browser", "aws", "openai-websocket", "postgres", "files", "e2b", "egress", "otel", "vertex", "server", "server-settings", "oidc", "all"]
+provides-extras = ["claude-agent-sdk", "codex", "dev", "console", "recording", "browser", "aws", "openai-websocket", "postgres", "sqlalchemy", "alembic", "files", "e2b", "egress", "otel", "vertex", "server", "server-settings", "oidc", "all"]
 
 [package.metadata.requires-dev]
 nightly = [

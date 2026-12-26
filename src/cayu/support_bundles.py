@@ -135,6 +135,7 @@ _FORBIDDEN_KEYS = frozenset(
     }
 )
 _OPTIONAL_DISTRIBUTIONS = (
+    "alembic",
     "boto3",
     "claude-agent-sdk",
     "cryptography",
@@ -154,6 +155,7 @@ _OPTIONAL_DISTRIBUTIONS = (
     "pyjwt",
     "pypdf",
     "python-multipart",
+    "sqlalchemy",
     "sse-starlette",
     "uvicorn",
     "watchfiles",

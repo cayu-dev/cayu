@@ -39,6 +39,12 @@ opened = await db.run(open_order)
 | `lock(connection, key)`, `try_lock(connection, key)` | One transaction at a time on a key |
 | `db.close()` | Refuses new transactions and closes the connections; call it at shutdown |
 
+A transaction's connection, cursors and unread results end with its block: read rows inside it.
+On PostgreSQL the driver's connection goes back to its pool, so don't keep it: a kept one, or a
+named cursor that was closed and is run again, would reach the transaction of its next user, and
+not every such use is refused. When a block leaves a named cursor, a stream, a copy or a pipeline
+open, the connection is closed instead, and the pool opens another.
+
 An object belongs to the process that made it: open it after a fork, as with Cayu's stores.
 
 ## Which database
@@ -155,3 +161,122 @@ These differ, and nothing translates them:
 | Only here | `JSONB`, arrays, `FOR UPDATE`, changing a constraint | |
 
 `db.backend` says which one is in use.
+
+## SQLAlchemy
+
+`cayu.app_database.sqlalchemy` puts SQLAlchemy on an `AppDatabase`. It needs `cayu[sqlalchemy]`,
+and plain SQL works beside it. Give the models' `MetaData` the schema's name.
+
+```python
+from sqlalchemy import MetaData
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+
+from cayu.app_database import lock
+from cayu.app_database.sqlalchemy import create_app_engine, run_in_thread
+
+
+class Base(DeclarativeBase):
+    metadata = MetaData(
+        schema="app",
+        naming_convention={
+            "ix": "ix_%(table_name)s_%(column_0_name)s",
+            "uq": "uq_%(table_name)s_%(column_0_name)s",
+            "fk": "fk_%(table_name)s_%(column_0_name)s",
+        },
+    )
+
+
+sessions = sessionmaker(create_app_engine(db), expire_on_commit=False)
+
+
+def open_order(session: Session) -> None:
+    lock(session, "order:42")
+    if session.get(Order, "42") is None:
+        session.add(Order(id="42", state="open"))
+
+
+await run_in_thread(sessions, open_order)
+```
+
+Without async code, SQLAlchemy's own block does the same work:
+
+```python
+with sessions() as session, session.begin():
+    open_order(session)
+```
+
+**This block can lose everything without an error.** When a flush fails inside it and the code
+catches that error, SQLAlchemy has undone the whole transaction, and the block still ends as if
+it had worked. `run_in_thread` raises `PendingRollbackError` there, so prefer it. In a block of your
+own, let the error of a flush leave the block, or put what may fail in
+`with session.begin_nested():`.
+
+`db` begins and ends every transaction of the engine, so all that is said above holds: one
+transaction for each thread, its isolation level, `lock`, `TransactionBroken` and
+`CommitOutcomeUnknown`. The engine has no pool or isolation level of its own to set, and no
+two-phase transactions: an `isolation_level`, `postgresql_deferrable` or two-phase call raises.
+`postgresql_readonly=True` works, on the engine or on a connection. Names are the same on both databases: `Base.metadata.create_all`,
+reflection and foreign keys use `app`. The differences between SQL dialects stay SQLAlchemy's.
+
+A session holds the thread's transaction from its first statement until it commits, rolls back
+or closes, and on SQLite that holds the file. These endings are its own:
+
+- `session.commit()` and `session.rollback()` end the transaction and free its locks. The next
+  statement begins another one. Inside `with session.begin():` and `run_in_thread`, SQLAlchemy
+  refuses that statement.
+- Reading an object after a commit loads it again, which begins a transaction. With
+  `expire_on_commit=False` it doesn't. After the session is closed, an expired object raises.
+- A flush that fails undoes the whole transaction, on both databases, also when the code catches
+  the error (see above).
+- `with session.begin_nested():` is for something that may fail while the rest goes on.
+- A connection of the engine is one transaction, open from `connect()`. After its commit, take a
+  new one. Its cursors and unread results end with it.
+- After a statement such as `COMMIT` or `ROLLBACK` the next one raises `TransactionBroken`,
+  because it would be kept by itself.
+- A session belongs to one thread at a time, as SQLAlchemy says; nothing here checks that. Close it:
+  one that is only dropped is undone when Python collects it.
+- `AsyncSession` needs an async driver and refuses this engine. From async code use
+  `run_in_thread`.
+
+SQLite keeps no time zone. A `DateTime(timezone=True)` column is stored there in UTC and comes back
+in UTC, so a time compares equal on both databases. A time without a zone is taken as UTC.
+
+## Alembic
+
+`cayu.app_database.alembic` runs Alembic's migrations on an `AppDatabase`. It needs
+`cayu[alembic]`. This is a whole `migrations/env.py`:
+
+```python
+from pathlib import Path
+
+from alembic import context
+
+from cayu.app_database import AppDatabase, app_database_url
+from cayu.app_database.alembic import run_migrations
+from my_app.models import Base
+
+with AppDatabase(app_database_url(Path(__file__).parents[1], direct=True)) as database:
+    run_migrations(context, database, Base.metadata)
+```
+
+`alembic upgrade`, `downgrade`, `check`, `revision --autogenerate` and `upgrade --sql` work as
+usual, and look only at the application's schema. The version table is `app.alembic_version`.
+
+- All revisions of one command run in one transaction. When one fails, or the process dies, none
+  of them is kept, nor a schema or a version row.
+- Processes that start together take turns, as with `migrate`, and wait as long for a table's
+  lock. On SQLite one that waits longer than five seconds gets "database is locked".
+- `autocommit_block()` is refused, because it would keep half of the command, also in a script of
+  `upgrade --sql`. A revision that sends `COMMIT` or `ROLLBACK` raises `TransactionBroken` and
+  isn't recorded; what it committed stays.
+- Autogenerate writes changes in `batch_alter_table`, which SQLite needs to rebuild a table and
+  PostgreSQL runs as plain `ALTER`. A batch can change only a constraint that has a name, so set
+  a `naming_convention`. Foreign keys are checked after the revisions, as with `migrate`.
+- The schema may not be the role's default one, even when it exists: Alembic couldn't tell it from
+  the schema with Cayu's tables.
+- More keyword arguments of `run_migrations` go to Alembic's `context.configure`. Your
+  `include_name` and `include_object` leave out more within the schema. An option that would change
+  the schema, the version table's schema or the transaction raises `ValueError`.
+
+`migrate` and Alembic keep separate histories, and moving an application from one to the other
+is not covered here: choose one for a schema.

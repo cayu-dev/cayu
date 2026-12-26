@@ -112,35 +112,15 @@ class AppDatabase:
         needs to know reads the database.
         """
 
-        if inspect.iscoroutinefunction(work):
-            raise TypeError("work must be a synchronous function.")
+        refuse_coroutine_function(work)
         # A transaction this thread holds across the await would make the worker wait for it.
         self._not_nested()
 
-        def unit() -> tuple[_T | None, BaseException | None]:
-            # Returned, because a future can't carry every exception: StopIteration leaves it
-            # pending, and CancelledError looks like the caller's own.
-            try:
-                with self.transaction() as connection:
-                    return work(connection), None
-            except BaseException as error:
-                return None, error
+        def unit() -> _T:
+            with self.transaction() as connection:
+                return work(connection)
 
-        outcome = await await_shielded_task_outcome(asyncio.ensure_future(asyncio.to_thread(unit)))
-        result, failure = outcome.result or (None, outcome.error)
-        if outcome.cancellation is not None:
-            outcome.cancellation.add_note(
-                "The application database transaction committed before the cancellation."
-                if failure is None
-                else f"The application database transaction ended with {failure!r}."
-            )
-            await redeliver_task_cancellation(
-                outcome.cancellation_requests_consumed, cancellation=outcome.cancellation
-            )
-            raise outcome.cancellation from failure
-        if failure is not None:
-            raise failure
-        return cast("_T", result)
+        return await run_unit_in_thread(unit)
 
     def migrate(
         self,
@@ -183,6 +163,47 @@ class AppDatabase:
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
+
+
+def refuse_coroutine_function(work: Callable[..., Any]) -> None:
+    if inspect.iscoroutinefunction(work):
+        raise TypeError("work must be a synchronous function.")
+
+
+def refuse_open_transaction() -> None:
+    """Raise when this thread has a transaction open on any application database."""
+
+    # A copy, because other threads begin and end theirs meanwhile.
+    if any(thread == threading.get_ident() for thread, _database in _open_transactions.copy()):
+        raise AppDatabaseError("End this thread's open transaction before an await.")
+
+
+async def run_unit_in_thread(transaction: Callable[[], _T]) -> _T:
+    """Run a whole ``transaction`` in a worker thread, and wait for it even when cancelled."""
+
+    def unit() -> tuple[_T | None, BaseException | None]:
+        # Returned, because a future can't carry every exception: StopIteration leaves it
+        # pending, and CancelledError looks like the caller's own.
+        try:
+            return transaction(), None
+        except BaseException as error:
+            return None, error
+
+    outcome = await await_shielded_task_outcome(asyncio.ensure_future(asyncio.to_thread(unit)))
+    result, failure = outcome.result or (None, outcome.error)
+    if outcome.cancellation is not None:
+        outcome.cancellation.add_note(
+            "The application database transaction committed before the cancellation."
+            if failure is None
+            else f"The application database transaction ended with {failure!r}."
+        )
+        await redeliver_task_cancellation(
+            outcome.cancellation_requests_consumed, cancellation=outcome.cancellation
+        )
+        raise outcome.cancellation from failure
+    if failure is not None:
+        raise failure
+    return cast("_T", result)
 
 
 def _require_file(path: Path) -> Path:

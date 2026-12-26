@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
+import gc
 import signal
 import sqlite3
 import subprocess
 import sys
 import threading
+import tracemalloc
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -365,6 +368,11 @@ def test_however_a_block_ends_nothing_is_still_held(
             cursor = connection.execute("SELECT 1 UNION SELECT 2 UNION SELECT 3")
             cursor.fetchone()
             kept_alive.append(cursor)
+            if backend == "postgres":
+                for hold in (False, True):
+                    named = connection.cursor(f"named {hold}", withhold=hold)
+                    named.execute("SELECT 1 UNION SELECT 2").fetchone()
+                    kept_alive.append(named)
             kept_alive.append(way.act(connection))
 
     def check(database: AppDatabase) -> None:
@@ -1117,3 +1125,260 @@ def test_sqlite_needs_no_postgres_driver(tmp_path: Path) -> None:
         f"sqlite://{tmp_path}/app.db",
     )
     assert 'Install "cayu[postgres]"' in _finish(process)
+
+
+def test_threads_that_begin_meanwhile_leave_the_check_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cayu.app_database import database
+
+    class Changing(set[Any]):
+        def __iter__(self) -> Iterator[Any]:
+            for item in super().__iter__():
+                self.add(("another thread", len(self)))
+                yield item
+
+    monkeypatch.setattr(database, "_open_transactions", Changing({(0, ()), (1, ())}))
+    monkeypatch.setattr(Changing, "copy", lambda self: frozenset(set.copy(self)), raising=False)
+    database.refuse_open_transaction()
+
+
+@ON_BOTH
+def test_a_cursor_and_a_connection_end_with_their_transaction(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CAYU_DATABASE_POOL_MAX", "1")  # So the next user has the same one.
+    with AppDatabase(url) as db:
+        db.migrate([NOTES])
+        with db.transaction() as connection:
+            cursors = [connection.cursor(), connection.execute("SELECT 1")]
+            named = None
+            if db.backend == "postgres":
+                named = connection.cursor("named", withhold=True).execute("SELECT 1")
+        with pytest.raises(Exception, match="ended|closed"):
+            connection.execute("INSERT INTO app.notes VALUES (1, 'alone')")
+        with db.transaction():
+            for cursor in cursors:
+                with pytest.raises(Exception, match="closed"):
+                    cursor.execute("INSERT INTO app.notes VALUES (1, 'with another')")
+            if named is not None:
+                with pytest.raises(Exception, match="closed"):
+                    named.fetchone()
+        assert _bodies(db) == []
+
+
+def _failing(cursor: Any) -> Any:
+    with contextlib.suppress(Exception):
+        cursor.execute("SELECT 1 / 0").fetchone()
+    return cursor
+
+
+def _copying(connection: Any, statement: str) -> Any:
+    copy = connection.cursor().copy(statement)
+    return copy, copy.__enter__()
+
+
+def _piping(connection: Any, *statements: str) -> Any:
+    pipeline = connection.pipeline()
+    pipeline.__enter__()
+    return pipeline, [connection.execute(statement) for statement in statements]
+
+
+def _begun(generator: Iterator[Any]) -> Iterator[Any]:
+    next(generator)
+    return generator
+
+
+def _notified(connection: Any) -> Any:
+    connection._notifies_backlog.append("one that came during an earlier statement")
+    return _begun(connection.notifies())
+
+
+MANY = "SELECT generate_series(1, 1000)"
+CURSORS: dict[str, Callable[[Any], Any]] = {
+    "client": lambda connection: connection.cursor(),
+    "server": lambda connection: connection.cursor("named"),
+    "held": lambda connection: connection.cursor("named", withhold=True),
+}
+USES: dict[str, Callable[[Any], Any]] = {
+    "unused": lambda cursor: cursor,
+    "half read": lambda cursor: (cursor.execute(MANY).fetchone(), cursor)[1],
+    "read": lambda cursor: (cursor.execute(MANY).fetchall(), cursor)[1],
+    "failed": _failing,
+}
+# What a block can leave open.
+LEFT: dict[str, Callable[[Any], Any]] = {
+    **{
+        f"{kind}, {state}": lambda connection, make=make, use=use: use(make(connection))
+        for kind, make in CURSORS.items()
+        for state, use in USES.items()
+    },
+    "stream, not begun": lambda connection: connection.cursor().stream(MANY),
+    "stream, half read": lambda connection: _begun(connection.cursor().stream(MANY)),
+    "stream beside a named cursor": lambda connection: (
+        connection.cursor("named").execute(MANY),
+        _begun(connection.cursor().stream(MANY)),
+    ),
+    "copy out": lambda connection: _copying(connection, f"COPY ({MANY}) TO STDOUT"),
+    "copy in": lambda connection: _copying(connection, "COPY app.notes FROM STDIN"),
+    "pipeline, empty": _piping,
+    "pipeline, queued": lambda connection: _piping(connection, "SELECT 1", "SELECT 2"),
+    "notifies": _notified,
+    **{
+        f"a forgotten cursor, {kind}": lambda connection, make=CURSORS[kind]: str(
+            USES["half read"](make(connection))
+        )
+        for kind in ("server", "held")
+    },
+}
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+@pytest.mark.parametrize("backend", ["postgres"])
+@pytest.mark.parametrize("borrowed", [False, True])
+@pytest.mark.parametrize("end", ["return", "exception", "COMMIT", "ROLLBACK", "lost"])
+@pytest.mark.parametrize("left", LEFT)
+def test_whatever_a_block_leaves_open_the_next_one_works(
+    url: str, left: str, end: str, borrowed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import psycopg
+    from psycopg_pool import ConnectionPool
+
+    monkeypatch.setenv("CAYU_DATABASE_POOL_MAX", "1")  # So the next block has the same one.
+    kept: list[Any] = []
+    done: list[bool] = []
+
+    def block(db: AppDatabase) -> None:
+        with db.transaction() as connection:
+            _add(connection, 1)
+            if end in ("COMMIT", "ROLLBACK"):
+                connection.execute(end)
+            with contextlib.suppress(psycopg.Error):
+                kept.append(LEFT[left](connection))
+            if end == "lost":
+                with psycopg.connect(url, autocommit=True) as admin:
+                    admin.execute(
+                        "SELECT pg_terminate_backend(%s, 5000)", (connection.info.backend_pid,)
+                    )
+            if end == "exception":
+                raise LookupError
+
+    def blocks(db: AppDatabase) -> None:
+        with contextlib.suppress(Exception):
+            block(db)
+        with db.transaction() as connection:
+            connection.execute("DELETE FROM app.notes")
+            _add(connection, 2)
+            connection.cursor("named", withhold=True).execute("SELECT 1").close()
+            for leftover in kept:
+                if isinstance(leftover, psycopg.Cursor):
+                    with pytest.raises(psycopg.Error, match="closed|lost"):
+                        leftover.execute("INSERT INTO app.notes VALUES (9, 'with another')")
+        with db.transaction() as connection:
+            rows = connection.execute("SELECT id FROM app.notes").fetchall()
+        done.append(len(rows) == 1)
+
+    with AppDatabase(url) as own:
+        own.migrate([NOTES])
+        pool = ConnectionPool(
+            url, max_size=1, min_size=1, open=False, kwargs={"row_factory": psycopg.rows.dict_row}
+        )
+        with pool if borrowed else contextlib.nullcontext():
+            db = AppDatabase(pool=pool) if borrowed else own
+            # A thread, because what this guards against is a wait that never ends.
+            thread = threading.Thread(target=blocks, args=(db,), daemon=True)
+            thread.start()
+            thread.join(30)
+            assert not thread.is_alive(), "the block never ended"
+    assert done == [True]
+    kept.clear()
+    gc.collect()  # A generator of psycopg's complains here, and not in another test.
+
+
+PAGE = 1 << 20  # Bytes in the one page each cursor of the next test reads.
+
+
+def _named_one_after_another(connection: Any, count: int, *, hold: bool, close: bool) -> int:
+    """What Python still holds of the pages of ``count`` cursors, in bytes."""
+
+    before = tracemalloc.get_traced_memory()[0]
+    for number in range(count):
+        cursor = connection.cursor(f"group_{number}", withhold=hold)
+        cursor.execute("SELECT repeat('x', %s) FROM generate_series(1, 8)", (PAGE // 8,))
+        assert sum(1 for _row in cursor) == 8
+        if close:
+            cursor.close()
+    del cursor
+    return tracemalloc.get_traced_memory()[0] - before
+
+
+@pytest.mark.filterwarnings("ignore::ResourceWarning")  # psycopg's, for a forgotten cursor.
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+@pytest.mark.parametrize("backend", ["postgres"])
+@pytest.mark.parametrize("threaded", [False, True])
+@pytest.mark.parametrize("hold", [False, True])
+@pytest.mark.parametrize("close", [False, True])
+def test_named_cursors_one_after_another_cost_one_page_and_no_search(
+    url: str, close: bool, hold: bool, threaded: bool
+) -> None:
+    import psycopg
+    from psycopg_pool import ConnectionPool
+
+    looked_at = 0
+
+    class Counted(psycopg.ServerCursor[Any]):
+        @property
+        def closed(self) -> bool:
+            nonlocal looked_at
+            looked_at += 1
+            return super().closed
+
+    def configure(connection: Any) -> None:
+        connection.server_cursor_factory = Counted
+
+    def work(connection: Any) -> tuple[int, int, int]:
+        nonlocal looked_at
+        kept = _named_one_after_another(connection, 20, hold=hold, close=close)
+        looks = []
+        for count in (50, 100):
+            looked_at = 0
+            for number in range(count):
+                cursor = connection.cursor(f"small_{count}_{number}", withhold=hold)
+                cursor.execute("SELECT 1")
+                if close:
+                    cursor.close()
+            looks.append(looked_at)
+        # Twice the cursors, twice the looks: none looks at those before it.
+        assert looks[1] <= 2 * looks[0] + 2
+        return kept, tracemalloc.get_traced_memory()[1], connection.info.backend_pid
+
+    with ConnectionPool(url, min_size=1, max_size=1, open=True, configure=configure) as pool:
+        db = AppDatabase(pool=pool)
+        tracemalloc.start()
+        try:
+            if threaded:
+                kept, peak, pid = asyncio.run(db.run(work))
+            else:
+                with db.transaction() as connection:
+                    kept, peak, pid = work(connection)
+        finally:
+            tracemalloc.stop()
+        assert kept < PAGE
+        assert peak < 5 * PAGE
+        with db.transaction() as connection:
+            # The same connection, on which nothing of the block is open.
+            assert connection.info.backend_pid == pid
+            assert connection.execute("SELECT count(*) FROM pg_cursors").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_a_pool_whose_connections_return_on_close_gets_no_busy_one(url: str) -> None:
+    from psycopg_pool import ConnectionPool
+
+    with ConnectionPool(url, min_size=1, max_size=1, open=True, close_returns=True) as pool:
+        db = AppDatabase(pool=pool)
+        with pytest.raises(AppDatabaseError, match="left a query running"), db.transaction() as c:
+            stream = _begun(c.cursor().stream(MANY))
+        with db.transaction() as c:
+            assert c.execute("SELECT 1").fetchone() == (1,)
+        del stream

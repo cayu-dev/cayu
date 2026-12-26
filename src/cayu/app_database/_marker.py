@@ -25,7 +25,7 @@ def broken(error: Exception, what: str = "The block") -> TransactionBroken | Non
         return TransactionBroken(
             f"{what} caught the error of a failed statement. Nothing was kept: PostgreSQL discards "
             "such a transaction. Run a statement that may fail inside "
-            "`with connection.transaction():`."
+            "`with connection.transaction():`, or a session's `begin_nested()`."
         )
     if code in _ENDED or (
         isinstance(error, sqlite3.OperationalError) and "no such savepoint" in str(error)
