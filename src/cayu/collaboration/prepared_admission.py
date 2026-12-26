@@ -12,9 +12,14 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import Field, StrictStr, field_validator, model_validator
 
-from cayu._validation import canonical_bounded_durable_json_bytes
+from cayu._validation import (
+    MAX_DURABLE_JSON_INTEGER,
+    MIN_DURABLE_JSON_INTEGER,
+    canonical_bounded_durable_json_bytes,
+)
 from cayu.artifacts._resource_material_types import ResourceMaterialReference
 from cayu.collaboration._contracts import (
+    _CANONICAL_ENCODER,
     MAX_DEPTH,
     MAX_NODES,
     CollaborationContractError,
@@ -66,13 +71,66 @@ def prepared_budget_request(*, session_id: str, session_instance_id: str, profil
 NativeCommitment = Annotated[StrictStr, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
 
 
+def _is_canonical_document(document: dict[str, Any], value: str) -> bool:
+    """Prove in C that ``value`` is the canonical text of the document it decoded to.
+
+    Its byte bound was checked by the caller. A float, a NUL, a surrogate or an
+    integer or shape outside the durable limits is never proven here; the bounded
+    walk decides those. False means "not proven", never "invalid".
+    """
+    remaining = MAX_NODES
+    level: list[Any] = [document]
+    for _depth in range(MAX_DEPTH):
+        children: list[Any] = []
+        for item in level:
+            kind = type(item)
+            if kind is dict:
+                remaining -= len(item)  # Counting keys too is never too lenient.
+                children.extend(item.values())
+            elif kind is list:
+                children.extend(item)
+            elif kind is float or (
+                kind is int and not MIN_DURABLE_JSON_INTEGER <= item <= MAX_DURABLE_JSON_INTEGER
+            ):
+                return False
+        remaining -= len(level)
+        if remaining < 0:
+            return False
+        if not children:
+            return "\\u0000" not in value and _CANONICAL_ENCODER.encode(document) == value
+        level = children
+    return False
+
+
+def _is_canonical_text(document: Any, value: str, field_name: str, max_bytes: int) -> bool:
+    """Compare a serialized model with the canonical text it was validated from."""
+    try:
+        if _CANONICAL_ENCODER.encode(document) == value:
+            return True
+    except (TypeError, ValueError, RecursionError):
+        pass
+    # The bounded walk owns every refusal, and the spelling of floats.
+    return (
+        canonical_bounded_durable_json_bytes(
+            document,
+            field_name,
+            max_bytes=max_bytes,
+            max_nodes=MAX_NODES,
+            max_nesting=MAX_DEPTH,
+        ).decode("utf-8")
+        == value
+    )
+
+
 def _snapshot_document(value: str, *, max_bytes: int) -> dict[str, Any]:
     """Decode only bounded JSON, with content-free errors outside exception handlers."""
     document = None
     try:
         if type(value) is str and len(value.encode("utf-8")) <= max_bytes:
             decoded = json.loads(value)
-            if type(decoded) is dict:
+            if type(decoded) is dict and _is_canonical_document(decoded, value):
+                document = decoded
+            elif type(decoded) is dict:
                 encoded = canonical_bounded_durable_json_bytes(
                     decoded,
                     "prepared admission snapshot",
@@ -99,14 +157,9 @@ def prepared_profile(value: str) -> ExecutionProfileIdentity:
     profile = None
     try:
         profile = ExecutionProfileIdentity.model_validate(document)
-        canonical = canonical_bounded_durable_json_bytes(
-            profile.model_dump(mode="json"),
-            "prepared profile",
-            max_bytes=MAX_PREPARED_PROFILE_BYTES,
-            max_nodes=MAX_NODES,
-            max_nesting=MAX_DEPTH,
-        ).decode("utf-8")
-        if canonical != value:
+        if not _is_canonical_text(
+            profile.model_dump(mode="json"), value, "prepared profile", MAX_PREPARED_PROFILE_BYTES
+        ):
             profile = None
     except (TypeError, ValueError, RecursionError):
         profile = None
@@ -123,14 +176,9 @@ def prepared_budget(value: str) -> BudgetBinding:
     binding = None
     try:
         binding = BudgetBinding.model_validate(document)
-        canonical = canonical_bounded_durable_json_bytes(
-            binding.model_dump(mode="json"),
-            "prepared budget",
-            max_bytes=MAX_PREPARED_BUDGET_BYTES,
-            max_nodes=MAX_NODES,
-            max_nesting=MAX_DEPTH,
-        ).decode("utf-8")
-        if canonical != value:
+        if not _is_canonical_text(
+            binding.model_dump(mode="json"), value, "prepared budget", MAX_PREPARED_BUDGET_BYTES
+        ):
             binding = None
     except (TypeError, ValueError, RecursionError):
         binding = None

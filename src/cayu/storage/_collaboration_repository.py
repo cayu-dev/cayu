@@ -35,6 +35,7 @@ from cayu.collaboration._planning_records import (
     prepare_planning_scan,
 )
 from cayu.collaboration._request_receipts import record_operation
+from cayu.collaboration._transaction_reads import TransactionReads
 from cayu.collaboration.base import Key, Table
 from cayu.collaboration.participants import ParticipantEvent
 from cayu.collaboration.requests import RequestSnapshot
@@ -47,6 +48,7 @@ class _SQLRepository:
         self.connection = connection
         self.scope = scope
         self.postgres = postgres
+        self.reads = TransactionReads()
 
     async def now_ms(self) -> int:
         if not self.postgres:
@@ -465,6 +467,7 @@ class _SQLRepository:
             raise CollaborationContractError("Permit lookup index contradicts its record.")
 
     async def put(self, table: Table, key: Key, value: ContractValue, *, insert: bool) -> None:
+        self.reads.forget(table, key)
         extra = EXTRA_COLUMNS.get(table, ())
         columns = ("scope", *KEYS[table], *extra)
         extra_values: tuple = ()
@@ -537,6 +540,7 @@ class _SQLRepository:
                 )
 
     async def delete(self, table: Table, key: Key) -> None:
+        self.reads.forget(table, key)
         if table == "operations":
             await self._execute(
                 "DELETE FROM cayu_collaboration_wait_discovery "

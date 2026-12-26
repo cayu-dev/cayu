@@ -34,7 +34,13 @@ from cayu.collaboration._permits import (
     PermitRegistration,
     ReceivingSettlementReceipt,
 )
-from cayu.collaboration._preparation import contract_bytes, prepare_contract, require_exact_contract
+from cayu.collaboration._preparation import (
+    contract_bytes,
+    prepare_contract,
+    require_checked_contract,
+    require_exact_contract,
+)
+from cayu.collaboration._transaction_reads import read_record
 from cayu.collaboration.base import CollaborationStore, _Anchor, _key, _Repository, _stored_mode
 from cayu.collaboration.mandates import MandateResolution
 from cayu.collaboration.participants import (
@@ -119,19 +125,17 @@ async def retained_request(
     if _stored_mode(raw) != "request":
         raise CollaborationConflict("Operation key already has a different family.")
     receipt = prepare_contract(RequestReceipt, raw, redactor=redactor)
-    require_exact_contract(request, receipt.expected.intent.request, redactor=redactor)
-    require_exact_contract(initiator, receipt.expected.initiator, redactor=redactor)
+    require_checked_contract(request, receipt.expected.intent.request, redactor=redactor)
+    require_checked_contract(initiator, receipt.expected.initiator, redactor=redactor)
     if (
         receipt.expected.source != initialized.owner
         or receipt.expected.intent.limits != initialized.binding.limits
     ):
         raise CollaborationConflict("Request receipt belongs to another owner contract.")
-    snapshot = prepare_contract(
-        RequestSnapshot,
-        await tx.get("requests", operation_key(request.operation)),
-        redactor=redactor,
+    snapshot = await read_record(
+        tx, RequestSnapshot, "requests", operation_key(request.operation), redactor=redactor
     )
-    require_exact_contract(receipt, snapshot.receipt, redactor=redactor)
+    require_checked_contract(receipt, snapshot.receipt, redactor=redactor)
     if snapshot.producer_operation is not None:
         from cayu.collaboration._producer_store import read_request_output
 
@@ -153,29 +157,33 @@ async def retained_request(
     await require_request_event(tx, receipt.event, redactor)
     progress_events = []
     for sequence in snapshot.event_sequences:
-        event = prepare_contract(
-            RequestEvent, await tx.get("request_events", (sequence,)), redactor=redactor
+        event = await read_record(
+            tx, RequestEvent, "request_events", (sequence,), redactor=redactor
         )
         if event.sequence != sequence or event.request != receipt.event.request:
             raise CollaborationUnavailable("Request event frontier has conflicting evidence.")
         if event.type == "request_progress":
             progress_events.append((event.operation, event.sequence))
     if snapshot.terminal is not None:
-        terminal = prepare_contract(
+        terminal = await read_record(
+            tx,
             RequestControlReceipt,
-            await tx.get("operations", _key(snapshot.terminal.expected)),
+            "operations",
+            _key(snapshot.terminal.expected),
             redactor=redactor,
         )
-        require_exact_contract(snapshot.terminal, terminal, redactor=redactor)
+        require_checked_contract(snapshot.terminal, terminal, redactor=redactor)
         await require_request_event(tx, terminal.event, redactor)
     admission = None
     if snapshot.admission_operation is not None:
-        admission = prepare_contract(
+        admission = await read_record(
+            tx,
             RequestAdmissionReceipt,
-            await tx.get("operations", operation_key(snapshot.admission_operation)),
+            "operations",
+            operation_key(snapshot.admission_operation),
             redactor=redactor,
         )
-        require_exact_contract(receipt.expected, admission.command.expected, redactor=redactor)
+        require_checked_contract(receipt.expected, admission.command.expected, redactor=redactor)
         if (
             admission.command.operation != snapshot.admission_operation
             or admission.command.generation != snapshot.admission_generation
@@ -200,9 +208,11 @@ async def retained_request(
             if isinstance(progress, ProducerProgressReference)
             else progress.command.operation
         )
-        retained = prepare_contract(
+        retained = await read_record(
+            tx,
             RequestProgressReceipt,
-            await tx.get("operations", operation_key(operation)),
+            "operations",
+            operation_key(operation),
             redactor=redactor,
         )
         if isinstance(progress, ProducerProgressReference):
@@ -210,14 +220,15 @@ async def retained_request(
                 raise CollaborationUnavailable(
                     "Native progress frontier lacks its producer receipt."
                 )
-            require_exact_contract(
-                progress,
+            # The reference in the stored request is the checked side here.
+            require_checked_contract(
                 ProducerProgressReference.from_receipt(retained, redactor=redactor),
+                progress,
                 redactor=redactor,
             )
         else:
-            require_exact_contract(progress, retained, redactor=redactor)
-        require_exact_contract(receipt.expected, retained.command.expected, redactor=redactor)
+            require_checked_contract(progress, retained, redactor=redactor)
+        require_checked_contract(receipt.expected, retained.command.expected, redactor=redactor)
         if (
             retained.command.sequence != position
             or retained.revision > snapshot.revision
@@ -233,12 +244,14 @@ async def retained_request(
             "Request progress evidence does not cover its event frontier."
         )
     if snapshot.outcome is not None:
-        outcome = prepare_contract(
+        outcome = await read_record(
+            tx,
             RequestOutcomeReceipt,
-            await tx.get("operations", operation_key(snapshot.outcome.command.operation)),
+            "operations",
+            operation_key(snapshot.outcome.command.operation),
             redactor=redactor,
         )
-        require_exact_contract(snapshot.outcome, outcome, redactor=redactor)
+        require_checked_contract(snapshot.outcome, outcome, redactor=redactor)
         from cayu.collaboration.requests import ProducerOutcomeCommand
 
         if isinstance(outcome.command, ProducerOutcomeCommand):
@@ -256,13 +269,15 @@ async def retained_request(
         await require_request_event(tx, outcome.event, redactor)
     for observation in snapshot.observations:
         operation = observation_operation(receipt.expected, observation.key)
-        registration = prepare_contract(
+        registration = await read_record(
+            tx,
             RequestObservationReceipt,
-            await tx.get("operations", operation_key(operation)),
+            "operations",
+            operation_key(operation),
             redactor=redactor,
         )
-        require_exact_contract(receipt.expected, registration.expected, redactor=redactor)
-        require_exact_contract(observation, registration.observation, redactor=redactor)
+        require_checked_contract(receipt.expected, registration.expected, redactor=redactor)
+        require_checked_contract(observation, registration.observation, redactor=redactor)
         if registration.operation != operation:
             raise CollaborationUnavailable("Observation operation identity conflicts.")
         await require_request_event(tx, registration.event, redactor)
@@ -442,10 +457,10 @@ async def control_in_transaction(
 async def require_request_event(
     tx: _Repository, event: RequestEvent, redactor: SecretRedactor
 ) -> None:
-    retained = prepare_contract(
-        RequestEvent, await tx.get("request_events", (event.sequence,)), redactor=redactor
+    retained = await read_record(
+        tx, RequestEvent, "request_events", (event.sequence,), redactor=redactor
     )
-    require_exact_contract(event, retained, redactor=redactor)
+    require_checked_contract(event, retained, redactor=redactor)
 
 
 def preflight_control(snapshot: RequestSnapshot, redactor: SecretRedactor) -> None:

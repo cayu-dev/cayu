@@ -29,11 +29,18 @@ from cayu.collaboration._planning_records import (
     RequestPlanningRecord,
     RequestPlanningSuccessor,
 )
-from cayu.collaboration._preparation import contract_bytes, prepare_contract, require_exact_contract
+from cayu.collaboration._preparation import (
+    checked_contract_bytes,
+    contract_bytes,
+    prepare_contract,
+    require_checked_contract,
+    require_exact_contract,
+)
 from cayu.collaboration._request_store import (
     operation_key,
     retained_request,
 )
+from cayu.collaboration._transaction_reads import read_record
 from cayu.collaboration.access import CollaborationAccessDenied
 from cayu.collaboration.base import _Anchor, _stored_mode
 from cayu.collaboration.participants import CollaborationUnavailable
@@ -112,10 +119,8 @@ async def read_plan_events(tx, record: RequestPlanningRecord, *, redactor):
     }[record.state]
     events = []
     for index, sequence in enumerate(record.event_sequences):
-        event = prepare_contract(
-            RequestPlanningEvent,
-            await tx.get("request_plan_events", (sequence,)),
-            redactor=redactor,
+        event = await read_record(
+            tx, RequestPlanningEvent, "request_plan_events", (sequence,), redactor=redactor
         )
         if (
             event.sequence != sequence
@@ -149,19 +154,18 @@ async def read_plan_in_transaction(
         return ExactConflict()
     key = operation_key(expected.operation)
     raw = await tx.get("operations", key)
-    current = await tx.get("request_plans", key)
     if raw is None:
-        if current is not None:
+        if await tx.get("request_plans", key) is not None:
             raise CollaborationUnavailable("Planning registration receipt is missing.")
         return await store._missing_operation(tx, anchor, expected.operation.generation, redactor)
     if _stored_mode(raw) != "request_plan":
         return ExactConflict()
     receipt = prepare_contract(RequestPlanningReceipt, raw, redactor=redactor)
     planning_policy_commitment(receipt.policy, redactor=redactor)
-    record = prepare_contract(RequestPlanningRecord, current, redactor=redactor)
+    record = await read_record(tx, RequestPlanningRecord, "request_plans", key, redactor=redactor)
     if receipt.command.operation != expected.operation:
         raise CollaborationUnavailable("Planning operation index contradicts its receipt.")
-    require_exact_contract(receipt, record.receipt, redactor=redactor)
+    require_checked_contract(receipt, record.receipt, redactor=redactor)
     if record.pruned_stages:
         # The retired namespace's maintenance owner retains this cursor only to
         # finish bounded reclamation. Partial evidence cannot authenticate replay.
@@ -177,19 +181,32 @@ async def read_plan_in_transaction(
     )
     if parent is None:
         raise CollaborationUnavailable("Planning parent acceptance is missing.")
-    require_exact_contract(command.expected, parent.receipt.expected, redactor=redactor)
+    require_checked_contract(command.expected, parent.receipt.expected, redactor=redactor)
+    stages = None
     prepared_creation = None
     if isinstance(record.decision, (RequestPlanningFresh, RequestPlanningFork)):
         from cayu.collaboration._planning_creation_types import prepared_creation_from_stage
+        from cayu.collaboration._planning_stages import scan_stages
 
-        prepared_creation = await prepared_creation_from_stage(tx, record, redactor=redactor)
+        stages = await scan_stages(tx, command, redactor=redactor)
+        prepared_creation = await prepared_creation_from_stage(
+            tx, record, redactor=redactor, stages=stages
+        )
+    # Derived once: the record and its creation stage don't change in this read.
+    admission: RequestAdmissionCommand | None = None
+
+    def expected_admission() -> RequestAdmissionCommand:
+        nonlocal admission
+        if admission is None:
+            admission = admission_command(record, redactor, prepared=prepared_creation)
+        return admission
+
     has_admission = False
     has_preparation = False
     for event in await read_plan_events(tx, record, redactor=redactor):
         if event.type == "plan_decided" and (
             record.decision is None
-            or event.commitment
-            != sha256(contract_bytes(record.decision, redactor=redactor)).hexdigest()
+            or event.commitment != sha256(checked_contract_bytes(record.decision)).hexdigest()
         ):
             raise CollaborationUnavailable("Planning decision commitment contradicts its event.")
         if event.type == "plan_preparing" and isinstance(record.decision, RequestPlanningFork):
@@ -223,36 +240,27 @@ async def read_plan_in_transaction(
             "plan_admitted",
             "plan_preparing",
         } and (
-            event.commitment
-            != sha256(
-                contract_bytes(
-                    admission_command(record, redactor, prepared=prepared_creation),
-                    redactor=redactor,
-                )
-            ).hexdigest()
+            event.commitment != sha256(checked_contract_bytes(expected_admission())).hexdigest()
         ):
             raise CollaborationUnavailable("Planning admission commitment contradicts its event.")
         has_admission |= event.type in {"plan_waiting", "plan_declined", "plan_admitted"}
         has_preparation |= event.type == "plan_preparing"
         if event.type == "plan_superseded" and (
             record.successor is None
-            or event.commitment
-            != sha256(contract_bytes(record.successor, redactor=redactor)).hexdigest()
+            or event.commitment != sha256(checked_contract_bytes(record.successor)).hexdigest()
         ):
             raise CollaborationUnavailable("Planning successor commitment contradicts its event.")
         if event.type in {"plan_cancelled", "plan_expired"} and (
             record.control is None
-            or event.commitment
-            != sha256(contract_bytes(record.control, redactor=redactor)).hexdigest()
+            or event.commitment != sha256(checked_contract_bytes(record.control)).hexdigest()
         ):
             raise CollaborationUnavailable("Planning control commitment contradicts its event.")
-    _bytes(record, command.limits.max_record_bytes, redactor)
-    from cayu.collaboration._planning_records import RequestPlanningStageRecord
-    from cayu.collaboration._planning_stages import read_stage
+    if len(checked_contract_bytes(record)) > command.limits.max_record_bytes:
+        raise CollaborationContractError("Planning record exceeds its admitted byte ceiling.")
+    from cayu.collaboration._planning_stages import read_stage, scan_stages
 
-    stages = await tx.scan_request_plan_stages(
-        command.operation, limit=command.limits.max_stages + 1
-    )
+    if stages is None:
+        stages = await scan_stages(tx, command, redactor=redactor)
     if len(stages) != record.stage_count:
         raise CollaborationUnavailable("Planning stage frontier is incomplete.")
     if isinstance(record.decision, RequestPlanningContinue) and (
@@ -272,19 +280,13 @@ async def read_plan_in_transaction(
         ):
             raise CollaborationUnavailable("Preparation stage frontier is inconsistent.")
     pending = 0
-    for ordinal, raw_stage in enumerate(stages, start=1):
-        stage = prepare_contract(RequestPlanningStageRecord, raw_stage, redactor=redactor)
-        if (
-            stage.intent.ordinal != ordinal
-            or stage.intent.plan_sha256
-            != sha256(contract_bytes(command, redactor=redactor)).hexdigest()
-        ):
+    plan_sha256 = sha256(checked_contract_bytes(command)).hexdigest()
+    for ordinal, stage in enumerate(stages, start=1):
+        if stage.intent.ordinal != ordinal or stage.intent.plan_sha256 != plan_sha256:
             raise CollaborationUnavailable("Planning stage parent commitment conflicts.")
         await read_stage(tx, stage.intent, redactor=redactor)
         if isinstance(record.decision, RequestPlanningContinue):
-            require_exact_contract(
-                admission_command(record, redactor), stage.intent.command, redactor=redactor
-            )
+            require_checked_contract(expected_admission(), stage.intent.command, redactor=redactor)
         elif isinstance(record.decision, (RequestPlanningFresh, RequestPlanningFork)):
             from cayu.collaboration._planning_creation_types import (
                 RequestCreationStageCommand,
@@ -323,24 +325,22 @@ async def read_plan_in_transaction(
                     record, preparation=stage.intent.command.preparation
                 )
             elif ordinal == final_ordinal:
-                expected_command = admission_command(record, redactor, prepared=prepared_creation)
+                expected_command = expected_admission()
             else:
                 raise CollaborationUnavailable("Preparation stage has an unsupported command.")
-            require_exact_contract(expected_command, stage.intent.command, redactor=redactor)
+            require_checked_contract(expected_command, stage.intent.command, redactor=redactor)
         pending += stage.state == "pending"
     if pending != record.pending_stages:
         raise CollaborationUnavailable("Planning pending-stage count conflicts.")
     if has_admission:
-        admitted = prepare_contract(
+        admitted = await read_record(
+            tx,
             RequestAdmissionReceipt,
-            await tx.get("operations", operation_key(command.admission_operation)),
+            "operations",
+            operation_key(command.admission_operation),
             redactor=redactor,
         )
-        require_exact_contract(
-            admission_command(record, redactor, prepared=prepared_creation),
-            admitted.command,
-            redactor=redactor,
-        )
+        require_checked_contract(expected_admission(), admitted.command, redactor=redactor)
         from cayu.collaboration._request_store import require_request_event
 
         await require_request_event(tx, admitted.event, redactor)
@@ -363,7 +363,7 @@ async def _require_current_input(store, tx, initialized, command, redactor):
     )
     if parent is None:
         raise CollaborationUnavailable("Planning requires exact request acceptance.")
-    require_exact_contract(command.expected, parent.receipt.expected, redactor=redactor)
+    require_checked_contract(command.expected, parent.receipt.expected, redactor=redactor)
     if (
         parent.state != "open"
         or parent.admission in {"admitted", "closed"}

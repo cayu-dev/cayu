@@ -37,8 +37,14 @@ from cayu.collaboration._permits import (
     PermitSnapshot,
     RetiredPermitExclusion,
 )
-from cayu.collaboration._preparation import contract_bytes, prepare_contract, require_exact_contract
+from cayu.collaboration._preparation import (
+    contract_bytes,
+    prepare_contract,
+    require_checked_contract,
+    require_exact_contract,
+)
 from cayu.collaboration._request_receipts import request_receipt_metadata
+from cayu.collaboration._transaction_reads import TransactionReads
 from cayu.collaboration.clarifications import ClarificationDueCursor
 from cayu.collaboration.lifecycle import (
     CollaborationHistoryUnavailable,
@@ -116,6 +122,9 @@ _ANCHOR_BYTES = 64 * 1024
 
 
 class _Repository(Protocol):
+    #: Records this transaction already checked; ``put`` and ``delete`` forget theirs.
+    reads: TransactionReads
+
     async def now_ms(self) -> int:
         """Physical owner time sampled after acquiring transaction ownership."""
         ...
@@ -404,7 +413,7 @@ class CollaborationStore(ABC):
         if raw is None:
             raise CollaborationNotInitialized("Collaboration owner is not initialized.")
         anchor = prepare_contract(_Anchor, raw, redactor=redactor)
-        require_exact_contract(expected, anchor.initialization, redactor=redactor)
+        require_checked_contract(expected, anchor.initialization, redactor=redactor)
         return anchor
 
     async def register_wait(self, initialized, wait, *, redactor: SecretRedactor):

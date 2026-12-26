@@ -4,7 +4,12 @@ from hashlib import sha256
 
 from cayu.collaboration._capacity import require_capacity
 from cayu.collaboration._contracts import MAX_ENVELOPE_BYTES, CollaborationConflict, OwnerRef
-from cayu.collaboration._preparation import contract_bytes, prepare_contract, require_exact_contract
+from cayu.collaboration._preparation import (
+    contract_bytes,
+    prepare_contract,
+    require_checked_contract,
+    require_exact_contract,
+)
 from cayu.collaboration._producer_contracts import (
     ProducerCompletionRecord,
     ProducerExportPublished,
@@ -13,6 +18,7 @@ from cayu.collaboration._producer_contracts import (
 )
 from cayu.collaboration._producer_store import completion_operation, read_output_registration
 from cayu.collaboration._request_store import operation_key, retained_request
+from cayu.collaboration._transaction_reads import find_record, read_record
 from cayu.collaboration.base import _Anchor
 from cayu.collaboration.participants import CollaborationUnavailable
 
@@ -28,10 +34,11 @@ def export_operation(destination, redactor):
 
 async def read_export(tx, command, destination, *, redactor):
     operation = export_operation(destination, redactor)
-    raw = await tx.get("operations", operation_key(operation))
-    if raw is None:
+    record = await find_record(
+        tx, ProducerExportRecord, "operations", operation_key(operation), redactor=redactor
+    )
+    if record is None:
         return None
-    record = prepare_contract(ProducerExportRecord, raw, redactor=redactor)
     if (record.operation, record.registration, record.destination) != (
         operation,
         command.operation,
@@ -40,12 +47,14 @@ async def read_export(tx, command, destination, *, redactor):
         raise CollaborationConflict("Producer export identity conflicts.")
     if record.completion != completion_operation(command, redactor):
         raise CollaborationConflict("Producer export completion identity conflicts.")
-    completion = prepare_contract(
+    completion = await read_record(
+        tx,
         ProducerCompletionRecord,
-        await tx.get("operations", operation_key(record.completion)),
+        "operations",
+        operation_key(record.completion),
         redactor=redactor,
     )
-    require_exact_contract(command, completion.output.registration, redactor=redactor)
+    require_checked_contract(command, completion.output.registration, redactor=redactor)
     prepared = command.admission.prepared
     assert prepared is not None
     request = record.request
@@ -74,9 +83,11 @@ async def read_export(tx, command, destination, *, redactor):
             update={"caller_key": record.operation.caller_key + ":published"}
         ):
             raise CollaborationConflict("Producer export publication identity conflicts.")
-        published = prepare_contract(
+        published = await read_record(
+            tx,
             ProducerExportPublished,
-            await tx.get("operations", operation_key(record.publication)),
+            "operations",
+            operation_key(record.publication),
             redactor=redactor,
         )
         if (

@@ -3,7 +3,13 @@
 from hashlib import sha256
 
 from cayu.collaboration._contracts import MAX_ID_BYTES, CollaborationConflict
-from cayu.collaboration._preparation import contract_bytes, prepare_contract, require_exact_contract
+from cayu.collaboration._preparation import (
+    checked_contract_bytes,
+    contract_bytes,
+    prepare_contract,
+    require_checked_contract,
+    require_exact_contract,
+)
 from cayu.collaboration._producer_bounds import supports_peer_delivery
 from cayu.collaboration._producer_contracts import (
     ProducerDeliveryAccepted,
@@ -15,6 +21,7 @@ from cayu.collaboration._producer_outcome_store import outcome_operation
 from cayu.collaboration._producer_store import read_output_registration
 from cayu.collaboration._request_store import operation_key, require_request_event
 from cayu.collaboration._session_export_store import digest
+from cayu.collaboration._transaction_reads import find_record, read_record
 from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.collaboration.peer_content import (
     PeerContentAppendRequest,
@@ -44,16 +51,22 @@ def acceptance_index_operation(namespace, export_ref, redactor):
 
 async def read_delivery(tx, command, destination, *, redactor):
     operation = delivery_operation(destination, redactor)
-    raw = await tx.get("operations", operation_key(operation))
-    if raw is None:
+    record = await find_record(
+        tx, ProducerDeliveryRecord, "operations", operation_key(operation), redactor=redactor
+    )
+    if record is None:
         return None
-    record = prepare_contract(ProducerDeliveryRecord, raw, redactor=redactor)
+    source_commitment = (
+        "sha256:" + sha256(checked_contract_bytes(record.source_receipt)).hexdigest()
+    )
     index_operation = acceptance_index_operation(
         command.operation, record.source_receipt.expected.intent.request.ref, redactor
     )
-    index = prepare_contract(
+    index = await read_record(
+        tx,
         ProducerDeliveryIndex,
-        await tx.get("operations", operation_key(index_operation)),
+        "operations",
+        operation_key(index_operation),
         redactor=redactor,
     )
     if (
@@ -61,13 +74,14 @@ async def read_delivery(tx, command, destination, *, redactor):
         or index.delivery != operation
         or index.registration != command.operation
         or index.destination != destination.operation
-        or index.export_receipt_commitment
-        != "sha256:" + sha256(contract_bytes(record.source_receipt, redactor=redactor)).hexdigest()
+        or index.export_receipt_commitment != source_commitment
     ):
         raise CollaborationConflict("Producer receiving index conflicts.")
-    elected = prepare_contract(
+    elected = await read_record(
+        tx,
         RequestOutcomeReceipt,
-        await tx.get("operations", operation_key(record.outcome)),
+        "operations",
+        operation_key(record.outcome),
         redactor=redactor,
     )
     if (
@@ -79,7 +93,9 @@ async def read_delivery(tx, command, destination, *, redactor):
         or elected.command.publisher_generation != command.publisher_generation
     ):
         raise CollaborationConflict("Producer delivery lacks its elected answer.")
-    require_exact_contract(command.admission.expected, elected.command.expected, redactor=redactor)
+    require_checked_contract(
+        command.admission.expected, elected.command.expected, redactor=redactor
+    )
     await require_request_event(tx, elected.event, redactor)
     exported = await read_export(tx, command, destination, redactor=redactor)
     prepared = command.admission.prepared
@@ -105,8 +121,7 @@ async def read_delivery(tx, command, destination, *, redactor):
         or occurrence.payload.artifact_commitments
         or occurrence.producer_receipt_id != command.operation.caller_key
         or occurrence.source_export_receipt_id != record.source_receipt.event_id
-        or "sha256:" + sha256(contract_bytes(record.source_receipt, redactor=redactor)).hexdigest()
-        != exported.receipt_commitment
+        or source_commitment != exported.receipt_commitment
         or "sha256:"
         + (
             occurrence.payload.content.sha256
@@ -119,9 +134,11 @@ async def read_delivery(tx, command, destination, *, redactor):
     if record.acceptance is not None:
         assert record.receipt is not None
         expected = operation.model_copy(update={"caller_key": operation.caller_key + ":accepted"})
-        event = prepare_contract(
+        event = await read_record(
+            tx,
             ProducerDeliveryAccepted,
-            await tx.get("operations", operation_key(record.acceptance)),
+            "operations",
+            operation_key(record.acceptance),
             redactor=redactor,
         )
         if (
@@ -130,7 +147,7 @@ async def read_delivery(tx, command, destination, *, redactor):
             or event.delivery != operation
             or event.sequence <= record.sequence
             or event.receipt_commitment
-            != "sha256:" + sha256(contract_bytes(record.receipt, redactor=redactor)).hexdigest()
+            != "sha256:" + sha256(checked_contract_bytes(record.receipt)).hexdigest()
         ):
             raise CollaborationUnavailable("Producer delivery acceptance evidence conflicts.")
     return record

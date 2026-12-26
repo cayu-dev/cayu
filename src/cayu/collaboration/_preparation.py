@@ -273,6 +273,35 @@ def contract_bytes(value: ValueT, *, redactor: SecretRedactor) -> bytes:
     return encoded
 
 
+def checked_contract_bytes(checked: ContractValue) -> bytes:
+    """Canonical bytes of a value, or a field of a value, that the caller prepared.
+
+    ``checked`` must come from ``prepare_contract`` with the caller's redactor,
+    within the same operation, and nothing else may have held it since. Its
+    validators and secret checks have then just run on this content, so only the
+    encoding is left. A value from anywhere else needs ``contract_bytes``.
+    """
+    if not isinstance(checked, ContractValue):
+        raise CollaborationContractError("A typed collaboration contract is required.")
+    # Encoded from the current fields: a changed value never gets its old bytes.
+    return admitted_canonical_bytes(admit_input(checked))
+
+
+def _same_content(expected: ContractValue, observed: ContractValue) -> bool:
+    """Whether one preparation answers for both; False only means "not proven".
+
+    Canonical bytes write ``1.0`` as ``1``, which a strict integer field tells
+    apart, so content with a float or anything else that needs the walk proves nothing.
+    """
+    if not isinstance(expected, ContractValue) or not isinstance(observed, ContractValue):
+        return False
+    try:
+        encoded = admit_input(expected).canonical
+        return encoded is not None and encoded == admit_input(observed).canonical
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
 def require_exact_contract(
     expected: ValueT,
     observed: ValueT,
@@ -282,5 +311,26 @@ def require_exact_contract(
     """Full expected equality, not authentication or a current permission check."""
     if type(expected) is not type(observed):
         raise CollaborationConflict("Contract schema conflicts with expected input.")
+    if _same_content(expected, observed):
+        # Same schema and same content: a second preparation can't differ.
+        contract_bytes(expected, redactor=redactor)
+        return
     if contract_bytes(expected, redactor=redactor) != contract_bytes(observed, redactor=redactor):
         raise CollaborationConflict("Contract conflicts with expected input.")
+
+
+def require_checked_contract(
+    expected: ValueT,
+    checked: ValueT,
+    *,
+    redactor: SecretRedactor,
+) -> None:
+    """``require_exact_contract`` for an observed value that the caller prepared.
+
+    ``checked`` has the conditions of ``checked_contract_bytes``. Nothing is
+    assumed about ``expected``: content equal to checked content is checked, and
+    anything else is prepared in full, which decides the refusal.
+    """
+    if type(expected) is type(checked) and _same_content(expected, checked):
+        return
+    require_exact_contract(expected, checked, redactor=redactor)

@@ -4,11 +4,16 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from cayu.collaboration._contracts import CollaborationConflict
-from cayu.collaboration._preparation import contract_bytes, prepare_contract, require_exact_contract
+from cayu.collaboration._preparation import (
+    contract_bytes,
+    prepare_contract,
+    require_checked_contract,
+)
 from cayu.collaboration._producer_contracts import ProducerCompletionRecord, ProducerOutputRecord
 from cayu.collaboration._producer_export_store import read_export
 from cayu.collaboration._producer_store import read_output_registration
 from cayu.collaboration._request_store import operation_key
+from cayu.collaboration._transaction_reads import read_record
 from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.collaboration.requests import ProducerOutcomeCommand
 
@@ -51,13 +56,14 @@ def outcome_operation(registration, redactor):
 async def require_producer_outcome(tx, prior, command, *, redactor):
     """Complete durable tuple validation; fresh publication additionally needs the seal."""
     command = prepare_contract(ProducerOutcomeCommand, command, redactor=redactor)
-    raw = await tx.get("operations", operation_key(command.producer))
-    registration = prepare_contract(ProducerOutputRecord, raw, redactor=redactor)
+    registration = await read_record(
+        tx, ProducerOutputRecord, "operations", operation_key(command.producer), redactor=redactor
+    )
     retained = await read_output_registration(tx, registration.command, redactor=redactor)
     if retained is None:
         raise CollaborationUnavailable("Producer outcome registration is unavailable.")
     expected = registration.command
-    require_exact_contract(expected.admission.expected, command.expected, redactor=redactor)
+    require_checked_contract(expected.admission.expected, command.expected, redactor=redactor)
     if (
         prior.producer_operation != command.producer
         or outcome_operation(expected, redactor) != command.operation
@@ -79,12 +85,14 @@ async def require_producer_outcome(tx, prior, command, *, redactor):
         input_commitment,
     ):
         raise CollaborationConflict("Producer outcome effective input changed.")
-    completion = prepare_contract(
+    completion = await read_record(
+        tx,
         ProducerCompletionRecord,
-        await tx.get("operations", operation_key(command.completion)),
+        "operations",
+        operation_key(command.completion),
         redactor=redactor,
     )
-    require_exact_contract(expected, completion.output.registration, redactor=redactor)
+    require_checked_contract(expected, completion.output.registration, redactor=redactor)
     if command.native_commitment != completion.native_commitment:
         raise CollaborationConflict("Producer native completion conflicts.")
     if command.outcome == "answered":

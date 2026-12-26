@@ -181,23 +181,24 @@ class RequestCreationStageReceipt(ContractValue):
         return self
 
 
-async def prepared_creation_from_stage(tx, record, *, redactor):
-    """Derive final admission data only from the retained authenticated first stage."""
-    from cayu.collaboration._planning_records import RequestPlanningStageRecord
-    from cayu.collaboration._planning_stages import read_stage
-    from cayu.collaboration._preparation import prepare_contract, require_exact_contract
+async def prepared_creation_from_stage(tx, record, *, redactor, stages=None):
+    """Derive final admission data only from the retained authenticated first stage.
+
+    ``stages`` are this plan's records from ``scan_stages`` in the same transaction.
+    """
+    from cayu.collaboration._planning_stages import read_stage, scan_stages
+    from cayu.collaboration._preparation import require_checked_contract
     from cayu.collaboration.planning import preparation_stage_count
 
     ordinal = preparation_stage_count(record.decision) - 1
-    stages = await tx.scan_request_plan_stages(
-        record.receipt.command.operation, limit=record.receipt.command.limits.max_stages + 1
-    )
+    if stages is None:
+        stages = await scan_stages(tx, record.receipt.command, redactor=redactor)
     if len(stages) < ordinal:
         return None
-    first = prepare_contract(RequestPlanningStageRecord, stages[ordinal - 1], redactor=redactor)
+    first = stages[ordinal - 1]
     if not isinstance(first.intent.command, RequestCreationStageCommand):
         raise ValueError("Creation stage has another native command.")
-    require_exact_contract(
+    require_checked_contract(
         creation_stage_command(record, preparation=first.intent.command.preparation),
         first.intent.command,
         redactor=redactor,

@@ -19,7 +19,13 @@ from cayu.collaboration._permits import (
     PermitIntent,
     PermitRegistration,
 )
-from cayu.collaboration._preparation import contract_bytes, prepare_contract, require_exact_contract
+from cayu.collaboration._preparation import (
+    checked_contract_bytes,
+    contract_bytes,
+    prepare_contract,
+    require_checked_contract,
+    require_exact_contract,
+)
 from cayu.collaboration._prepared_admission_store import require_prepared_admission_evidence
 from cayu.collaboration._producer_contracts import (
     ProducerAdmittedCleanup,
@@ -39,6 +45,7 @@ from cayu.collaboration._request_store import (
     require_request_event,
     retained_request,
 )
+from cayu.collaboration._transaction_reads import find_record, read_record
 from cayu.collaboration.base import CollaborationStore, _Anchor, _Repository
 from cayu.collaboration.participants import CollaborationInitialization, CollaborationUnavailable
 from cayu.collaboration.requests import RequestAdmissionReceipt, RequestCommand, RequestSnapshot
@@ -65,25 +72,38 @@ async def read_request_output(
     """
     request = prepare_contract(RequestCommand, request, redactor=redactor)
     operation = request_output_index_operation(request, redactor)
-    raw = await tx.get("operations", operation_key(operation))
-    if raw is None:
+    index = await find_record(
+        tx, ProducerRequestIndex, "operations", operation_key(operation), redactor=redactor
+    )
+    if index is None:
         return None
-    index = prepare_contract(ProducerRequestIndex, raw, redactor=redactor)
     require_exact_contract(operation, index.operation, redactor=redactor)
-    record = prepare_contract(
+    record = await read_record(
+        tx,
         ProducerOutputRecord,
-        await tx.get("operations", operation_key(index.registration)),
+        "operations",
+        operation_key(index.registration),
         redactor=redactor,
     )
-    require_exact_contract(request, record.command.admission.expected, redactor=redactor)
+    require_checked_contract(request, record.command.admission.expected, redactor=redactor)
     retained = await read_output_registration(tx, record.command, redactor=redactor)
     if retained is None:
         raise CollaborationUnavailable("Producer registration is unavailable.")
     return retained
 
 
-def output_permit(command: ProducerOutputRegistration, redactor: SecretRedactor) -> PermitCommand:
-    """Derive responsibility from the complete registered proposal, never caller permit data."""
+def output_permit(
+    command: ProducerOutputRegistration,
+    redactor: SecretRedactor,
+    *,
+    checked_bytes: bytes | None = None,
+) -> PermitCommand:
+    """Derive responsibility from the complete registered proposal, never caller permit data.
+
+    ``checked_bytes`` are the canonical bytes of a command that the caller prepared.
+    """
+    if checked_bytes is None:
+        checked_bytes = contract_bytes(command, redactor=redactor)
     prepared = command.admission.prepared
     assert prepared is not None
     digest = sha256(contract_bytes(command.operation, redactor=redactor)).hexdigest()
@@ -104,9 +124,7 @@ def output_permit(command: ProducerOutputRegistration, redactor: SecretRedactor)
                     expected_lifecycle_revision=prepared.lifecycle_revision,
                     expected_configuration_revision=prepared.configuration_revision,
                     admission_generation=prepared.admission_generation,
-                    admission_commitment=sha256(
-                        contract_bytes(command, redactor=redactor)
-                    ).hexdigest(),
+                    admission_commitment=sha256(checked_bytes).hexdigest(),
                     source_operation=command.operation,
                     target=ObjectRef(
                         owner=command.receiver.owner,
@@ -127,73 +145,95 @@ def output_permit(command: ProducerOutputRegistration, redactor: SecretRedactor)
 
 
 async def read_output_registration(tx, command, *, redactor):
-    raw = await tx.get("operations", operation_key(command.operation))
-    if raw is None:
+    record = await find_record(
+        tx,
+        ProducerOutputRecord,
+        "operations",
+        operation_key(command.operation),
+        redactor=redactor,
+    )
+    if record is None:
         return None
-    record = prepare_contract(ProducerOutputRecord, raw, redactor=redactor)
-    require_exact_contract(command, record.command, redactor=redactor)
-    require_exact_contract(output_permit(command, redactor), record.permit, redactor=redactor)
+    require_checked_contract(command, record.command, redactor=redactor)
+    # From here on the command is the one checked with the stored record.
+    command = record.command
+    command_bytes = checked_contract_bytes(command)
+    command_commitment = "sha256:" + sha256(command_bytes).hexdigest()
+    require_checked_contract(
+        output_permit(command, redactor, checked_bytes=command_bytes),
+        record.permit,
+        redactor=redactor,
+    )
     if await registered_receipt(tx, record.permit, redactor) is None:
         raise CollaborationUnavailable("Producer registration responsibility is unavailable.")
     index_operation = request_output_index(command, redactor)
-    index = prepare_contract(
+    index = await read_record(
+        tx,
         ProducerRequestIndex,
-        await tx.get("operations", operation_key(index_operation)),
+        "operations",
+        operation_key(index_operation),
         redactor=redactor,
     )
     if (
         index.operation != index_operation
         or index.registration != command.operation
-        or index.command_commitment
-        != "sha256:" + sha256(contract_bytes(command, redactor=redactor)).hexdigest()
+        or index.command_commitment != command_commitment
     ):
         raise CollaborationUnavailable("Producer registration index conflicts.")
-    event = prepare_contract(
+    event = await read_record(
+        tx,
         ProducerRegistrationEvent,
-        await tx.get("operations", operation_key(record.event.operation)),
+        "operations",
+        operation_key(record.event.operation),
         redactor=redactor,
     )
-    require_exact_contract(record.event, event, redactor=redactor)
+    require_checked_contract(record.event, event, redactor=redactor)
     if record.launch is not None:
-        launch = prepare_contract(
+        launch = await read_record(
+            tx,
             ProducerLaunchDecision,
-            await tx.get("operations", operation_key(record.launch.operation)),
+            "operations",
+            operation_key(record.launch.operation),
             redactor=redactor,
         )
-        require_exact_contract(record.launch, launch, redactor=redactor)
+        require_checked_contract(record.launch, launch, redactor=redactor)
         if launch.command_commitment != index.command_commitment:
             raise CollaborationUnavailable("Producer launch authority conflicts.")
     if record.cleanup is not None:
-        cleanup = prepare_contract(
+        cleanup = await read_record(
+            tx,
             type(record.cleanup),
-            await tx.get("operations", operation_key(record.cleanup.operation)),
+            "operations",
+            operation_key(record.cleanup.operation),
             redactor=redactor,
         )
-        require_exact_contract(record.cleanup, cleanup, redactor=redactor)
+        require_checked_contract(record.cleanup, cleanup, redactor=redactor)
         if isinstance(cleanup, ProducerAdmittedCleanup) and (
             cleanup.evidence.registration_commitment != index.command_commitment
             or cleanup.sequence <= record.event.sequence
         ):
             raise CollaborationUnavailable("Producer cleanup authority conflicts.")
     if record.completion is not None:
-        completion = prepare_contract(
+        completion = await read_record(
+            tx,
             ProducerCompletionRecord,
-            await tx.get("operations", operation_key(record.completion)),
+            "operations",
+            operation_key(record.completion),
             redactor=redactor,
         )
-        require_exact_contract(command, completion.output.registration, redactor=redactor)
+        require_checked_contract(command, completion.output.registration, redactor=redactor)
         if (
             completion.operation != record.completion
             or completion.operation != completion_operation(command, redactor)
             or record.launch is None
             or completion.sequence <= record.launch.sequence
             or completion.native_commitment
-            != "sha256:" + sha256(contract_bytes(completion.output, redactor=redactor)).hexdigest()
+            != "sha256:" + sha256(checked_contract_bytes(completion.output)).hexdigest()
         ):
             raise CollaborationUnavailable("Producer completion representations conflict.")
         if isinstance(record.cleanup, ProducerAdmittedCleanup) and (
             record.cleanup.evidence.completion_commitment
-            != "sha256:" + sha256(contract_bytes(completion, redactor=redactor)).hexdigest()
+            != "sha256:" + sha256(checked_contract_bytes(completion)).hexdigest()
             or record.cleanup.sequence <= completion.sequence
         ):
             raise CollaborationUnavailable("Producer cleanup completion conflicts.")

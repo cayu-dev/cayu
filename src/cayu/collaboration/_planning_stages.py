@@ -41,8 +41,15 @@ from cayu.collaboration._planning_store import (
     admission_command,
     read_plan_in_transaction,
 )
-from cayu.collaboration._preparation import contract_bytes, prepare_contract, require_exact_contract
+from cayu.collaboration._preparation import (
+    _prepare_contract,
+    contract_bytes,
+    prepare_contract,
+    require_checked_contract,
+    require_exact_contract,
+)
 from cayu.collaboration._request_store import operation_key, require_request_absence
+from cayu.collaboration._transaction_reads import find_record, read_record
 from cayu.collaboration.base import _Anchor
 from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.collaboration.planning import (
@@ -187,20 +194,46 @@ async def require_receiving_stage(store, tx, initialized, command, planned, *, r
         raise CollaborationConflict("Planning receiving deadline has expired.")
 
 
+async def scan_stages(tx, command, *, redactor):
+    """Check every stage row of one plan; one row too many shows an overfull plan.
+
+    Each row is kept for ``read_stage``. The repository compared its key with the
+    operation in it, so the operation names the row.
+    """
+    stages = []
+    for raw in await tx.scan_request_plan_stages(
+        command.operation, limit=command.limits.max_stages + 1
+    ):
+        stage, encoded = _prepare_contract(RequestPlanningStageRecord, raw, redactor=redactor)
+        tx.reads.keep(
+            "request_plan_stages",
+            operation_key(stage.intent.operation),
+            stage,
+            encoded,
+            redactor,
+        )
+        stages.append(stage)
+    return tuple(stages)
+
+
 async def read_stage(tx, expected, *, redactor):
     """Reconstruct the immutable intent and both independently indexed events."""
     expected = prepare_contract(RequestPlanningStageIntent, expected, redactor=redactor)
     key = operation_key(expected.operation)
-    raw = await tx.get("request_plan_stages", key)
-    initial_raw = await tx.get("operations", key)
-    if raw is None and initial_raw is None:
-        return None
-    if raw is None or initial_raw is None:
+    current = await find_record(
+        tx, RequestPlanningStageRecord, "request_plan_stages", key, redactor=redactor
+    )
+    if current is None:
+        if await tx.get("operations", key) is None:
+            return None
         raise CollaborationUnavailable("Planning stage registration is incomplete.")
-    current = prepare_contract(RequestPlanningStageRecord, raw, redactor=redactor)
-    initial = prepare_contract(RequestPlanningStageRecord, initial_raw, redactor=redactor)
-    require_exact_contract(expected, current.intent, redactor=redactor)
-    require_exact_contract(initial.intent, current.intent, redactor=redactor)
+    initial = await find_record(
+        tx, RequestPlanningStageRecord, "operations", key, redactor=redactor
+    )
+    if initial is None:
+        raise CollaborationUnavailable("Planning stage registration is incomplete.")
+    require_checked_contract(expected, current.intent, redactor=redactor)
+    require_checked_contract(initial.intent, current.intent, redactor=redactor)
     if (
         initial.state != "pending"
         or current.registration_event != initial.registration_event
@@ -210,12 +243,14 @@ async def read_stage(tx, expected, *, redactor):
         raise CollaborationUnavailable("Planning stage contradicts its registration.")
     for event in (current.registration_event, current.settlement_event):
         if event is not None:
-            stored = prepare_contract(
+            stored = await read_record(
+                tx,
                 RequestPlanningEvent,
-                await tx.get("request_plan_events", (event.sequence,)),
+                "request_plan_events",
+                (event.sequence,),
                 redactor=redactor,
             )
-            require_exact_contract(event, stored, redactor=redactor)
+            require_checked_contract(event, stored, redactor=redactor)
     if isinstance(expected.command, RequestViewStageCommand):
         if current.receipt is None:
             from cayu.collaboration._planning_view_reservation import view_permits_registered
@@ -246,12 +281,14 @@ async def read_stage(tx, expected, *, redactor):
 
         await require_resource_adoption(tx, expected, current.receipt, redactor=redactor)
     elif current.receipt is not None and not isinstance(expected.command, ResourceStageCommand):
-        receipt = prepare_contract(
+        receipt = await read_record(
+            tx,
             type(current.receipt),
-            await tx.get("operations", operation_key(expected.command.operation)),
+            "operations",
+            operation_key(expected.command.operation),
             redactor=redactor,
         )
-        require_exact_contract(current.receipt, receipt, redactor=redactor)
+        require_checked_contract(current.receipt, receipt, redactor=redactor)
     return current
 
 

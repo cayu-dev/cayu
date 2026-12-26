@@ -27,7 +27,13 @@ from cayu.collaboration._permits import (
     ReservedPermitSettlement,
     RetiredPermitExclusion,
 )
-from cayu.collaboration._preparation import contract_bytes, prepare_contract, require_exact_contract
+from cayu.collaboration._preparation import (
+    contract_bytes,
+    prepare_contract,
+    require_checked_contract,
+    require_exact_contract,
+)
+from cayu.collaboration._transaction_reads import find_record
 from cayu.collaboration.base import CollaborationStore, _Anchor, _key, _Repository
 from cayu.collaboration.lifecycle import (
     NamespaceRef,
@@ -134,12 +140,12 @@ def prepare_permit_record(
 
 
 async def require_event(tx: _Repository, event: ParticipantEvent, redactor: SecretRedactor) -> None:
-    raw = await tx.get("events", (event.sequence,))
-    if raw is None:
-        raise CollaborationUnavailable("Permit event evidence is unavailable.")
-    require_exact_contract(
-        event, prepare_contract(ParticipantEvent, raw, redactor=redactor), redactor=redactor
+    retained = await find_record(
+        tx, ParticipantEvent, "events", (event.sequence,), redactor=redactor
     )
+    if retained is None:
+        raise CollaborationUnavailable("Permit event evidence is unavailable.")
+    require_checked_contract(event, retained, redactor=redactor)
 
 
 async def registered_receipt(
@@ -156,12 +162,11 @@ async def registered_receipt(
     receipt = prepare_permit_record(raw, redactor)
     if not isinstance(receipt, PermitReceipt):
         raise CollaborationConflict("Operation key is reserved for another permit phase.")
-    require_exact_contract(expected, receipt.expected, redactor=redactor)
+    require_checked_contract(expected, receipt.expected, redactor=redactor)
     await require_event(tx, receipt.event, redactor)
-    raw_snapshot = await tx.get("permits", _key(expected))
-    if raw_snapshot is None:
+    snapshot = await find_record(tx, PermitSnapshot, "permits", _key(expected), redactor=redactor)
+    if snapshot is None:
         raise CollaborationUnavailable("Retained permit is unavailable.")
-    snapshot = prepare_contract(PermitSnapshot, raw_snapshot, redactor=redactor)
     if snapshot.expected != expected or snapshot.position != receipt.position:
         raise CollaborationUnavailable("Retained permit conflicts with registration.")
     operation = expected.intent.request.settlement_operation
@@ -176,7 +181,7 @@ async def registered_receipt(
         ),
         redactor,
     )
-    require_exact_contract(expected, retained.expected, redactor=redactor)
+    require_checked_contract(expected, retained.expected, redactor=redactor)
     if snapshot.state == "pending":
         if not isinstance(retained, ReservedPermitSettlement):
             raise CollaborationUnavailable("Pending permit lacks its reserved settlement slot.")

@@ -19,6 +19,7 @@ from cayu.collaboration.prepared_admission import (
     MAX_PREPARED_BUDGET_BYTES,
     MAX_PREPARED_PROFILE_BYTES,
     NativeCommitment,
+    _is_canonical_text,
     _snapshot_document,
     prepared_budget,
     prepared_profile,
@@ -42,14 +43,12 @@ def preparation_run_request(encoded: str) -> RunRequest:
     result = None
     try:
         candidate = RunRequest.model_validate(document)
-        canonical = canonical_bounded_durable_json_bytes(
+        if _is_canonical_text(
             candidate.model_dump(mode="json", warnings=False),
+            encoded,
             "recipient preparation request",
-            max_bytes=MAX_PREPARATION_REQUEST_BYTES,
-            max_nodes=8192,
-            max_nesting=64,
-        ).decode()
-        if canonical == encoded:
+            MAX_PREPARATION_REQUEST_BYTES,
+        ):
             result = candidate
     except (TypeError, ValueError, RecursionError):
         pass
