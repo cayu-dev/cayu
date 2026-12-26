@@ -315,9 +315,6 @@ from cayu.messages import (
     Message,
     detach_message,
 )
-from cayu.observability.hooks import (
-    RuntimeHookPhase,
-)
 from cayu.providers._credential_boundary import (
     detach_credential_safe_provider_cancellation,
     provider_cancellation_admission_deadline,
@@ -338,10 +335,6 @@ from cayu.runtime import _tool_round_recovery as tool_round_recovery
 from cayu.runtime import _transcript as transcript_helpers
 from cayu.runtime._binding_cleanup import binding_finalize_explicit_cancellation
 from cayu.runtime._delegated_event_stream import _close_delegated_event_stream
-from cayu.runtime._diagnostics import (
-    exception_diagnostic,
-    task_update_error_payload,
-)
 from cayu.runtime._durable_subagents import (
     durable_subagent_authority_rejected,
     durable_subagent_request_sha256,
@@ -356,7 +349,6 @@ from cayu.runtime._elapsed_limit import (
 )
 from cayu.runtime._environment_lifecycle import (
     EnvironmentLifecycle,
-    exception_failure_payload,
     render_initial_system_prompt_with_contributions,
 )
 from cayu.runtime._event_writer import (
@@ -454,6 +446,7 @@ from cayu.runtime._session_run.run_failures import (
     _recovery_owns_run_failure,
     _settle_setup_interruption,
 )
+from cayu.runtime._session_run.setup_failure import SetupFailurePublication, SetupTask
 from cayu.runtime._session_run.turn_helpers import (
     _knowledge_access_scope,
     _knowledge_store,
@@ -762,6 +755,18 @@ class SessionEngine(BeforeStopPolicies):
                     runtime_authority=session_finalization.interaction_publication_authority,
                 )
             ),
+        )
+        self._setup_failures = SetupFailurePublication(
+            session_store=session_store,
+            session_outcomes=session_outcomes,
+            session_finalization=session_finalization,
+            interruption_cleanup=interruption_cleanup,
+            session_control=session_control,
+            terminal_event_publication=terminal_event_publication,
+            event_writer=event_writer,
+            run_limit_controller=run_limit_controller,
+            tool_round_executor=tool_round_executor,
+            secret_redactor=secret_redactor,
         )
         if type(recovery_cleanup_supervisor) is not RecoveryCleanupSupervisor:
             raise TypeError("recovery_cleanup_supervisor must be a RecoveryCleanupSupervisor.")
@@ -2231,90 +2236,19 @@ class SessionEngine(BeforeStopPolicies):
                     runtime_authority=self._session_finalization.interaction_publication_authority,
                 ):
                     raise
-                ledger.failure_owned_by_body = True
-                try:
-                    failure_interaction_observed_at = (
-                        await self._session_finalization.failure_interaction_observed_at(session)
-                    )
-                except Exception as preflight_failure:
-                    _raise_primary_with_secondary_failure(
-                        exc,
-                        preflight_failure,
-                        group_message=(
-                            "Run failure evidence and interaction terminalization preflight failure."
-                        ),
-                    )
-                failure_diagnostic = exception_diagnostic(
+                failure_events = await self._setup_failures.publish(
                     exc,
-                    redactor=self._secret_redactor,
-                )
-                if interaction_started:
-                    await self.session_store.materialize_deferred_interaction_input(session.id)
-                (
-                    task_failure_event,
-                    task_failure_error,
-                ) = await self._session_tasks.fail_task_for_run_setup_error(
-                    task_id=request.task_id,
-                    task_worker_id=request.task_worker_id,
-                    task_handoff_id=None,
                     session=session,
-                    registered_agent=registered_agent,
-                    registered_environment=registered_environment,
-                    diagnostic=failure_diagnostic,
-                )
-                # Settle setup failure before yielding: closing in this exception
-                # handler cannot reach the sibling GeneratorExit handler.
-                failure_events: list[Event] = []
-                if task_failure_event is not None:
-                    failure_events.append(task_failure_event)
-                (
-                    session,
-                    interaction_failed_event,
-                    _,
-                ) = await self._session_finalization.publish_sibling_interaction_transition(
-                    session=session,
-                    invocation_context=invocation_context,
-                    registered_agent=registered_agent,
-                    registered_environment=registered_environment,
-                    environment_name=_environment_name(registered_environment),
-                    to_status=SessionStatus.FAILED,
-                    observed_at=failure_interaction_observed_at,
-                    execution_profile=execution_profile,
-                )
-                if interaction_failed_event is not None:
-                    failure_events.append(interaction_failed_event)
-                failure_payload = exception_failure_payload(
-                    exc,
-                    diagnostic=failure_diagnostic,
-                    redactor=self._secret_redactor,
-                )
-                if task_failure_error is not None:
-                    failure_payload.update(
-                        task_update_error_payload(
-                            task_failure_error,
-                            redactor=self._secret_redactor,
-                        )
-                    )
-                async for event in self._terminal_event_publication.emit(
-                    event=Event(
-                        type=EventType.SESSION_FAILED,
-                        session_id=session.id,
-                        agent_name=registered_agent.spec.name,
-                        environment_name=_environment_name(registered_environment),
-                        payload=failure_payload,
+                    ledger=ledger,
+                    task=SetupTask(
+                        task_id=request.task_id,
+                        worker_id=request.task_worker_id,
+                        lease_expires_at=request.task_lease_expires_at,
+                        handoff_id=None,
+                        started=pre_run_task_started,
                     ),
-                    phase=RuntimeHookPhase.AFTER_SESSION_FAILED,
-                    session=session,
-                    registered_agent=registered_agent,
-                    registered_environment=registered_environment,
-                    execution_profile=execution_profile,
-                    invocation_context=invocation_context,
-                ):
-                    failure_events.append(event)
-                    async for queued_event in self._session_control.drain_out_of_band_events(
-                        session.id
-                    ):
-                        failure_events.append(queued_event)
+                    active_run=active_factory_run,
+                )
                 # Failure settlement is complete before these buffered events
                 # become visible. Closing at a terminal event must still retire
                 # the setup owner after the finally block releases its fence.
@@ -2410,6 +2344,10 @@ class SessionEngine(BeforeStopPolicies):
                 raise
             finally:
                 finalizer_failure = sys.exception()
+                if ledger.settlement_finishes_remainder(finalizer_failure):
+                    # A setup failure that committed keeps its environment, fence and
+                    # interaction until settlement has published the rest of it.
+                    release_before_run = False
                 if finalizer_failure is not None and (
                     isinstance(finalizer_failure, asyncio.CancelledError)
                     or workspace_observation_pending_cancellation_requests(finalizer_failure)
@@ -2498,6 +2436,16 @@ class SessionEngine(BeforeStopPolicies):
                         self.session_store,
                         setup_group_observation,
                         redactor=self._secret_redactor,
+                    )
+                elif (
+                    setup_returned
+                    and not pre_run_task_started
+                    and request.task_id is not None
+                    and active_factory_run is not None
+                    and active_factory_run.task_started
+                ):
+                    await self._setup_failures.acknowledge_return(
+                        request.task_id, invocation_context
                     )
 
             if messages is None:
@@ -5410,6 +5358,8 @@ class SessionEngine(BeforeStopPolicies):
             return open_round is not None
 
         async def publish_recovery_input() -> None:
+            if await self._session_control.interrupt_requested(session.id):
+                await self._setup_failures.close_round_of_stop(session, invocation_context)
             if not await recovery_input_stays_private():
                 await self.session_store.materialize_deferred_interaction_input(session.id)
 
@@ -5673,91 +5623,61 @@ class SessionEngine(BeforeStopPolicies):
                     parent_session_id=session.id,
                 ):
                     raise
-                ledger.failure_owned_by_body = True
+                task_started = (
+                    task_id is not None
+                    and invocation_context.work_attempt is None
+                    and not start_task_on_enter
+                )
+                publishing_task = asyncio.current_task()
+                assert publishing_task is not None
+                active_setup_run = self._session_control.register_active_task(
+                    session.id,
+                    publishing_task,
+                    task_id=task_id,
+                    task_started=task_started,
+                    task_finished=False,
+                    run_identity=(
+                        invocation_context.binding.session_instance_id,
+                        invocation_context.binding.run_epoch,
+                    ),
+                )
+
+                def end_active_setup_run() -> None:
+                    self._session_control.unregister_active_task(session.id, publishing_task)
+
                 try:
-                    keep_recovery_interaction_open = False
-                    if continuing_recovery_boundary:
-                        materialization_is_safe = False
-                        try:
-                            keep_recovery_interaction_open = await recovery_input_stays_private()
-                            materialization_is_safe = not keep_recovery_interaction_open
-                        except Exception as inspection_error:
-                            keep_recovery_interaction_open = True
-                            exc.add_note(
-                                "Deferred resume input remained private because recovery-state "
-                                "inspection failed: "
-                                f"{type(inspection_error).__name__}: {inspection_error}"
-                            )
-                        if materialization_is_safe:
-                            try:
-                                await self.session_store.materialize_deferred_interaction_input(
-                                    session.id
-                                )
-                            except Exception as materialization_error:
-                                keep_recovery_interaction_open = True
-                                exc.add_note(
-                                    "Deferred resume input remained private because materialization "
-                                    "failed: "
-                                    f"{type(materialization_error).__name__}: "
-                                    f"{materialization_error}"
-                                )
-                    if keep_recovery_interaction_open:
-                        session = await self.session_store.update_status(
-                            session.id,
-                            SessionStatus.FAILED,
-                        )
-                        interaction_failed_event = None
-                    else:
-                        (
-                            session,
-                            interaction_failed_event,
-                            _,
-                        ) = await self._session_finalization.publish_sibling_interaction_transition(
-                            session=session,
-                            invocation_context=invocation_context,
-                            registered_agent=registered_agent,
-                            registered_environment=registered_environment,
-                            environment_name=_environment_name(registered_environment),
-                            to_status=SessionStatus.FAILED,
-                            execution_profile=invocation_profile,
-                        )
-                    if interaction_failed_event is not None:
-                        yield interaction_failed_event
-                    failure_event = await self._terminal_event_publication.bind_to_run_operation(
-                        Event(
-                            type=EventType.SESSION_FAILED,
-                            session_id=session.id,
-                            agent_name=registered_agent.spec.name,
-                            environment_name=_environment_name(registered_environment),
-                            payload=exception_failure_payload(
-                                exc,
-                                redactor=self._secret_redactor,
-                            ),
-                        ),
+                    failure_events = await self._setup_failures.publish(
+                        exc,
                         session=session,
+                        ledger=ledger,
+                        task=SetupTask(
+                            task_id=task_id,
+                            worker_id=request.task_worker_id,
+                            lease_expires_at=None,
+                            handoff_id=request.task_handoff_id,
+                            started=task_started,
+                        ),
+                        active_run=active_setup_run,
+                        input_stays_private=(
+                            recovery_input_stays_private if continuing_recovery_boundary else None
+                        ),
                     )
-                    persisted_failure = await self._event_writer.emit(failure_event)
-                    try:
-                        await self._terminal_event_publication.clear_run_operation(
-                            session_id=session.id,
-                            operation_id=run_operation_id,
-                            terminal_evidence_durable=True,
-                        )
-                    except Exception as cleanup_failure:
-                        logger.warning(
-                            "Terminal evidence is durable but session run operation cleanup "
-                            "remains pending: session_id=%s event_id=%s error_type=%s",
-                            session.id,
-                            persisted_failure.id,
-                            type(cleanup_failure).__name__,
-                        )
-                    yield persisted_failure
                 finally:
-                    await self._environment_lifecycle.release_run_fence_after_environment_cleanup(
-                        session_id=session.id,
-                        execution_profile=invocation_profile,
-                        invocation_context=invocation_context,
-                    )
+                    if ledger.settlement_finishes_remainder(sys.exception()):
+                        ledger.local_release.append(end_active_setup_run)
+                    else:
+                        try:
+                            await self._environment_lifecycle.release_run_fence_after_environment_cleanup(
+                                session_id=session.id,
+                                execution_profile=invocation_profile,
+                                invocation_context=invocation_context,
+                            )
+                        finally:
+                            end_active_setup_run()
+                if task_id is not None and active_setup_run.task_started and not task_started:
+                    await self._setup_failures.acknowledge_return(task_id, invocation_context)
+                for event in failure_events:
+                    yield event
                 return
             reconciled_pending_round = model_boundary.pending_tool_round or pending_round
             messages = (

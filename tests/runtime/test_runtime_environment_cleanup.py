@@ -640,6 +640,7 @@ def test_factory_checkpoint_write_failure_reconciles_allocation_ownership(
     assert [event.type for event in events] == [
         EventType.ENVIRONMENT_FACTORY_STARTED,
         EventType.ENVIRONMENT_FACTORY_FAILED,
+        EventType.TURN_COMPLETED,
         EventType.SESSION_FAILED,
     ]
     assert release_actions == [expected_action]

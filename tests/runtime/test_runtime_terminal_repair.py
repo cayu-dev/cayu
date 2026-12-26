@@ -1167,7 +1167,9 @@ def test_cayu_app_repairs_resume_failure_before_lifecycle_boundary() -> None:
         assert repaired.events == (
             app.project_event_record_for_exposure(terminal_records[-1]).event,
         )
-        assert terminal_records[-1].event.payload["terminal_evidence_repaired"] is True
+        # The failure recorded what it owed, so this is its own event and not a repair's.
+        assert terminal_records[-1].event.payload["error"] == "transcript unavailable"
+        assert "terminal_evidence_repaired" not in terminal_records[-1].event.payload
         assert (
             str(UUID(terminal_records[-1].event.payload["session_run_operation_id"]))
             == terminal_records[-1].event.payload["session_run_operation_id"]

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 import types
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -115,6 +116,8 @@ class RunLedger:
     """Publish a committed completion from its durable decision, for any exit."""
     cancellation_baseline: int = field(default_factory=current_cancellation_requests)
     local_release: list[Callable[[], None]] = field(default_factory=list)
+    started_at: float = field(default_factory=time.monotonic)
+    """When the invocation was admitted, for the turn summary of a setup failure."""
 
     def rebind(self, context: InvocationContext) -> None:
         """Install a successor context synchronously, before any await."""

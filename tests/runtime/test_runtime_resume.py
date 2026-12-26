@@ -13,6 +13,7 @@ from tests.core._execution_profile_fixtures import (
 )
 from tests.runtime.runtime_provider_support import FakeProvider, VersionedFakeProvider
 from tests.runtime.runtime_session_support import (
+    _expected_failure_evidence,
     _tool_round_identity,
     checkpoint_without_active_invocation_profile,
     collect_events,
@@ -687,13 +688,21 @@ def test_cayu_app_resume_marks_session_failed_when_transcript_load_fails():
     )
 
     assert provider.requests == []
-    assert [event.type for event in events] == [EventType.SESSION_FAILED]
-    assert events[0].payload["session_run_operation_id"] == PRIVATE_EVENT_AUTHORITY
+    # Ending the invocation moved the session on to its next epoch.
+    failed_epoch = asyncio.run(store.load("sess_broken_transcript")).run_epoch - 1
+    assert [event.type for event in events] == [
+        EventType.TURN_COMPLETED,
+        EventType.SESSION_FAILED,
+    ]
+    assert events[1].payload["session_run_operation_id"] == PRIVATE_EVENT_AUTHORITY
     assert {
-        key: value for key, value in events[0].payload.items() if key != "session_run_operation_id"
+        key: value for key, value in events[1].payload.items() if key != "session_run_operation_id"
     } == {
         "error": "transcript unavailable",
         "error_type": "RuntimeError",
+        "failure_evidence": _expected_failure_evidence(
+            "sess_broken_transcript", "RuntimeError", run_epoch=failed_epoch
+        ),
     }
     failed_records = asyncio.run(
         store.query_events(

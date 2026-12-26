@@ -1216,6 +1216,9 @@ class SessionOutcomePublication:
                 timestamp=runtime_failure_identity.observed_at,
             )
         )
+        # Before the claim below: whoever finishes a claimed failure for a lost process
+        # has only the decision, which does not say that input is still held back.
+        await materialize_deferred_messages_after_failure()
         task_start_error: Exception | None = None
         starts_task_late = False
         if (
@@ -1376,7 +1379,6 @@ class SessionOutcomePublication:
                         yield interruption_event
                     return
                 raise
-        await materialize_deferred_messages_after_failure()
         task_failure_error = task_start_error if failure_terminal_decision is None else None
         if (
             state.task_started

@@ -1623,11 +1623,13 @@ class PrunablePostCommitSQLiteInteractionTransitionStore(SQLiteSessionStore):
         self.receipt_lookup_started = asyncio.Event()
         self.release_receipt_lookup = asyncio.Event()
         self.attempts = 0
+        self.checkpoint_mutation = None
 
     async def publish_interaction_transition(self, session_id: str, **kwargs):
         if kwargs["event"].type != EventType.INTERACTION_FAILED:
             return await super().publish_interaction_transition(session_id, **kwargs)
         self.attempts += 1
+        self.checkpoint_mutation = kwargs["checkpoint_mutation"]
         if self.attempts == 1:
             self.first_attempt_dispatched.set()
             await self.release_first_attempt.wait()
@@ -3553,8 +3555,9 @@ def test_sqlite_cancellation_reconciles_pruned_setup_failure_transition_receipt(
             session_id,
             transition=InteractionTransitionSpec(
                 event=failed,
-                from_statuses=(SessionStatus.INTERRUPTING, SessionStatus.RUNNING),
+                from_statuses=(SessionStatus.RUNNING,),
                 to_status=SessionStatus.FAILED,
+                checkpoint_mutation=store.checkpoint_mutation,
             ),
         )
         assert receipt is not None

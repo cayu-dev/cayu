@@ -36,9 +36,8 @@ _NON_TERMINAL_STATUSES = frozenset({"RUNNING", "PENDING", "INTERRUPTING"})
 # (function qualname) -> count of terminal transitions published without a decision.
 _ALLOWED_UNDECIDED: dict[str, dict[str, int]] = {
     "runtime/_session_engine.py": {
-        # Admission and setup failures before the turn's body runs.
-        "SessionEngine.resume": 2,
-        "SessionEngine.run": 1,
+        # A provider operation still pending when a resume was admitted.
+        "SessionEngine.resume": 1,
         # A completion that must finalize its workspace first commits RUNNING.
         "SessionEngine._complete_session_if_no_queued_messages": 1,
     },
@@ -116,9 +115,11 @@ _ALLOWED_RAW_TERMINAL_WRITES: dict[str, dict[str, int]] = {
         # The queued-message completion commit, finished under a shield until
         # its terminal proof.
         "SessionEngine._handle_queued_messages_before_completion.commit_and_finish_completion": 1,
-        # Open: a resume setup failure whose deferred input stayed private
-        # fails the session with no interaction transition.
-        "SessionEngine.resume": 1,
+    },
+    # Open: a resume setup failure whose deferred input stayed private
+    # fails the session with no interaction transition.
+    "runtime/_session_run/setup_failure.py": {
+        "SetupFailurePublication._fail_beside_open_boundary": 1,
     },
     # Open: recovery continuations restore a pause, or fail it, with a raw status
     # write and publish SESSION_INTERRUPTED or SESSION_FAILED afterwards. The

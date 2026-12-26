@@ -52,10 +52,6 @@ from cayu.runtime._continuation_task_failure import (
     runtime_task_failure_turn_payload,
     runtime_task_terminalization_idempotency_key,
 )
-from cayu.runtime._diagnostics import (
-    ExceptionDiagnostic,
-    task_failure_payload_from_diagnostic,
-)
 from cayu.runtime._durable_tool_round import _environment_name as _environment_name
 from cayu.runtime._event_writer import (
     RuntimeEventWriter,
@@ -725,67 +721,6 @@ class SessionTaskLifecycle:
             )
         )
         return True
-
-    async def fail_task_for_run_setup_error(
-        self,
-        *,
-        task_id: str | None,
-        task_worker_id: str | None,
-        task_handoff_id: str | None,
-        session: Session,
-        registered_agent: runtime_records.RegisteredAgentState,
-        registered_environment: runtime_records.RegisteredEnvironment | None,
-        diagnostic: ExceptionDiagnostic,
-    ) -> tuple[Event | None, Exception | None]:
-        """Fail only a task this run can prove it owns before `_run_session`."""
-        if task_id is None:
-            return None, None
-        if self.task_store is None:
-            return None, RuntimeError("task_store is required when RunRequest.task_id is set.")
-        try:
-            task = await self.task_store.load_task(task_id)
-            if task is None:
-                return None, KeyError(f"Task not found: {task_id}")
-            worker_matches = task.worker_id == task_worker_id
-            attached_to_session = task.session_id == session.id
-            owned_claim = (
-                task_worker_id is not None
-                and task.status is TaskStatus.CLAIMED
-                and task.session_id is None
-                and worker_matches
-            )
-            unclaimed_pending = (
-                task_worker_id is None
-                and task.status is TaskStatus.PENDING
-                and task.session_id is None
-                and task.worker_id is None
-            )
-            if not ((attached_to_session and worker_matches) or owned_claim or unclaimed_pending):
-                return None, None
-            task = await self._session_finalization.fail_task(
-                task_id=task_id,
-                task_worker_id=task_worker_id,
-                task_handoff_id=task_handoff_id,
-                session=session,
-                error=task_failure_payload_from_diagnostic(
-                    diagnostic,
-                    session_id=session.id,
-                ),
-            )
-            return (
-                await self._event_writer.emit(
-                    _task_event(
-                        event_type=EventType.TASK_FAILED,
-                        task=task,
-                        session=session,
-                        registered_agent=registered_agent,
-                        registered_environment=registered_environment,
-                    )
-                ),
-                None,
-            )
-        except Exception as task_error:
-            return None, task_error
 
     async def replay_runtime_task_failure_if_needed(
         self,

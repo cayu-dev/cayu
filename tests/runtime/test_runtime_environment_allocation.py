@@ -47,6 +47,7 @@ from cayu.runtime._event_projection import PRIVATE_EVENT_AUTHORITY, public_event
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import EventRecord, Session, SessionIdentity, SessionStatus
+from cayu.sessions.recovery import IncompleteSessionRecoveryRequest
 from cayu.sessions.requests import ForkSessionRequest, ResumeRequest, RunRequest
 from cayu.sessions.transcript_queries import TranscriptQuery
 from cayu.tasks.creation import TaskCreate
@@ -598,12 +599,13 @@ def test_cayu_app_environment_factory_failure_fails_session_before_start_event(t
     assert [event.type for event in events] == [
         EventType.ENVIRONMENT_FACTORY_STARTED,
         EventType.ENVIRONMENT_FACTORY_FAILED,
+        EventType.TURN_COMPLETED,
         EventType.SESSION_FAILED,
     ]
     assert events[1].payload["error"] == "factory failed"
     assert events[1].payload["error_type"] == "RuntimeError"
-    assert events[2].payload["error"] == "factory failed"
-    assert events[2].payload["error_type"] == "RuntimeError"
+    assert events[-1].payload["error"] == "factory failed"
+    assert events[-1].payload["error_type"] == "RuntimeError"
     assert len(factory.requests) == 1
     assert provider.requests == []
     assert [record.message for record in transcript.records] == [Message.text("user", "run")]
@@ -742,6 +744,7 @@ def test_cayu_app_environment_factory_failure_fails_worker_claimed_task(tmp_path
         EventType.TASK_STARTED,
         EventType.ENVIRONMENT_FACTORY_FAILED,
         EventType.TASK_FAILED,
+        EventType.TURN_COMPLETED,
         EventType.SESSION_FAILED,
     ]
     assert task is not None
@@ -749,7 +752,9 @@ def test_cayu_app_environment_factory_failure_fails_worker_claimed_task(tmp_path
     assert task.session_id == "sess_factory_claim_failure"
     assert task.worker_id is None
     assert task.lease_expires_at is None
-    assert task.error == {
+    error = dict(task.error)
+    assert error.pop("runtime_task_failure")["session_failure_payload"]["error"] == "factory failed"
+    assert error == {
         "message": "factory failed",
         "type": "RuntimeError",
         "session_id": "sess_factory_claim_failure",
@@ -834,6 +839,7 @@ def test_cayu_app_closes_factory_environment_when_post_create_checkpoint_fails()
     assert [event.type for event in events] == [
         EventType.ENVIRONMENT_FACTORY_STARTED,
         EventType.ENVIRONMENT_FACTORY_FAILED,
+        EventType.TURN_COMPLETED,
         EventType.SESSION_FAILED,
     ]
     assert events[1].payload["error"] == "reconnect checkpoint unavailable"
@@ -919,12 +925,15 @@ def test_cayu_app_closes_factory_environment_when_post_create_checkpoint_is_canc
     assert interrupted[0].payload["abandoned"] is True
 
 
-def test_cayu_app_releases_run_fence_when_pre_run_failure_recording_fails(tmp_path):
+def test_cayu_app_recovers_a_pre_run_failure_whose_recording_fails(tmp_path):
     class FailingSessionFailedEventStore(InMemorySessionStore):
         invocation_lifecycle_command_version = 1
+        available = False
 
         async def append_events(self, session_id: str, events: list[Event]) -> None:
-            if any(event.type == EventType.SESSION_FAILED for event in events):
+            if not self.available and any(
+                event.type == EventType.SESSION_FAILED for event in events
+            ):
                 raise RuntimeError("terminal event unavailable")
             await super().append_events(session_id, events)
 
@@ -959,12 +968,27 @@ def test_cayu_app_releases_run_fence_when_pre_run_failure_recording_fails(tmp_pa
             )
         session = await store.load("sess_factory_terminal_failure")
         assert session is not None
-        return session
+        # The stored decision still owes its event, so the run keeps its fence.
+        assert session.status == SessionStatus.FAILED
+        assert session.run_epoch == 1
+        store.available = True
+        await app.recover_incomplete_session(
+            IncompleteSessionRecoveryRequest(session_id=session.id)
+        )
+        failed = [
+            event
+            for event in await store.load_events(session.id)
+            if event.type is EventType.SESSION_FAILED
+        ]
+        assert len(failed) == 1 and failed[0].payload["error"] == "factory failed"
+        recovered = await store.load(session.id)
+        assert recovered is not None
+        return recovered
 
     session = asyncio.run(run())
 
     assert session.status == SessionStatus.FAILED
-    assert session.run_epoch == 2
+    assert session.run_epoch > 1
 
 
 def test_cayu_app_terminalizes_interaction_when_initial_message_projection_fails(monkeypatch):
@@ -1004,7 +1028,10 @@ def test_cayu_app_terminalizes_interaction_when_initial_message_projection_fails
 
     assert session.status == SessionStatus.FAILED
     assert session.run_epoch == 2
-    assert [event.type for event in events] == [EventType.SESSION_FAILED]
+    assert [event.type for event in events] == [
+        EventType.TURN_COMPLETED,
+        EventType.SESSION_FAILED,
+    ]
     assert transcript == [Message.text("user", "run")]
     assert [record.event.type for record in lifecycle] == [
         EventType.INTERACTION_STARTED,
@@ -1053,6 +1080,7 @@ def test_cayu_app_environment_factory_failure_runs_failed_session_hooks(tmp_path
     assert [event.type for event in events] == [
         EventType.ENVIRONMENT_FACTORY_STARTED,
         EventType.ENVIRONMENT_FACTORY_FAILED,
+        EventType.TURN_COMPLETED,
         EventType.SESSION_FAILED,
         EventType.HOOK_STARTED,
         EventType.HOOK_COMPLETED,
@@ -1112,9 +1140,10 @@ def test_cayu_app_environment_factory_workspace_instruction_failure_fails_sessio
     assert [event.type for event in events] == [
         EventType.ENVIRONMENT_FACTORY_STARTED,
         EventType.ENVIRONMENT_FACTORY_COMPLETED,
+        EventType.TURN_COMPLETED,
         EventType.SESSION_FAILED,
     ]
-    assert "exceeds 3 bytes" in events[2].payload["error"]
+    assert "exceeds 3 bytes" in events[-1].payload["error"]
     assert provider.requests == []
 
 
@@ -1169,6 +1198,7 @@ def test_cayu_app_environment_factory_workspace_instruction_failure_runs_hooks(t
     assert [event.type for event in events] == [
         EventType.ENVIRONMENT_FACTORY_STARTED,
         EventType.ENVIRONMENT_FACTORY_COMPLETED,
+        EventType.TURN_COMPLETED,
         EventType.SESSION_FAILED,
         EventType.HOOK_STARTED,
         EventType.HOOK_COMPLETED,
@@ -1224,6 +1254,7 @@ def test_cayu_app_environment_factory_result_name_must_match_registration(tmp_pa
     assert [event.type for event in events] == [
         EventType.ENVIRONMENT_FACTORY_STARTED,
         EventType.ENVIRONMENT_FACTORY_FAILED,
+        EventType.TURN_COMPLETED,
         EventType.SESSION_FAILED,
     ]
     assert "different environment name" in events[1].payload["error"]
@@ -1233,7 +1264,7 @@ def test_cayu_app_environment_factory_result_name_must_match_registration(tmp_pa
         "completed": True,
     }
     assert (
-        events[2].payload["environment_factory_release"]
+        events[-1].payload["environment_factory_release"]
         == events[1].payload["environment_factory_release"]
     )
     assert release_actions == [EnvironmentFactoryReleaseAction.DISCARD]
@@ -1283,6 +1314,7 @@ def test_cayu_app_rejects_invalid_allocation_fingerprint_before_checkpoint(tmp_p
     assert [event.type for event in events] == [
         EventType.ENVIRONMENT_FACTORY_STARTED,
         EventType.ENVIRONMENT_FACTORY_FAILED,
+        EventType.TURN_COMPLETED,
         EventType.SESSION_FAILED,
     ]
     assert "environment_factory_reconnect" not in (checkpoint or {})

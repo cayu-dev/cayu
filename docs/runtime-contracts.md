@@ -32,7 +32,8 @@ recovered it. Calls that finished keep their results and the others get an inter
 result. An approval that the round was waiting for is retired with it, and a message
 that was held behind the round enters the transcript after the results. The one
 exception is a call whose outside effect is unknown: its round stays open until that
-effect is settled. A consumer that closes the stream without a stop only cuts the run
+effect is settled. A stop during the setup of the `resume` that was to recover the round
+closes it too, unless the transcript can't be read then: the next run recovers the round. A consumer that closes the stream without a stop only cuts the run
 off, and leaves the round to the next run.
 
 ## Public imports and optional dependencies
@@ -8926,9 +8927,9 @@ authority; no historical profile may authorize current process-local hooks or
 environment finalization. A matching process reconstructs authenticated
 invocation authority and finishes the same deterministic `task.failed`, failed
 `turn.completed`, `interaction.failed`, and `session.failed` boundaries, in that
-order. The order is the same when a run that finished its setup fails before it
-has started its linked task: the failure then starts the task, elects its
-terminal decision, and only after that fails the task.
+order. The order is the same when a run fails before it has started its linked
+task, also in the setup of a `run` or `resume`: the failure then starts the task,
+elects its terminal decision, and only after that fails the task.
 
 A failure before the linked task has started elects no decision while the session
 holds work that something can still take up if its interaction stays open: that
@@ -8965,12 +8966,15 @@ recorded, and the task `running` or already `failed`. A task worker finishes it 
 task it claimed.
 Otherwise the periodic reconciliation that `cayu serve` and `cayu worker` run does,
 as do `resume` and `recover_incomplete_session(...)`; the startup recovery plan does
-not. A failure during a new run's setup elects no decision. When the prompt cannot be
-prepared, it publishes `task.failed`, `interaction.failed`, and `session.failed`
-without `turn.completed`, and a later `resume` raises `RuntimeError` because the setup
-published no initial transcript. When an environment factory raises, `task.started`
-comes first and a later `resume` raises `TaskClaimLost`. A task that failed without an
-elected decision, under
+not. A failure in the setup of a `run` or `resume` elects its decision in the same
+way, and a later `resume` replays its `session.failed`. Without a linked task, a new
+run whose setup published no initial transcript still refuses every `resume` with
+`RuntimeError`, whether it failed or was stopped. A `resume` that fails in its setup
+while recovery still owns an open model step or tool round fails only the session:
+the interaction, the input kept behind that step and the linked task are left as they
+are for the next `resume`. The input held back by a setup is published before the
+decision is elected, so recovery never finishes a failure whose messages are missing. A
+task that failed without an elected decision, under
 an older Runtime, is finished with `interaction.failed` before `turn.completed`.
 Recovery does not admit the continuation again or redispatch providers and tools. A
 dispatched model stage is settled conservatively as provider-effect outcome
@@ -8989,11 +8993,8 @@ interruption that wins is published.
 A run without a linked task elects its failure in the session's own transition,
 which commits only while the session is running. Of a stop and such a failure,
 the one that commits first is the only one published: a run whose failure comes
-second publishes the stop, and an interruption that comes second is refused. This
-does not cover a failure during the setup of a `run` or `resume`. A stop that
-commits before that failure's transition can leave the session `interrupting` with
-no terminal event, its caller with `TimeoutError`, and a linked task already
-failed.
+second publishes the stop, and an interruption that comes second is refused. The
+same holds for a failure in the setup of a `run` or `resume`.
 The decision binds the session incarnation, source run epoch, the profile's
 admission interaction, the interaction being terminalized, the execution-profile
 fingerprint, the exact session event and either the new interaction-terminal event

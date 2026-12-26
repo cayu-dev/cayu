@@ -339,6 +339,7 @@ def test_server_run_environment_factory_failure_terminalizes_linked_task() -> No
         EventType.ENVIRONMENT_LIFECYCLE_TRANSITION,
         EventType.ENVIRONMENT_FACTORY_FAILED,
         EventType.TASK_FAILED,
+        EventType.TURN_COMPLETED,
         EventType.INTERACTION_FAILED,
         EventType.SESSION_FAILED,
     ]
@@ -346,7 +347,9 @@ def test_server_run_environment_factory_failure_terminalizes_linked_task() -> No
     assert len(tasks) == 1
     assert tasks[0].status is TaskStatus.FAILED
     assert tasks[0].session_id == session_id
-    assert tasks[0].error == {
+    error = dict(tasks[0].error)
+    assert error.pop("runtime_task_failure")["session_failure_payload"]["error"] == "factory failed"
+    assert error == {
         "message": "factory failed",
         "type": "RuntimeError",
         "session_id": session_id,
