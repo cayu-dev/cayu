@@ -9962,7 +9962,8 @@ guarantee.
 SQLite's `prune_events(...)` and `compact_transcript(...)` are deliberately
 conservative around runtime publications. The latest active or paused
 interaction-lifecycle record remains pinned until a terminal lifecycle event
-replaces it. An active model-completion stage, checkpoint-backed pending tool
+replaces it. The start event of a resume admitted under an idempotency key stays
+as long as its session, because it is what refuses that key a second run. An active model-completion stage, checkpoint-backed pending tool
 round, or immutable publication receipt pins the affected recovery material and
 makes the relevant maintenance operation return zero for that session. An active
 model-target projection run likewise pins the transcript. Its marker uses the

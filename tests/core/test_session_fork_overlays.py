@@ -1588,7 +1588,12 @@ def test_http_controller_fork_maps_a_rejected_profile_to_conflict() -> None:
 
     store, controller_server, response = asyncio.run(scenario())
     assert response.status_code == 409
-    assert response.json() == {"detail": "The fork's execution profile was not adopted."}
+    assert response.json() == {
+        "detail": {
+            "code": "execution_profile_adoption_rejected",
+            "message": "The fork's execution profile was not adopted.",
+        }
+    }
     assert asyncio.run(store.load("compass-child")) is None
     assert controller_server.calls == []
 
@@ -2467,7 +2472,12 @@ def test_a_stale_source_snapshot_is_a_conflict_over_http() -> None:
     store, snapshot, forked, controller_server = asyncio.run(scenario())
     assert snapshot.status_code == 200
     assert forked.status_code == 409
-    assert forked.json() == {"detail": "The session changed during the request; read it again."}
+    assert forked.json() == {
+        "detail": {
+            "code": "session_run_fenced",
+            "message": "The session changed during the request; read it again.",
+        }
+    }
     assert asyncio.run(store.load("compass-child")) is None
     assert controller_server.calls == []
 

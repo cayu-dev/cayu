@@ -35,6 +35,7 @@ from cayu.sessions._runtime_publication import (
     _prepare_initial_session_operation_records,
 )
 from cayu.sessions.creation import session_invocation_for_run_request, session_metadata_for_creation
+from cayu.sessions.fork_overlays import fork_lineage_owner, fork_overlay_record_from_metadata
 from cayu.sessions.forks import (
     FORK_TRANSCRIPT_VALIDATION_ERROR,
     ForkCheckpointAuthorityDecoder,
@@ -42,6 +43,7 @@ from cayu.sessions.forks import (
     SessionForkActiveModelStageConflict,
     SessionForkProfileRelationship,
     _fork_cursor_out_of_range,
+    _max_forks_reached,
     apply_fork_system_prompt_replacement,
     transform_fork_checkpoint,
 )
@@ -704,6 +706,7 @@ async def create_fork(
     events: list[Event] | None = None,
     checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
     operation_initializer: SessionOperationInitializer | None = None,
+    max_controller_forks: int | None = None,
 ) -> Session:
     source_session_id, fork, allowed_statuses, transcript_cursor = (
         session_fork_rules._prepare_session_fork_request(
@@ -738,6 +741,17 @@ async def create_fork(
             )
         if fork.id in state.sessions:
             raise ValueError(f"Session already exists: {fork.id}")
+        if max_controller_forks is not None:
+            controller = fork_lineage_owner(fork.metadata)
+            records = (
+                fork_overlay_record_from_metadata(session.metadata)
+                for session in state.sessions.values()
+            )
+            count = sum(
+                record is not None and record.overlay.controller == controller for record in records
+            )
+            if controller is not None and count >= max_controller_forks:
+                raise _max_forks_reached(controller, max_controller_forks)
 
         stored_checkpoint = state.checkpoints.get(source_session_id)
         source_checkpoint_present = stored_checkpoint is not None

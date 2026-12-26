@@ -16,6 +16,7 @@ from dataclasses import KW_ONLY, dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
+from hashlib import sha256
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -27,7 +28,11 @@ from cayu._fork_controller_reads import (
     FORK_CONTROLLER_READ_MAX_BYTES,
     ForkControllerReads,
 )
-from cayu._validation import MAX_DURABLE_JSON_INTEGER, require_durable_clean_nonblank
+from cayu._validation import (
+    MAX_DURABLE_JSON_INTEGER,
+    canonical_durable_json_bytes,
+    require_durable_clean_nonblank,
+)
 from cayu.approvals.actors import ResolutionActor, ResolutionActorSource
 from cayu.budgets.base import (
     BudgetLimit,
@@ -51,7 +56,10 @@ from cayu.sessions.fork_overlays import (
     resolve_fork_lineage_async,
     validate_fork_controller_name,
 )
+from cayu.sessions.forks import ForkRefusalReason, ForkRefused, _fork_refused
 from cayu.sessions.queries import SessionListResult, SessionQuery
+from cayu.sessions.records import SessionStatusConflict
+from cayu.sessions.requests import KEYED_RESUME_EVENT_ID_PREFIX
 from cayu.sessions.supervision_events import (
     SupervisionEvent,
     SupervisionEventPage,
@@ -236,6 +244,7 @@ class ForkController:
     simulate_host_tools: bool = False
     stand_in_tools: tuple[str, ...] = ()
     max_tool_calls_per_fork: int | None = None
+    max_forks: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", validate_fork_controller_name(self.name, "name"))
@@ -274,12 +283,15 @@ class ForkController:
             raise ValueError(
                 "stand_in_tools answers simulated calls, so it needs simulate_host_tools=True."
             )
-        if self.max_tool_calls_per_fork is not None:
-            if type(self.max_tool_calls_per_fork) is not int:
-                raise TypeError("max_tool_calls_per_fork must be a whole number or None.")
-            if not 1 <= self.max_tool_calls_per_fork <= MAX_DURABLE_JSON_INTEGER:
+        for field in ("max_tool_calls_per_fork", "max_forks"):
+            value = getattr(self, field)
+            if value is None:
+                continue
+            if type(value) is not int:
+                raise TypeError(f"{field} must be a whole number or None.")
+            if not 1 <= value <= MAX_DURABLE_JSON_INTEGER:
                 raise ValueError(
-                    "max_tool_calls_per_fork must be a whole number of at least 1 (and at most "
+                    f"{field} must be a whole number of at least 1 (and at most "
                     f"{MAX_DURABLE_JSON_INTEGER}); leave it unset for no limit."
                 )
         if self.fork_budget_limit is not None:
@@ -520,6 +532,8 @@ class ForkControllerEnrollment(BaseModel):
     other subjects of the same controller, or agents it is not enrolled for.
     ``max_tool_calls_per_fork`` is the host's limit on the tool calls each of
     its forks runs for real, left out of a serialized answer without one.
+    ``max_forks`` is the host's limit on how many of its forks may exist at
+    once, left out the same way.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -544,6 +558,7 @@ class ForkControllerEnrollment(BaseModel):
     max_tool_calls_per_fork: int | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    max_forks: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -624,6 +639,7 @@ class ForkControllerAccess:
             simulate_host_tools=controller.simulate_host_tools,
             stand_in_tools=controller.stand_in_tools,
             max_tool_calls_per_fork=controller.max_tool_calls_per_fork,
+            max_forks=controller.max_forks,
         )
 
     def _agent_host_tools(self, agent_name: str) -> ForkAgentHostTools:
@@ -781,7 +797,12 @@ class ForkControllerAccess:
         )
 
     async def snapshot_source(self, source_session_id: str) -> ForkSourceSnapshot:
-        """Capture an exact source snapshot for an ``initial_invocation`` fork."""
+        """Capture an exact source snapshot for an ``initial_invocation`` fork.
+
+        For a fork of this controller, the snapshot's ``run_epoch`` is also the
+        value to send back as ``ResumeRequest.expected_run_epoch``: the resume
+        is then refused if any run was admitted in between.
+        """
 
         private_id = await self.__app._resolve_public_session_id(source_session_id)
         source = await self.__app.session_store.load(private_id)
@@ -905,8 +926,17 @@ class ForkControllerAccess:
     ) -> tuple[SupervisionEventPage, dict[int, EventRecord]]:
         return await self.__reads.supervision_page_with_anchors(query)
 
-    async def resume(self, request: ResumeRequest) -> AsyncIterator[Event]:
-        """Continue a fork this controller created; its overlay stays exactly as admitted."""
+    async def resume(
+        self, request: ResumeRequest, *, idempotency_key: str | None = None
+    ) -> AsyncIterator[Event]:
+        """Continue a fork this controller created; its overlay stays exactly as admitted.
+
+        With ``idempotency_key`` the fork admits at most one resume under that
+        key for as long as it exists: a later one raises ``ForkRefused`` with
+        ``ForkRefusalReason.RESUME_ALREADY_ADMITTED``. A caller that lost an
+        answer sends the same request and key again. The key becomes the id of
+        the ``interaction.started`` event the admission itself writes.
+        """
 
         from cayu.sessions.requests import ResumeRequest
 
@@ -931,26 +961,73 @@ class ForkControllerAccess:
             ) from None
         if registered_agent.policy_agent_name not in self.__verified.controller.agents:
             raise ForkControllerDenied("The session is not an agent this controller may fork.")
-        require_requested_fork_controller_host_tools(
-            self.__verified.controller,
-            request.tool_capability_ceiling,
-            registered_agents=(registered_agent,),
+        # What was checked here, and the key, belong to this fork. One deleted and made
+        # again under the same name meanwhile is another session, so it isn't resumed.
+        if request.expected_session_instance_id not in (None, session.instance_id):
+            raise SessionStatusConflict("The session was replaced before this turn could resume.")
+        start_event_id = None
+        if idempotency_key is not None:
+            key = require_durable_clean_nonblank(idempotency_key, "idempotency_key")
+            identity = canonical_durable_json_bytes([session.instance_id, key], "resume identity")
+            start_event_id = KEYED_RESUME_EVENT_ID_PREFIX + sha256(identity).hexdigest()
+            await self._refuse_admitted_resume(private_id, start_event_id)
+        started = False
+        try:
+            require_requested_fork_controller_host_tools(
+                self.__verified.controller,
+                request.tool_capability_ceiling,
+                registered_agents=(registered_agent,),
+            )
+            # The host-tool allowance is re-checked too: narrowing it revokes host
+            # tools that an existing fork's durable ceiling still names.
+            require_fork_controller_host_tools(
+                self.__verified.controller,
+                tool_capability_ceiling_from_session_metadata(session.metadata),
+                registered_agent,
+                simulated=fork_simulated_tools(session.metadata),
+                stand_ins=fork_stand_in_tools(session.metadata),
+            )
+            request = request.model_copy(
+                update={
+                    "profile_adoption": self._verified_adoption(request.profile_adoption),
+                    "expected_session_instance_id": session.instance_id,
+                }
+            )
+            request._start_event_id = start_event_id
+            async with aclosing(self.__app.resume(request)) as stream:
+                async for event in stream:
+                    started = True
+                    yield event
+        except Exception as error:
+            # The check above is older than this refusal: another send of the key may have
+            # been admitted since. So no refusal, whatever its type, leaves before the key
+            # was looked up again. A cancellation isn't an answer and goes on as it is.
+            if start_event_id is not None and not started:
+                try:
+                    await self._refuse_admitted_resume(private_id, start_event_id)
+                except ForkRefused as admitted:
+                    raise admitted from error
+                except Exception as unread:
+                    raise ExceptionGroup(
+                        "The resume was refused, and whether its key was used is unknown.",
+                        [error, unread],
+                    ) from None
+            raise
+
+    async def _refuse_admitted_resume(self, session_id: str, start_event_id: str) -> None:
+        store = self.__app.session_store
+        used: object = await store.query_events(
+            EventQuery(session_id=session_id, event_id=start_event_id, limit=1)
         )
-        # The host-tool allowance is re-checked too: narrowing it revokes host
-        # tools that an existing fork's durable ceiling still names.
-        require_fork_controller_host_tools(
-            self.__verified.controller,
-            tool_capability_ceiling_from_session_metadata(session.metadata),
-            registered_agent,
-            simulated=fork_simulated_tools(session.metadata),
-            stand_ins=fork_stand_in_tools(session.metadata),
-        )
-        request = request.model_copy(
-            update={"profile_adoption": self._verified_adoption(request.profile_adoption)}
-        )
-        async with aclosing(self.__app.resume(request)) as stream:
-            async for event in stream:
-                yield event
+        if not used:
+            # Pruning moves the key from the event to an operation, so this is read second.
+            with suppress(KeyError):  # The fork is gone, and its keys with it.
+                used = await store.load_session_operation(session_id, start_event_id)
+        if used:
+            raise _fork_refused(
+                ForkRefusalReason.RESUME_ALREADY_ADMITTED,
+                "A resume with this idempotency key was already admitted.",
+            )
 
 
 def fork_controller_access(

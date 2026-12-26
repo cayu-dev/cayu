@@ -807,6 +807,7 @@ class InMemorySessionStore(
     supports_session_lineage: ClassVar[bool] = True
     supports_supervision_events: ClassVar[bool] = True
     supports_fork_controller_reads: ClassVar[bool] = True
+    supports_controller_fork_limit: ClassVar[bool] = True
     child_session_notification_version: ClassVar[int | None] = 1
     supports_public_authority_aliases: ClassVar[bool] = True
     supports_targeted_tool_grants: ClassVar[bool] = True
@@ -2204,6 +2205,7 @@ class InMemorySessionStore(
         transcript_validator: ForkTranscriptValidator | None = None,
         checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
+        max_controller_forks: int | None = None,
     ) -> ProfiledSessionForkResult:
         relationship, copied_events = session_fork_rules._copy_profiled_fork_authority(
             fork=fork,
@@ -2223,6 +2225,7 @@ class InMemorySessionStore(
             events=copied_events,
             checkpoint_authority_decoder=checkpoint_authority_decoder,
             operation_initializer=operation_initializer,
+            max_controller_forks=max_controller_forks,
         )
         return ProfiledSessionForkResult(session=created, events=tuple(copied_events))
 
@@ -2241,6 +2244,7 @@ class InMemorySessionStore(
         events: list[Event] | None = None,
         checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
+        max_controller_forks: int | None = None,
     ) -> Session:
         return await memory_session_creation.create_fork(
             self._session_creation_state,
@@ -2256,6 +2260,7 @@ class InMemorySessionStore(
             events=events,
             checkpoint_authority_decoder=checkpoint_authority_decoder,
             operation_initializer=operation_initializer,
+            max_controller_forks=max_controller_forks,
         )
 
     async def load(self, session_id: str) -> Session | None:

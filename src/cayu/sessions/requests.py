@@ -659,6 +659,11 @@ def session_input_contract_evidence(
     )
 
 
+# The start event of a resume admitted under an idempotency key; its id proves that the key
+# was used. Pruning the event leaves a session operation under the same id.
+KEYED_RESUME_EVENT_ID_PREFIX = "resume_"
+
+
 class ResumeRequest(BaseModel):
     """Continue a conversation; omitted loop controls inherit verified prior settings.
 
@@ -736,6 +741,8 @@ class ResumeRequest(BaseModel):
     _renews_inherited_deadline: bool = PrivateAttr(default=False)
     # A runtime DeadlineOutcomeAdmission: request models name no implementation type.
     _observed_admission: Any = PrivateAttr(default=None)
+    # The id of the interaction.started event this resume's admission writes.
+    _start_event_id: str | None = PrivateAttr(default=None)
 
     @field_validator("failover", mode="before")
     @classmethod
@@ -1443,6 +1450,7 @@ def copy_resume_request(request: ResumeRequest) -> ResumeRequest:
     copied._input_redactions_applied = request._input_redactions_applied
     copied._renews_inherited_deadline = request._renews_inherited_deadline
     copied._observed_admission = request._observed_admission
+    copied._start_event_id = request._start_event_id
     return copied
 
 

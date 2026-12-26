@@ -138,6 +138,7 @@ controller's own bearer token, never the Developer dashboard login.
 | `CAYU_FORK_CONTROLLER_SIMULATE_HOST_TOOLS` | Optional. `true` or `false`; the default is `false`. `true` lets forks hold the agent's other tools as [simulated tools](#simulated-tools). |
 | `CAYU_FORK_CONTROLLER_STAND_IN_TOOLS` | Optional. Comma-separated simulated tools whose [stand-in](#stand-ins) the host trusts to answer. Needs `SIMULATE_HOST_TOOLS=true`. |
 | `CAYU_FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK` | Optional. A whole number of at least 1: the [limit on each fork's tool calls](#a-limit-on-each-forks-tool-calls). Unset or empty means no limit. |
+| `CAYU_FORK_CONTROLLER_MAX_FORKS` | Optional. A whole number of at least 1: [how many forks may exist](#a-limit-on-how-many-forks-exist). Unset or empty means no limit. |
 | `CAYU_FORK_CONTROLLER_ALLOW_MODEL_RUNS` | Optional. `true` or `false`; the default is `false`. |
 | `CAYU_FORK_CONTROLLER_FORK_BUDGET_USD` | Optional. The per-fork cap in US dollars, priced with Cayu's bundled price book plus the live prices of any Cayu Gateway the controller's agents run on, unless `CAYU_FORK_CONTROLLER_PRICE_BOOK` names a book. See [Running forks](#running-forks). |
 | `CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS` | The caps' reservation: the most input tokens one model step may use. Needs `FORK_BUDGET_USD` or `TOTAL_BUDGET_USD`, and each of them needs it. |
@@ -167,6 +168,7 @@ curl -H "Authorization: Bearer $token" http://127.0.0.1:8000/api/fork-controller
   repeated or malformed digest, an unknown mode, `ALLOW_MODEL_RUNS` or
   `SIMULATE_HOST_TOOLS` value,
   a `MAX_TOOL_CALLS_PER_FORK` that isn't a whole number of at least 1,
+  a `MAX_FORKS` that isn't one either,
   `FORK_BUDGET_USD` without both reservation variables, `TOTAL_BUDGET_USD`
   without them, a malformed cap or total, a reservation variable or
   `PRICE_BOOK` without `FORK_BUDGET_USD` or `TOTAL_BUDGET_USD`,
@@ -288,17 +290,102 @@ session the controller may not read. Anything else unexpected stays a 500.
 | `source_interrupted_needs_checkpoint` | 422 | An interrupted source keeps its checkpoint unless the fork starts at a `transcript_cursor`. |
 | `cursor_requires_no_checkpoint` | 422 | A `transcript_cursor` fork needs `copy_checkpoint=false`. |
 | `cursor_out_of_range` | 422 | `transcript_cursor` is past the end of the source transcript. |
+| `max_forks_reached` | 409 | The controller already has as many forks as its host's `max_forks` allows. |
+| `resume_already_admitted` | 409 | A resume with this `Idempotency-Key` was admitted before; read the fork for its outcome. |
+| `resume_continues_pending_work` | 409 | The fork has an unfinished model or tool step, which a resume with an `Idempotency-Key` can't continue. Nothing was admitted. |
+| `session_run_fenced` | 409 | The session's `run_epoch` is no longer the one sent, or another run took the session first. See [When an answer is lost](#when-an-answer-is-lost). |
+| `fork_request_conflict` | 409 | The fork's `session_id` exists already, made by a different request. |
+| `execution_profile_adoption_rejected` | 409 | The host's policy rejected the request's `profile_adoption`. |
+| `session_status_conflict` | 422 | The session's status doesn't allow the request, such as a resume of a fork that is still running. |
+| `session_awaiting_settlement` | 409 | The fork waits on an approval, an answer, a wake or a tool call of unknown outcome; resume it once that is settled. |
+| `fork_workspace_unavailable` | 409 | The fork's isolated workspace is gone, so it can't run again; make a new fork. |
+| `execution_deadline_expired` | 422 | The session's execution deadline has passed. |
+| `shutting_down` | 503 | The host is shutting down. |
 | `execution_profile_mismatch` | 409 | The session's execution profile differs from this resume's: the host changed since the session last ran or, for `provider_request_policy`, the resume leaves out the `thinking` or `failover` the session ran with; `changed_component_classes` lists where. |
 | `execution_profile_migration_required` | 409 | The host's policy requires a migration first; `changed_component_classes` lists where. |
 | `run_settings_mismatch` | 409 | The resume's run settings (`max_steps`, `limits`, `retry_policy`, `tool_completion`, `structured_output` or `budget_limits`) differ from those the session was admitted with; `changed_component_classes` lists where. Resume with the settings it last ran with; a controller has no other way. A new fork whose `initial_invocation` carries the turn runs only once the host dispatches it. |
 
 Other malformed fork and resume requests still answer 422 with
-`Invalid fork-controller request.`. In Python the first ten codes are
-`ForkRefusalReason` values on a `ForkRefused` error, and the last three are
+`Invalid fork-controller request.`. In Python the codes up to
+`resume_continues_pending_work` are
+`ForkRefusalReason` values on a `ForkRefused` error, the next four are
+`SessionRunFenced`, `ForkRequestConflict`, `ExecutionProfileAdoptionRejected` and
+`SessionStatusConflict`, `session_awaiting_settlement` is the four
+`Session...Pending` errors a resume raises, then come `ForkWorkspaceUnavailable`,
+`ExecutionDeadlineExceeded` and `ApplicationAdmissionsSealed`, and the last three are
 `ExecutionProfileMismatchError`, `ExecutionProfileMigrationRequired` and
 `ExecutionProfileRunSettingsMismatch`, whose base is `ExecutionProfileMismatchError`.
 A controller resume body that carries every field, defaults included, sets each
 of them: serialize it with `exclude_unset=True` so omitted settings stay omitted.
+
+### When an answer is lost
+
+A timeout or a dropped connection doesn't say whether the request arrived. Each
+request can be sent again unchanged:
+
+- **Fork.** The same request returns the same child's `session.forked` event, and
+  makes the child only if it doesn't exist. This holds without a `session_id` too.
+- **Resume.** Send an `Idempotency-Key` header, a new one for each turn
+  (`controller.resume(request, idempotency_key=...)` in Python), and send the same
+  request with the same key again. A fork admits at most one resume under a key:
+
+| The first request | The second answers |
+| --- | --- |
+| never arrived | runs now |
+| was admitted: it runs, has ended, or others resumed the fork since | `resume_already_admitted` |
+| was not admitted, and the fork's `run_epoch` moved | `session_run_fenced` when the request carries `expected_run_epoch`; otherwise runs now |
+
+So `resume_already_admitted` proves that the turn ran, or is running, and the
+fork's events show how it went. The key is recorded in the transaction that admits the resume, so
+a crash can't separate the two. A key belongs to one turn: a different request
+under a used key is refused the same way. A 403 or a 5xx says nothing about the
+earlier request.
+A resume refused for another reason, such as a fork that now waits for a person, is
+answered only after its key was looked up again, so with a key any other 409 means that
+no earlier send of it was admitted before the refusal.
+
+The record lasts as long as the fork: pruning old events keeps it, and deleting the
+fork deletes it. A fork made again under the same name is another session, where
+the same key runs once more. A resume that finds its fork replaced on the way is
+refused with `session_status_conflict` and runs on neither.
+
+`expected_run_epoch` guards something else: that nothing ran on the fork since the
+controller last read it. Take it from the `run_epoch` of
+`GET /fork-controller/sources/{id}/snapshot`, with the fork's own id, and send it
+back in the resume. The epoch moves when a run is admitted, when it ends and when the
+host recovers the session. `session_run_fenced` alone therefore doesn't say
+whose run moved it; the key does. After `session_run_fenced`, read the snapshot
+again and decide whether the turn still makes sense. Sending it with the new
+epoch and the same key can't run it twice.
+Send both when the host may run a Cayu that doesn't know the key: it ignores the
+header, and the epoch still stops a second run, with an answer that has no code.
+
+A fork whose last run stopped inside a model or tool step is the exception: its
+next resume continues that step instead of starting a turn, and nothing records
+a key for it. With a key it answers `resume_continues_pending_work` and admits
+nothing; without one it continues, and a lost answer stays unknown.
+
+### A limit on how many forks exist
+
+`ForkController(max_forks=50)` refuses a new fork with `max_forks_reached` while
+50 of the controller's forks exist. It is unset by default, which is no limit.
+
+- What counts is each fork session the controller made that is still in the
+  session store, whatever its status: a fork that failed counts once. A request
+  that was refused made no fork, and the same request sent again is
+  the same fork, answered at the limit too. Deleting a fork, by hand or by
+  retention, gives its place back.
+- The count is read in the transaction that creates the fork, so two forks at
+  once can't both take the last place. It reads the store's fork events, not its
+  sessions, and only for a new fork of a controller with a limit.
+- The limit comes from the current enrollment. A controller that already has
+  more forks than a newly set limit keeps them all, and can still resume and read
+  them; it gets no new fork until fewer than the limit exist.
+- The enrollment answer reports `"max_forks"` when one is set and leaves it out
+  otherwise.
+- A custom session store declares `supports_controller_fork_limit = True` and
+  applies `max_controller_forks` in `create_profiled_fork`; enrolling a limit on
+  a store that doesn't is refused.
 
 ### Running forks
 

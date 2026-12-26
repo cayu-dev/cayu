@@ -656,6 +656,8 @@ class _RuntimeCheckpointSessionStore:
     ) -> ProfiledSessionForkResult:
         if kwargs.get("operation_initializer") is None:
             kwargs.pop("operation_initializer", None)
+        if kwargs.get("max_controller_forks") is None:
+            kwargs.pop("max_controller_forks", None)
 
         def decode_profile_authority(
             checkpoint: dict[str, Any] | None,

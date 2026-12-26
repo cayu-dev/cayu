@@ -810,6 +810,22 @@ def _fork_lineage_entries_name(dialect: SessionStoreSqlDialect, metadata: str) -
     )
 
 
+def controller_fork_count_sql(dialect: SessionStoreSqlDialect) -> str:
+    """Count the forks one controller created that still exist.
+
+    Each fork keeps the ``session.forked`` event it was created with, which names its
+    controller, until it is deleted. The event-type index finds those events, so the
+    count reads the store's forks and no other session.
+    """
+
+    payload = "payload_json" if dialect.contains_style == "sqlite_nocase_like" else "payload"
+    controller = _json_text(dialect, payload, "fork_overlay_controller")
+    return (
+        "SELECT COUNT(*) FROM cayu_events WHERE event_type = 'session.forked' "
+        f"AND {controller} = {dialect.placeholder}"
+    )
+
+
 def fork_lineage_owner_clause(controller: str, *, dialect: SessionStoreSqlDialect) -> SqlClause:
     """True for a ``cayu_sessions`` row whose fork lineage ``controller`` owns.
 

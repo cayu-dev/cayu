@@ -569,6 +569,7 @@ from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.cleanup import RecoveryCleanupSupervisor
 from cayu.sessions.creation_claims import bind_runtime_session_create_claim
 from cayu.sessions.event_queries import EventOrder, EventQuery
+from cayu.sessions.forks import ForkRefusalReason, _fork_refused
 from cayu.sessions.messaging import (
     EnqueueSessionMessageRequest,
     EnqueueSessionMessageResult,
@@ -4486,6 +4487,13 @@ class SessionEngine(BeforeStopPolicies):
             or pending_model_completion
             or required_foreground_continuation is not None
         )
+        if continuing_recovery_boundary and request._start_event_id is not None:
+            # A continued interaction writes no start event, so nothing could show later
+            # that this resume was the one admitted.
+            raise _fork_refused(
+                ForkRefusalReason.RESUME_CONTINUES_PENDING_WORK,
+                "A resume with an idempotency key cannot continue pending model or tool work.",
+            )
         if continuing_recovery_boundary and tool_capability_ceiling_narrowed:
             raise RuntimeError(
                 "A tool capability ceiling cannot be narrowed while model or tool recovery "
@@ -5004,7 +5012,7 @@ class SessionEngine(BeforeStopPolicies):
                 interaction_id=interaction_id,
                 targeted_tool_grants=prepared_targeted_tool_grants,
                 event_id=(
-                    None
+                    request._start_event_id
                     if continuation_handoff is None
                     else continuation_handoff.interaction_started_event_id
                 ),

@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 
@@ -47,6 +47,7 @@ from cayu.fork_controllers import (
     gateway_fork_cap_pricing,
 )
 from cayu.providers.gateway import GatewayPrices, GatewayProvider
+from cayu.runtime.application_lifecycle import ApplicationAdmissionsSealed
 from cayu.runtime.execution_profiles import (
     ExecutionProfileAdoptionRejected,
     ExecutionProfileMigrationRequired,
@@ -81,9 +82,22 @@ from cayu.server.routes import (
 from cayu.sessions._correlation import CORRELATION_FIELDS
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.event_queries import EventOrder, EventQuery, EventQueryResultTooLarge
-from cayu.sessions.forks import ForkRefusalReason, ForkRefused, ForkRequestConflict
+from cayu.sessions.forks import (
+    ForkRefusalReason,
+    ForkRefused,
+    ForkRequestConflict,
+    ForkWorkspaceUnavailable,
+)
 from cayu.sessions.queries import SessionOrder, SessionQuery
-from cayu.sessions.records import EventRecord, SessionStatus
+from cayu.sessions.records import (
+    EventRecord,
+    SessionApprovalCheckpointPending,
+    SessionInputCheckpointPending,
+    SessionStatus,
+    SessionStatusConflict,
+    SessionToolEffectPending,
+    SessionWakeCheckpointPending,
+)
 from cayu.sessions.requests import ForkSessionRequest, ResumeRequest
 from cayu.sessions.supervision_events import (
     SupervisionEventCursorInvalid,
@@ -279,15 +293,37 @@ _FORK_REFUSALS: dict[ForkRefusalReason, tuple[int, str]] = {
         422,
         "transcript_cursor is past the end of the source transcript.",
     ),
+    ForkRefusalReason.MAX_FORKS_REACHED: (
+        409,
+        "The controller has as many forks as its host allows; no fork was created.",
+    ),
+    ForkRefusalReason.RESUME_ALREADY_ADMITTED: (
+        409,
+        "A resume with this Idempotency-Key was already admitted; read the fork for its outcome.",
+    ),
+    ForkRefusalReason.RESUME_CONTINUES_PENDING_WORK: (
+        409,
+        "The fork has an unfinished model or tool step, which a resume with an Idempotency-Key "
+        "cannot continue. No work was admitted.",
+    ),
 }
+
+
+_WAITING_ERRORS = (
+    SessionApprovalCheckpointPending,
+    SessionInputCheckpointPending,
+    SessionToolEffectPending,
+    SessionWakeCheckpointPending,
+)
+
+
+def _conflict(code: str, message: str, status_code: int = 409) -> HTTPException:
+    return HTTPException(status_code=status_code, detail={"code": code, "message": message})
 
 
 def _refused(error: ForkRefused) -> HTTPException:
     status_code, message = _FORK_REFUSALS[error.reason]
-    return HTTPException(
-        status_code=status_code,
-        detail={"code": error.reason.value, "message": message},
-    )
+    return _conflict(error.reason.value, message, status_code)
 
 
 def _profile_mismatch(error: ExecutionProfileMismatchError) -> HTTPException:
@@ -324,50 +360,71 @@ def _profile_mismatch(error: ExecutionProfileMismatchError) -> HTTPException:
     )
 
 
+def _answer(error: Exception) -> HTTPException | None:
+    """The answer for an error a controller can act on, the same on every route.
+
+    Details are fixed: an absent session and a foreign one look the same. ``None`` is
+    for an error the route reads its own way, or that is unexpected and stays a 500.
+    """
+
+    if isinstance(error, ForkControllerDenied | KeyError):
+        return HTTPException(status_code=403, detail=_DENIED)
+    if isinstance(error, ForkRefused):
+        return _refused(error)
+    if isinstance(error, ExecutionDeadlineExceeded):
+        return _conflict(
+            "execution_deadline_expired",
+            "The execution deadline for this operation has expired.",
+            422,
+        )
+    if isinstance(error, ExecutionProfileAdoptionRejected):
+        return _conflict(
+            "execution_profile_adoption_rejected", "The fork's execution profile was not adopted."
+        )
+    if isinstance(error, ExecutionProfileMismatchError):
+        return _profile_mismatch(error)
+    if isinstance(error, ForkRequestConflict):
+        return _conflict(
+            "fork_request_conflict", "The fork destination exists with a different request."
+        )
+    if isinstance(error, SessionRunFenced):
+        # For example, the source moved after the controller's exact snapshot.
+        return _conflict(
+            "session_run_fenced", "The session changed during the request; read it again."
+        )
+    if isinstance(error, SessionStatusConflict):
+        # For example, a resume of a fork that is still running.
+        return _conflict("session_status_conflict", "Invalid fork-controller request.", 422)
+    if isinstance(error, _WAITING_ERRORS):
+        return _conflict(
+            "session_awaiting_settlement",
+            "The fork waits on an approval, an answer, a wake or a tool call of unknown "
+            "outcome; it can be resumed once that is settled. No work was admitted.",
+        )
+    if isinstance(error, ForkWorkspaceUnavailable):
+        return _conflict(
+            "fork_workspace_unavailable",
+            "The fork's isolated workspace is gone, so it can't run again; make a new fork.",
+        )
+    if isinstance(error, ApplicationAdmissionsSealed):
+        return _conflict("shutting_down", "The host is shutting down; send it again later.", 503)
+    return None
+
+
 async def _stream(events):
     # Admission failures surface before any successful HTTP headers are sent.
-    # Details are fixed: an absent session and a foreign one look the same.
     try:
         first = await anext(events)
     except StopAsyncIteration:
         return StreamingResponse(iter(()), media_type="text/event-stream")
-    except (ForkControllerDenied, KeyError):
+    except Exception as error:
         await events.aclose()
-        raise HTTPException(status_code=403, detail=_DENIED) from None
-    except ExecutionDeadlineExceeded:
-        await events.aclose()
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "code": "execution_deadline_expired",
-                "message": "The execution deadline for this operation has expired.",
-            },
-        ) from None
-    except ExecutionProfileAdoptionRejected:
-        await events.aclose()
-        raise HTTPException(
-            status_code=409, detail="The fork's execution profile was not adopted."
-        ) from None
-    except ExecutionProfileMismatchError as exc:
-        await events.aclose()
-        raise _profile_mismatch(exc) from None
-    except ForkRefused as exc:
-        await events.aclose()
-        raise _refused(exc) from None
-    except ForkRequestConflict:
-        await events.aclose()
-        raise HTTPException(
-            status_code=409, detail="The fork destination exists with a different request."
-        ) from None
-    except SessionRunFenced:
-        # For example, the source moved after the controller's exact snapshot.
-        await events.aclose()
-        raise HTTPException(
-            status_code=409, detail="The session changed during the request; read it again."
-        ) from None
-    except ValueError:
-        await events.aclose()
-        raise HTTPException(status_code=422, detail="Invalid fork-controller request.") from None
+        answer = _answer(error)
+        if answer is None and isinstance(error, ValueError):
+            answer = HTTPException(status_code=422, detail="Invalid fork-controller request.")
+        if answer is None:
+            raise
+        raise answer from None
 
     async def body():
         async with aclosing(events):
@@ -469,8 +526,6 @@ async def _read(operation: Awaitable[Any]) -> Any:
 
     try:
         return await operation
-    except ForkControllerDenied:
-        raise HTTPException(status_code=403, detail=_DENIED, headers=_NO_STORE) from None
     except NotImplementedError:
         raise HTTPException(
             status_code=501,
@@ -483,10 +538,14 @@ async def _read(operation: Awaitable[Any]) -> Any:
         raise HTTPException(
             status_code=422, detail="Invalid supervision event cursor.", headers=_NO_STORE
         ) from None
-    except (ValueError, ValidationError):
-        raise HTTPException(
-            status_code=422, detail="Invalid fork-controller read.", headers=_NO_STORE
-        ) from None
+    except Exception as error:
+        answer = _answer(error)
+        if answer is None and isinstance(error, ValueError):
+            answer = HTTPException(status_code=422, detail="Invalid fork-controller read.")
+        if answer is None:
+            raise
+        answer.headers = _NO_STORE
+        raise answer from None
 
 
 def _controller_event(
@@ -587,20 +646,27 @@ def create_fork_controller_router(
     async def snapshot(session_id: str, handle: ForkControllerAccess = access_dependency):
         try:
             return await handle.snapshot_source(session_id)
-        except ForkRefused as exc:
-            # Raised only after the source was found in this controller's scope.
-            raise _refused(exc) from None
-        except (ForkControllerDenied, KeyError, ValueError):
-            # A malformed id is refused exactly like an absent or foreign one.
-            raise HTTPException(status_code=403, detail=_DENIED) from None
+        except Exception as error:
+            answer = _answer(error)
+            if answer is None and isinstance(error, ValueError):
+                # A malformed id is refused exactly like an absent or foreign one.
+                answer = HTTPException(status_code=403, detail=_DENIED)
+            if answer is None:
+                raise
+            raise answer from None
 
     @router.post("/fork")
     async def fork(body: ForkSessionRequest, handle: ForkControllerAccess = access_dependency):
         return await _stream(handle.fork(_with_authenticated_actor(body, handle.subject)))
 
     @router.post("/resume")
-    async def resume(body: ResumeRequest, handle: ForkControllerAccess = access_dependency):
-        return await _stream(handle.resume(_with_authenticated_actor(body, handle.subject)))
+    async def resume(
+        body: ResumeRequest,
+        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+        handle: ForkControllerAccess = access_dependency,
+    ):
+        request = _with_authenticated_actor(body, handle.subject)
+        return await _stream(handle.resume(request, idempotency_key=idempotency_key))
 
     @router.get("/sessions", response_model=ListSessionsResponse)
     async def sessions(
@@ -764,6 +830,7 @@ FORK_CONTROLLER_ALLOW_MODEL_RUNS_VARIABLE = "CAYU_FORK_CONTROLLER_ALLOW_MODEL_RU
 FORK_CONTROLLER_SIMULATE_HOST_TOOLS_VARIABLE = "CAYU_FORK_CONTROLLER_SIMULATE_HOST_TOOLS"
 FORK_CONTROLLER_STAND_IN_TOOLS_VARIABLE = "CAYU_FORK_CONTROLLER_STAND_IN_TOOLS"
 FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK_VARIABLE = "CAYU_FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK"
+FORK_CONTROLLER_MAX_FORKS_VARIABLE = "CAYU_FORK_CONTROLLER_MAX_FORKS"
 FORK_CONTROLLER_FORK_BUDGET_USD_VARIABLE = "CAYU_FORK_CONTROLLER_FORK_BUDGET_USD"
 FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS_VARIABLE = (
     "CAYU_FORK_CONTROLLER_FORK_RESERVATION_INPUT_TOKENS"
@@ -793,6 +860,7 @@ FORK_CONTROLLER_ENVIRONMENT_VARIABLES = (
     FORK_CONTROLLER_SIMULATE_HOST_TOOLS_VARIABLE,
     FORK_CONTROLLER_STAND_IN_TOOLS_VARIABLE,
     FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK_VARIABLE,
+    FORK_CONTROLLER_MAX_FORKS_VARIABLE,
     *_FORK_BUDGET_VARIABLES,
     FORK_CONTROLLER_TOTAL_BUDGET_USD_VARIABLE,
     FORK_CONTROLLER_TOTAL_BUDGET_EPOCH_VARIABLE,
@@ -965,17 +1033,14 @@ def _environment_total_budget_epoch(configured: Mapping[str, str]) -> str | None
     return configured[FORK_CONTROLLER_TOTAL_BUDGET_EPOCH_VARIABLE].strip()
 
 
-def _environment_max_tool_calls_per_fork(configured: Mapping[str, str]) -> int | None:
-    """Read the limit on each fork's real tool calls; unset or empty is no limit."""
+def _environment_limit(configured: Mapping[str, str], variable: str) -> int | None:
+    """Read one optional whole-number limit; unset or empty is no limit."""
 
-    raw = configured.get(FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK_VARIABLE, "").strip()
+    raw = configured.get(variable, "").strip()
     if not raw:
         return None
     if not raw.isascii() or not raw.isdigit() or int(raw) < 1:
-        raise ValueError(
-            f"{FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK_VARIABLE} must be a whole number of at "
-            "least 1, or unset for no limit."
-        )
+        raise ValueError(f"{variable} must be a whole number of at least 1, or unset for no limit.")
     return int(raw)
 
 
@@ -996,7 +1061,7 @@ def fork_controller_from_environment(
     ``_STAND_IN_TOOLS`` (comma-separated simulated tools whose stand-in the host
     trusts to answer; needs ``_SIMULATE_HOST_TOOLS=true``),
     ``_MAX_TOOL_CALLS_PER_FORK`` (a whole number of at least 1; unset or empty
-    is no limit) and
+    is no limit), ``_MAX_FORKS`` (the same, for how many forks may exist) and
     ``_ALLOW_MODEL_RUNS`` (``true`` or ``false``, default ``false``) are optional. ``_ALLOW_MODEL_RUNS=true``
     sets no cap of its own: without a cap the controller's forks run uncapped by it.
     The per-fork cap is ``_FORK_BUDGET_USD`` with the reservation's
@@ -1087,7 +1152,10 @@ def fork_controller_from_environment(
             allow_model_runs=allow_model_runs == "true",
             simulate_host_tools=simulate_host_tools == "true",
             stand_in_tools=stand_in_tools,
-            max_tool_calls_per_fork=_environment_max_tool_calls_per_fork(configured),
+            max_tool_calls_per_fork=_environment_limit(
+                configured, FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK_VARIABLE
+            ),
+            max_forks=_environment_limit(configured, FORK_CONTROLLER_MAX_FORKS_VARIABLE),
             fork_budget_limit=fork_budget_limit,
             total_budget_limit=_environment_total_budget_limit(
                 configured, fork_budget_limit, cap_pricing
@@ -1218,6 +1286,7 @@ __all__ = [
     "FORK_CONTROLLER_FORK_RESERVATION_OUTPUT_TOKENS_VARIABLE",
     "FORK_CONTROLLER_HOST_TOOLS_VARIABLE",
     "FORK_CONTROLLER_HOST_TOOL_RULE_VARIABLE",
+    "FORK_CONTROLLER_MAX_FORKS_VARIABLE",
     "FORK_CONTROLLER_MAX_TOOL_CALLS_PER_FORK_VARIABLE",
     "FORK_CONTROLLER_MODE_VARIABLE",
     "FORK_CONTROLLER_NAME_VARIABLE",

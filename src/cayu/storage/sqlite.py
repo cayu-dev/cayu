@@ -405,6 +405,7 @@ from cayu.sessions.recovery import (
     _require_live_incomplete_recovery_claim_for_run_epoch_transfer,
 )
 from cayu.sessions.requests import (
+    KEYED_RESUME_EVENT_ID_PREFIX,
     RunRequest,
     _copy_optional_tool_capability_ceiling,
 )
@@ -1109,6 +1110,43 @@ _SESSION_MESSAGE_EVENT_RETENTION_SQL = """
 """
 
 
+def _keep_pruned_resume_keys(connection: sqlite3.Connection, pruned: Sequence[sqlite3.Row]) -> None:
+    """Record the idempotency keys whose start events were pruned, in the same transaction.
+
+    The start event is what refuses a used key a second run. It goes with the rest of its
+    interaction, so no reader sees a turn that started and never ended.
+    """
+
+    connection.executemany(
+        "INSERT OR IGNORE INTO cayu_session_operations "
+        "(session_id, idempotency_key, record_json, updated_at) VALUES (?, ?, ?, ?)",
+        [
+            (
+                row["session_id"],
+                row["event_id"],
+                sqlite_records.json_dumps({"status": "admitted", "admitted_at": row["timestamp"]}),
+                row["timestamp"],
+            )
+            for row in pruned
+            if row["event_type"] == EventType.INTERACTION_STARTED
+            and row["event_id"].startswith(KEYED_RESUME_EVENT_ID_PREFIX)
+        ],
+    )
+
+
+def _refuse_pruned_resume_key(connection: sqlite3.Connection, event: Event) -> None:
+    """Refuse a start event whose id was used and pruned, as its own row would have."""
+
+    if (
+        event.id.startswith(KEYED_RESUME_EVENT_ID_PREFIX)
+        and connection.execute(
+            "SELECT 1 FROM cayu_session_operations WHERE session_id = ? AND idempotency_key = ?",
+            (event.session_id, event.id),
+        ).fetchone()
+    ):
+        raise ValueError(f"Event already exists for session {event.session_id}: {event.id}")
+
+
 @model_store_surface("sessions")
 class SQLiteSessionStore(
     SQLiteExternalWaitMixin,
@@ -1202,6 +1240,7 @@ class SQLiteSessionStore(
     supports_session_lineage: ClassVar[bool] = True
     supports_supervision_events: ClassVar[bool] = True
     supports_fork_controller_reads: ClassVar[bool] = True
+    supports_controller_fork_limit: ClassVar[bool] = True
     child_session_notification_version: ClassVar[int | None] = 1
     supports_incremental_terminal_evidence: ClassVar[bool] = True
     supports_terminal_session_evidence: ClassVar[bool] = True
@@ -2184,6 +2223,7 @@ class SQLiteSessionStore(
         transcript_validator: ForkTranscriptValidator | None = None,
         checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
+        max_controller_forks: int | None = None,
     ) -> ProfiledSessionForkResult:
         relationship, copied_events = _copy_profiled_fork_authority(
             fork=fork,
@@ -2203,6 +2243,7 @@ class SQLiteSessionStore(
             events=copied_events,
             checkpoint_authority_decoder=checkpoint_authority_decoder,
             operation_initializer=operation_initializer,
+            max_controller_forks=max_controller_forks,
         )
         return ProfiledSessionForkResult(session=created, events=tuple(copied_events))
 
@@ -2221,6 +2262,7 @@ class SQLiteSessionStore(
         events: list[Event] | None = None,
         checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
+        max_controller_forks: int | None = None,
     ) -> Session:
         return await creation_ops.create_fork(
             self._connection,
@@ -2236,6 +2278,7 @@ class SQLiteSessionStore(
             events=events,
             checkpoint_authority_decoder=checkpoint_authority_decoder,
             operation_initializer=operation_initializer,
+            max_controller_forks=max_controller_forks,
             lock=self._lock,
             store_now=self._ownership_clock,
             require_authority_configuration=partial(
@@ -4291,6 +4334,7 @@ class SQLiteSessionStore(
                     if prepared_model_transition is not None:
                         admission_events.append(prepared_model_transition.event)
                     if started_event is not None:
+                        _refuse_pruned_resume_key(self._connection, started_event)
                         admission_events.append(started_event)
                     admission_hashes = event_chain.sqlite_chain_hashes(
                         self._connection, session_id, admission_events
@@ -7394,6 +7438,8 @@ class SQLiteSessionStore(
         exists. Targeted-grant issuance, accepted-consumption, revocation, and
         fork-reset evidence is retained because the durable grant state uses it
         to validate exact retry and negative inheritance authority.
+        A resume's idempotency key outlives its pruned start event as a session
+        operation, which goes on refusing that key a second run.
         Queue lifecycle events and their sequence/side-effect records are retained
         while the event-owned session and queue identity still name a queue row,
         including terminal rows. Queue JSON is not parsed to establish this pin.
@@ -7507,7 +7553,8 @@ class SQLiteSessionStore(
                                     'interaction.interrupted'
                                 )
                           )
-                        RETURNING session_id, sequence, chain_hash
+                        RETURNING
+                            session_id, sequence, chain_hash, event_id, event_type, timestamp
                         """,
                         (
                             cutoff,
@@ -7618,7 +7665,8 @@ class SQLiteSessionStore(
                                     'interaction.interrupted'
                                 )
                           )
-                        RETURNING session_id, sequence, chain_hash
+                        RETURNING
+                            session_id, sequence, chain_hash, event_id, event_type, timestamp
                         """,
                         (
                             session_id,
@@ -7635,7 +7683,11 @@ class SQLiteSessionStore(
                     )
                 # A pruned event's chain hash becomes the start of what is kept.
                 pruned = cursor.fetchall()
-                event_chain.sqlite_restart_pruned_chains(connection, pruned)
+                event_chain.sqlite_restart_pruned_chains(
+                    connection,
+                    ((row["session_id"], row["sequence"], row["chain_hash"]) for row in pruned),
+                )
+                _keep_pruned_resume_keys(connection, pruned)
             return len(pruned)
 
         return await self._run_write(statement)

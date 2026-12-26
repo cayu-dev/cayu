@@ -520,6 +520,7 @@ class SessionStore(ABC):
     # Fork-controller reads evaluate _ForkControllerReadBounds on every read path.
     # Declared on the class itself: a subclass that overrides a read must redeclare it.
     supports_fork_controller_reads: ClassVar[bool] = False
+    supports_controller_fork_limit: ClassVar[bool] = False
     child_session_notification_version: ClassVar[int | None] = None
     supports_public_authority_aliases: ClassVar[bool] = False
     supports_targeted_tool_grants: ClassVar[bool] = False
@@ -1091,8 +1092,15 @@ class SessionStore(ABC):
         transcript_validator: ForkTranscriptValidator | None = None,
         checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
+        max_controller_forks: int | None = None,
     ) -> ProfiledSessionForkResult:
-        """Atomically create a child and its immutable profile evidence."""
+        """Atomically create a child and its immutable profile evidence.
+
+        ``max_controller_forks`` refuses the child, in the same transaction, when
+        the controller its overlay names already has that many fork sessions
+        (``ForkRefusalReason.MAX_FORKS_REACHED``). It is passed only to a store
+        that declares ``supports_controller_fork_limit``.
+        """
 
         raise NotImplementedError(
             "This SessionStore does not support atomic profiled session forks."

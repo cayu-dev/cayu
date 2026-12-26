@@ -169,6 +169,9 @@ class _PromptTransitionIntentLedger(BaseModel):
             raise ValueError("Prompt-anatomy transition intent ledger is malformed.") from exc
 
     def store_in(self, checkpoint: dict[str, Any]) -> None:
+        if not self.records:
+            checkpoint.pop(_PROMPT_ANATOMY_TRANSITION_INTENTS_CHECKPOINT_KEY, None)
+            return
         checkpoint[_PROMPT_ANATOMY_TRANSITION_INTENTS_CHECKPOINT_KEY] = self.model_dump(mode="json")
 
     def require_exact(self, candidate: _PromptTransitionIntent) -> _PromptTransitionIntent:
@@ -205,6 +208,19 @@ class _PromptTransitionIntentLedger(BaseModel):
             raise RuntimeError("Prompt-transition intent ledger has no bounded capacity.")
         self.records[candidate.transition_id] = candidate
 
+    def withdraw(self, candidate: _PromptTransitionIntent) -> bool:
+        """Drop the exact prepared intent of a request that created no descendant."""
+
+        existing = self.records.get(candidate.transition_id)
+        if (
+            existing is None
+            or existing.status is not _PromptTransitionIntentStatus.PREPARED
+            or not existing.same_identity(candidate)
+        ):
+            return False
+        del self.records[candidate.transition_id]
+        return True
+
     def complete(
         self,
         candidate: _PromptTransitionIntent,
@@ -212,6 +228,9 @@ class _PromptTransitionIntentLedger(BaseModel):
         descendant_created_at: datetime,
         completed_at: datetime,
     ) -> None:
+        # An identical request that was refused may have withdrawn the shared intent after
+        # this one's descendant was created; the descendant is the proof either way.
+        self.prepare(candidate)
         existing = self.require_exact(candidate)
         if (
             existing.status is _PromptTransitionIntentStatus.COMPLETED

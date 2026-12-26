@@ -1070,6 +1070,13 @@ class ApplicationAgentRegistry:
                 "for its caps: pass CayuApp(budget_ledger=SQLiteBudgetLedger(...)) "
                 "or PostgresBudgetLedger(...) alongside a durable session store."
             )
+        if (
+            controller.max_forks is not None
+            and not self._session_store.supports_controller_fork_limit
+        ):
+            raise ValueError(
+                "max_forks needs a session store that supports controller fork limits."
+            )
         if controller.name in self._fork_controllers:
             raise ValueError(f"Fork controller already enrolled: {controller.name}")
         enrolled_subjects = {

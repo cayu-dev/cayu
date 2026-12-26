@@ -707,6 +707,7 @@ class PostgresSessionStore(
     supports_session_lineage: ClassVar[bool] = True
     supports_supervision_events: ClassVar[bool] = True
     supports_fork_controller_reads: ClassVar[bool] = True
+    supports_controller_fork_limit: ClassVar[bool] = True
     child_session_notification_version: ClassVar[int | None] = 1
     supports_incremental_terminal_evidence: ClassVar[bool] = True
     supports_terminal_session_evidence: ClassVar[bool] = True
@@ -1649,6 +1650,7 @@ class PostgresSessionStore(
         transcript_validator: ForkTranscriptValidator | None = None,
         checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
+        max_controller_forks: int | None = None,
     ) -> ProfiledSessionForkResult:
         relationship, copied_events = _copy_profiled_fork_authority(
             fork=fork,
@@ -1668,6 +1670,7 @@ class PostgresSessionStore(
             events=copied_events,
             checkpoint_authority_decoder=checkpoint_authority_decoder,
             operation_initializer=operation_initializer,
+            max_controller_forks=max_controller_forks,
         )
         return ProfiledSessionForkResult(session=created, events=tuple(copied_events))
 
@@ -1686,6 +1689,7 @@ class PostgresSessionStore(
         events: list[Event] | None = None,
         checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
         operation_initializer: SessionOperationInitializer | None = None,
+        max_controller_forks: int | None = None,
     ) -> Session:
         return await creation_ops.create_fork(
             self._connection,
@@ -1701,6 +1705,7 @@ class PostgresSessionStore(
             events=events,
             checkpoint_authority_decoder=checkpoint_authority_decoder,
             operation_initializer=operation_initializer,
+            max_controller_forks=max_controller_forks,
             ensure_ready=self._ensure_ready,
             store_now=self._session_store_now,
             lock_closure_lineage=self._lock_closure_lineage,

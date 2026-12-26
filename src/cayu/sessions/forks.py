@@ -918,6 +918,12 @@ class ForkRefusalReason(StrEnum):
     CURSOR_REQUIRES_NO_CHECKPOINT = "cursor_requires_no_checkpoint"
     #: ``transcript_cursor`` is past the end of the source transcript.
     CURSOR_OUT_OF_RANGE = "cursor_out_of_range"
+    #: The controller already has as many forks as its host's ``max_forks`` allows.
+    MAX_FORKS_REACHED = "max_forks_reached"
+    #: A resume with this idempotency key was admitted before; it is not run again.
+    RESUME_ALREADY_ADMITTED = "resume_already_admitted"
+    #: The resume would continue an unfinished model or tool step, which no key can mark.
+    RESUME_CONTINUES_PENDING_WORK = "resume_continues_pending_work"
 
 
 class ForkRefused(Exception):
@@ -953,6 +959,13 @@ def _fork_refused(
     if base is RuntimeError:
         return _ForkRefusedRuntimeError(reason, message)
     raise TypeError("A fork refusal is a RuntimeError or a ValueError.")
+
+
+def _max_forks_reached(controller: str, max_forks: int) -> ForkRefused:
+    return _fork_refused(
+        ForkRefusalReason.MAX_FORKS_REACHED,
+        f"Fork controller {controller} already has {max_forks} or more forks.",
+    )
 
 
 def _fork_active_model_stage() -> ForkRefused:

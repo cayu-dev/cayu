@@ -38,6 +38,7 @@ from cayu.sessions._runtime_publication import (
     SessionOperationInitializer,
     _prepare_initial_session_operation_records,
 )
+from cayu.sessions.fork_overlays import fork_lineage_owner
 from cayu.sessions.forks import (
     FORK_TRANSCRIPT_VALIDATION_ERROR,
     ForkCheckpointAuthorityDecoder,
@@ -45,6 +46,7 @@ from cayu.sessions.forks import (
     SessionForkActiveModelStageConflict,
     SessionForkProfileRelationship,
     _fork_cursor_out_of_range,
+    _max_forks_reached,
     _prepare_profiled_fork_checkpoint_result,
     _prepare_session_fork_request,
     _profiled_fork_authority_validation_error,
@@ -78,6 +80,8 @@ from cayu.storage import _sqlite_event_delivery as event_delivery_ops
 from cayu.storage import _sqlite_records as sqlite_records
 from cayu.storage import _sqlite_transcript as transcript_ops
 from cayu.storage import _sqlite_transcript_content as transcript_content
+from cayu.storage._session_store_sql import controller_fork_count_sql
+from cayu.storage._sqlite_session_queries import SQL_DIALECT
 
 if TYPE_CHECKING:
     from cayu.sessions._invocation_configuration import InvocationConfiguration
@@ -517,6 +521,7 @@ async def create_fork(
     events: list[Event] | None = None,
     checkpoint_authority_decoder: ForkCheckpointAuthorityDecoder | None = None,
     operation_initializer: SessionOperationInitializer | None = None,
+    max_controller_forks: int | None = None,
     lock: Lock,
     store_now: Callable[[], datetime],
     require_authority_configuration: Callable[[sqlite3.Connection], None],
@@ -555,6 +560,14 @@ async def create_fork(
             fork.metadata[RUN_LINEAGE_METADATA_KEY] = run_lineage_for_creation(source_session)
             fork.metadata.update(run_marks_for_fork(source_session, fork.metadata))
             fork.metadata.update(run_task_for_creation(source_session, None))
+            if max_controller_forks is not None and (
+                controller := fork_lineage_owner(fork.metadata)
+            ):
+                count = connection.execute(
+                    controller_fork_count_sql(SQL_DIALECT), (controller,)
+                ).fetchone()[0]
+                if count >= max_controller_forks:
+                    raise _max_forks_reached(controller, max_controller_forks)
             active_stage = connection.execute(
                 "SELECT 1 FROM cayu_session_operations "
                 "WHERE session_id = ? AND idempotency_key = ?",
