@@ -601,6 +601,13 @@ Codex starts.
 commands, so use it for a folder you trust or in a sandbox. Your `authorize` callback is
 still asked about each tool call.
 
+Both read the files in the folder, which the author of a change under review can edit. To
+give either agent the instructions of a commit you trust instead, leave these options off,
+read the text with `read_workspace_instructions(...)` from `cayu.environments`, and put its
+`content` in the prompt. "Instructions from a commit" in the
+[runtime contracts](../../../docs/runtime-contracts.md#instructions-from-a-commit) has an
+example.
+
 ## Record a CLI's own behaviour
 
 By default Cayu stores only what a session needs. To measure a CLI itself, for example

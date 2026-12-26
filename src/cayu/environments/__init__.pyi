@@ -62,6 +62,7 @@ from cayu.environments.base import ForkWorkspacePolicy as ForkWorkspacePolicy
 from cayu.environments.base import NoEnvironment as NoEnvironment
 from cayu.environments.base import WorkspaceInstructions as WorkspaceInstructions
 from cayu.environments.base import WorkspaceInstructionsConfig as WorkspaceInstructionsConfig
+from cayu.environments.base import WorkspaceInstructionsOmission as WorkspaceInstructionsOmission
 from cayu.environments.base import copy_environment as copy_environment
 from cayu.environments.base import load_workspace_instructions as load_workspace_instructions
 from cayu.environments.bindings import BoundWorkspace as BoundWorkspace
@@ -218,6 +219,15 @@ from cayu.environments.factory import (
 )
 from cayu.environments.factory import (
     copy_environment_factory_result as copy_environment_factory_result,
+)
+from cayu.environments.instructions import (
+    assemble_workspace_instructions as assemble_workspace_instructions,
+)
+from cayu.environments.instructions import (
+    read_workspace_instructions as read_workspace_instructions,
+)
+from cayu.environments.instructions import (
+    workspace_instruction_paths as workspace_instruction_paths,
 )
 from cayu.environments.lifecycle import (
     DEFAULT_ENVIRONMENT_LIFECYCLE_TIMEOUT_SECONDS as DEFAULT_ENVIRONMENT_LIFECYCLE_TIMEOUT_SECONDS,

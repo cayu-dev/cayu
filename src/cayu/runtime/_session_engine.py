@@ -2086,6 +2086,13 @@ class SessionEngine(BeforeStopPolicies):
                     workspace_instructions=workspace_instructions,
                 )
                 if resolved_system_prompt != rendered_system_prompt:
+                    if factory_started_event is not None and workspace_instructions is not None:
+                        raise RuntimeError(
+                            "An environment made by a factory can't add workspace instructions: "
+                            "the session's prompt is fixed before the environment exists. Read "
+                            "them with read_workspace_instructions and put the content in the "
+                            "agent's system_prompt or the run's messages."
+                        )
                     raise RuntimeError(
                         "The durable system projection changed after the invocation profile "
                         "was frozen; session setup fails closed."

@@ -32,6 +32,11 @@ from cayu.vaults import ResolvedSecret, SecretRef, Vault, VaultError
 from cayu.workspaces import Workspace
 from cayu.workspaces.branches import WorkspaceBranchLimits
 from cayu.workspaces.checkpoints import WorkspaceCheckpointPolicy
+from cayu.workspaces.git_revisions import (
+    GitRevision,
+    GitRevisionFileProblem,
+    repository_path,
+)
 
 if TYPE_CHECKING:
     from cayu.knowledge.base import KnowledgeStore
@@ -140,11 +145,27 @@ class EnvironmentSpec(BaseModel):
         return require_durable_clean_nonblank(value, info.field_name)
 
 
+class WorkspaceInstructionsOmission(BaseModel):
+    """What the assembled text leaves out: a file, or what follows its first ``shown_bytes``.
+
+    ``total_bytes`` is the file's size when it was read. The other reasons than the
+    application's own limit are a ``GitRevisionFile``'s problems.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    path: str
+    reason: Literal["over_total_limit"] | GitRevisionFileProblem
+    shown_bytes: int = 0
+    total_bytes: int | None = None
+
+
 class WorkspaceInstructions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     content: str
     sources: tuple[str, ...] = ("explicit",)
+    omitted: tuple[WorkspaceInstructionsOmission, ...] = ()
 
     @field_validator("content")
     @classmethod
@@ -170,11 +191,26 @@ class WorkspaceInstructions(BaseModel):
 
 
 class WorkspaceInstructionsConfig(BaseModel):
+    """Which files are the workspace's instructions, and where they are read.
+
+    ``revision`` reads them from one commit instead of the working files, which are then
+    never opened. ``along`` holds the paths of files, a change's for example: ``paths`` are
+    looked for in the root and in every directory on the way to each of them, the root first
+    and the nearest last, and ``first_found`` takes one file in each directory.
+    ``operator_text`` is the application's own and stands in front, marked as not from the
+    repository. A file over ``max_bytes`` is an error (``None``: no limit); past
+    ``max_total_bytes`` of files the text is cut, which the text and the result both say.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     paths: tuple[str, ...] = DEFAULT_WORKSPACE_INSTRUCTION_PATHS
     mode: Literal["first_found", "merge"] = "first_found"
-    max_bytes: int = DEFAULT_WORKSPACE_INSTRUCTIONS_MAX_BYTES
+    max_bytes: int | None = DEFAULT_WORKSPACE_INSTRUCTIONS_MAX_BYTES
+    revision: GitRevision | None = None
+    along: tuple[str, ...] = ()
+    operator_text: str | None = None
+    max_total_bytes: int | None = None
 
     @field_validator("paths", mode="before")
     @classmethod
@@ -193,13 +229,29 @@ class WorkspaceInstructionsConfig(BaseModel):
             for index, path in enumerate(paths)
         )
 
-    @field_validator("max_bytes")
+    @field_validator("along", mode="before")
     @classmethod
-    def validate_max_bytes(cls, value: int) -> int:
+    def validate_along(cls, value) -> tuple[str, ...]:
+        try:
+            paths = (value,) if isinstance(value, str) else tuple(value)
+        except TypeError as exc:
+            raise TypeError("along must be an iterable of strings.") from exc
+        return tuple(repository_path(path) for path in paths)
+
+    @field_validator("operator_text")
+    @classmethod
+    def validate_operator_text(cls, value: str | None) -> str | None:
+        return None if value is None else require_durable_nonblank(value, "operator_text")
+
+    @field_validator("max_bytes", "max_total_bytes")
+    @classmethod
+    def validate_max_bytes(cls, value: int | None, info) -> int | None:
+        if value is None:
+            return None
         if type(value) is not int:
-            raise TypeError("max_bytes must be an integer.")
+            raise TypeError(f"{info.field_name} must be an integer.")
         if value <= 0:
-            raise ValueError("max_bytes must be greater than zero.")
+            raise ValueError(f"{info.field_name} must be greater than zero.")
         return value
 
 
@@ -440,44 +492,10 @@ async def load_workspace_instructions(environment: Environment) -> WorkspaceInst
         return instructions
     if not isinstance(instructions, WorkspaceInstructionsConfig):
         raise TypeError("Invalid workspace_instructions configuration.")
-    if environment.workspace is None:
-        return None
+    # Local import: that module builds on the models above.
+    from cayu.environments.instructions import read_workspace_instructions
 
-    loaded: list[WorkspaceInstructions] = []
-    for path in instructions.paths:
-        try:
-            result = await environment.workspace.read_bytes(
-                path,
-                max_bytes=instructions.max_bytes,
-            )
-        except FileNotFoundError:
-            continue
-        if result.truncated:
-            raise ValueError(
-                f"Workspace instructions file exceeds {instructions.max_bytes} bytes: {path}"
-            )
-        try:
-            content = result.content.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError(f"Workspace instructions file is not valid UTF-8: {path}") from exc
-        if not content.strip():
-            continue
-        loaded.append(WorkspaceInstructions(content=content, sources=(path,)))
-        if instructions.mode == "first_found":
-            break
-
-    if not loaded:
-        return None
-    if instructions.mode == "first_found":
-        return loaded[0]
-
-    merged_sections = [
-        f"Source: {source.sources[0]}\n{source.content.strip()}" for source in loaded
-    ]
-    return WorkspaceInstructions(
-        content="\n\n---\n\n".join(merged_sections),
-        sources=tuple(source.sources[0] for source in loaded),
-    )
+    return await read_workspace_instructions(instructions, workspace=environment.workspace)
 
 
 def _validate_workspace_instruction_path(path: str, *, field_name: str) -> str:

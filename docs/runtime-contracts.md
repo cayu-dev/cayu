@@ -1650,6 +1650,10 @@ configuration.
 
 Environment-scoped `workspace_instructions` are optional operating guidance for the active workspace. They are rendered into the initial system/instruction message for a new session as a labeled workspace section, not as a user message. Apps can pass explicit instruction text or a `WorkspaceInstructionsConfig` that loads bounded UTF-8 files from the workspace root, such as `AGENTS.md`, `.cayu/AGENTS.md`, or app-configured paths like `CLAUDE.md`. Missing files are ignored; absolute paths and parent-directory escapes are rejected. Workspace instructions are stored in the session's initial transcript system message for reproducible resume/fork behavior.
 
+Those files are the workspace's working files, which the author of a change under review
+can edit. `WorkspaceInstructionsConfig` can read them from a commit instead; see
+[Instructions from a commit](#instructions-from-a-commit).
+
 Runner and workspace implementations should share the same execution boundary.
 For a sandbox-backed environment, `exec_command` and file tools must both talk to
 the sandbox, not split command execution into the sandbox and file access into
@@ -1734,6 +1738,80 @@ A link is followed inside the commit, and `resolved_path` names the file it led
 to. A `problem` replaces the content when a link leads out of the tree
 (`link_outside`) or to nothing (`link_broken`), or when the path is a directory
 or a submodule (`not_a_file`).
+
+### Instructions from a commit
+
+An agent that works on someone else's change should not take its instructions from that
+change. `WorkspaceInstructionsConfig` can read them from a commit, along the changed
+paths, with the application's own text in front:
+
+```python
+from cayu.environments import WorkspaceInstructionsConfig, read_workspace_instructions
+from cayu.workspaces import GitRevision
+
+config = WorkspaceInstructionsConfig(
+    paths=("AGENTS.md", "CLAUDE.md"),
+    mode="merge",
+    revision=GitRevision(repository="/srv/mirrors/app.git", commit=base_commit),
+    along=changed_paths,
+    operator_text="Never name an internal host in a comment.",
+    max_total_bytes=40_000,
+)
+instructions = await read_workspace_instructions(config)
+```
+
+Pass `config` as an `Environment`'s `workspace_instructions`, or use
+`instructions.content` in a prompt Cayu doesn't build, such as an external agent's.
+
+- `revision` is a [`GitRevision`](#files-at-one-commit). The working files are then never
+  opened, and no workspace is needed. A missing commit or a failed read raises, in both
+  modes; it never falls back to the working files. The text is only as trustworthy as the
+  commit you name.
+- `along` holds the paths of changed files. `paths` are looked for in the root and in every
+  directory on the way to each file, the root first and the nearest last. `merge` takes
+  every file and `first_found` one in each directory; a file two directories share, such as
+  `.cayu/AGENTS.md`, can count for both and is in the text once.
+  For a renamed file pass the old path
+  and the new one; for a deleted file, its path. `git diff --name-status -z` prints both,
+  unquoted. The list is read when the session starts and doesn't grow with it.
+- `operator_text` comes first and is marked as the operator's, not the repository's.
+- `max_bytes` is each file's limit, and a larger file is an error; `None` lifts it. A file
+  larger than the workspace returns at a time is read in parts, twice, and one that changes
+  meanwhile is an error.
+  So is one the workspace withholds text from, as a tool's `ctx.workspace` does for a
+  known secret: cut instructions never pass for whole ones.
+  `max_total_bytes`, which is unset by default, cuts the files' text in reading order. The
+  operator's text and the marker lines don't count toward it.
+
+With any of `revision`, `along`, `operator_text` or `max_total_bytes`, each section of the
+text starts with a line that carries a tag computed from the whole input. A file can't hold
+the tag of the text it becomes part of, so it can't imitate a section, and the same input
+gives the same text. The files are still text the model reads as guidance, not a boundary:
+tool, approval and sandbox policy are what limit an agent.
+
+What the text leaves out is said in it and in `instructions.omitted`: a file cut or dropped
+at the total limit and, with a `revision`, a link that leads out of the repository or to
+nothing, and a directory or submodule in a file's place. `first_found` goes on to the next
+name after one of the last three, as after a missing or blank file. If only such entries
+are found, the text lists them. A link to a file already taken is dropped. Without a
+`revision` the workspace decides what a link is: `LocalWorkspace` raises for one.
+
+The text is read when a session starts and stored in its first message. Resuming, forking
+and crash recovery use the stored text, so the commit need not stay in the repository. A
+fork with `ForkSystemPromptPolicy.CURRENT_AGENT` renders the prompt again and reads the
+commit again.
+
+An environment made by a factory fixes the session's prompt before the workspace exists,
+so instructions its environment would add fail the session with an error that says so.
+Read them in the application with `read_workspace_instructions`, on the host, and put
+`content` in the run's first message, or in the agent's `system_prompt` when it is the same
+for all of the agent's sessions.
+
+Each step also works by itself: `workspace_instruction_paths(names, along)` gives the paths
+to look for, one group for each directory (a path can be in two, so drop repeats after
+choosing from each group); `GitRevision.read_files` reads them as bytes,
+for example to replace bytes that aren't UTF-8, which are an error above; and
+`assemble_workspace_instructions(files, ...)` makes the text from paths and contents.
 
 ## Managed auxiliary inference inside tools
 

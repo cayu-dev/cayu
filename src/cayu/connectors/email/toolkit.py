@@ -31,6 +31,7 @@ from cayu.tools.base import (
     WorkspaceHandle,
 )
 from cayu.tools.policy import ToolPolicy
+from cayu.workspaces._whole_files import read_whole_file
 
 #: The Cayu Cloud connectors a slot of these tools may be bound to.
 CONNECTORS = ("agent-email",)
@@ -606,21 +607,8 @@ async def _file(workspace: WorkspaceHandle, path: str, most: int) -> bytes | Non
     read. A file that changes size meanwhile, or a page that can't be read whole, raises
     ``OSError``."""
 
-    content = bytearray()
-    page = await workspace.read_bytes(path, max_bytes=max(most, 1))
-    size = page.total_bytes
-    while size <= most:
-        if page.total_bytes != size or page.redaction_truncated:
-            raise OSError("The file can't be read whole.")
-        content += page.content
-        if not page.truncated:
-            return bytes(content) if len(content) <= most else None
-        if page.next_offset is None:
-            raise OSError("The file can't be read whole.")
-        page = await workspace.read_bytes(
-            path, offset=page.next_offset, max_bytes=size - page.next_offset
-        )
-    return None
+    read = await read_whole_file(workspace, path, max_bytes=max(most, 1))
+    return None if read is None or len(read[0]) > most else read[0]
 
 
 def _content_type(name: str) -> str:

@@ -1458,6 +1458,7 @@
           "NoEnvironment",
           "WorkspaceInstructions",
           "WorkspaceInstructionsConfig",
+          "WorkspaceInstructionsOmission",
           "copy_environment",
           "load_workspace_instructions"
         ],
@@ -1538,6 +1539,11 @@
           "EnvironmentFactoryResult",
           "copy_environment_factory_request",
           "copy_environment_factory_result"
+        ],
+        "cayu.environments.instructions": [
+          "assemble_workspace_instructions",
+          "read_workspace_instructions",
+          "workspace_instruction_paths"
         ],
         "cayu.environments.lifecycle": [
           "EnvironmentLifecycleDeadlineExceeded",
