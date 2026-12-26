@@ -17,8 +17,9 @@ from cayu.evals.testing import ScriptedModelProvider
 from cayu.providers import ModelStreamEvent
 from cayu.releases import ReleaseIdentity
 from cayu.sessions import InMemorySessionStore
-from cayu.sessions._rollup import SessionRollupQuery, merge_groups, rollup_page
+from cayu.sessions._rollup import RollupGroup, SessionRollupQuery, merge_groups, rollup_page
 from cayu.sessions.queries import SessionOrder, SessionQuery
+from cayu.sessions.records import SessionIdentity
 from cayu.storage import SQLiteSessionStore
 from cayu.storage import _sqlite_records as sqlite_records
 
@@ -122,7 +123,10 @@ def test_rollup_sums_usage_time_and_failures_by_agent(database: Path, capsys) ->
     )
     assert hunter["usage"]["input_tokens"] == "32" and hunter["usage"]["output_tokens"] == "8"
     assert hunter["tool_failures"] == 1
-    assert hunter["failure_kinds"] == [{"tool": "ask_customer", "kind": "tool_error", "count": 1}]
+    assert hunter["failure_kinds"] == [
+        {"tool": "ask_customer", "kind": "tool_error", "owner": "unknown", "count": 1}
+    ]
+    assert hunter["tool_failures_by_owner"] == {"unknown": 1}
     durations = hunter["durations"]
     assert durations["model_ms"] >= 0 and durations["tool_ms"] >= 0
     assert durations["active_ms"] >= durations["gap_ms"] >= 0
@@ -188,6 +192,8 @@ def test_rollup_table_shows_groups_and_failure_kinds(database: Path, capsys) -> 
         "tool_failures",
     ]
     assert "Tool failures by kind" in output and "tool_error" in output
+    owners = output.split("Tool failures by owner")[1].split("Tool failures by kind")[0]
+    assert ["r1", "unknown", "1"] in [line.split() for line in owners.splitlines()]
     assert output.rstrip().endswith("3 sessions (complete).")
 
 
@@ -319,7 +325,7 @@ def test_session_facts_pair_intervals_and_union_parallel_calls(tmp_path: Path) -
     assert (facts.model_calls, facts.model_calls_with_usage, facts.model_errors) == (1, 1, 1)
     assert (facts.model_ms, facts.tool_ms, facts.setup_ms) == (2000, 5000, 1500)
     assert facts.tool_calls == 2
-    assert dict(facts.tool_failures) == {("fetch", "TimeoutError"): 1}
+    assert dict(facts.tool_failures) == {("fetch", "TimeoutError", "unknown"): 1}
     assert facts.usage.input_tokens == 5
 
 
@@ -332,6 +338,48 @@ def test_rollup_jsonl_ends_with_the_pagination_summary(database: Path, capsys) -
 
     assert [record["record_type"] for record in records] == ["group", "summary"]
     assert records[-1]["complete"] is False and records[-1]["next_cursor"]
+
+
+def test_failures_of_one_kind_are_counted_by_owner() -> None:
+    from cayu.events import Event, EventType
+    from cayu.sessions._rollup import failures_by_owner, tool_failure_kind
+
+    # Three failures of one tool and one kind; only the code in the result tells them apart.
+    codes = ("invalid_arguments", "session_store_unavailable", "orders_api_down")
+
+    async def scenario() -> RollupGroup:
+        store = InMemorySessionStore()
+        await store.create(
+            RunRequest(agent_name="a", session_id="s", messages=[]),
+            identity=SessionIdentity(provider_name="fake", model="fake"),
+        )
+        for code in codes:
+            payload = {"result": {"structured": {"error": code}, "is_error": True}}
+            event = Event(
+                type=EventType.TOOL_CALL_FAILED, session_id="s", tool_name="t", payload=payload
+            )
+            assert tool_failure_kind(event) == "tool_error"
+            await store.append_event("s", event)
+        page = await rollup_page(store, SessionRollupQuery())
+        return page.groups[0]
+
+    group = asyncio.run(scenario())
+    assert {(k.kind, k.owner, k.count) for k in group.failure_kinds} == {
+        ("tool_error", owner, 1) for owner in ("agent", "platform", "unknown")
+    }
+    # A page of an Agent that reports no owner merges without gaining one.
+    older = RollupGroup.model_validate(
+        {
+            "key": "a",
+            "tool_failures": 2,
+            "failure_kinds": [{"tool": "t", "kind": "tool_error", "count": 2}],
+        }
+    )
+    merged = group.merge(older)
+    assert merged == older.merge(group)
+    counts = failures_by_owner(merged)
+    assert counts == {"agent": 1, "platform": 1, "unknown": 1, "not_reported": 2}
+    assert sum(counts.values()) == merged.tool_failures
 
 
 def test_failure_kind_overflow_survives_repeated_merges() -> None:

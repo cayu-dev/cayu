@@ -22081,6 +22081,10 @@ export type RollupFailureKind = {
      */
     kind: string;
     /**
+     * Owner
+     */
+    owner?: string | null;
+    /**
      * Tool
      */
     tool: string;

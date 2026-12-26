@@ -1021,7 +1021,8 @@ adds no active time. `release` groups a session by the Release it started
 on (`session.started`); sessions without one group as `(none)`, as do sessions without
 the label `--by label:KEY` names.
 
-`failure_kinds` counts failed and blocked tool calls by tool and error kind. The kind comes
+`failure_kinds` counts failed and blocked tool calls by tool, error kind and owner (who has to
+act, below), so failures of one kind with different owners are separate rows. The kind comes
 from structured evidence only: `blocked:<by>` for a blocked call, the first exception type
 the failure evidence names (such as `TimeoutError`), its classification (`timeout`,
 `deadline`, ...), an isolated tool's failure code, `tool_error` when the tool returned an
@@ -1051,8 +1052,12 @@ works on events recorded by an earlier Cayu; one that lacks the evidence is `unk
 earlier Cayu recorded a sandbox that couldn't be made as an unavailable runner, so there a
 full quota can read as `platform`.
 
-To count failures by owner, load a session's events of these two types and pass each to the
-function. An application's tool can return one of Cayu's own codes as `error` in its
+`cayu session rollup` counts failures by owner in `tool_failures_by_owner`, from all of a
+group's failures, and `owner` on each `failure_kinds` row says whose they are. An Agent whose
+Cayu predates owners sends none; its failures count as `not_reported`. For one session, load
+its events of these two types and pass each to the function.
+
+An application's tool can return one of Cayu's own codes as `error` in its
 structured result, such as `invalid_arguments`, to have its owner.
 
 The rollup reads one page of sessions at a time, oldest first, and each session's events in

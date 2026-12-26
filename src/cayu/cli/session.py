@@ -1789,7 +1789,7 @@ def _rollup_row(group: RollupGroup, *, priced: bool = True) -> dict[str, Any]:
     """One group's row; when the Agent priced nothing, every model call counts as unpriced."""
 
     from cayu.cli._session_reader import aggregate_usage_cli_payload
-    from cayu.sessions._rollup import top_failure_kinds
+    from cayu.sessions._rollup import failures_by_owner, top_failure_kinds
 
     return {
         "key": group.key,
@@ -1800,6 +1800,7 @@ def _rollup_row(group: RollupGroup, *, priced: bool = True) -> dict[str, Any]:
         "model_errors": group.model_errors,
         "tool_calls": group.tool_calls,
         "tool_failures": group.tool_failures,
+        "tool_failures_by_owner": failures_by_owner(group),
         "usage": aggregate_usage_cli_payload(group.usage),
         # Without pricing nothing says whether a group cost anything, so both are unknown.
         "estimated_cost": group.cost if priced else None,
@@ -1863,6 +1864,15 @@ def _render_rollup(
         ),
         cast("list[dict[str, Any]]", _redact_sensitive(table)),
     )
+    owners = [
+        {"group": row["key"], "owner": owner, "count": count}
+        for row in rows
+        for owner, count in row["tool_failures_by_owner"].items()
+    ]
+    if owners:
+        print()
+        print("Tool failures by owner")
+        _print_table(("group", "owner", "count"), _redact_sensitive(owners))
     kinds = [
         {"group": row["key"], **kind}
         for row in rows
@@ -1871,7 +1881,7 @@ def _render_rollup(
     if kinds:
         print()
         print("Tool failures by kind")
-        _print_table(("group", "tool", "kind", "count"), _redact_sensitive(kinds))
+        _print_table(("group", "tool", "kind", "owner", "count"), _redact_sensitive(kinds))
     print()
     state = (
         "complete"

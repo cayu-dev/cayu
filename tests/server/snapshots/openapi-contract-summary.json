@@ -29516,6 +29516,17 @@
           "title": "Kind",
           "type": "string"
         },
+        "owner": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Owner"
+        },
         "tool": {
           "title": "Tool",
           "type": "string"

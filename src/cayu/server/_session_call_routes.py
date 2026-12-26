@@ -313,8 +313,8 @@ def register_session_rollup_route(
         route_class_override=pricing_route,
         description=(
             "One page of `cayu session rollup`: usage, cost, time by phase and tool failures "
-            "by error kind for up to `max_sessions` sessions created in the window, grouped "
-            "by agent, UTC day, Release or `label:KEY`. `causal_budget_id` and "
+            "by error kind and owner for up to `max_sessions` sessions created in the window, "
+            "grouped by agent, UTC day, Release or `label:KEY`. `causal_budget_id` and "
             "`root_session_id` keep one run's sessions. Groups merge by adding; pass "
             "`next_cursor` back as `cursor` for the next page."
         ),

@@ -23856,7 +23856,8 @@ two fields and every built-in store applies them in its native query.
 
 `POST /api/sessions/rollup` returns one page of `cayu session rollup`: for up to
 `max_sessions` (at most 500) sessions created in the `since`/`until` window, oldest first,
-the per-group sums of sessions, statuses, model and tool calls, tool failures by error kind,
+the per-group sums of sessions, statuses, model and tool calls, tool failures by error kind
+and owner (`platform`, `agent` or `unknown`),
 aggregate usage and time by phase. `group_by` is `agent`, `day`, `release` or `label:KEY`;
 `agent_name`, `environment_name`, `status`, `labels`, `causal_budget_id`,
 `root_session_id` and `task_id` filter sessions (`causal_budget_id` and `root_session_id`

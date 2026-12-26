@@ -238,11 +238,18 @@ def rollup_grouping(value: str) -> tuple[RollupDimension, str | None]:
 _RESPONSE_CONFIG = ConfigDict(extra="ignore")
 
 
+# Tool, kind and owner of a failed or blocked call.
+_FailureKey = tuple[str, str, str | None]
+
+
 class RollupFailureKind(BaseModel):
     model_config = _RESPONSE_CONFIG
 
     tool: str
     kind: str
+    # What `tool_failure_owner` says of these failures: `platform`, `agent` or `unknown`.
+    # None in the row that counts the rest, and from an Agent whose Cayu predates owners.
+    owner: str | None = None
     count: StrictInt = Field(ge=0)
 
 
@@ -287,9 +294,9 @@ class RollupGroup(BaseModel):
             raise ValueError("Only groups with the same key merge.")
         statuses = Counter(self.statuses)
         statuses.update(other.statuses)
-        kinds: Counter[tuple[str, str]] = Counter()
+        kinds: Counter[_FailureKey] = Counter()
         for item in (*self.failure_kinds, *other.failure_kinds):
-            kinds[(item.tool, item.kind)] += item.count
+            kinds[(item.tool, item.kind, item.owner)] += item.count
         return RollupGroup(
             key=self.key,
             sessions=self.sessions + other.sessions,
@@ -341,7 +348,7 @@ class SessionFacts:
     model_calls_with_usage: int = 0
     model_errors: int = 0
     tool_calls: int = 0
-    tool_failures: Counter[tuple[str, str]] = field(default_factory=Counter)
+    tool_failures: Counter[_FailureKey] = field(default_factory=Counter)
     usage: AggregateUsageMetrics = field(default_factory=build_aggregate_usage_metrics)
     cost: dict[str, Decimal] = field(default_factory=dict)
     unpriced_model_calls: int = 0
@@ -550,7 +557,9 @@ async def _scan_session(
             if waited is not None:
                 wait_spans.append((waited, at))
             if event.type != EventType.TOOL_CALL_COMPLETED:
-                facts.tool_failures[(event.tool_name or _NO_VALUE, tool_failure_kind(event))] += 1
+                tool = event.tool_name or _NO_VALUE
+                failure = (tool, tool_failure_kind(event), tool_failure_owner(event))
+                facts.tool_failures[failure] += 1
         elif (
             start := _SETUP_STARTS.get(event.type) or _TEARDOWN_STARTS.get(event.type)
         ) is not None:
@@ -1149,11 +1158,21 @@ def _add_costs(left: dict[str, str], right: dict[str, str]) -> dict[str, str]:
     return currency_totals_text(totals)
 
 
-def _kind_rows(kinds: Counter[tuple[str, str]]) -> list[RollupFailureKind]:
-    return [
-        RollupFailureKind(tool=tool, kind=kind, count=count)
-        for (tool, kind), count in sorted(kinds.items(), key=lambda item: (-item[1], item[0]))
+def _kind_rows(kinds: Counter[_FailureKey]) -> list[RollupFailureKind]:
+    rows = [
+        RollupFailureKind(tool=tool, kind=kind, owner=owner, count=count)
+        for (tool, kind, owner), count in kinds.items()
     ]
+    return sorted(rows, key=lambda row: (-row.count, row.tool, row.kind, row.owner or ""))
+
+
+def failures_by_owner(group: RollupGroup) -> dict[str, int]:
+    """A group's tool failures per owner, ``not_reported`` for an Agent that sent none."""
+
+    owners: Counter[str] = Counter()
+    for item in group.failure_kinds:
+        owners[item.owner or "not_reported"] += item.count
+    return dict(sorted(owners.items()))
 
 
 def top_failure_kinds(
