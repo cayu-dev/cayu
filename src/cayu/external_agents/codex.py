@@ -400,10 +400,10 @@ class CodexAgentAdapter:
                     with futures_lock:
                         for future in tuple(futures):
                             future.cancel()
-                    tasks = tuple(approval_tasks)
-                    for task in tasks:
-                        task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    # Cancelling the SDK future also cancels its approval task,
+                    # even if the SDK thread registers it after closing starts.
+                    # A second cancellation can interrupt the callback's cleanup.
+                    await asyncio.gather(*approval_tasks, return_exceptions=True)
                     try:
                         # Removing the guest releases blocked stdin writers before
                         # the SDK closes that same buffered pipe and joins them.

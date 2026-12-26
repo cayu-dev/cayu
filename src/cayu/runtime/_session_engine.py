@@ -8106,6 +8106,7 @@ class SessionEngine(BeforeStopPolicies):
                 request_budget_limits=budget_limits,
                 limit_gate=limit_gate,
                 budget_policy=budget_policy,
+                publish_interruption=publish_limit_interruption,
                 run_started_at=run_started_at,
                 turn_usage_tracker=turn_usage_tracker,
                 active_run=active_run,
@@ -8296,6 +8297,7 @@ class SessionEngine(BeforeStopPolicies):
                         active_run=active_run,
                         execution_profile=execution_profile,
                         invocation_context=invocation_context,
+                        publish_interruption=publish_limit_interruption,
                     ):
                         yield event
                     if budget_evaluation.check is not None:
@@ -8577,7 +8579,7 @@ class SessionEngine(BeforeStopPolicies):
                         execution_profile=execution_profile,
                         invocation_context=invocation_context,
                         elapsed_stop=elapsed_stop,
-                        publish_elapsed_stop=publish_limit_interruption,
+                        publish_interruption=publish_limit_interruption,
                     ):
                         yield event
                     if budget_evaluation.check is not None or elapsed_stop is not None:

@@ -54,9 +54,12 @@ def _user_tool_call_count(tool_calls: list[runtime_records.ToolCallRequest]) -> 
 def _model_step_completion_published(
     item: tuple[Event | None, ModelStepFlowOutcome | None],
 ) -> bool:
-    # Automatic context compaction publishes its own model.completed earlier in
-    # the step; only the conversational completion ends the bounded model call.
     event, _ = item
+    # A limit can stop the step before dispatch. Don't let the elapsed timer
+    # replace that decision while its interruption is being published.
+    if event is not None and event.type is EventType.SESSION_LIMIT_REACHED:
+        return True
+    # Compaction's model.completed still leaves the conversational call ahead.
     return (
         event is not None
         and event.type is EventType.MODEL_COMPLETED

@@ -888,6 +888,8 @@ class ModelStepFlowOutcome:
 
 _CONTEXT_USAGE_AUXILIARY_PAGE_SIZE = 100
 
+LimitInterruptionPublisher = Callable[[Event, bool], AsyncGenerator[Event, None]]
+
 
 @dataclass(frozen=True)
 class ModelStepBudgetEvaluationRequest:
@@ -902,6 +904,7 @@ class ModelStepBudgetEvaluationRequest:
     active_run: ActiveSessionRun[SessionUsageTracker] | None
     execution_profile: ExecutionProfileIdentity | None
     invocation_context: InvocationContext | None = None
+    publish_interruption: LimitInterruptionPublisher | None = None
 
 
 @dataclass(frozen=True)
@@ -932,6 +935,7 @@ class ModelStepBudgetReservationFailureRequest:
     active_run: ActiveSessionRun[SessionUsageTracker] | None
     execution_profile: ExecutionProfileIdentity | None
     invocation_context: InvocationContext | None = None
+    publish_interruption: LimitInterruptionPublisher | None = None
 
 
 BudgetEvaluationEventStream = Callable[
@@ -1208,6 +1212,7 @@ class ModelStepExecutor:
         request_budget_limits: tuple[BudgetLimit, ...],
         limit_gate: RunLimitGate,
         budget_policy: BudgetPolicy | None,
+        publish_interruption: LimitInterruptionPublisher | None = None,
         run_started_at: float,
         turn_usage_tracker: SessionUsageTracker | None,
         active_run: ActiveSessionRun[SessionUsageTracker] | None,
@@ -1243,6 +1248,7 @@ class ModelStepExecutor:
             request_budget_limits=request_budget_limits,
             limit_gate=limit_gate,
             budget_policy=budget_policy,
+            publish_interruption=publish_interruption,
             run_started_at=run_started_at,
             turn_usage_tracker=turn_usage_tracker,
             active_run=active_run,
@@ -2668,6 +2674,7 @@ class ModelStepRun:
         request_budget_limits: tuple[BudgetLimit, ...],
         limit_gate: RunLimitGate,
         budget_policy: BudgetPolicy | None,
+        publish_interruption: LimitInterruptionPublisher | None,
         run_started_at: float,
         turn_usage_tracker: SessionUsageTracker | None,
         active_run: ActiveSessionRun[SessionUsageTracker] | None,
@@ -2700,6 +2707,7 @@ class ModelStepRun:
         self._request_budget_limits = copy_request_budget_limits(request_budget_limits)
         self._limit_gate = limit_gate
         self._budget_policy = budget_policy
+        self._publish_interruption = publish_interruption
         self._run_started_at = run_started_at
         self._turn_usage_tracker = turn_usage_tracker
         self._active_run = active_run
@@ -5236,6 +5244,7 @@ class ModelStepRun:
                     active_run=self._active_run,
                     execution_profile=self._execution_profile,
                     invocation_context=self._invocation_context,
+                    publish_interruption=self._publish_interruption,
                 )
             )
         if rejection.limit_evaluation is None:
@@ -5290,6 +5299,7 @@ class ModelStepRun:
             active_run=self._active_run,
             execution_profile=self._execution_profile,
             invocation_context=self._invocation_context,
+            publish_interruption=self._publish_interruption,
         )
         budget_events = self._executor._apply_budget_evaluation(request)
         try:
@@ -5360,6 +5370,7 @@ class ModelStepRun:
             active_run=self._active_run,
             execution_profile=self._execution_profile,
             invocation_context=self._invocation_context,
+            publish_interruption=self._publish_interruption,
         )
         budget_events = self._executor._apply_budget_evaluation(request)
         try:
@@ -5428,6 +5439,7 @@ class ModelStepRun:
             active_run=self._active_run,
             execution_profile=self._execution_profile,
             invocation_context=self._invocation_context,
+            publish_interruption=self._publish_interruption,
         )
         terminal_events = self._executor._stop_for_budget_reservation_failure(request)
         try:
