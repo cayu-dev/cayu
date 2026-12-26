@@ -24,9 +24,10 @@ from cayu.collaboration.recipient_preparation import (
     fork_blueprint_commitment,
     fork_retained_selection,
     preparation_budget_request,
-    preparation_run_request,
     require_secret_free_preparation,
 )
+from cayu.collaboration.requests import RequestTooLarge
+from cayu.sessions._external_content import MAX_EXTERNAL_CONTENT_BYTES, ExternalContentRef
 from cayu.sessions._fork_history import stored_history
 from cayu.sessions._participant_creation_preflight import prepare_participant_creation_material
 from cayu.sessions._recipient_admission import _prepare_recipient_creation_target
@@ -135,6 +136,17 @@ async def prepare_fresh_recipient(app, creation, *, context):
     # The planner must resolve their resource recipes; ordinary native creation
     # still proves complete transfer coverage and physical-store metadata under
     # its resource-owner fence before committing a child.
+    request_json = canonical_bounded_durable_json_bytes(
+        creation.request.model_dump(mode="json", warnings=False),
+        "recipient preparation request",
+        max_bytes=MAX_EXTERNAL_CONTENT_BYTES,
+        max_nodes=8192,
+        max_nesting=64,
+    )
+    if len(request_json) > MAX_PREPARATION_REQUEST_BYTES:
+        raise RequestTooLarge(
+            "prompt_bytes", size=len(request_json), limit=MAX_PREPARATION_REQUEST_BYTES
+        )
     receiver = app._request_coordinator.prepared_receiver_ref()
     participant = (
         await app._participant_coordinator.inspect(
@@ -167,13 +179,7 @@ async def prepare_fresh_recipient(app, creation, *, context):
     result = FreshRecipientPreparation(
         receiver=receiver,
         creation=target,
-        request_json=canonical_bounded_durable_json_bytes(
-            creation.request.model_dump(mode="json", warnings=False),
-            "recipient preparation request",
-            max_bytes=MAX_PREPARATION_REQUEST_BYTES,
-            max_nodes=8192,
-            max_nesting=64,
-        ).decode(),
+        request_json=request_json.decode(),
         execution_profile_json=material.profile_json,
         historical_definition_commitment=json_commitment(material.historical_definition_json),
         budget_binding_json=prepared_budget_snapshot(binding),
@@ -204,7 +210,7 @@ async def prepare_fork_recipient(
     )
 
 
-def fork_creation_request(blueprint, retained, selected):
+def fork_creation_request(blueprint, retained, selected, *, complete=None):
     """Rebuild expected input data; this helper never authenticates a receipt."""
     if (
         selected is None
@@ -219,9 +225,9 @@ def fork_creation_request(blueprint, retained, selected):
         or selected.expires_at_ms != retained.expires_at_ms
     ):
         raise CollaborationUnavailable("FORK material differs from its exact retained pin.")
-    base = blueprint.base
+    base = blueprint.base if complete is None else complete
     return RecipientSessionCreationRequest(
-        request=preparation_run_request(base.request_json),
+        request=base.creation_request.request,
         creation_key=base.creation.creation_key[len("recipient:") :],
         recipient=base.creation.permit.intent.request.participant,
         mode="fork",
@@ -248,7 +254,7 @@ def resolved_fork_creation_request(proposal, selected):
         raise CollaborationUnavailable("FORK selection differs from its resolved creation.")
     base = proposal.base
     return RecipientSessionCreationRequest(
-        request=preparation_run_request(base.request_json),
+        request=base.creation_request.request,
         creation_key=base.creation.creation_key[len("recipient:") :],
         recipient=base.creation.permit.intent.request.participant,
         mode="fork",
@@ -278,8 +284,29 @@ def resolved_material_creation_request(proposal, selected, transfers=(), prepara
     return replace(base, resource_transfers=transfers, preparation_receipts=preparations)
 
 
-async def resolve_fork_recipient(app, blueprint, retained, *, context):
-    """Resolve final material-bound identity without registering its permit."""
+async def complete_preparation(app, expected, base):
+    """Read back a first run request that its plan keeps beside ``expected``."""
+    if not isinstance(base.request_json, ExternalContentRef):
+        return base
+    body = await app._request_coordinator.planning_text(expected, base.request_json)
+    complete = base.with_request(body)
+    require_secret_free_preparation(complete, app._secret_redactor)
+    return complete
+
+
+async def complete_creation(app, expected, proposal):
+    if isinstance(proposal, MaterialRecipientCreationPreparation):
+        base = await complete_preparation(app, expected, proposal.base)
+        return proposal.model_copy(update={"base": base})
+    return await complete_preparation(app, expected, proposal)
+
+
+async def resolve_fork_recipient(app, blueprint, retained, *, context, complete=None):
+    """Resolve final material-bound identity without registering its permit.
+
+    ``complete`` is the blueprint's base with its first run request. The result keeps
+    the blueprint's own form, which is the one its plan and commitment use.
+    """
     from cayu.collaboration._contracts import ExactMatch
     from cayu.sessions._context_selection_fence import ContextViewRetentionEvidence
 
@@ -293,7 +320,7 @@ async def resolve_fork_recipient(app, blueprint, retained, *, context):
     selected = await app.session_store.lookup_context_view_selection(
         blueprint.view.request.selection_key
     )
-    creation = fork_creation_request(blueprint, retained, selected)
+    creation = fork_creation_request(blueprint, retained, selected, complete=complete)
     readback = await app.read_context_view(
         selected.view.view_id,
         source_session_id=selected.view.source_session_id,
@@ -333,7 +360,7 @@ async def resolve_fork_recipient(app, blueprint, retained, *, context):
     return resolved
 
 
-async def resolve_resource_recipient(app, proposal, resources, *, context):
+async def resolve_resource_recipient(app, proposal, resources, *, context, complete=None):
     """Resolve a material-bound target through registered native journal readback.
 
     Neither the base creation permit nor this helper registers an operation.
@@ -374,7 +401,10 @@ async def resolve_resource_recipient(app, proposal, resources, *, context):
         selected = await app.session_store.lookup_context_view_selection(
             proposal.selection.selection_key
         )
-        creation = resolved_fork_creation_request(proposal, selected)
+        creation = resolved_fork_creation_request(
+            proposal if complete is None else proposal.model_copy(update={"base": complete}),
+            selected,
+        )
         if selected.view.content is not None:
             history = stored_history(
                 await app.read_context_view(
@@ -385,7 +415,7 @@ async def resolve_resource_recipient(app, proposal, resources, *, context):
                 )
             )
     else:
-        creation = base.creation_request
+        creation = (base if complete is None else complete).creation_request
     creation = replace(
         creation,
         resource_transfers=tuple(item.transfer for item in materials),

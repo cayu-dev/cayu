@@ -16,6 +16,7 @@ from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.storage import _sqlite_connection as sqlite_connection
 from cayu.storage import _sqlite_support as sqlite
 from cayu.storage._collaboration_repository import _SQLRepository
+from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage._sqlite_connection import _run_off_thread_with_connection_ownership
 from cayu.storage.migrations import SchemaMode
@@ -52,7 +53,9 @@ class SQLiteCollaborationStore(CollaborationStore):
         self._close_task: asyncio.Task[None] | None = None
         self._connection = sqlite_connection.connect(Path(path))
         try:
-            sqlite.reconcile_schema(self._connection, schema_mode, app_min_supported=111)
+            sqlite.reconcile_schema(
+                self._connection, schema_mode, app_min_supported=EXTERNAL_CONTENT_REVISION
+            )
         except BaseException:
             self._connection.close()
             raise

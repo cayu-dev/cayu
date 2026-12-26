@@ -17,13 +17,18 @@ from tests.core._explicit_compaction_fixtures import RecordingCompactor
 from tests.core.test_budget_binding import _binding
 from tests.core.test_builtin_tools import TINY_PNG_BYTES
 from tests.core.test_collaboration_request_foundation import setup
+from tests.core.test_collaboration_request_text import with_earlier_commitment
 from tests.core.test_context_selection_exclusion import reopened_store
 from tests.core.test_participant_identity import CONTEXT, app, create, registration
 from tests.core.test_prepared_admission_public import PreparationResolver
 from tests.core.test_prepared_admission_public import native_stores as native_stores
 from tests.core.test_request_planning_contracts import _policy
 from tests.core.test_request_planning_fresh import declined_successor
-from tests.core.test_request_planning_public import complete_plan, lookup_plan
+from tests.core.test_request_planning_public import (
+    complete_plan,
+    complete_plan_by_transitions,
+    lookup_plan,
+)
 from tests.core.test_request_planning_resource_owner import assert_stage_envelope
 from tests.core.test_request_planning_view_owner import source_scenario
 
@@ -67,7 +72,7 @@ from cayu.collaboration.planning import (
 from cayu.collaboration.prepared_admission import created_admission_target
 from cayu.collaboration.recipient_preparation import ResourceRecipientCreationPreparation
 from cayu.collaboration.request_access import PreparedAdmissionRegistration, RequestRegistration
-from cayu.collaboration.requests import RequestAdmissionCommand
+from cayu.collaboration.requests import RequestAdmissionCommand, RequestTooLarge
 from cayu.collaboration.resource_preparation import RequestPlanningResource
 from cayu.context import CheckpointCompactionContextPolicy
 from cayu.environments import Environment, EnvironmentSpec
@@ -142,6 +147,10 @@ def artifact_store(tmp_path):
         "planner_ack_acquire",
         "planner_ack_transfer",
         "planner_expired",
+        "planner_earlier",
+        "planner_earlier_fork",
+        "planner_narrow",
+        "planner_narrow_fork",
     ],
 )
 async def test_exact_resource_preparation_creates_one_inert_child(
@@ -840,6 +849,38 @@ async def resource_creation_journey(
                         _, remaining = await asyncio.wait(pending, timeout=180)
                         assert not remaining
                 return
+            if interruption.startswith("planner_narrow"):
+                application._request_coordinator._owners.observation_timeout = 180
+                context = request_resolver.recipient.context
+
+                async def refused(limit):
+                    limits = planning.limits.model_copy(update={"max_record_bytes": limit})
+                    narrow = planning.model_copy(update={"limits": limits})
+                    with pytest.raises(RequestTooLarge) as error:
+                        await application.plan_collaboration_request(narrow, context=context)
+                    assert error.value.size > error.value.limit == limit
+                    return error.value.size, await lookup_plan(application, narrow, context)
+
+                size, found = await refused(10_000)
+                assert isinstance(found, ExactNotFound)
+                # The plan's own record fits now, and a stage does not.
+                _, found = await refused(size)
+                if fork:  # The view is known before the plan, so nothing is retained.
+                    assert isinstance(found, ExactNotFound)
+                    return
+                # The transfer names what the acquisition returned, so it is refused later.
+                assert isinstance(found, ExactMatch) and found.receipt.state == "preparing"
+                assert found.receipt.stage_count == found.receipt.pending_stages == 1
+                control = RequestPlanningControl(
+                    expected=found.receipt.receipt.command,
+                    expected_revision=found.receipt.revision,
+                    kind="cancelled",
+                    initiator=planning.initiator,
+                )
+                settled = await complete_plan(application, control, context, control=True)
+                assert settled.state == "cancelled"
+                assert settled.pending_stages == settled.reserved_bytes == 0
+                return
             if interruption.startswith("planner_ack_"):
                 boundary = interruption.removeprefix("planner_ack_")
                 method = getattr(NativePlanningResourceOwner, boundary)
@@ -868,13 +909,27 @@ async def resource_creation_journey(
                     == (1 if boundary == "acquire" else 2)
                 )
                 await reconstruct()
-            result = (
-                await resource_process_journey(
+            if interruption.startswith("planner_earlier"):
+                # Each stop leaves a plan that a caller with today's commitment resumes.
+                command, planning = await with_earlier_commitment(application, planning)
+                result, passed = await complete_plan_by_transitions(
+                    application,
+                    native_stores[0],
+                    planning,
+                    command,
+                    request_resolver.recipient.context,
+                    monkeypatch,
+                )
+                assert result.receipt.command == planning
+                assert {count for _, count, _ in passed} == set(range(stage_count + 1))
+            elif interruption == "planner_process":
+                result = await resource_process_journey(
                     application, planning, policy, reader, destination, native_stores
                 )
-                if interruption == "planner_process"
-                else await complete_plan(application, planning, request_resolver.recipient.context)
-            )
+            else:
+                result = await complete_plan(
+                    application, planning, request_resolver.recipient.context
+                )
             if restart:
                 assert result.state == "preparing" and result.pending_stages == 2
                 assert result.stage_count == 2

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Annotated, Any, ClassVar, Generic, Literal, NamedTuple, TypeVar, cast
 from weakref import WeakKeyDictionary
 
@@ -70,6 +72,24 @@ def _code(value: str) -> str:
     return value
 
 
+#: Only ``measuring_contracts`` raises this: a refusal can name the size it needs.
+_MEASURED_BYTES: ContextVar[int] = ContextVar("cayu_contract_measured_bytes", default=0)
+
+
+@contextmanager
+def measuring_contracts() -> Iterator[None]:
+    """Let probes grow past the envelope, so their exact size can be reported.
+
+    For synchronous size projections only. Nothing built inside may be stored or
+    returned; the caller compares each size with the real limit.
+    """
+    token = _MEASURED_BYTES.set(16 * MAX_ENVELOPE_BYTES)
+    try:
+        yield
+    finally:
+        _MEASURED_BYTES.reset(token)
+
+
 Identifier = Annotated[StrictStr, AfterValidator(_identifier)]
 Code = Annotated[StrictStr, AfterValidator(_code)]
 Generation = Annotated[StrictInt, Field(ge=1, le=MAX_PORTABLE_JSON_INTEGER)]
@@ -119,6 +139,7 @@ def admit_input(value: object, *, max_bytes: int = MAX_ENVELOPE_BYTES) -> Admitt
     are validated. It never invokes repr or model_dump on input. Only text that is
     stored beside its contract may have a larger ``max_bytes`` than the envelope.
     """
+    max_bytes = max(max_bytes, _MEASURED_BYTES.get())
     remaining = MAX_NODES
     containers: list[Any] = []
     strings: list[str] = []
@@ -213,6 +234,7 @@ def admitted_canonical_bytes(
     max_bytes: int = MAX_ENVELOPE_BYTES,
 ) -> bytes:
     """Return canonical bytes within one owner's bound, reusing admission's encoding."""
+    max_bytes = max(max_bytes, _MEASURED_BYTES.get())
     if admitted.canonical is not None and len(admitted.canonical) <= max_bytes:
         return admitted.canonical
     return canonical_bounded_durable_json_bytes(

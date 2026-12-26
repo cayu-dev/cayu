@@ -28,6 +28,7 @@ from cayu.collaboration._contracts import (
     snapshot_input,
 )
 from cayu.collaboration._preparation import contract_bytes, prepare_contract
+from cayu.collaboration._request_text import stored_policy
 from cayu.collaboration.clarifications import Commitment
 from cayu.collaboration.exports import SessionExportRequest
 from cayu.collaboration.participants import VersionOne
@@ -36,6 +37,7 @@ from cayu.collaboration.prepared_admission import (
     require_secret_free_prepared,
 )
 from cayu.collaboration.recipient_preparation import (
+    MAX_PREPARATION_INPUT_BYTES,
     ForkRecipientPreparation,
     FreshRecipientPreparation,
     require_secret_free_preparation,
@@ -46,6 +48,7 @@ from cayu.collaboration.requests import (
     Millis,
     RequestAdmissionCommand,
     RequestCommand,
+    RequestTooLarge,
 )
 from cayu.collaboration.resource_preparation import RequestPlanningResource
 from cayu.vaults.redaction import SecretRedactor
@@ -56,6 +59,9 @@ MAX_REQUEST_PLANNING_RESOURCES = 32
 MAX_REQUEST_PLANNING_PAGE = 32
 MAX_REQUEST_PLANNING_RULES = 32
 MAX_REQUEST_PLANNING_RECORD_BYTES = 64 * 1024
+#: A registered policy holds each proposal's complete first run request in memory. Plans
+#: keep the long ones apart, and the policy they keep fits ``max_record_bytes``.
+_MAX_POLICY_INPUT_BYTES = (MAX_REQUEST_PLANNING_RULES + 1) * MAX_PREPARATION_INPUT_BYTES
 
 PlanningInputRevision = Annotated[StrictInt, Field(ge=0, le=MAX_REQUEST_CLARIFICATIONS)]
 
@@ -163,6 +169,8 @@ class RequestPlanningContinue(ContractValue):
 class RequestPlanningFresh(ContractValue):
     """Frozen native preparation, consumed only through its retained stage owner."""
 
+    max_input_bytes = MAX_PREPARATION_INPUT_BYTES
+
     decision: Literal["fresh"] = "fresh"
     preparation: FreshRecipientPreparation
     resources: tuple[RequestPlanningResource, ...] = Field(
@@ -177,6 +185,8 @@ class RequestPlanningFresh(ContractValue):
 
 class RequestPlanningFork(ContractValue):
     """Frozen source selection and child preflight; native owners supply authority."""
+
+    max_input_bytes = MAX_PREPARATION_INPUT_BYTES
 
     decision: Literal["fork"] = "fork"
     preparation: ForkRecipientPreparation
@@ -194,7 +204,12 @@ class RequestPlanningFork(ContractValue):
 
 def _require_resource_proposal(preparation, resources, *, extra_permits=()):
     """Frozen recipes cannot switch the child owner or reuse native operations."""
-    if not resources and preparation.creation_request.input_artifact_ids:
+    # A request kept apart was checked here before the plan named it by digest.
+    if (
+        not resources
+        and type(preparation.request_json) is str
+        and preparation.creation_request.input_artifact_ids
+    ):
         raise ValueError("Initial attachments require explicit retained-resource preparation.")
     creation = preparation.creation
     receiving = creation.permit.intent.request
@@ -244,6 +259,8 @@ RequestPlanningDecision = Annotated[
 
 
 class RequestPlanningRule(ContractValue):
+    max_input_bytes = MAX_PREPARATION_INPUT_BYTES
+
     input_revision: PlanningInputRevision
     proposal: RequestPlanningDecision
 
@@ -256,6 +273,8 @@ class ConfiguredRequestPlanningPolicy(ContractValue):
     clock participates in evaluation. Owner-time eligibility is checked later
     by the durable planning owner, not inferred from this strategy's choice.
     """
+
+    max_input_bytes = _MAX_POLICY_INPUT_BYTES
 
     schema_version: VersionOne = 1
     algorithm: Literal["input_revision_rules_v1"] = "input_revision_rules_v1"
@@ -395,17 +414,23 @@ def _checked_policy(policy: object, redactor: SecretRedactor) -> ConfiguredReque
         )
         if prepared is not None:
             require_secret_free_prepared(prepared, redactor)
-    if len(contract_bytes(checked, redactor=redactor)) > checked.limits.max_record_bytes:
-        raise CollaborationContractError("Planning policy exceeds its retained byte ceiling.")
+    stored, _bodies = stored_policy(checked, redactor=redactor)
+    size, limit = len(contract_bytes(stored, redactor=redactor)), checked.limits.max_record_bytes
+    if size > limit:
+        raise RequestTooLarge("policy_bytes", size=size, limit=limit)
     return checked
 
 
 def planning_policy_commitment(
     policy: ConfiguredRequestPlanningPolicy, *, redactor: SecretRedactor
 ) -> str:
-    """Complete canonical configuration identity, not proof of registration."""
-    checked = _checked_policy(policy, redactor)
-    return sha256(contract_bytes(checked, redactor=redactor)).hexdigest()
+    """Complete canonical configuration identity, not proof of registration.
+
+    It covers the policy as a plan keeps it, so a long first run request counts by its
+    digest. A policy that a plan keeps whole has the commitment it always had.
+    """
+    stored, _bodies = stored_policy(_checked_policy(policy, redactor), redactor=redactor)
+    return sha256(contract_bytes(stored, redactor=redactor)).hexdigest()
 
 
 def evaluate_configured_request_policy(

@@ -4,6 +4,11 @@ import asyncio
 from contextlib import asynccontextmanager
 
 import pytest
+from tests.core.test_collaboration_host_planning import (
+    close_host,
+    one_slot_host,
+    settled_failures,
+)
 from tests.core.test_participant_identity import app, stores
 from tests.core.test_request_planning_public import complete_plan, scenario
 
@@ -18,7 +23,7 @@ from cayu.collaboration.planning import (
     planning_policy_commitment,
 )
 from cayu.collaboration.request_access import RequestPlanningAdmissionReader, RequestRegistration
-from cayu.collaboration.requests import RequestAdmissionCommand
+from cayu.collaboration.requests import RequestAdmissionCommand, RequestTooLarge
 from cayu.vaults.redaction import SecretRedactor
 
 __all__ = ["stores"]
@@ -26,9 +31,12 @@ pytestmark = pytest.mark.anyio
 REDACTOR = SecretRedactor()
 
 
-async def test_public_registered_prerequisite_requires_positive_exact_readback(stores, monkeypatch):
+@pytest.mark.parametrize("hosted", [False, True])
+async def test_public_registered_prerequisite_requires_positive_exact_readback(
+    stores, monkeypatch, hosted
+):
     store = stores()
-    original, resolver, request, policy, provider = await scenario(store, "defer")
+    original, resolver, request, policy, provider = await scenario(store, "defer", ttl_ms=600_000)
     initial = await original.initialize_collaboration()
     registered = original._participant_coordinator._registration
     acquire = resolver.acquire
@@ -129,12 +137,38 @@ async def test_public_registered_prerequisite_requires_positive_exact_readback(s
             ),
         }
     )
+
+    async def refused_by_host(expected, error):
+        """A successor refused before or after its prerequisite is read supersedes nothing."""
+        context = resolver.recipient.context
+        monkeypatch.setattr(application._request_coordinator._owners, "observation_timeout", 60)
+        host = one_slot_host(application, context, expected)
+
+        async def reported(errors):
+            return errors
+
+        try:
+            errors = await settled_failures(host, reported)
+            assert {type(found) for found in errors} == {error}, errors
+            assert host.inspect().failed == 0
+        finally:
+            await close_host(host)
+        found = await application.lookup_collaboration_plan(request, context=context)
+        assert isinstance(found, ExactMatch) and found.receipt == first
+
+    if hosted:
+        await refused_by_host(successor, CollaborationUnavailable)
     with pytest.raises(CollaborationUnavailable):
         await application.plan_collaboration_request(successor, context=resolver.recipient.context)
     assert (
         await application.lookup_collaboration_plan(request, context=resolver.recipient.context)
     ).receipt == first
     await complete_plan(receiving, dependency_plan, resolver.recipient.context)
+    if hosted:
+        narrow = successor.model_copy(
+            update={"limits": successor.limits.model_copy(update={"max_record_bytes": 6000})}
+        )
+        await refused_by_host(narrow, RequestTooLarge)
     async with asyncio.timeout(180):
         second = await complete_plan(application, successor, resolver.recipient.context)
     assert second.state == "deferred"

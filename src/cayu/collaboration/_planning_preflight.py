@@ -1,14 +1,36 @@
 """Prove mandatory control fits before retaining/growing native planning debt."""
 
-from cayu.collaboration._contracts import CollaborationContractError, InitiatorBinding, ObjectRef
+from hashlib import sha256
+
+from cayu.collaboration._contracts import (
+    MAX_ID_BYTES,
+    CollaborationContractError,
+    InitiatorBinding,
+    ObjectRef,
+    measuring_contracts,
+)
 from cayu.collaboration._planning_records import (
     MAX_REQUEST_PLAN_EVENTS,
+    RequestPlanningReceipt,
     RequestPlanningRecord,
+    RequestPlanningStageIntent,
+    RequestPlanningStageRecord,
     planning_disposition,
 )
 from cayu.collaboration._preparation import contract_bytes, prepare_contract
-from cayu.collaboration.planning import RequestPlanningControl
-from cayu.collaboration.requests import MAX_CONTROL_INITIATOR_BYTES
+from cayu.collaboration._request_store import preflight_control
+from cayu.collaboration.planning import (
+    RequestPlanningClarify,
+    RequestPlanningContinue,
+    RequestPlanningControl,
+    RequestPlanningDecline,
+    RequestPlanningDefer,
+    RequestPlanningFork,
+    RequestPlanningFresh,
+    _selected_policy_proposal,
+    preparation_stage_count,
+)
+from cayu.collaboration.requests import MAX_CONTROL_INITIATOR_BYTES, RequestTooLarge
 from cayu.vaults.redaction import SecretRedactor
 
 
@@ -19,8 +41,11 @@ def preflight_stage_terminal(stage, initialized, *, ceiling, redactor, expected_
     Sequence/time/position use the portable integer ceiling and native event IDs
     use their fixed UUID-hex width. Aggregate reserves do not replace this check.
     """
-    from hashlib import sha256
-
+    from cayu.collaboration._clarification_commands import (
+        ClarificationOpenCommand,
+        ClarificationOpenReceipt,
+    )
+    from cayu.collaboration._clarification_state import ClarificationQuestionState
     from cayu.collaboration._permits import PermitReceipt
     from cayu.collaboration._planning_creation_types import (
         RequestCreationStageCommand,
@@ -100,7 +125,6 @@ def preflight_stage_terminal(stage, initialized, *, ceiling, redactor, expected_
         if isinstance(command, RequestResourceTransferStageCommand):
             from cayu.artifacts._resource_material import material_commitment
             from cayu.artifacts._resource_material_types import ResourceMaterialReference
-            from cayu.collaboration._contracts import MAX_ID_BYTES
 
             adoption = RequestResourceStageAdoption(
                 command=command,
@@ -136,8 +160,6 @@ def preflight_stage_terminal(stage, initialized, *, ceiling, redactor, expected_
                 )
             )
     if isinstance(command, RequestViewStageCommand):
-        from cayu.collaboration._contracts import MAX_ID_BYTES
-
         if expected_plan is None or expected_plan.limits.max_stages < 3:
             raise CollaborationContractError("FORK requires view, creation and admission stages.")
         for state in ("excluded", "released", "expired"):
@@ -165,7 +187,6 @@ def preflight_stage_terminal(stage, initialized, *, ceiling, redactor, expected_
                 )
             )
     if isinstance(command, RequestCreationStageCommand):
-        from cayu.collaboration._contracts import MAX_ID_BYTES
         from cayu.collaboration.prepared_admission import (
             ForkRecipientAdmissionTarget,
             FreshRecipientAdmissionTarget,
@@ -234,8 +255,6 @@ def preflight_stage_terminal(stage, initialized, *, ceiling, redactor, expected_
             raise CollaborationContractError(
                 "Creation planning requires bounded resource, creation and admission stages."
             )
-        from cayu.collaboration._planning_records import RequestPlanningStageIntent
-
         # Probe the exact second-stage envelope too, before the first stage can
         # commit permission to create. These are size projections, not receipts.
         followup = RequestAdmissionCommand(
@@ -352,12 +371,45 @@ def preflight_stage_terminal(stage, initialized, *, ceiling, redactor, expected_
                 }
             )
         )
+    if isinstance(command, ClarificationOpenCommand):
+        opened = ClarificationOpenReceipt(
+            command=command,
+            decision=ClarificationQuestionState(
+                question=command.question,
+                opened_at_ms=command.question.deadline_at_ms - 1,
+                state="open",
+            ),
+            event=RequestEvent(
+                id="f" * 32,
+                sequence=maximum - 1,
+                operation=command.operation,
+                request=command.question.request,
+                type="clarification_opened",
+                participants=event.participants,
+            ),
+        )
+        projected.append(
+            excluded.model_copy(
+                update={
+                    "state": "settled",
+                    "receipt": opened,
+                    "settlement_event": event.model_copy(
+                        update={
+                            "type": "plan_stage_settled",
+                            "commitment": sha256(
+                                contract_bytes(opened, redactor=redactor)
+                            ).hexdigest(),
+                        }
+                    ),
+                }
+            )
+        )
     required = max(
         followup_required,
         *(len(contract_bytes(terminal, redactor=redactor)) for terminal in projected),
     )
     if required > ceiling:
-        raise CollaborationContractError("Planning stage lacks room for terminal evidence.")
+        raise RequestTooLarge("planning_bytes", size=required, limit=ceiling)
     return required
 
 
@@ -415,6 +467,165 @@ def preflight_plan_control(record: RequestPlanningRecord) -> None:
     required = control_record_ceiling(record)
     maximum = record.receipt.command.limits.max_record_bytes
     if required > maximum:
-        raise CollaborationContractError(
-            f"Planning lacks room for mandatory bounded cleanup ({required} > {maximum} bytes)."
+        raise RequestTooLarge("planning_bytes", size=required, limit=maximum)
+
+
+def preflight_plan_stages(
+    command, policy, initialized, request, event, now_ms, *, redactor
+) -> None:
+    """Refuse a plan whose own records can't fit, before any of them is retained.
+
+    The stages check themselves again when they are retained. Doing it first leaves no
+    plan, permit or reservation behind for a request that its sender must be able to
+    close. The exception is a plan with resources: the stages after each acquisition name
+    native material that doesn't exist yet, so only their owner can check them, later.
+    Only size is judged here: every other refusal keeps its owner and its order.
+    """
+    proposal = _selected_policy_proposal(policy, command.expected_input_revision)
+    if (
+        isinstance(proposal, (RequestPlanningFresh, RequestPlanningFork))
+        and preparation_stage_count(proposal) > command.limits.max_stages
+    ):
+        return
+    try:
+        with measuring_contracts():
+            record = _projected_record(command, policy, proposal, event, now_ms, redactor)
+            preflight_plan_control(record)
+            if not isinstance(proposal, RequestPlanningDecline):
+                preflight_control(_projected_request(request, command, proposal), redactor)
+            for intent in _projected_intents(record, proposal, redactor):
+                preflight_stage_terminal(
+                    _projected_stage(command, intent, event, now_ms, redactor),
+                    initialized,
+                    ceiling=command.limits.max_record_bytes,
+                    redactor=redactor,
+                    expected_plan=command,
+                )
+    except RequestTooLarge:
+        raise
+    except ValueError:
+        return  # Its owner refuses the same plan, in its own words.
+
+
+def _projected_record(command, policy, proposal, event, now_ms, redactor):
+    return RequestPlanningRecord(
+        receipt=RequestPlanningReceipt(
+            command=command, policy=policy, retained_at_ms=now_ms, event=event
+        ),
+        revision=2,
+        state="decided",
+        decision_commitment=sha256(contract_bytes(proposal, redactor=redactor)).hexdigest(),
+        stage_count=0,
+        pending_stages=0,
+        next_due_at_ms=command.deadline_at_ms,
+        event_sequences=(event.sequence, 2**53 - 1),
+        reserved_events=MAX_REQUEST_PLAN_EVENTS - 2,
+        reserved_bytes=2 * MAX_REQUEST_PLAN_EVENTS * command.limits.max_record_bytes,
+    )
+
+
+def _projected_request(request, command, proposal):
+    """The request as this plan's admission leaves it. Its owner checks the same record.
+
+    A decline closes the request within the space that its acceptance reserved.
+    """
+    if isinstance(proposal, RequestPlanningDefer):
+        admission = "deferred"
+    elif isinstance(proposal, RequestPlanningClarify):
+        admission = "clarifying"
+    else:
+        admission = "admitted"
+    clarification = request.clarification
+    if isinstance(proposal, RequestPlanningClarify):
+        question = proposal.opening.question
+        clarification = clarification.model_copy(
+            update={"generation": question.generation, "lineage": question.lineage}
         )
+    return request.model_copy(
+        update={
+            "revision": request.revision + 1,
+            "admission": admission,
+            "admission_generation": command.admission_generation,
+            "admission_decision": proposal.decision,
+            "admission_operation": command.admission_operation,
+            "clarification": clarification,
+            # Below the control event that the owner's check adds after it.
+            "event_sequences": (*request.event_sequences, 2**53 - 2),
+        }
+    )
+
+
+def _projected_intents(record, proposal, redactor):
+    """Every stage whose command is known before the plan starts."""
+    from cayu.collaboration._planning_stages import (
+        admission_stage_intent,
+        clarification_stage_intent,
+        creation_stage_intent,
+        resource_stage_intent,
+        view_stage_intent,
+    )
+    from cayu.collaboration.recipient_preparation import (
+        ForkRecipientCreationPreparation,
+        ForkRetainedSelection,
+        fork_blueprint_commitment,
+    )
+
+    if isinstance(proposal, RequestPlanningContinue):
+        return (admission_stage_intent(record, redactor),)
+    if isinstance(proposal, RequestPlanningClarify):
+        return (clarification_stage_intent(record, redactor),)
+    if not isinstance(proposal, (RequestPlanningFresh, RequestPlanningFork)):
+        return ()
+    fork = isinstance(proposal, RequestPlanningFork)
+    if proposal.resources:
+        return (
+            *((view_stage_intent(record, redactor),) if fork else ()),
+            *(
+                resource_stage_intent(record, index, redactor)
+                for index in range(len(proposal.resources))
+            ),
+        )
+    if not fork:
+        return (creation_stage_intent(record, redactor),)
+    blueprint = proposal.preparation
+    selected = blueprint.view.request
+    digest = "sha256:" + "f" * 64
+    resolved = ForkRecipientCreationPreparation(
+        base=blueprint.base,
+        blueprint_commitment=fork_blueprint_commitment(blueprint),
+        creation=blueprint.base.creation,
+        selection=ForkRetainedSelection(
+            view_id="f" * 64,
+            manifest_commitment=digest,
+            pin_commitment=digest,
+            receipt_commitment=digest,
+            selection_key=selected.selection_key,
+            source_session_id=selected.source_session_id,
+            source_session_instance_id=selected.source_session_instance_id,
+        ),
+    )
+    return (
+        view_stage_intent(record, redactor),
+        creation_stage_intent(record, redactor, preparation=resolved),
+    )
+
+
+def _projected_stage(command, intent, event, now_ms, redactor):
+    return RequestPlanningStageRecord(
+        intent=intent,
+        state="pending",
+        registered_at_ms=now_ms,
+        settled_at_ms=None,
+        receipt=None,
+        registration_event=event.model_copy(
+            update={
+                "type": "plan_stage_retained",
+                "operation": intent.operation,
+                # Larger than the real one by any width it can have, below its settlement.
+                "sequence": 2**53 - 4,
+                "commitment": sha256(contract_bytes(intent, redactor=redactor)).hexdigest(),
+            }
+        ),
+        settlement_event=None,
+        reserved_bytes=3 * command.limits.max_record_bytes,
+    )

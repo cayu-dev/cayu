@@ -213,6 +213,8 @@ async def control_plan_in_transaction(store, tx, initialized, command, *, redact
     if not isinstance(found, ExactMatch):
         raise CollaborationConflict("Planning control has no exact retained intent.")
     prior = found.receipt
+    expected = prior.receipt.command
+    command = command.model_copy(update={"expected": expected})
     if prior.control is not None:
         require_exact_contract(prior.control, command, redactor=redactor)
         return prior

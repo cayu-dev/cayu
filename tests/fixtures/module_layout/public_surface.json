@@ -762,7 +762,8 @@
           "RequestReceipt",
           "RequestRef",
           "RequestSelection",
-          "RequestSnapshot"
+          "RequestSnapshot",
+          "RequestTooLarge"
         ],
         "cayu.collaboration.resource_preparation": [
           "RequestPlanningResource"

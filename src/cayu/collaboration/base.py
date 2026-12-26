@@ -85,6 +85,7 @@ from cayu.collaboration.requests import (
     RequestRef,
 )
 from cayu.collaboration.waits import wait_identity_digest
+from cayu.sessions._external_content import ExternalContent
 from cayu.vaults.redaction import SecretRedactor
 
 Table = Literal[
@@ -132,6 +133,13 @@ class _Repository(Protocol):
     async def get(self, table: Table, key: Key) -> object | None: ...
     async def put(self, table: Table, key: Key, value: ContractValue, *, insert: bool) -> None: ...
     async def delete(self, table: Table, key: Key) -> None: ...
+
+    async def get_text(self, owner_key: str) -> str | None: ...
+    async def put_text(self, content: ExternalContent) -> None: ...
+    async def delete_texts(self, prefix: str) -> int:
+        """Delete every text whose owner key starts with this prefix; return its bytes."""
+        ...
+
     async def scan(
         self,
         table: Literal["participants", "events"],

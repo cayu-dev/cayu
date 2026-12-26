@@ -18,6 +18,7 @@ from cayu.collaboration._producer_pruning import (
 )
 from cayu.collaboration._request_receipts import request_receipt_metadata
 from cayu.collaboration._request_store import operation_key, retained_request
+from cayu.collaboration._request_text import delete_texts
 from cayu.collaboration.clarifications import MAX_CLARIFICATION_QUESTIONS, Commitment
 from cayu.collaboration.participants import CollaborationUnavailable, VersionOne
 from cayu.collaboration.requests import (
@@ -252,6 +253,7 @@ async def prune_request_batch(
         await tx.delete("request_pruning", key)
         await tx.delete("requests", key)
         released += len(contract_bytes(snapshot, redactor=redactor))
+        released += await delete_texts(tx, command.operation)
     for receipt, event in related:
         await tx.delete("operations", operation_key(event.operation))
         await tx.delete("request_events", (event.sequence,))

@@ -80,15 +80,22 @@ async def plan_request(
                 require_retained=require_retained,
                 preparation_progress=progress_evidence,
             )
-            # Subsequent progress can call foreign preparation/recovery owners.
-            # Only the initial native read phase can prove a no-mutation turn.
-            progress_evidence.enter_mutation()
             if isinstance(record, _PrerequisiteRead):
                 # The registered admission reader may use the same non-reentrant
                 # mandate guard. Resolve outside it, then reacquire current
                 # planning authority and CAS the unchanged predecessor.
                 evidence = await read_prerequisite(requests, record, value.context)
-                record = await _held(requests, value, read_only=read_only, prerequisite=evidence)
+                record = await _held(
+                    requests,
+                    value,
+                    read_only=read_only,
+                    prerequisite=evidence,
+                    preparation_progress=progress_evidence,
+                )
+            # Subsequent progress can call foreign preparation/recovery owners. Only
+            # what precedes the plan's retention can prove a no-mutation turn: reads,
+            # and a first retention that was refused and rolled back.
+            progress_evidence.enter_mutation()
             if (
                 not read_only
                 and isinstance(record.decision, (RequestPlanningFresh, RequestPlanningFork))
@@ -303,6 +310,8 @@ async def _held(
             now = await tx.now_ms()
         if read_only:
             return found
+        if isinstance(found, ExactMatch):
+            command = found.receipt.receipt.command
         if require_retained and not isinstance(found, ExactMatch):
             raise CollaborationUnavailable(
                 "Planning recovery requires an exact retained operation."
@@ -503,9 +512,10 @@ async def _held(
                 ):
                     return _PrerequisiteRead(predecessor.decision.prerequisite)
         if isinstance(found, ExactNotFound):
-            if preparation_progress is not None:
-                preparation_progress.enter_mutation()
-            async with store._transaction(initialized.binding.application_scope, write=True) as tx:
+            retention = preparation_progress or PreparationProgress()
+            async with retention.refusable(
+                store._transaction(initialized.binding.application_scope, write=True)
+            ) as tx:
                 if await tx.now_ms() >= deadline:
                     raise CollaborationAccessDenied("Planning authority expired before retention.")
                 record = await retain_plan_in_transaction(
@@ -517,6 +527,8 @@ async def _held(
                     redactor=redactor,
                     prerequisite=prerequisite,
                 )
+            # Another caller can have retained it since the lookup.
+            command = record.receipt.command
         else:
             assert isinstance(found, ExactMatch)
             record = found.receipt

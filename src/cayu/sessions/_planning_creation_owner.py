@@ -20,6 +20,7 @@ from cayu.collaboration.recipient_preparation import (
 )
 from cayu.sessions._recipient_admission import settle_recipient_creation
 from cayu.sessions._recipient_preparation import (
+    complete_creation,
     require_created_preparation,
     resolved_material_creation_request,
 )
@@ -52,7 +53,7 @@ class NativePlanningCreationOwner:
 
     async def create(self, expected, *, context):
         command = self._command(expected)
-        proposal = command.preparation
+        proposal = await complete_creation(self._app, command.expected, command.preparation)
         resource_owner = None
         if isinstance(proposal, MaterialRecipientCreationPreparation):
             participants = self._app._participant_coordinator
@@ -93,7 +94,7 @@ class NativePlanningCreationOwner:
         await self._app.create_recipient_session(
             creation,
             context=context,
-            preparation=command.preparation,
+            preparation=proposal,
             resource_owner=resource_owner,
         )
         return await self.read(command)

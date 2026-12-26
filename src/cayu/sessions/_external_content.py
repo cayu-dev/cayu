@@ -20,7 +20,9 @@ from cayu.collaboration._contracts import ContractValue
 #: The most one stored body may hold. Each owner sets its own, lower limit.
 MAX_EXTERNAL_CONTENT_BYTES = 16 * 1024 * 1024
 
-ExternalContentOwnerKind = Literal["session_operation", "peer_content", "context_view"]
+ExternalContentOwnerKind = Literal[
+    "session_operation", "peer_content", "context_view", "collaboration_request"
+]
 
 
 class ExternalContentUnavailable(RuntimeError):

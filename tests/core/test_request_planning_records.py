@@ -80,7 +80,7 @@ async def test_mandatory_control_record_room_below_at_and_above_boundary(offset)
         }
     )
     if offset < 0:
-        with pytest.raises(CollaborationContractError, match="mandatory bounded cleanup"):
+        with pytest.raises(CollaborationContractError, match="planning_bytes"):
             preflight_plan_control(record)
     else:
         preflight_plan_control(record)

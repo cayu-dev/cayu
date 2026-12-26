@@ -10,7 +10,7 @@ from cayu.collaboration._planning_fork_types import (
 from cayu.collaboration._preparation import prepare_contract
 from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.sessions._planning_view_owner import NativePlanningViewOwner
-from cayu.sessions._recipient_preparation import resolve_fork_recipient
+from cayu.sessions._recipient_preparation import complete_preparation, resolve_fork_recipient
 
 
 class NativePlanningForkOwner:
@@ -42,8 +42,9 @@ class NativePlanningForkOwner:
         retained = await self._views.adopt(blueprint.view, context=context)
         if not isinstance(retained, ExactMatch):
             raise CollaborationUnavailable("FORK preparation lacks exact adopted history.")
+        complete = await complete_preparation(self._app, command.expected, blueprint.base)
         resolved = await resolve_fork_recipient(
-            self._app, blueprint, retained.receipt, context=context
+            self._app, blueprint, retained.receipt, context=context, complete=complete
         )
         return _ForkPreparationReadback(command, resolved)
 

@@ -33,6 +33,10 @@ from cayu.collaboration._planning_records import (
 from cayu.collaboration._transaction_reads import TransactionReads
 from cayu.collaboration.base import CollaborationStore, Key, Table
 from cayu.collaboration.participants import CollaborationUnavailable
+from cayu.sessions._external_content import ExternalContent
+
+# Not a record family: a text is no contract, and no scan reads it.
+_TEXTS = cast("Table", "texts")
 
 
 class _MemoryRepository:
@@ -96,6 +100,20 @@ class _MemoryRepository:
                 if entry[0] == "history_uses" and entry[1][3:] == key:
                     del self.rows[entry]
         self.rows.pop((table, key), None)
+
+    async def get_text(self, owner_key: str) -> str | None:
+        return cast("str | None", self.rows.get((_TEXTS, (owner_key,))))
+
+    async def put_text(self, content: ExternalContent) -> None:
+        self.rows[_TEXTS, (content.owner_key,)] = content.body
+
+    async def delete_texts(self, prefix: str) -> int:
+        released = 0
+        for entry, body in tuple(self.rows.items()):
+            if entry[0] == _TEXTS and str(entry[1][0]).startswith(prefix):
+                released += len(cast("str", body).encode("utf-8"))
+                del self.rows[entry]
+        return released
 
     async def history_in_use(self, family, participant_id, revision):
         return any(

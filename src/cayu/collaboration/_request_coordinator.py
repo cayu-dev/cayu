@@ -18,6 +18,7 @@ from cayu.collaboration._clarification_commands import (
 )
 from cayu.collaboration._clarification_state import ClarificationQuestionState
 from cayu.collaboration._contracts import (
+    MAX_ENVELOPE_BYTES,
     CollaborationConflict,
     CollaborationContractError,
     ContractValue,
@@ -54,6 +55,7 @@ from cayu.collaboration._request_store import (
     require_request_event,
     retained_request,
 )
+from cayu.collaboration._request_text import read_text
 from cayu.collaboration.access import (
     CollaborationAccessContext,
     CollaborationAccessDenied,
@@ -113,7 +115,10 @@ from cayu.collaboration.requests import (
     RequestProgressReceipt,
     RequestReceipt,
     RequestSnapshot,
+    RequestTooLarge,
+    require_request_text,
 )
+from cayu.sessions._external_content import ExternalContentRef
 from cayu.vaults.redaction import SecretRedactor
 
 if TYPE_CHECKING:
@@ -180,7 +185,10 @@ class _Submission(ContractValue):
         | RequestAdmissionCommand
     )
     context: MandateAccessContext
+    # Only the submitted request's own text can need this much.
+    max_input_bytes = MAX_ENVELOPE_BYTES + CollaborationRequest.max_input_bytes
     observation: RequestObservation | None = None
+    content: ExternalContentRef | None = None
     allow_retention: bool = False
     clarification: ClarificationOpenCommand | ClarificationCloseCommand | None = None
 
@@ -338,9 +346,18 @@ class RequestCoordinator:
                 planning_policy_commitment(policy, redactor=redactor)
                 from cayu.artifacts.resources import LocalArtifactResourceOwner
                 from cayu.collaboration.planning import RequestPlanningFork, RequestPlanningFresh
+                from cayu.collaboration.recipient_preparation import ForkRecipientPreparation
 
                 for proposal in (policy.default, *(rule.proposal for rule in policy.rules)):
                     if isinstance(proposal, (RequestPlanningFresh, RequestPlanningFork)):
+                        base = proposal.preparation
+                        if isinstance(base, ForkRecipientPreparation):
+                            base = base.base
+                        if type(base.request_json) is not str:
+                            # Only a plan's own copy names a prompt kept beside its request.
+                            raise CollaborationContractError(
+                                "A registered planning policy requires its complete prompts."
+                            )
                         for resource in proposal.resources:
                             source = self._resource_owners.get(resource.acquisition.source)
                             destination = self._resource_owners.get(resource.transfer.destination)
@@ -482,6 +499,9 @@ class RequestCoordinator:
             failure.__cause__ = _safe_request_failure(error, self._redactor)
         except CollaborationStoreBusy as error:
             failure = CollaborationStoreBusy(STORE_BUSY)
+            failure.__cause__ = _safe_request_failure(error, self._redactor)
+        except RequestTooLarge as error:
+            failure = RequestTooLarge(error.reason, size=error.size, limit=error.limit)
             failure.__cause__ = _safe_request_failure(error, self._redactor)
         except _REQUEST_ERRORS as error:
             kind = next(kind for kind in _REQUEST_ERRORS if isinstance(error, kind))
@@ -646,6 +666,8 @@ class RequestCoordinator:
     async def accept(
         self, request: CollaborationRequest, *, context: MandateAccessContext
     ) -> RequestReceipt:
+        if type(request) is CollaborationRequest:
+            require_request_text(request.content)
         value = prepare_contract(
             _Submission, {"request": request, "context": context}, redactor=self._redactor
         )
@@ -666,6 +688,31 @@ class RequestCoordinator:
         result = await self._run(value, mode="inspect", wait_for_settlement=wait_for_settlement)
         assert result is None or isinstance(result, RequestSnapshot)
         return result
+
+    async def read_text(
+        self,
+        expected: RequestCommand,
+        *,
+        context: MandateAccessContext,
+        content: ExternalContentRef | None = None,
+    ) -> str:
+        """The request's complete text, or one its plans name, under inspection's checks."""
+        value = prepare_contract(
+            _Submission,
+            {"request": expected, "context": context, "content": content},
+            redactor=self._redactor,
+        )
+        if not isinstance(value.request, RequestCommand):
+            raise CollaborationContractError("Expected the complete accepted command.")
+        result = await self._run(value, mode="read_text")
+        assert type(result) is str
+        return result
+
+    async def planning_text(self, expected: RequestCommand, content: ExternalContentRef) -> str:
+        """Private read for a native owner that already holds its planning authority."""
+        store, initialized = self._participants._ready()
+        async with store._transaction(initialized.binding.application_scope, write=False) as tx:
+            return await read_text(tx, expected.operation, content, redactor=self._redactor)
 
     async def close_clarification(
         self, command: ClarificationCloseCommand, *, context: MandateAccessContext
@@ -1537,6 +1584,21 @@ class RequestCoordinator:
                     require_exact_contract(command, found.receipt.expected, redactor=self._redactor)
                 if mode in ("inspect", "accept"):
                     return found
+                if mode == "read_text":
+                    content = value.content or found.receipt.expected.intent.request.content
+                    if not isinstance(content, ExternalContentRef):
+                        return content
+                    async with store._transaction(
+                        initialized.binding.application_scope, write=False
+                    ) as tx:
+                        text = await read_text(
+                            tx, request.operation, content, redactor=self._redactor
+                        )
+                        if await tx.now_ms() >= permission_deadline:
+                            raise CollaborationAccessDenied("Read authority expired during read.")
+                    return text
+            elif mode == "read_text":
+                raise CollaborationUnavailable("Request acceptance is unavailable.")
             elif mode == "inspect":
                 assert command is not None
                 assert selected is not None

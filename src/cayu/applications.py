@@ -892,6 +892,7 @@ if TYPE_CHECKING:
         CloudWebhookReceiver,
         DeliveryStep,
     )
+    from cayu.sessions._external_content import ExternalContentRef
     from cayu.sessions._participant_discovery import (
         ParticipantSessionCursor,
         ParticipantSessionReference,
@@ -2508,6 +2509,17 @@ class CayuApp(
         context: MandateAccessContext,
     ) -> RequestSnapshot | None:
         return await self._request_coordinator.inspect(expected, context=context)
+
+    @_tracked_entrance
+    async def read_collaboration_request_text(
+        self,
+        expected: RequestCommand,
+        *,
+        context: MandateAccessContext,
+        content: ExternalContentRef | None = None,
+    ) -> str:
+        """Read a request's complete text, or the long prompt its plan names in ``content``."""
+        return await self._request_coordinator.read_text(expected, context=context, content=content)
 
     @_tracked_entrance
     async def lookup_collaboration_request(

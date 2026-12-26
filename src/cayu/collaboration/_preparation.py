@@ -242,7 +242,7 @@ def _prepare_contract(
     failed = False
     result: ValueT | None = None
     try:
-        raw = admit_input(value)
+        raw = admit_input(value, max_bytes=schema.max_input_bytes)
         if _may_contain_secret(raw, redactor):
             _require_raw_secret_free(schema, raw.plain, redactor)
         with validation_snapshot_scope() as snapshots:
@@ -252,11 +252,11 @@ def _prepare_contract(
                 snapshots.remember(raw.plain)
             result = schema.model_validate(raw.plain)
         # Owner validators can replace text, so the result is screened on its own.
-        final = admit_input(result)
+        final = admit_input(result, max_bytes=schema.max_input_bytes)
         _require_secret_free(
             schema, result, redactor if _may_contain_secret(final, redactor) else None
         )
-        encoded = admitted_canonical_bytes(final)
+        encoded = admitted_canonical_bytes(final, max_bytes=schema.max_input_bytes)
     except (ValueError, TypeError, AttributeError):
         failed = True
     if failed:

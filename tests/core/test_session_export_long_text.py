@@ -157,6 +157,45 @@ async def test_short_export_keeps_the_released_record(backend):
         assert await overwrite_bodies(store, None, case.session_id) == 0
 
 
+async def test_export_with_the_released_reservation_replays_after_a_restart(backend):
+    """Literal sizes: a changed constant must not strand the records already stored."""
+    text = "x" * (8_192 - len('{"text":""}'))  # The most output earlier versions stored.
+    async with harness(backend) as case:
+        projector = TextProjector(text)
+        app, store, _, _ = case.app(projectors=(projector,))
+        await case.create(store)
+        request = await case.request(app)
+        receipt = await app.export_session(request, context=CONTEXT)
+        raw = await raw_record(store, request)
+        assert raw == {
+            "receipt": receipt.model_dump(mode="json"),
+            "payload_json": '{"text":"' + text + '"}',
+            "state": "pending",
+            "settlement": None,
+            "reserved_bytes": 65_536,
+            "admission": None,
+        }
+        assert (await raw_root(store, case.session_id)).retained_bytes == 65_536
+        await app.drain_session_exports()
+        if backend[0] != "memory":
+            await store.close()
+            case.stores.remove(store)
+        reopened, store, _, _ = case.app(projectors=())
+        assert await reopened.export_session(request, context=CONTEXT) == receipt
+        assert await reopened.read_session_export(request, context=CONTEXT) == {"text": text}
+        assert await raw_record(store, request) == raw
+        assert projector.calls == 1
+        # A replay that worked but could not settle would hold its capacity for good.
+        settlement = SessionExportSettlementRequest(
+            request=request,
+            mode="retire",
+            operation=request.ref.operation.model_copy(update={"caller_key": "retire"}),
+        )
+        settled = await reopened.settle_session_export(settlement, context=CONTEXT)
+        assert await reopened.settle_session_export(settlement, context=CONTEXT) == settled
+        assert (await raw_record(store, request))["reserved_bytes"] == 65_536
+
+
 async def test_output_beside_a_full_record_is_stored_beside_it(backend):
     """Output that is short enough can still not fit beside its receipts."""
     async with harness(backend) as case:

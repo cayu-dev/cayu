@@ -402,6 +402,27 @@ async def retain_review(
     return receipt, snapshot
 ```
 
+`content` holds at most 16,384 characters, of any kind. Longer text raises an error
+that names the limit and the size, as does a request whose other fields leave no room
+for its closing records (`RequestTooLarge`); nothing is stored. Every accepted request
+can be answered, cancelled and expired, and its text leaves room to plan it.
+
+Every record of a request repeats its command. A request whose command would take more
+than about 10,000 bytes with its text therefore keeps the text once, beside the request:
+the retained `receipt.expected.intent.request.content` is an `ExternalContentRef`, the
+text's SHA-256 and byte length. That covers most text longer than about 2,500 characters.
+Read the text with the accepted command, under the same access checks as an inspection:
+
+```python
+text = await app.read_collaboration_request_text(receipt.expected, context=context)
+```
+
+It returns the text in either form. Missing or damaged text raises
+`CollaborationUnavailable`, never part of it, and the request can still be closed.
+Submit the original request with its complete text again to replay an acceptance. The
+text counts against the owner's `retained_bytes`, and pruning the request deletes it.
+A version of Cayu from before this form can't read a request that uses it.
+
 An informational contribution uses `kind="contribution"` and
 `output_contract=None`. It does not require a fabricated answer.
 
@@ -467,8 +488,8 @@ fail closed. Creation still uses its ordinary current authorization and native
 permit; the proposal does not replace either. Historical creation replay checks
 the original native material rather than resolving new application defaults.
 The request snapshot has the named finite ceiling
-`MAX_PREPARATION_REQUEST_BYTES` (16 KiB), in addition to profile, budget and
-complete contract envelope limits.
+`MAX_PREPARATION_REQUEST_BYTES` (128 KiB), in addition to profile, budget and
+complete contract envelope limits. A larger one raises `RequestTooLarge`.
 
 After `create_recipient_session` creates an inert FRESH or FORK child, call
 `prepare_recipient_admission(creation, context=...)`. This read-only entrance
@@ -564,6 +585,17 @@ revision, or its required default. Policies have a pinned reference, schema
 version and complete configuration commitment. Arbitrary callbacks and
 model-assisted evaluation are not supported. Configuration is strategy, not
 permission to execute or disclose content.
+
+A registered policy holds each recipient's complete first run request. A plan keeps a
+long one beside its request, like the request's own text, and names it by digest and
+length in `record.decision.preparation.request_json`. Pass that value as `content` to
+`read_collaboration_request_text` to read it. `planning_policy_commitment` covers the
+policy as the plan keeps it. A command that carries the commitment an earlier version
+computed over the whole policy is still accepted, and its plan keeps the policy whole.
+The same command with today's commitment finds that plan and resumes it from any stage.
+The plan's record keeps the command it was retained with. Registering a policy copied
+from such a record is refused, because only the plan's own request holds the prompts it
+names.
 
 See `examples/collaboration/planning.py` for an immutable decline policy and a
 single-call host driver. The host preserves operation keys; the example does
@@ -735,6 +767,19 @@ native request control. Before retaining or growing a plan, the owner checks
 that its maximum-shape bounded cleanup record fits the individual record limit,
 as well as reserving aggregate storage. A plan that fits initially but cannot
 retain its cleanup evidence is rejected before that responsibility is committed.
+Before a plan is retained, the owner also works out the size of every later record it can
+know: each stage of a FRESH, FORK, CONTINUE or CLARIFY decision, and the request's own
+record after admission. If one can't fit, `RequestTooLarge` is raised then. It leaves no
+plan, permit or reservation, and the request can still be declined or cancelled.
+A host reports any refusal that comes before the plan is retained, whether for size, a
+conflict, stale input or capacity, and gives the slot to other work. After an error that
+may have left a plan, it keeps the slot until it reads the outcome.
+
+Two sizes can't be known that early, and `RequestTooLarge` can then come from a plan that
+is already retained. A plan with resources transfers, creates and admits with records that
+name the acquired material. Observers registered on the request after the plan was
+retained take room from its admission. Cancel such a plan, and its request can then be
+closed.
 
 Planning capability version 1 uses schema revision 107 and typed native plan,
 stage and event tables in Memory, SQLite and PostgreSQL. Named hard ceilings in
@@ -1077,7 +1122,8 @@ background worker.
 A wait names at most 64 targets, and in practice fewer. Its whole record, the
 complete request commands included, must fit in 64 KiB, and construction reserves
 room for the largest terminal record it could reach. Short requests leave room
-for about five or six targets; longer request text leaves room for fewer. A wait
+for about five or six targets; request text that is kept in the command leaves room for
+fewer, and longer text, kept beside the request, takes no room here. A wait
 over the limit is refused when it is constructed, with an error that states its
 number of targets.
 

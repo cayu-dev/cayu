@@ -253,7 +253,7 @@ async def test_public_planner_continue_admits_once_without_launch(native_stores)
     required = preflight_stage_terminal(
         stage, initialized, ceiling=65536, redactor=SecretRedactor()
     )
-    with pytest.raises(ValueError, match="terminal evidence"):
+    with pytest.raises(ValueError, match="planning_bytes"):
         preflight_stage_terminal(
             stage, initialized, ceiling=required - 1, redactor=SecretRedactor()
         )

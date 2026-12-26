@@ -35,10 +35,13 @@ from cayu.collaboration._planning_records import (
     prepare_planning_scan,
 )
 from cayu.collaboration._request_receipts import record_operation
+from cayu.collaboration._request_text import REQUEST_TEXT_KIND
 from cayu.collaboration._transaction_reads import TransactionReads
 from cayu.collaboration.base import Key, Table
 from cayu.collaboration.participants import ParticipantEvent
 from cayu.collaboration.requests import RequestSnapshot
+from cayu.sessions._external_content import ExternalContent, ExternalContentConflict
+from cayu.storage import _external_content_sql as external_content_ops
 from cayu.storage._collaboration_schema import EXTRA_COLUMNS, KEYS
 from cayu.vaults.redaction import SecretRedactor
 
@@ -384,6 +387,29 @@ class _SQLRepository:
         if len(columns) != len(key):
             raise ValueError("Invalid collaboration record key.")
         return " AND ".join(f"{name} = ?" for name in ("scope", *columns)), (self.scope, *key)
+
+    async def get_text(self, owner_key: str) -> str | None:
+        rows = await self._rows(
+            await self._execute(external_content_ops.GET, (REQUEST_TEXT_KIND, owner_key))
+        )
+        return rows[0][0] if rows else None
+
+    async def put_text(self, content: ExternalContent) -> None:
+        cursor = await self._execute(
+            external_content_ops.PUT, external_content_ops.content_values(content)
+        )
+        if cursor.rowcount != 1:
+            raise ExternalContentConflict()
+
+    async def delete_texts(self, prefix: str) -> int:
+        # Keys compare by byte in both stores. A prefix ends in "/", and "0" follows it.
+        where = "FROM cayu_external_contents WHERE owner_kind=? AND owner_key>? AND owner_key<?"
+        args = (REQUEST_TEXT_KIND, prefix, prefix[:-1] + "0")
+        rows = await self._rows(
+            await self._execute(f"SELECT COALESCE(SUM(byte_length), 0) {where}", args)
+        )
+        await self._execute(f"DELETE {where}", args)
+        return int(rows[0][0])
 
     async def get(self, table: Table, key: Key) -> object | None:
         where, args = self._where(table, key)

@@ -399,6 +399,7 @@ from cayu.collaboration.requests import RequestReceipt as RequestReceipt
 from cayu.collaboration.requests import RequestRef as RequestRef
 from cayu.collaboration.requests import RequestSelection as RequestSelection
 from cayu.collaboration.requests import RequestSnapshot as RequestSnapshot
+from cayu.collaboration.requests import RequestTooLarge as RequestTooLarge
 from cayu.collaboration.resource_preparation import (
     RequestPlanningResource as RequestPlanningResource,
 )
@@ -675,6 +676,7 @@ __all__ = [
     "RequestRegistration",
     "RequestSelection",
     "RequestSnapshot",
+    "RequestTooLarge",
     "ResourceMaterialReference",
     "ResourceRecipientCreationPreparation",
     "ResourceSelector",

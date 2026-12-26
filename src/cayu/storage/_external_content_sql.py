@@ -24,7 +24,7 @@ _GET = "SELECT body FROM cayu_external_contents WHERE owner_kind = {0} AND owner
 _DELETE = "DELETE FROM cayu_external_contents WHERE owner_kind = {0} AND owner_key = {0}"
 
 
-def _values(content: ExternalContent) -> tuple[object, ...]:
+def content_values(content: ExternalContent) -> tuple[object, ...]:
     ref = content.ref
     return (
         content.owner_kind,
@@ -36,9 +36,14 @@ def _values(content: ExternalContent) -> tuple[object, ...]:
     )
 
 
+#: The same statements for a repository that turns ``?`` into its own placeholder.
+PUT = _PUT.format("?")
+GET = _GET.format("?")
+
+
 def sqlite_put(connection: sqlite3.Connection, contents: Sequence[ExternalContent]) -> None:
     for content in contents:
-        if connection.execute(_PUT.format("?"), _values(content)).rowcount != 1:
+        if connection.execute(_PUT.format("?"), content_values(content)).rowcount != 1:
             raise ExternalContentConflict()
 
 
@@ -53,7 +58,7 @@ def sqlite_delete(connection: sqlite3.Connection, owner_kind: str, owner_key: st
 
 async def postgres_put(cur: Any, contents: Sequence[ExternalContent]) -> None:
     for content in contents:
-        await cur.execute(_PUT.format("%s"), _values(content))
+        await cur.execute(_PUT.format("%s"), content_values(content))
         if cur.rowcount != 1:
             raise ExternalContentConflict()
 

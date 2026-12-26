@@ -22178,7 +22178,9 @@ local turn through its normal acknowledgement path.
 Planning and producer-attachment turns likewise reconcile through their exact
 native owners. A terminal plan with no pending stages, or an exactly attached or
 settled producer, can discharge the failed local turn without re-evaluating policy
-or attaching again. Planned attachment compares the complete retained planning
+or attaching again. A planning turn refused before its plan is retained, with the
+transaction rolled back, reports the refusal and discharges itself: it stored nothing.
+Planned attachment compares the complete retained planning
 operation as well as the admission operation and generation; matching the request
 alone is insufficient. These historical reads do not grant execution authority.
 Failed producer execution, wait servicing, request expiry and clarification

@@ -224,7 +224,7 @@ async def test_public_fresh_plan_creates_one_inert_child_and_admits_exactly(nati
         )
 
     required = size(command.limits.max_record_bytes)
-    with pytest.raises(ValueError, match="terminal evidence"):
+    with pytest.raises(ValueError, match="planning_bytes"):
         size(required - 1)
     assert size(required) == size(required + 1) == required
 
@@ -825,8 +825,8 @@ async def test_fresh_stage_and_existing_permit_are_retained_before_receiving_wri
 
         def reject_terminal_size(stage, *args, **kwargs):
             nonlocal reached
-            if isinstance(stage.intent.command, RequestCreationStageCommand):
-                assert permit_written
+            # The plan projects the same stage once before it is retained.
+            if permit_written and isinstance(stage.intent.command, RequestCreationStageCommand):
                 reached = True
                 # Exercise the real envelope validator after permit insertion;
                 # rejection must roll the shared transaction back completely.

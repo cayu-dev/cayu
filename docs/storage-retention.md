@@ -132,7 +132,7 @@ Transcript retention by message count remains the separate
 | `cayu_events` | Every event of every session. A tool's terminal event carries its result body. | `compact` removes text and thinking deltas and replaces large tool-result bodies (see above); `delete`. |
 | `cayu_transcript_messages` | The messages the model sees. A tool result stored once in its event is a reference here. | `compact` at the `transcript` level replaces large tool-result bodies; `delete`. |
 | `cayu_session_operations` | Exactly-once records, described below. | `delete` only. |
-| `cayu_external_contents` | Text too long for the record it belongs to: exported answers, and peer text that waits for delivery. | `delete`; peer text also goes when it is delivered or excluded. |
+| `cayu_external_contents` | Text too long for the record it belongs to: exported answers, peer text that waits for delivery, and the text and recipient prompts of collaboration requests. | `delete`; peer text also goes when it is delivered or excluded. Request text belongs to no session: it goes when its collaboration namespace is pruned. |
 | `cayu_checkpoints` | One row per session: the latest runtime checkpoint. | `delete`. |
 | `cayu_sessions`, `cayu_session_labels` | The session record, metadata and labels. | `delete`. |
 

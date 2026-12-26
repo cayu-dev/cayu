@@ -20,6 +20,7 @@ from cayu.collaboration._contracts import (
     ExactMatch,
 )
 from cayu.collaboration._request_coordinator import _initiator
+from cayu.collaboration._request_store import operation_key
 from cayu.collaboration.access import CollaborationAccessDenied
 from cayu.collaboration.participants import CollaborationCapacityExceeded, CollaborationUnavailable
 from cayu.collaboration.planning import (
@@ -119,6 +120,50 @@ async def _complete_plan_once(application, command, context, *, control, reconci
         if control:
             assert found.receipt.control == command
         return found.receipt
+
+
+async def complete_plan_by_transitions(application, store, first, then, context, monkeypatch):
+    """Lose the acknowledgement of every commit that changes the plan, and ask again.
+
+    ``first`` retains the plan. ``then`` resumes it from each state it was left in.
+    """
+    key = operation_key(first.operation)
+    original = store._transaction
+    passed = []
+    lost = False
+
+    @asynccontextmanager
+    async def lose_acknowledgement(scope, *, write):
+        nonlocal lost
+        async with original(scope, write=write) as tx:
+            before = await tx.get("request_plans", key) if write else None
+            yield tx
+            after = await tx.get("request_plans", key) if write else None
+        if before != after:
+            passed.append((after["state"], after["stage_count"], after["pending_stages"]))
+            lost = True
+            raise RuntimeError("committed planning acknowledgement lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_transaction", lose_acknowledgement)
+        patch.setattr(application._request_coordinator._owners, "observation_timeout", 180)
+        command = first
+        for _ in range(40):
+            lost = False
+            try:
+                record = await complete_plan(application, command, context)
+            except CollaborationUnavailable:
+                if not lost:
+                    raise
+            else:
+                if record.state in {"admitted", "deferred", "declined", "clarifying"} and not (
+                    record.pending_stages
+                ):
+                    return record, passed
+            command = then
+            found = await lookup_plan(application, then, context)
+            assert isinstance(found, ExactMatch) and found.receipt.receipt.command == first
+    raise AssertionError("Planning made no progress after its lost acknowledgements.")
 
 
 async def test_public_plan_cleanup_after_disablement_is_exact_and_releases_reserves(stores):
@@ -255,14 +300,15 @@ async def test_public_timer_successor_is_explicit_atomic_and_owner_timed(
         assert participant.outstanding_obligations == 0
 
 
-async def scenario(store, decision, *, limits=None, reg=None):
+async def scenario(store, decision, *, limits=None, reg=None, ttl_ms=60_000):
     original, initial, _, recipient, request, _ = await setup(store, reg=reg)
+    request = request.model_copy(update={"ttl_ms": ttl_ms})
     registration = original._participant_coordinator._registration
     resolver = PreparationResolver(request, recipient.reference)
     accepting = app(
         store,
         registration,
-        collaboration_requests=RequestRegistration(mandates=resolver, max_ttl_ms=60000),
+        collaboration_requests=RequestRegistration(mandates=resolver, max_ttl_ms=ttl_ms),
     )
     await accepting.initialize_collaboration()
     accepted = await accepting.accept_collaboration_request(
@@ -293,7 +339,7 @@ async def scenario(store, decision, *, limits=None, reg=None):
         store,
         registration,
         collaboration_requests=RequestRegistration(
-            mandates=resolver, max_ttl_ms=60000, planning_policies=(policy,)
+            mandates=resolver, max_ttl_ms=ttl_ms, planning_policies=(policy,)
         ),
     )
     application.register_provider(provider, default=True)
@@ -787,8 +833,8 @@ async def test_public_plan_reserves_individual_cleanup_room_before_retaining_deb
     stores, monkeypatch
 ):
     from cayu.collaboration import _planning_preflight
-    from cayu.collaboration._contracts import CollaborationContractError
     from cayu.collaboration._preparation import contract_bytes
+    from cayu.collaboration.requests import RequestTooLarge
 
     store = stores()
     application, resolver, command, _, provider = await scenario(store, "defer")
@@ -819,11 +865,12 @@ async def test_public_plan_reserves_individual_cleanup_room_before_retaining_deb
     constrained = command.model_copy(
         update={"limits": command.limits.model_copy(update={"max_record_bytes": limit})}
     )
-    with pytest.raises(CollaborationContractError) as refused:
+    with pytest.raises(RequestTooLarge) as refused:
         await application.plan_collaboration_request(
             constrained, context=resolver.recipient.context
         )
-    assert "mandatory bounded cleanup" in str(refused.value.__cause__)
+    assert refused.value.reason == "planning_bytes"
+    assert refused.value.size > refused.value.limit == limit
     async with store._transaction(initialized.binding.application_scope, write=False) as tx:
         assert await store._anchor(tx, initialized, REDACTOR) == before
         assert not await tx.scan_pending_request_plans(after=None, limit=1)

@@ -6,11 +6,17 @@ import pytest
 from tests.core.test_clarification_public import (
     test_public_question_uses_real_assistant_export as run_public_question,
 )
+from tests.core.test_collaboration_request_text import with_earlier_commitment
 from tests.core.test_request_planning_contracts import _policy
-from tests.core.test_request_planning_public import complete_plan
+from tests.core.test_request_planning_public import complete_plan, complete_plan_by_transitions
 
+from cayu.agents import AgentSpec
 from cayu.collaboration._clarification_state import clarification_commitment
-from cayu.collaboration._contracts import CollaborationConflict, ExactMatch, ExactNotFound
+from cayu.collaboration._contracts import (
+    CollaborationConflict,
+    ExactMatch,
+    ExactNotFound,
+)
 from cayu.collaboration.access import CollaborationAccessDenied
 from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.collaboration.planning import (
@@ -23,6 +29,9 @@ from cayu.collaboration.planning import (
     RequestPlanningTimer,
     planning_policy_commitment,
 )
+from cayu.collaboration.request_access import PreparedAdmissionRegistration
+from cayu.collaboration.requests import RequestTooLarge
+from cayu.evals.testing import ScriptedModelProvider
 from cayu.vaults.redaction import SecretRedactor
 
 
@@ -375,6 +384,66 @@ async def test_public_planned_question_uses_export_owner_and_survives_reconstruc
                 await reader.drain_session_exports()
             if reopened is not None and backend != "memory":
                 await reopened.close()
+
+    await run_public_question(
+        backend,
+        tmp_path,
+        request,
+        monkeypatch,
+        False,
+        False,
+        False,
+        False,
+        planning_driver=driver,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
+async def test_a_planned_question_fits_first_and_resumes_under_either_commitment(
+    backend, tmp_path, request, monkeypatch
+):
+    async def driver(
+        *, application_for, collaboration, sessions, initialized, command, source, context, **_
+    ):
+        planned, policy = configured_question(initialized, command, source)
+        application = application_for(
+            collaboration,
+            sessions,
+            planning_policies=(policy,),
+            prepared_admission=PreparedAdmissionRegistration(receiver=command.question.receiver),
+        )
+        application.register_provider(ScriptedModelProvider([], name="openai"), default=True)
+        application.register_agent(AgentSpec(name="reviewer", model="gpt-test"))
+        try:
+            await application.initialize_collaboration()
+            application._request_coordinator._owners.observation_timeout = 180
+            size = 10_000
+            for _ in range(2):  # The plan's own record, then its question.
+                limits = planned.limits.model_copy(update={"max_record_bytes": size})
+                narrow = planned.model_copy(update={"limits": limits})
+                with pytest.raises(RequestTooLarge) as refused:
+                    await application.plan_collaboration_request(narrow, context=context.mandate)
+                assert refused.value.size > refused.value.limit == size
+                size = refused.value.size
+                found = await application.lookup_collaboration_plan(narrow, context=context.mandate)
+                assert isinstance(found, ExactNotFound)
+            current, earlier = await with_earlier_commitment(application, planned)
+            record, passed = await complete_plan_by_transitions(
+                application, collaboration, earlier, current, context.mandate, monkeypatch
+            )
+            assert passed == [
+                ("evaluating", 0, 0),
+                ("decided", 0, 0),
+                ("clarifying", 1, 1),
+                ("clarifying", 1, 0),
+            ]
+            assert record.receipt.command == earlier
+            opened = await application.lookup_clarification(command, context=context.mandate)
+            assert isinstance(opened, ExactMatch)
+        finally:
+            await application.drain_collaboration_requests()
+            await application.drain_session_exports()
 
     await run_public_question(
         backend,

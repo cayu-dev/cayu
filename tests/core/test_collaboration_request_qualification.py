@@ -6,7 +6,12 @@ from copy import deepcopy
 
 import pytest
 from tests.core import test_participant_identity as identity_tests
-from tests.core.test_collaboration_request_foundation import REDACTOR, public_setup
+from tests.core.test_collaboration_request_foundation import (
+    MAX_ESCAPED_AUTHORITY,
+    REDACTOR,
+    escaped_authority,
+    public_setup,
+)
 from tests.core.test_participant_identity import CONTEXT, app, create, registration
 from tests.core.test_participant_lifecycle import change
 
@@ -395,7 +400,8 @@ async def test_public_envelope_boundary_rejects_without_responsibility_or_settle
     application, resolver, values = await public_setup(store)
     initialized, request = values[1], values[4]
     hint = request.delivery_contract.model_copy(update={"object_id": "\\" * 512})
-    low, high = 0, 4096
+    # Long text is kept apart from the command. Its authority stays inside it.
+    low, high = 0, MAX_ESCAPED_AUTHORITY
     largest = None
     rejected = []
     while low <= high:
@@ -403,10 +409,11 @@ async def test_public_envelope_boundary_rejects_without_responsibility_or_settle
         probe = request.model_copy(
             update={
                 "operation": initialized.operation(f"size-{size}"),
-                "content": "\\😀" * size,
+                "content": "\\😀" * 4096,
                 "context_hint": hint,
             }
         )
+        resolver.resolution = escaped_authority(resolver.resolution, hint, size)
         # Each original request is valid. Any refusal is caused by a composed
         # command/receipt/future control envelope, not an oversized input field.
         prepare_contract(type(request), probe, redactor=REDACTOR)

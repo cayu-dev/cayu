@@ -499,6 +499,13 @@ async def native_stores(request, tmp_path):
 
         dsn = request.getfixturevalue("postgres_dsn")
         address = dsn
+        # Create the schema first. A store waits 10 seconds for an operation, and on a
+        # busy machine creating it inside the first one can take longer.
+        prepared = PostgresCollaborationStore(dsn, schema_mode=SchemaMode.CREATE)
+        try:
+            await prepared._ensure_ready()
+        finally:
+            await prepared.close()
         collaboration = PostgresCollaborationStore(dsn, schema_mode=SchemaMode.CREATE)
         sessions = PostgresSessionStore(dsn, schema_mode=SchemaMode.CREATE)
 

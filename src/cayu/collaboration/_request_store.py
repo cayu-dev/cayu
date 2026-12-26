@@ -14,13 +14,13 @@ from cayu.collaboration._contracts import (
     MAX_ENVELOPE_BYTES,
     MAX_ID_BYTES,
     CollaborationConflict,
-    CollaborationContractError,
     ExactConflict,
     ExactMatch,
     ExactNotFound,
     InitiatorBinding,
     ObjectRef,
     OperationRef,
+    measuring_contracts,
 )
 from cayu.collaboration._namespace_store import load_namespace, require_open_namespace
 from cayu.collaboration._permit_store import (
@@ -39,6 +39,12 @@ from cayu.collaboration._preparation import (
     prepare_contract,
     require_checked_contract,
     require_exact_contract,
+)
+from cayu.collaboration._request_text import (
+    as_stored,
+    compact_request,
+    put_text,
+    stored_command,
 )
 from cayu.collaboration._transaction_reads import read_record
 from cayu.collaboration.base import CollaborationStore, _Anchor, _key, _Repository, _stored_mode
@@ -69,7 +75,9 @@ from cayu.collaboration.requests import (
     RequestRef,
     RequestSelection,
     RequestSnapshot,
+    RequestTooLarge,
 )
+from cayu.sessions._external_content import ExternalContentRef
 from cayu.vaults.redaction import SecretRedactor
 
 REQUEST_CONTROL_BYTES = 4 * MAX_ENVELOPE_BYTES
@@ -125,7 +133,8 @@ async def retained_request(
     if _stored_mode(raw) != "request":
         raise CollaborationConflict("Operation key already has a different family.")
     receipt = prepare_contract(RequestReceipt, raw, redactor=redactor)
-    require_checked_contract(request, receipt.expected.intent.request, redactor=redactor)
+    stored = receipt.expected.intent.request
+    require_checked_contract(as_stored(request, stored), stored, redactor=redactor)
     require_checked_contract(initiator, receipt.expected.initiator, redactor=redactor)
     if (
         receipt.expected.source != initialized.owner
@@ -465,13 +474,24 @@ async def require_request_event(
 
 def preflight_control(snapshot: RequestSnapshot, redactor: SecretRedactor) -> None:
     """Prove mandatory terminal representations fit before retaining responsibility."""
+    # Larger probes are built only to report the size that was needed.
+    with measuring_contracts():
+        required = _largest_control_record(snapshot, redactor)
+    if required > MAX_ENVELOPE_BYTES:
+        raise RequestTooLarge("request_bytes", size=required, limit=MAX_ENVELOPE_BYTES)
+    # The actual source values still pass the workload-secret boundary.
+    prepare_contract(RequestSnapshot, snapshot, redactor=redactor)
+
+
+def _largest_control_record(snapshot: RequestSnapshot, redactor: SecretRedactor) -> int:
+    required = 0
     expected = snapshot.receipt.expected
     prepare_contract(
         ExactMatch[RequestReceipt],
         {"receipt": snapshot.receipt},
         redactor=redactor,
     )
-    prepare_contract(
+    due = prepare_contract(
         RequestDuePage,
         RequestDuePage(
             items=(snapshot,),
@@ -480,6 +500,7 @@ def preflight_control(snapshot: RequestSnapshot, redactor: SecretRedactor) -> No
         ),
         redactor=redactor,
     )
+    required = max(required, len(contract_bytes(due, redactor=redactor)))
     # Permitted one-byte control characters expand to six JSON bytes. These
     # schema-owned probes are bounds, never persisted authority or user data.
     maximum = "\x01" * MAX_ID_BYTES
@@ -576,14 +597,14 @@ def preflight_control(snapshot: RequestSnapshot, redactor: SecretRedactor) -> No
         )
         # Each representation embeds the new control initiator exactly once;
         # original request authority is already frozen and included verbatim.
-        if any(
-            len(contract_bytes(value, redactor=probe_redactor)) + initiator_slack
-            > MAX_ENVELOPE_BYTES
-            for value in (candidate, readback, closed)
-        ):
-            raise CollaborationContractError("Request cannot retain a bounded terminal control.")
-    # The actual source values still pass the workload-secret boundary.
-    prepare_contract(RequestSnapshot, snapshot, redactor=redactor)
+        required = max(
+            required,
+            *(
+                len(contract_bytes(value, redactor=probe_redactor)) + initiator_slack
+                for value in (candidate, readback, closed)
+            ),
+        )
+    return required
 
 
 async def accept_in_transaction(
@@ -629,28 +650,45 @@ async def accept_in_transaction(
     ):
         raise CollaborationConflict("Request authority expired before acceptance.")
     reference = RequestRef(owner=initialized.owner, request_id=uuid4().hex, incarnation=uuid4().hex)
-    expected = prepare_contract(
-        RequestCommand,
-        RequestCommand(
-            operation=request.operation,
-            kind=request.kind,
-            source=initialized.owner,
-            destination=initialized.owner,
-            initiator=initiator,
-            intent=RequestIntent(
-                request=request,
-                authority=authority,
-                limits=initialized.binding.limits,
-                selection=RequestSelection(
-                    reference=reference,
-                    sender=sender,
-                    recipient=recipient,
-                    accepted_at_ms=now,
-                    expires_at_ms=now + request.ttl_ms,
+    compact, text = compact_request(request)
+    # Only an oversized request grows past the envelope here, to be refused by its size.
+    with measuring_contracts():
+        expected = prepare_contract(
+            RequestCommand,
+            RequestCommand(
+                operation=request.operation,
+                kind=request.kind,
+                source=initialized.owner,
+                destination=initialized.owner,
+                initiator=initiator,
+                intent=RequestIntent(
+                    request=compact,
+                    authority=authority,
+                    limits=initialized.binding.limits,
+                    selection=RequestSelection(
+                        reference=reference,
+                        sender=sender,
+                        recipient=recipient,
+                        accepted_at_ms=now,
+                        expires_at_ms=now + request.ttl_ms,
+                    ),
                 ),
             ),
-        ),
-        redactor=redactor,
+            redactor=redactor,
+        )
+        # Each closing record holds the command twice, and its initiator.
+        required = (
+            2 * len(contract_bytes(expected, redactor=redactor)) + MAX_CONTROL_INITIATOR_BYTES
+        )
+    if required > MAX_ENVELOPE_BYTES:
+        raise RequestTooLarge("request_bytes", size=required, limit=MAX_ENVELOPE_BYTES)
+    expected = prepare_contract(
+        RequestCommand, stored_command(expected, text, redactor=redactor), redactor=redactor
+    )
+    text_bytes = (
+        await put_text(tx, request.operation, text)
+        if isinstance(expected.intent.request.content, ExternalContentRef)
+        else 0
     )
 
     def child_key() -> OperationRef:
@@ -735,7 +773,8 @@ async def accept_in_transaction(
                 + sum(
                     len(contract_bytes(value, redactor=redactor))
                     for value in (receipt, snapshot, event)
-                ),
+                )
+                + text_bytes,
             }
         ),
         redactor=redactor,

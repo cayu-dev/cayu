@@ -6,7 +6,12 @@ from dataclasses import replace
 
 import pytest
 from tests.core import test_participant_identity as identity_tests
-from tests.core.test_collaboration_request_foundation import REDACTOR, public_setup
+from tests.core.test_collaboration_request_foundation import (
+    MAX_ESCAPED_AUTHORITY,
+    REDACTOR,
+    escaped_authority,
+    public_setup,
+)
 from tests.core.test_collaboration_request_qualification import anchor
 
 from cayu.collaboration._contracts import CollaborationContractError, ExactMatch
@@ -322,7 +327,7 @@ async def test_escaped_control_boundary_settles_admitted_requests(stores, monkey
         )
 
     monkeypatch.setattr(policy, "authorize", administrators)
-    low, high = 0, 4096
+    low, high = 0, MAX_ESCAPED_AUTHORITY
     largest = None
     rejected = []
     original_transaction = store._transaction
@@ -345,8 +350,11 @@ async def test_escaped_control_boundary_settles_admitted_requests(stores, monkey
         probe = request.model_copy(
             update={
                 "operation": initialized.operation(f"size-{size}"),
-                "content": "\\😀" * size,
+                "content": "\\😀" * 4096,
             }
+        )
+        resolver.resolution = escaped_authority(
+            original_resolution, request.delivery_contract, size
         )
         prepare_contract(type(probe), probe, redactor=REDACTOR)
         before = await anchor(store, initialized)

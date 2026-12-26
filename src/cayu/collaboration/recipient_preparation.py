@@ -9,6 +9,7 @@ from pydantic import Field, StrictStr, field_validator, model_validator
 from cayu._validation import canonical_bounded_durable_json_bytes
 from cayu.artifacts._resource_material_types import ResourceMaterialReference
 from cayu.collaboration._contracts import (
+    MAX_ENVELOPE_BYTES,
     CollaborationContractError,
     ContractValue,
     Identifier,
@@ -25,6 +26,7 @@ from cayu.collaboration.prepared_admission import (
     prepared_profile,
 )
 from cayu.sessions._context_selection_fence import ContextViewSelectionTarget
+from cayu.sessions._external_content import ExternalContentRef
 from cayu.sessions.context_views import RecipientSessionCreationRequest, json_commitment
 from cayu.sessions.creation_fence import SessionCreationTarget
 
@@ -32,7 +34,10 @@ if TYPE_CHECKING:
     from cayu.sessions import RunRequest
     from cayu.vaults.redaction import SecretRedactor
 
-MAX_PREPARATION_REQUEST_BYTES = 16 * 1024
+#: A first run request holds the longest request text in any script, and instructions.
+MAX_PREPARATION_REQUEST_BYTES = 128 * 1024
+#: One preparation as its caller holds it, with its request escaped once more.
+MAX_PREPARATION_INPUT_BYTES = MAX_ENVELOPE_BYTES + 2 * MAX_PREPARATION_REQUEST_BYTES
 
 
 def preparation_run_request(encoded: str) -> RunRequest:
@@ -62,20 +67,26 @@ class FreshRecipientPreparation(ContractValue):
 
     SessionStore has not assigned an incarnation. The creation operation is the
     identity of this proposal; a requested public ID is never substituted for it.
+
+    A caller's preparation holds the complete ``request_json``. A plan keeps a long one
+    beside its request, and its own copies name it by digest and length instead.
     """
+
+    max_input_bytes = MAX_PREPARATION_INPUT_BYTES
 
     schema_version: VersionOne = 1
     receiver: ObjectRef
     creation: SessionCreationTarget
-    request_json: StrictStr
+    request_json: StrictStr | ExternalContentRef
     execution_profile_json: StrictStr
     historical_definition_commitment: NativeCommitment
     budget_binding_json: StrictStr
 
     @field_validator("request_json")
     @classmethod
-    def request_snapshot(cls, value: str) -> str:
-        preparation_run_request(value)
+    def request_snapshot(cls, value: str | ExternalContentRef) -> str | ExternalContentRef:
+        if type(value) is str:
+            preparation_run_request(value)
         return value
 
     @field_validator("execution_profile_json")
@@ -90,8 +101,18 @@ class FreshRecipientPreparation(ContractValue):
         prepared_budget(value)
         return value
 
+    def with_request(self, body: str) -> FreshRecipientPreparation:
+        """Rebuild and check the complete preparation from its separately kept request."""
+        if not isinstance(self.request_json, ExternalContentRef):
+            return self
+        return FreshRecipientPreparation.model_validate(
+            {**self.__dict__, "request_json": self.request_json.require(body)}
+        )
+
     @property
     def creation_request(self) -> RecipientSessionCreationRequest:
+        if type(self.request_json) is not str:
+            raise CollaborationContractError("Preparation names its request without holding it.")
         key = self.creation.creation_key
         if not key.startswith("recipient:"):
             raise CollaborationContractError("Preparation lacks a native recipient creation key.")
@@ -103,14 +124,18 @@ class FreshRecipientPreparation(ContractValue):
 
     @model_validator(mode="after")
     def coherent(self) -> FreshRecipientPreparation:
-        request = self.creation_request.participant_request
         participant = self.creation.permit.intent.request.participant
+        if type(self.request_json) is str:
+            request = self.creation_request.participant_request
+            if (
+                request.creation_key != self.creation.creation_key
+                or request.request_commitment != self.creation.request_commitment
+                or request.request.session_id != self.creation.requested_session_id
+            ):
+                raise CollaborationContractError("Recipient preparation identity conflicts.")
         budget = prepared_budget(self.budget_binding_json)
         if (
-            request.creation_key != self.creation.creation_key
-            or request.request_commitment != self.creation.request_commitment
-            or request.request.session_id != self.creation.requested_session_id
-            or self.receiver.owner != participant.owner
+            self.receiver.owner != participant.owner
             or self.receiver.revision is None
             or budget.application_scope != participant.owner.application_scope
             or json_commitment(self.execution_profile_json, "execution_profile")
@@ -128,6 +153,8 @@ class ForkRecipientPreparation(ContractValue):
     for this FORK. The material-bound target is resolved and durably retained
     separately after native selection/adoption, before child creation.
     """
+
+    max_input_bytes = MAX_PREPARATION_INPUT_BYTES
 
     schema_version: VersionOne = 1
     base: FreshRecipientPreparation
@@ -198,7 +225,7 @@ def fork_blueprint_commitment(blueprint):
         canonical_bounded_durable_json_bytes(
             blueprint.model_dump(mode="json", warnings=False),
             "FORK blueprint",
-            max_bytes=64 * 1024,
+            max_bytes=MAX_PREPARATION_INPUT_BYTES,
             max_nodes=8192,
             max_nesting=64,
         ).decode()
@@ -207,6 +234,8 @@ def fork_blueprint_commitment(blueprint):
 
 class MaterialRecipientCreationPreparation(ContractValue):
     """Resolved bounded native identities; large historical material stays native."""
+
+    max_input_bytes = MAX_PREPARATION_INPUT_BYTES
 
     schema_version: VersionOne = 1
     base: FreshRecipientPreparation
@@ -288,6 +317,8 @@ def require_secret_free_preparation(value: FreshRecipientPreparation, redactor: 
         (value.execution_profile_json, MAX_PREPARED_PROFILE_BYTES),
         (value.budget_binding_json, MAX_PREPARED_BUDGET_BYTES),
     ):
+        if isinstance(encoded, ExternalContentRef):
+            continue  # Checked with its text, wherever that is read.
         document = _snapshot_document(encoded, max_bytes=bound)
         if redactor.redact_json(document) != document:
             raise CollaborationContractError("Recipient preparation contains a secret.")

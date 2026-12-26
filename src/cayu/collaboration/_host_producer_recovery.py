@@ -12,7 +12,7 @@ from cayu.collaboration._contracts import ExactMatch
 from cayu.collaboration._host_planning import lookup_host_plan
 from cayu.collaboration._planning_records import RequestPlanningRecord, RequestPlanningStageRecord
 from cayu.collaboration._planning_stages import read_stage
-from cayu.collaboration._planning_store import read_plan_in_transaction
+from cayu.collaboration._planning_store import names_retained_plan, read_plan_in_transaction
 from cayu.collaboration._preparation import contract_bytes, prepare_contract, require_exact_contract
 from cayu.collaboration._producer_contracts import ProducerOutputRegistration
 from cayu.collaboration._producer_readback import lookup_producer_registration
@@ -34,8 +34,8 @@ from cayu.collaboration.prepared_admission import (
     producer_admission_target,
     selected_view_commitment,
 )
-from cayu.collaboration.recipient_preparation import preparation_run_request
 from cayu.collaboration.requests import RequestAdmissionReceipt
+from cayu.sessions._recipient_preparation import complete_preparation
 from cayu.sessions.context_views import ParticipantSessionExecutionRequest
 
 
@@ -141,7 +141,9 @@ async def read_admitted_producer_plan(app, admission, *, context, expected_plan=
         if raw_plan is None:
             raise CollaborationUnavailable("Host production planning owner is unavailable.")
         plan = prepare_contract(RequestPlanningRecord, raw_plan, redactor=redactor)
-        if expected_plan is not None and plan.receipt.command != expected_plan:
+        if expected_plan is not None and not names_retained_plan(
+            expected_plan, plan.receipt, redactor=redactor
+        ):
             raise CollaborationUnavailable("Producer admission belongs to another exact plan.")
         found = await read_plan_in_transaction(
             store, tx, initialized, plan.receipt.command, redactor=redactor
@@ -202,9 +204,11 @@ async def recover_planned_execution(app, admission, *, context, expected_plan=No
     decision = plan.decision
     assert isinstance(decision, (RequestPlanningFresh, RequestPlanningFork))
     if isinstance(decision, RequestPlanningFork):
-        request = await _fork_run_request(app, target, decision.preparation.base)
+        base = await complete_preparation(app, command.expected, decision.preparation.base)
+        request = await _fork_run_request(app, target, base)
     else:
-        request = preparation_run_request(decision.preparation.request_json)
+        base = await complete_preparation(app, command.expected, decision.preparation)
+        request = base.creation_request.request
     execution = ParticipantSessionExecutionRequest(
         request=request.model_copy(update={"session_id": target.session_id}),
         session_instance_id=target.session_instance_id,

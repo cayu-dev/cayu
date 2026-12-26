@@ -458,6 +458,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "RequestRegistration": ("cayu.collaboration.request_access", "RequestRegistration"),
     "RequestSelection": ("cayu.collaboration.requests", "RequestSelection"),
     "RequestSnapshot": ("cayu.collaboration.requests", "RequestSnapshot"),
+    "RequestTooLarge": ("cayu.collaboration.requests", "RequestTooLarge"),
     "ResourceMaterialReference": (
         "cayu.artifacts._resource_material_types",
         "ResourceMaterialReference",

@@ -32,6 +32,7 @@ from cayu.collaboration.mandates import (
     MandateResolver,
     MandateRestrictions,
     PrincipalResolution,
+    ResourceSelector,
 )
 from cayu.collaboration.request_access import (
     RequestReceivingAuthorization,
@@ -823,6 +824,24 @@ class RequestResolver(MandateResolver):
         if self.denied or context != self.context:
             raise MandateDenied()
         yield self.resolution
+
+
+#: The largest ``size`` for ``escaped_authority``.
+MAX_ESCAPED_AUTHORITY = 32 * 500
+
+
+def escaped_authority(resolution, reference, size):
+    """Grow what a request's command must hold: long text would be kept apart from it."""
+    resources = tuple(
+        ResourceSelector(
+            resource=reference.model_copy(
+                update={"object_id": f"{start:05}" + "\\" * min(500, size - start)}
+            )
+        )
+        for start in range(0, size, 500)
+    )
+    mandate = resolution.chain.entries[0].model_copy(update={"resources": resources})
+    return resolution.model_copy(update={"chain": MandateChain(entries=(mandate,))})
 
 
 async def public_setup(store, *, reg=None, **kwargs):

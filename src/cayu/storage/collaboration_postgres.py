@@ -9,6 +9,7 @@ from cayu.collaboration._ownership import _MutationOwners
 from cayu.collaboration.base import CollaborationStore
 from cayu.collaboration.participants import CollaborationUnavailable
 from cayu.storage._collaboration_repository import _SQLRepository
+from cayu.storage._external_content_schema import EXTERNAL_CONTENT_REVISION
 from cayu.storage._postgres_base import _PostgresStoreBase
 
 
@@ -16,7 +17,7 @@ class PostgresCollaborationStore(_PostgresStoreBase, CollaborationStore):
     request_contract_version = 2
     planning_contract_version = 1
 
-    _min_required_revision = 111
+    _min_required_revision = EXTERNAL_CONTENT_REVISION
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)

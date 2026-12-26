@@ -109,7 +109,10 @@ class NativePlanningResourceOwner:
         from cayu.collaboration._preparation import require_exact_contract
         from cayu.collaboration.planning import RequestPlanningFork, RequestPlanningFresh
         from cayu.sessions._planning_fork_owner import NativePlanningForkOwner
-        from cayu.sessions._recipient_preparation import resolve_resource_recipient
+        from cayu.sessions._recipient_preparation import (
+            complete_preparation,
+            resolve_resource_recipient,
+        )
 
         record = prepare_contract(
             RequestPlanningRecord, record, redactor=self._app._secret_redactor
@@ -150,10 +153,15 @@ class NativePlanningResourceOwner:
                 view_stage_command(record), context=context
             )
             base = prepared.preparation
+            fresh = decision.preparation.base
         else:
-            base = decision.preparation
+            base = fresh = decision.preparation
         resolved = await resolve_resource_recipient(
-            self._app, base, tuple(references), context=context
+            self._app,
+            base,
+            tuple(references),
+            context=context,
+            complete=await complete_preparation(self._app, record.receipt.command.expected, fresh),
         )
         return _ResourceCreationReadback(
             record.receipt.command, creation_stage_command(record, preparation=resolved)

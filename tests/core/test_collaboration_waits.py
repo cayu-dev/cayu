@@ -508,8 +508,10 @@ async def test_largest_admitted_wait_stores_its_largest_terminal_record(stores):
     """Admission is a promise: no source evidence can make the election unwritable."""
     store = stores()
     application, resolver, values = await public_setup(store)
-    # Sized so that five requests almost fill the envelope and six exceed it.
-    sources = await wait_targets(application, resolver, values, 6, content="x" * 2800)
+    # Sized so that five requests almost fill the envelope and six exceed it. Longer
+    # text would be kept apart from the commands, and take no room in the wait.
+    sources = await wait_targets(application, resolver, values, 6, content="x" * 2450)
+    assert all(type(source.expected.intent.request.content) is str for source in sources)
     targets = [source.expected for source in sources]
     with pytest.raises(ValueError, match=r"wait over 6 target\(s\)"):
         wait_for(sources[0], values[1], predicate="ALL_SETTLED", targets=targets)

@@ -13,6 +13,7 @@ from cayu.collaboration._host_ownership import (
 )
 from cayu.collaboration._planning_coordinator import plan_request, service_application_plan
 from cayu.collaboration._planning_records import RequestPlanningRecord
+from cayu.collaboration._planning_store import names_retained_plan
 from cayu.collaboration._preparation import contract_bytes, prepare_contract
 from cayu.collaboration._preparation_progress import PreparationReadFailure
 from cayu.collaboration.mandates import MandateAccessContext
@@ -108,7 +109,7 @@ def start_planning(
         if type(record) is PreparationReadFailure:
             return HostReconciledResult(HostPlanningResult(False), record.error)
         record = prepare_contract(RequestPlanningRecord, record, redactor=redactor)
-        if record.receipt.command != expected:
+        if not names_retained_plan(expected, record.receipt, redactor=redactor):
             raise CollaborationUnavailable("Host planning returned another operation.")
         return HostPlanningResult(True, record)
 
@@ -117,7 +118,7 @@ def start_planning(
         if not isinstance(found, ExactMatch):
             return None
         record = prepare_contract(RequestPlanningRecord, found.receipt, redactor=redactor)
-        if record.receipt.command != expected:
+        if not names_retained_plan(expected, record.receipt, redactor=redactor):
             raise CollaborationUnavailable("Host planning readback changed its exact intent.")
         return None if planning_needs_service(record) else HostPlanningResult(False)
 

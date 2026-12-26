@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from hashlib import sha256
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, StrictInt, StrictStr, model_validator
+from pydantic import Field, StrictInt, StrictStr, field_validator, model_validator
 
 from cayu._validation import canonical_bounded_durable_json_bytes
 from cayu.collaboration._contracts import (
     MAX_DEPTH,
+    MAX_ENVELOPE_BYTES,
     MAX_NODES,
+    CollaborationContractError,
     ContractValue,
     ExpectedOperation,
     Generation,
@@ -21,6 +23,7 @@ from cayu.collaboration._contracts import (
     OwnerRef,
     admit_input,
     admitted_canonical_bytes,
+    only_reads_raw_input,
     snapshot_input,
 )
 from cayu.collaboration._permits import PermitCommand, PermitReceipt
@@ -42,10 +45,43 @@ from cayu.collaboration.prepared_admission import (
     NativeCommitment,
     PreparedRecipientAdmission,
 )
+from cayu.sessions._external_content import ExternalContentRef
 
 Millis = Annotated[StrictInt, Field(ge=1, le=2**53 - 1)]
 MAX_CONTROL_INITIATOR_BYTES = 8 * 1024
 MAX_REQUEST_CLARIFICATIONS = 32
+MAX_REQUEST_TEXT_CHARACTERS = 16_384
+
+RequestSizeReason = Literal[
+    "text_characters", "request_bytes", "prompt_bytes", "policy_bytes", "planning_bytes"
+]
+
+
+class RequestTooLarge(CollaborationContractError):
+    """A request, or a recipient's plan for it, does not fit. Nothing was shortened.
+
+    A refused acceptance stores nothing. A plan is refused before it is stored when its
+    records can be sized by then, and leaves no plan, permit or reservation. Two can't: a
+    plan with resources learns the size of its later stages from the acquired material, and
+    observers registered later take room from the admission. A plan refused at such a stage
+    is already stored: cancel it, and its request can then be closed.
+    ``reason`` names the limit; ``size`` is what was needed, or the least it can be.
+    """
+
+    def __init__(self, reason: RequestSizeReason, *, size: int, limit: int) -> None:
+        subject, unit = {
+            "text_characters": ("The request's text", "characters"),
+            "request_bytes": ("The largest record of this request", "bytes"),
+            "prompt_bytes": ("The recipient's first run request", "bytes"),
+            "policy_bytes": ("The planning policy", "bytes"),
+            "planning_bytes": ("The largest record of this plan", "bytes"),
+        }[reason]
+        super().__init__(
+            f"{subject} needs at least {size} {unit}, over the limit of {limit} ({reason})."
+        )
+        self.reason = reason
+        self.size = size
+        self.limit = limit
 
 
 class RequestAlias(ContractValue):
@@ -55,12 +91,33 @@ class RequestAlias(ContractValue):
     alias: Identifier
 
 
+def require_request_text(value: object) -> None:
+    """Refuse longer text by name. A digest's byte length can't exceed four per character."""
+    size, limit = 0, MAX_REQUEST_TEXT_CHARACTERS
+    if type(value) is str:
+        size = len(value)
+    elif isinstance(value, ExternalContentRef):
+        size = -(-value.byte_length // 4)
+    if size > limit:
+        raise RequestTooLarge("text_characters", size=size, limit=limit)
+
+
 class CollaborationRequest(ContractValue):
+    """A request as its sender submits it, and as every record of it repeats it.
+
+    Submit the complete text. A retained request whose text is too long for the records
+    that repeat it names the text by digest and length instead;
+    ``CayuApp.read_collaboration_request_text`` returns it.
+    """
+
+    # The submitted text can exceed the envelope once escaped. It is never stored so.
+    max_input_bytes = MAX_ENVELOPE_BYTES + 6 * MAX_REQUEST_TEXT_CHARACTERS
+
     operation: OperationRef
     kind: Literal["question", "contribution"]
     sender: ParticipantRef
     target: ParticipantRef | RequestAlias
-    content: str = Field(max_length=8192)
+    content: str | ExternalContentRef
     inputs: tuple[ObjectRef, ...] = Field(max_length=32)
     context_hint: ObjectRef | None
     delivery_contract: ObjectRef
@@ -69,6 +126,21 @@ class CollaborationRequest(ContractValue):
     disclosure_policy: ObjectRef
     ttl_ms: Millis
     cancellation: Literal["detach", "stop"]
+
+    @model_validator(mode="before")
+    @classmethod
+    @only_reads_raw_input
+    def named_text_limit(cls, value: Any) -> Any:
+        # Before the input bound, which names neither the limit nor the size.
+        if type(value) is dict:
+            require_request_text(value.get("content"))
+        return value
+
+    @field_validator("content")
+    @classmethod
+    def bounded_text(cls, value: str | ExternalContentRef) -> str | ExternalContentRef:
+        require_request_text(value)
+        return value
 
     @model_validator(mode="after")
     def exact_intent(self) -> CollaborationRequest:

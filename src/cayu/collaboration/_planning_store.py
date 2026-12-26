@@ -40,6 +40,7 @@ from cayu.collaboration._request_store import (
     operation_key,
     retained_request,
 )
+from cayu.collaboration._request_text import put_text, stored_policy
 from cayu.collaboration._transaction_reads import read_record
 from cayu.collaboration.access import CollaborationAccessDenied
 from cayu.collaboration.base import _Anchor, _stored_mode
@@ -57,7 +58,11 @@ from cayu.collaboration.planning import (
     RequestPlanningTimer,
     planning_policy_commitment,
 )
-from cayu.collaboration.requests import RequestAdmissionCommand, RequestAdmissionReceipt
+from cayu.collaboration.requests import (
+    RequestAdmissionCommand,
+    RequestAdmissionReceipt,
+    RequestTooLarge,
+)
 
 if TYPE_CHECKING:
     from cayu.collaboration.base import CollaborationStore, _Repository
@@ -68,7 +73,7 @@ if TYPE_CHECKING:
 def _bytes(value, limit: int, redactor: SecretRedactor) -> int:
     size = len(contract_bytes(value, redactor=redactor))
     if size > limit:
-        raise CollaborationContractError("Planning record exceeds its admitted byte ceiling.")
+        raise RequestTooLarge("planning_bytes", size=size, limit=limit)
     return size
 
 
@@ -136,6 +141,31 @@ async def read_plan_events(tx, record: RequestPlanningRecord, *, redactor):
     return tuple(events)
 
 
+def names_retained_plan(
+    expected: RequestPlanningRequest, receipt: RequestPlanningReceipt, *, redactor: SecretRedactor
+) -> bool:
+    """Whether ``expected`` is the retained command, or that command with a new policy digest.
+
+    Earlier versions kept long prompts in the policy and committed to it whole. A caller
+    that computes the commitment again now still names the same policy, and the same plan.
+    What follows the lookup uses ``receipt.command``: stages and events commit to it.
+    The commitment also checks the policy with the current redactor, so it is computed
+    for either name.
+    """
+    return _names_plan(
+        expected, receipt.command, planning_policy_commitment(receipt.policy, redactor=redactor)
+    )
+
+
+def _names_plan(
+    expected: RequestPlanningRequest, command: RequestPlanningRequest, commitment: str
+) -> bool:
+    return expected == command or (
+        expected.policy_sha256 == commitment
+        and expected.model_copy(update={"policy_sha256": command.policy_sha256}) == command
+    )
+
+
 async def read_plan_in_transaction(
     store: CollaborationStore,
     tx: _Repository,
@@ -161,7 +191,7 @@ async def read_plan_in_transaction(
     if _stored_mode(raw) != "request_plan":
         return ExactConflict()
     receipt = prepare_contract(RequestPlanningReceipt, raw, redactor=redactor)
-    planning_policy_commitment(receipt.policy, redactor=redactor)
+    commitment = planning_policy_commitment(receipt.policy, redactor=redactor)
     record = await read_record(tx, RequestPlanningRecord, "request_plans", key, redactor=redactor)
     if receipt.command.operation != expected.operation:
         raise CollaborationUnavailable("Planning operation index contradicts its receipt.")
@@ -347,7 +377,7 @@ async def read_plan_in_transaction(
         from cayu.collaboration._prepared_admission_store import require_prepared_admission_evidence
 
         await require_prepared_admission_evidence(tx, admitted, redactor=redactor)
-    if command != expected:
+    if not _names_plan(expected, receipt.command, commitment):
         return ExactConflict()
     return ExactMatch[RequestPlanningRecord](receipt=record)
 
@@ -419,10 +449,20 @@ async def retain_plan_in_transaction(
     if not isinstance(found, ExactNotFound):
         raise CollaborationUnavailable("Planning history is unavailable for a new operation.")
     policy = prepare_contract(ConfiguredRequestPlanningPolicy, policy, redactor=redactor)
-    if policy.reference != command.policy or (
-        planning_policy_commitment(policy, redactor=redactor) != command.policy_sha256
-    ):
+    prompts: tuple[str, ...] = ()
+    if planning_policy_commitment(policy, redactor=redactor) == command.policy_sha256:
+        policy, prompts = stored_policy(policy, redactor=redactor)
+    elif sha256(contract_bytes(policy, redactor=redactor)).hexdigest() != command.policy_sha256:
+        # The second digest covers a policy committed before long prompts were kept apart.
+        # A plan for that command keeps the policy whole, as the digest says.
         raise CollaborationConflict("Planning policy differs from the exact expected registration.")
+    if policy.reference != command.policy:
+        raise CollaborationConflict("Planning policy differs from the exact expected registration.")
+    from cayu.collaboration._planning_preflight import (
+        preflight_plan_control,
+        preflight_plan_stages,
+    )
+
     anchor = await store._anchor(tx, initialized, redactor)
     await require_open_namespace(tx, anchor, command.operation, redactor)
     parent, now = await _require_current_input(store, tx, initialized, command, redactor)
@@ -448,6 +488,7 @@ async def retain_plan_in_transaction(
     if await tx.get("operations", operation_key(command.admission_operation)) is not None:
         raise CollaborationConflict("Proposed admission operation is already occupied.")
     event = _event(command, anchor.event_sequence + 1, "plan_retained", redactor)
+    preflight_plan_stages(command, policy, initialized, parent, event, now, redactor=redactor)
     receipt = prepare_contract(
         RequestPlanningReceipt,
         RequestPlanningReceipt(command=command, policy=policy, retained_at_ms=now, event=event),
@@ -475,8 +516,8 @@ async def retain_plan_in_transaction(
     retained = sum(
         _bytes(item, command.limits.max_record_bytes, redactor) for item in (receipt, record, event)
     )
-    from cayu.collaboration._planning_preflight import preflight_plan_control
-
+    for prompt in prompts:
+        retained += await put_text(tx, command.expected.operation, prompt)
     preflight_plan_control(record)
     updated = prepare_contract(
         _Anchor,
@@ -654,6 +695,7 @@ async def retain_decision_in_transaction(
     if not isinstance(found, ExactMatch):
         raise CollaborationConflict("Exact retained planning intent is unavailable.")
     prior = found.receipt
+    expected = prior.receipt.command
     proposal = prepare_contract(type(proposal), proposal, redactor=redactor)
     if prior.decision is not None:
         require_exact_contract(prior.decision, proposal, redactor=redactor)
@@ -750,6 +792,7 @@ async def apply_local_decision_in_transaction(
     if not isinstance(found, ExactMatch):
         raise CollaborationConflict("Exact planning intent is unavailable.")
     prior = found.receipt
+    expected = prior.receipt.command
     if (
         isinstance(prior.decision, (RequestPlanningFresh, RequestPlanningFork))
         and prior.state == "preparing"
