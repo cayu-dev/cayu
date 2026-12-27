@@ -120,7 +120,7 @@ def test_server_exposes_pending_knowledge_review_endpoints() -> None:
 
     conflict = client.post("/api/knowledge/pending_git/reject")
     assert conflict.status_code == 409
-    assert "not 'pending'" in conflict.json()["detail"]
+    assert "it isn't pending" in conflict.json()["detail"]
 
     stale_detail = client.get("/api/knowledge/pending/pending_git")
     assert stale_detail.status_code == 409

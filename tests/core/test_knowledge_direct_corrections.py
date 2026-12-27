@@ -378,7 +378,13 @@ async def test_a_waiting_proposal_stays_with_a_person_when_the_setting_changes(e
 
 async def test_a_dropped_proposal_is_not_published_by_a_check(env) -> None:
     await env.producer(_checks(wrong="propose")).scan()
-    await env.workflow().reject(knowledge_correction_id(NOTE, REASON))
+    await env.workflow().reject(
+        knowledge_correction_id(NOTE, REASON),
+        expected_revision=1,
+        operation_id="drop",
+        reviewer_identity="person-two",
+        reviewer_version="1",
+    )
     # Whatever the finder's scope admits, at use and on the schedule: the drop is read as
     # a reviewer of that scope reads it.
     checks = _checks(wrong="correct")

@@ -286,9 +286,7 @@ def test_more_evidence_than_a_reviewer_can_decide_on_is_not_routed_to_review(wit
         for entry_id in ("kept", "dropped"):
             await publish(entry_id, 9 * 1024)
         await workflow.approve("kept", operation_id="keep", **_REVIEWER)
-        await workflow.reject_reviewed(
-            "dropped", expected_revision=1, operation_id="drop", **_REVIEWER
-        )
+        await workflow.reject("dropped", expected_revision=1, operation_id="drop", **_REVIEWER)
         kept = await store.read_evidence("kept", max_records=100, max_bytes=1024 * 1024)
         assert (kept.entry_revision, len(kept.evidence)) == (2, 100)
 
@@ -310,7 +308,7 @@ def test_a_decision_an_earlier_release_recorded_is_still_verified(with_store, de
             )
 
         workflow = KnowledgeReviewWorkflow(store, access_scope=_SCOPE)
-        decide = workflow.reject_reviewed if decision == "drop" else workflow.archive_reviewed
+        decide = workflow.reject if decision == "drop" else workflow.archive_reviewed
         store.read_evidence = as_an_earlier_release
         given = {"expected_revision": 1, "operation_id": "decide", **_REVIEWER}
         await decide("rule", **given)

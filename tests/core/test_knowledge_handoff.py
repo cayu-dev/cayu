@@ -139,7 +139,13 @@ async def test_pending_proposals_are_handed_over_without_their_content() -> None
     store = InMemoryKnowledgeStore(
         [proposal("lesson", expires_at=expires), proposal("kept")], access_scope=SCOPE
     )
-    await KnowledgeReviewWorkflow(store).reject("kept")
+    await KnowledgeReviewWorkflow(store).reject(
+        "kept",
+        expected_revision=1,
+        operation_id="drop",
+        reviewer_identity="person-two",
+        reviewer_version="1",
+    )
     app = app_with(receiver, store)
     try:
         await handoff_of(app).reconcile_once()
@@ -176,7 +182,13 @@ async def test_nothing_is_sent_until_knowledge_changes() -> None:
         other = app_with(receiver, store)
         await handoff_of(other).reconcile_once()
         assert len(receiver.knowledge) == 1
-        await KnowledgeReviewWorkflow(store).reject("one")
+        await KnowledgeReviewWorkflow(store).reject(
+            "one",
+            expected_revision=1,
+            operation_id="drop",
+            reviewer_identity="person-two",
+            reviewer_version="1",
+        )
         await handoff_of(app).hand_off_changes()
         assert set(receiver.held) == {inbox_knowledge_item_id("two", 1)}
         await other.aclose()

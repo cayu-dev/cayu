@@ -124,7 +124,6 @@ from cayu.execution_profiles import (
     ExecutionProfileAdoptionIntent,
 )
 from cayu.knowledge.activation_contracts import KnowledgeActivationConflict, KnowledgeReviewApproval
-from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 from cayu.knowledge.records import (
     MAX_KNOWLEDGE_ACTIVATION_IDENTITY_BYTES,
     KnowledgeChunk,
@@ -214,9 +213,8 @@ from cayu.server._inbox_routes import register_inbox_routes
 from cayu.server._judge_calibration_routes import register_judge_calibration_routes
 from cayu.server._kept_knowledge import (
     KNOWLEDGE_REVIEWER_VERSION,
+    drop_proposal,
     register_kept_knowledge,
-    reviewed_decision_entry,
-    reviewed_decision_revision,
     settle_kept_correction,
 )
 from cayu.server._knowledge_additions import register_knowledge_addition
@@ -495,8 +493,8 @@ from cayu.sessions.topology import (
 from cayu.sessions.trace import SessionTraceReader
 from cayu.sessions.transcript_queries import TranscriptQuery
 from cayu.sessions.usage import UsageRollupQuery
-from cayu.storage._knowledge_rejection import DROP_OPERATION_ANNOTATION, KnowledgeReviewRejection
-from cayu.storage.knowledge_review import KnowledgeCorrectionKept, KnowledgeReviewWorkflow
+from cayu.storage._knowledge_rejection import KnowledgeReviewRejection
+from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 from cayu.tasks.creation import TaskCreate, task_create_with_runtime_invocation
 from cayu.tasks.queries import TaskOrder, TaskQuery
 from cayu.tasks.records import (
@@ -9719,19 +9717,16 @@ def create_router(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         await settle_kept_correction(cayu_app, result)
         cayu_app._knowledge_decided()
-        reason = kept_correction = None
+        kept_correction = None
         if isinstance(result, KnowledgeReviewApproval):
             recorded = result.receipt.authority.decision.annotations.get("reason")
             reason = recorded if type(recorded) is str else None
-            entry = result.entry
         elif isinstance(result, KnowledgeReviewRejection):
-            reason, entry = result.decision.reason, result.entry
-        elif isinstance(result, KnowledgeCorrectionKept):  # the revision it became
-            reason, entry, kept_correction = result.reason, result.entry, entry_id
-        else:
-            entry = result
+            reason = result.decision.reason
+        else:  # a KnowledgeCorrectionKept: the revision it became
+            reason, kept_correction = result.reason, entry_id
         return {
-            **_serialize_reviewed_knowledge_entry(entry),
+            **_serialize_reviewed_knowledge_entry(result.entry),
             "reason": cayu_app.redact_json(reason),
             "kept_correction": kept_correction,
         }
@@ -9878,53 +9873,23 @@ def create_router(
         workflow = _knowledge_review_workflow()
         await _require_knowledge_access(auth_context, workflow, entry_id)
         reason = None if body is None else body.reason
-        if reason is None and idempotency_key is None:
-            return await _apply_knowledge_review_action(workflow.reject, entry_id)
-        # A reason or a retry key: archive the proposal with its reviewer and reason bound
-        # to the archived revision, as the inbox's drop does, so a retry replays it.
+        # The archived revision records the reviewer and the reason, as the inbox's drop
+        # does, so a retry under the same key replays it.
         operation_id = idempotency_key or f"server-knowledge-drop-{uuid4().hex}"
         reviewer_identity, reviewer_annotations = _knowledge_reviewer_attribution(auth_context)
 
-        async def reject_reviewed(item_id: str) -> KnowledgeReviewRejection:
-            entry = await reviewed_decision_entry(workflow, item_id, operation_id)
-            if entry is None:
-                raise KeyError(f"Knowledge entry {item_id!r} does not exist.")
-            # The archived entry a replay reads isn't the one checked before.
-            await inbox_gate.require_knowledge(auth_context, entry)
-            try:
-                revision = await reviewed_decision_revision(
-                    workflow,
-                    entry,
-                    operation_id,
-                    expected_revision=None,
-                    from_status=KnowledgeStatus.PENDING,
-                )
-                rejected = await workflow.reject_reviewed(
-                    item_id,
-                    expected_revision=revision,
-                    operation_id=operation_id,
-                    reviewer_identity=reviewer_identity,
-                    reviewer_version=KNOWLEDGE_REVIEWER_VERSION,
-                    reason=cayu_app.redact_json(reason),
-                    # Named so the inbox can verify this drop by its receipt.
-                    annotations={
-                        **reviewer_annotations,
-                        DROP_OPERATION_ANNOTATION: operation_id,
-                    },
-                )
-            except KnowledgePublicationConflict as exc:
-                raise ValueError(
-                    f"Knowledge entry {item_id!r} can't be dropped under this operation ID: "
-                    "it isn't pending, or the operation recorded a different decision."
-                ) from exc
-            except NotImplementedError:
-                raise HTTPException(
-                    status_code=501,
-                    detail="This store can't record a reason or replay a drop.",
-                ) from None
-            return rejected
+        async def drop(item_id: str) -> KnowledgeReviewRejection:
+            return await drop_proposal(
+                workflow,
+                item_id,
+                authorize=partial(inbox_gate.require_knowledge, auth_context),
+                operation_id=operation_id,
+                reviewer_identity=reviewer_identity,
+                reason=cayu_app.redact_json(reason),
+                annotations=reviewer_annotations,
+            )
 
-        return await _apply_knowledge_review_action(reject_reviewed, entry_id)
+        return await _apply_knowledge_review_action(drop, entry_id)
 
     register_kept_knowledge(
         bounded_control_plane_router,

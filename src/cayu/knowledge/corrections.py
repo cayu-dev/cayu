@@ -27,7 +27,7 @@ no pending entries can't write one or see it.
 The knowledge store keeps the proposal and what became of it, until the entry is
 deleted: ``KnowledgeReviewWorkflow.kept_correction`` reads who kept it, when and why,
 and ``KnowledgeReviewWorkflow.archived_decision`` who dropped it with
-``reject_reviewed`` and why. An application needs no table of suggested fixes or of the
+``reject`` and why. An application needs no table of suggested fixes or of the
 decisions on them.
 
 With ``KnowledgeChecks(wrong="correct")``, or where the application's rule for new

@@ -20757,18 +20757,19 @@ Normal search/list queries exclude pending entries, while reviewer/app code can
 query pending entries through the store API. `KnowledgeReviewWorkflow` is the
 built-in app-side helper for this path: it lists pending entries inside a
 configured namespace/label scope, approves an exact pending revision with an
-explicit operation ID and reviewer identity/version, and rejects pending entries
-by moving them to `archived`. Approval atomically appends the active successor,
+explicit operation ID and reviewer identity/version, and rejects an exact pending
+revision under the same three by moving it to `archived`. Approval atomically appends the active successor,
 preserves evidence, and records matching publication and activation receipts with
 immutable reviewer attribution. An exact retry
 returns the original approval without rerunning generation, evaluation, or an
 automatic activation policy. It is not a model-facing tool.
-`reject_reviewed` archives a pending proposal and `archive_reviewed` archives a
+`reject` archives a pending proposal and `archive_reviewed` archives a
 kept (active) revision; both publish the archived successor through
 `publish_entry_revision` with the reviewer, version, optional reason and
 annotations in its metadata (`cayu:review_rejection` or `cayu:review_archive`),
 authenticated by the publication receipt of the operation ID, so an exact retry
-replays and a different decision under that ID conflicts. The workflow's access scope
+replays and a different decision under that ID conflicts. The reviewer of a rejection no
+person made is the name of the rule or pass that made it. The workflow's access scope
 needn't admit archived entries: as `append_entry_revision` does, `publish_entry_revision`
 lets a scope that admits the current revision publish its archived or deleted successor
 (a new entry must still fit the scope in full), so an agent's recall scope (active and

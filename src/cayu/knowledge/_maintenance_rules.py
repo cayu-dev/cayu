@@ -146,6 +146,26 @@ def _require_knowledge_maintenance_source_evidence(
             raise ValueError("Maintenance proposal evidence does not bind its source revision.")
 
 
+_REJECTED_REPLACEMENT_RETIREMENTS = frozenset(
+    {
+        (KnowledgeStatus.PENDING, KnowledgeStatus.ARCHIVED),
+        (KnowledgeStatus.PENDING, KnowledgeStatus.DELETED),
+        (KnowledgeStatus.ARCHIVED, KnowledgeStatus.DELETED),
+    }
+)
+
+
+def _retires_rejected_replacement(
+    current: KnowledgeEntry, successor: KnowledgeEntry, *, operation: str
+) -> bool:
+    """Whether a status change only takes a rejected proposal's replacement out of use."""
+
+    return (
+        operation in {"delete_entry", "transition_entry_status"}
+        and (current.status, successor.status) in _REJECTED_REPLACEMENT_RETIREMENTS
+    )
+
+
 def _knowledge_maintenance_successors(
     proposal: KnowledgeMaintenanceProposal,
     replacement: KnowledgeEntry,

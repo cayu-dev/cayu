@@ -276,7 +276,13 @@ def test_review_workflow_rejects_pending_entry_as_archived() -> None:
             access_scope=_ACCESS_SCOPE,
         )
         workflow = KnowledgeReviewWorkflow(store, namespace="project:cayu")
-        rejected = await workflow.reject("pending_bad")
+        rejected = await workflow.reject(
+            "pending_bad",
+            expected_revision=1,
+            operation_id="drop",
+            reviewer_identity="person-two",
+            reviewer_version="1",
+        )
         active_search = await store.search(
             KnowledgeQuery(text="proposed fact", namespace="project:cayu")
         )
@@ -286,7 +292,11 @@ def test_review_workflow_rejects_pending_entry_as_archived() -> None:
                 statuses=[KnowledgeStatus.ARCHIVED],
             )
         )
-        return rejected, active_search, archived_list
+        with pytest.raises(TypeError, match="reviewer_identity"):
+            await workflow.reject("other", expected_revision=1, operation_id="drop-2")
+        decision = await workflow.archived_decision(rejected.entry)
+        assert decision == {"decision": "drop", "decided_by": "person-two", "reason": None}
+        return rejected.entry, active_search, archived_list
 
     rejected, active_search, archived_list = asyncio.run(run())
 

@@ -1396,13 +1396,13 @@ entries go. The knowledge change log records each removal. Members cannot prune.
 `POST /api/knowledge/{entry_id}/approve` and `/reject` take an optional JSON body
 `{"reason": "..."}`, and both take `Idempotency-Key`. Keep records the redacted reason
 in its activation receipt's reviewer annotations, where the inbox's Keep records it.
-A Drop with a reason or a key is a reviewed rejection, the same as the inbox's Drop:
-the archived revision records the reviewer and reason in its `cayu:review_rejection`
+Every Drop is a reviewed rejection, the same as the inbox's Drop: the archived revision
+records the reviewer, and the reason if there is one, in its `cayu:review_rejection`
 metadata, and a retry under the same key replays it. The inbox then shows that proposal
 as dropped, with its reviewer and reason, once it verifies the drop's publication
-receipt. A Drop with neither archives the
-proposal as before, without attribution. Both responses carry the recorded `reason`,
-or null.
+receipt. Without authentication the reviewer is `cayu:trusted-local-development`, which
+names the server's mode and no person. A store without `publish_entry_revision` can't
+record a Drop and answers 501. Both responses carry the recorded `reason`, or null.
 
 Full-access callers add an entry with `POST /api/knowledge` and
 `{"text": "...", "kind": "policy", "title": "...", "labels": {"organization": "acme"}}`
@@ -1564,8 +1564,8 @@ activation receipt. Keep records authenticated reviewer attribution. Drop archiv
 a pending proposal through the rejection workflow. Archive retires a kept (active)
 entry, so `search_knowledge` no longer finds it, and requires `--reason`; `--revision N`
 archives only if the entry is still at revision N. All three take `--operation-id`
-(required for keep) and `--reason`; with either, drop and archive record the reviewer
-and reason on the archived revision, and repeating the same command with the same
+(required for keep) and `--reason`. A drop always records the reviewer on the archived
+revision, and an archive does with either option; repeating the same command with the same
 operation ID replays it instead of reporting a conflict. Archive needs full access; on
 a Cloud Agent the CLI uses the Agent's operator login, which has it. An Agent on a Cayu
 from before reasons makes the keep or drop without one, and the CLI warns that it

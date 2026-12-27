@@ -156,7 +156,7 @@ async def test_the_same_edit_is_proposed_once_whatever_became_of_it(store) -> No
     first = await propose()
     again = await propose()
     assert (again.outcome, again.proposal_id) == ("already_proposed", first.proposal_id)
-    await _workflow(store).reject_reviewed(
+    await _workflow(store).reject(
         first.proposal_id,
         expected_revision=1,
         operation_id="drop-1",

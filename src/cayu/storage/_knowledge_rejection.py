@@ -7,6 +7,7 @@ decision in its metadata, bound to the publication receipt of the operation that
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -23,7 +24,6 @@ from cayu.knowledge._revision_rules import _copy_chunks_for_revision, _copy_evid
 from cayu.knowledge.activation_contracts import (
     MAX_KNOWLEDGE_ACTIVATION_CHUNKS,
     MAX_KNOWLEDGE_ACTIVATION_EVIDENCE_RECORDS,
-    MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES,
     _evidence_an_activation_binds,
 )
 from cayu.knowledge.publication_contracts import (
@@ -39,18 +39,20 @@ from cayu.knowledge.records import (
     KnowledgeStatus,
     copy_knowledge_entry,
 )
+from cayu.knowledge.scopes import KnowledgeAccessDenied
 
 if TYPE_CHECKING:
     from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
 
 REJECTION_METADATA_KEY = "cayu:review_rejection"
 ARCHIVE_METADATA_KEY = "cayu:review_archive"
-#: The decision annotation a reviewed drop through the knowledge routes names its operation
-#: in, so the inbox can find and verify that operation's receipt.
+#: The reviewer annotation in which a drop through ``/knowledge/{id}/reject`` names its
+#: operation, for stores that find a receipt only by operation ID.
 DROP_OPERATION_ANNOTATION = "operation_id"
 #: The most chunk text a reviewed archive copies into the archived revision. A kept entry
 #: can be far larger than a proposal (an indexed document keeps up to 1,000 chunks of
-#: about 4,000 bytes by default), so the archive isn't held to the proposal bound.
+#: about 4,000 bytes by default), so the archive isn't held to the bound of an approval. A
+#: rejection isn't either: a proposal too large to approve can still be turned down.
 MAX_KNOWLEDGE_ARCHIVE_MATERIAL_BYTES = 64 * 1024 * 1024
 
 
@@ -71,7 +73,7 @@ class _ReviewedKind:
 _REJECTION = _ReviewedKind(
     KnowledgeStatus.PENDING,
     REJECTION_METADATA_KEY,
-    MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES,
+    MAX_KNOWLEDGE_ARCHIVE_MATERIAL_BYTES,
     "proposal_unavailable",
 )
 _ARCHIVE = _ReviewedKind(
@@ -114,6 +116,47 @@ class KnowledgeReviewRejection:
     receipt: KnowledgePublicationReceipt
 
 
+def records_only_a_rejection(
+    current: KnowledgeEntry,
+    successor: KnowledgeEntry,
+    *,
+    current_chunks: list[KnowledgeChunk],
+    chunks: list[KnowledgeChunk],
+    current_evidence: list[KnowledgeEvidence],
+    evidence: list[KnowledgeEvidence],
+) -> bool:
+    """Whether publishing ``successor`` drops pending ``current`` as ``reject`` does:
+    archived with a reviewer's decision, and otherwise the same entry, chunks and evidence.
+
+    The stores ask it for a replacement whose maintenance proposal was rejected, which may
+    leave use but not change.
+    """
+
+    recorded = successor.metadata.get(REJECTION_METADATA_KEY)
+    try:
+        KnowledgeRejectionDecision.model_validate(recorded)
+    except ValueError:
+        return False
+    if current.status is not KnowledgeStatus.PENDING or successor != current.model_copy(
+        update={
+            "revision": current.revision + 1,
+            "status": KnowledgeStatus.ARCHIVED,
+            "updated_at": successor.updated_at,
+            "metadata": {**current.metadata, REJECTION_METADATA_KEY: recorded},
+        }
+    ):
+        return False
+    copied_chunks = _copy_chunks_for_revision(current_chunks, successor)
+    copied_evidence = _copy_evidence_for_revision(
+        current_evidence, entry=successor, previous_chunks=current_chunks, chunks=copied_chunks
+    )
+    return _by_id(chunks) == _by_id(copied_chunks) and _by_id(evidence) == _by_id(copied_evidence)
+
+
+def _by_id(records: Sequence[KnowledgeChunk | KnowledgeEvidence]) -> dict[str, Any]:
+    return {record.id: record for record in records}
+
+
 async def _prepare(
     workflow: KnowledgeReviewWorkflow,
     entry_id: str,
@@ -121,7 +164,7 @@ async def _prepare(
     decision: KnowledgeRejectionDecision,
     updated_at: datetime,
     operation_id: str,
-    kind: _ReviewedKind = _REJECTION,
+    kind: _ReviewedKind,
 ) -> tuple[str, KnowledgeEntry, list[KnowledgeChunk], list[KnowledgeEvidence], str]:
     # Once the decision is recorded the entry is archived, and a replay reads the revision
     # it archived from through the review scope; a fresh decision reads it as it decides.
@@ -257,16 +300,28 @@ async def archive_reviewed(
 ) -> KnowledgeReviewRejection:
     """Archive kept revision ``revision`` with the reviewer's decision bound to it."""
 
-    return await reject_reviewed(workflow, entry_id, revision, operation_id, decision, _ARCHIVE)
+    return await _publish_reviewed(workflow, entry_id, revision, operation_id, decision, _ARCHIVE)
 
 
-async def reject_reviewed(
+async def reject(
     workflow: KnowledgeReviewWorkflow,
     entry_id: str,
     revision: int,
     operation_id: str,
     decision: KnowledgeRejectionDecision,
-    kind: _ReviewedKind = _REJECTION,
+) -> KnowledgeReviewRejection:
+    """Archive proposal ``revision`` with the reviewer's decision bound to it."""
+
+    return await _publish_reviewed(workflow, entry_id, revision, operation_id, decision, _REJECTION)
+
+
+async def _publish_reviewed(
+    workflow: KnowledgeReviewWorkflow,
+    entry_id: str,
+    revision: int,
+    operation_id: str,
+    decision: KnowledgeRejectionDecision,
+    kind: _ReviewedKind,
 ) -> KnowledgeReviewRejection:
     # Revalidate before serialization: post-construction mutation must not be
     # serialized into warnings or alter the exact request behind the caller.
@@ -301,8 +356,9 @@ async def reject_reviewed(
             operation_id=operation_id,
             expected_revision=revision,
         )
-    except KnowledgePublicationConflict:
-        # Concurrent identical decisions can choose different server timestamps.
+    except (KnowledgePublicationConflict, KnowledgeAccessDenied):
+        # Concurrent identical decisions can choose different server timestamps, and the
+        # one that commits first archives the entry, which this scope may not admit.
         # Reconcile only a fully verified receipt with the same caller tuple.
         prior = await load_review_rejection(workflow, entry_id, revision, operation_id, kind)
         if prior is None or not _same_decision(prior.decision, decision):
@@ -326,7 +382,48 @@ async def verified_review_decision(
 ) -> dict[str, Any]:
     """The reviewed archive or drop that published archived revision ``entry``: its
     ``decision`` (``archive`` or ``drop``), ``decided_by`` and ``reason``, each ``None``
-    when no verified reviewed decision did.
+    when no verified reviewed decision did (``_verified_decision``)."""
+
+    for kind, decision in ((_ARCHIVE, "archive"), (_REJECTION, "drop")):
+        verified = await _verified_decision(workflow, entry, kind)
+        if verified is not None:
+            return {
+                "decision": decision,
+                "decided_by": verified.decision.reviewer_identity,
+                "reason": verified.decision.reason,
+            }
+    return {"decision": None, "decided_by": None, "reason": None}
+
+
+async def verified_rejection(
+    workflow: KnowledgeReviewWorkflow, entry: KnowledgeEntry
+) -> KnowledgeReviewRejection | None:
+    """The drop that published archived revision ``entry``, whatever its operation ID.
+
+    A store that can't look a receipt up by revision is asked for the operation the drop
+    names in its annotations. That name proves nothing by itself: only the store's receipt
+    for it, matching this exact revision, makes it a drop.
+    """
+
+    verified = await _verified_decision(workflow, entry, _REJECTION)
+    decision = entry.metadata.get(REJECTION_METADATA_KEY)
+    annotations = decision.get("annotations") if isinstance(decision, dict) else None
+    named = annotations.get(DROP_OPERATION_ANNOTATION) if isinstance(annotations, dict) else None
+    if verified is not None or entry.revision <= 1 or type(named) is not str or not named.strip():
+        return verified
+    try:
+        verified = await load_review_rejection(
+            workflow, entry.id, entry.revision - 1, named, _REJECTION
+        )
+    except (NotImplementedError, KnowledgePublicationConflict, PermissionError, ValueError):
+        return None
+    return verified if verified is not None and verified.entry == entry else None
+
+
+async def _verified_decision(
+    workflow: KnowledgeReviewWorkflow, entry: KnowledgeEntry, kind: _ReviewedKind
+) -> KnowledgeReviewRejection | None:
+    """The ``kind`` of reviewed decision that published archived revision ``entry``.
 
     The publication that wrote this exact revision (``load_entry_revision_publication_receipt``)
     is replayed as ``load_review_archive`` and ``load_review_rejection`` replay it, so the
@@ -335,30 +432,23 @@ async def verified_review_decision(
     doesn't count.
     """
 
-    none: dict[str, Any] = {"decision": None, "decided_by": None, "reason": None}
+    if (
+        entry.status is not KnowledgeStatus.ARCHIVED
+        or entry.revision <= 1
+        or entry.metadata.get(kind.metadata_key) is None
+    ):
+        return None
     load = getattr(workflow.store, "load_entry_revision_publication_receipt", None)
-    if entry.status is not KnowledgeStatus.ARCHIVED or entry.revision <= 1 or not callable(load):
-        return none
+    if not callable(load):
+        return None
     try:
         receipt = await load(entry, access_scope=workflow.review_access_scope)
+        if receipt is None or receipt.expected_revision != entry.revision - 1:
+            return None
+        verified = await load_review_rejection(
+            workflow, entry.id, entry.revision - 1, receipt.operation_id, kind
+        )
     except (NotImplementedError, KnowledgePublicationConflict, PermissionError):
         # Unsupported, malformed, or a store without review reads: no attribution.
-        return none
-    if receipt is None or receipt.expected_revision != entry.revision - 1:
-        return none
-    for kind, decision in ((_ARCHIVE, "archive"), (_REJECTION, "drop")):
-        if entry.metadata.get(kind.metadata_key) is None:
-            continue
-        try:
-            verified = await load_review_rejection(
-                workflow, entry.id, entry.revision - 1, receipt.operation_id, kind
-            )
-        except (KnowledgePublicationConflict, PermissionError, NotImplementedError):
-            continue
-        if verified is not None and verified.entry == entry:
-            return {
-                "decision": decision,
-                "decided_by": verified.decision.reviewer_identity,
-                "reason": verified.decision.reason,
-            }
-    return none
+        return None
+    return verified if verified is not None and verified.entry == entry else None

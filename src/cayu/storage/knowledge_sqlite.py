@@ -75,6 +75,7 @@ from cayu.knowledge._maintenance_rules import (
     _require_knowledge_maintenance_current_replacement,
     _require_knowledge_maintenance_publication_boundary,
     _require_knowledge_maintenance_source_evidence,
+    _retires_rejected_replacement,
 )
 from cayu.knowledge._query_rules import _validate_knowledge_search_frontier
 from cayu.knowledge._relation_queries import (
@@ -264,6 +265,7 @@ from cayu.storage._knowledge_evidence_schema import (
     evidence_by_table,
 )
 from cayu.storage._knowledge_note_rules import note_check_sql
+from cayu.storage._knowledge_rejection import records_only_a_rejection
 from cayu.storage._phase_timing import TimedStoreLock
 from cayu.storage.targets import require_sqlite_store_allowed
 
@@ -273,13 +275,6 @@ _KNOWLEDGE_FTS_TABLE = "cayu_knowledge_chunks_fts"
 _EXACT_REVISION_FTS_TABLE = "cayu_knowledge_exact_revision_fts"
 _CHUNK_ID_LOOKUP_BATCH_SIZE = 400
 _EVIDENCE_ID_LOOKUP_BATCH_SIZE = 400
-_MAINTENANCE_REJECTED_REPLACEMENT_RETIREMENT_TRANSITIONS = frozenset(
-    {
-        (KnowledgeStatus.PENDING, KnowledgeStatus.ARCHIVED),
-        (KnowledgeStatus.PENDING, KnowledgeStatus.DELETED),
-        (KnowledgeStatus.ARCHIVED, KnowledgeStatus.DELETED),
-    }
-)
 # Lists drive from cayu_knowledge_entry_order.
 # What revisions rest on, and their confirmations, live in revision-166 tables.
 # Who made a confirmation is a revision-167 column; check renewals, a revision-168 table.
@@ -666,9 +661,9 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     )
                 if hard:
                     self._require_maintenance_replacement_mutation_allowed_unlocked(
-                        entry_id=clean_id,
-                        entry_revision=entry.revision,
-                        preserve_history=True,
+                        current=entry,
+                        successor=None,
+                        operation="delete_entry",
                     )
                     self._insert_change_unlocked(
                         before_entry=entry,
@@ -895,11 +890,10 @@ class SQLiteKnowledgeStore(KnowledgeStore):
                     )
                 if existing_entry is not None:
                     self._require_maintenance_replacement_mutation_allowed_unlocked(
-                        entry_id=existing_entry.id,
-                        entry_revision=existing_entry.revision,
-                        current_status=existing_entry.status,
-                        successor_status=copied_entry.status,
+                        current=existing_entry,
+                        successor=copied_entry,
                         operation="publish_entry_revision",
+                        material=(copied_chunks, copied_evidence),
                     )
                     _validate_revision_successor(existing_entry, copied_entry)
                     self._require_basis(copied_entry, existing_entry)
@@ -4202,10 +4196,8 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             )
         if not allow_pending_maintenance_replacement:
             self._require_maintenance_replacement_mutation_allowed_unlocked(
-                entry_id=current.id,
-                entry_revision=current.revision,
-                current_status=current.status,
-                successor_status=entry.status,
+                current=current,
+                successor=entry,
                 operation=operation,
             )
         _validate_revision_successor(current, entry)
@@ -4267,13 +4259,14 @@ class SQLiteKnowledgeStore(KnowledgeStore):
     def _require_maintenance_replacement_mutation_allowed_unlocked(
         self,
         *,
-        entry_id: str,
-        entry_revision: int,
-        current_status: KnowledgeStatus | None = None,
-        successor_status: KnowledgeStatus | None = None,
-        operation: str | None = None,
-        preserve_history: bool = False,
+        current: KnowledgeEntry,
+        successor: KnowledgeEntry | None,
+        operation: str,
+        material: tuple[list[KnowledgeChunk], list[KnowledgeEvidence]] | None = None,
     ) -> None:
+        """Refuse a change that a maintenance proposal owns. ``successor`` is ``None`` for a
+        hard delete; ``material`` is the chunks and evidence a publication brings."""
+
         row = self._connection.execute(
             "SELECT proposal.proposal_id, proposal.replacement_revision, "
             "proposal.proposal_fingerprint, "
@@ -4284,11 +4277,11 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             "LEFT JOIN cayu_knowledge_maintenance_decisions AS decision "
             "ON decision.proposal_id = proposal.proposal_id "
             "WHERE proposal.replacement_entry_id = ?",
-            (entry_id,),
+            (current.id,),
         ).fetchone()
         if row is None:
             return
-        if preserve_history:
+        if successor is None:
             raise KnowledgeMaintenanceConflict("maintenance_replacement_history_owned")
         replacement_revision = int(row["replacement_revision"])
         decision_operation_id = row["decision_operation_id"]
@@ -4303,7 +4296,7 @@ class SQLiteKnowledgeStore(KnowledgeStore):
             if (
                 proposal.id != str(row["proposal_id"])
                 or proposal.fingerprint != str(row["proposal_fingerprint"])
-                or proposal.replacement.entry_id != entry_id
+                or proposal.replacement.entry_id != current.id
                 or proposal.replacement.revision != replacement_revision
                 or decision.operation_id != str(decision_operation_id)
                 or decision.proposal_id != str(row["proposal_id"])
@@ -4315,14 +4308,23 @@ class SQLiteKnowledgeStore(KnowledgeStore):
         except Exception:
             raise KnowledgeMaintenanceConflict("malformed_proposal_publication") from None
         if decision.kind is KnowledgeMaintenanceDecisionKind.APPROVE:
-            if entry_revision > replacement_revision:
+            if current.revision > replacement_revision:
                 return
             raise KnowledgeMaintenanceConflict("pending_replacement_lifecycle_owned")
-        if (
-            operation in {"delete_entry", "transition_entry_status"}
-            and (current_status, successor_status)
-            in _MAINTENANCE_REJECTED_REPLACEMENT_RETIREMENT_TRANSITIONS
-        ):
+        if material is not None:
+            chunks, evidence = material
+            if records_only_a_rejection(
+                current,
+                successor,
+                current_chunks=self._load_chunks_unlocked(current.id, revision=current.revision),
+                chunks=chunks,
+                current_evidence=self._load_evidence_unlocked(
+                    current.id, revision=current.revision
+                ),
+                evidence=evidence,
+            ):
+                return
+        elif _retires_rejected_replacement(current, successor, operation=operation):
             return
         raise KnowledgeMaintenanceConflict("rejected_replacement_lifecycle_owned")
 

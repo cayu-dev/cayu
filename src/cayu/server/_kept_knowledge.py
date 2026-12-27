@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Annotated, Any, cast
 from uuid import uuid4
 
@@ -21,6 +21,7 @@ from cayu.knowledge.activation_contracts import (
     KnowledgeActivationSource,
 )
 from cayu.knowledge.base import KnowledgeStore
+from cayu.knowledge.maintenance_contracts import KnowledgeMaintenanceConflict
 from cayu.knowledge.publication_contracts import (
     KnowledgePublicationConflict,
     copy_knowledge_publication_receipt,
@@ -66,7 +67,11 @@ from cayu.server.contracts import (
 from cayu.sessions.event_queries import EventQueryResultTooLarge
 from cayu.sessions.inspection import SessionInspectionIdentity
 from cayu.sessions.knowledge_usage import retained_knowledge_usage
-from cayu.storage._knowledge_rejection import KnowledgeReviewMaterialTooLarge
+from cayu.storage._knowledge_rejection import (
+    DROP_OPERATION_ANNOTATION,
+    KnowledgeReviewMaterialTooLarge,
+    KnowledgeReviewRejection,
+)
 from cayu.storage.knowledge_review import DEFAULT_KNOWLEDGE_CLUSTER_ENTRIES, KnowledgeCorrectionKept
 
 if TYPE_CHECKING:
@@ -939,3 +944,60 @@ async def reviewed_decision_revision(
     if expected_revision is not None and expected_revision != revision:
         raise KnowledgePublicationConflict("revision_mismatch")
     return revision
+
+
+async def drop_proposal(
+    owner: KnowledgeReviewWorkflow,
+    entry_id: str,
+    *,
+    authorize: Callable[[KnowledgeEntry], Awaitable[Any]],
+    operation_id: str,
+    reviewer_identity: str,
+    reason: str | None,
+    annotations: dict[str, object],
+) -> KnowledgeReviewRejection:
+    """Drop a pending proposal and record who did, or replay that drop.
+
+    Raises ``KeyError`` for an entry that isn't there and ``ValueError`` for one that this
+    operation can't drop.
+    """
+
+    entry = await reviewed_decision_entry(owner, entry_id, operation_id)
+    if entry is None:
+        raise KeyError(f"Knowledge entry {entry_id!r} does not exist.")
+    # The archived entry a replay reads isn't the one the route checked.
+    await authorize(entry)
+    try:
+        revision = await reviewed_decision_revision(
+            owner,
+            entry,
+            operation_id,
+            expected_revision=None,
+            from_status=KnowledgeStatus.PENDING,
+        )
+        return await owner.reject(
+            entry_id,
+            expected_revision=revision,
+            operation_id=operation_id,
+            reviewer_identity=reviewer_identity,
+            reviewer_version=KNOWLEDGE_REVIEWER_VERSION,
+            reason=reason,
+            # Named so the inbox can verify this drop on a store without a lookup by revision.
+            annotations={**annotations, DROP_OPERATION_ANNOTATION: operation_id},
+        )
+    except KnowledgePublicationConflict as exc:
+        raise ValueError(
+            f"Knowledge entry {entry_id!r} can't be dropped under this operation ID: "
+            "it isn't pending, or the operation recorded a different decision."
+        ) from exc
+    except KnowledgeMaintenanceConflict as exc:
+        raise ValueError(
+            f"Knowledge entry {entry_id!r} is a maintenance replacement that waits for "
+            "its maintenance decision."
+        ) from exc
+    except KnowledgeReviewMaterialTooLarge:
+        raise HTTPException(
+            413, "This proposal is too large to drop with a recorded decision."
+        ) from None
+    except NotImplementedError:
+        raise HTTPException(501, "This store can't record who dropped a proposal.") from None

@@ -206,6 +206,7 @@ from cayu.storage._knowledge_closure import (
     KnowledgeClosureQuery,
     copy_knowledge_closure_query,
 )
+from cayu.storage._knowledge_rejection import records_only_a_rejection
 
 if TYPE_CHECKING:
     from cayu.knowledge.maintenance_governance import (
@@ -221,14 +222,6 @@ if TYPE_CHECKING:
         KnowledgeSemanticWatchAuthority,
         KnowledgeSemanticWatchReceipt,
     )
-
-_KNOWLEDGE_REJECTED_REPLACEMENT_RETIREMENT_TRANSITIONS = frozenset(
-    {
-        (KnowledgeStatus.PENDING, KnowledgeStatus.ARCHIVED),
-        (KnowledgeStatus.PENDING, KnowledgeStatus.DELETED),
-        (KnowledgeStatus.ARCHIVED, KnowledgeStatus.DELETED),
-    }
-)
 
 
 #: By entry id, the title and text that were scored against a note, and the first member of
@@ -892,6 +885,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
                 existing_entry,
                 successor=copied_entry,
                 operation="publish_entry_revision",
+                material=(copied_chunks, copied_evidence),
             )
             _revision_rules._validate_revision_successor(existing_entry, copied_entry)
             if copied_authority is None and copied_entry.id in self._activation_entry_ids:
@@ -1248,6 +1242,7 @@ class InMemoryKnowledgeStore(KnowledgeStore):
         *,
         successor: KnowledgeEntry,
         operation: str,
+        material: tuple[list[KnowledgeChunk], list[KnowledgeEvidence]] | None = None,
     ) -> None:
         replacement_revision = self._maintenance_proposal_replacement_revisions.get(current.id)
         if replacement_revision is None:
@@ -1285,10 +1280,19 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             if current.revision > replacement_revision:
                 return
         elif decision is not None and decision.kind is KnowledgeMaintenanceDecisionKind.REJECT:
-            if (
-                operation in {"delete_entry", "transition_entry_status"}
-                and (current.status, successor.status)
-                in _KNOWLEDGE_REJECTED_REPLACEMENT_RETIREMENT_TRANSITIONS
+            if material is not None:
+                chunks, evidence = material
+                if records_only_a_rejection(
+                    current,
+                    successor,
+                    current_chunks=self._chunks.get((current.id, current.revision), []),
+                    chunks=chunks,
+                    current_evidence=self._evidence.get((current.id, current.revision), []),
+                    evidence=evidence,
+                ):
+                    return
+            elif _maintenance_rules._retires_rejected_replacement(
+                current, successor, operation=operation
             ):
                 return
             raise KnowledgeMaintenanceConflict("rejected_replacement_lifecycle_owned")

@@ -64,6 +64,7 @@ from cayu.execution_profiles import (
 from cayu.knowledge._approved_call_check import KnowledgeChangedSinceSeen
 from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
 from cayu.knowledge.corrections import knowledge_correction_target, proposed_edit_record
+from cayu.knowledge.maintenance_contracts import KnowledgeMaintenanceConflict
 from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 from cayu.knowledge.records import KnowledgeRevisionConflict, KnowledgeStatus
 from cayu.knowledge.search import decode_knowledge_list_cursor, encode_knowledge_list_cursor
@@ -174,7 +175,7 @@ from cayu.sessions.records import (
     Session,
     SessionStatusConflict,
 )
-from cayu.storage._knowledge_rejection import DROP_OPERATION_ANNOTATION, REJECTION_METADATA_KEY
+from cayu.storage._knowledge_rejection import verified_rejection
 from cayu.tools.rounds import ToolRoundRecoveryRequest
 
 if TYPE_CHECKING:
@@ -796,18 +797,6 @@ def _proposal_content(entry: KnowledgeEntry) -> dict[str, Any]:
     """Everything a status change leaves as it was."""
 
     return entry.model_dump(exclude={"revision", "status", "updated_at"})
-
-
-def _named_drop_operation(entry: KnowledgeEntry) -> str | None:
-    """The operation a reviewed drop through the knowledge routes recorded it under.
-
-    Unauthenticated on its own: the caller reads the receipt it names before trusting it.
-    """
-
-    decision = entry.metadata.get(REJECTION_METADATA_KEY)
-    annotations = decision.get("annotations") if isinstance(decision, dict) else None
-    named = annotations.get(DROP_OPERATION_ANNOTATION) if isinstance(annotations, dict) else None
-    return named if type(named) is str and named.strip() else None
 
 
 def _pending_state(item: InboxItem) -> InboxItemState:
@@ -2323,18 +2312,9 @@ def inbox_operations(
                 return None
             except (KnowledgePublicationConflict, TypeError, ValueError):
                 return InboxItemState(id=item_id, kind="knowledge", status="unavailable"), proposal
-            named = _named_drop_operation(successor)
-            if reviewed is None and named is not None:
-                # A drop through `/knowledge/{id}/reject` names its own operation; only the
-                # store's receipt for it, matching this exact successor, makes it a drop.
-                try:
-                    reviewed = await workflow.load_review_rejection(
-                        locator.entry_id, expected_revision=locator.revision, operation_id=named
-                    )
-                except PermissionError:
-                    return None
-                except (KnowledgePublicationConflict, TypeError, ValueError):
-                    reviewed = None
+            if reviewed is None:
+                # A drop through a knowledge route or the workflow names its own operation.
+                reviewed = await verified_rejection(workflow, successor)
             if reviewed is not None:
                 settlement = drop_settlement(reviewed)
             elif lifecycle_only:
@@ -2397,7 +2377,7 @@ def inbox_operations(
                 )
                 await settle_kept_correction(cayu_app, kept)
             else:
-                dropped = await workflow.reject_reviewed(
+                dropped = await workflow.reject(
                     locator.entry_id,
                     expected_revision=locator.revision,
                     operation_id=_knowledge_operation_id(locator, "drop"),
@@ -2414,6 +2394,7 @@ def inbox_operations(
             ) from None
         except (
             KnowledgeActivationConflict,
+            KnowledgeMaintenanceConflict,
             KnowledgePublicationConflict,
             KnowledgeRevisionConflict,
             ValueError,

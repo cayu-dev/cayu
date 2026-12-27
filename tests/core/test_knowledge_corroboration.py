@@ -409,7 +409,7 @@ def test_archived_targets_are_refused_and_reason_needs_same_as() -> None:
     async def run():
         store = InMemoryKnowledgeStore(access_scope=_SCOPE)
         entry_id = await _propose(store)
-        await KnowledgeReviewWorkflow(store, access_scope=_SCOPE).reject_reviewed(
+        await KnowledgeReviewWorkflow(store, access_scope=_SCOPE).reject(
             entry_id,
             expected_revision=1,
             operation_id="drop-it",

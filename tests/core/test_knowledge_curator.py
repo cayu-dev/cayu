@@ -535,7 +535,13 @@ def test_curator_reprocessing_preserves_active_and_archived_status() -> None:
         archived_curator = _curator(archived_store)
         second = await archived_curator.curate(_batch(_signal()))
         archived_id = _entry_id(second.candidates[0])
-        await KnowledgeReviewWorkflow(archived_store, namespace="project:cayu").reject(archived_id)
+        await KnowledgeReviewWorkflow(archived_store, namespace="project:cayu").reject(
+            archived_id,
+            expected_revision=1,
+            operation_id="drop",
+            reviewer_identity="person-two",
+            reviewer_version="1",
+        )
         archived = await archived_curator.curate(_batch(_signal()))
         return active, archived
 

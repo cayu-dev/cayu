@@ -480,7 +480,13 @@ def test_dropping_the_correction_leaves_the_flag_and_it_is_not_proposed_again() 
         await _notes(store, checks, notices)
         workflow = _workflow(store)
         pid = knowledge_correction_id(NOTE, REASON)
-        await workflow.reject(pid)
+        await workflow.reject(
+            pid,
+            expected_revision=1,
+            operation_id="drop",
+            reviewer_identity="person-two",
+            reviewer_version="1",
+        )
         # The check fires again: in a new session at use and on the next pass.
         notes = await _notes(store, checks, notices, session_id="later")
         producer = knowledge_check_producer(
@@ -527,7 +533,13 @@ def test_a_correction_of_a_revision_a_person_edited_meanwhile_cant_be_kept() -> 
                 reviewer_identity="person-two",
                 reviewer_version="1",
             )
-        await workflow.reject(knowledge_correction_id(NOTE, REASON))
+        await workflow.reject(
+            knowledge_correction_id(NOTE, REASON),
+            expected_revision=1,
+            operation_id="drop",
+            reviewer_identity="person-two",
+            reviewer_version="1",
+        )
         return await store.get_entry("refunds", access_scope=_SCOPE)
 
     entry = asyncio.run(run())
@@ -670,7 +682,13 @@ def test_durable_stores_propose_keep_and_drop_corrections(backend, tmp_path, req
             await workflow.approve(
                 kept_id, operation_id="keep-1", reviewer_identity="person-two", reviewer_version="1"
             )
-            await workflow.reject(dropped_id)
+            await workflow.reject(
+                dropped_id,
+                expected_revision=1,
+                operation_id="drop",
+                reviewer_identity="person-two",
+                reviewer_version="1",
+            )
             await producer.scan()
             return (
                 await workflow.get_review_entry("refunds"),

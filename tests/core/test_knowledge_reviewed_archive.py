@@ -187,7 +187,7 @@ def test_reviewed_archive_refuses_pending_and_drop_refuses_kept(open_store):
                     reason="Not kept yet.",
                 )
             with pytest.raises(KnowledgePublicationConflict):
-                await workflow.reject_reviewed(
+                await workflow.reject(
                     "kept",
                     expected_revision=kept.revision,
                     operation_id="drop-kept",
@@ -195,7 +195,7 @@ def test_reviewed_archive_refuses_pending_and_drop_refuses_kept(open_store):
                     reviewer_version="1",
                     reason="Already kept.",
                 )
-            dropped = await workflow.reject_reviewed(
+            dropped = await workflow.reject(
                 "proposal",
                 expected_revision=1,
                 operation_id="drop-proposal",
@@ -515,7 +515,7 @@ def test_a_bound_store_without_review_reads_still_records_fresh_decisions():
             )
         workflow = KnowledgeReviewWorkflow(store)
         decision = {"reviewer_identity": "reviewer", "reviewer_version": "1"}
-        dropped = await workflow.reject_reviewed(
+        dropped = await workflow.reject(
             "proposal", expected_revision=1, operation_id="drop", reason="Duplicate.", **decision
         )
         archived = await workflow.archive_reviewed(

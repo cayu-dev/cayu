@@ -1019,7 +1019,10 @@ def _review_store(backend, tmp_path, request):
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite", "postgres"])
 @pytest.mark.parametrize("bound", ["count", "bytes", "utf8", "exact_bytes", "exact_count"])
-def test_reviewed_drop_preserves_complete_material_or_refuses(backend, bound, tmp_path, request):
+def test_reviewed_drop_preserves_complete_material_or_refuses(
+    backend, bound, tmp_path, request, monkeypatch
+):
+    from dataclasses import replace
     from uuid import uuid4
 
     from tests.server.test_server_inbox import _app, _items, _settle
@@ -1031,8 +1034,14 @@ def test_reviewed_drop_preserves_complete_material_or_refuses(backend, bound, tm
         MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES as byte_limit,
     )
     from cayu.knowledge.records import KnowledgeChunk
-    from cayu.storage import KnowledgeEntry, KnowledgeStatus
+    from cayu.storage import KnowledgeEntry, KnowledgeStatus, _knowledge_rejection
 
+    # The real bound is 64 MiB, which every backend would have to store here.
+    monkeypatch.setattr(
+        _knowledge_rejection,
+        "_REJECTION",
+        replace(_knowledge_rejection._REJECTION, max_bytes=byte_limit),
+    )
     entry_id = str(uuid4())
     store, scope = _review_store(backend, tmp_path, request)
     runtime = _app(knowledge_store=store, knowledge_access_scope=scope)
@@ -1121,7 +1130,7 @@ def test_reviewed_drop_typed_annotation_identity(
         workflow = KnowledgeReviewWorkflow(store, access_scope=scope)
 
         async def decide(value):
-            return await workflow.reject_reviewed(
+            return await workflow.reject(
                 entry_id,
                 expected_revision=1,
                 operation_id=entry_id,

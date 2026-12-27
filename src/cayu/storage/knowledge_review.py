@@ -90,7 +90,7 @@ from cayu.storage._knowledge_rejection import (
     archive_reviewed,
     load_review_archive,
     load_review_rejection,
-    reject_reviewed,
+    reject,
     verified_review_decision,
 )
 
@@ -287,10 +287,9 @@ class KnowledgeReviewWorkflow:
 
     Cayu keeps who decided and the ``annotations`` given: ``load_review_approval`` reads an
     approval by its ``operation_id``, and ``archived_decision`` who dropped or archived an
-    entry and why. So store no copy of the decision. Drop with ``reject_reviewed``; plain
-    ``reject`` records no reviewer. The workflow calls no check of yours: run one on what
-    ``get_pending`` returns before ``approve``, or before the note is stored, with a
-    ``KnowledgeActivationPolicy`` (``cayu.knowledge.governance``).
+    entry and why. So store no copy of the decision. The workflow calls no check of yours:
+    run one on what ``get_pending`` returns before ``approve``, or before the note is
+    stored, with a ``KnowledgeActivationPolicy`` (``cayu.knowledge.governance``).
     """
 
     def __init__(
@@ -941,7 +940,7 @@ class KnowledgeReviewWorkflow:
             raise KnowledgeActivationConflict("operation_mismatch")
         return approval
 
-    async def reject_reviewed(
+    async def reject(
         self,
         entry_id: str,
         *,
@@ -952,10 +951,13 @@ class KnowledgeReviewWorkflow:
         reason: str | None = None,
         annotations: dict[str, object] | None = None,
     ) -> KnowledgeReviewRejection:
-        """Archive one exact pending proposal with atomically bound review evidence.
+        """Archive one exact pending proposal with the reviewer's decision bound to it.
 
-        Uses the same bounded source-material limits as reviewed approval and
-        preserves chunks/evidence through their ordinary revision-copy owner.
+        ``reviewer_identity`` is who decided: a person, or the name of the rule or pass that
+        did. The archived successor keeps the entry's content, chunks and evidence, and
+        records the reviewer, the reason and the annotations, authenticated by the
+        publication receipt ``operation_id`` names. Repeating the same decision under the
+        same ``operation_id`` replays it; a different decision under it conflicts.
         """
         decision = KnowledgeRejectionDecision(
             reviewer_identity=reviewer_identity,
@@ -963,7 +965,7 @@ class KnowledgeReviewWorkflow:
             reason=reason,
             annotations={} if annotations is None else annotations,
         )
-        return await reject_reviewed(self, entry_id, expected_revision, operation_id, decision)
+        return await reject(self, entry_id, expected_revision, operation_id, decision)
 
     async def load_review_rejection(
         self,
@@ -1010,29 +1012,6 @@ class KnowledgeReviewWorkflow:
     ) -> KnowledgeReviewRejection | None:
         """Read a reviewed archive authenticated by its exact publication evidence."""
         return await load_review_archive(self, entry_id, expected_revision, operation_id)
-
-    async def reject(
-        self,
-        entry_id: str,
-        *,
-        expected_revision: int | None = None,
-    ) -> KnowledgeEntry:
-        """Reject one pending entry while retaining it for audit.
-
-        ``expected_revision`` refuses the rejection with ``KnowledgeRevisionConflict``
-        when the entry has moved on from the revision the reviewer saw.
-        """
-
-        entry = await self._require_pending_entry(entry_id, expected_revision=expected_revision)
-        return await self.store.transition_entry_status(
-            entry.id,
-            expected_revision=entry.revision,
-            access_scope=self.access_scope,
-            from_status=KnowledgeStatus.PENDING,
-            to_status=KnowledgeStatus.ARCHIVED,
-            expected_namespace=self.namespace,
-            expected_labels=self.labels,
-        )
 
     async def decide_maintenance(
         self,

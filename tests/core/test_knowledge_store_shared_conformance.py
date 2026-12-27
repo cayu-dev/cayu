@@ -2145,7 +2145,7 @@ def test_knowledge_store_reviewed_retirement_needs_no_archived_access(
             assert archived.entry.status is KnowledgeStatus.ARCHIVED
             assert archived.entry.revision == archived.receipt.entry_revision == 2
             assert archived.decision.reason == "Stale."
-            dropped = await review.reject_reviewed(
+            dropped = await review.reject(
                 "proposal",
                 expected_revision=1,
                 operation_id="drop-proposal",
@@ -2251,7 +2251,7 @@ def test_knowledge_store_bound_to_a_recall_scope_shows_what_its_review_archived(
                 reason="Stale.",
                 **decision,
             )
-            await workflow.reject_reviewed(
+            await workflow.reject(
                 "proposal",
                 expected_revision=1,
                 operation_id="drop-proposal",
@@ -2293,7 +2293,7 @@ def test_knowledge_store_bound_to_a_recall_scope_shows_what_its_review_archived(
             )
             assert replayed.receipt.replayed is True
             assert replayed.entry == archived.entry
-            dropped = await workflow.reject_reviewed(
+            dropped = await workflow.reject(
                 "proposal",
                 expected_revision=1,
                 operation_id="drop-proposal",

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+import sys
 from datetime import UTC, datetime
 from hashlib import sha256
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -321,10 +323,15 @@ def _knowledge_publication_request_sha256(
             "evidence": [item.model_dump(mode="json") for item in evidence],
             "activation_authority": activation_authority.model_dump(mode="json"),
         }
+    return _publication_material_sha256(material)
+
+
+def _publication_material_sha256(material: dict[str, Any]) -> str:
+    # The material is stored as rows, never as this one document, so a document's limits
+    # don't apply: each part met its own when it was read or accepted.
     return sha256(
         canonical_durable_json_bytes(
-            material,
-            "knowledge publication",
+            material, "knowledge publication", max_bytes=sys.maxsize, max_nodes=sys.maxsize
         )
     ).hexdigest()
 
@@ -337,17 +344,14 @@ def _knowledge_publication_v1_request_sha256(
 ) -> str:
     """Reproduce the revision-42 receipt digest for migration-safe replay."""
 
-    return sha256(
-        canonical_durable_json_bytes(
-            {
-                "contract": "cayu-knowledge-revision-publication-v1",
-                "expected_revision": expected_revision,
-                "entry": entry.model_dump(mode="json"),
-                "chunks": [chunk.model_dump(mode="json") for chunk in chunks],
-            },
-            "knowledge publication",
-        )
-    ).hexdigest()
+    return _publication_material_sha256(
+        {
+            "contract": "cayu-knowledge-revision-publication-v1",
+            "expected_revision": expected_revision,
+            "entry": entry.model_dump(mode="json"),
+            "chunks": [chunk.model_dump(mode="json") for chunk in chunks],
+        }
+    )
 
 
 def _validate_revision_append(

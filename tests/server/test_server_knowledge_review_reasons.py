@@ -91,7 +91,7 @@ def test_keep_records_its_reason_and_replays_under_its_key(store):
         assert client.post("/api/knowledge/two/approve", json={"reason": "  "}).status_code == 422
 
 
-def test_drop_with_a_reason_or_key_records_it_and_replays(store):
+def test_every_drop_records_its_reviewer_and_replays_under_its_key(store):
     for entry_id in ("dup", "plain", "keyed"):
         _propose(store, entry_id)
     with _client(store) as client:
@@ -123,11 +123,15 @@ def test_drop_with_a_reason_or_key_records_it_and_replays(store):
             json={"reason": "Something else."},
         )
         assert changed.status_code == 409
-        # Without a reason or key, drop archives as it always has.
+        # Without a reason or key, the drop still records who made it, and how it was made.
         plain = client.post("/api/knowledge/plain/reject")
         assert plain.status_code == 200
         assert plain.json()["reason"] is None
-        assert "cayu:review_rejection" not in _current(store, "plain").metadata
+        decision = _current(store, "plain").metadata["cayu:review_rejection"]
+        assert decision["reviewer_identity"] == "cayu:trusted-local-development"
+        assert decision["reason"] is None
+        assert decision["annotations"]["channel"] == "trusted-local-http"
+        assert client.post("/api/knowledge/plain/reject").status_code == 409
         keyed = client.post("/api/knowledge/keyed/reject", headers={"Idempotency-Key": "k"})
         assert keyed.status_code == 200
         assert keyed.json()["reason"] is None
@@ -148,6 +152,68 @@ def test_drop_with_a_reason_or_key_records_it_and_replays(store):
             ).status_code
             == 409
         )
+
+
+def test_a_proposal_too_large_to_keep_can_be_dropped(store):
+    from cayu.knowledge.activation_contracts import MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES
+    from cayu.knowledge.records import KnowledgeChunk
+
+    text = "word " * (MAX_KNOWLEDGE_ACTIVATION_REQUEST_BYTES // 5 + 1)
+    asyncio.run(
+        store.create_entry(
+            KnowledgeEntry(id="large", text="A long note.", status=KnowledgeStatus.PENDING),
+            [
+                KnowledgeChunk(
+                    id="large-0", entry_id="large", entry_revision=1, chunk_index=0, text=text
+                )
+            ],
+            access_scope=_SCOPE,
+        )
+    )
+    with _client(store) as client:
+        assert client.post("/api/knowledge/large/approve").status_code == 409
+        dropped = client.post("/api/knowledge/large/reject")
+        assert dropped.status_code == 200, dropped.text
+    assert "cayu:review_rejection" in _current(store, "large").metadata
+
+
+def test_a_proposal_over_one_documents_limit_is_dropped_and_replayed(store):
+    from cayu._validation import DURABLE_DOCUMENT_LIMITS
+
+    # The text is in the entry and in its default chunk, so a publication holds it twice.
+    text = "word " * (DURABLE_DOCUMENT_LIMITS.max_bytes // 10 + 1)
+    asyncio.run(
+        store.create_entry(
+            KnowledgeEntry(id="huge", text=text, status=KnowledgeStatus.PENDING),
+            access_scope=_SCOPE,
+        )
+    )
+    with _client(store) as client:
+        for _ in range(2):
+            dropped = client.post(
+                "/api/knowledge/huge/reject", headers={"Idempotency-Key": "drop-huge"}
+            )
+            assert dropped.status_code == 200, dropped.text
+    assert _current(store, "huge").text == text
+
+
+def test_a_replacement_waiting_for_its_maintenance_decision_is_not_dropped(store, monkeypatch):
+    from cayu.knowledge.maintenance_contracts import KnowledgeMaintenanceConflict
+
+    async def owned(*args, **kwargs):
+        raise KnowledgeMaintenanceConflict("pending_replacement_lifecycle_owned")
+
+    _propose(store, "replacement")
+    monkeypatch.setattr(store, "publish_entry_revision", owned)
+    with _client(store) as client:
+        refused = client.post("/api/knowledge/replacement/reject")
+        assert refused.status_code == 409
+        assert "maintenance decision" in refused.json()["detail"]
+        [item] = client.get("/api/inbox", params={"kind": "knowledge"}).json()["items"]
+        settled = client.post(
+            f"/api/inbox/{item['id']}/settle", json={"decision": "drop", "reason": "Stale."}
+        )
+        assert settled.status_code == 409
 
 
 def test_retire_with_a_reason_archives_out_of_search_and_replays(store):
@@ -316,8 +382,7 @@ def test_inbox_shows_a_proposal_dropped_with_a_reason_as_dropped(store):
         successor = _current(store, "dup")
         proposal = asyncio.run(store.get_entry("dup", revision=1, access_scope=_SCOPE))
 
-    # The same archived revision without the store's receipt for the operation it names
-    # isn't a drop.
+    # The same archived revision without the store's receipt for it isn't a drop.
     forged_store = InMemoryKnowledgeStore([proposal], access_scope=_SCOPE)
     with _client(forged_store) as client:
         asyncio.run(
@@ -327,6 +392,92 @@ def test_inbox_shows_a_proposal_dropped_with_a_reason_as_dropped(store):
         assert state.status_code == 200, state.text
         assert state.json()["status"] == "superseded"
         assert state.json()["settlement"] is None
+
+
+@pytest.mark.parametrize("headers", [{}, {"Idempotency-Key": "drop-dup"}])
+def test_inbox_shows_a_drop_on_a_store_that_finds_receipts_only_by_operation(headers):
+    from cayu.storage._knowledge_rejection import REJECTION_METADATA_KEY
+
+    class ByOperation(InMemoryKnowledgeStore):
+        async def load_entry_revision_publication_receipt(self, entry, *, access_scope=None):
+            raise NotImplementedError
+
+    store = ByOperation(access_scope=_SCOPE)
+    _propose(store, "dup")
+    with _client(store) as client:
+        [item] = client.get("/api/inbox", params={"kind": "knowledge"}).json()["items"]
+        dropped = client.post("/api/knowledge/dup/reject", headers=headers, json={"reason": "Old."})
+        assert dropped.status_code == 200, dropped.text
+        state = client.get(f"/api/inbox/{item['id']}").json()
+    assert state["status"] == "settled"
+    assert state["settlement"]["decision"] == "drop"
+    assert state["settlement"]["reason"] == "Old."
+    # The decision a retry is compared with names the operation too.
+    named = _current(store, "dup").metadata[REJECTION_METADATA_KEY]["annotations"]["operation_id"]
+    assert named and (not headers or named == "drop-dup")
+
+
+def test_inbox_shows_a_drop_an_application_made_through_the_workflow(store):
+    from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
+
+    _propose(store, "swept")
+    with _client(store) as client:
+        [item] = client.get("/api/inbox", params={"kind": "knowledge"}).json()["items"]
+        asyncio.run(
+            KnowledgeReviewWorkflow(store, access_scope=_SCOPE).reject(
+                "swept",
+                expected_revision=1,
+                operation_id="sweep-1",
+                reviewer_identity="rule:stale-proposals",
+                reviewer_version="1",
+                reason="Older than the release it describes.",
+            )
+        )
+        state = client.get(f"/api/inbox/{item['id']}").json()
+    assert state["status"] == "settled"
+    assert state["settlement"]["decision"] == "drop"
+    assert state["settlement"]["reason"] == "Older than the release it describes."
+
+
+def test_a_drop_that_loses_to_the_same_drop_replays_it_on_a_recall_scope(monkeypatch):
+    from cayu.storage.knowledge_review import KnowledgeReviewWorkflow
+
+    recall = KnowledgeAccessScope(
+        allowed_namespaces=["default"],
+        allowed_statuses=[KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING],
+    )
+    store = InMemoryKnowledgeStore(access_scope=recall)
+    publish = store.publish_entry_revision
+
+    async def run():
+        await store.create_entry(
+            KnowledgeEntry(
+                id="dup", namespace="default", text="Made-up note", status=KnowledgeStatus.PENDING
+            )
+        )
+
+        def drop():
+            return KnowledgeReviewWorkflow(store, access_scope=recall).reject(
+                "dup",
+                expected_revision=1,
+                operation_id="drop-dup",
+                reviewer_identity="person-1",
+                reviewer_version="1",
+            )
+
+        won = []
+
+        async def second_commits_first(*args, **kwargs):
+            monkeypatch.setattr(store, "publish_entry_revision", publish)
+            won.append(await drop())
+            return await publish(*args, **kwargs)
+
+        monkeypatch.setattr(store, "publish_entry_revision", second_commits_first)
+        lost = await drop()
+        assert lost.receipt.replayed and not won[0].receipt.replayed
+        assert lost.entry == won[0].entry
+
+    asyncio.run(run())
 
 
 def test_retire_past_the_archive_bound_says_so(store, monkeypatch):

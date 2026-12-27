@@ -9,6 +9,7 @@ import pytest
 
 import cayu.knowledge.maintenance_persistence
 import cayu.storage
+from cayu.knowledge._revision_rules import _copy_chunks_for_revision, _copy_evidence_for_revision
 from cayu.knowledge.maintenance import (
     KnowledgeMaintenanceCandidateSignal,
     KnowledgeMaintenanceRouter,
@@ -56,6 +57,7 @@ from cayu.storage import (
     KnowledgeVisibility,
     SQLiteKnowledgeStore,
 )
+from cayu.storage._knowledge_rejection import REJECTION_METADATA_KEY
 
 _NOW = datetime(2026, 8, 27, 12, 0, tzinfo=UTC)
 _SOURCE_TIME = _NOW - timedelta(days=30)
@@ -595,13 +597,61 @@ async def _assert_publication_conformance(store: Any, prefix: str) -> None:
         assert current.revision == source.revision
         assert current.status is KnowledgeStatus.ACTIVE
 
-    archived_rejected = await store.transition_entry_status(
-        rejected_publication.replacement.id,
-        expected_revision=rejected_publication.replacement.revision,
-        access_scope=_REVIEW_SCOPE,
-        from_status=KnowledgeStatus.PENDING,
-        to_status=KnowledgeStatus.ARCHIVED,
+    replacement = rejected_publication.replacement
+    kept_chunks = await store.read_chunks(replacement.id, access_scope=_REVIEW_SCOPE)
+    kept_evidence = await store.read_evidence(replacement.id, access_scope=_REVIEW_SCOPE)
+    assert kept_evidence is not None and kept_evidence.evidence
+    decision = {"reviewer_identity": "person-two", "reviewer_version": "1"}
+    dropping = replacement.model_copy(
+        update={
+            "revision": replacement.revision + 1,
+            "status": KnowledgeStatus.ARCHIVED,
+            "metadata": {**replacement.metadata, REJECTION_METADATA_KEY: decision},
+        }
     )
+    chunks = _copy_chunks_for_revision(kept_chunks, dropping)
+    evidence = _copy_evidence_for_revision(
+        kept_evidence.evidence, entry=dropping, previous_chunks=kept_chunks, chunks=chunks
+    )
+    other_text = "Leaving use doesn't change what was rejected."
+    other_chunk = chunks[0].model_copy(update={"text": other_text, "content_hash": None})
+    for name, entry, brought_chunks, brought_evidence in (
+        ("text", dropping.model_copy(update={"text": other_text}), chunks, evidence),
+        ("chunk", dropping, [other_chunk, *chunks[1:]], evidence),
+        ("evidence", dropping, chunks, []),
+        (
+            "lost metadata",
+            dropping.model_copy(update={"metadata": {REJECTION_METADATA_KEY: decision}}),
+            chunks,
+            evidence,
+        ),
+        (
+            "no decision",
+            dropping.model_copy(update={"metadata": replacement.metadata}),
+            chunks,
+            evidence,
+        ),
+    ):
+        with pytest.raises(KnowledgeMaintenanceConflict) as rejected_publication_error:
+            await store.publish_entry_revision(
+                entry,
+                brought_chunks,
+                evidence=brought_evidence,
+                access_scope=_REVIEW_SCOPE,
+                operation_id=f"{prefix}-changed-{name.replace(' ', '-')}",
+                expected_revision=replacement.revision,
+            )
+        assert rejected_publication_error.value.reason == "rejected_replacement_lifecycle_owned", (
+            name
+        )
+    dropped = await KnowledgeReviewWorkflow(store, access_scope=_REVIEW_SCOPE).reject(
+        replacement.id,
+        expected_revision=replacement.revision,
+        operation_id=f"{prefix}-drop",
+        reviewer_identity="person-two",
+        reviewer_version="1",
+    )
+    archived_rejected = dropped.entry
     assert archived_rejected.status is KnowledgeStatus.ARCHIVED
     with pytest.raises(KnowledgeMaintenanceConflict) as rejected_content_error:
         await store.append_entry_revision(
