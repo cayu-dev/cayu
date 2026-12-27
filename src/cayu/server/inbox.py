@@ -188,6 +188,23 @@ class InboxTaintSource(_InboxModel):
     taint_labels: list[str] = Field(description="The matched labels this call added first.")
 
 
+class InboxApprovalCall(_InboxModel):
+    """One of the calls a decision on an approval settles."""
+
+    tool_name: str | None = Field(
+        description="Null for a withheld call: its name may be one the model made up."
+    )
+    on_grant: Literal["eligible", "denied", "withheld"] = Field(
+        description=(
+            "What approving does with it. eligible: it runs. denied: the policy refused it. "
+            "withheld: nothing allows it, so it can't run. Denying runs none of them."
+        )
+    )
+    reason: str | None = Field(
+        default=None, description="The policy's reason, public as the approval's own is."
+    )
+
+
 class InboxApproval(_InboxModel):
     """What kind of action an approval is for, and why it was asked.
 
@@ -216,6 +233,14 @@ class InboxApproval(_InboxModel):
         description=(
             "The earliest call that added each matched label. A label the run request or "
             "the session's metadata seeded has none."
+        ),
+    )
+    calls: list[InboxApprovalCall] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Every call this decision settles, in the model's order, the one tool_name names "
+            "included. Absent when they can't be read: say so, since approving may run others."
         ),
     )
 

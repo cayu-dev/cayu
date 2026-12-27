@@ -30058,6 +30058,21 @@
         "additionalProperties": false,
         "description": "What kind of action an approval is for, and why it was asked.\n\nEvery value is a name the application chose (a tool's declared effect, a\npolicy kind, taint labels, tool names), never model or outside text, so it\nis shown without a human review policy.",
         "properties": {
+          "calls": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/InboxApprovalCall"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Every call this decision settles, in the model's order, the one tool_name names included. Absent when they can't be read: say so, since approving may run others.",
+            "title": "Calls"
+          },
           "matched_taint_labels": {
             "description": "The taint labels that matched the tool's protection, when taint_aware asked.",
             "items": {
@@ -30106,6 +30121,52 @@
           "tool_effect"
         ],
         "title": "InboxApproval",
+        "type": "object"
+      },
+      "InboxApprovalCall": {
+        "additionalProperties": false,
+        "description": "One of the calls a decision on an approval settles.",
+        "properties": {
+          "on_grant": {
+            "description": "What approving does with it. eligible: it runs. denied: the policy refused it. withheld: nothing allows it, so it can't run. Denying runs none of them.",
+            "enum": [
+              "eligible",
+              "denied",
+              "withheld"
+            ],
+            "title": "On Grant",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The policy's reason, public as the approval's own is.",
+            "title": "Reason"
+          },
+          "tool_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null for a withheld call: its name may be one the model made up.",
+            "title": "Tool Name"
+          }
+        },
+        "required": [
+          "tool_name",
+          "on_grant"
+        ],
+        "title": "InboxApprovalCall",
         "type": "object"
       },
       "InboxAskConversation": {

@@ -60,8 +60,8 @@ def test_a_local_notice_is_listed_shown_and_acknowledged(monkeypatch, tmp_path, 
     assert main(["inbox", "show", item["id"]]) == 0
     shown = capsys.readouterr().out
     assert "severity" in shown and "error" in shown and "acknowledge" in shown
-    # `show` prints the whole text, its last line included.
-    assert "frame 399: scan step failed\n           end\n" in shown
+    # `show` prints the whole text, its last line included and marked as the text's own.
+    assert "frame 399: scan step failed\n           | end\n" in shown
 
     assert main(["inbox", "approve", item["id"]]) == 1
     assert "this item is a notice" in capsys.readouterr().err

@@ -109,6 +109,7 @@ from cayu.server.contracts import ApiErrorResponse
 from cayu.server.inbox import (
     INBOX_DECISIONS,
     InboxApproval,
+    InboxApprovalCall,
     InboxAskConversation,
     InboxAskRequest,
     InboxCommandSummary,
@@ -681,7 +682,9 @@ def _notice_state(
     return InboxItemState(id=item_id, kind="notice", status="settled", settlement=settlement)
 
 
-def _inbox_approval(context: dict[str, Any] | None) -> InboxApproval | None:
+def _inbox_approval(
+    context: dict[str, Any] | None, action: PendingActionRecord, cayu_app: Any
+) -> InboxApproval | None:
     """The inbox's view of a pending action's redacted ``approval_context``."""
 
     if context is None:
@@ -702,6 +705,16 @@ def _inbox_approval(context: dict[str, Any] | None) -> InboxApproval | None:
             )
             for source in context.get("taint_sources", [])
         ],
+        calls=None
+        if action.approval_calls is None
+        else [
+            InboxApprovalCall(
+                tool_name=cayu_app.redact_json(call.tool_name),
+                on_grant=call.on_grant,
+                reason=cayu_app.redact_json(call.reason),
+            )
+            for call in action.approval_calls
+        ],
     )
 
 
@@ -720,6 +733,9 @@ def _inbox_item_matches_query(item: InboxItem, q: str | None) -> bool:
         *item.options,
         *(() if item.approval is None else item.approval.matched_taint_labels),
     ]
+    if item.approval is not None:
+        for call in item.approval.calls or ():
+            values.extend((call.tool_name, call.reason))
     if item.knowledge is not None:
         values.extend((item.knowledge.entry_id, item.knowledge.kind))
     if item.notice is not None:
@@ -888,7 +904,7 @@ def inbox_operations(
                 if cayu_app.human_review_configured
                 else "no_review_policy"
             ),
-            approval=_inbox_approval(projected.get("approval_context"))
+            approval=_inbox_approval(projected.get("approval_context"), action, cayu_app)
             if kind == "approval"
             else None,
             question=projected["question"],

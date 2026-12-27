@@ -30,7 +30,7 @@ import type {
   RecoveryRequest,
 } from "../types"
 import { isProfileChangedConflict, withProfileAdoption } from "./inbox-adoption"
-import { approvalMarks } from "./inbox-approval"
+import { approvalMarks, decidedCalls } from "./inbox-approval"
 import { noticeFields, noticeLines, noticeLink } from "./inbox-notice"
 import { isKnowledgeChangedConflict, relianceNotes, withKnowledgeSeen } from "./inbox-reliance"
 import { inboxKeys, refreshAfterChange } from "./keys"
@@ -222,6 +222,7 @@ export function InboxCard({
   let actions: ReactNode
   const marks = item.kind === "approval" ? approvalMarks(item) : null
   if (item.kind === "approval") {
+    const calls = decidedCalls(item)
     body = (
       <>
         <p>
@@ -245,6 +246,35 @@ export function InboxCard({
               </li>
             ))}
           </ul>
+        )}
+        {calls === "unknown" ? (
+          <p>Which other calls this decides isn't known. Approving may run more than this one.</p>
+        ) : (
+          calls && (
+            <div className="space-y-1">
+              <p>
+                {calls.length === 1
+                  ? "What approving does:"
+                  : `One decision covers all ${calls.length} calls of this step:`}
+              </p>
+              <ol aria-label="Calls this decides" className="list-decimal space-y-0.5 pl-5">
+                {calls.map((call) => (
+                  <li key={call.position} className="[overflow-wrap:anywhere]">
+                    <bdi className="font-mono text-[13px]">{call.name}</bdi>: {call.outcome}
+                    {call.reason && (
+                      <span className="text-muted-foreground">
+                        {" "}
+                        (<bdi>{call.reason}</bdi>)
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ol>
+              <p className="text-xs text-muted-foreground">
+                Effects and labels are shown only for the call that asked.
+              </p>
+            </div>
+          )
         )}
       </>
     )

@@ -336,7 +336,7 @@ def test_a_cloud_question_without_a_review_policy_is_answered_without_a_referenc
 
     args = SimpleNamespace(item_id="inbox_q", purpose=None)
     item = {"kind": "question", "session_id": "s", "arguments_unavailable_reason": None}
-    assert asyncio.run(inbox_cli._decision_reference(args, Cloud(), item, "answer")) is None
+    assert asyncio.run(inbox_cli._decision_review(args, Cloud(), item, "answer")) is None
     approval = {**item, "kind": "approval"}
     with pytest.raises(InboxClientError):
-        asyncio.run(inbox_cli._decision_reference(args, Cloud(), approval, "approve"))
+        asyncio.run(inbox_cli._decision_review(args, Cloud(), approval, "approve"))

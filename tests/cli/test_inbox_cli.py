@@ -414,7 +414,11 @@ def test_the_cli_decides_on_a_cloud_agent_through_the_same_commands(monkeypatch,
     assert main(["inbox", "show", "inbox_a", "--application", "bugs"]) == 0
     assert "title: Crash on start" in capsys.readouterr().out
     assert main(["inbox", "approve", "inbox_a", "--application", "bugs", "--reason", "ok"]) == 0
-    assert capsys.readouterr().out.strip() == "Approved inbox_a as user_1."
+    # This Agent's item lists no calls.
+    assert capsys.readouterr().out.splitlines() == [
+        "Approved inbox_a as user_1.",
+        "Which other calls this settled isn't known; the session shows what ran.",
+    ]
     method, path, options = cloud.calls[-1]
     assert (method, path) == ("POST", "/v1/applications/id-bugs/inbox/inbox_a/settle")
     assert options["payload"] == {
@@ -819,11 +823,11 @@ def test_a_listed_approval_says_what_it_is_about() -> None:
     from cayu.cli.inbox import _summary
 
     item = {"kind": "approval", "tool_name": "file_issue", "title": "Tool approval required"}
-    assert _summary(item) == "file_issue: Tool approval required"
+    assert _summary(item) == "1 of ? calls: file_issue: Tool approval required"
     review = {"status": "permitted", "label": "title", "text": "Lost job", "calls": 1}
     assert _summary({**item, "review": review}) == "file_issue: Lost job"
     several = _summary({**item, "review": {**review, "text": "Lost job " * 20, "calls": 3}})
-    assert several.startswith("file_issue: 1 of 3 calls: Lost job")
+    assert several.startswith("1 of 3 calls: file_issue: Lost job")
     assert several.endswith("...")
     withheld = {"status": "redacted", "label": None, "text": None, "calls": 1}
     assert _summary({**item, "review": withheld}) == "file_issue: Tool approval required"

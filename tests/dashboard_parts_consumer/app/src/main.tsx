@@ -32,6 +32,16 @@ const ITEMS: InboxItem[] = [
     session_id: "session-1",
     agent_name: "ap-auditor",
     tool_name: "hold_payment",
+    approval: {
+      tool_effect: "external",
+      policy: null,
+      matched_taint_labels: [],
+      taint_sources: [],
+      calls: [
+        { tool_name: "hold_payment", on_grant: "eligible", reason: "Holds need a person." },
+        { tool_name: "notify_vendor", on_grant: "eligible", reason: null },
+      ],
+    },
   },
   {
     id: "question-1",

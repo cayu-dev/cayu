@@ -319,6 +319,16 @@ export interface InboxItem {
     matched_taint_labels: string[]
     /** The earliest call that added each matched label; event_id is null within the same round. */
     taint_sources: { tool_name: string; event_id: string | null; taint_labels: string[] }[]
+    /**
+     * Every call this decision settles, in the model's order. Approving runs the "eligible"
+     * ones; `tool_name` is null for a withheld one. Absent when they aren't known: say so,
+     * since approving may run others.
+     */
+    calls?: {
+      tool_name: string | null
+      on_grant: "eligible" | "denied" | "withheld"
+      reason: string | null
+    }[]
   } | null
   /**
    * What an approval is about, from the signed-in person's own human review. Only a list

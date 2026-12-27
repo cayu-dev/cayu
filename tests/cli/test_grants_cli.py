@@ -398,6 +398,7 @@ def test_cloud_carries_a_remembered_approval_with_the_settle(monkeypatch, capsys
     )
     assert capsys.readouterr().out.splitlines() == [
         "Approved inbox_a as user_1.",
+        "Which other calls this settled isn't known; the session shows what ran.",
         "Remembered as grant tag_1 (active): file_issue in workspace repo-1, "
         "until 2026-10-08T00:00:00Z.",
     ]

@@ -14789,6 +14789,12 @@ export type HumanReviewView = {
  */
 export type InboxApproval = {
     /**
+     * Calls
+     *
+     * Every call this decision settles, in the model's order, the one tool_name names included. Absent when they can't be read: say so, since approving may run others.
+     */
+    calls?: Array<InboxApprovalCall> | null;
+    /**
      * Matched Taint Labels
      *
      * The taint labels that matched the tool's protection, when taint_aware asked.
@@ -14812,6 +14818,32 @@ export type InboxApproval = {
      * The tool's declared effect (ToolEffect).
      */
     tool_effect: 'none' | 'idempotent' | 'external';
+};
+
+/**
+ * InboxApprovalCall
+ *
+ * One of the calls a decision on an approval settles.
+ */
+export type InboxApprovalCall = {
+    /**
+     * On Grant
+     *
+     * What approving does with it. eligible: it runs. denied: the policy refused it. withheld: nothing allows it, so it can't run. Denying runs none of them.
+     */
+    on_grant: 'eligible' | 'denied' | 'withheld';
+    /**
+     * Reason
+     *
+     * The policy's reason, public as the approval's own is.
+     */
+    reason?: string | null;
+    /**
+     * Tool Name
+     *
+     * Null for a withheld call: its name may be one the model made up.
+     */
+    tool_name: string | null;
 };
 
 /**

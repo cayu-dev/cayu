@@ -265,6 +265,16 @@ class _PendingActionSourceLinkage(BaseModel):
         )
 
 
+class PendingApprovalCall(BaseModel):
+    """One of the calls a decision on a tool approval settles, as people are shown it."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    tool_name: str | None
+    on_grant: Literal["eligible", "denied", "withheld"]
+    reason: str | None = None
+
+
 class PendingActionRecord(BaseModel):
     """One current action derived from a session checkpoint and its source event."""
 
@@ -297,6 +307,12 @@ class PendingActionRecord(BaseModel):
     # A tool approval's effect and why it was asked (``ApprovalContext``).
     approval_context: ApprovalContext | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+
+    # Every call a decision on this approval settles; None when they can't be read. The
+    # inbox shows them, so serialized reads stay as they are.
+    approval_calls: tuple[PendingApprovalCall, ...] | None = Field(
+        default=None, exclude=True, repr=False
     )
 
     @model_validator(mode="before")

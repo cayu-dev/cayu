@@ -738,17 +738,7 @@ class RecoveryCoordinator:
             HumanReviewCall(
                 tool_call_id=call.tool_call_id,
                 tool_name=call.tool_name,
-                on_grant=(
-                    "withheld"
-                    if pending_approval_reader.effective_tool_policy_evidence(call)
-                    is not ToolPolicyEvidence.AUTHORITATIVE
-                    else "denied"
-                    if call.policy_decision == ToolPolicyDecision.DENY.value
-                    else "eligible"
-                    if call.policy_decision
-                    in {ToolPolicyDecision.ALLOW.value, ToolPolicyDecision.REQUIRE_APPROVAL.value}
-                    else "withheld"
-                ),
+                on_grant=pending_approval_reader.call_on_grant(call),
             )
             for call in pending.tool_calls
         )

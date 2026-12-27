@@ -16,14 +16,16 @@ import html
 import json
 import secrets
 import shlex
+import shutil
 import sys
+import textwrap
 import unicodedata
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cayu._notice_details import NoticeField, notice_role, sorted_by_field
 from cayu.cli._agent_commands import organization_words
@@ -57,6 +59,9 @@ from cayu.cli.project import (
     project_context,
     resolve_project,
 )
+
+if TYPE_CHECKING:
+    from pydantic import BaseModel
 
 CLI_SCHEMA_VERSION = "1"
 #: The purpose `ToolArgumentReview` accepts unless it is configured otherwise.
@@ -1015,11 +1020,11 @@ async def _show(args: argparse.Namespace, inbox: InboxClient) -> int:
                 "review_error": None
                 if review_error is None
                 else {"code": review_error.code, "message": str(review_error)},
-                "long_fields": {key: _public_review(value) for key, value in long_text.items()},
+                "long_fields": {key: _public_long_field(value) for key, value in long_text.items()},
             }
         )
         return 0
-    _print_state(state)
+    _print_state(state, review)
     if isinstance(item, dict) and (
         item.get("kind") in {"approval", "recovery"}
         or review is not None
@@ -1151,6 +1156,7 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
             f"`cayu inbox {decision}` settles tool approvals; this item is a {item.get('kind')}.",
         )
     body: dict[str, Any] = {"decision": decision}
+    review: dict[str, Any] | None = None
     if decision == "answer":
         body["answer"] = _chosen_answer(args, item)
     if args.reason is not None:
@@ -1169,9 +1175,9 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
     # A recovery's evidence is checked by the tool's reconciler, not shown in a review; the
     # CLI sends no review_reference with it (see docs/inbox.md).
     if decision in _CONTINUING - {"recover"} and _has_review(item, inbox):
-        reference = await _decision_reference(args, inbox, item, decision)
-        if reference is not None:
-            body["review_reference"] = reference
+        review = await _decision_review(args, inbox, item, decision)
+        if review is not None:
+            body["review_reference"] = review["reference"]
     grant = _grant_request(args) if decision == "approve" else None
     answer = (
         await inbox.settle(args.item_id, body)
@@ -1206,6 +1212,12 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
                 "replayed": answer.get("replayed") is True,
                 "item": settled,
                 "session_status": session_status,
+                # Every call this settled; null when that isn't known.
+                **(
+                    {"calls": _known_calls(item, review)[0] or None}
+                    if decision in {"approve", "deny"}
+                    else {}
+                ),
                 **({} if grant is None else {"grant": answer.get("grant")}),
             }
         )
@@ -1222,6 +1234,8 @@ async def _decide(args: argparse.Namespace, inbox: InboxClient) -> int:
     }[decision]
     again = " (already recorded)" if answer.get("replayed") is True else ""
     print(f"{done} {args.item_id}{again}" + (f" as {_plain(who)}." if who else "."))
+    if decision in {"approve", "deny"} and (calls := _settled_calls(item, review)) is not None:
+        print(calls)
     if grant is not None:
         print(_remembered(answer.get("grant")))
     if session_status is not None:
@@ -1291,10 +1305,10 @@ def _where(args: argparse.Namespace) -> str:
     return where + "".join(f" {shlex.quote(word)}" for word in organization_words())
 
 
-async def _decision_reference(
+async def _decision_review(
     args: argparse.Namespace, inbox: InboxClient, item: dict[str, Any], decision: str
 ) -> dict[str, Any] | None:
-    """The review reference the decision is bound to, or None to settle without one."""
+    """The review whose reference the decision is bound to, or None to settle without one."""
 
     try:
         review = await inbox.review(
@@ -1345,7 +1359,7 @@ async def _decision_reference(
                 else "Ask an Organization admin or developer to dismiss it if the session should end."
             ),
         )
-    return reference
+    return review
 
 
 def _ask_arguments(args: argparse.Namespace) -> None:
@@ -1416,9 +1430,41 @@ def _purpose(args: argparse.Namespace, inbox: InboxClient) -> str:
 
 
 def _public_review(review: dict[str, Any]) -> dict[str, Any]:
-    """The review as printed: its opaque reference stays inside the CLI."""
+    """The review as printed: its own fields and no other, without a name the model made up.
 
-    return {key: value for key, value in review.items() if key != "reference"}
+    Its opaque reference stays inside the CLI.
+    """
+
+    from cayu.approvals.review import HumanReviewField, HumanReviewLongField, HumanReviewView
+
+    shown = _only(review, HumanReviewView)
+    shown.pop("reference", None)
+    for key, model in (("fields", HumanReviewField), ("long_fields", HumanReviewLongField)):
+        if key in shown:
+            shown[key] = [_only(one, model) for one in shown[key] or ()]
+    if shown.get("summary") is not None:
+        shown["summary"] = _only(shown["summary"], HumanReviewField)
+    if "calls" in shown:
+        # A review's call has an id and always a name in this JSON (``CLI_SCHEMA_VERSION``).
+        shown["calls"] = [
+            {
+                **({"tool_call_id": call["tool_call_id"]} if "tool_call_id" in call else {}),
+                "tool_name": _inbox_call(call)["tool_name"] or _UNNAMED_CALL,
+                "on_grant": call.get("on_grant"),
+            }
+            for call in shown["calls"] or ()
+        ]
+    return shown
+
+
+def _public_long_field(value: dict[str, Any]) -> dict[str, Any]:
+    from cayu.approvals.review import HumanReviewLongFieldView
+
+    return _only(value, HumanReviewLongFieldView)
+
+
+def _only(value: dict[str, Any], model: type[BaseModel]) -> dict[str, Any]:
+    return {name: value[name] for name in model.model_fields if name in value}
 
 
 def _link_text(link: str | None) -> str | None:
@@ -1429,7 +1475,7 @@ def _link_text(link: str | None) -> str | None:
     return f"{link} (a path on the application's own site)"
 
 
-def _print_state(state: dict[str, Any]) -> None:
+def _print_state(state: dict[str, Any], review: dict[str, Any] | None = None) -> None:
     item = state.get("item") if isinstance(state.get("item"), dict) else {}
     rows: list[tuple[str, object]] = [
         ("item", state.get("id")),
@@ -1449,7 +1495,7 @@ def _print_state(state: dict[str, Any]) -> None:
             ("fields", "\n".join(_field_texts(item)) or None),
             ("tool", item.get("tool_name")),
             ("command", _command_summary_text(item.get("command_summary"))),
-            *_approval_rows(item),
+            *_approval_rows(item, review),
             ("detail", item.get("detail")),
             ("question", item.get("question")),
             ("options", _numbered(item.get("options") or ())),
@@ -1482,9 +1528,36 @@ def _print_state(state: dict[str, Any]) -> None:
         ]
     width = max(len(name) for name, _ in rows)
     for name, value in rows:
-        if value is not None:
+        if value is not None and name in _WRITTEN_ROWS:
+            lines = _own_lines(value, indent=width + 2)
+            print(f"{name.ljust(width)}  " + ("\n" + " " * (width + 2)).join(lines))
+        elif value is not None:
             # A value of several lines (the numbered options) keeps its column.
             print(f"{name.ljust(width)}  " + _plain(value).replace("\n", "\n" + " " * (width + 2)))
+
+
+# Rows whose text an Agent, its model or a person wrote.
+_WRITTEN_ROWS = {"title", "detail", "question", "reason"}
+
+
+def _own_lines(value: object, *, indent: int) -> list[str]:
+    """Written text, with every line after its first marked, so that none can pass for a row
+    or a call of its own. On a terminal it is wrapped here: the terminal would start the rest
+    of a long line at the left edge, unmarked."""
+
+    lines = _plain(value).split("\n")
+    if sys.stdout.isatty():
+        # A character takes up to two columns.
+        room = max(20, shutil.get_terminal_size().columns - indent - 2)
+        lines = [
+            part
+            for line in lines
+            for part in textwrap.wrap(
+                line.expandtabs(1), room if line.isascii() else room // 2, drop_whitespace=False
+            )
+            or [""]
+        ]
+    return [lines[0], *(f"| {line}" for line in lines[1:])]
 
 
 def _command_summary_text(summary: Any) -> str | None:
@@ -1538,7 +1611,11 @@ def _relied_on_text(relied: Any) -> str | None:
 def _numbered(options: Any) -> str | None:
     """A question's choices, one per line, numbered as `cayu inbox answer --option` takes them."""
 
-    lines = [f"{number}. {_plain(option)}" for number, option in enumerate(options, start=1)]
+    # A choice of several lines marks its later ones, so it can't add a choice.
+    lines = [
+        f"{number}. {_plain(option)}".replace("\n", "\n   | ")
+        for number, option in enumerate(options, start=1)
+    ]
     return "\n".join(lines) or None
 
 
@@ -1570,11 +1647,8 @@ def _print_arguments(
     calls = review.get("calls") or ()
     if calls:
         print("Calls this decision covers:")
-        for call in calls:
-            print(
-                f"  {_plain(call.get('tool_name'))} ({_plain(call.get('tool_call_id'))}): "
-                f"{_plain(call.get('on_grant'))}"
-            )
+        for call in map(_inbox_call, calls):
+            print(f"  {_plain(call['tool_name'] or _UNNAMED_CALL)}: {_plain(call['on_grant'])}")
     for long_field in review.get("long_fields") or ():
         key = str(long_field.get("key"))
         read = long_text.get(key)
@@ -1606,10 +1680,13 @@ def _approval_marks(item: dict[str, Any]) -> str:
     return " ".join(marks)
 
 
-def _approval_rows(item: dict[str, Any]) -> list[tuple[str, object]]:
+def _approval_rows(
+    item: dict[str, Any], review: dict[str, Any] | None = None
+) -> list[tuple[str, object]]:
     approval = item.get("approval")
     if not isinstance(approval, dict):
-        return []
+        known = item.get("kind") == "approval"
+        return [("decides", _decided_calls(item, review))] if known else []
     sources = [
         f"{source.get('tool_name')} ({source.get('event_id') or 'earlier in this round'}): "
         + ", ".join(map(str, source.get("taint_labels") or ()))
@@ -1620,7 +1697,87 @@ def _approval_rows(item: dict[str, Any]) -> list[tuple[str, object]]:
         ("asked by", approval.get("policy")),
         ("taint", ", ".join(map(str, approval.get("matched_taint_labels") or ())) or None),
         ("taint from", "\n".join(sources) or None),
+        ("decides", _decided_calls(item, review)),
     ]
+
+
+_CALLS_UNKNOWN = "which other calls this decides isn't known; approving may run more than this one"
+_UNNAMED_CALL = "an unnamed call"
+_ON_GRANT = {
+    "eligible": "runs if approved",
+    "denied": "denied by the policy, doesn't run",
+    "withheld": "can't run, since nothing allows it",
+}
+
+
+def _inbox_call(call: dict[str, Any]) -> dict[str, Any]:
+    """A listed call as the inbox gives it, also when a review lists it: a review has call ids,
+    and names a call nothing answers to, which the model may have made up."""
+
+    on_grant = call.get("on_grant")
+    return {
+        "tool_name": None if on_grant == "withheld" else call.get("tool_name"),
+        "on_grant": on_grant,
+        "reason": call.get("reason"),
+    }
+
+
+def _known_calls(
+    item: dict[str, Any], review: dict[str, Any] | None = None
+) -> tuple[list[dict[str, Any]], int]:
+    """The calls an approval's decision settles, and how many: 0 when that isn't known.
+
+    The approval lists them, the list's review line counts them and the whole review lists
+    them again. A source that names or counts none couldn't be read, and two that disagree
+    prove nothing, so neither is ever taken for a single call.
+    """
+
+    listed: list[dict[str, Any]] = []
+    counts: list[int] = []
+    for source in (item.get("approval"), review, item.get("review")):
+        calls = source.get("calls") if isinstance(source, dict) else None
+        if isinstance(calls, list):
+            listed = listed or [_inbox_call(call) for call in calls]
+            calls = len(calls)
+        if isinstance(calls, int) and calls > 0:
+            counts.append(calls)
+    if not counts or min(counts) != max(counts):
+        return [], 0
+    return listed, counts[0]
+
+
+def _decided_calls(item: dict[str, Any], review: dict[str, Any] | None = None) -> str | None:
+    """Every call one decision settles, when it is more than the one the item names."""
+
+    calls, count = _known_calls(item, review)
+    if count == 1 and (not calls or calls[0].get("on_grant") == "eligible"):
+        return None
+    if not calls:
+        return _CALLS_UNKNOWN
+    # The count and the numbers are ours, so a reason can't add a call.
+    lines = ["1 call" if count == 1 else f"{count} calls with one decision"]
+    if count > 1 and isinstance(item.get("approval"), dict):
+        lines[0] += "; effect and taint above are the asking call's only"
+    for number, call in enumerate(calls, start=1):
+        name = _plain(call.get("tool_name") or _UNNAMED_CALL).replace("\n", " ")
+        on_grant = _plain(call.get("on_grant")).replace("\n", " ")
+        lines.append(f"{number}. {name}: {_ON_GRANT.get(on_grant, on_grant)}")
+        if call.get("reason"):
+            first, *rest = _own_lines(call["reason"], indent=24)
+            lines += [f"   | {first}", *(f"   {line}" for line in rest)]
+    return "\n".join(lines)
+
+
+def _settled_calls(item: dict[str, Any], review: dict[str, Any] | None) -> str | None:
+    """What ``approve`` and ``deny`` say they settled, when it isn't only the call named."""
+
+    decided = _decided_calls(item, review)
+    if decided is None:
+        return None
+    if decided == _CALLS_UNKNOWN:
+        return "Which other calls this settled isn't known; the session shows what ran."
+    count = _known_calls(item, review)[1]
+    return f"This settled {count} call{'s' if count > 1 else ''}:\n{decided.partition(chr(10))[2]}"
 
 
 def _about(item: dict[str, Any]) -> str | None:
@@ -1629,10 +1786,16 @@ def _about(item: dict[str, Any]) -> str | None:
     review = item.get("review")
     if not isinstance(review, dict) or not review.get("text"):
         return None
-    calls = review.get("calls")
-    # First, where a long line can't push it out of the cell.
-    more = f"1 of {calls} calls: " if isinstance(calls, int) and calls > 1 else ""
-    return f"{more}{review['text']}"
+    return str(review["text"])
+
+
+def _calls_decided(item: dict[str, Any]) -> str:
+    """How many calls an approval's decision settles, when that isn't only the one named."""
+
+    if item.get("kind") != "approval":
+        return ""
+    count = _known_calls(item)[1]
+    return "" if count == 1 else f"1 of {count or '?'} calls: "
 
 
 def _summary(item: dict[str, Any]) -> str:
@@ -1640,7 +1803,9 @@ def _summary(item: dict[str, Any]) -> str:
     if kind in {"approval", "recovery"} and item.get("tool_name"):
         marks = _approval_marks(item)
         tool = f"{item['tool_name']} {marks}" if marks else item["tool_name"]
-        text = f"{tool}: {_about(item) or item.get('detail') or item.get('title') or ''}"
+        # The count goes first, where labels and a long line can't push it out of the cell.
+        about = _about(item) or item.get("detail") or item.get("title") or ""
+        text = f"{_calls_decided(item)}{tool}: {about}"
     elif kind == "question" and item.get("question"):
         text = str(item["question"])
     elif kind == "notice":
@@ -1649,7 +1814,7 @@ def _summary(item: dict[str, Any]) -> str:
         about = ", ".join(([f"for {role}"] if role else []) + _field_texts(item))
         text = f"[{about}] {item.get('title')}" if about else str(item.get("title") or "")
     else:
-        text = str(item.get("title") or "")
+        text = f"{_calls_decided(item)}{item.get('title') or ''}"
     text = _plain(text).replace("\n", " ").replace("\t", " ").strip(" :")
     return text if len(text) <= _CELL_MAX_CHARS else text[: _CELL_MAX_CHARS - 3] + "..."
 
@@ -1678,14 +1843,15 @@ def _plain(value: object) -> str:
     """Untrusted text made safe for a terminal: control and format characters are spaces.
 
     Tabs and line breaks stay. Everything else in Unicode's Cc and Cf categories (escape
-    sequences, 8-bit CSI, bidi overrides) could change what the terminal shows.
+    sequences, 8-bit CSI, bidi overrides) could change what the terminal shows, and so could
+    its own line and paragraph separators.
     """
 
     if value is None:
         return "-"
     return "".join(
         " "
-        if character not in "\t\n" and unicodedata.category(character) in {"Cc", "Cf"}
+        if character not in "\t\n" and unicodedata.category(character) in {"Cc", "Cf", "Zl", "Zp"}
         else character
         for character in str(value)
     )

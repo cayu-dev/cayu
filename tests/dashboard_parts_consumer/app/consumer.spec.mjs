@@ -17,6 +17,11 @@ test("approving sends the decision and calls onSettled once", async ({ page }) =
   await page.goto("/")
   const card = page.locator('[data-inbox-item="approval-1"]')
   await expect(card).toContainText("ap-auditor wants to run hold_payment.")
+  // Approving runs the step's other call too, so the card names it.
+  await expect(card.getByRole("list", { name: "Calls this decides" }).getByRole("listitem")).toHaveText([
+    "hold_payment: runs if you approve (Holds need a person.)",
+    "notify_vendor: runs if you approve",
+  ])
   await expect(page.getByRole("button", { name: /Approvals\s*1/ })).toBeVisible()
   // The package's @source line let Tailwind generate the part's own classes: the waiting
   // card's border-warning/50 differs from its header's border-border.

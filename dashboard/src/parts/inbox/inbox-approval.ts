@@ -14,6 +14,38 @@ const POLICY: Record<NonNullable<ApprovalContext["policy"]>, string> = {
   mandatory_control: "Asked because a mandatory control covers this tool.",
 }
 
+const ON_GRANT = {
+  eligible: "runs if you approve",
+  denied: "denied by the policy, doesn't run",
+  withheld: "can't run, since nothing allows it",
+} as const
+
+/**
+ * Every call one decision settles, a line each: `null` when it is only the one the card names
+ * and approving runs it,
+ * `"unknown"` when the server couldn't tell, since approving may then run others.
+ */
+export function decidedCalls(item: {
+  approval?: ApprovalContext | null
+  review?: { calls: number } | null
+}):
+  | "unknown"
+  | { position: number; name: string; outcome: string; reason: string | null }[]
+  | null {
+  const calls = item.approval?.calls ?? []
+  // A review that couldn't be read counts none; one that disagrees proves nothing.
+  const reviewed = item.review?.calls ?? 0
+  if (!calls.length) return reviewed === 1 ? null : "unknown"
+  if (reviewed && reviewed !== calls.length) return "unknown"
+  if (calls.length === 1 && calls[0]?.on_grant === "eligible") return null
+  return calls.map((call, index) => ({
+    position: index + 1,
+    name: call.tool_name ?? "An unnamed call",
+    outcome: ON_GRANT[call.on_grant],
+    reason: call.reason ?? null,
+  }))
+}
+
 export interface ApprovalMarks {
   /** The tool's declared effect is external: it changes something outside, maybe for good. */
   external: boolean

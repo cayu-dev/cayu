@@ -51,6 +51,7 @@ from cayu.sessions.pending_action_contracts import (
     DelegatedActionReference,
     PendingActionQuery,
     PendingActionRecord,
+    PendingApprovalCall,
     _PendingActionSourceLinkage,
 )
 from cayu.sessions.records import (
@@ -989,6 +990,7 @@ def _action_from_record(
     wake_id: str | None = None,
     wake_at: datetime | None = None,
     approval_context: ApprovalContext | None = None,
+    approval_calls: tuple[PendingApprovalCall, ...] | None = None,
 ) -> PendingActionRecord:
     # Pending actions are public control-plane projections. Their private
     # checkpoints retain executable arguments, but no invocation has yet
@@ -1026,6 +1028,7 @@ def _action_from_record(
         wake_id=wake_id,
         wake_at=wake_at,
         approval_context=approval_context,
+        approval_calls=approval_calls,
     )
 
 
@@ -1065,6 +1068,7 @@ def _pending_approval_checkpoint_call(
                 )
             ),
             "approval_context": pending.approval_context,
+            "approval_calls": pending_approval_reader.approval_calls(pending),
         }
     if gating_only and pending.tool_call_id != tool_call_id:
         return None
@@ -1084,6 +1088,7 @@ def _pending_approval_checkpoint_call(
                 "approval_context": (
                     pending.approval_context if call.tool_call_id == pending.tool_call_id else None
                 ),
+                "approval_calls": pending_approval_reader.approval_calls(pending),
             }
     return None
 
@@ -1616,6 +1621,7 @@ def _current_action_from_records(
                             policy_evidence=checkpoint_call.get("policy_evidence"),
                             arguments=_object_payload(checkpoint_call.get("arguments")) or {},
                             approval_context=checkpoint_call.get("approval_context"),
+                            approval_calls=checkpoint_call.get("approval_calls"),
                         )
 
             if event_type == "session.awaiting_user_input":
@@ -1741,6 +1747,7 @@ def _current_action_from_records(
                             tool_call_id=_optional_payload_string(checkpoint_call, "tool_call_id"),
                             arguments=_object_payload(checkpoint_call.get("arguments")) or {},
                             approval_context=checkpoint_call.get("approval_context"),
+                            approval_calls=checkpoint_call.get("approval_calls"),
                         )
 
             if interruption_type == "user_input_required":

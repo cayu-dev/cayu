@@ -137,6 +137,13 @@ const specs: SessionSpec[] = [
             taint_labels: ["vendor_upload"],
           },
         ],
+        calls: [
+          {
+            tool_name: "hold_payment",
+            on_grant: "eligible",
+            reason: "Holding a payment over $10,000 needs a person's approval.",
+          },
+        ],
       },
     },
     steps: [

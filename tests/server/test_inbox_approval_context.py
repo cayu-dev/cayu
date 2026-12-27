@@ -125,6 +125,9 @@ def test_an_approval_shows_the_effect_the_matched_label_and_its_source_call() ->
                     "taint_labels": ["untrusted_web"],
                 }
             ],
+            "calls": [
+                {"tool_name": "send_email", "on_grant": "eligible", "reason": tainted["detail"]}
+            ],
         }
         # The source's event id names the event that recorded its result.
         events = client.get(
@@ -143,6 +146,13 @@ def test_an_approval_shows_the_effect_the_matched_label_and_its_source_call() ->
             "policy": "approval_floor",
             "matched_taint_labels": [],
             "taint_sources": [],
+            "calls": [
+                {
+                    "tool_name": "send_email",
+                    "on_grant": "eligible",
+                    "reason": items["sender"]["detail"],
+                }
+            ],
         }
 
         # The single-item read carries the same context, and a label finds its approvals.

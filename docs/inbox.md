@@ -272,6 +272,17 @@ content came before it:
   for an earlier call in the same tool round, which has not run yet. A label the run
   request or the session's metadata seeded has no source. Sources name calls, never
   their content.
+- `calls`: every call the decision settles, in the model's order, with the one that asked
+  among them. One decision settles the whole tool round: approving runs each `eligible`
+  call, and denying runs none. `on_grant` says what approving does with each: `eligible`
+  runs, `denied` was refused by the policy, and `withheld` can't run because nothing
+  allows it. A withheld call has no `tool_name`, since the model may have made it up.
+  `reason` is the policy's, public under the same rule as the item's `detail`. Arguments
+  and the other calls' effects aren't here; a human review shows the arguments its policy
+  selects. The field is absent when the calls can't be read: tell the person that the list
+  isn't known, because approving may run more than the call named. A call's name and
+  reason are matched by `q`. `GET
+  /api/pending-actions` doesn't have it.
 
 These are names the application chose (its tools' declared effects, its taint labels and
 tool names), not model or outside text, so they are shown without a human-review policy.
@@ -287,6 +298,10 @@ record on a tool approval as `approval_context`, with `event_sequence` in place 
   "matched_taint_labels": ["web"],
   "taint_sources": [
     {"tool_name": "web_fetch", "event_id": "cayu_event_8", "taint_labels": ["web"]}
+  ],
+  "calls": [
+    {"tool_name": "send_email", "on_grant": "eligible", "reason": "Untrusted content."},
+    {"tool_name": "publish_page", "on_grant": "eligible", "reason": null}
   ]
 }
 ```
@@ -1190,6 +1205,9 @@ $ cayu inbox list --as alice
 $ cayu inbox approve inbox_... --remember
 ```
 
+In what `show` prints, a line that starts with `|` continues the text above it, so a title,
+detail, question, choice or reason of several lines can't pass for a row or a call of its own.
+
 `recover` recovers a recovery item that lists `recover`, as
 [Recovering a recovery item](#recovering-a-recovery-item) describes, with the required
 `--reason`. With no evidence, the tool's reconciler looks the call up; `--structured`
@@ -1230,6 +1248,13 @@ Locally, `--as SUBJECT` reads and decides through
 `app.access(SUBJECT).inbox`, so a developer sees exactly what alice sees and her
 decisions are recorded as hers; the application needs a resource access policy.
 
+`list` starts an approval that decides several calls with how many (`1 of 3 calls:`), or with
+`1 of ? calls:` when the calls aren't known; `show` lists them as `decides`.
+A review that can't be read, or that counts other calls than the approval lists, leaves them
+unknown. `approve` and `deny` print every call they settled when it isn't only the one named,
+and with `--json` give them in `calls`, null when they aren't known. A call there has
+`tool_name`, `on_grant` and `reason`, without a name when it is withheld. `show` doesn't give such
+a name either: the review's calls say `an unnamed call`.
 `list` marks an approval whose tool's effect is external with `[external]` and the
 taint labels that asked for it with `[taint: LABEL, ...]`; `show` prints the tool's
 `effect`, which policy asked (`asked by`), the matched labels (`taint`) and the calls

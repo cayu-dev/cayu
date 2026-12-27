@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "vite-plus/test"
-import { approvalMarks } from "../src/parts/inbox/inbox-approval.ts"
+import { approvalMarks, decidedCalls } from "../src/parts/inbox/inbox-approval.ts"
 
 test("a taint-aware approval marks the external effect, the label and its source call", () => {
   const marks = approvalMarks({
@@ -45,4 +45,86 @@ test("an approval floor marks the effect and no labels", () => {
 test("an item without approval context has no marks", () => {
   assert.equal(approvalMarks({ approval: null }), null)
   assert.equal(approvalMarks({}), null)
+})
+
+test("an approval lists every call its decision settles", () => {
+  const approval = {
+    tool_effect: "external",
+    policy: null,
+    matched_taint_labels: [],
+    taint_sources: [],
+  }
+  const asked = { tool_name: "send_letter", on_grant: "eligible", reason: "Needs a person." }
+  assert.equal(decidedCalls({ approval: { ...approval, calls: [asked] } }), null)
+  // Alone, but approving doesn't run it: that is said.
+  const stuck = { tool_name: null, on_grant: "withheld", reason: null }
+  assert.equal(decidedCalls({ approval: { ...approval, calls: [stuck] } }).length, 1)
+  assert.deepEqual(
+    decidedCalls({
+      approval: {
+        ...approval,
+        calls: [
+          asked,
+          { tool_name: "delete_letter", on_grant: "denied", reason: null },
+          { tool_name: null, on_grant: "withheld", reason: null },
+        ],
+      },
+    }),
+    [
+      {
+        position: 1,
+        name: "send_letter",
+        outcome: "runs if you approve",
+        reason: "Needs a person.",
+      },
+      {
+        position: 2,
+        name: "delete_letter",
+        outcome: "denied by the policy, doesn't run",
+        reason: null,
+      },
+      {
+        position: 3,
+        name: "An unnamed call",
+        outcome: "can't run, since nothing allows it",
+        reason: null,
+      },
+    ],
+  )
+})
+
+test("one call is said only when a source says so and none disagrees", () => {
+  const one = { tool_name: "send", on_grant: "eligible", reason: null }
+  const three = [one, { ...one, tool_name: "publish" }, { ...one, tool_name: "archive" }]
+  const [absent, unread, reviewedOne, reviewedThree] = [
+    undefined,
+    { calls: 0 },
+    { calls: 1 },
+    { calls: 3 },
+  ]
+  // What the card says for each review: nothing more (null), "unknown", or how many calls.
+  const table = [
+    [[one], [null, null, null, "unknown"]],
+    [three, [3, 3, "unknown", 3]],
+    ...[undefined, null, []].map((calls) => [calls, ["unknown", "unknown", null, "unknown"]]),
+  ]
+  const said = (item) => {
+    const calls = decidedCalls(item)
+    return Array.isArray(calls) ? calls.length : calls
+  }
+  for (const [calls, expected] of table) {
+    const approval = { tool_effect: "external", calls }
+    const reviews = [absent, unread, reviewedOne, reviewedThree]
+    assert.deepEqual(
+      reviews.map((review) => said({ approval, review })),
+      expected,
+      JSON.stringify(calls),
+    )
+  }
+  for (const approval of [undefined, null]) {
+    assert.equal(said({ approval }), "unknown")
+    assert.equal(said({ approval, review: unread }), "unknown")
+    assert.equal(said({ approval, review: reviewedOne }), null)
+    assert.equal(said({ approval, review: reviewedThree }), "unknown")
+  }
 })
