@@ -41,6 +41,7 @@ from cayu.connectors.github._errors import (
     GitHubError,
     GitHubUnavailable,
 )
+from cayu.connectors.github._signed_links import SignedURL, open_signed
 from cayu.connectors.github.client import GitHubClient
 from cayu.connectors.github.pulls import _FULL_SHA
 
@@ -280,17 +281,6 @@ def _refusals(repository: str, commit: str) -> Iterator[None]:
 # ------------------------------------------------------------------ the download
 
 
-class _SignedURL(httpx.URL):
-    """A URL that prints as its host alone: httpx logs each request's URL, and a tracer or an
-    error may print it, while this one's query is a credential."""
-
-    def __str__(self) -> str:
-        return f"{self.scheme}://{self.host}/[signed]"
-
-    def __repr__(self) -> str:
-        return f"URL({str(self)!r})"
-
-
 def _archive_path(repository: str, commit: str) -> str:
     return f"/repos/{repository}/tarball/{commit}"
 
@@ -303,9 +293,9 @@ async def _download(
     path = _archive_path(repository, commit)
     answer = await gh.request("GET", path, redirect="return")
     try:
-        link = _SignedURL(answer.header("location") or "")
+        link = SignedURL(answer.header("location") or "")
     except httpx.InvalidURL:
-        link = _SignedURL("")
+        link = SignedURL("")
     if (
         answer.status < 300
         or link.scheme != "https"
@@ -330,11 +320,7 @@ async def _download(
             timeout(limits.download_seconds),
             httpx.AsyncClient(transport=gh._transport, timeout=DEFAULT_TIMEOUT_SECONDS) as client,
         ):
-            request = client.build_request(
-                "GET", f"https://{ARCHIVE_HOST}/", headers={"accept-encoding": "identity"}
-            )
-            request.url = link
-            response = await client.send(request, stream=True, follow_redirects=False)
+            response = await open_signed(client, link, headers={"accept-encoding": "identity"})
             try:
                 status = response.status_code
                 if status != 200:

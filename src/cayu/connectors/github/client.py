@@ -49,6 +49,7 @@ from cayu.connectors.github._graphql import (
     is_mutation,
     repository_missing,
 )
+from cayu.connectors.github._signed_links import SignedURL, open_signed
 
 DEFAULT_SLOT = "github"
 #: GitHub's REST API on github.com; a GitHub Enterprise Server's is ``https://HOST/api/v3``
@@ -776,12 +777,13 @@ class GitHubClient:
         """A redirected log, fetched with no credential; never naming its signed URL."""
 
         kept = bytearray()
+        link = SignedURL(location)
         try:
             async with (
                 httpx.AsyncClient(
                     transport=self._transport, timeout=DEFAULT_TIMEOUT_SECONDS
                 ) as client,
-                client.stream("GET", location) as response,
+                aclosing(await open_signed(client, link)) as response,
             ):
                 if response.status_code != 200:
                     raise _LogDownloadFailed(

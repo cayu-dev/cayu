@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import logging
 import time
 import weakref
 from collections.abc import Callable, Mapping
@@ -536,7 +537,9 @@ def test_text_follows_a_log_redirect_without_the_credential() -> None:
 
     assert text == "step 1\nError: boom\n"
     [download] = downloads
-    assert str(download.url) == location
+    # The download's URL prints without its signature, but asks for all of the link.
+    asked = f"{download.url.scheme}://{download.url.host}{download.url.raw_path.decode()}"
+    assert asked == location
     assert "authorization" not in download.headers
     assert broker.sent[0].headers["accept"] == "application/vnd.github.raw+json"
 
@@ -648,6 +651,37 @@ def test_a_failed_log_download_keeps_no_trace_of_the_signed_url() -> None:
         asyncio.run(gh.text(f"/repos/{REPO}/actions/jobs/11/logs"))
     assert raised.value.__cause__ is None and raised.value.__context__ is None
     assert "secret" not in str(raised.value)
+
+
+@pytest.mark.parametrize("status", [200, 403, None])
+def test_a_log_downloads_signed_url_is_never_logged(
+    caplog: pytest.LogCaptureFixture, status: int | None
+) -> None:
+    location = "https://productionresultssa3.blob.core.windows.net/logs/job.txt?sig=secret"
+    broker = FakeBroker(lambda _: Answer(status=302, headers={"location": location}))
+    asked: list[str] = []
+
+    def storage(request: httpx.Request) -> httpx.Response:
+        asked.append(f"{request.headers['host']}{request.url.raw_path.decode()}")
+        if status is None:
+            raise httpx.ConnectError(f"no route to {request.url}", request=request)
+        return httpx.Response(status, text="log")
+
+    gh = _gh(broker, transport=httpx.MockTransport(storage))
+    with caplog.at_level(logging.DEBUG):
+        if status == 200:
+            assert asyncio.run(gh.text(f"/repos/{REPO}/actions/jobs/11/logs")) == "log"
+        else:
+            with pytest.raises(github.GitHubUnavailable) as raised:
+                asyncio.run(gh.text(f"/repos/{REPO}/actions/jobs/11/logs"))
+            assert raised.value.__cause__ is None and raised.value.__context__ is None
+            assert "secret" not in f"{raised.value!r} {vars(raised.value)}"
+
+    # The whole link was asked for, and httpx logged the answered request without it.
+    assert asked == [location.removeprefix("https://")]
+    logged = [line for line in caplog.messages if "blob.core.windows.net" in line]
+    assert len(logged) == (0 if status is None else 1)
+    assert "secret" not in caplog.text and "job.txt" not in caplog.text
 
 
 def test_paginate_stops_at_a_next_link_that_repeats_the_page() -> None:
