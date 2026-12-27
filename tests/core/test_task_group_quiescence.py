@@ -75,6 +75,21 @@ def _postgres_address(store: PostgresTaskStore) -> str:
     return address
 
 
+async def _close(owner):
+    """Close a worker as its callers do: again, while work it still owns is settling.
+
+    These workers have a short callback time, which is also how long one close waits, and a
+    busy machine can take longer to write.
+    """
+
+    from cayu.runtime.verified_task_worker import VerifiedTaskWorkerDraining
+
+    async with asyncio.timeout(60):
+        while True:
+            with contextlib.suppress(VerifiedTaskWorkerDraining):
+                return await owner.aclose()
+
+
 def request(*, timeout=60, policy="first_success"):
     return TaskGroupCreate(
         group_id="race",
@@ -628,19 +643,19 @@ async def test_undispatched_verified_preparation_entry_is_settled(store, failure
             snapshot = await app.load_task_group("race")
             assert snapshot.quiescence.executions[0].settled_at is None
             with pytest.raises(RuntimeError, match="settlement unavailable"):
-                await owner.aclose()
+                await _close(owner)
             assert await app.load_task_group("race") == snapshot
             repaired = True
         if failure == "settlement_ack_loss":
             with pytest.raises(RuntimeError, match="settlement acknowledgement lost"):
-                await owner.aclose()
+                await _close(owner)
         if failure in {"wrong_claim", "missing_claim"}:
             with pytest.raises(WorkCompletionConflict, match="exact claim"):
-                await owner.aclose()
+                await _close(owner)
             assert settlement_calls == 0
             assert await store.claim_task("finalizer", TaskQuery(type="finalize")) is None
             repaired = True
-        await owner.aclose()
+        await _close(owner)
         assert not handler.preparations and not provider.requests
         assert settlement_calls == (
             3 if failure == "settlement_retry" else 2 if failure == "settlement_ack_loss" else 1
@@ -664,7 +679,7 @@ async def test_undispatched_verified_preparation_entry_is_settled(store, failure
             worker.cancel()
         with contextlib.suppress(BaseException):
             await worker
-        await owner.aclose()
+        await _close(owner)
 
 
 @pytest.mark.parametrize("hold", ["pause_task", "block_task", "mark_task_needs_attention"])
@@ -777,16 +792,18 @@ async def test_resumed_ordinary_callback_gets_fresh_execution_authority(store, m
 
 
 @pytest.mark.parametrize(
-    "failure", ["precommit", "ack_loss", "readback", "hold_then_precommit", "hold_then_ack_loss"]
+    "failure",
+    ["precommit", "ack_loss", "readback", "slow", "hold_then_precommit", "hold_then_ack_loss"],
 )
 async def test_drained_preparation_retains_settlement_before_election(store, monkeypatch, failure):
     from tests.core.test_verified_task_worker import _contract, _RecordingProvider, _StaticHandler
 
     from cayu import AgentSpec
-    from cayu.runtime.verified_task_worker import VerifiedTaskWorker
+    from cayu.runtime.verified_task_worker import VerifiedTaskWorker, VerifiedTaskWorkerDraining
 
     entered, release = threading.Event(), threading.Event()
     drained = threading.Event()
+    write = asyncio.Event()
     fail_hold = failure.startswith("hold_then_")
 
     def blocked_read():
@@ -850,6 +867,9 @@ async def test_drained_preparation_retains_settlement_before_election(store, mon
         acknowledgements.append(task.model_copy(deep=True))
         if not failed and failure != "readback":
             failed = True
+            if failure == "slow":
+                await write.wait()
+                return await settle(instance, task)
             if failure.endswith("ack_loss"):
                 await settle(instance, task)
             raise OSError("Preparation settlement unavailable.")
@@ -887,11 +907,11 @@ async def test_drained_preparation_retains_settlement_before_election(store, mon
             try:
                 await asyncio.wait_for(running, 5)
             except asyncio.CancelledError as cancellation:
-                assert cancellation.__cause__ is not None
+                reported = cancellation.__cause__ is not None
             else:
                 pytest.fail("Settlement failure replaced caller cancellation")
             assert running.cancelled() and running.cancelling() == 1
-        assert failed and drained.is_set()
+        assert drained.is_set()
         retained = owner._preparation_settlement
         assert retained is not None and retained.started is not None
         assert (await app.load_task_group("race")).decision is None
@@ -903,9 +923,28 @@ async def test_drained_preparation_retains_settlement_before_election(store, mon
         if not failure.endswith("ack_loss"):
             assert before.quiescence.status is TaskGroupQuiescenceStatus.DRAINING
             assert await store.claim_task("finalizer", TaskQuery(type="finalize")) is None
-        await owner.aclose()
+        if failure == "slow":
+            with pytest.raises(VerifiedTaskWorkerDraining):
+                await owner.aclose()
+            assert owner._preparation_settlement is retained
+            asyncio.get_running_loop().call_later(1, write.set)
+        closing_failure = None
+        try:
+            await _close(owner)
+        except (OSError, RuntimeError) as exc:
+            assert "unavailable" in str(exc)
+            closing_failure = exc
+            await _close(owner)
+        if failure == "slow":
+            assert not reported and closing_failure is None
+        elif not fail_hold:
+            # The run reports the failure, or a close does when it came after the run's wait.
+            assert reported == (closing_failure is None)
         assert owner._preparation_settlement is None
-        assert acknowledgements and all(item == retained.started for item in acknowledgements)
+        # Here, since a slow machine can start the settlement only after the run returned.
+        assert failed
+        assert len(acknowledgements) == (1 if failure in {"slow", "readback"} else 2)
+        assert all(item == retained.started for item in acknowledgements)
         assert handler.calls == 1 and not provider.requests
         assert await store.load_latest_work_attempt_admission("b") is None
         assert (await app.reconcile_task_group("race")).quiescence.status is (
@@ -913,15 +952,16 @@ async def test_drained_preparation_retains_settlement_before_election(store, mon
         )
         events = await app.list_task_group_events("race")
         assert sum(event.type is TaskGroupEventType.FINALIZER_RELEASED for event in events) == 1
-        await owner.aclose()
+        await _close(owner)
         assert await app.list_task_group_events("race") == events
         assert await store.claim_task("finalizer", TaskQuery(type="finalize")) is not None
     finally:
         release.set()
+        write.set()
         if not running.done():
             running.cancel()
         await asyncio.gather(running, return_exceptions=True)
-        await owner.aclose()
+        await _close(owner)
 
 
 @pytest.mark.parametrize(
@@ -1093,7 +1133,7 @@ async def test_successful_preparation_retains_proof_before_admission(
         assert await store.claim_task("finalizer", TaskQuery(type="finalize")) is None
         release.set()
         with pytest.raises(RuntimeError, match="settlement acknowledgement unavailable"):
-            await owner.aclose()
+            await _close(owner)
         assert owner._preparation_settlement is retained
         assert (await app.reconcile_task_group("race")).quiescence.status is (
             TaskGroupQuiescenceStatus.QUIESCENT
@@ -1103,7 +1143,7 @@ async def test_successful_preparation_retains_proof_before_admission(
         if not commit_ack:
             assert await store.claim_task("finalizer", TaskQuery(type="finalize")) is None
         repaired = True
-        await owner.aclose()
+        await _close(owner)
         assert owner._preparation_settlement is None
         assert len(acknowledgements) == 2
         assert all(item == retained.started for item in acknowledgements)
@@ -1114,7 +1154,7 @@ async def test_successful_preparation_retains_proof_before_admission(
         )
         events = await app.list_task_group_events("race")
         assert sum(event.type is TaskGroupEventType.FINALIZER_RELEASED for event in events) == 1
-        await owner.aclose()
+        await _close(owner)
         assert await app.list_task_group_events("race") == events
         assert await store.claim_task("finalizer", TaskQuery(type="finalize")) is not None
     finally:
@@ -1123,7 +1163,7 @@ async def test_successful_preparation_retains_proof_before_admission(
         if not running.done():
             running.cancel()
         await asyncio.gather(running, return_exceptions=True)
-        await owner.aclose()
+        await _close(owner)
 
 
 @pytest.mark.parametrize(
@@ -1321,24 +1361,24 @@ async def test_preparation_admission_handoff_requires_positive_transfer(
         assert await store.claim_task("finalizer", TaskQuery(type="finalize")) is None
         if failure == "readback" or failure.startswith("wrong_"):
             with pytest.raises(Exception):
-                await owner.aclose()
+                await _close(owner)
             assert owner._preparation_settlement is retained and not acknowledgements
         repaired = True
         if commits:
             with pytest.raises(WorkAttemptRecoveryRequired, match="acquired admission"):
-                await owner.aclose()
+                await _close(owner)
             assert not acknowledgements
             snapshot = await app.reconcile_task_group("race")
             assert snapshot.quiescence.status is TaskGroupQuiescenceStatus.DRAINING
             execution = next(item for item in snapshot.quiescence.executions if item.task_id == "b")
             assert execution.settled_at is None
         else:
-            await owner.aclose()
+            await _close(owner)
             assert len(acknowledgements) == 1 and acknowledgements[0] == retained.started
             assert await latest(store, "b") is None
         assert owner._preparation_settlement is None
         assert len(calls) == 1 and len(handler.preparations) == 1 and not provider.requests
-        await owner.aclose()
+        await _close(owner)
     finally:
         repaired = True
         release.set()
@@ -1346,7 +1386,7 @@ async def test_preparation_admission_handoff_requires_positive_transfer(
             running.cancel()
         await asyncio.gather(running, return_exceptions=True)
         with contextlib.suppress(WorkAttemptRecoveryRequired):
-            await owner.aclose()
+            await _close(owner)
 
 
 @pytest.mark.parametrize("repeat_start_clock", [False, True])
@@ -1478,7 +1518,7 @@ async def test_resumed_preparation_cannot_inherit_prior_settlement(
             worker.cancel()
         with contextlib.suppress(asyncio.CancelledError, TaskClaimLost):
             await worker
-        await owner.aclose()
+        await _close(owner)
 
 
 @pytest.mark.parametrize(
@@ -1635,7 +1675,7 @@ async def test_preparation_admission_loses_to_winner_without_stranding_barrier(
         if settlement == "admitted":
             with pytest.raises(WorkAttemptRecoveryRequired, match="acquired admission"):
                 await owner.run(max_tasks=1)
-            await owner.aclose()
+            await _close(owner)
             assert await store.load_latest_work_attempt_admission("b") is not None
             assert (await app.reconcile_task_group("race")).quiescence.status is (
                 TaskGroupQuiescenceStatus.DRAINING
@@ -1668,7 +1708,7 @@ async def test_preparation_admission_loses_to_winner_without_stranding_barrier(
             assert owner._preparation_settlement is not None
             if settlement in {"failure", "readback_failure"}:
                 assert await store.claim_task("finalizer", TaskQuery(type="finalize")) is None
-        await owner.aclose()
+        await _close(owner)
         assert owner._preparation_settlement is None
         assert not renewals_after_handoff
         assert hold_requests and all(hold == hold_requests[0] for hold in hold_requests)
@@ -1680,7 +1720,7 @@ async def test_preparation_admission_loses_to_winner_without_stranding_barrier(
         )
         events = await app.list_task_group_events("race")
         assert sum(event.type is TaskGroupEventType.FINALIZER_RELEASED for event in events) == 1
-        await owner.aclose()
+        await _close(owner)
         assert await app.list_task_group_events("race") == events
         assert await store.claim_task("finalizer", TaskQuery(type="finalize")) is not None
     finally:
@@ -1689,7 +1729,7 @@ async def test_preparation_admission_loses_to_winner_without_stranding_barrier(
             if not running.done():
                 running.cancel()
             await asyncio.gather(running, return_exceptions=True)
-        await owner.aclose()
+        await _close(owner)
 
 
 @pytest.mark.parametrize(
@@ -3064,7 +3104,7 @@ async def test_group_election_before_execution_entry_settles_without_dispatch(
                 await app.load_task_group("race")
             ).quiescence.status is TaskGroupQuiescenceStatus.DRAINING
             lookup_release.set()
-            await owner.aclose()
+            await _close(owner)
             owner = VerifiedTaskWorker(
                 app,
                 _StaticHandler(),
@@ -3187,7 +3227,7 @@ async def test_group_election_before_execution_entry_settles_without_dispatch(
         if not running.done():
             running.cancel()
         await asyncio.gather(running, return_exceptions=True)
-        await owner.aclose()
+        await _close(owner)
         await sessions.close()
 
 
@@ -3475,7 +3515,7 @@ async def test_pre_entry_cleanup_waits_for_competing_terminal_sink(
             )
             release.set()
             if sink_outcome == "cancelled_owner":
-                await owner.aclose()
+                await _close(owner)
             else:
                 assert await running == 1
             await recovery.aclose()
@@ -3510,7 +3550,7 @@ async def test_pre_entry_cleanup_waits_for_competing_terminal_sink(
         release.set()
         if running is not None:
             await asyncio.gather(running, return_exceptions=True)
-        await owner.aclose()
+        await _close(owner)
         await recovery.aclose()
         await sessions.close()
         await peer_sessions.close()
@@ -3718,7 +3758,7 @@ async def test_unentered_loser_session_cleanup_is_discoverable_after_restart(
         assert await owner.run(max_tasks=0) == 0
         assert await app.list_task_group_events("race") == group_events
     finally:
-        await owner.aclose()
+        await _close(owner)
         if prior_owner is not None:
             await prior_owner.aclose()
             await prior_sessions.close()
