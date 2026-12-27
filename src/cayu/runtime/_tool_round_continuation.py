@@ -566,7 +566,9 @@ class ToolRoundContinuation:
                     if publish_before_hooks and not hooks_already_completed
                     else None
                 ),
-                deferred_terminal_finalizer=(None if hooks_already_completed else complete_hooks),
+                # Also with its hooks done: publishing settles the argument fields, and a repeat
+                # compares the event with its stage.
+                deferred_terminal_finalizer=complete_hooks,
                 terminal_event_emitter=self._emit_terminal,
                 hooks_already_completed=hooks_already_completed,
             )

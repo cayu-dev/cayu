@@ -235,6 +235,8 @@ class _ToolRoundPublicationCoordinator:
         self._execution_profile_fingerprint = (
             None if execution_profile is None else execution_profile.fingerprint
         )
+        # Profiles this one was adopted from, read when a stage names another one.
+        self._adopted_from: frozenset[str] = frozenset()
         self._tool_exposure = (
             None if tool_exposure is None else copy_resolved_tool_exposure_authority(tool_exposure)
         )
@@ -421,6 +423,27 @@ class _ToolRoundPublicationCoordinator:
         )
         self._capacity_reserved = False
 
+    async def _accept_adopted_stage(self, event: Event) -> None:
+        """Let a result staged before the round adopted this profile keep its own.
+
+        The call ran under the profile its result names. The adoption is the decision its
+        claim committed, so a profile without one is still a conflict.
+        """
+
+        staged_under = event.payload.get(EXECUTION_PROFILE_FINGERPRINT_FIELD)
+        if (
+            staged_under is None
+            or self._execution_profile_fingerprint is None
+            or staged_under == self._execution_profile_fingerprint
+            or staged_under in self._adopted_from
+        ):
+            return
+        from cayu.runtime._pending_profile_adoption import adopted_profile_fingerprints
+
+        self._adopted_from = await adopted_profile_fingerprints(
+            self._session_store, self._session_id, self._execution_profile_fingerprint
+        )
+
     def restore_staged_event_authority(self, event: Event) -> Event:
         restored = restore_staged_terminal_authority(
             event,
@@ -436,11 +459,12 @@ class _ToolRoundPublicationCoordinator:
         if (
             observed_fingerprint is not None
             and observed_fingerprint != self._execution_profile_fingerprint
+            and observed_fingerprint not in self._adopted_from
         ):
             raise RuntimeError("Staged terminal conflicts with its execution profile owner.")
         return event_with_execution_profile_fingerprint_authority(
             restored,
-            self._execution_profile_fingerprint,
+            observed_fingerprint or self._execution_profile_fingerprint,
         )
 
     @timed_phase("publication")
@@ -456,6 +480,7 @@ class _ToolRoundPublicationCoordinator:
         batch's one publication with the terminal events.
         """
 
+        await self._accept_adopted_stage(staged.event)
         builder = current_builder()
         if builder is not None:
             builder.mark_publication_started(staged.tool_call_id)
@@ -811,6 +836,7 @@ class _ToolRoundPublicationCoordinator:
             if stored is None or stored.event.id != event.id:
                 raise RuntimeError("Staged terminal acknowledgement conflicts with its event.")
             self._record_durable_stage(stored)
+            await self._accept_adopted_stage(stored.event)
             return self.restore_staged_event_authority(stored.event)
 
     def _record_durable_stage(

@@ -319,10 +319,22 @@ async def adopted_pause_profile_fingerprints(
     """
 
     paused = pending.execution_profile_fingerprint
-    current = execution_profile_from_session_metadata(session.metadata).fingerprint
+    reached = await adopted_profile_fingerprints(
+        session_store,
+        session.id,
+        execution_profile_from_session_metadata(session.metadata).fingerprint,
+    )
+    return reached if paused in reached else frozenset({paused})
+
+
+async def adopted_profile_fingerprints(
+    session_store: SessionStore, session_id: str, current: str
+) -> frozenset[str]:
+    """``current`` and every profile it was adopted from, one after the other."""
+
     reached = {current}
     query = EventQuery(
-        session_id=session.id,
+        session_id=session_id,
         event_type=EventType.SESSION_EXECUTION_PROFILE_DECIDED,
         order_by=EventOrder.SEQUENCE_DESC,
     )
@@ -330,15 +342,18 @@ async def adopted_pause_profile_fingerprints(
         records = await session_store.query_events(query)
         for record in records:
             payload = record.event.payload
+            decision = payload.get("decision")
+            if decision == ExecutionProfileDecisionKind.MIGRATION_REQUIRED.value:
+                continue  # The session kept its profile, so this is no link of the chain.
             if (
-                payload.get("decision") != ExecutionProfileDecisionKind.ADOPTED.value
+                decision != ExecutionProfileDecisionKind.ADOPTED.value
                 or payload["candidate_profile"]["fingerprint"] != current
             ):
-                return frozenset(reached) if paused in reached else frozenset({paused})
+                return frozenset(reached)
             current = payload["expected_profile"]["fingerprint"]
             reached.add(current)
         if len(records) < query.limit:
-            return frozenset(reached) if paused in reached else frozenset({paused})
+            return frozenset(reached)
         query = query.model_copy(update={"before_sequence": records[-1].sequence})
 
 
@@ -577,6 +592,7 @@ __all__ = [
     "CLOSED_APPROVAL_REPLAY_DEFERRED_CLASSES",
     "PendingProfileAdoption",
     "adopted_pause_profile_fingerprints",
+    "adopted_profile_fingerprints",
     "approval_deferred_component_classes",
     "decide_pending_profile_adoption",
     "prepare_adopting_continuation_command",

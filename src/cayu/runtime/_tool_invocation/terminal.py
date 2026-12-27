@@ -27,10 +27,12 @@ from cayu.events import (
     EventType,
     copy_event,
     event_nested_payload_authority_is_runtime_generated,
+    event_payload_authority_is_runtime_generated,
     event_with_runtime_nested_payload_authority,
     validate_event_envelope,
 )
 from cayu.execution_profiles import (
+    EXECUTION_PROFILE_FINGERPRINT_FIELD,
     ExecutionProfileIdentity,
     event_with_execution_profile_authority,
 )
@@ -770,7 +772,11 @@ class ToolTerminalPublisher:
         event_payload.update(resolved_argument_projection.payload_fields())
         event = event.model_copy(update={"payload": event_payload})
         event = _event_with_targeted_tool_invocation_authority(event, tool_call)
-        event = event_with_execution_profile_authority(event, execution_profile)
+        ran_under = event.payload.get(EXECUTION_PROFILE_FINGERPRINT_FIELD)
+        if type(ran_under) is not str or not event_payload_authority_is_runtime_generated(
+            event, field_name=EXECUTION_PROFILE_FINGERPRINT_FIELD, value=ran_under
+        ):  # A stage from before the round adopted this profile keeps the one it ran under.
+            event = event_with_execution_profile_authority(event, execution_profile)
         hook_tool_call = _project_tool_call_for_hook(
             tool_call,
             argument_projection=resolved_hook_argument_projection,
