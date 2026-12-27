@@ -129,8 +129,9 @@ async def _close(store: Any) -> None:
 
 
 class _Planner:
-    def __init__(self, kind: str) -> None:
+    def __init__(self, kind: str, relations: dict[str, KnowledgeRelationKind]) -> None:
         self.kind = kind
+        self.relations = relations
 
     async def propose_maintenance(self, request):
         sources = tuple(candidate.reference for candidate in request.snapshot.candidates)
@@ -151,7 +152,7 @@ class _Planner:
                 object=KnowledgeMaintenancePlanEndpoint(
                     kind=KnowledgeMaintenancePlanEndpointKind.SOURCE, reference=reference
                 ),
-                kind=KnowledgeRelationKind.SUPERSEDES,
+                kind=self.relations.get(reference.entry_id, KnowledgeRelationKind.SUPERSEDES),
                 evidence_mapping_ids=(mappings[index].id,),
             )
             for index, reference in enumerate(sources)
@@ -211,9 +212,13 @@ async def _publish(
     *,
     kind: str = "fact",
     kept: tuple[str, ...] = (),
+    relations: dict[str, KnowledgeRelationKind] | None = None,
+    scope: KnowledgeAccessScope = _REVIEW_SCOPE,
+    **publisher_options: Any,
 ):
     """Route, plan and publish a merge of ``sources`` (created here) and ``kept`` (ids
-    already in the store), through the maintenance workflow's own entry points."""
+    already in the store), through the maintenance workflow's own entry points. The new note
+    supersedes each, unless ``relations`` says otherwise by id."""
 
     for source in sources:
         await store.create_entry(source, access_scope=_PRIVILEGED)
@@ -251,7 +256,7 @@ async def _publish(
     ).route(request)
     planning = await KnowledgeMaintenancePlanningWorkflow(
         store,
-        planner=_Planner(kind),
+        planner=_Planner(kind, relations or {}),
         evaluator=_Evaluator(),
         config=KnowledgeMaintenancePlanningConfig(
             planner_id="test-planner",
@@ -267,10 +272,11 @@ async def _publish(
     assert planning.outcome is KnowledgeMaintenancePlanningOutcome.ACCEPTED
     publisher = KnowledgeMaintenanceProposalPublisher(
         store,
-        access_scope=_REVIEW_SCOPE,
+        access_scope=scope,
         config=KnowledgeMaintenanceProposalPublisherConfig(
             publisher_id="test-publisher", publisher_version="1"
         ),
+        **publisher_options,
     )
     return await publisher.publish(request, routing, planning)
 
@@ -389,7 +395,7 @@ def test_a_merge_rests_on_its_sources_and_is_rechecked_like_them(
         assert entry.basis == expected
         assert entry.valid_until == _NOW + timedelta(days=30)
         assert entry.last_confirmed_at is None
-        # Nor is it as sure as a source, whose evidence was for the source's text.
+        # Two of the sources don't say how sure they are, so neither does the merged text.
         assert entry.confidence is None
     assert merged.status is KnowledgeStatus.ACTIVE and merged.revision == 2
     assert unconfirmed is None

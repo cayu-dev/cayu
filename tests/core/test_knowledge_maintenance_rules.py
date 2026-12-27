@@ -238,7 +238,7 @@ def test_maintenance_evidence_rejects_invalid_or_ambiguous_revision_material():
         ({"source_revision": None}, "live exact knowledge revision"),
         ({"source_hash": None}, "live exact knowledge revision"),
         ({"chunk_id": "chunk"}, "live exact knowledge revision"),
-        ({"role": KnowledgeEvidenceRole.SUPPORTING}, "live exact knowledge revision"),
+        ({"role": KnowledgeEvidenceRole.SUPPORTING}, "exactly cover"),
         ({"disposition": KnowledgeEvidenceDisposition.DETACHED}, "live exact knowledge revision"),
         ({"source_revision": "invalid"}, "canonical integers"),
         ({"source_revision": "01"}, "canonical integers"),

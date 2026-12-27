@@ -11,11 +11,12 @@ external decision.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from enum import StrEnum
 from functools import cached_property
 from hashlib import sha256
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import (
     BaseModel,
@@ -30,6 +31,17 @@ from cayu._validation import (
     canonical_durable_json_bytes,
     require_durable_clean_nonblank,
 )
+from cayu.knowledge._merged_evidence import (
+    CONTRADICTING_EVIDENCE_KEY,
+    EVIDENCE_NOT_CARRIED_KEY,
+    EvidenceStore,
+    MergedEvidence,
+    contradicting_evidence_sha256,
+    merged_confidence,
+    merged_evidence,
+    require_contradicting_evidence_digest,
+)
+from cayu.knowledge.evidence_confidence import EvidenceConfidence
 from cayu.knowledge.maintenance import (
     KnowledgeMaintenanceRoutedCandidate,
     KnowledgeMaintenanceRoutingRequest,
@@ -470,7 +482,7 @@ class KnowledgeMaintenanceProposalPublicationConflict(ValueError):
         super().__init__("Knowledge maintenance proposal publication conflicts with stored state.")
 
 
-class _ProposalStore(Protocol):
+class _ProposalStore(EvidenceStore, Protocol):
     async def publish_maintenance_proposal(
         self,
         entry: KnowledgeEntry,
@@ -492,7 +504,19 @@ class _ProposalStore(Protocol):
 
 
 class KnowledgeMaintenanceProposalPublisher:
-    """Persist accepted planning output as one immutable pending review artifact."""
+    """Persist accepted planning output as one immutable pending review artifact.
+
+    The replacement carries what is cited for and against its sources, so whoever decides
+    sees it. What is cited for a source that it contradicts is evidence against it. A cited
+    entry that not every reader of the replacement may see is left out; the proposal's
+    ``evidence_not_carried`` metadata counts those.
+
+    Its confidence is the lowest among the sources it doesn't contradict, and none when one
+    of them has none.
+    ``evidence_confidence`` lowers that to what the cited evidence supports, as it does for
+    a note a model writes: evidence that was left out counts when it contradicts, and
+    ``counts_as_evidence`` says which supporting entries count.
+    """
 
     def __init__(
         self,
@@ -500,8 +524,12 @@ class KnowledgeMaintenanceProposalPublisher:
         *,
         access_scope: KnowledgeAccessScope,
         config: KnowledgeMaintenanceProposalPublisherConfig,
+        evidence_confidence: EvidenceConfidence | None = None,
+        counts_as_evidence: Callable[[KnowledgeEntry], bool | Awaitable[bool]] | None = None,
     ) -> None:
         for method_name in (
+            "get_entry",
+            "read_evidence",
             "publish_maintenance_proposal",
             "load_maintenance_proposal_publication",
         ):
@@ -511,6 +539,14 @@ class KnowledgeMaintenanceProposalPublisher:
             raise TypeError("access_scope must be a KnowledgeAccessScope.")
         if type(config) is not KnowledgeMaintenanceProposalPublisherConfig:
             raise TypeError("config must be a KnowledgeMaintenanceProposalPublisherConfig.")
+        if evidence_confidence is not None and type(evidence_confidence) is not EvidenceConfidence:
+            raise TypeError("evidence_confidence must be an EvidenceConfidence or None.")
+        if counts_as_evidence is not None and not callable(counts_as_evidence):
+            raise TypeError("counts_as_evidence must be callable.")
+        if counts_as_evidence is not None and evidence_confidence is None:
+            raise ValueError("counts_as_evidence requires evidence_confidence.")
+        self._evidence_confidence = evidence_confidence
+        self._counts_as_evidence = counts_as_evidence
         self._store = store
         self._access_scope = copy_knowledge_access_scope(access_scope)
         self._config = KnowledgeMaintenanceProposalPublisherConfig.model_validate(
@@ -553,6 +589,33 @@ class KnowledgeMaintenanceProposalPublisher:
         entry_id = f"maintenance-replacement-{publication_key}"
         proposal_id = f"maintenance-proposal-{publication_key}"
         operation_id = f"maintenance-proposal-publication-{publication_key}"
+        # The entries that the sources cite may have changed since this plan was published,
+        # so a repeated call answers with what was stored then.
+        existing = await self.load(proposal_id)
+        if existing is not None:
+            if existing.accepted_plan != accepted_plan:
+                raise KnowledgeMaintenanceProposalPublicationConflict("malformed_receipt")
+            return existing
+        # The plan has exactly one relation to each source, which was checked above.
+        relations = {
+            (relation.source_reference.entry_id, relation.source_reference.revision): relation.kind
+            for relation in accepted_plan.plan.relations
+        }
+        sources = [
+            (candidate.entry, relations[candidate.entry.id, candidate.entry.revision])
+            for candidate in candidates
+        ]
+        cited = await merged_evidence(
+            self._store,
+            sources,
+            access_scope=self._access_scope,
+            counts_as_evidence=self._counts_as_evidence,
+        )
+        confidence, confidence_metadata = (
+            (None, {})
+            if cited is None
+            else merged_confidence(sources, cited, self._evidence_confidence)
+        )
         indexed = _build_pending_replacement(
             accepted_plan,
             candidates=candidates,
@@ -561,6 +624,28 @@ class KnowledgeMaintenanceProposalPublisher:
             processed_at=proposed_at,
             config=self._config,
             basis_requirement=getattr(self._store, "basis_requirement", None),
+            confidence=confidence,
+            confidence_metadata=confidence_metadata,
+        )
+        # A source that can't be read any more was deleted, archived or moved. The store says
+        # which of them it is, and never accepts a proposal without evidence of its sources.
+        evidence = (
+            []
+            if cited is None
+            else [
+                *_build_source_evidence(
+                    accepted_plan,
+                    candidates=candidates,
+                    replacement=indexed.entry,
+                    proposed_at=proposed_at,
+                ),
+                *_build_cited_evidence(
+                    accepted_plan,
+                    cited,
+                    replacement=indexed.entry,
+                    proposed_at=proposed_at,
+                ),
+            ]
         )
         proposal = _build_proposal(
             accepted_plan,
@@ -570,12 +655,8 @@ class KnowledgeMaintenanceProposalPublisher:
             access_scope=self._access_scope,
             proposed_at=proposed_at,
             config=self._config,
-        )
-        evidence = _build_source_evidence(
-            accepted_plan,
-            candidates=candidates,
-            replacement=indexed.entry,
-            proposed_at=proposed_at,
+            contradicting_sha256=contradicting_evidence_sha256(evidence),
+            evidence_not_carried=0 if cited is None else cited.not_carried,
         )
         request_sha256 = _proposal_publication_request_sha256(
             operation_id,
@@ -816,6 +897,8 @@ def _build_pending_replacement(
     processed_at: datetime,
     config: KnowledgeMaintenanceProposalPublisherConfig,
     basis_requirement: KnowledgeBasisRequirement | None = None,
+    confidence: float | None,
+    confidence_metadata: dict[str, Any],
 ) -> KnowledgeIndexResult:
     first = candidates[0].entry
     kind = accepted_plan.plan.replacement.kind
@@ -840,7 +923,8 @@ def _build_pending_replacement(
             "publisher_id": config.publisher_id,
             "publisher_version": config.publisher_version,
             "pipeline_version": config.pipeline_version,
-        }
+        },
+        **confidence_metadata,
     }
     indexed = KnowledgeIndexer().build(
         KnowledgeIndexRequest(
@@ -874,7 +958,11 @@ def _build_pending_replacement(
     if indexed.truncated:
         raise ValueError("The accepted replacement exceeds configured chunk capacity.")
     entry = indexed.entry.model_copy(
-        update={"created_at": processed_at, "updated_at": processed_at}
+        update={
+            "created_at": processed_at,
+            "updated_at": processed_at,
+            "confidence": confidence,
+        }
     )
     return indexed.model_copy(update={"entry": entry})
 
@@ -888,6 +976,8 @@ def _build_proposal(
     access_scope: KnowledgeAccessScope,
     proposed_at: datetime,
     config: KnowledgeMaintenanceProposalPublisherConfig,
+    contradicting_sha256: str | None,
+    evidence_not_carried: int,
 ) -> KnowledgeMaintenanceProposal:
     pending_ref = KnowledgeRevisionRef(entry_id=replacement.id, revision=replacement.revision)
     active_ref = KnowledgeRevisionRef(
@@ -948,6 +1038,12 @@ def _build_proposal(
         metadata={
             "accepted_plan_fingerprint": accepted_plan.fingerprint,
             "publisher_configuration_fingerprint": config.fingerprint,
+            **(
+                {}
+                if contradicting_sha256 is None
+                else {CONTRADICTING_EVIDENCE_KEY: contradicting_sha256}
+            ),
+            **({EVIDENCE_NOT_CARRIED_KEY: evidence_not_carried} if evidence_not_carried else {}),
         },
     )
 
@@ -997,6 +1093,39 @@ def _build_source_evidence(
     return result
 
 
+def _build_cited_evidence(
+    accepted_plan: KnowledgeMaintenanceAcceptedPlan,
+    cited: MergedEvidence,
+    *,
+    replacement: KnowledgeEntry,
+    proposed_at: datetime,
+) -> list[KnowledgeEvidence]:
+    """What is cited for and against the sources, as records of the replacement. Their own
+    metadata stays with the source each names in ``recorded_on``."""
+
+    return [
+        item.model_copy(
+            update={
+                "id": "maintenance-evidence-"
+                + _fingerprint(
+                    {"replacement_entry_id": replacement.id, "source_evidence_id": item.id},
+                    "knowledge maintenance cited evidence identity",
+                ),
+                "entry_id": replacement.id,
+                "entry_revision": replacement.revision,
+                "chunk_id": None,
+                "created_at": proposed_at,
+                "metadata": {
+                    "accepted_plan_fingerprint": accepted_plan.fingerprint,
+                    "recorded_on": {"entry_id": source.id, "revision": source.revision},
+                    "recorded_at": item.created_at.isoformat(),
+                },
+            }
+        )
+        for source, item in cited.carried
+    ]
+
+
 def _proposal_publication_request_sha256(
     operation_id: str,
     entry: KnowledgeEntry,
@@ -1015,7 +1144,10 @@ def _proposal_publication_request_sha256(
                 for chunk in sorted(chunks, key=lambda item: item.chunk_index)
             ],
             "evidence": [
-                item.model_dump(mode="json") for item in sorted(evidence, key=lambda item: item.id)
+                # What contradicts the replacement has a digest of its own in the proposal.
+                item.model_dump(mode="json")
+                for item in sorted(evidence, key=lambda item: item.id)
+                if item.role is not KnowledgeEvidenceRole.CONTRADICTING
             ],
             "proposal": proposal.model_dump(mode="json"),
             "accepted_plan": accepted_plan.model_dump(mode="json"),
@@ -1102,6 +1234,7 @@ def prepare_knowledge_maintenance_proposal_publication(
         for item in copied_evidence
     ):
         raise ValueError("Maintenance source evidence does not bind the accepted plan.")
+    require_contradicting_evidence_digest(copied_proposal.metadata, copied_evidence)
     draft_by_id = {relation.id: relation for relation in copied_plan.plan.relations}
     if len(copied_proposal.relations) != len(draft_by_id):
         raise ValueError("The maintenance proposal does not bind every planned relation.")

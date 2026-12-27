@@ -62,14 +62,19 @@ async def readable_evidence(
     return shown
 
 
+def names_an_entry(entry_id: str | None, revision: str | None) -> bool:
+    """Whether an entry can have this id and, when given, this revision."""
+
+    if not entry_id or revision is None:
+        return bool(entry_id)
+    return revision.isascii() and revision.isdigit() and 0 < int(revision) <= MAX_KNOWLEDGE_REVISION
+
+
 async def _readable(load: EvidenceEntryLoader, entry_id: str, revision: str | None) -> bool:
-    # Without an id, or with a revision that can't be one, nothing says whether the reader
-    # may see the entry.
-    if not entry_id or (revision is not None and not (revision.isascii() and revision.isdigit())):
+    # Otherwise nothing says whether the reader may see the entry.
+    if not names_an_entry(entry_id, revision):
         return False
     exact = None if revision is None else int(revision)
-    if exact is not None and not 0 < exact <= MAX_KNOWLEDGE_REVISION:
-        return False
     try:
         # The revision it names, and the entry as it is now: one that was archived or moved
         # out of the reader's scope since stays hidden.

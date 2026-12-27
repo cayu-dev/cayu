@@ -97,17 +97,21 @@ def _require_knowledge_maintenance_source_evidence(
     evidence: list[KnowledgeEvidence],
     sources: list[KnowledgeEntry],
 ) -> None:
-    """Bind one immutable evidence record to every reviewed source revision."""
+    """Bind one immutable evidence record to every reviewed source revision.
+
+    Records of the other roles are what is cited for and against the sources.
+    """
 
     by_source: dict[tuple[str, int], KnowledgeEvidence] = {}
     for item in evidence:
+        if item.role is not KnowledgeEvidenceRole.ORIGIN:
+            continue
         if (
             item.source_type != "knowledge_revision"
             or item.source_id is None
             or item.source_revision is None
             or item.source_hash is None
             or item.chunk_id is not None
-            or item.role is not KnowledgeEvidenceRole.ORIGIN
             or item.disposition is not KnowledgeEvidenceDisposition.LIVE
         ):
             raise ValueError(

@@ -3900,6 +3900,39 @@ Existing knowledge revisions are retained, but no proposal, accepted plan, or re
 inferred or backfilled from them. Pre-67 workers cannot share the migrated store; there is
 no dual-write path, legacy proposal interpretation, or compatibility wrapper.
 
+### The evidence and confidence of a replacement
+
+The replacement carries what is cited for and against its sources, so the person who
+decides sees both. What a record says about the replacement follows the relation the plan
+gives it to the source:
+
+| Relation to the source | Evidence for the source | Evidence against the source |
+| --- | --- | --- |
+| `supersedes`, `derived_from` | for the replacement | against the replacement |
+| `contradicts` | against the replacement | left with the source: that one note is wrong doesn't make the other right |
+
+A cited source that several of them name is taken once for each side. A cited entry that
+not every reader of the replacement could open is left out: one that is archived or
+expired, or has another namespace, visibility or other labels than the replacement,
+in the revision that is cited or in the current one. The proposal's `evidence_not_carried`
+metadata counts how many were. Evidence is that of the proposed revision and stays with it
+through the decision; a later revision with a new text starts without it, like any other.
+
+Its `confidence` is the lowest among the sources it doesn't contradict, and none when one
+of them has none. Give the publisher an `EvidenceConfidence` to lower that to what the
+cited evidence supports, as `RememberKnowledgePolicy` does for a note a model writes. A
+source that the replacement contradicts counts against it, and so does evidence that was
+left out.
+
+```python
+publisher = KnowledgeMaintenanceProposalPublisher(
+    store,
+    access_scope=maintenance_review_scope,
+    config=publisher_config,
+    evidence_confidence=EvidenceConfidence(levels=(0.4, 0.7, 0.9), contradicted=0.3),
+)
+```
+
 ### What a maintenance replacement rests on
 
 The publisher gives the pending replacement what the text it merges rests on,
