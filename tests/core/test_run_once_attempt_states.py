@@ -853,8 +853,10 @@ LOST_WITH_A_SANDBOX = [
     ("answer", "environment.factory.completed", NEXT),
     # The run began, so its sandbox stays for a resume.
     ("answer", "model", SAME),
-    # Its removal wasn't asked for yet, and then recovery finishes it.
-    ("fail", "environment.binding.finalize_started", SAME),
+    # The failure is stored together with what it still owes its sandbox.
+    ("fail", "interaction.failed", NEXT),
+    ("fail", "turn.completed", NEXT),
+    ("fail", "environment.binding.finalize_started", NEXT),
     ("fail", "removing", NEXT),
     ("fail", "removed", NEXT),
     ("fail", "disposed", NEXT),
@@ -875,13 +877,54 @@ def test_a_worker_lost_with_a_sandbox(plan, dies_at, expected, settled_by, proce
     if settled_by == "sweep":
         process.ask(**work, do="sweep")
     answer = process.ask(**work)
-    living = [path for path in (process.folder / "containers").iterdir() if path.read_text()]
+    living = _living(process)
     if expected is NEXT:
         assert (answer["session"], answer["status"]) == (process.second, "completed")
         assert living == []
     else:
         assert answer["session"] == process.first
         assert len(living) == (dies_at != "environment.factory.started")
+
+
+def _living(process) -> list[Path]:
+    return [path for path in (process.folder / "containers").iterdir() if path.read_text()]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
+@pytest.mark.parametrize("holds_at", ["interaction.failed", "environment.binding.finalize_started"])
+def test_a_slow_worker_keeps_the_sandbox_of_its_failed_run(holds_at, process) -> None:
+    work = {"plan": "fail", "sandbox": True, "attempts": 1}
+    worker = process.hold(**work, holds_at=holds_at)
+    seen = process.ask(**work, do="sweep")
+    # Its failure and what it owes are stored, but the worker is still at it.
+    assert (seen["first"], seen["ends"]) == ("failed", [])
+    assert len(_living(process)) == 1
+    (process.folder / "release").touch()
+    answer = process.finish(worker)
+    assert (answer["status"], answer["ends"]) == ("failed", [["session.failed", None]])
+    assert _living(process) == []
+    again = process.ask(**work, do="sweep")
+    assert again["ends"] == answer["ends"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
+@pytest.mark.parametrize("holds_at", ["interaction.failed", "environment.binding.finalize_started"])
+def test_a_worker_frozen_before_it_removed_its_sandbox(holds_at, process) -> None:
+    work = {"plan": "fail", "sandbox": True, "attempts": 1}
+    worker = process.hold(**work, holds_at=holds_at, lease_seconds=6)
+    process.freeze(worker)
+    deadline = time.monotonic() + 600  # Only ends a test that hangs.
+    while _living(process) and time.monotonic() < deadline:
+        time.sleep(0.2)
+        swept = process.ask(**work, do="sweep")
+    assert _living(process) == []
+    assert (swept["first"], swept["ends"]) == ("failed", [["session.failed", None]])
+    (process.folder / "release").touch()
+    os.kill(worker.pid, signal.SIGCONT)
+    worker.communicate(timeout=100)
+    after = process.ask(**work, do="sweep")
+    assert (after["first"], after["ends"], after["calls"]) == ("failed", swept["ends"], 1)
+    assert _living(process) == []
 
 
 def test_one_attempt_still_leaves_a_lost_session_alone(process) -> None:

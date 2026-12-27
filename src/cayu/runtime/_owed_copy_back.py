@@ -13,11 +13,14 @@ from cayu.runtime._binding_cleanup import (
     binding_finalize_explicit_cancellation,
     binding_finalize_fatal_signal,
 )
+from cayu.runtime._environment_allocation import _factory_reconnect_state_from_checkpoint
+from cayu.runtime._environment_egress_parking import parks_for_egress_adoption
 from cayu.runtime._stopped_turn_copy_back import (
     copied_back_outcome,
     copy_back_is_done,
     latest_binding_event,
     owes_completed_copy_back,
+    owes_failed_finalization,
     record_finished_copy_back,
 )
 from cayu.sessions._completion_finalization import (
@@ -41,6 +44,7 @@ if TYPE_CHECKING:
         _ActiveEnvironmentSetup,
     )
     from cayu.runtime._runtime_records import RegisteredEnvironment
+    from cayu.runtime._session_outcome_publication import SessionOutcomeContext
     from cayu.sessions.records import Session
     from cayu.sessions.store import SessionStore
 
@@ -59,6 +63,97 @@ async def completed_turn_marker(
         await store.load_checkpoint(session_id)
     )
     return marker if owes_completed_copy_back(marker, registered_environment) else None
+
+
+async def decided_outcome(
+    store: SessionStore, session_id: str, registered_environment: RegisteredEnvironment
+) -> str:
+    """The outcome that a cut-short run already had for this binding, or ``interrupted``."""
+
+    marker = pending_completion_finalization_from_checkpoint(
+        await store.load_checkpoint(session_id)
+    )
+    if owes_completed_copy_back(marker, registered_environment):
+        return "completed"
+    return "failed" if owes_failed_finalization(marker, registered_environment) else "interrupted"
+
+
+async def failed_run_marker(
+    lifecycle: EnvironmentLifecycle, context: SessionOutcomeContext
+) -> dict[str, Any] | None:
+    """The marker of a failing run's bound workspace, until its finalization begins.
+
+    Nothing else would tell recovery that the sandbox is there. A sandbox that is kept on purpose
+    gets no marker. Neither does one that no other process can reattach to: recovery could
+    never finish that marker, nor end the session.
+    """
+
+    session_id = context.state.session.id
+    owner = lifecycle._active_environment_setups.get(session_id)
+    environment = context.registered_environment if owner is None else owner.registered_environment
+    if (
+        environment is None
+        or environment.bound_workspace is None
+        or environment.environment.binding is None
+        or environment.preserve_factory_allocation
+        or parks_for_egress_adoption(lifecycle, environment, context.execution_profile)
+        or (owner is not None and owner.cleanup_started)
+    ):
+        return None
+    binding, bound = environment.environment.binding, environment.bound_workspace
+    try:
+        if not binding._completion_requires_successful_finalization(bound):
+            return None
+        if not await another_process_can_finish(lifecycle, session_id, environment):
+            return None
+        return lifecycle._completion_finalization_marker(
+            registered_environment=environment,
+            execution_profile=context.execution_profile,
+            task_id=None,
+            outcome="failed",
+        )
+    except Exception as error:
+        # The failure itself must still be stored. The finalization that follows it
+        # reads the binding again and reports what is wrong with it.
+        logger.warning(
+            "Session %s fails without a record of its bound workspace (%s).",
+            session_id,
+            type(error).__name__,
+        )
+        return None
+
+
+async def another_process_can_finish(
+    lifecycle: EnvironmentLifecycle, session_id: str, environment: RegisteredEnvironment
+) -> bool:
+    """Whether what is stored is enough to reattach to the environment and finalize it."""
+
+    binding, bound = environment.environment.binding, environment.bound_workspace
+    if binding is None or bound is None or not binding._recovers_completion_finalization(bound):
+        return False
+    if not environment.factory_backed:
+        return True
+    # A factory that stored nothing to reconnect with would make another environment.
+    reconnect_metadata, owner = _factory_reconnect_state_from_checkpoint(
+        await lifecycle._session_store.load_checkpoint(session_id),
+        environment_name=environment.spec.name,
+    )
+    return owner == session_id and bool(reconnect_metadata)
+
+
+def marks_end(environment: RegisteredEnvironment, outcome: str) -> bool:
+    """Whether a finalization that begins for ``outcome`` stores a marker of itself.
+
+    A stopped turn's marker also keeps the next turn from going on without its files. A
+    failed run has reported its end, so its marker only serves whoever can finish it.
+    """
+
+    binding, bound = environment.environment.binding, environment.bound_workspace
+    return outcome != "failed" or (
+        binding is not None
+        and bound is not None
+        and binding._recovers_completion_finalization(bound)
+    )
 
 
 async def refresh_failed_copy_back(

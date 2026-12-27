@@ -29,6 +29,7 @@ from cayu.sessions._paired_writes import (
     owed_decision_from_install_mutation,
     owed_decision_install_mutation,
     owed_decision_of_status,
+    receipted_checkpoint_mutation,
     require_ending_may_change,
 )
 from cayu.sessions.authority import SessionRunFenced
@@ -145,6 +146,66 @@ def test_a_terminal_transition_installs_only_the_decision_of_its_own_outcome(
     ):
         with pytest.raises(ValueError, match="belongs to another interaction outcome"):
             owed_decision_from_install_mutation(mutation, event=wrong_event, to_status=status)
+
+
+def _marker(decision: Any, **updates: Any) -> dict[str, Any]:
+    marker = {
+        "version": 1,
+        "outcome": "failed",
+        "task_id": None,
+        "environment_name": "box",
+        "binding_generation_id": "generation",
+        "execution_profile_fingerprint": decision.execution_profile_fingerprint,
+        "binding_state": {"container_id": "container"},
+    }
+    return marker | updates
+
+
+def test_a_failure_installs_the_workspace_it_owes_and_its_receipt_keeps_the_decision() -> None:
+    outcome = InvocationTerminalOutcome.FAILED
+    decision, event = _decided(outcome), _interaction_event(outcome)
+    mutation = owed_decision_install_mutation(decision, _marker(decision))
+
+    assert (
+        owed_decision_from_install_mutation(mutation, event=event, to_status=SessionStatus.FAILED)
+        == decision
+    )
+    alone = owed_decision_install_mutation(decision)
+    assert receipted_checkpoint_mutation(mutation) == alone
+    assert receipted_checkpoint_mutation(alone) == alone
+    assert receipted_checkpoint_mutation(None) is None
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"outcome": "completed"},
+        {"outcome": "interrupted"},
+        {"execution_profile_fingerprint": "another"},
+        {"task_id": "task"},
+        {"turn_completed": True},
+        {"copy_back_ended": "lost"},
+        {"disposal_state": {}},
+    ],
+)
+def test_a_failure_installs_no_other_workspace(updates: dict[str, Any]) -> None:
+    outcome = InvocationTerminalOutcome.FAILED
+    decision = _decided(outcome)
+    mutation = owed_decision_install_mutation(decision, _marker(decision, **updates))
+    with pytest.raises(ValueError, match="Only the workspace finalization of a failed run"):
+        owed_decision_from_install_mutation(
+            mutation, event=_interaction_event(outcome), to_status=SessionStatus.FAILED
+        )
+
+
+def test_an_interruption_installs_no_workspace() -> None:
+    outcome = InvocationTerminalOutcome.INTERRUPTED
+    decision = _decided(outcome)
+    mutation = owed_decision_install_mutation(decision, _marker(decision))
+    with pytest.raises(ValueError, match="Only the workspace finalization of a failed run"):
+        owed_decision_from_install_mutation(
+            mutation, event=_interaction_event(outcome), to_status=SessionStatus.INTERRUPTED
+        )
 
 
 @pytest.mark.parametrize("outcome", _OUTCOMES)

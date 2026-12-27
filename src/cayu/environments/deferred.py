@@ -896,6 +896,12 @@ class DeferredWorkspaceBinding(WorkspaceBinding):
             return False
         return state.binding._completion_requires_successful_finalization(state.bound)
 
+    def _recovers_completion_finalization(self, bound: BoundWorkspace) -> bool:
+        state = self._materialized()
+        if state is None or state.binding is None or state.bound is None:
+            return False
+        return state.binding._recovers_completion_finalization(state.bound)
+
     def _completion_finalization_recovery_state(
         self, bound: BoundWorkspace
     ) -> dict[str, Any] | None:

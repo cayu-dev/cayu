@@ -5967,6 +5967,12 @@ class _EgressTeardownBinding(WorkspaceBinding):
     def _completion_requires_successful_finalization(self, bound: BoundWorkspace) -> bool:
         return self._inner._completion_requires_successful_finalization(bound)
 
+    def _recovers_completion_finalization(self, bound: BoundWorkspace) -> bool:
+        return (
+            self._runner._adapter.supports_reconnect
+            and self._inner._recovers_completion_finalization(bound)
+        )
+
     def _completion_finalization_recovery_state(
         self,
         bound: BoundWorkspace,

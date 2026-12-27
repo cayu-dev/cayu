@@ -269,6 +269,7 @@ from cayu.sessions._foreground_child_checkpoint import (
     ForegroundChildWait,
     foreground_child_state_from_checkpoint,
 )
+from cayu.sessions._interaction_receipts import receipted_transition
 from cayu.sessions._interaction_transitions import (
     InteractionTransitionReceiptResult,
     InteractionTransitionResult,
@@ -3082,7 +3083,7 @@ class SessionFinalization:
         _mark_session_interaction_settled(
             session.id,
             result.event.interaction_id,
-            replay_transition,
+            receipted_transition(replay_transition),
         )
         if on_interruption_decided is not None:
             # Keep the fence for settlement even if cancellation or fan-out

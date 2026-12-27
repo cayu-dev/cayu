@@ -13,6 +13,10 @@ terminal decision is installed by the outcome's own transition (COMPLETED,
 FAILED or INTERRUPTED), as a set-if-absent checkpoint mutation that every store
 applies only when the session reaches that status. The fence release settles
 it, and only once the outcome's session event is durable.
+
+A failed run also owes the finalization of its bound workspace. Its transition installs
+the marker of that finalization beside the decision, so that whoever finds the decision
+finds the workspace too.
 """
 
 from __future__ import annotations
@@ -25,6 +29,12 @@ from cayu.sessions._abandonment_checkpoint import require_not_closed
 from cayu.sessions._checkpoint_mutations import (
     RuntimePublicationCheckpointOperation,
     RuntimePublicationMutation,
+)
+from cayu.sessions._completion_finalization import (
+    COPY_BACK_ENDED_KEY,
+    PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+    TURN_COMPLETED_KEY,
+    pending_completion_finalization_from_checkpoint,
 )
 from cayu.sessions._execution_profile_checkpoint import (
     ActiveInvocationExecutionProfile,
@@ -55,8 +65,14 @@ OUTCOME_SESSION_EVENT: dict[InvocationTerminalOutcome, EventType] = {
 OWED_OUTCOME_STATUSES = frozenset(OUTCOME_SESSION_STATUS.values())
 
 
-def owed_decision_install_mutation(decision: InvocationTerminalDecision) -> dict[str, Any]:
-    """Return the checkpoint mutation that installs a decision with its transition."""
+def owed_decision_install_mutation(
+    decision: InvocationTerminalDecision,
+    finalization_marker: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return the checkpoint mutation that installs a decision with its transition.
+
+    ``finalization_marker`` names the workspace that a failed run still has to finalize.
+    """
 
     if decision.schema_version != _OWED_DECISION_SCHEMA_VERSION:
         raise ValueError("Only a version-2 decision rides on its terminal transition.")
@@ -67,6 +83,18 @@ def owed_decision_install_mutation(decision: InvocationTerminalDecision) -> dict
                 expected_value_digest=None,
                 action="set",
                 value=decision.model_dump(mode="json"),
+            ),
+            *(
+                ()
+                if finalization_marker is None
+                else (
+                    RuntimePublicationCheckpointOperation(
+                        key=PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
+                        expected_value_digest=None,
+                        action="set",
+                        value=finalization_marker,
+                    ),
+                )
             ),
         )
     ).model_dump(mode="json")
@@ -91,7 +119,7 @@ def owed_decision_from_install_mutation(
 
     operations = RuntimePublicationMutation.model_validate(mutation).operations
     if (
-        len(operations) != 1
+        len(operations) not in (1, 2)
         or operations[0].key != INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY
         or operations[0].action != "set"
         or operations[0].expected_value_digest is not None
@@ -107,7 +135,54 @@ def owed_decision_from_install_mutation(
         or decision.observed_at != event.timestamp
     ):
         raise ValueError("A terminal decision belongs to another interaction outcome.")
+    if len(operations) == 2:
+        _require_marker_of_failure(operations[1], decision)
     return decision
+
+
+def receipted_checkpoint_mutation(mutation: dict[str, Any] | None) -> dict[str, Any] | None:
+    """What a transition's receipt keeps of its mutation: a failure's decision, not its marker.
+
+    The receipt proves the outcome for as long as the session exists. The marker is work that
+    ends, and can hold a list of the workspace's files. A receipt without it also reads the
+    same in a release that installs only the decision.
+    """
+
+    if mutation is None:
+        return None
+    operations = RuntimePublicationMutation.model_validate(mutation).operations
+    if (
+        len(operations) != 2
+        or operations[0].key != INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY
+        or operations[1].key != PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
+    ):
+        return mutation
+    return RuntimePublicationMutation(operations=operations[:1]).model_dump(mode="json")
+
+
+def _require_marker_of_failure(
+    operation: RuntimePublicationCheckpointOperation, decision: InvocationTerminalDecision
+) -> None:
+    """Admit beside a decision only the workspace finalization of the same failed run."""
+
+    marker = None
+    if (
+        operation.key == PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
+        and operation.action == "set"
+        and operation.expected_value_digest is None
+    ):
+        marker = pending_completion_finalization_from_checkpoint({operation.key: operation.value})
+    if (
+        marker is None
+        or decision.outcome is not InvocationTerminalOutcome.FAILED
+        or marker["outcome"] != "failed"
+        or marker["execution_profile_fingerprint"] != decision.execution_profile_fingerprint
+        or marker.get("task_id") is not None
+        or not marker.keys().isdisjoint({"disposal_state", TURN_COMPLETED_KEY, COPY_BACK_ENDED_KEY})
+    ):
+        raise ValueError(
+            "Only the workspace finalization of a failed run may accompany its decision."
+        )
 
 
 def unsettled_owed_decision(

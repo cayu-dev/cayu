@@ -24,6 +24,7 @@ from cayu.events import (
     event_with_runtime_payload_authority,
     runtime_payload_authority_paths,
 )
+from cayu.sessions._completion_finalization import PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY
 from cayu.sessions._execution_profile_checkpoint import (
     active_invocation_execution_profile_from_checkpoint,
 )
@@ -65,11 +66,13 @@ class OwedOutcome:
     authority its producer attested. ``turn_completed_payload`` is prepared
     before the transition starts, so no read of it lands between the
     transition's own steps; a completion prepares it with its decision.
+    ``finalization_marker`` names the bound workspace that a failed run leaves to finalize.
     """
 
     context: SessionOutcomeContext
     terminal_event: Event
     turn_completed_payload: dict[str, Any] | None = None
+    finalization_marker: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.terminal_event.type not in OUTCOME_SESSION_EVENT.values():
@@ -124,6 +127,8 @@ async def prepared_outcome(
     context: SessionOutcomeContext,
     terminal_event: Event,
     session_finalization: SessionFinalization,
+    *,
+    finalization_marker: dict[str, Any] | None = None,
 ) -> OwedOutcome:
     """A failure or interruption with the turn summary it will owe, read now."""
 
@@ -139,6 +144,7 @@ async def prepared_outcome(
         context=context,
         terminal_event=terminal_event,
         turn_completed_payload=session_finalization.publication_safe_event(turn_completed).payload,
+        finalization_marker=finalization_marker,
     )
 
 
@@ -219,6 +225,7 @@ def owed_terminal_install(
     turn_completed_payload: dict[str, Any],
     task_id: str | None,
     task_result_payload: dict[str, Any] | None,
+    finalization_marker: dict[str, Any] | None = None,
 ) -> tuple[InvocationTerminalDecision, dict[str, Any]]:
     """Build the exact terminal decision and its atomic installation mutation."""
 
@@ -241,7 +248,7 @@ def owed_terminal_install(
         terminal_payload_authority=terminal.payload_authority or None,
         terminal_nested_payload_authority=terminal.nested_payload_authority or None,
     )
-    return decision, owed_decision_install_mutation(decision)
+    return decision, owed_decision_install_mutation(decision, finalization_marker)
 
 
 async def owed_decision_install(
@@ -295,6 +302,11 @@ async def owed_decision_install(
         turn_completed_payload=turn_completed_payload,
         task_id=task_id,
         task_result_payload=None if task_id is None else completed_task_result(context),
+        finalization_marker=(
+            None
+            if PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY in (checkpoint or {})
+            else owed.finalization_marker
+        ),
     )
     context.state.outcome_decision = decision
     return mutation

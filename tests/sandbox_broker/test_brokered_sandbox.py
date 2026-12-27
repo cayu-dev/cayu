@@ -947,6 +947,7 @@ def test_completion_recovery_never_copies_back_from_a_replacement(tmp_path: Path
             environment_name="sandbox",
         )
         state = first.environment.binding._completion_finalization_recovery_state(bound)
+        assert not first.environment.binding._recovers_completion_finalization(bound)
         # The process that bound it is gone: its in-process ownership goes too.
         assert first.environment.binding.abandon(bound)
         await first.release(None)

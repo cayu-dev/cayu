@@ -10,7 +10,7 @@ import warnings
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -195,6 +195,10 @@ def test_egress_wrapper_propagates_sync_completion_recovery_state(
     wrapper._inner = inner
 
     assert wrapper._completion_requires_successful_finalization(bound) is True
+    for reconnects in (True, False):
+        adapter = SimpleNamespace(supports_reconnect=reconnects)
+        wrapper._runner = SimpleNamespace(_adapter=adapter)
+        assert wrapper._recovers_completion_finalization(bound) is reconnects
     recovery_state = wrapper._completion_finalization_recovery_state(bound)
     assert recovery_state is not None
     assert recovery_state["generation"] == bound.state_key

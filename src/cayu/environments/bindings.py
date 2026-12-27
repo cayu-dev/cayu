@@ -944,6 +944,15 @@ class WorkspaceBinding(ABC):
             f"{type(self).__name__} does not support durable completion finalization recovery."
         )
 
+    def _recovers_completion_finalization(self, bound: BoundWorkspace) -> bool:
+        """Whether another process can finish ``bound``'s finalization by reconnecting."""
+
+        del bound
+        return (
+            type(self)._recover_completion_finalization
+            is not WorkspaceBinding._recover_completion_finalization
+        )
+
     def _copies_back_while_bound(self) -> bool:
         """Whether ``_copy_back_while_bound`` can publish work and keep the binding live."""
 

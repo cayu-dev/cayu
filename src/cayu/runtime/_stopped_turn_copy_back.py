@@ -123,6 +123,18 @@ def owes_completed_copy_back(
     )
 
 
+def owes_failed_finalization(
+    marker: dict[str, Any] | None, registered_environment: RegisteredEnvironment
+) -> bool:
+    """Whether a failed run recorded that exactly this binding is still to finalize."""
+
+    return (
+        marker is not None
+        and marker["outcome"] == "failed"
+        and marker["binding_generation_id"] == registered_environment.binding_generation_id
+    )
+
+
 def copied_back_outcome(marker: dict[str, Any]) -> str:
     """The outcome that a completion event of the copy-back that ``marker`` owes names.
 
@@ -369,6 +381,7 @@ async def record_aborted_setup_copy_back(
             or (marker is not None and copied_back_outcome(marker) == "completed")
         ):
             return  # It did not save that turn; recovery does.
+        failed = owes_failed_finalization(marker, environment)
         binding_generation_id = owed_generation(owner, marker)
         if binding_generation_id is not None:
             await record_finished_copy_back(
@@ -379,7 +392,12 @@ async def record_aborted_setup_copy_back(
                 registered_environment=environment,
                 invocation_context=invocation_context,
                 execution_profile=owner.execution_profile,
-                released=completed,
+                released=completed or (failed and not environment.preserve_factory_allocation),
+            )
+        if failed:
+            assert marker is not None
+            await lifecycle.clear_completion_finalization(
+                session_id=session_id, expected_marker=marker
             )
     except Exception as error:
         logger.warning(

@@ -107,7 +107,11 @@ from cayu.runtime._outcome_decision_settlement import (
     owed_turn_event,
     prepared_outcome,
 )
-from cayu.runtime._owed_copy_back import clear_ended_marker, refresh_failed_copy_back
+from cayu.runtime._owed_copy_back import (
+    clear_ended_marker,
+    failed_run_marker,
+    refresh_failed_copy_back,
+)
 from cayu.runtime._provider_operation_start_owner import is_ambiguous_provider_operation_start_error
 from cayu.runtime._run_limits import (
     ModelCompletionBudgetSettlementPending,
@@ -1570,7 +1574,12 @@ class SessionOutcomePublication:
                     # A linked task's failure keeps the event identities its task carries.
                     owed_outcome=(
                         await prepared_outcome(
-                            context, session_failed_event, self._session_finalization
+                            context,
+                            session_failed_event,
+                            self._session_finalization,
+                            finalization_marker=await failed_run_marker(
+                                self._environment_lifecycle, context
+                            ),
                         )
                         if runtime_failure_identity is None
                         else None

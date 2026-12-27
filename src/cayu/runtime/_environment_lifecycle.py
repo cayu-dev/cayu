@@ -251,9 +251,11 @@ from cayu.runtime._outcome_decision_settlement import checkpoint_with_completion
 from cayu.runtime._owed_copy_back import (
     cancelled_finalization_retained_for_retry,
     clear_finished_copy_back,
-    completed_turn_marker,
     copied_back_by_a_retry,
+    decided_outcome,
     failed_finalization_retained_for_retry,
+    marks_end,
+    owes_failed_finalization,
     settle_ended_marker,
     settle_swept_copy_back,
     start_cut_copy_back,
@@ -4423,10 +4425,10 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
             outcome == "interrupted"
             and not registered_environment.preserve_factory_allocation
             and binding._completion_requires_successful_finalization(bound_workspace)
-            and await completed_turn_marker(self._session_store, session_id, registered_environment)
         ):
-            # A stop does not cut a completed turn short: its work is final.
-            outcome = "completed"
+            # A stop does not cut a completed turn short: its work is final. Neither does an
+            # abort keep the sandbox of a run that is stored as failed.
+            outcome = await decided_outcome(self._session_store, session_id, registered_environment)
         setup_owner = self._active_environment_setups.get(session_id)
         if setup_owner is not None and setup_owner.pending_disposal_retirement is not None:
             return await setup_owner.pending_disposal_retirement()
@@ -7215,9 +7217,17 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                     terminal_marker = existing_marker
                     completes_stopped_turn = True
                 elif (
-                    existing_marker is None
+                    (
+                        existing_marker is None
+                        # The transition to ``failed`` stored it. Recovery clears it itself.
+                        or (
+                            owes_failed_finalization(existing_marker, registered_environment)
+                            and event.payload.get("completion_finalization_recovery") is not True
+                        )
+                    )
                     and not preserve_factory_allocation
                     and not park_for_egress_adoption
+                    and marks_end(registered_environment, terminal_outcome)
                 ):
                     # Failed/interrupted copy-back owns output just as completed
                     # copy-back does. Retain its original binding before effects;

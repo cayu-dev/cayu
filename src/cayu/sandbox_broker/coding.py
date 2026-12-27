@@ -821,6 +821,10 @@ class BrokeredSandboxCodingBinding(SyncBinding):
             "recovered; the source workspace keeps its last published state."
         )
 
+    def _recovers_completion_finalization(self, bound: BoundWorkspace) -> bool:
+        del bound
+        return False
+
 
 class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     """Run coding tools in a per-session sandbox brokered by Cayu Cloud.
