@@ -99,7 +99,7 @@ _COMMANDS: dict[str, _Command] = {
         "cayu.cli.data_move",
         "add_data_move_parser",
         "run_data_move_command",
-        "Run a data move: copy or reshape records, item by item, safe to run again.",
+        "Run a data move: copy or reshape records, item by item or all or nothing.",
     ),
     "dev": _Command(
         "cayu.cli.dev",

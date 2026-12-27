@@ -197,7 +197,7 @@ that fails. A move that is refused changes nothing.
 | Materialized views | Undone when the copy refreshes one. The move doesn't: refresh them afterwards | None there |
 | Large objects | Those that the copy makes are undone. `replace` doesn't delete the ones that its rows named | None there |
 | `NOTIFY` | Sent only when the move is kept | None there |
-| Foreign keys that were broken before the move | Can't be, unless enforcement was off | Left as they are. Refused in a table without row ids, where new ones couldn't be told from them |
+| Foreign keys that were broken before the move | Can't be, unless enforcement was off | Left as they are, and they hide no new one |
 | What a function does outside this database: a file, a program, another server | **Stays** | **Stays** |
 
 An `UNLOGGED` table is emptied by PostgreSQL after a crash, also when the move was kept.
@@ -211,7 +211,7 @@ and for a dry run in which everything matched.
 | --- | --- | --- |
 | `KEPT` | All rows are there | Nothing |
 | `UNDONE` | Nothing was kept. `verify_problems` or `reason` says why, except after a clean dry run | Fix that and run it again |
-| `UNKNOWN` | The connection was lost while committing, and the database couldn't be asked | `settle_whole_data_move(move, report.run_id)` |
+| `UNKNOWN` | The connection was lost while committing, and the database couldn't be asked, or the one that answered can't be shown to be the same | `settle_whole_data_move(move, report.run_id, database=report.database)` |
 | `UNKNOWN` with `report.ended_itself` | `copy` or `verify` ended the transaction and may have written outside it | Look at the tables, correct the function, run with `replace=True` |
 
 Each run that is kept leaves a row in the table `cayu_data_moves`, beside the application's
@@ -225,6 +225,10 @@ must skip the table in its own `include_name`, or autogenerate drops it.
   locked`, and `waiting` isn't called. Ask again once the run has ended.
 - Ctrl-C and a cancel end a run without a report. Pass a `run_id` of your own, a new one for each
   run, to settle such a run.
+- `report.database` says which database the run reached. Pass it as `database=` when the target may
+  have changed since: another database that doesn't have the run then answers `UNKNOWN`. So does
+  every database when `report.database` is `None`, because the server didn't say which one it is.
+  Leave `database` out only when you know that it is the right one.
 - `UNDONE` is final. A run that isn't in the database may not have begun yet, so
   `settle_whole_data_move` writes the answer into `cayu_data_moves`, and that run is then refused.
 - It asks the database that `target` names, which must be the one the run wrote to, on its
@@ -246,8 +250,57 @@ What a server keeps in memory, such as a cache of these tables, is its own to re
 move. On SQLite, `AppDatabase.transaction()` takes the file's write lock, also for a block that
 only reads.
 
-`cayu data-move` and the routes below move item by item. They refuse a `WholeDataMove`, in every
-state, and say to run it from Python.
+### With the command
+
+Declare the move like any other, or name it as `module:name`:
+
+```sh
+uv run cayu data-move run library --dry-run
+uv run cayu data-move run library                 # --replace empties the tables first
+uv run cayu data-move runs
+uv run cayu data-move settle library --run-id RUN
+```
+
+`run` prints the run's id before it begins. `run` and `settle` exit with 0 when the move was kept,
+or a dry run was clean, with 3 when nothing was kept, and with 4 when that isn't known. A command
+that couldn't start exits with 2. There is nothing to `resume`.
+
+The run is recorded in `whole/RUN.json` in the folder of the other [run records](#run-records):
+before the source opens, again before the first write, and at the end. Without the first two
+nothing is written to the database. When the last one can't be written, the command still prints
+the outcome. A run whose process died, or that was stopped with Ctrl-C, stays in `runs` as
+"no outcome recorded; it may still be running".
+
+`settle` finds out what became of it, and waits for a run that is still going. **It writes** when
+the answer is "undone": into `cayu_data_moves`, so that the run can't begin any more, and into
+`whole/RUN.settled.json` beside the record.
+
+| What `settle` finds | What it answers |
+| --- | --- |
+| The run's record has its outcome | That outcome, also when an earlier `settle` said something else. The database isn't asked |
+| The database has the run's finished marker | Kept, whichever database it is and also without a record |
+| The run had not reached its database yet | Undone. If it is still opening its source, it is refused when it gets there |
+| No marker, in the database that the record names | Undone |
+| No marker, in another database, also another file at the same path, or nobody can tell because the server doesn't say which one it is | Not known. With `--this-database` a person says that it is the same one, moved or restored: undone, and the record notes that, with both databases |
+| No marker and no record, for example because a person deleted it | Not known |
+| A database that can't be asked, a replica, a SQLite file that the run still holds after SQLite's busy timeout, or a step that ended the transaction itself | Not known |
+
+A step that ends the transaction itself and whose process then dies leaves nothing to see it by, so
+`settle` calls that run undone. What the step wrote outside the transaction is still there.
+
+The record names a PostgreSQL database by its server's system identifier, its own id, its name and
+the schema, and a SQLite one by its file: the path, the device and the inode. A file that was
+restored, or whose disk was mounted again, can therefore count as another one, and a run that it
+doesn't have is then "not known" until you say `--this-database`.
+
+The record has no address. A login in a URL and what looks like a password, a token or a key are
+replaced with `[REDACTED]` in the record and the output, and of a driver's error only the message
+is kept, without the rows it quotes. The problems that `verify` returns are kept as you wrote
+them, so name a row by its id, not by what is in it.
+
+`cayu data-move runs --json` has these runs in `whole_runs`, beside `runs`. The routes below move
+item by item: they refuse a `WholeDataMove` and don't list its runs. On a Cayu Cloud Agent
+`cayu cloud data cat data-moves/whole/RUN.json` reads a record.
 
 ## On a deployed Agent
 

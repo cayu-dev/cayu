@@ -6,7 +6,7 @@ import sqlite3
 from collections import Counter
 from typing import Any, NamedTuple
 
-from cayu.app_database._names import quoted
+from cayu.app_database._names import DATA_MOVES, quoted
 from cayu.app_database.errors import AppDatabaseError
 
 
@@ -26,11 +26,15 @@ class Violation(NamedTuple):
 
 
 def foreign_key_violations(connection: sqlite3.Connection, schema: str) -> Counter[Violation]:
-    """Every violation in ``schema``. Without any it reads what SQLite's own check reads."""
+    """Every violation in ``schema``. Without any it reads what SQLite's own check reads.
+
+    The marker table of whole data moves isn't the application's, and a move keeps its own row
+    broken on purpose until it ends, so it is left out.
+    """
 
     broken = connection.execute(f"PRAGMA {quoted(schema)}.foreign_key_check")
     # Whether the table has row ids, by table and foreign key.
-    found = {(row[0], row[3]): row[1] is not None for row in broken}
+    found = {(row[0], row[3]): row[1] is not None for row in broken if row[0] != DATA_MOVES}
     violations: Counter[Violation] = Counter()
     for (table, number), has_row_ids in found.items():
         violations.update(_of_one_key(connection, schema, table, number, has_row_ids))

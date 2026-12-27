@@ -105,7 +105,7 @@ class DataMoveRun:
         if status not in get_args(RunStatus):
             raise ValueError(f"unknown data-move run status: {status!r}")
         return cls(
-            run_id=_run_id(str(value["run_id"])),
+            run_id=checked_run_id(str(value["run_id"])),
             move=str(value["move"]),
             status=status,
             started_at=datetime.fromisoformat(value["started_at"]),
@@ -153,21 +153,10 @@ class FileDataMoveRunStore:
         self.directory = Path(directory)
 
     def save(self, run: DataMoveRun) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        target = self.directory / f"{_run_id(run.run_id)}.json"
-        descriptor, temporary = tempfile.mkstemp(dir=self.directory, prefix=".", suffix=".tmp")
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(run.to_json(), handle, indent=2)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, target)
-        except BaseException:
-            Path(temporary).unlink(missing_ok=True)
-            raise
+        write_record(self.directory / f"{checked_run_id(run.run_id)}.json", run.to_json())
 
     def get(self, run_id: str) -> DataMoveRun | None:
-        path = self.directory / f"{_run_id(run_id)}.json"
+        path = self.directory / f"{checked_run_id(run_id)}.json"
         try:
             return DataMoveRun.from_json(json.loads(path.read_text(encoding="utf-8")))
         except FileNotFoundError:
@@ -185,6 +174,22 @@ class FileDataMoveRunStore:
             if move is None or run.move == move:
                 runs.append(run)
         return sorted(runs, key=lambda run: run.started_at, reverse=True)[:limit]
+
+
+def write_record(target: Path, record: Mapping[str, Any]) -> None:
+    """Write `record` as JSON to `target`, replaced whole or not at all."""
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=".", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
 
 def default_run_store(environ: Mapping[str, str] | None = None) -> FileDataMoveRunStore:
@@ -236,7 +241,7 @@ def open_run(
     _move_name(move.name)
     now = _now()
     run = DataMoveRun(
-        run_id=_run_id(run_id or uuid4().hex[:16]),
+        run_id=checked_run_id(run_id or uuid4().hex[:16]),
         move=move.name,
         status="running",
         started_at=now,
@@ -331,8 +336,12 @@ def _error(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"[:500]
 
 
-def _run_id(value: str) -> str:
-    if not _RUN_ID.fullmatch(value):
+def is_run_id(value: str) -> bool:
+    return _RUN_ID.fullmatch(value) is not None
+
+
+def checked_run_id(value: str) -> str:
+    if not is_run_id(value):
         raise ValueError("a run id is lower-case letters, digits and hyphens, at most 64")
     return value
 

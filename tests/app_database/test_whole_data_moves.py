@@ -101,10 +101,10 @@ def _authors(db: AppDatabase) -> list[int]:
 
 
 def _has_marker_table(db: AppDatabase) -> bool:
-    from cayu.whole_data_moves import _marker_columns
+    from cayu.whole_data_moves import _has_marker_table
 
     with db.transaction() as connection:
-        return bool(_marker_columns(connection, "app"))
+        return _has_marker_table(connection, "app")
 
 
 def _add_author(db: AppDatabase) -> int:
@@ -515,6 +515,8 @@ def test_a_reference_that_is_repaired_does_not_hide_one_that_breaks(
     report = run_whole_data_move(_move(db, copy=copy, verify=lambda *_: []))
     assert report.outcome is UNDONE
     assert "names no row" in str(report.reason)
+    # The marker that the move itself keeps broken until the end isn't one of the earlier ones.
+    assert "prizes" in str(report.reason) and "cayu_data_moves" not in str(report.reason)
 
 
 @pytest.mark.parametrize("backend", ["postgres"])
@@ -820,7 +822,7 @@ def test_only_ordinary_tables_are_filled(db: AppDatabase, backend: str) -> None:
 
 
 @pytest.mark.parametrize("backend", ["sqlite"])
-def test_an_earlier_broken_reference_that_can_not_be_named_is_refused(
+def test_earlier_broken_references_without_row_ids_stay_and_hide_no_new_one(
     db: AppDatabase, tmp_path: Path
 ) -> None:
     import sqlite3
@@ -830,9 +832,16 @@ def test_an_earlier_broken_reference_that_can_not_be_named_is_refused(
             "CREATE TABLE prizes (id integer PRIMARY KEY, author_id integer "
             "REFERENCES authors (id)) WITHOUT ROWID"
         )
-        loose.execute("INSERT INTO prizes VALUES (1, 1)")
-    report = run_whole_data_move(_move(db))
-    assert (report.outcome, "Repair them first" in str(report.reason)) == (UNDONE, True)
+        loose.execute("INSERT INTO prizes VALUES (1, 1), (2, 99)")
+
+    def copy(source: Any, connection: Any) -> None:
+        _copy(source, connection)  # Repairs the first.
+        connection.execute("INSERT INTO app.prizes VALUES (3, 98)")
+
+    report = run_whole_data_move(_move(db, copy=copy))
+    assert report.outcome is UNDONE
+    assert "prizes.author_id to authors (id): 1, the first with id=3" in str(report.reason)
+    assert run_whole_data_move(_move(db)).outcome is KEPT
 
 
 # Numbering
@@ -1123,6 +1132,27 @@ def test_a_lost_answer_to_commit_is_looked_up_once_the_server_is_done(
 
 
 @pytest.mark.parametrize("backend", ["postgres"])
+@pytest.mark.parametrize("answers", [{"name": "another"}, None])
+def test_after_a_lost_answer_only_the_same_database_can_say_undone(
+    db: AppDatabase,
+    proxied: tuple[_Proxy, AppDatabase],
+    monkeypatch: pytest.MonkeyPatch,
+    answers: dict[str, str] | None,
+) -> None:
+    import cayu.whole_data_moves as module
+
+    proxy, through = proxied
+    proxy.reaches_the_server = False
+    proxy.drop_on_commit = True
+    first = [answers and {"name": "the first"}]
+    monkeypatch.setattr(module, "_identity", lambda *_: first.pop() if first else answers)
+    report = run_whole_data_move(_move(through), waiting=proxy.go_on.set)
+    assert first == []
+    assert report.outcome is UNKNOWN
+    assert "can't be shown to be the one" in (report.reason or "")
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
 def test_a_lost_answer_stays_unknown_while_the_server_can_not_be_asked(
     db: AppDatabase, proxied: tuple[_Proxy, AppDatabase], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1132,10 +1162,10 @@ def test_a_lost_answer_stays_unknown_while_the_server_can_not_be_asked(
     proxy.drop_on_commit = True
     proxy.go_on.set()
 
-    def unreachable(*_args: Any, **_options: Any) -> MoveOutcome:
+    def unreachable(*_args: Any, **_options: Any) -> Any:
         raise OSError("the server can't be reached")
 
-    monkeypatch.setattr(module, "_settle", unreachable)
+    monkeypatch.setattr(module, "look_up", unreachable)
     report = run_whole_data_move(_move(through))
     assert report.outcome is UNKNOWN
     assert "can't be reached" in (report.reason or "")
@@ -1221,7 +1251,7 @@ def after(name):
         die()
     setattr(module, name, patched)
 
-for name in {"lock": ["_take_turn"], "marker": ["_marker_columns"], "checked": ["_verify"]}.get(step, []):
+for name in {"lock": ["_take_turn"], "marker": ["_has_marker_table"], "checked": ["_verify"]}.get(step, []):
     after(name)
 move = module.WholeDataMove(
     "library", lambda: AppDatabase(url), ("authors",),
@@ -1256,7 +1286,7 @@ def test_the_move_lock_is_the_applications_own(db: AppDatabase) -> None:
     assert run_whole_data_move(_move(db)).outcome is KEPT
 
 
-# The command and the server's routes, which move item by item
+# The server's routes, which move item by item
 
 
 @pytest.mark.parametrize("backend", ["sqlite"])
@@ -1279,26 +1309,7 @@ def test_the_servers_routes_refuse_a_whole_move_and_say_what_to_do(
             answer = client.post(f"/data-moves/{name}/runs", json=body)
             assert answer.status_code == 409
             message = answer.json()["detail"]["message"]
-            assert "run_whole_data_move(move)" in message
-            assert "settle_whole_data_move(move, run_id)" in message
+            assert "`cayu data-move run`" in message
+            assert "`cayu data-move settle`" in message
     assert _authors(db) == []
     assert store.list_runs() == []
-
-
-@pytest.mark.parametrize("command", ["run", "resume"])
-def test_the_command_refuses_a_whole_move(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    command: str,
-) -> None:
-    from cayu.cli import main
-
-    (tmp_path / "whole_library.py").write_text(
-        "from cayu.whole_data_moves import WholeDataMove\n"
-        "MOVE = WholeDataMove('library', None, ('authors',), None, None, None)\n"
-    )
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    assert main(["data-move", command, "whole_library:MOVE"]) == 2
-    assert "run_whole_data_move(move)" in capsys.readouterr().err
