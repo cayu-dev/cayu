@@ -850,6 +850,10 @@ class _ToolRoundPublicationCoordinator:
             or stored.staged_at is None
         ):
             raise RuntimeError("Staged terminal acknowledgement lost size or timing evidence.")
+        if stored.event.id in self._published_event_ids:
+            # Its hooks only observed the published result. It has left the backlog, and
+            # nothing would take it out a second time.
+            return
         self._publication_governor.reconcile_stage(
             session_id=self._session_id,
             event_id=stored.event.id,
