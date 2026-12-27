@@ -311,7 +311,7 @@ class ToolRoundContinuation:
             )
 
         if resume_undispatched_siblings:
-            # The exact delegated gate has a positively static secret scope.
+            # The round's secret scope is positively static, whatever it waited for.
             # Existing stages still receive the conservative hook projection
             # above; remaining calls re-enter their normal effect/dispatch owners.
             # Dynamic or unknown scopes never take this continuation entrance.

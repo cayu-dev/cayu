@@ -155,6 +155,19 @@ def _cases():
 def test_a_decided_approval_ends_wherever_its_process_died(
     session_store_case, decided, round_
 ) -> None:
+    _ends_wherever_its_process_died(session_store_case, decided, round_, finish=True)
+
+
+@pytest.mark.parametrize("session_store_case", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("decided", ["approve before it expired", "deny before it expired"])
+def test_the_same_decision_sent_again_after_the_expiry_ends_the_same(
+    session_store_case, decided
+) -> None:
+    whole = "a subagent and a sibling"
+    _ends_wherever_its_process_died(session_store_case, decided, whole, finish=False)
+
+
+def _ends_wherever_its_process_died(session_store_case, decided, round_, *, finish: bool) -> None:
     names, gated = ROUNDS[round_]
     decision, at, repeated = DECISIONS[decided]
 
@@ -170,7 +183,11 @@ def test_a_decided_approval_ends_wherever_its_process_died(
         with contextlib.suppress(Exception):
             await after.recover()
         try:
-            await after.finish(request)
+            if finish:
+                await after.finish(request)
+            else:
+                async for _ in after.app.resolve_tool_approval(request):
+                    pass
         except ToolApprovalFinishRefused as refused:
             in_time = decided == "approve before it expired"
             memory = session_store_case[0] == "memory"

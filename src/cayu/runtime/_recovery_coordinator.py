@@ -4295,9 +4295,7 @@ class RecoveryCoordinator:
             restarted_staged_ids = await round_owner.fence_restarted_continuation(
                 recorded_ids=set(recorded_outcomes),
                 planned_calls=pending.tool_calls,
-                resume_undispatched_siblings=(
-                    foreground_gate is not None and pause_secret_resolution_scope == "static"
-                ),
+                resume_undispatched_siblings=pause_secret_resolution_scope == "static",
             )
             pending_by_id = {call.tool_call_id: call for call in pending.tool_calls}
             # The fork's tool-call limit as it is now, for calls planned before the pause.

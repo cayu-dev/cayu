@@ -766,8 +766,8 @@ def test_a_crash_in_a_woken_round_never_changes_a_stand_ins_answer(
     """A sibling answered after its round's scope was lost gets the live answer.
 
     The process is lost inside a woken round after a sibling's terminal is
-    staged; the restarted host answers the stand-in's call through the same
-    function as live dispatch, so the model is told what an uninterrupted run
+    staged; the restarted host answers the stand-in's call through live
+    dispatch, so the model is told what an uninterrupted run
     tells it, unless the host stopped trusting the stand-in before the restart.
     """
 
@@ -778,9 +778,10 @@ def test_a_crash_in_a_woken_round_never_changes_a_stand_ins_answer(
         "config": TIMED,
     }
     _tools_by_name, _outcomes, uninterrupted = asyncio.run(_woken_fork(**options))
+    after_restart = PostingStandIn()
     _tools_by_name, outcomes, recovered = asyncio.run(
         _woken_fork(
-            **{**options, "post_journal": PostingStandIn()},
+            **{**options, "post_journal": after_restart},
             crash=True,
             database=tmp_path / "sessions.db",
             restart_stand_ins=TRUSTED if trusted_after_restart else (),
@@ -790,7 +791,15 @@ def test_a_crash_in_a_woken_round_never_changes_a_stand_ins_answer(
     live = _terminals(uninterrupted)["post_journal"]
     assert live.payload["simulated_by"] == "author_stand_in"
     after_crash = _terminals(recovered)["post_journal"]
-    assert after_crash.payload["recovered"] is True
+    # The round's secret scope is static, so the wake dispatches the call as an uninterrupted
+    # one does. Only a terminal that recovery wrote instead of a dispatch says "recovered".
+    assert "recovered" not in after_crash.payload
+    # The lost process had recorded the start, which isn't repeated.
+    started = [e for e in recovered if e.type is EventType.TOOL_CALL_STARTED]
+    assert [e.tool_name for e in started].count("post_journal") == 1
+    # The real tool runs in neither, and a stand-in is asked once, only while it is trusted.
+    assert after_restart.calls == []
+    assert after_restart.stand_ins == ([{"entry": 4}] if trusted_after_restart else [])
     if trusted_after_restart:
         assert after_crash.payload["simulated_by"] == "author_stand_in"
         assert after_crash.payload["result"] == live.payload["result"]
