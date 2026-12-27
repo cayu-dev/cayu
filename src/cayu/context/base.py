@@ -50,6 +50,7 @@ from cayu.artifacts.attachments import (
     file_attachment_from_payload,
 )
 from cayu.budgets.billing import BillingIdentity
+from cayu.budgets.request_charges import REQUEST_CHARGE_KEY, request_charge_from_payload
 from cayu.budgets.usage import (
     ModelCompletionPurpose,
     UsageMetrics,
@@ -1436,6 +1437,9 @@ def sanitize_context_compaction_telemetry(
         payload["purpose"] = ModelCompletionPurpose.CONTEXT_COMPACTION.value
         if billing_identity is not None:
             payload["billing_identity"] = billing_identity.model_dump(mode="json")
+        charge = request_charge_from_payload(source)
+        if charge is not None:
+            payload[REQUEST_CHARGE_KEY] = charge.payload()
         raw_usage, invalid_raw_usage = _compaction_raw_usage(source.get("usage"))
         usage_metrics_rejected = source.get("usage_metrics_rejected")
         rejected_usage_evidence: dict[str, Any] | None = None
@@ -5963,6 +5967,7 @@ def _durable_compaction_completion_evidence(
             "usage_unavailable_reason",
             "usage_metrics_rejected",
             "rejected_usage_evidence",
+            REQUEST_CHARGE_KEY,
         )
         source = {key: copied[key] for key in projection_fields if key in copied}
         # Forced projection intentionally drops provider-owned auxiliary

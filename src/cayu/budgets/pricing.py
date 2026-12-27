@@ -32,6 +32,7 @@ from cayu._validation import (
     revalidate_model_inputs,
 )
 from cayu.budgets.billing import BillingIdentity, PricingContext
+from cayu.budgets.request_charges import reported_amount
 from cayu.budgets.usage import (
     HostedToolUsageMetrics,
     UsageMetrics,
@@ -1442,12 +1443,41 @@ def estimate_session_cost(
     )
 
 
+_NO_ESTIMATE: Mapping[str, Any] = {
+    **{name: None for name in CostLineItem.model_fields if name.startswith("pricing_")},
+    **{name: Decimal(0) for name in CostLineItem.model_fields if name.endswith("_cost")},
+    "unpriced_reason": None,
+    "missing_pricing_reason": None,
+}
+
+
+def _at_reported_charge(item: CostLineItem, payload: Mapping[str, Any]) -> CostLineItem:
+    """``item`` at the charge its completion carries, which needs no price; else unchanged.
+
+    The charge is one amount for the request, so it replaces the parts and the price they
+    came from.
+    """
+
+    amount = reported_amount(payload, item.currency)
+    if amount is None:
+        return item
+    return item.model_copy(
+        update={
+            **_NO_ESTIMATE,
+            "priced": True,
+            "request_cost": amount,
+            "total_cost": amount,
+        }
+    )
+
+
 def _estimate_session_cost(
     *,
     session_id: str,
     events: list[Event],
     pricing: PriceBook,
     currency: str,
+    reported_charges: bool = False,
 ) -> SessionCostSummary:
     """Estimate one session from already validated scalar inputs and a pricing snapshot."""
 
@@ -1510,23 +1540,18 @@ def _estimate_session_cost(
             event.payload, None if hosted_evidence is None else hosted_evidence[0]
         )
         if metrics is None:
-            line_items.append(
-                _unpriced_line_item(
-                    model_step=line_step,
-                    provider_name=_optional_nonblank(event.payload.get("provider_name")),
-                    requested_model=_optional_nonblank(event.payload.get("requested_model")),
-                    model=_optional_nonblank(event.payload.get("model")),
-                    execution_profile_fingerprint=execution_profile_fingerprint,
-                    currency=currency,
-                    reason=_missing_usage_pricing_reason(event.payload),
-                    billing_identity=_optional_billing_identity(
-                        event.payload.get("billing_identity")
-                    ),
-                ).model_copy(update={"auxiliary_attempt": auxiliary})
+            item = _unpriced_line_item(
+                model_step=line_step,
+                provider_name=_optional_nonblank(event.payload.get("provider_name")),
+                requested_model=_optional_nonblank(event.payload.get("requested_model")),
+                model=_optional_nonblank(event.payload.get("model")),
+                execution_profile_fingerprint=execution_profile_fingerprint,
+                currency=currency,
+                reason=_missing_usage_pricing_reason(event.payload),
+                billing_identity=_optional_billing_identity(event.payload.get("billing_identity")),
             )
-            continue
-        line_items.append(
-            _cost_line_item(
+        else:
+            item = _cost_line_item(
                 model_step=line_step,
                 metrics=metrics,
                 pricing=pricing,
@@ -1534,8 +1559,10 @@ def _estimate_session_cost(
                 effective_on=_effective_date(event.timestamp),
                 requests=1,
                 execution_profile_fingerprint=execution_profile_fingerprint,
-            ).model_copy(update={"auxiliary_attempt": auxiliary})
-        )
+            )
+        if reported_charges:
+            item = _at_reported_charge(item, event.payload)
+        line_items.append(item.model_copy(update={"auxiliary_attempt": auxiliary}))
 
     remaining_hosted = [
         *hosted_without_attempt,

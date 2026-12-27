@@ -250,8 +250,15 @@ async def _captured_tool_round(
     run_request_options: Mapping[str, Any] | None = None,
     include_usage: bool = False,
     stream_deadlines: ProviderStreamDeadlines | None = None,
+    request_charge: str | None = None,
+    budget_policy: BudgetPolicy | None = None,
 ) -> tuple[CayuApp, _WeatherTool, Trajectory]:
     usage = {"input_tokens": 1, "output_tokens": 1}
+    charge = (
+        {}
+        if request_charge is None
+        else {"request_charge": {"amount": request_charge, "currency": "USD"}}
+    )
     provider_type: type[ScriptedModelProvider] = ScriptedModelProvider
     if stream_deadlines is not None:
 
@@ -273,6 +280,7 @@ async def _captured_tool_round(
                     {
                         "finish_reason": "tool_calls",
                         **({"usage": usage} if include_usage else {}),
+                        **charge,
                     }
                 ),
             ),
@@ -282,12 +290,15 @@ async def _captured_tool_round(
                     {
                         "finish_reason": "stop",
                         **({"usage": usage} if include_usage else {}),
+                        **charge,
                     }
                 ),
             ),
         )
     )
+    provider.reports_request_charge = request_charge is not None
     app = CayuApp(
+        budget_policy=budget_policy,
         request_footprint=RequestFootprintConfig(
             fingerprint_key_id="test-key",
             fingerprint_key=SecretStr("x" * 32),
@@ -412,6 +423,33 @@ def test_runtime_contract_replay_preserves_nondefault_provider_stream_deadlines(
     assert report.disposition is RuntimeReplayDisposition.MATCHED
     assert report.reason is None
     assert report.source_execution_profile == report.candidate_execution_profile
+
+
+def test_runtime_contract_replay_keeps_the_recorded_charge_of_each_call() -> None:
+    price = ModelPrice.fixed(
+        provider_name="scripted", model="test-model", input_per_million=1, output_per_million=1
+    )
+    # One full reservation is the whole cap: a second call has room only at the charge.
+    limit = BudgetLimit(
+        scope="app",
+        max_estimated_cost=Decimal("0.003"),
+        pricing=PriceBook(prices=(price,)),
+        reservation=BudgetReservation(
+            max_input_tokens=1000, max_output_tokens=1000, settle="reported"
+        ),
+    )
+
+    async def scenario():
+        app, _, trajectory = await _captured_tool_round(
+            include_usage=True,
+            request_charge="0.0001",
+            budget_policy=BudgetPolicy(limits=(limit,)),
+        )
+        return await app.replay_session(RuntimeReplayRequest(trajectory=trajectory))
+
+    report = asyncio.run(scenario())
+
+    assert report.disposition is RuntimeReplayDisposition.MATCHED, report
 
 
 def test_runtime_contract_replay_substitutes_recorded_error_result() -> None:

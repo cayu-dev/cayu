@@ -19,6 +19,7 @@ from cayu.artifacts import (
     file_attachment_from_payload,
     resolved_file_attachments_from_options,
 )
+from cayu.budgets.request_charges import RequestChargeReader, with_request_charge
 from cayu.context.thinking import ThinkingConfig
 from cayu.messages import (
     CitationPart,
@@ -520,6 +521,7 @@ class ChatCompletionsProvider(ModelProvider):
         document_encoding: str = DEFAULT_DOCUMENT_ENCODING,
         usage_dialect: UsageDialect | str | None = None,
         prompt_cache_key: bool | None = None,
+        request_charge: RequestChargeReader | None = None,
     ) -> None:
         self.name = require_clean_nonblank(name, "name")
         self.api_key_env = require_clean_nonblank(api_key_env, "api_key_env")
@@ -600,6 +602,11 @@ class ChatCompletionsProvider(ModelProvider):
         if api_version is not None and not require_clean_nonblank(api_version, "api_version"):
             raise ValueError("api_version must be a nonblank string.")
         self.api_version = api_version
+        if request_charge is not None and not callable(request_charge):
+            raise TypeError("request_charge must be a callable or None.")
+        self._request_charge = request_charge
+        if request_charge is not None:
+            self.reports_request_charge = True
         if type(stream_include_usage) is not bool:
             raise TypeError("stream_include_usage must be a bool.")
         self.stream_include_usage = stream_include_usage
@@ -733,6 +740,14 @@ class ChatCompletionsProvider(ModelProvider):
                 async for event in events:
                     if event.type == ModelStreamEventType.COMPLETED:
                         completion_emitted = True
+                        if self._request_charge is not None:
+                            event = event.model_copy(
+                                update={
+                                    "payload": with_request_charge(
+                                        event.payload, self._request_charge
+                                    )
+                                }
+                            )
                     yield event
         except asyncio.CancelledError as exc:
             cancellation = sanitize_provider_cancellation(

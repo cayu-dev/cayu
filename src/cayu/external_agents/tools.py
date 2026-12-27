@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
@@ -13,6 +14,7 @@ from cayu.applications import CayuApp
 from cayu.approvals.authorization_grants import APPROVED_ARGUMENTS_REAUTHORIZATION_METADATA_KEY
 from cayu.budgets.billing import BillingIdentity
 from cayu.budgets.pricing import PriceBook, _external_tool_dispatch_price
+from cayu.budgets.request_charges import REQUEST_CHARGE_KEY, RequestCharge
 from cayu.deadlines import ExecutionDeadline, execution_deadline_scope
 from cayu.events import EventType
 from cayu.external_agents._authority import run_authority
@@ -28,6 +30,10 @@ from cayu.tools.policy import ToolPolicy, ToolPolicyDecision, ToolPolicyRequest,
 
 _DISPATCH_PROVIDER = "cayu-tool-dispatch"
 _DISPATCH_MODEL = "tool-dispatch"
+_FREE_STEP: dict[str, Any] = {
+    "usage": {"input_tokens": 0, "output_tokens": 0},
+    REQUEST_CHARGE_KEY: RequestCharge(Decimal(0)).payload(),
+}
 
 
 def external_tool_price_book(pricing: PriceBook) -> PriceBook:
@@ -46,6 +52,7 @@ class _ToolDispatchProvider(ModelProvider):
 
     name = _DISPATCH_PROVIDER
     usage_dialect = UsageDialect.GENERIC
+    reports_request_charge = True
 
     def __init__(self, calls: dict[str, dict[str, Any]]) -> None:
         self.calls = calls
@@ -58,9 +65,7 @@ class _ToolDispatchProvider(ModelProvider):
             for part in message.content:
                 if isinstance(part, ToolResultPart):
                     yield ModelStreamEvent.text_delta("Native tool dispatch completed.")
-                    yield ModelStreamEvent.completed(
-                        {"usage": {"input_tokens": 0, "output_tokens": 0}}
-                    )
+                    yield ModelStreamEvent.completed(_FREE_STEP)
                     return
         first = next(
             part.text
@@ -73,7 +78,7 @@ class _ToolDispatchProvider(ModelProvider):
         yield ModelStreamEvent.tool_call(
             name=call["name"], arguments=call["arguments"], id=call["id"]
         )
-        yield ModelStreamEvent.completed({"usage": {"input_tokens": 0, "output_tokens": 0}})
+        yield ModelStreamEvent.completed(_FREE_STEP)
 
 
 class _LiveToolHook(RuntimeHook):

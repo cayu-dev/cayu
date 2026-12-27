@@ -487,6 +487,7 @@ Put routing controls in `AgentSpec.provider_options["openrouter"]`. Streamed
 `reasoning_details` are concatenated in order and privately replayed unchanged,
 value-for-value, across tool continuations; malformed state fails before tools execute.
 Raw OpenRouter `usage.cost` evidence stays separate from Cayu PriceBook estimates.
+A budget limit can settle at it instead: `cayu guide references`, on `settle="reported"`.
 Native structured-output support remains model/upstream dependent.
 
 ## Cayu Gateway

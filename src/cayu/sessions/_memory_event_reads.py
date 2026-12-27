@@ -301,6 +301,7 @@ async def read_cost_accounting(
     fork_lineage_owner: str | None = None,
     without_reservation_for: str | None = None,
     reserved_for: str | None = None,
+    reported_charges: bool = False,
 ) -> CostAccountingSnapshot:
     from cayu.runtime._cost_accounting import (
         COST_ACCOUNTING_PAGE_SIZE,
@@ -389,6 +390,7 @@ async def read_cost_accounting(
             query,
             pricing,
             currency=currency,
+            reported_charges=reported_charges,
             details=details,
             max_detail_bytes=max_detail_bytes,
             previous=previous,

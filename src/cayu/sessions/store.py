@@ -5085,6 +5085,7 @@ class SessionStore(ABC):
         fork_lineage_owner: str | None = None,
         without_reservation_for: str | None = None,
         reserved_for: str | None = None,
+        reported_charges: bool = False,
     ) -> CostAccountingSnapshot:
         """Price a stable snapshot with bounded working memory plus requested output.
 
@@ -5098,6 +5099,8 @@ class SessionStore(ABC):
         only model attempts that have one, also takes no ``additional_events``,
         and can't be combined with ``without_reservation_for``. A filtered read
         ignores ``previous`` and returns no refresh cursor.
+        ``reported_charges`` counts a completion at the charge its provider reported
+        in ``currency``, and at ``pricing`` where it has none.
         """
         raise NotImplementedError("This SessionStore does not support bounded cost accounting.")
 

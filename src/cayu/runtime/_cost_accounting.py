@@ -20,6 +20,7 @@ from cayu.budgets.pricing import (
     PriceBook,
     SessionCostSummary,
     SessionCostTotals,
+    _at_reported_charge,
     _combine_hosted_cost_metrics,
     _cost_line_item,
     _cost_usage_metrics_from_event_payload,
@@ -226,6 +227,7 @@ class CostAccountingReducer:
         by_session: bool = False,
         additional_events: tuple[Event, ...] = (),
         max_detail_bytes: int | None = None,
+        reported_charges: bool = False,
         _pricing_is_snapshot: bool = False,
     ) -> None:
         if type(details) is not bool or type(by_session) is not bool:
@@ -234,6 +236,7 @@ class CostAccountingReducer:
             raise ValueError("Cost accounting in-flight events exceed the working-set bound.")
         self._pricing = pricing if _pricing_is_snapshot else copy_price_book(pricing)
         self._currency = require_clean_nonblank(currency, "currency").upper()
+        self._reported_charges = reported_charges
         self._session_id = query.session_id or query.causal_budget_id or "cost-query"
         self._through_sequence = query.after_sequence or 0
         if max_detail_bytes is not None and (
@@ -344,6 +347,8 @@ class CostAccountingReducer:
                 requests=1,
                 execution_profile_fingerprint=profile,
             )
+        if self._reported_charges:
+            item = _at_reported_charge(item, event.payload)
         self._add_item(
             0, sequence, event.session_id, item.model_copy(update={"auxiliary_attempt": auxiliary})
         )

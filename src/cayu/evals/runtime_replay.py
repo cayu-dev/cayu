@@ -524,6 +524,7 @@ class _RecordedProvider(ModelProvider):
         self.name = source.name
         self.billing_provider_name = source.billing_provider_name
         self.usage_dialect = source.usage_dialect
+        self.reports_request_charge = source.reports_request_charge
         self.supports_native_structured_output = source.supports_native_structured_output
 
     @property
@@ -1416,6 +1417,7 @@ def _model_completion_fixture_payload(event: Event) -> dict[str, Any]:
         "model",
         "raw_finish_reason",
         "reason",
+        "request_charge",
         "status",
         "stop_reason",
         "usage",

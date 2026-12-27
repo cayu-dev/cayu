@@ -466,6 +466,53 @@ An agent with a hosted search needs `max_uses` on it to run under a cap:
 `hosted_tools=[AnthropicWebSearch(max_uses=3)]`, or `OpenAIWebSearch(max_uses=3)`. Each
 call then holds that many searches without `max_web_search_calls`.
 
+A cap counts estimates: the call's usage at the prices of the limit's book. To count
+what the provider says it charged, opt in on the reservation and declare the reader on
+the provider:
+
+```python
+from cayu.budgets import BudgetLimit, BudgetReservation, openrouter_request_charge
+from cayu.providers import ChatCompletionsProvider
+
+provider = ChatCompletionsProvider(
+    name="openrouter",
+    api_key_env="OPENROUTER_API_KEY",
+    base_url="https://openrouter.ai/api/v1",
+    request_charge=openrouter_request_charge,
+)
+cap = BudgetLimit.usd(
+    5,
+    scope="app",
+    pricing=prices,  # your book, which still sizes the reservation
+    reservation=BudgetReservation(
+        max_input_tokens=200_000, max_output_tokens=32_000, settle="reported"
+    ),
+)
+```
+
+- Each call settles at the charge in its answer; zero is a charge. An answer with none,
+  with a cost still pending, with one that can't be an amount or in another currency
+  settles at the whole reservation. The settlement's `reason` says which it was.
+- A request that got no answer in time counts in full too, since it may have been billed.
+  When `retry_on_timeout` sends it again, the new request settles at its own charge.
+- A provider that isn't declared is refused before the call. Declare it only where the
+  answers carry a charge, since each call without one uses up its whole reservation.
+- `xai_request_charge` reads xAI's answers; `GatewayProvider(reports_request_charge=True)`
+  is for a Gateway key that has a spending limit of its own. For another service pass a
+  function that takes the completed event's payload (`payload["usage"]` is what the
+  service sent) and returns a `RequestCharge` or `None`. A
+  provider class of your own sets `reports_request_charge` and puts
+  `RequestCharge(...).payload()` in its completed event under `request_charge`.
+- With a provider key of your own at OpenRouter, its `cost` is only its fee, so it isn't
+  read as the charge.
+- The charge can be more than was reserved. It counts as it is, so size the reservation
+  for the dearest call.
+- The check before each call counts a recorded call at its charge too, and at the price
+  book's estimate where it has none. Such a call holds its whole reservation in the ledger.
+- Adding `settle` makes it another budget, which starts a new count.
+- `BudgetCharges` takes usage, not an amount, so a charge under such a limit settles at
+  its whole allowance.
+
 Resume: resuming with the same cap stops again without a provider call. The cap
 and its prices are part of the session's execution profile, so a raised cap
 needs an `ExecutionProfilePolicy` that returns `ADOPT` with

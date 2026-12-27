@@ -30,6 +30,7 @@ from cayu.budgets.base import (
     _copy_budget_limit_definition,
     budget_reservation_authority_sha256,
     copy_budget_reservation,
+    settles_at_reported_charge,
 )
 from cayu.budgets.pricing import PriceBook, _normalize_provider
 from cayu.budgets.usage import CacheUsageMetrics, HostedToolUsageMetrics, UsageMetrics
@@ -529,7 +530,10 @@ def _context(
             window=limit.window,
             currency=limit.currency,
             max_estimated_cost=limit.max_estimated_cost,
-            reservation=copy_budget_reservation(record.allowance),
+            # The allowance is the call's size; how it settles stays the limit's own.
+            reservation=copy_budget_reservation(record.allowance).model_copy(
+                update={"settle": "reported" if settles_at_reported_charge(limit) else "estimate"}
+            ),
             pricing=PriceBook(
                 price_book_version=limit.pricing.price_book_version,
                 generated_at=limit.pricing.generated_at,

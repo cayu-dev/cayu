@@ -5,7 +5,7 @@ from __future__ import annotations
 import hmac
 import secrets
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from cayu._validation import (
     canonical_durable_json_bytes,
@@ -62,9 +62,16 @@ class CostAccountingAuthority:
         return snapshot.model_copy(update={"cursor": cursor})
 
 
-def _cursor(query: EventQuery, pricing: PriceBook, currency: str) -> CostAccountingCursor:
+def _cursor(
+    query: EventQuery, pricing: PriceBook, currency: str, reported_charges: bool
+) -> CostAccountingCursor:
     scope = query.model_dump(mode="json", exclude={"since", "until", "limit", "order_by"})
-    prices = {"currency": currency.upper(), "pricing": pricing.model_dump(mode="json")}
+    prices: dict[str, Any] = {
+        "currency": currency.upper(),
+        "pricing": pricing.model_dump(mode="json"),
+    }
+    if reported_charges:
+        prices["reported_charges"] = True
     return CostAccountingCursor(
         scope_digest=sha256(canonical_durable_json_bytes(scope, "cost scope")).hexdigest(),
         pricing_digest=sha256(canonical_durable_json_bytes(prices, "cost pricing")).hexdigest(),
@@ -144,6 +151,7 @@ class CostAccountingRead:
         generation: int = 0,
         through_sequence: int = 0,
         authority: CostAccountingAuthority | None = None,
+        reported_charges: bool = False,
     ) -> None:
         from cayu.sessions.event_queries import copy_event_query
 
@@ -157,7 +165,8 @@ class CostAccountingRead:
         self._pricing = copy_price_book(pricing)
         self._currency = require_clean_nonblank(currency, "currency").upper()
         self._authority = authority or CostAccountingAuthority()
-        self._cursor = _cursor(query, self._pricing, self._currency).model_copy(
+        self._reported_charges = reported_charges
+        self._cursor = _cursor(query, self._pricing, self._currency, reported_charges).model_copy(
             update={"generation": generation}
         )
         if previous is not None and type(previous) is not CostAccountingSnapshot:
@@ -200,6 +209,7 @@ class CostAccountingRead:
                 by_session=by_session,
                 additional_events=additional_events,
                 max_detail_bytes=max_detail_bytes,
+                reported_charges=reported_charges,
                 _pricing_is_snapshot=True,
             )
             if additional_events:
@@ -236,6 +246,7 @@ class CostAccountingRead:
             self._pricing,
             currency=self._currency,
             additional_events=pending,
+            reported_charges=self._reported_charges,
             _pricing_is_snapshot=True,
         )
 

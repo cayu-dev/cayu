@@ -57,6 +57,7 @@ from cayu.budgets.base import (
     BudgetSettlementFallback,
     BudgetSettlementRecord,
     BudgetStore,
+    RequestChargeMissing,
     _budget_limit_with_pricing,
     _budget_reservation_amount,
     _budget_settlement_record,
@@ -79,7 +80,6 @@ from cayu.budgets.base import (
     budget_reconciliation_from_payload,
     budget_reconciliation_payload,
     budget_reconciliation_preview,
-    budget_reconciliation_pricing,
     budget_release_preview,
     budget_reservation_authority_sha256,
     budget_reservation_payload,
@@ -92,6 +92,7 @@ from cayu.budgets.base import (
     model_completion_budget_settlements,
     new_budget_reservation_id,
     request_budget_limits_for_session,
+    settles_at_reported_charge,
 )
 from cayu.budgets.billing import (
     UNRESOLVED_BILLING_IDENTITY,
@@ -107,7 +108,7 @@ from cayu.budgets.pricing import (
     PriceBook,
     SessionCostSummary,
     SessionCostTotals,
-    estimate_session_cost,
+    _estimate_session_cost,
     session_cost_totals,
 )
 from cayu.budgets.run_limits import RunLimits, has_run_limits
@@ -1257,6 +1258,12 @@ class BudgetModelStepLifecycle:
         return completion.model_copy(deep=True)
 
 
+def _settled_reason(reason: str, limit: BudgetLimit) -> str:
+    if settles_at_reported_charge(limit):
+        return f"{reason}; settled at the provider's reported charge"
+    return reason
+
+
 def _model_completion_reconciliation(
     event: Event,
     reservation: BudgetStepReservation,
@@ -1279,18 +1286,20 @@ def _model_completion_reconciliation(
             event=event,
             pricing=reservation.pricing,
         )
-    except ValueError:
+    except ValueError as exc:
         actual_amount = reservation.record.reserved_amount
         settlement_kind: Literal["completed", "conservative"] = "conservative"
-        reason = f"{terminal_description} without priced usage; charged reserved amount"
+        reason = (
+            f"{terminal_description}; {exc}"
+            if isinstance(exc, RequestChargeMissing)
+            else f"{terminal_description} without priced usage; charged reserved amount"
+        )
     else:
         actual_amount = priced_actual.amount
         settlement_kind = "completed"
-        reason = terminal_description
-        completed_billing_identity = (
-            priced_actual.line_item.billing_identity or completed_billing_identity
-        )
-        pricing = budget_reconciliation_pricing(priced_actual.line_item)
+        reason = _settled_reason(terminal_description, reservation.limit)
+        completed_billing_identity = priced_actual.billing_identity or completed_billing_identity
+        pricing = priced_actual.pricing
     return budget_reconciliation_preview(
         _accounting_reservation_record(reservation),
         actual_amount=actual_amount,
@@ -2660,6 +2669,11 @@ class RunLimitController:
         lineage_owner = fork_controller_total_owner(limit)
         prices = limit.pricing if pricing is None else pricing
 
+        # Passed only where it matters, so a store written before it keeps working.
+        basis: dict[str, Any] = (
+            {"reported_charges": True} if settles_at_reported_charge(limit) else {}
+        )
+
         async def read(previous: CostAccountingSnapshot | None) -> CostAccountingSnapshot:
             if lineage_owner is not None and fork_controller_total_epoch(limit) is not None:
                 # An epoch's total counts the lineage's model attempts that
@@ -2671,6 +2685,7 @@ class RunLimitController:
                     EventQuery(since=since, until=until),
                     prices,
                     currency=limit.currency,
+                    **basis,
                     fork_lineage_owner=lineage_owner,
                     reserved_for=_effective_budget_limit_id(limit),
                 )
@@ -2682,6 +2697,7 @@ class RunLimitController:
                     EventQuery(since=since, until=until),
                     prices,
                     currency=limit.currency,
+                    **basis,
                     additional_events=pending,
                     fork_lineage_owner=lineage_owner,
                 )
@@ -2692,6 +2708,7 @@ class RunLimitController:
                     window=limit.window,
                     pricing=prices,
                     currency=limit.currency,
+                    **basis,
                     now=now,
                     additional_events=pending,
                     previous=previous,
@@ -2720,6 +2737,7 @@ class RunLimitController:
                     query,
                     prices,
                     currency=limit.currency,
+                    **basis,
                     additional_events=pending,
                     previous=previous,
                 )
@@ -2943,13 +2961,14 @@ class RunLimitController:
                     ].started_at
                 elif budget_baseline_events:
                     budget_baseline = session_cost_totals(
-                        estimate_session_cost(
+                        _estimate_session_cost(
                             session_id=session.id,
                             events=events_for_budget_window(
                                 budget_baseline_events, budget_limit.window, now=budget_window_now
                             ),
                             pricing=budget_limit.pricing,
                             currency=budget_limit.currency,
+                            reported_charges=settles_at_reported_charge(budget_limit),
                         )
                     )
             cost_summary = await self._cost_for_budget(
@@ -3208,6 +3227,7 @@ class RunLimitController:
         seen: PriceBook | None,
         allowance: BudgetReservation | None = None,
         may_repeat_requests: bool = False,
+        reports_request_charge: bool | None = None,
     ) -> tuple[Decimal, PriceBook | None]:
         """What ``limit`` reserves for one step, and the book it was priced with when that
         isn't the limit's own.
@@ -3236,6 +3256,7 @@ class RunLimitController:
                     billing_identity=billing_identity,
                     allowance=allowance,
                     may_repeat_requests=may_repeat_requests,
+                    reports_request_charge=reports_request_charge,
                 )
             except ValueError:
                 book = (
@@ -3255,6 +3276,7 @@ class RunLimitController:
             billing_identity=billing_identity,
             allowance=allowance,
             may_repeat_requests=may_repeat_requests,
+            reports_request_charge=reports_request_charge,
         )
         return amount, book
 
@@ -3282,6 +3304,7 @@ class RunLimitController:
         runtime_tool_step: bool = False,
         hosted_tools: tuple[HostedTool, ...] = (),
         may_repeat_requests: bool = False,
+        reports_request_charge: bool | None = None,
     ) -> BudgetReservationSetup:
         """Reserve one model step against every limit that applies to it.
 
@@ -3368,6 +3391,7 @@ class RunLimitController:
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
                     may_repeat_requests=may_repeat_requests,
+                    reports_request_charge=reports_request_charge,
                     allowance=searches,
                 ),
             )
@@ -3394,6 +3418,7 @@ class RunLimitController:
                 runtime_tool_step=runtime_tool_step,
                 web_search_calls=web_search_calls,
                 may_repeat_requests=may_repeat_requests,
+                reports_request_charge=reports_request_charge,
             )
             try:
                 emitted_events = tuple(
@@ -3505,6 +3530,7 @@ class RunLimitController:
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
                     may_repeat_requests=may_repeat_requests,
+                    reports_request_charge=reports_request_charge,
                     allowance=_with_web_searches(expected_limit, web_search_calls),
                 )
                 authority = _new_publishable_budget_reservation_authority(
@@ -5386,6 +5412,7 @@ class RunLimitController:
         billing_identity: BillingIdentity | None = None,
         pricing_provider_name: str | None = None,
         may_repeat_requests: bool = False,
+        reports_request_charge: bool | None = None,
         execution_profile_fingerprint: str | None = None,
         reservation_identity_guard: BudgetReservationIdentityGuard | None = None,
         before_provider_dispatch: Callable[[], Awaitable[None]] | None = None,
@@ -5483,6 +5510,7 @@ class RunLimitController:
                 model_attempt_identity=model_attempt_identity,
                 environment_name=environment_name,
                 may_repeat_requests=may_repeat_requests,
+                reports_request_charge=reports_request_charge,
                 billing_identity=billing_identity,
                 execution_profile_fingerprint=execution_profile_fingerprint,
                 reservation_identity_guard=identity_guard,
@@ -5810,6 +5838,7 @@ class RunLimitController:
         for reservation in list(lifecycle.reservations):
             try:
                 priced_actuals = []
+                missing: RequestChargeMissing | None = None
                 uncertain_completion_count = 0
                 for event in completed_events:
                     try:
@@ -5818,7 +5847,9 @@ class RunLimitController:
                                 limit=reservation.limit, event=event, pricing=reservation.pricing
                             )
                         )
-                    except ValueError:
+                    except ValueError as exc:
+                        if isinstance(exc, RequestChargeMissing):
+                            missing = exc
                         uncertain_completion_count += 1
                 if not completed_events:
                     actual_amount = reservation.record.reserved_amount
@@ -5828,18 +5859,22 @@ class RunLimitController:
                         (priced.amount for priced in priced_actuals),
                         start=(reservation.record.reserved_amount * uncertain_completion_count),
                     )
-                    if uncertain_completion_count:
+                    if missing is not None:
+                        reason = f"automatic context compaction model completed; {missing}"
+                    elif uncertain_completion_count:
                         reason = (
                             "automatic context compaction completed with partially uncertain "
                             "usage; charged known cost plus reserved amount per uncertain "
                             "completion"
                         )
                     else:
-                        reason = "automatic context compaction model completed"
+                        reason = _settled_reason(
+                            "automatic context compaction model completed", reservation.limit
+                        )
                 completed_billing_identity = _single_completion_billing_identity(completed_events)
                 if len(completed_events) == 1 and len(priced_actuals) == 1:
                     completed_billing_identity = (
-                        priced_actuals[0].line_item.billing_identity or completed_billing_identity
+                        priced_actuals[0].billing_identity or completed_billing_identity
                     )
                 occurred_at = completed_events[-1].timestamp if completed_events else self._clock()
                 settlement_kind: Literal["completed", "conservative"] = (
@@ -5848,7 +5883,7 @@ class RunLimitController:
                     else "conservative"
                 )
                 pricing = (
-                    budget_reconciliation_pricing(priced_actuals[0].line_item)
+                    priced_actuals[0].pricing
                     if len(completed_events) == 1 and len(priced_actuals) == 1
                     else None
                 )
@@ -5897,6 +5932,7 @@ class RunLimitController:
         runtime_tool_step: bool = False,
         web_search_calls: int = 0,
         may_repeat_requests: bool = False,
+        reports_request_charge: bool | None = None,
     ) -> OperationReservationSetup:
         """Reserve one operation against its limits, or release what it took and say why.
 
@@ -5948,6 +5984,7 @@ class RunLimitController:
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
                     may_repeat_requests=may_repeat_requests,
+                    reports_request_charge=reports_request_charge,
                     allowance=reserved_allowance,
                 ),
             )
@@ -6034,6 +6071,7 @@ class RunLimitController:
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
                     may_repeat_requests=may_repeat_requests,
+                    reports_request_charge=reports_request_charge,
                     allowance=reserved_allowance
                     or _with_web_searches(expected_limit, web_search_calls),
                 )
@@ -6217,6 +6255,7 @@ class RunLimitController:
                     admitted_pricing=admitted_pricing,
                     seen=seen_prices,
                     may_repeat_requests=may_repeat_requests,
+                    reports_request_charge=reports_request_charge,
                     allowance=reserved_allowance
                     or _with_web_searches(expected_limit, web_search_calls),
                 )
@@ -6420,27 +6459,36 @@ class RunLimitController:
         missing_usage_reason: str,
     ) -> BudgetReconciliation:
         priced_actuals = []
+        missing: RequestChargeMissing | None = None
+        actual_amount = Decimal("0")
         try:
-            priced_actuals = [
-                budget_actual_cost_for_event(
-                    limit=reservation.limit, event=event, pricing=reservation.pricing
-                )
-                for event in model_completed_events
-            ]
-            if not priced_actuals:
+            for event in model_completed_events:
+                try:
+                    priced = budget_actual_cost_for_event(
+                        limit=reservation.limit, event=event, pricing=reservation.pricing
+                    )
+                except RequestChargeMissing as exc:
+                    # Only this call counts in full; the others have their own charge.
+                    missing = exc
+                    actual_amount += reservation.record.reserved_amount
+                else:
+                    priced_actuals.append(priced)
+                    actual_amount += priced.amount
+            if not model_completed_events:
                 raise ValueError("Operation completed without model usage.")
-            actual_amount = sum(
-                (priced.amount for priced in priced_actuals),
-                start=Decimal("0"),
+            reason = (
+                _settled_reason(completed_reason, reservation.limit)
+                if missing is None
+                else f"{completed_reason}; {missing}"
             )
-            reason = completed_reason
         except ValueError:
+            priced_actuals = []
             actual_amount = reservation.record.reserved_amount
             reason = missing_usage_reason
         completed_billing_identity = _single_completion_billing_identity(model_completed_events)
         if len(model_completed_events) == 1 and len(priced_actuals) == 1:
             completed_billing_identity = (
-                priced_actuals[0].line_item.billing_identity or completed_billing_identity
+                priced_actuals[0].billing_identity or completed_billing_identity
             )
         if reservation.record.billing_identity is None:
             # A context-free price may reserve before the provider's optional
@@ -6451,12 +6499,10 @@ class RunLimitController:
             model_completed_events[-1].timestamp if model_completed_events else self._clock()
         )
         settlement_kind: Literal["completed", "conservative"] = (
-            "completed" if priced_actuals else "conservative"
+            "completed" if priced_actuals and missing is None else "conservative"
         )
         pricing = (
-            budget_reconciliation_pricing(priced_actuals[0].line_item)
-            if len(priced_actuals) == 1
-            else None
+            priced_actuals[0].pricing if len(priced_actuals) == 1 and missing is None else None
         )
         expected = budget_reconciliation_preview(
             _accounting_reservation_record(reservation),

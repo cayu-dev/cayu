@@ -66,6 +66,7 @@ from cayu.budgets.pricing import (
     resolve_price_book,
     session_cost_totals,
 )
+from cayu.budgets.request_charges import reported_amount, request_charge_from_payload
 from cayu.budgets.usage import ModelCompletionPurpose
 from cayu.events import (
     Event,
@@ -1153,6 +1154,11 @@ class BudgetReservation(BaseModel):
     ``max_web_search_calls`` holds a provider's own hosted searches, at the price
     book's search price. A book without a search price for the model can't price
     such a reservation, so the step is refused.
+
+    ``settle="reported"`` settles a call at what the provider says it charged, not at
+    what the price book makes of its usage. A provider that isn't declared to report a
+    charge in its answers (``ModelProvider.reports_request_charge``) is refused before
+    the call, and an answer without a charge settles at the whole reservation.
     """
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
@@ -1167,6 +1173,10 @@ class BudgetReservation(BaseModel):
         ge=0,
         le=MAX_DURABLE_JSON_INTEGER,
         exclude_if=lambda value: value == 0,
+    )
+    # Left out at its default for the same reason.
+    settle: Literal["estimate", "reported"] = Field(
+        default="estimate", exclude_if=lambda value: value == "estimate"
     )
 
     @model_validator(mode="after")
@@ -2078,8 +2088,13 @@ class BudgetStore(ABC):
         now: datetime | None = None,
         additional_events: tuple[Event, ...] = (),
         previous: CostAccountingSnapshot | None = None,
+        reported_charges: bool = False,
     ) -> CostAccountingSnapshot:
-        """Read exact budget totals with bounded memory; unsupported stores fail closed."""
+        """Read exact budget totals with bounded memory; unsupported stores fail closed.
+
+        ``reported_charges`` is only passed, as ``True``, for a limit that settles at the
+        reported charge; ``SessionStore.read_cost_accounting`` says what it does.
+        """
         raise NotImplementedError("This BudgetStore does not support bounded cost accounting.")
 
 
@@ -2527,6 +2542,7 @@ class InMemoryBudgetStore(BudgetStore):
         now: datetime | None = None,
         additional_events: tuple[Event, ...] = (),
         previous: CostAccountingSnapshot | None = None,
+        reported_charges: bool = False,
     ) -> CostAccountingSnapshot:
         from cayu.runtime._cost_accounting import (
             COST_ACCOUNTING_PAGE_SIZE,
@@ -2559,6 +2575,7 @@ class InMemoryBudgetStore(BudgetStore):
                 currency=currency,
                 additional_events=pending,
                 previous=previous,
+                reported_charges=reported_charges,
                 authority=self._cost_accounting_authority,
                 through_sequence=len(self._events),
             )
@@ -2652,6 +2669,7 @@ class SessionBudgetStore(BudgetStore):
         now: datetime | None = None,
         additional_events: tuple[Event, ...] = (),
         previous: CostAccountingSnapshot | None = None,
+        reported_charges: bool = False,
     ) -> CostAccountingSnapshot:
         return await self._session_store.read_cost_accounting(
             _budget_cost_query(scope=scope, key=key, window=window, now=now),
@@ -2659,6 +2677,7 @@ class SessionBudgetStore(BudgetStore):
             currency=currency,
             additional_events=additional_events,
             previous=previous,
+            **({"reported_charges": True} if reported_charges else {}),
         )
 
 
@@ -3314,7 +3333,12 @@ def copy_budget_reservation(reservation: BudgetReservation) -> BudgetReservation
         max_cache_read_input_tokens=reservation.max_cache_read_input_tokens,
         max_cache_write_input_tokens=reservation.max_cache_write_input_tokens,
         max_web_search_calls=reservation.max_web_search_calls,
+        settle=reservation.settle,
     )
+
+
+def settles_at_reported_charge(limit: BudgetLimit) -> bool:
+    return limit.reservation is not None and limit.reservation.settle == "reported"
 
 
 def copy_budget_window(value: BudgetWindow | Mapping[str, Any] | str | None) -> BudgetWindow:
@@ -4670,21 +4694,44 @@ def budget_reconciliation_pricing(
     )
 
 
+class RequestChargeMissing(ValueError):
+    """A limit settles at the reported charge, and the call's answer has none it can use."""
+
+
 class _BudgetActualCost(NamedTuple):
     amount: Decimal
-    line_item: CostLineItem
+    # None for a reported charge: no price of the book made that amount.
+    line_item: CostLineItem | None
+
+    @property
+    def pricing(self) -> BudgetReconciliationPricing | None:
+        return None if self.line_item is None else budget_reconciliation_pricing(self.line_item)
+
+    @property
+    def billing_identity(self) -> BillingIdentity | None:
+        return None if self.line_item is None else self.line_item.billing_identity
 
 
 def budget_actual_cost_for_event(
     *, limit: BudgetLimit, event: Event, pricing: PriceBook | None = None
 ) -> _BudgetActualCost:
     """What ``event`` cost against ``limit``, at ``pricing`` when given (the book its
-    reservation was priced with) and else at the limit's own."""
+    reservation was priced with) and else at the limit's own. A limit that settles at the
+    reported charge takes that, and never falls back to a price."""
 
     if type(limit) not in {BudgetLimit, _EffectiveBudgetLimit}:
         raise TypeError("limit must be a BudgetLimit.")
     if type(event) is not Event:
         raise TypeError("event must be an Event.")
+    if settles_at_reported_charge(limit):
+        amount = reported_amount(event.payload, limit.currency)
+        if amount is None:
+            raise RequestChargeMissing(
+                "no request charge was reported; charged reserved amount"
+                if request_charge_from_payload(event.payload) is None
+                else "the reported charge is in another currency; charged reserved amount"
+            )
+        return _BudgetActualCost(amount, None)
     summary = estimate_session_cost(
         session_id=_budget_summary_id(limit),
         events=[event],
@@ -4752,16 +4799,26 @@ def _budget_reservation_amount(
     billing_identity: BillingIdentity | None = None,
     allowance: BudgetReservation | None = None,
     may_repeat_requests: bool = False,
+    reports_request_charge: bool | None = None,
 ) -> Decimal:
     """Price one worst case by the limit's book: ``allowance``, or the limit's own reservation.
 
     ``may_repeat_requests`` is the provider's own: one attempt may then be several billed
     requests, so a price with a fee per request bounds nothing and is refused.
+    ``reports_request_charge`` is too, and ``None`` where no provider sends the call.
     """
 
     reservation = limit.reservation if allowance is None else allowance
     if reservation is None:
         raise ValueError("Budget limit does not define a reservation policy.")
+    if reports_request_charge is False and settles_at_reported_charge(limit):
+        raise ValueError(
+            f"Budget limit settles at the provider's reported charge, and {provider_name} is "
+            "not declared to report one. Declare it on the provider: request_charge=... on "
+            "ChatCompletionsProvider, reports_request_charge=True on GatewayProvider or on "
+            "a provider of your own. Declare it only where every answer carries its charge: "
+            "each call without one is charged its whole reservation."
+        )
     reserved_input_tokens = (
         reservation.max_input_tokens
         + reservation.max_cache_read_input_tokens

@@ -26,6 +26,7 @@ from cayu.budgets.base import (
 )
 from cayu.budgets.billing import BillingIdentity, copy_billing_identity, resolved_billing_identity
 from cayu.budgets.binding import BudgetBinding, copy_budget_binding
+from cayu.budgets.request_charges import REQUEST_CHARGE_KEY, request_charge_from_payload
 from cayu.budgets.usage import normalize_usage_metrics, usage_metrics_payload
 from cayu.deadlines import ExecutionDeadline, execution_deadline_scope, expired_execution_deadline
 from cayu.events import (
@@ -565,6 +566,7 @@ class AuxiliaryInferenceOwner:
             settlement_event_payload={"interaction_id": binding.interaction_id},
             billing_identity=billing_identity,
             may_repeat_requests=provider.may_repeat_requests,
+            reports_request_charge=provider.reports_request_charge,
             binding=budget_binding,
             rejection_release_reason="Auxiliary inference admission was rejected before dispatch.",
             accepted_record_error="Auxiliary inference reservation lost its durable identity.",
@@ -826,6 +828,7 @@ class AuxiliaryInferenceOwner:
             terminal_seen = False
             terminal_completed = False
             metrics = None
+            charge = None
             usage_status = "missing"
             failure: BaseException | None = None
             provider_failure: ModelProviderError | None = None
@@ -937,11 +940,9 @@ class AuxiliaryInferenceOwner:
                                 and not terminal_seen
                             ):
                                 terminal_seen = True
-                                raw_usage = (
-                                    event.payload.get("usage")
-                                    if type(event.payload) is dict
-                                    else None
-                                )
+                                payload = event.payload if type(event.payload) is dict else {}
+                                raw_usage = payload.get("usage")
+                                charge = request_charge_from_payload(payload)
                                 metrics = normalize_usage_metrics(
                                     provider_name=provider.billing_provider_name
                                     or binding.provider_name,
@@ -1088,6 +1089,7 @@ class AuxiliaryInferenceOwner:
                     "attempt": stage.dispatch_ordinal + 1,
                     "usage_status": usage_status,
                     "usage_metrics": usage_metrics_payload(metrics),
+                    **({} if charge is None else {REQUEST_CHARGE_KEY: charge.payload()}),
                     **(
                         {"retry_decision": decision.model_dump(mode="json")}
                         if decision is not None

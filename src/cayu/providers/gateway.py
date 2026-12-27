@@ -25,6 +25,7 @@ import httpx
 from cayu._validation import copy_json_value, require_clean_nonblank
 from cayu.budgets.billing import BillingIdentity, PricingContext
 from cayu.budgets.pricing import ModelCatalog, PriceBook, default_price_book
+from cayu.budgets.request_charges import gateway_request_charge, with_request_charge
 from cayu.providers._credential_boundary import (
     aclosing_provider_stream,
     detach_provider_call_traceback,
@@ -415,6 +416,11 @@ class GatewayProvider(ChatCompletionsProvider):
     says nothing was admitted, unless the Gateway says not to retry. No failure is
     retryable once the response has started: its first stream event starts it, whatever
     the event's type (``GatewayStream``).
+
+    ``reports_request_charge=True`` declares that this key's answers carry what each
+    request cost, as those of a key with a spending limit of its own do. A budget limit
+    with ``BudgetReservation(settle="reported")`` then settles at that. Another key's
+    answers say the cost is pending, and each such call is charged its whole reservation.
     """
 
     supports_native_structured_output = True
@@ -430,9 +436,12 @@ class GatewayProvider(ChatCompletionsProvider):
         transport: GatewayTransport | None = None,
         prompt_cache_key: bool = True,
         api: Literal["chat_completions", "responses"] = "chat_completions",
+        reports_request_charge: bool = False,
     ) -> None:
         if api not in ("chat_completions", "responses"):
             raise ValueError("api must be 'chat_completions' or 'responses'.")
+        if type(reports_request_charge) is not bool:
+            raise TypeError("reports_request_charge must be a bool.")
         self.api = api
         self.gateway_transport = transport if transport is not None else HttpxGatewayTransport()
         super().__init__(
@@ -448,6 +457,8 @@ class GatewayProvider(ChatCompletionsProvider):
             # Off also asks the Gateway for no prompt cache at all.
             prompt_cache_key=prompt_cache_key,
         )
+        # Set here, not through the parent, whose reader the Responses API never reaches.
+        self.reports_request_charge = reports_request_charge
         parts = urlsplit(self.base_url)
         if (
             parts.query
@@ -625,6 +636,12 @@ class GatewayProvider(ChatCompletionsProvider):
                 if event.type is ModelStreamEventType.ERROR:
                     event = _gateway_error_event(
                         event, keyed=keyed, started=answer.started, code=answer.code
+                    )
+                elif event.type is ModelStreamEventType.COMPLETED and self.reports_request_charge:
+                    event = event.model_copy(
+                        update={
+                            "payload": with_request_charge(event.payload, gateway_request_charge)
+                        }
                     )
                 yield event
 

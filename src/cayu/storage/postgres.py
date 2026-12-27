@@ -6982,6 +6982,7 @@ class PostgresSessionStore(
         fork_lineage_owner: str | None = None,
         without_reservation_for: str | None = None,
         reserved_for: str | None = None,
+        reported_charges: bool = False,
     ) -> CostAccountingSnapshot:
         return await session_queries.read_cost_accounting(
             self._ready_connection,
@@ -6997,6 +6998,7 @@ class PostgresSessionStore(
             fork_lineage_owner=fork_lineage_owner,
             without_reservation_for=without_reservation_for,
             reserved_for=reserved_for,
+            reported_charges=reported_charges,
         )
 
     async def fold_event_snapshot(

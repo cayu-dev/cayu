@@ -10212,7 +10212,7 @@
     },
     "BudgetReservation": {
       "additionalProperties": false,
-      "description": "Conservative per-model-step reservation configured by the app.\n\n``max_web_search_calls`` holds a provider's own hosted searches, at the price\nbook's search price. A book without a search price for the model can't price\nsuch a reservation, so the step is refused.",
+      "description": "Conservative per-model-step reservation configured by the app.\n\n``max_web_search_calls`` holds a provider's own hosted searches, at the price\nbook's search price. A book without a search price for the model can't price\nsuch a reservation, so the step is refused.\n\n``settle=\"reported\"`` settles a call at what the provider says it charged, not at\nwhat the price book makes of its usage. A provider that isn't declared to report a\ncharge in its answers (``ModelProvider.reports_request_charge``) is refused before\nthe call, and an answer without a charge settles at the whole reservation.",
       "properties": {
         "max_cache_read_input_tokens": {
           "default": 0,
@@ -10246,6 +10246,15 @@
           "minimum": 0.0,
           "title": "Max Web Search Calls",
           "type": "integer"
+        },
+        "settle": {
+          "default": "estimate",
+          "enum": [
+            "estimate",
+            "reported"
+          ],
+          "title": "Settle",
+          "type": "string"
         }
       },
       "required": [

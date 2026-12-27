@@ -5571,6 +5571,11 @@ export type BudgetLimit = {
  * ``max_web_search_calls`` holds a provider's own hosted searches, at the price
  * book's search price. A book without a search price for the model can't price
  * such a reservation, so the step is refused.
+ *
+ * ``settle="reported"`` settles a call at what the provider says it charged, not at
+ * what the price book makes of its usage. A provider that isn't declared to report a
+ * charge in its answers (``ModelProvider.reports_request_charge``) is refused before
+ * the call, and an answer without a charge settles at the whole reservation.
  */
 export type BudgetReservation = {
     /**
@@ -5593,6 +5598,10 @@ export type BudgetReservation = {
      * Max Web Search Calls
      */
     max_web_search_calls?: number;
+    /**
+     * Settle
+     */
+    settle?: 'estimate' | 'reported';
 };
 
 /**

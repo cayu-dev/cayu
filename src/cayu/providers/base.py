@@ -1582,6 +1582,15 @@ class ModelProvider(ABC):
     price has a fee per request. Leave it ``False`` when every repeat is a new
     ``stream()`` call, as the runtime's own retries are.
     """
+    reports_request_charge: bool = False
+    """Whether this instance's answers say what each request was charged.
+
+    The completed event then carries ``RequestCharge(...).payload()`` under
+    ``request_charge``. A budget limit that settles at the reported charge
+    (``BudgetReservation(settle="reported")``) refuses a provider without it. Set it on
+    the configured instance, since the same service may report for one key and not for
+    another. Each call whose answer has no charge is charged its whole reservation.
+    """
     serves_model_limits: bool = False
     """Whether ``served_model_catalog()`` can give model limits. A context policy that
     finds no bundled limits for this provider's model waits for that read, on the
