@@ -18,6 +18,7 @@ from enum import StrEnum
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
+from cayu._task_wait import await_process_launch
 from cayu._validation import require_clean_nonblank
 from cayu.capabilities import CapabilityClaim, CapabilityEvidence, CapabilityProofSource
 from cayu.mcp._jsonrpc import McpProtocolError, validate_positive_number
@@ -950,22 +951,33 @@ async def create_direct_stdio_mcp_process(
     env: dict[str, str],
     limit: int,
     lifetime: StdioMcpProcessLifetime,
-) -> asyncio.subprocess.Process:
-    """Launch an explicitly weaker direct stdio process."""
+    cancelled_timeout_s: float,
+) -> tuple[asyncio.subprocess.Process, asyncio.CancelledError | None]:
+    """Launch an explicitly weaker direct stdio process.
 
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-        limit=limit,
-        start_new_session=(
-            os.name == "posix" and lifetime is StdioMcpProcessLifetime.PERSISTENT_DETACHED
-        ),
+    A cancellation during the launch is returned with the process: the caller closes
+    the process as it closes any other, and then raises it.
+    """
+
+    launch = asyncio.ensure_future(
+        asyncio.create_subprocess_exec(
+            *command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            limit=limit,
+            start_new_session=(
+                os.name == "posix" and lifetime is StdioMcpProcessLifetime.PERSISTENT_DETACHED
+            ),
+        )
     )
+    cancellation = await await_process_launch(launch, cancelled_timeout_s=cancelled_timeout_s)
+    if cancellation is not None and (not launch.done() or launch.exception() is not None):
+        raise cancellation
+    process = launch.result()
     _DIRECT_PROCESS_LIFETIMES[process] = lifetime
-    return process
+    return process, cancellation
 
 
 def validate_containment_platform(lifetime: StdioMcpProcessLifetime) -> None:

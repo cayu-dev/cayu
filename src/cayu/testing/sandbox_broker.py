@@ -53,6 +53,7 @@ from typing import Any
 
 import httpx
 
+from cayu._task_wait import await_process_launch
 from cayu.sandbox_broker import (
     BrokeredSandboxRunner,
     SandboxBrokerClient,
@@ -357,10 +358,11 @@ class FakeSandboxBroker:
         """Move the sandbox to another broker owner, which stops every running command."""
 
         sandbox = self.sandboxes[sandbox_id]
-        for command in sandbox.commands.values():
-            if command.status == "running":
-                command.interrupted = "broker_handover"
-                await self._kill(command, "failed")
+        async with sandbox.starting:
+            for command in sandbox.commands.values():
+                if command.status == "running":
+                    command.interrupted = "broker_handover"
+                    await self._kill(command, "failed")
         sandbox.handover_answers = answers
         sandbox.owner_epoch += 1
 
@@ -368,13 +370,14 @@ class FakeSandboxBroker:
         """Destroy the sandbox as Cloud does when no broker adopts it in time."""
 
         sandbox = self.sandboxes[sandbox_id]
-        for command_id, command in sandbox.commands.items():
-            if command.status == "running":
-                if command_id in never_started:
-                    command.interrupted = "never_started"
-                await self._kill(command, "failed")
-        sandbox.status = "destroyed"
-        sandbox.destroy_reason = "worker_lost"
+        async with sandbox.starting:
+            for command_id, command in sandbox.commands.items():
+                if command.status == "running":
+                    if command_id in never_started:
+                        command.interrupted = "never_started"
+                    await self._kill(command, "failed")
+            sandbox.status = "destroyed"
+            sandbox.destroy_reason = "worker_lost"
 
     async def transport(self, request: httpx.Request) -> httpx.Response:
         if self.unknown_errors:
@@ -459,11 +462,12 @@ class FakeSandboxBroker:
         if request.method == "DELETE" and not action:
             if self.fail_destroy:
                 return _error(503, "internal")
-            if sandbox.status != "destroyed":
-                for command in sandbox.commands.values():
-                    await self._kill(command, "failed")
-                sandbox.status = "destroyed"
-                sandbox.destroy_reason = "requested"
+            async with sandbox.starting:  # A command that starts right now is stopped too.
+                if sandbox.status != "destroyed":
+                    for command in sandbox.commands.values():
+                        await self._kill(command, "failed")
+                    sandbox.status = "destroyed"
+                    sandbox.destroy_reason = "requested"
             return httpx.Response(202, json=sandbox.record())
         if action == ["events"]:
             return httpx.Response(200, json={"items": []})
@@ -485,11 +489,7 @@ class FakeSandboxBroker:
                     await asyncio.wait_for(asyncio.shield(command.task), wait)
             return httpx.Response(200, json=command.view())
         if sandbox.status != "ready":
-            # As Cloud answers: the status, and why it ended when it has.
-            detail: dict[str, Any] = {"status": sandbox.status}
-            if sandbox.destroy_reason is not None:
-                detail["destroy_reason"] = sandbox.destroy_reason
-            return _error(409, "sandbox_not_ready", detail)
+            return self._not_ready(sandbox)
         if action == ["renew"]:
             seconds = json.loads(request.content)["lease_seconds"]
             sandbox.lease_expires_at = datetime.now(UTC) + timedelta(seconds=seconds)
@@ -500,6 +500,8 @@ class FakeSandboxBroker:
                 await asyncio.sleep(self.start_delay)
             # One at a time, so two starts under one id can't both find it unused.
             async with sandbox.starting:
+                if sandbox.status != "ready":
+                    return self._not_ready(sandbox)
                 return await self._start(sandbox, json.loads(request.content))
         if action[:1] == ["commands"] and action[2:] == ["cancel"]:
             command = sandbox.commands.get(action[1])
@@ -772,6 +774,15 @@ class FakeSandboxBroker:
         self.by_key[key] = sandbox_id
         return httpx.Response(202, json=sandbox.record())
 
+    @staticmethod
+    def _not_ready(sandbox: FakeSandbox) -> httpx.Response:
+        """As Cloud answers: the status, and why it ended when it has."""
+
+        detail: dict[str, Any] = {"status": sandbox.status}
+        if sandbox.destroy_reason is not None:
+            detail["destroy_reason"] = sandbox.destroy_reason
+        return _error(409, "sandbox_not_ready", detail)
+
     async def _start(self, sandbox: FakeSandbox, body: dict[str, Any]) -> httpx.Response:
         existing = sandbox.commands.get(body["command_id"])
         if existing is not None:
@@ -822,19 +833,30 @@ class FakeSandboxBroker:
         command = FakeCommand(
             body=body, root=sandbox.root, finished_fields=dict(self.command_finished_fields)
         )
-        command.process = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=sandbox.root / body.get("cwd", "."),
-            env=env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
+        launch = asyncio.ensure_future(
+            asyncio.create_subprocess_exec(
+                *argv,
+                cwd=sandbox.root / body.get("cwd", "."),
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
         )
+        # A caller that stops waiting doesn't stop the command. It is listed, so it can be.
+        cancellation = await await_process_launch(
+            launch, cancelled_timeout_s=body["timeout_seconds"]
+        )
+        if cancellation is not None and (not launch.done() or launch.exception() is not None):
+            raise cancellation
+        command.process = launch.result()
         command.task = asyncio.create_task(
             self._relay(command) if command.interactive else self._wait(command)
         )
         sandbox.commands[body["command_id"]] = command
+        if cancellation is not None:
+            raise cancellation
         return httpx.Response(202, json=command.view())
 
     def _host_path(self, sandbox: FakeSandbox, value: str) -> str:
@@ -937,7 +959,8 @@ class FakeSandboxBroker:
             return
         command.status = status
         process = command.process
-        if process is not None and process.returncode is None:
+        if process is not None:
+            # The whole group, also when the command itself is gone: what it started may run.
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
             await process.wait()

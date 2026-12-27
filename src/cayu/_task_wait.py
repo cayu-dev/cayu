@@ -246,6 +246,38 @@ async def redeliver_task_cancellation(count: int, *, cancellation: asyncio.Cance
             await asyncio.sleep(0)
 
 
+async def await_process_launch(
+    launch: asyncio.Future[Any], *, cancelled_timeout_s: float
+) -> asyncio.CancelledError | None:
+    """Let a process launch finish, and return a cancellation that arrives meanwhile.
+
+    asyncio starts the process first and connects its pipes after that. Cancelled in
+    between, it kills only the process it started and returns no handle, so whatever
+    that process started keeps running and nobody can stop it. With the handle, the
+    caller stops all of it as at any later moment, and then raises the cancellation.
+
+    A launch doesn't wait for the program, so it ends soon. After a cancellation it
+    still gets no more than ``cancelled_timeout_s``: then it is cancelled and left
+    pending, and the caller can't say what still runs.
+    """
+    loop = asyncio.get_running_loop()
+    cancellation: asyncio.CancelledError | None = None
+    deadline: float | None = None
+    while not launch.done():
+        remaining = None if deadline is None else deadline - loop.time()
+        if remaining is not None and remaining <= 0:
+            launch.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
+            launch.cancel()
+            break
+        try:
+            await asyncio.wait((launch,), timeout=remaining)
+        except asyncio.CancelledError as exc:
+            if cancellation is None:
+                cancellation = exc
+                deadline = loop.time() + cancelled_timeout_s
+    return cancellation
+
+
 async def await_shielded_task_outcome(
     task: asyncio.Future[_ResultT],
     *,

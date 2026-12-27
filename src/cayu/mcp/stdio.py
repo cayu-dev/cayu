@@ -11,6 +11,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
+from cayu._task_wait import join_tasks
 from cayu._validation import (
     copy_json_value,
     json_utf8_size_within_limit,
@@ -423,6 +424,7 @@ class StdioMcpClient(McpClient):
         secret_redactor = SecretRedactor()
         process_capability_evidence = None
         process = None
+        launch_cancellation: asyncio.CancelledError | None = None
         prepared_containment_rendezvous = None
         containment_rendezvous_identity = None
         try:
@@ -465,11 +467,12 @@ class StdioMcpClient(McpClient):
                     _prepared_rendezvous=prepared_containment_rendezvous,
                 )
             else:
-                process = await create_direct_stdio_mcp_process(
+                process, launch_cancellation = await create_direct_stdio_mcp_process(
                     *server.command,
                     env=child_env,
                     limit=config.transport_limits.max_message_bytes + 2,
                     lifetime=config.process_lifetime,
+                    cancelled_timeout_s=config.graceful_shutdown_timeout_s,
                 )
         finally:
             # The child owns its copied environment after a successful spawn. Do
@@ -502,6 +505,12 @@ class StdioMcpClient(McpClient):
             # before initialization can expose an incorrect lifecycle claim.
             await session.close()
             raise McpProtocolError("MCP stdio process lifecycle evidence did not match its launch.")
+        if launch_cancellation is not None:
+            # Closed before the caller goes on. When the caller's loop ends next, it would
+            # cancel a close that still runs, and the server would be left.
+            close_task = _retain_mcp_session_close(session, primary_error=launch_cancellation)
+            await join_tasks((close_task,), leaving=launch_cancellation)
+            raise launch_cancellation
         cleanup_cancellation: asyncio.CancelledError | None = None
         try:
             await session.initialize()
@@ -1173,9 +1182,12 @@ class StdioMcpSession(McpSession):
                 )
             return process_exited
 
-        if self.process.returncode is None:
+        contained = isinstance(self.process, ContainedStdioMcpProcess)
+        if self.process.returncode is None or not contained:
+            # A direct launcher can be gone while the server it started still reads its input.
             stdin_close_task = asyncio.create_task(self._close_stdin_for_graceful_shutdown())
             await settle_shutdown_task(stdin_close_task)
+        if self.process.returncode is None:
             process_exited = self.process.returncode is not None
             if not process_exited:
                 # Preserve the existing stdio contract: EOF receives one full

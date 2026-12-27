@@ -8,8 +8,9 @@ import signal
 import subprocess
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any, BinaryIO, TypeVar
+from typing import BinaryIO, TypeVar
 
+from cayu._task_wait import await_process_launch
 from cayu._validation import require_durable_clean_nonblank, require_durable_text
 from cayu.runners._cleanup import _cleanup_artifact
 from cayu.runners._diagnostics import SubprocessLaunchRefused, tag_runner_failure_phase
@@ -265,7 +266,9 @@ async def run_subprocess(
         # frame's direct reference before cancellation can cross the await.
         environment = {}
         launch = asyncio.ensure_future(spawn)
-        launch_cancellation = await _await_launch(launch)
+        launch_cancellation = await await_process_launch(
+            launch, cancelled_timeout_s=_DRAIN_AFTER_KILL_S
+        )
         if launch_cancellation is not None:
             failure = launch.exception() if launch.done() else TimeoutError()
             if failure is not None:
@@ -848,35 +851,6 @@ def _local_cleanup_artifact(complete: bool) -> dict:
         status="completed" if complete else "failed",
         timeout_s=_DRAIN_AFTER_KILL_S,
     )
-
-
-async def _await_launch(launch: asyncio.Future[Any]) -> asyncio.CancelledError | None:
-    """Let a launch finish, remembering a cancellation that arrives meanwhile.
-
-    asyncio starts the process first and connects its pipes after that. Cancelled in
-    between, it kills only the process it started and returns no handle, so whatever
-    that process started keeps running and nobody can stop it.
-
-    A launch doesn't wait for the command, so it ends soon. After a cancellation it
-    still gets no more than the cleanup's time: then it is cancelled and left pending,
-    and the caller can't say what still runs.
-    """
-    loop = asyncio.get_running_loop()
-    cancellation: asyncio.CancelledError | None = None
-    deadline: float | None = None
-    while not launch.done():
-        remaining = None if deadline is None else deadline - loop.time()
-        if remaining is not None and remaining <= 0:
-            launch.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
-            launch.cancel()
-            break
-        try:
-            await asyncio.wait((launch,), timeout=remaining)
-        except asyncio.CancelledError as exc:
-            if cancellation is None:
-                cancellation = exc
-                deadline = loop.time() + _DRAIN_AFTER_KILL_S
-    return cancellation
 
 
 async def _await_task_resisting_cancellation(
