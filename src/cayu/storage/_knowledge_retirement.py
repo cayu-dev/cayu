@@ -21,6 +21,12 @@ from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
+from cayu.knowledge._change_evidence import (
+    CONTRADICTED_BY,
+    carries_evidence,
+    evidence_of,
+    named_sources,
+)
 from cayu.knowledge._revision_rules import ARCHIVE_METADATA_KEY
 from cayu.knowledge.corrections import (
     KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION,
@@ -158,6 +164,13 @@ async def keep_retirement(
             )
         ref = _target(pending)
         await _require_unchanged(workflow, pending, ref)
+        against = (
+            named_sources(
+                await evidence_of(workflow.store, pending, access_scope=workflow.access_scope)
+            )
+            if carries_evidence(pending)
+            else []
+        )
         try:
             archived = await workflow.archive_reviewed(
                 ref.entry_id,
@@ -167,11 +180,12 @@ async def keep_retirement(
                 reviewer_version=reviewer_version,
                 reason=proposed_change_reason(pending),
                 annotations={
+                    **({CONTRADICTED_BY: against} if against else {}),
                     _RETIRED_BY_PROPOSAL: {
                         "entry_id": pending.id,
                         "operation_id": operation_id,
                         "annotations": dict(annotations or {}),
-                    }
+                    },
                 },
             )
         except ValidationError as exc:

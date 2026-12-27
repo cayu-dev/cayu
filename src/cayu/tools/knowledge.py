@@ -382,6 +382,9 @@ class RememberKnowledgePolicy(BaseModel):
     #: against it (``cayu.knowledge.evidence_confidence``). A higher one is lowered to it,
     #: and the entry keeps both. ``None``: the tool takes no ``confidence``, and ignores one.
     evidence_confidence: EvidenceConfidence | None = None
+    #: Whether ``revise_knowledge`` and ``retire_knowledge`` refuse a change that cites no
+    #: source for or against it. New notes aren't covered.
+    require_change_evidence: StrictBool = False
 
     @field_validator("default_namespace", "default_kind")
     @classmethod
@@ -556,6 +559,7 @@ def _copy_remember_knowledge_policy(
             refuse_similar=policy.refuse_similar,
             pending_caps=policy.pending_caps,
             evidence_confidence=policy.evidence_confidence,
+            require_change_evidence=policy.require_change_evidence,
         )
     if type(policy) is not dict:
         raise TypeError("policy must be a RememberKnowledgePolicy or dictionary.")
@@ -4305,20 +4309,23 @@ class _ScopedKnowledgeStoreHandle:
             return await record(entry_id, **kwargs)
         return await record(entry_id, access_scope=self._access_scope, **kwargs)
 
-    async def create_entry(self, entry, chunks=None):
-        # Only a correction a knowledge check proposes for review is written this way.
-        if self._scope_is_store_bound:
-            return await self._store.create_entry(entry, chunks)
-        return await self._store.create_entry(entry, chunks, access_scope=self._access_scope)
+    async def create_entry(self, entry, chunks=None, *, evidence=None):
+        # Only a proposed correction or change is written this way.
+        extra = {} if evidence is None else {"evidence": evidence}
+        if not self._scope_is_store_bound:
+            extra["access_scope"] = self._access_scope
+        return await self._store.create_entry(entry, chunks, **extra)
 
-    async def append_entry_revision(self, entry, chunks=None, *, expected_revision, **_):
-        # Only a correction a knowledge check publishes without review is written this way.
-        if self._scope_is_store_bound:
-            return await self._store.append_entry_revision(
-                entry, chunks, expected_revision=expected_revision
-            )
+    async def append_entry_revision(
+        self, entry, chunks=None, *, expected_revision, evidence=None, access_scope=None
+    ):
+        # Only a correction or change published without review is written this way, and
+        # always in the tool's own scope, whatever ``access_scope`` says.
+        extra = {} if evidence is None else {"evidence": evidence}
+        if not self._scope_is_store_bound:
+            extra["access_scope"] = self._access_scope
         return await self._store.append_entry_revision(
-            entry, chunks, expected_revision=expected_revision, access_scope=self._access_scope
+            entry, chunks, expected_revision=expected_revision, **extra
         )
 
     async def get_review_entry(self, entry_id):

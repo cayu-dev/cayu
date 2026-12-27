@@ -20,6 +20,7 @@ from cayu._validation import (
     require_durable_clean_nonblank as require_clean_nonblank,
 )
 from cayu.knowledge._activation_rules import _replay_review_approval_from_receipts
+from cayu.knowledge._change_evidence import carries_evidence, evidence_of
 from cayu.knowledge._flag_settlement import (
     KNOWLEDGE_EDIT_METADATA_KEY,
     KnowledgeSettlementRefused,
@@ -807,6 +808,9 @@ class KnowledgeReviewWorkflow:
                     expected_revision=ref.revision,
                     by=reviewer_identity,
                     access_scope=self.access_scope,
+                    evidence=await evidence_of(self.store, kept, access_scope=self.access_scope)
+                    if carries_evidence(kept)
+                    else (),
                     **kept_revision(
                         kept,
                         operation_id=operation_id,

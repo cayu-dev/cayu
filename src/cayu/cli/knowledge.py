@@ -904,6 +904,7 @@ def _review_rows(metadata: object) -> list[dict[str, Any]]:
 def _correction_rows(metadata: object) -> list[dict[str, Any]]:
     """What a correction a knowledge check proposed corrects, and the check's evidence."""
 
+    from cayu.knowledge._change_evidence import evidence_change_note
     from cayu.knowledge.corrections import (
         KNOWLEDGE_CORRECTION_METADATA_KEY,
         KNOWLEDGE_RETIREMENT,
@@ -938,6 +939,12 @@ def _correction_rows(metadata: object) -> list[dict[str, Any]]:
             ("session" if by_model else "", _display(recorded.get("session_id"))),
             ("evidence_source", _display(evidence.get("source"))),
             ("evidence", _display(evidence.get("summary"))),
+            (
+                "evidence_change",
+                evidence_change_note(
+                    recorded, retires=recorded.get("change") == KNOWLEDGE_RETIREMENT
+                ),
+            ),
         )
         if name and value
     ]
@@ -946,6 +953,7 @@ def _correction_rows(metadata: object) -> list[dict[str, Any]]:
 def _applied_correction_rows(metadata: object, revision: object) -> list[dict[str, Any]]:
     """What a revision a check's correction published without review corrected."""
 
+    from cayu.knowledge._change_evidence import evidence_change_note
     from cayu.knowledge._flag_settlement import KNOWLEDGE_EDIT_METADATA_KEY
     from cayu.knowledge.corrections import KNOWLEDGE_CORRECTION_AUTHOR_PREFIX
 
@@ -976,6 +984,7 @@ def _applied_correction_rows(metadata: object, revision: object) -> list[dict[st
             ("corrects", f"revision {_display(record.get('revision'))}"),
             ("correction_reason", _display(record.get("reason"))),
             ("session" if by_model else "recheck_session", _display(record.get("session_id"))),
+            ("evidence_change", evidence_change_note(record)),
         )
         if value
     ]

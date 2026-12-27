@@ -8,10 +8,11 @@ the entry's own text only so that they read what would go
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from cayu.knowledge._change_evidence import ChangeEvidence, beside
 from cayu.knowledge._revision_rules import (
     _complete_revision_material,
     _copy_chunks_for_revision,
@@ -36,7 +37,7 @@ from cayu.knowledge.corrections import (
     knowledge_correction_proposed,
 )
 from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
-from cayu.knowledge.records import KnowledgeEntry, KnowledgeRevisionRef
+from cayu.knowledge.records import KnowledgeEntry, KnowledgeEvidence, KnowledgeRevisionRef
 
 if TYPE_CHECKING:
     from cayu.knowledge.activation_contracts import KnowledgeGovernanceConfig
@@ -56,13 +57,15 @@ async def settle_model_knowledge_retirement(
     governance: KnowledgeGovernanceConfig | None = None,
     activation_policy: KnowledgeActivationPolicy | None = None,
     may_retire: Callable[[], Awaitable[bool]] | None = None,
+    support: ChangeEvidence | None = None,
 ) -> ModelCorrectionOutcome:
     """Propose to retire ``entry``'s revision, or retire it with ``retire``.
 
     ``retire`` is called, with what the rule decided, only when ``governance`` and
     ``activation_policy`` are given, no retirement of the revision was proposed before, the
     rule agrees, and ``may_retire``, asked just before, still does. Otherwise it is proposed
-    for review, or nothing is written when the rule rejects it. ``evidence`` holds why.
+    for review, or nothing is written when the rule rejects it. ``evidence`` holds why,
+    and ``support`` the sources cited against the entry.
     """
 
     from cayu.knowledge.checks import KnowledgeCorrection
@@ -83,6 +86,7 @@ async def settle_model_knowledge_retirement(
             ),
             governance=governance,
             activation_policy=activation_policy,
+            cited=() if support is None else support.rows,
         )
         if decided is not None:
             disposition, activation = decided
@@ -102,6 +106,7 @@ async def settle_model_knowledge_retirement(
         at=at,
         author=author,
         change=KNOWLEDGE_RETIREMENT,
+        support=support,
     )
     return "proposed" if written else "not_written"
 
@@ -114,10 +119,12 @@ async def _decide(
     asked: KnowledgeRetirementAsked,
     governance: KnowledgeGovernanceConfig,
     activation_policy: KnowledgeActivationPolicy | None,
+    cited: Sequence[KnowledgeEvidence] = (),
 ) -> _Decided | None:
     """What the application's rule says to retiring ``entry``. It is shown the entry whole,
-    with its own author, confidence, metadata, chunks and evidence, numbered as the
-    revision after it; ``None`` when that can't be read whole or the rule couldn't answer."""
+    with its own author, confidence, metadata, chunks and evidence, ``cited`` beside it,
+    numbered as the revision after it; ``None`` when that can't be read whole or the rule
+    couldn't answer."""
 
     async def candidate() -> _RuleCandidate:
         store, scope = knowledge.knowledge_check_identity()
@@ -147,7 +154,7 @@ async def _decide(
             shown,
             copied,
             _copy_evidence_for_revision(
-                evidence, entry=shown, previous_chunks=chunks, chunks=copied
+                beside(evidence, cited), entry=shown, previous_chunks=chunks, chunks=copied
             ),
             asked,
         )

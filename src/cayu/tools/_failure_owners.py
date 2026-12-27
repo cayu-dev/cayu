@@ -60,7 +60,7 @@ CODE_OWNERS = _decided(
     """,
     agent="""
         absolute_path already_exists attachment_requires_single_read basis_required
-        destination_exists
+        cited_entry cited_itself destination_exists evidence_required
         edit_does_not_change_text incompatible_upload_target invalid_arguments
         invalid_create_content invalid_edit_shape invalid_edit_text invalid_edits
         invalid_expected_replacements invalid_operation_shape invalid_path invalid_pattern
@@ -97,7 +97,8 @@ CODE_OWNERS = _decided(
         durable_command_terminal_result_invalid durable_command_workspace_identity_mismatch
         durable_identity_contains_secret durable_journal_identity_mismatch
         durable_runner_recovery_authority_unavailable durable_settlement_unavailable
-        durable_terminal_unavailable execution_profile_drift fetch_failed file_truncated
+        durable_terminal_unavailable evidence_unknown execution_profile_drift fetch_failed
+        file_truncated
         git_command_failed git_filter_config_capture_exhausted git_filter_name_unsupported
         git_repository_outside_workspace git_status_capture_exhausted history_unavailable
         http_status image_region_attachment_too_large image_region_failed image_source_too_large

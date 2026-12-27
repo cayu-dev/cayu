@@ -692,8 +692,19 @@ even after a check confirms it again, and after a person's edit that keeps its t
 title, kind, metadata, date or basis). After new text or a kept correction, confirm the new
 revision to protect it. That protection spares no check.
 
+The model can cite what it saw for and against the change. A source on record against the old
+text stays with the new one, and keeps limiting its confidence, until the model cites that
+source itself. `RememberKnowledgePolicy(require_change_evidence=True)` refuses a change that
+cites nothing.
+
+Keeping such a proposal publishes it as you were shown it, with what still speaks against it
+and the limited confidence. To settle the contradiction yourself, write the text you stand
+behind with `cayu knowledge edit ENTRY_ID "..." --revision N`: a person's new text has neither
+the old evidence nor a confidence that evidence limited. Another title, kind or date, or the
+same text again, keeps both.
+
 Check it worked: after the model revises an entry, `cayu knowledge show PROPOSAL_ID` prints
-which entry it corrects (or `retires`) and why.
+which entry it corrects (or `retires`), why, and how much spoke for and against each text.
 
 ## What a call waiting for approval rests on
 

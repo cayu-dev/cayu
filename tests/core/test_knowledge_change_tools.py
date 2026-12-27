@@ -489,7 +489,9 @@ async def test_only_what_the_policy_lets_a_model_write_can_change(policy, change
         await app.aclose()
 
 
-async def test_new_text_leaves_the_replaced_texts_confidence_and_keeps_its_sources(stores) -> None:
+async def test_new_text_is_no_surer_than_the_replaced_one_was_allowed_and_rests_on_its_basis(
+    stores,
+) -> None:
     knowledge, notices = stores
     await knowledge.create_entry(
         KnowledgeEntry(
@@ -513,8 +515,9 @@ async def test_new_text_leaves_the_replaced_texts_confidence_and_keeps_its_sourc
         )
         assert _structured(made)["outcome"] == "applied"
         entry = await _current(knowledge, "capped")
-        assert (entry.title, entry.confidence) == ("Shoes", None)
-        assert KNOWLEDGE_CONFIDENCE_METADATA_KEY not in entry.metadata
+        # Dropping the confidence would let a model reword its way out of a low one.
+        assert (entry.title, entry.confidence) == ("Shoes", 0.4)
+        assert entry.metadata[KNOWLEDGE_CONFIDENCE_METADATA_KEY]["requested"] == 0.9
         assert [(b.reference, b.fingerprint) for b in entry.basis] == [("returns-page", "v2")]
     finally:
         await app.aclose()

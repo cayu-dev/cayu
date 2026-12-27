@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 from cayu.knowledge.records import (
@@ -39,9 +39,19 @@ async def visible_evidence(
 
     if result is None or result.truncated:
         return None
+    shown = await readable_evidence(result.evidence, load)
+    shown.sort(key=lambda item: (_ROLES.index(item.role), item.created_at, item.id))
+    return [_evidence_json(item, sessions=sessions) for item in shown]
+
+
+async def readable_evidence(
+    evidence: Iterable[KnowledgeEvidence], load: EvidenceEntryLoader
+) -> list[KnowledgeEvidence]:
+    """``evidence`` without what names an entry ``load`` doesn't return."""
+
     readable: dict[tuple[str, str | None], bool] = {}
     shown: list[KnowledgeEvidence] = []
-    for item in result.evidence:
+    for item in evidence:
         if item.source_type == "knowledge_revision":
             named = (item.source_id or "", item.source_revision)
             if named not in readable:
@@ -49,8 +59,7 @@ async def visible_evidence(
             if not readable[named]:
                 continue
         shown.append(item)
-    shown.sort(key=lambda item: (_ROLES.index(item.role), item.created_at, item.id))
-    return [_evidence_json(item, sessions=sessions) for item in shown]
+    return shown
 
 
 async def _readable(load: EvidenceEntryLoader, entry_id: str, revision: str | None) -> bool:

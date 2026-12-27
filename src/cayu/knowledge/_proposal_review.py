@@ -17,7 +17,7 @@ from cayu.knowledge.activation_contracts import (
     KnowledgeGovernanceMode,
     prepare_knowledge_activation_request,
 )
-from cayu.knowledge.records import KnowledgeChunk, KnowledgeEntry
+from cayu.knowledge.records import KnowledgeChunk, KnowledgeEntry, KnowledgeEvidence
 
 if TYPE_CHECKING:
     from cayu.knowledge.scopes import KnowledgeAccessScope
@@ -27,7 +27,11 @@ LONGEST_REVIEW_OPERATION_ID = "o" * 256
 
 
 def require_reviewable(
-    proposal: KnowledgeEntry, chunks: Sequence[KnowledgeChunk], access_scope: KnowledgeAccessScope
+    proposal: KnowledgeEntry,
+    chunks: Sequence[KnowledgeChunk],
+    access_scope: KnowledgeAccessScope,
+    *,
+    evidence: Sequence[KnowledgeEvidence] = (),
 ) -> None:
     """Raise ``ValueError`` for a proposal that couldn't be kept or dropped."""
 
@@ -41,6 +45,7 @@ def require_reviewable(
     prepare_knowledge_activation_request(
         proposal,
         list(chunks),
+        evidence=list(evidence),
         access_scope=access_scope,
         operation_id=LONGEST_REVIEW_OPERATION_ID,
         governance_mode=KnowledgeGovernanceMode.REVIEWED,

@@ -772,7 +772,8 @@ changes its numbers, the note keeps the confidence it has. A revision that keeps
 keeps it too (another title, kind or status, or another session that says the same). One
 that rebuilds the text has neither the evidence nor this confidence, which
 `confidence_for_new_text(entry)` leaves out; a confidence that the application set itself
-carries over. The entry's `confidence` is the lower number. Its
+carries over. A model's own rewrite of the text is weighed anew
+([below](#letting-the-model-revise-or-retire-kept-knowledge)). The entry's `confidence` is the lower number. Its
 metadata keeps what was asked for under `cayu:confidence` (`requested`, `highest`, and how
 many sources counted), `requested_confidence(entry)` reads it, and the model is told. A
 reviewer sees both: `cayu knowledge show` prints `confidence` and `confidence_asked_for`, and
@@ -3655,13 +3656,34 @@ characters, kept redacted on the change). A revision also takes the whole new `t
 optionally a `title` and a `basis`; without a `basis` it keeps the entry's sources, to be
 checked again. The entry keeps its id, kind, labels and dates.
 
+A revision takes `supporting` and `contradicting` sources as `remember_knowledge` does, and a
+`confidence` when the policy has `evidence_confidence` (`ReviseKnowledgeTool` has the same
+`counts_as_evidence`). A retirement takes `contradicting`. What the old text rested on is
+treated by side:
+
+- **Support** stays with the old revision: nobody checked that those sources say the new text
+  too. Without a `confidence` of its own, the one asked for the old text is weighed again by
+  what this call cites.
+- **What contradicts the entry** goes along to the new text and keeps limiting its confidence,
+  through any number of revisions, until a call names that source itself, as supporting or as
+  contradicting. So a model can't shed a contradiction by rewording the entry.
+- **A confidence that the application set itself** stays, whatever the call states.
+
+Without `evidence_confidence`, a confidence below what was asked stays at most what it was, and
+one that the old text's support had earned whole stays with that text. The proposal carries the evidence and the confidence that a keep publishes. The inbox,
+`cayu knowledge show` (`evidence_change`) and the tool's answer say how much spoke for and
+against the old text and the new one, and how much of it the agent left unanswered. The
+archive of a retired entry names the sources the agent cited under `contradicted_by`. With
+`require_change_evidence=True` in the policy, a change that cites nothing is refused; new
+notes aren't covered.
+
 | Found | What happens |
 | --- | --- |
 | The policy asks for review, which is the default | One pending proposal; the entry stays as it is and in use |
 | The policy's rule activates the change | The next revision, or an archive, with the reason, the session and the decision |
 | The rule rejects it | Nothing is written |
 | The same call again | The same answer, nothing more written |
-| Another text for a revision that has a proposal, or one a person dropped | Nothing is written; the model is told |
+| Another text, or other sources or confidence, for a revision that has a proposal, or one a person dropped | Nothing is written; the model is told |
 | The entry moved on | Refused: the model reads it again |
 | A person confirmed the revision | A proposal, whatever the rule would say |
 
@@ -3684,9 +3706,10 @@ binding; making it directly needs `modify` as well, and is proposed without it.
 
 With `policy_automatic` or `autonomous` governance the `activation_policy` is asked. For a
 revision it sees the entry as it would become (`created_by_type` `model`, `created_by` the
-agent's name, with the reason in its edit record) and the revision it replaces as
-`expected_revision`. For a retirement it sees the entry as it stands, with its own author,
-confidence and evidence, and `candidate_retirement` is set: the `reason`, the agent
+agent's name, with the reason in its edit record), with the evidence and confidence it would
+have, and the revision it replaces as `expected_revision`. For a retirement it sees the entry
+as it stands, with its own author, confidence and evidence and the sources the call cites
+against it, and `candidate_retirement` is set: the `reason`, the agent
 (`requested_by`) and the `session_id`. A rule written for new
 notes may not be the one you want deciding these: one that keeps whatever a model writes lets
 the model rewrite or retire any entry the policy covers. Give these tools a policy with

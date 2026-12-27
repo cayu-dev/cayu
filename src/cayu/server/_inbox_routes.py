@@ -62,8 +62,10 @@ from cayu.execution_profiles import (
     ExecutionProfileComponentClass,
 )
 from cayu.knowledge._approved_call_check import KnowledgeChangedSinceSeen
+from cayu.knowledge._change_evidence import evidence_change_note
 from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
 from cayu.knowledge.corrections import (
+    KNOWLEDGE_CORRECTION_METADATA_KEY,
     knowledge_correction_target,
     proposed_change_reason,
     proposed_edit_record,
@@ -615,6 +617,12 @@ def _knowledge_item(
             f"Edit of {edit['entry_id']} proposed by {edit['proposer']}: {edit['reason']}"
         )
         detail = f"{why}\n\n{redacted}"
+    note = evidence_change_note(
+        entry.metadata.get(KNOWLEDGE_CORRECTION_METADATA_KEY), retires=proposes_retirement(entry)
+    )
+    if note is not None:
+        # Also for a new text that came with a flag, which has no reason of its own here.
+        detail = f"{note}\n\n{redacted}"
     changed, change_reason = knowledge_correction_target(entry), proposed_change_reason(entry)
     if changed is not None and change_reason is not None:
         # A model's change of a kept entry: what it asks for and why, before the text.
@@ -622,7 +630,7 @@ def _knowledge_item(
         why = cayu_app.redact_json(
             f"{asks} {changed[0].entry_id}, proposed by the agent: {change_reason}"
         )
-        detail = f"{why}\n\n{redacted}"
+        detail = f"{why}\n\n{detail}"
     before = None
     if dropped is not None:
         before = InboxKnowledgeEarlierDrop(**cayu_app.redact_json(dropped))

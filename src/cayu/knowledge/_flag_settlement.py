@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -28,6 +28,7 @@ from pydantic import ValidationError
 
 from cayu._task_wait import await_shielded_task_outcome, redeliver_task_cancellation
 from cayu._validation import require_durable_clean_nonblank as require_clean_nonblank
+from cayu.knowledge._change_evidence import RatedConfidence, evidence_for
 from cayu.knowledge._flag_views import (
     PERSON_CONFIRMED_REASON,
     VALID_UNTIL_PASSED_REASON,
@@ -39,7 +40,10 @@ from cayu.knowledge._revision_rules import (
     _copy_chunks_for_revision,
     _copy_evidence_for_revision,
 )
-from cayu.knowledge.evidence_confidence import confidence_for_new_text
+from cayu.knowledge.evidence_confidence import (
+    KNOWLEDGE_CONFIDENCE_METADATA_KEY,
+    confidence_for_new_text,
+)
 from cayu.knowledge.flags import StoreFlags
 from cayu.knowledge.records import (
     KnowledgeActorType,
@@ -412,6 +416,8 @@ async def revise_knowledge_entry(
     valid_until: datetime | None = None,
     remove_valid_until: bool = False,
     correction: dict[str, Any] | None = None,
+    evidence: Sequence[KnowledgeEvidence] = (),
+    rated: RatedConfidence | None = None,
     notices: NoticeStore | None = None,
     settle: CannotTellSettlement | None = None,
 ) -> dict[str, Any]:
@@ -440,6 +446,8 @@ async def revise_knowledge_entry(
 
     ``correction`` records the keep of the correction the edit applies (the proposal's
     ``entry_id``, the operation id, the decision's annotations), beside who edited.
+    ``evidence`` is what a correction's new text is written with, of whichever revision, and
+    ``rated`` its confidence (``cayu.knowledge._change_evidence``).
 
     An edit without text keeps the current revision's text, chunks and evidence, and so
     does a person's edit whose text differs only in what :func:`_compared_text` ignores
@@ -556,7 +564,14 @@ async def revise_knowledge_entry(
         )
     try:
         successor = _successor(
-            entry, revised, by, basis=basis, correction=correction, patch=patch, given=given
+            entry,
+            revised,
+            by,
+            basis=basis,
+            correction=correction,
+            patch=patch,
+            given=given,
+            rated=rated,
         )
     except ValidationError as exc:
         # A kind, title, metadata or basis the record refuses: past its bounds, or not JSON.
@@ -565,12 +580,12 @@ async def revise_knowledge_entry(
         raise KnowledgeSettlementRefused("invalid", f"{field}: {error['msg']}") from None
     if revised.chunks is not None:
         chunks: list[Any] | None = _rebuilt_chunks(successor, revised.chunks)
-        evidence = None
+        written = evidence_for(successor, evidence) or None
     else:
         # Without new text the revision keeps the current one's chunks and evidence as they
         # are: an indexer may have kept only a prefix of the document as the entry's text
         # while its chunks hold all of it, so nothing is rebuilt from that text.
-        chunks, evidence = await _kept_material(knowledge, entry, successor, access_scope)
+        chunks, written = await _kept_material(knowledge, entry, successor, access_scope)
     from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
     from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 
@@ -579,7 +594,7 @@ async def revise_knowledge_entry(
             successor,
             chunks,
             expected_revision=entry.revision,
-            evidence=evidence,
+            evidence=written,
             access_scope=access_scope,
         )
     except NotImplementedError:
@@ -981,12 +996,14 @@ def _successor(
     correction: dict[str, Any] | None = None,
     patch: dict[str, Any] | None = None,
     given: list[str] | None = None,
+    rated: RatedConfidence | None = None,
 ) -> KnowledgeEntry:
     """The next revision of ``entry`` with the edit's text, title, kind and metadata keys;
     every other field, labels and the other metadata included, carries over. When the text
     changes, the revision keeps the sources it rests on, without fingerprints or a
     confirmation; a given ``basis`` takes the place of those sources, unconfirmed too.
-    Rebuilt text has none of the evidence, nor a confidence that the evidence limited."""
+    Rebuilt text has none of the evidence, nor a confidence that the evidence limited,
+    unless it is ``rated`` anew."""
 
     now = max(datetime.now(UTC), entry.updated_at)
     edit: dict[str, Any] = {
@@ -1003,6 +1020,10 @@ def _successor(
     if revised.chunks is not None:
         kept = confidence_for_new_text(entry)
     metadata = {**kept["metadata"]}
+    if rated is not None:
+        kept["confidence"] = rated.confidence
+        if rated.recorded is not None:
+            metadata[KNOWLEDGE_CONFIDENCE_METADATA_KEY] = rated.recorded
     for key, value in (patch or {}).items():
         if value is None:
             metadata.pop(key, None)
@@ -1055,12 +1076,15 @@ def _text_successor(
     basis: list[KnowledgeBasisItem] | None = None,
     correction: dict[str, Any] | None = None,
     patch: dict[str, Any] | None = None,
+    rated: RatedConfidence | None = None,
 ) -> tuple[KnowledgeEntry, list[Any]]:
     """The revision an edit with new ``text`` (and ``title``) publishes, with its chunks,
     as ``revise_knowledge_entry`` builds it; a correction's rule reads it before publishing."""
 
     revised = _build_revision(entry, text, title)
-    successor = _successor(entry, revised, by, basis=basis, correction=correction, patch=patch)
+    successor = _successor(
+        entry, revised, by, basis=basis, correction=correction, patch=patch, rated=rated
+    )
     assert revised.chunks is not None
     return successor, _rebuilt_chunks(successor, revised.chunks)
 
