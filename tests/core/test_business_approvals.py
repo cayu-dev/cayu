@@ -35,6 +35,7 @@ from cayu.approvals.tools import (
 from cayu.evals import ScriptedModelProvider
 from cayu.events import Event, EventType
 from cayu.providers import ModelStreamEvent
+from cayu.runtime._approval_support import bounded_resolution_metadata_payload
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.sessions.records import Session, SessionStatus
 from cayu.sessions.requests import RunRequest
@@ -287,6 +288,78 @@ def test_oversized_resolution_metadata_preserves_business_audit_stamp() -> None:
     assert records[0].outcome is BusinessApprovalOutcome.APPROVED
     assert records[0].resolved_via_adapter
     assert records[0].approver_id == "u_42"
+
+
+_CROWDING = {
+    "many numbers": {"receipt": list(range(300))},
+    "a long text": {"transaction": "x" * 60_000},
+    "many keys": {f"key_{number}": number for number in range(5_000)},
+    "the stamp's own names": {"outcome": "y" * 60_000, "status": list(range(300))},
+}
+
+
+@pytest.mark.parametrize("outcome", list(BusinessApprovalOutcome))
+@pytest.mark.parametrize("crowding", list(_CROWDING))
+def test_no_metadata_pushes_the_business_outcome_out_of_its_event(crowding, outcome) -> None:
+    app, store, _tool, approval_event = _paused_app(_tiered_policy(), "sess_biz_crowded")
+    condition = "After payment." if outcome is BusinessApprovalOutcome.CONDITIONED else None
+    events = _resolve(
+        app,
+        "sess_biz_crowded",
+        approval_event,
+        outcome=outcome,
+        condition_text=condition,
+        metadata=_CROWDING[crowding],
+    )
+
+    resolved = next(
+        event
+        for event in events
+        if event.type in {EventType.TOOL_CALL_APPROVED, EventType.TOOL_CALL_APPROVAL_DENIED}
+    )
+    assert resolved.payload["metadata_truncated"] is True
+    metadata = json.dumps(resolved.payload["metadata"], ensure_ascii=False, separators=(",", ":"))
+    assert len(metadata.encode()) <= 12 * 1024
+    (record,) = business_approval_audit(asyncio.run(store.load_events("sess_biz_crowded")))
+    assert (record.outcome, record.condition_text) == (outcome, condition)
+    assert (record.approver_id, record.approver_tier) == ("u_42", "national")
+    stamp = resolved.payload["metadata"][BUSINESS_APPROVAL_RESOLUTION_METADATA_KEY]
+    assert (stamp["required_tier"], stamp["chain"]) == ("national", list(CHAIN))
+
+
+def test_long_business_fields_do_not_push_each_other_out() -> None:
+    stamp = {
+        "kind": "cayu.business_approval.v1",
+        "outcome": "conditioned",
+        "condition_text": "c" * 60_000,
+        "approver_id": "u_42",
+        "approver_tier": "national",
+        "chain": ["area", "national"],
+    }
+    payload = bounded_resolution_metadata_payload(
+        {"note": "n", BUSINESS_APPROVAL_RESOLUTION_METADATA_KEY: stamp},
+        redactor=SecretRedactor(),
+    )
+    kept = payload["metadata"][BUSINESS_APPROVAL_RESOLUTION_METADATA_KEY]
+    assert {**kept, "condition_text": stamp["condition_text"]} == stamp
+    assert kept["condition_text"].startswith("ccc") and len(kept["condition_text"]) < 12 * 1024
+    assert payload["metadata_truncated"] is True
+
+
+def test_a_policys_metadata_keeps_the_routing_in_the_request_event() -> None:
+    payload = bounded_resolution_metadata_payload(
+        {
+            "transaction": "x" * 60_000,
+            **business_approval_routing_metadata(
+                required_tier="national", chain=CHAIN, metadata={"receipt": list(range(300))}
+            ),
+        },
+        redactor=SecretRedactor(),
+    )
+    kept = payload["metadata"][BUSINESS_APPROVAL_ROUTING_METADATA_KEY]
+    read = BusinessApprovalRouting.model_validate(kept)
+    assert (read.required_tier, read.chain) == ("national", CHAIN)
+    assert payload["metadata_truncated"] is True
 
 
 def test_conditioned_outcome_requires_text_and_reaches_the_tool() -> None:

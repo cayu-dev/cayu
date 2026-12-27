@@ -32,6 +32,7 @@ from cayu.approvals import (
 )
 from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_METADATA_KEY
 from cayu.budgets import RunLimits
+from cayu.runtime import _approval_support as approval_support
 from cayu.server.authorization_grants import GRANT_ID_HEADER
 from cayu.sessions.memory import InMemorySessionStore
 from cayu.vaults import StaticVault
@@ -226,14 +227,29 @@ def test_a_grant_that_the_decision_did_not_ask_for_is_refused(
 @pytest.mark.parametrize("closed", [False, True])
 @pytest.mark.parametrize("scope", ToolAuthorizationGrantScopeKind)
 @pytest.mark.parametrize("caller", [_Python, _Http])
-@pytest.mark.parametrize("audit", ["whole", "with a vault", "cut off"])
+@pytest.mark.parametrize("audit", ["whole", "with a vault", "cut off", "cut off without the grant"])
 def test_a_repeat_is_recognised_whatever_the_approvals_event_shows(
-    tmp_path, audit, caller, scope, closed
+    tmp_path, monkeypatch, audit, caller, scope, closed
 ) -> None:
     # The event is for people: long metadata is cut there, with a vault or without.
+    if audit == "cut off without the grant":
+        # As an earlier release stored it, which let long metadata push Cayu's keys out.
+        bounded = approval_support.bounded_resolution_metadata_payload
+
+        def without_the_grant(metadata, **options):
+            kept = {
+                key: value
+                for key, value in metadata.items()
+                if key != TOOL_AUTHORIZATION_GRANT_METADATA_KEY
+            }
+            return bounded(kept, **options)
+
+        monkeypatch.setattr(
+            approval_support, "bounded_resolution_metadata_payload", without_the_grant
+        )
     vault = StaticVault({"key": "obviously-fake"}) if audit == "with a vault" else None
     harness = _harness(tmp_path, vault=vault)
-    note = {"checks": "x" * 12 * 1024} if audit == "cut off" else {"checks": "x"}
+    note = {"checks": "x" * 12 * 1024} if audit.startswith("cut off") else {"checks": "x"}
     ask = caller(harness, note)
     asyncio.run(harness.run("s1"))
     pending = asyncio.run(harness.pending("s1"))
@@ -250,7 +266,8 @@ def test_a_repeat_is_recognised_whatever_the_approvals_event_shows(
     events = asyncio.run(harness.sessions.load_events("s1"))
     (approved,) = [event for event in events if event.type == EventType.TOOL_CALL_APPROVED]
     shown = TOOL_AUTHORIZATION_GRANT_METADATA_KEY in approved.payload["metadata"]
-    assert shown is (audit != "cut off")
+    assert shown is (audit != "cut off without the grant")
+    assert approved.payload.get("metadata_truncated", False) is audit.startswith("cut off")
 
 
 @pytest.mark.parametrize("caller", [_Python, _Http])

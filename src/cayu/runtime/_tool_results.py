@@ -651,6 +651,7 @@ def portable_result_evidence(
     value: Any,
     *,
     redactor: SecretRedactor | None = None,
+    max_bytes: int = _MAX_PORTABLE_EVIDENCE_UTF8_BYTES,
 ) -> _PortableEvidence:
     """Project portable siblings from an untrusted result under fixed limits."""
 
@@ -659,7 +660,7 @@ def portable_result_evidence(
     try:
         salvaged = _salvage_portable_value(
             value,
-            max_bytes=_MAX_PORTABLE_EVIDENCE_UTF8_BYTES,
+            max_bytes=max_bytes,
             depth=0,
             active_container_ids=set(),
             state=state,
@@ -671,7 +672,7 @@ def portable_result_evidence(
         return _PortableEvidence(value=None, included=False, incomplete=True)
     if not json_utf8_size_within_limit(
         salvaged,
-        _MAX_PORTABLE_EVIDENCE_UTF8_BYTES,
+        max_bytes,
         ensure_ascii=False,
     ):
         # The recursive accounting is exact for ordinary JSON values. Keep this

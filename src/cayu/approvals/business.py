@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.context.thinking import ThinkingConfig
 
-BUSINESS_APPROVAL_ROUTING_METADATA_KEY = "cayu:business_approval_routing"
+BUSINESS_APPROVAL_ROUTING_METADATA_KEY = approval_support.BUSINESS_APPROVAL_ROUTING_METADATA_KEY
 BUSINESS_APPROVAL_ROUTING_KIND = "cayu.business_approval.routing.v1"
 BUSINESS_APPROVAL_RESOLUTION_METADATA_KEY = (
     approval_support.BUSINESS_APPROVAL_RESOLUTION_METADATA_KEY

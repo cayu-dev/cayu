@@ -7,6 +7,7 @@ from typing import Any, Literal, NamedTuple
 
 from cayu._command_diagnostics import COMMAND_DENIAL_HINTS
 from cayu._validation import (
+    compact_json_utf8_size,
     copy_durable_json_value,
     copy_durable_metadata,
     copy_durable_record,
@@ -75,14 +76,21 @@ def approval_interrupt_close_intent(approval: PendingToolApproval) -> dict[str, 
 
 
 BUSINESS_APPROVAL_RESOLUTION_METADATA_KEY = "cayu:business_approval"
-_BUSINESS_APPROVAL_STAMP_PRIORITY_FIELDS = (
-    "kind",
-    "outcome",
-    "approver_id",
-    "approver_tier",
-    "required_tier",
-    "chain",
-    "condition_text",
+BUSINESS_APPROVAL_ROUTING_METADATA_KEY = "cayu:business_approval_routing"
+# What a business approval's audit reads from its events.
+_BUSINESS_APPROVAL_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        BUSINESS_APPROVAL_RESOLUTION_METADATA_KEY: (
+            "kind",
+            "outcome",
+            "condition_text",
+            "approver_id",
+            "approver_tier",
+            "required_tier",
+            "chain",
+        ),
+        BUSINESS_APPROVAL_ROUTING_METADATA_KEY: ("kind", "required_tier", "chain"),
+    }
 )
 _APPROVAL_TERMINAL_EVENT_TYPES = frozenset(
     {
@@ -399,33 +407,48 @@ def bounded_resolution_metadata_payload(
     *,
     redactor: SecretRedactor,
 ) -> dict[str, Any]:
-    """Return bounded, redacted audit metadata without touching identity fields."""
+    """Return bounded, redacted audit metadata without touching identity fields.
 
-    prioritized = metadata
-    if BUSINESS_APPROVAL_RESOLUTION_METADATA_KEY in metadata:
-        business_stamp = metadata[BUSINESS_APPROVAL_RESOLUTION_METADATA_KEY]
-        if type(business_stamp) is dict:
-            ordered_stamp = {
-                key: business_stamp[key]
-                for key in _BUSINESS_APPROVAL_STAMP_PRIORITY_FIELDS
-                if key in business_stamp
-            }
-            ordered_stamp.update(
-                (key, value) for key, value in business_stamp.items() if key not in ordered_stamp
-            )
-            business_stamp = ordered_stamp
-        prioritized = {
-            BUSINESS_APPROVAL_RESOLUTION_METADATA_KEY: business_stamp,
-            **{
-                key: value
-                for key, value in metadata.items()
-                if key != BUSINESS_APPROVAL_RESOLUTION_METADATA_KEY
-            },
-        }
-    evidence = tool_results.portable_result_evidence(prioritized, redactor=redactor)
-    bounded = evidence.value if evidence.included and type(evidence.value) is dict else {}
-    payload: dict[str, Any] = {"metadata": bounded}
-    if evidence.incomplete:
+    The fields of a business approval come first, each bounded by itself, then Cayu's other
+    keys. What the application added gets the space that is left, whatever its keys are.
+    """
+
+    public: dict[str, Any] = {}
+    truncated = False
+
+    def add(target: dict[str, Any], part: dict[str, Any], max_bytes: int) -> None:
+        nonlocal truncated
+        if not part:
+            return
+        evidence = tool_results.portable_result_evidence(
+            part, redactor=redactor, max_bytes=max_bytes
+        )
+        if evidence.included and type(evidence.value) is dict:
+            target.update(evidence.value)
+        truncated = truncated or evidence.incomplete
+
+    limit = tool_results._MAX_PORTABLE_EVIDENCE_UTF8_BYTES
+
+    def space_left() -> int:
+        return max(limit - compact_json_utf8_size(public), 0)
+
+    added: dict[str, dict[str, Any]] = {}
+    for key, fields in _BUSINESS_APPROVAL_FIELDS.items():
+        value = metadata.get(key)
+        if type(value) is dict:
+            public[key] = {}
+            for name in fields:
+                if name in value:
+                    add(public[key], {name: value[name]}, limit)
+            added[key] = {name: item for name, item in value.items() if name not in fields}
+    others = {key: value for key, value in metadata.items() if key not in added}
+    cayus = {key: value for key, value in others.items() if key.startswith(("cayu:", "cayu."))}
+    add(public, cayus, space_left())
+    for key, part in added.items():
+        add(public[key], part, space_left())
+    add(public, {key: others[key] for key in others if key not in cayus}, space_left())
+    payload: dict[str, Any] = {"metadata": public}
+    if truncated:
         payload["metadata_truncated"] = True
     return payload
 
