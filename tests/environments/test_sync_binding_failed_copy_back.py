@@ -21,7 +21,7 @@ from cayu.runners import LocalRunner
 from cayu.workspaces import LocalWorkspace, RunnerWorkspace
 from cayu.workspaces.base import WorkspacePathExcludedError
 
-POLICIES = ("overwrite", "require_revision")
+POLICIES = ("overwrite", "writes_win", "require_revision")
 # Either policy sends "a.txt", which the run changed too, before any of these.
 CHANGES = {"create": "new.txt", "replace": "m.txt", "delete": "z.txt"}
 
@@ -243,7 +243,7 @@ def test_somebody_else_writes_where_a_change_had_no_answer(
         assert await run.copy_back() is not None
         (run.source_root / "m.txt").write_text("theirs\n")
         error = await run.copy_back()
-        if policy == "overwrite":
+        if policy != "require_revision":
             assert error is None and run.files(run.source_root)["m.txt"] == "run\n"
         else:
             assert isinstance(error, SyncBindingSourceConflictError)
@@ -552,6 +552,32 @@ def test_a_file_larger_than_one_read_of_the_source(
     _run(run, steps)
 
 
+@pytest.mark.parametrize(
+    "theirs", [None, "GIVEN" * 60, "theirs"], ids=["alone", "same-size", "other"]
+)
+def test_writes_win_deletes_a_file_larger_than_one_read(tmp_path: Path, theirs: str | None) -> None:
+    run = _Run(tmp_path, "writes_win")
+    source = run.source_root / "z.txt"
+    source.write_text("given" * 60)
+    run.source = RunnerWorkspace(
+        LocalRunner(run.source_root),
+        cwd=None,
+        workspace_id="source",
+        default_read_limit_bytes=128,
+    )
+
+    async def steps() -> None:
+        (run.target_root / "z.txt").unlink()
+        if theirs is not None:
+            source.write_text(theirs)
+        assert await run.copy_back() is None
+        assert source.exists() == (theirs is not None)
+        if theirs is not None:
+            assert source.read_text() == theirs
+
+    _run(run, steps)
+
+
 @pytest.mark.parametrize("policy", POLICIES)
 @pytest.mark.parametrize("elsewhere", [False, True], ids=["same-process", "another-process"])
 @pytest.mark.parametrize("stops", [(_after, _before), (_before, _before)], ids=["first", "none"])
@@ -766,7 +792,7 @@ def test_a_file_that_was_there_all_along_is_never_the_runs_to_delete(
         (run.target_root / "build.sh").unlink()
         assert await run.copy_back() is None
         assert theirs.read_text() == "x" * size and theirs.stat().st_mode & 0o777 == mode
-        same = mode == 0o644 or policy == "require_revision"
+        same = mode == 0o644 or policy != "overwrite"
         assert run.kept() == (["build.sh"] if same else [])
 
     _run(run, steps)

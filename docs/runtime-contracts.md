@@ -4935,6 +4935,14 @@ Sealed archive reuse is optional and only active for `source_conflict_policy="re
 
 Each `SyncBinding` generation captures both the source and target stable resource keys. Finalization, abandonment, deferred release, and mutation-quiescence queries require the supplied bound resources to match those keys before any state transition, workspace mutation, or release.
 
+With `source_conflict_policy="writes_win"` the final snapshot also owns `kept_files`, `kept_paths`
+and `kept_paths_cut`: the deletions that gave way to someone else's write, and the files
+that may be the run's or someone else's after a failed copy-back. `kept_files` always counts
+every one; `kept_paths` holds as many as durable metadata has room for. A dynamic-secret environment
+keeps the snapshot out of its events, so the binding also logs the count as a warning. The saved
+finalization state then holds the identity each file had when the run was given it, in place of the
+source's revisions, so a recovered copy-back makes the same decisions.
+
 Successful sync finalization also owns `source_conflict_policy`, `sync_back`,
 and `delete_missing` in its final snapshot metadata. The runtime derives a
 bounded, integrity-linked source-publication receipt from those fixed policy

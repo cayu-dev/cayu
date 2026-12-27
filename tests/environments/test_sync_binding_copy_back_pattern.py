@@ -89,7 +89,7 @@ def _nothing(root: Path) -> None:
     del root
 
 
-@pytest.mark.parametrize("policy", ["overwrite", "require_revision"])
+@pytest.mark.parametrize("policy", ["overwrite", "writes_win", "require_revision"])
 def test_only_the_copy_back_pattern_comes_back(tmp_path: Path, policy: str) -> None:
     source, _ = _tree(tmp_path)
 
@@ -120,7 +120,7 @@ def test_only_the_copy_back_pattern_comes_back(tmp_path: Path, policy: str) -> N
     assert snapshot.metadata["changed_outside_files"] == 2
 
 
-@pytest.mark.parametrize("policy", ["overwrite", "require_revision"])
+@pytest.mark.parametrize("policy", ["overwrite", "writes_win", "require_revision"])
 def test_a_file_that_never_went_in_meets_the_sources_own(tmp_path: Path, policy: str) -> None:
     source, _ = _tree(tmp_path)
     (source / "report.log").write_text("theirs\n")
@@ -169,7 +169,7 @@ def test_what_an_uncleaned_target_already_held_doesnt_come_back(tmp_path: Path) 
     assert (source / "new.log").read_text() == "run\n"
 
 
-@pytest.mark.parametrize("policy", ["overwrite", "require_revision"])
+@pytest.mark.parametrize("policy", ["overwrite", "writes_win", "require_revision"])
 def test_a_swap_with_a_file_the_pattern_leaves_out_changes_nothing(
     tmp_path: Path, policy: str
 ) -> None:
@@ -261,7 +261,7 @@ def test_a_recovered_copy_back_still_checks_what_the_pattern_leaves_out(
     assert (source / "pkg/a.txt").read_text() == "given\n"
 
 
-@pytest.mark.parametrize("policy", ["overwrite", "require_revision"])
+@pytest.mark.parametrize("policy", ["overwrite", "writes_win", "require_revision"])
 def test_a_recovered_copy_back_brings_back_the_pattern(tmp_path: Path, policy: str) -> None:
     source, _ = _tree(tmp_path)
 

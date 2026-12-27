@@ -29,6 +29,7 @@ _OPTIONS: list[dict[str, Any]] = [
     {"copy_back_pattern": "docs/**"},
     {"delete_missing": False},
     {"source_conflict_policy": "overwrite"},
+    {"source_conflict_policy": "writes_win"},
     {"copy_back_scope": "all"},
 ]
 
@@ -182,6 +183,28 @@ def test_a_pattern_limits_what_goes_in_and_what_comes_back(tmp_path: Path) -> No
     assert (source / "removed.txt").read_text() == "given\n"
 
 
+def test_writes_win_publishes_writes_and_keeps_someone_elses(tmp_path: Path) -> None:
+    source = _project(tmp_path)
+
+    def meanwhile() -> None:
+        for name in ("edited", "removed", "untouched"):
+            (source / f"{name}.txt").write_text("elsewhere\n")
+
+    snapshot = _session(
+        FakeBroker(tmp_path / "cloud"),
+        source,
+        _edit_and_remove,
+        meanwhile,
+        source_conflict_policy="writes_win",
+    )
+
+    assert snapshot.metadata["kept_files"] == 1
+    assert snapshot.metadata["kept_paths"] == ["removed.txt"]
+    assert (source / "edited.txt").read_text() == "session\n"
+    assert (source / "removed.txt").read_text() == "elsewhere\n"
+    assert (source / "untouched.txt").read_text() == "elsewhere\n"
+
+
 def test_a_copy_back_pattern_limits_only_what_comes_back(tmp_path: Path) -> None:
     source = _project(tmp_path)
 
@@ -196,7 +219,8 @@ def test_a_copy_back_pattern_limits_only_what_comes_back(tmp_path: Path) -> None
     assert (source / "removed.txt").read_text() == "given\n"
 
 
-def test_a_reused_sandbox_starts_from_the_source_with_overwrite(tmp_path: Path) -> None:
+@pytest.mark.parametrize("policy", ["overwrite", "writes_win"])
+def test_a_reused_sandbox_starts_from_the_source(tmp_path: Path, policy: str) -> None:
     source = _project(tmp_path)
     broker = FakeBroker(tmp_path / "cloud")
 
@@ -206,7 +230,7 @@ def test_a_reused_sandbox_starts_from_the_source_with_overwrite(tmp_path: Path) 
             source,
             egress="none",
             reuse=BrokeredSandboxReuse(),
-            source_conflict_policy="overwrite",
+            source_conflict_policy=policy,
         )
         first = await factory.create(_request("first"))
         bound = await _bind(first)
@@ -237,6 +261,11 @@ def test_a_reused_sandbox_starts_from_the_source_with_overwrite(tmp_path: Path) 
         ({"pattern": "../other/**"}, ValueError, "inside the workspace"),
         ({"pattern": "[z-a]*"}, re.error, "bad character range"),
         ({"copy_back_pattern": "[z-a]*"}, re.error, "bad character range"),
+        (
+            {"source_conflict_policy": "writes_win", "copy_back_scope": "all"},
+            ValueError,
+            "copy_back_scope='changed'",
+        ),
     ],
 )
 def test_an_invalid_option_is_refused_when_the_factory_is_built(

@@ -89,12 +89,15 @@ class SyncPublication:
     recognizes: bool = True
     # Runs once everything to write is staged, and before the first write.
     before_write: Callable[[], Awaitable[None]] = _nothing_to_do
-    written: set[str] = field(default_factory=set)
+    # The most a deletion before the first write reads, while the archive is staged.
+    minimum_transient_bytes: int = 0
+    # Each file as it was sent.
+    written: dict[str, SentFile | None] = field(default_factory=dict)
     deleted: set[str] = field(default_factory=set)
     in_flight: SentFiles = field(default_factory=dict)
 
     def sending(
-        self, call: Callable[[], Awaitable[None]], sent: SentFiles, *, deletes: bool = False
+        self, call: Callable[[], Awaitable[object]], sent: SentFiles, *, deletes: bool = False
     ) -> Callable[[], Awaitable[None]]:
         """``call``, with ``sent`` in flight while it runs and recorded once it returns."""
 
@@ -106,7 +109,10 @@ class SyncPublication:
         return send
 
     def answered(self, *, deletes: bool = False) -> None:
-        (self.deleted if deletes else self.written).update(self.in_flight)
+        if deletes:
+            self.deleted.update(self.in_flight)
+        else:
+            self.written.update(self.in_flight)
         self.in_flight = {}
 
     def file(

@@ -2382,6 +2382,19 @@ class RunnerWorkspace(
             output_limit_bytes=RUNNER_WORKSPACE_SCRIPT_OUTPUT_OVERHEAD_BYTES,
         )
 
+    def _require_tar_fits(self, archive_bytes: int) -> None:
+        """Refuse what :meth:`write_tar_bytes` can't send, before anything is changed for it."""
+
+        bound = self._runner.max_exec_stdin_bytes
+        if bound is None:
+            return
+        request = _stdin_request_bytes(_RUNNER_WORKSPACE_PROGRAM, {"tar_base64": ""})
+        if request + 4 * ((archive_bytes + 2) // 3) > bound:
+            raise RuntimeError(
+                f"A workspace tar of {archive_bytes} bytes doesn't fit in the {bound} bytes one "
+                "command of this runner takes, and the runner doesn't stream."
+            )
+
     async def write_tar_stream(self, source: BinaryIO, *, archive_bytes: int) -> None:
         """Stream a tar through runner stdin and spool it privately in the guest."""
 

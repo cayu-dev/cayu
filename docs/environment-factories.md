@@ -586,16 +586,17 @@ checked when it is built:
 
 | Option | Default | Other values |
 |---|---|---|
-| `source_conflict_policy` | `"require_revision"`: a source file changed outside the sandbox after copy-in fails finalization, even one the session left alone. | `"overwrite"`: the session's version of a file it changed or deleted wins, whatever the source holds by then. A file that copy-back skips as unchanged keeps the source's change. A failure partway can leave some files published, with either policy. |
-| `copy_back_scope` | `"changed"`: only the files the session changed. When the sandbox's files can't be hashed, at copy-in or at copy-back, every file that may come back does, so with `"overwrite"` the source's own changes to files the session left alone are undone too. | `"all"`: every file. With `"overwrite"` that also undoes the source's own changes. |
+| `source_conflict_policy` | `"require_revision"`: a source file changed outside the sandbox after copy-in fails finalization, even one the session left alone. | `"overwrite"`: the session's version of a file it changed or deleted wins, whatever the source holds by then. A file that copy-back skips as unchanged keeps the source's change. `"writes_win"`: the session's writes replace what is there, and its deletions give way to someone else's write (see "Workspace bindings" below). A failure partway can leave some files published, with any policy. |
+| `copy_back_scope` | `"changed"`: only the files the session changed. When the sandbox's files can't be hashed, at copy-in or at copy-back, every file that may come back does, so with `"overwrite"` the source's own changes to files the session left alone are undone too; `"writes_win"` fails instead. | `"all"`: every file. With `"overwrite"` that also undoes the source's own changes. `"writes_win"` refuses it. |
 | `delete_missing` | `True`: a file the session deleted is deleted in the source. | `False`: the source keeps it. |
 | `pattern` | `"**/*"`: every file. | Limits copy-in, and copy-back too unless `copy_back_pattern` is set: the sandbox gets only the files it matches, and a file written outside it is lost with the sandbox. With a `toolchain_profile` it must match each of the profile's dependency inputs, and each `package.json` and `.npmrc` of its npm projects. |
 | `copy_back_pattern` | `None`: what `pattern` matches. | Selects what comes back on its own, whatever went in. `"reports/**"` gives the sandbox the whole project and brings back only its reports. |
 
-With `reuse`, `"overwrite"` still keeps the sandbox for the next session but copies the whole
-source in again. A coding-product run needs the defaults, except for `copy_back_scope`, and a
-`sync_back` other than `"never"`: its evidence rests on a revision-checked, published copy of the
-whole tree. Otherwise it is refused before a sandbox is asked for. A value other than the default is part of the factory's execution
+With `reuse`, `"overwrite"` and `"writes_win"` still keep the sandbox for the next session but
+copy the whole source in again. A coding-product run needs the defaults, except for
+`copy_back_scope`, and a `sync_back` other than `"never"`: its evidence rests on a
+revision-checked, published copy of the whole tree. Otherwise it is refused before a sandbox is
+asked for. A value other than the default is part of the factory's execution
 profile identity.
 
 Whoever makes the broker client closes it. One you pass as `broker` stays yours: close
@@ -2788,10 +2789,49 @@ snapshot reports `copy_back_scope` (`changed` or `all`, what was done) and `unch
 `source_conflict_policy="overwrite"`, a skipped file keeps whatever the source holds, so a change
 made to it outside the run is no longer overwritten by the copy taken at bind.
 
+`source_conflict_policy` decides what happens when someone else changes the source between copy-in
+and copy-back. `"overwrite"` (the binding's default) publishes and deletes regardless, and
+`"require_revision"` fails the copy-back if any file that went in changed. With `"writes_win"` the
+run's writes replace what is there, and its deletions give way to someone else's write:
+
+- A file the run deleted is deleted only if the source still holds the copy the run was given: the
+  same SHA-256 and size, and the same Git mode with `preserve_git_modes=True`. Times don't count.
+  Anything else stays, a symbolic link in its place included. The final snapshot always has `kept_files`, the number of files that stayed;
+  `kept_paths` names them, and `kept_paths_cut` is `true` when the metadata had no room for all.
+- Without `preserve_git_modes`, a file whose mode alone the run changed counts as one it left alone.
+  A file the run wrote keeps the mode it has in the source, and a new one gets the source's default,
+  so a script that the run made executable arrives without its executable bit. A `RunnerWorkspace`
+  can't be a source that keeps modes under this policy: the bind refuses `preserve_git_modes=True`.
+- A kept file is no longer the run's. A later copy-back of the same binding doesn't try to delete it
+  again; if the run writes the path again, that write is published.
+- When something of someone else's keeps a write of the run from its place, the copy-back raises
+  `SyncBindingSourceConflictError` before anything changes: a file or a link above the path, files
+  or links in a directory at the path, a link there, or a path the source excludes. The same goes for a
+  write or a deletion that the source workspace itself would refuse: its permissions don't allow it,
+  or, in a `RunnerWorkspace`, the file has several hard links. What can still stop a copy-back
+  halfway is what no look ahead can tell: something that changes after it, or a file system that
+  runs out of space. A file written after that check raises it
+  too when it stops a deletion, by then possibly after others; anything else that gets in the way
+  that late fails with the file system's error.
+
+It rests on the target's own hashes, so it needs `copy_back_scope="changed"`, a finite
+`max_total_bytes` and a target with `capture_content_manifest`. The source needs
+`find_write_obstacle`, an optional `Workspace` method that `LocalWorkspace` and `RunnerWorkspace`
+have; a custom workspace adds its own or is refused at bind. A failed hash fails the bind, or
+fails the copy-back before it changes the source; so does a target tree larger than the limits.
+
+The comparison and the delete are one step only as far as the source workspace makes them one
+(`delete_if_revision`). `LocalWorkspace` does both under its path lock, which every
+`LocalWorkspace` on the same machine takes. `RunnerWorkspace` does the same inside its sandbox, and
+its bulk write takes the lock for each file. A plain process on that machine (an editor, a script,
+`git`) doesn't take it, so what it writes between the comparison and the delete is lost. The lock is
+a file in the machine's temporary folder, so neither another machine on the same network disk nor
+a container with a temporary folder of its own is held back by it, Cayu or not. A custom workspace promises only what its own `delete_if_revision` does.
+
 `copy_back_pattern` selects what comes back when that isn't what `pattern` sent in. Neither has to
 contain the other. Only a file that went in, or that an earlier copy-back of the binding published,
 can be deleted, and only one that matches `copy_back_pattern`. A file that never went in but exists
-in the source is a conflict under `"require_revision"` and is replaced under `"overwrite"`. What the
+in the source is a conflict under `"require_revision"` and is replaced under the other two. What the
 run changed outside the pattern stays in the target; when copy-back hashed the target, the
 snapshot's `changed_outside_files` says how many of the files that went in those are. Files the run
 created outside it aren't counted. When the run put a file in place of a directory, or a directory
@@ -2799,7 +2839,7 @@ in place of a file, and the pattern leaves out what is in the way in the source,
 refused before anything changes. With `"require_revision"`, a source change to any file that went in
 is still a conflict, inside the pattern or not, also when another process finishes the copy-back.
 
-A copy-back that fails partway can leave some files published. With `"overwrite"` it deletes and
+A copy-back that fails partway can leave some files published. With `"overwrite"` or `"writes_win"` it deletes and
 clears directories only once everything it is going to write is staged, so a result over the limits
 changes nothing. Between two workspaces without a bulk transfer, and with every limit `None`, it
 copies file by file and stages nothing.
@@ -2818,7 +2858,7 @@ by comparing the file in the source with what was sent:
 - The same: a file the run was given counts as written. A new file isn't known to be the run's,
   because an equal one may have been there all along. If the run still has it, it is written once
   more. If the run has changed it since, `"require_revision"` fails with that path before anything
-  changes, and `"overwrite"` writes it. The error names the target workspace, which still
+  changes, and the other two policies write it. The error names the target workspace, which still
   has the run's version: move the source's file away, or rename or delete the run's, and copy back
   again. That works as long as the target exists: a reused brokered sandbox is destroyed after a
   failed finalization. If the run has dropped it, it stays, and the final

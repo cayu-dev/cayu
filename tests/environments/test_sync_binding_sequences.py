@@ -281,6 +281,7 @@ def _check(
         if name not in target and matches_list_pattern(name, world.comes_back)
     }
     may_delete = run_deleted | {name for name in model.rewritten if name not in target}
+    too_large = any(len(entry[1]) > MAX_FILE_BYTES for entry in target.values())
 
     # ``overwrite`` copies back everything when it can't compare the target.
     compared = snapshot is not None and snapshot.metadata["copy_back_scope"] == "changed"
@@ -323,6 +324,8 @@ def _check(
     if error is None:
         if injected:
             pass  # Whatever failed was only an optimization.
+        if world.policy == "writes_win" and too_large:
+            broken.append("D: a result over the limits was copied back")
         # What holds the run's bytes, but may be somebody else's.
         left = {
             name
@@ -330,14 +333,29 @@ def _check(
             if name not in owned and name not in target and name not in model.rewritten
             if entry is not None and _same(world, before.get(name), entry)
         }
-        if world.policy != "writes_win" and not left <= set(
-            snapshot.metadata.get("kept_paths", ())
-        ):
+        if not left <= set(snapshot.metadata.get("kept_paths", ())):
             broken.append(f"E: left {sorted(left)} without a word")
         for name in sorted(run_wrote):
             if not _same(world, after.get(name), result[name]):
                 broken.append(f"B: the run's {name} didn't come back")
-        for name in sorted(run_deleted):
+        kept = {
+            name
+            for name in run_deleted
+            if name in before and not _same(world, before[name], owned[name])
+        }
+        if world.policy == "writes_win":
+            # A link above a file hides it: the file isn't there, and the link stays.
+            linked = {
+                name
+                for name in run_deleted
+                if any(before.get(p, ("",))[0] == "link" for p in _parents(name))
+            }
+            # Sent without an answer, so it may be the run's or somebody else's.
+            maybe_ours = model.unknown.keys() - owned.keys() - target.keys()
+            reported = set(snapshot.metadata["kept_paths"])
+            if not kept <= reported <= kept | linked | maybe_ours:
+                broken.append(f"E: kept {sorted(kept)} but reported {sorted(reported)}")
+        for name in sorted(run_deleted - (kept if world.policy == "writes_win" else set())):
             theirs = name in model.unknown and not _same(
                 world, before.get(name), model.unknown[name]
             )
@@ -409,8 +427,14 @@ def _check(
     return broken
 
 
+def _parents(name: str) -> list[str]:
+    parts = name.split("/")
+    return ["/".join(parts[:end]) for end in range(1, len(parts))]
+
+
 # Which broken rules, by how they are reported, a policy is known for.
 _NOT_HELD = {
+    "writes_win": (),
     "overwrite": (
         # It meets a link, a folder or a file in the way only when it writes or deletes that
         # path, after it changed others.
@@ -507,7 +531,7 @@ async def _sequence(
     )
 
 
-@pytest.mark.parametrize("policy", ["require_revision", "overwrite"])
+@pytest.mark.parametrize("policy", ["writes_win", "require_revision", "overwrite"])
 @pytest.mark.parametrize("runners", [False, True], ids=["in-process", "runners"])
 def test_random_sequences_keep_the_rules(tmp_path: Path, policy: str, runners: bool) -> None:
     # A runner's workspace starts a process for every call.

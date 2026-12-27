@@ -841,13 +841,16 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
     outside the sandbox instead of failing, and deletes what the session
     deleted even if the source's copy changed since. A file copy-back skips as
     unchanged keeps the source's change, but when the sandbox's files can't be
-    measured, every file ``pattern`` matches is copied back. ``pattern`` limits both directions: the
-    sandbox gets only the files it matches, and a file the session writes
-    outside it is not published, unless ``copy_back_pattern`` selects what
-    comes back. ``pattern`` must match every dependency input of a
-    ``toolchain_profile``, and each ``package.json`` and ``.npmrc`` of its npm
-    projects. A coding-product run needs the defaults of all but
-    ``copy_back_scope``, and a ``sync_back`` other than ``"never"``.
+    measured, every file ``pattern`` matches is copied back. ``"writes_win"``
+    also publishes the session's writes, but keeps a file it deleted when the
+    source's copy changed since, and fails without the measurement.
+    ``pattern`` limits both directions: the sandbox gets only the files it
+    matches, and a file the session writes outside it is not published, unless
+    ``copy_back_pattern`` says what comes back instead. ``pattern`` must match
+    every dependency input of a ``toolchain_profile``, and each
+    ``package.json`` and ``.npmrc`` of its npm projects. A coding-product run
+    needs the defaults of all but ``copy_back_scope``, and a ``sync_back``
+    other than ``"never"``.
 
     With ``git_baseline`` (the default) the sandbox's copy is committed to an
     ephemeral local Git repository right after copy-in, as with
@@ -1955,7 +1958,7 @@ class BrokeredSandboxCodingEnvironmentFactory(EnvironmentFactory):
             workspace_repository=self.workspace_repository,
             release_sandbox=None if reuse_key is None else self._releaser(reuse_key),
             # A reused sandbox already holds an earlier copy; send only what differs.
-            # Telling what differs needs the source revisions, which "overwrite" doesn't take.
+            # Telling what differs needs the source revisions, which only this policy takes.
             copy_in_scope=(
                 "changed"
                 if reset_workspace and self.source_conflict_policy == "require_revision"
