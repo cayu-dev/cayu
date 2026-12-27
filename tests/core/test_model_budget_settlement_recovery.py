@@ -171,7 +171,7 @@ class _CrashBeforeFirstSettlementEventStore(InMemorySessionStore):
 
 class _LoseFirstReconciliationAcknowledgement(InMemoryBudgetLedger):
     def __init__(self) -> None:
-        super().__init__(reservation_ttl_seconds=1)
+        super().__init__()
         self.crash_enabled = True
 
     async def reconcile(self, **kwargs):
@@ -1380,7 +1380,7 @@ def test_recovery_reconstructs_event_after_ledger_commit_without_redispatch() ->
     async def scenario() -> None:
         session_id = "sess_model_budget_event_recovery"
         store = _CrashBeforeFirstSettlementEventStore()
-        ledger = InMemoryBudgetLedger(reservation_ttl_seconds=1)
+        ledger = InMemoryBudgetLedger()
         provider = _CompletedProvider()
         await _run_until_process_loss(_app(store, ledger, provider), session_id)
 
