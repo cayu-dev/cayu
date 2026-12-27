@@ -352,6 +352,8 @@ def _valid_denied_approval(denial: Any) -> bool:
         and all(type(denial.get(field)) is str for field in _DENIED_APPROVAL_STRING_FIELDS)
         and (denial.get("reason") is None or type(denial.get("reason")) is str)
         and (denial.get("resolved_by") is None or type(denial.get("resolved_by")) is dict)
+        and type(denial.get("metadata", {})) is dict
+        and type(denial.get("metadata_truncated", False)) is bool
         and type(denial.get("result")) is dict
     )
 

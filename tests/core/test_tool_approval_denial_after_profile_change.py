@@ -5,6 +5,13 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from tests.core.session_store_conformance.support import (
+    _close_store,
+    _open_store,
+    _reopen_store,
+    conformance_postgres_dsn,  # noqa: F401 - needed by ``session_store_case``
+    session_store_case,  # noqa: F401 - fixture
+)
 from tests.core.test_human_review import (
     CONTEXT,
     ApprovalPolicy,
@@ -45,6 +52,7 @@ from cayu.sessions.records import SessionStatus, SessionStatusConflict
 from cayu.sessions.requests import ResumeRequest
 from cayu.tools import AlwaysRequireApprovalToolPolicy
 from cayu.tools.policy import GuardedToolPolicy
+from cayu.vaults.redaction import SecretRedactor
 
 
 def _deny(requested, reason: str = "Not a bug.") -> object:
@@ -304,5 +312,65 @@ def test_denial_retry_and_terminal_recovery_share_failure_event(monkeypatch, rec
         assert failures[0].event.payload["reason"] == "tool_approval_denied_after_profile_change"
         await app.aclose()
         await original.aclose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_stranded_denial_keeps_its_metadata(monkeypatch, session_store_case, restarted):  # noqa: F811
+    """As any other denial does, also when a restart comes before its event is written."""
+
+    metadata = {"ticket": "BUG-7", "note": "seen with hunter2", "log": ["line"] * 20_000}
+
+    async def scenario():
+        store = await _open_store(session_store_case)
+
+        def app(tool=None):
+            return _app(store, tool=tool, secret_redactor=SecretRedactor(("hunter2",)))
+
+        async def denied(session_id, tool=None):
+            _use_cayu(monkeypatch, "0.15.0")
+            requested = await _pause(app(), session_id)
+            _use_cayu(monkeypatch, "0.16.0")
+            request = _deny(requested).model_copy(
+                update={"session_id": session_id, "metadata": metadata}
+            )
+            return request, app(tool)
+
+        try:
+            request, same = await denied("goes-on")
+            usual = await _collect(same.resolve_tool_approval(request))
+            request, changed = await denied("stranded", _FileBug(behavior_version="2"))
+            if restarted:
+                with monkeypatch.context() as patch:
+
+                    async def lost(*args):
+                        raise ConnectionError("lost")
+
+                    patch.setattr(
+                        type(changed._incomplete_recovery),
+                        "_publish_stranded_approval_denial",
+                        lost,
+                    )
+                    with pytest.raises(ConnectionError):
+                        await _collect(changed.resolve_tool_approval(request))
+                store = await _reopen_store(session_store_case, store)
+                changed = app(_FileBug(behavior_version="2"))
+            stranded = await _collect(changed.resolve_tool_approval(request))
+            assert stranded[-1].payload["error_type"] == "SessionAbandoned"
+            payloads = [
+                event.payload
+                for events in (usual, stranded)
+                for event in events
+                if event.type is EventType.TOOL_CALL_APPROVAL_DENIED
+            ]
+            assert len(payloads) == 2
+            kept = [(p["reason"], p["metadata"], p["metadata_truncated"]) for p in payloads]
+            assert kept[0] == kept[1]
+            assert kept[1][1]["ticket"] == "BUG-7" and kept[1][2] is True
+            assert "hunter2" not in str(await store.load_events("stranded"))
+            assert "hunter2" not in str(await store.load_checkpoint("stranded"))
+        finally:
+            await _close_store(store)
 
     asyncio.run(scenario())

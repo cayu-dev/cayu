@@ -8021,14 +8021,13 @@ class IncompleteSessionRecovery:
             for call in pending_approval.tool_calls
             if call.tool_call_id == pending_approval.tool_call_id
         )
-        public_request = request.model_copy(
-            update=approval_support.public_resolution_audit_fields(
-                secret_resolution_scope=pending_approval.secret_resolution_scope,
-                reason=request.reason,
-                metadata={},
-                redactor=self._secret_redactor,
-            )
+        public_audit = approval_support.public_resolution_audit_fields(
+            secret_resolution_scope=pending_approval.secret_resolution_scope,
+            reason=request.reason,
+            metadata=request.metadata,
+            redactor=self._secret_redactor,
         )
+        public_request = request.model_copy(update=public_audit)
         result = approval_support.approval_denied_tool_result(
             public_request,
             approval=pending_approval,
@@ -8042,7 +8041,7 @@ class IncompleteSessionRecovery:
             "tool_name": pending_approval.tool_name,
             "model_step_id": pending_approval.model_step_id,
             "model_attempt_id": pending_approval.model_attempt_id,
-            "reason": public_request.reason,
+            **public_audit,
             "resolved_by": resolution_actor_payload(request.resolved_by),
             "resolution_request_digest": approval_support.approval_resolution_request_digest(
                 request
@@ -8124,6 +8123,12 @@ class IncompleteSessionRecovery:
                         "tool_call_id": denial["tool_call_id"],
                         "approval_required": True,
                         "reason": denial["reason"],
+                        **{
+                            # A record that an earlier Cayu wrote doesn't have them.
+                            key: copy_durable_json_value(denial[key], key)
+                            for key in ("metadata", "metadata_truncated")
+                            if key in denial
+                        },
                         "resolved_by": denial["resolved_by"],
                         "expired": False,
                         "result": copy_durable_json_value(denial["result"], "result"),

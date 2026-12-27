@@ -903,7 +903,7 @@ provider's name, and so does `/api/resume`.
 A denial always settles. When the change can't be adopted, or the session's
 execution deadline passed while the approval waited, the paused round can't
 continue, so a denial ends the session instead of continuing it: nothing runs,
-`tool.call.approval_denied` is recorded with the person and reason as usual, and
+`tool.call.approval_denied` is recorded with the person, reason and metadata as usual, and
 the session fails with `error_type: "SessionAbandoned"` and `reason:
 "tool_approval_denied_after_profile_change"` (or
 `"tool_approval_denied_after_deadline"`). The settle answers 200 with a `deny`
