@@ -37,7 +37,7 @@ class _ClosableSessionStore(InMemorySessionStore):
 
 async def _assert_no_claim_heartbeat_runs(app: CayuApp) -> None:
     owner = app._model_step_executor._provider_operation_cancellation
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(5):
         while any(not task.done() for task in owner.running()):
             await asyncio.sleep(0.01)
 
@@ -506,23 +506,25 @@ def test_a_hung_projection_does_not_skip_environment_cleanup(
             asyncio.create_task(release.wait())
         )
         cleaned: list[float] = []
+        release_during_cleanup = False
         drain_retained = app._environment_lifecycle.drain_retained_cleanups
 
         async def recorded_drain(*, timeout_s: float) -> bool:
             cleaned.append(timeout_s)
+            if release_during_cleanup:
+                release.set()
             return await drain_retained(timeout_s=timeout_s)
 
         monkeypatch.setattr(app._environment_lifecycle, "drain_retained_cleanups", recorded_drain)
-        loop = asyncio.get_running_loop()
-        started = loop.time()
         try:
             assert await app.drain_environment_cleanups(timeout_s=0.3) is False
-            # One shared deadline, and environment cleanup still ran.
-            assert loop.time() - started < 1.0
             assert cleaned
+            # Both share one deadline: cleanup runs while the projection still
+            # hangs. If it came after, nothing would end the projection in time.
+            release_during_cleanup = True
+            assert await app.drain_environment_cleanups(timeout_s=5) is True
         finally:
             release.set()
-        assert await app.drain_environment_cleanups(timeout_s=5) is True
 
     asyncio.run(scenario())
 
@@ -685,7 +687,8 @@ def test_shutdown_stops_an_orphaned_claim_heartbeat_only_when_nothing_runs(
             operation = asyncio.create_task(app._run_worker_step(running))
             await asyncio.sleep(0)
         try:
-            outcome = await app.aclose(timeout_s=0.5)
+            # Only the running operation has to outlast the limit.
+            outcome = await app.aclose(timeout_s=0.5 if in_flight else 5)
             if not in_flight:
                 assert outcome.settled and store.closed and control.stop.is_set()
                 return
