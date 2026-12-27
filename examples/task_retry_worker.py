@@ -33,7 +33,7 @@ from cayu.tasks import (
     TaskRetryPolicy,
     TaskRetrySeriesDisposition,
     TaskStatus,
-    run_task_worker,
+    run_task_worker_until_idle,
 )
 
 
@@ -61,26 +61,17 @@ async def _attempt(_app: CayuApp, task: Task, _worker_id: str) -> TaskRetryAttem
 async def _run_worker(database: Path, worker_id: str) -> int:
     store = SQLiteTaskStore(database)
     app = CayuApp(task_store=store, enable_logging=False)
-    stop = asyncio.Event()
-
-    async def stop_when_idle() -> None:
-        await asyncio.sleep(0.05)
-        stop.set()
-
-    stop_task = asyncio.create_task(stop_when_idle())
     try:
-        return await run_task_worker(
+        result = await run_task_worker_until_idle(
             app,
             store,
             _attempt,
             worker_id=worker_id,
             query=TaskQuery(type="document-refresh"),
-            poll_interval_s=0.01,
-            stop=stop,
             max_tasks=1,
         )
+        return result.handled
     finally:
-        await stop_task
         await store.close()
 
 

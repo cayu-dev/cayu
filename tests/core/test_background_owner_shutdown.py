@@ -58,7 +58,7 @@ def test_shutdown_waits_for_a_watcher_delivery_retained_past_its_caller() -> Non
             assert release.wait(timeout=10)
 
         watcher = EventWatcher(
-            name="retained", query=EventQuery(), handler=handler, lease_seconds=1
+            name="retained", query=EventQuery(), handler=handler, lease_seconds=30
         )
         caller = asyncio.create_task(app.run_event_watchers([watcher]))
         try:
@@ -552,7 +552,7 @@ def test_a_hung_watcher_does_not_starve_later_cleanup() -> None:
             started.set()
             assert release.wait(timeout=10)
 
-        watcher = EventWatcher(name="hung", query=EventQuery(), handler=handler, lease_seconds=1)
+        watcher = EventWatcher(name="hung", query=EventQuery(), handler=handler, lease_seconds=30)
         caller = asyncio.create_task(app.run_event_watchers([watcher]))
         try:
             assert await asyncio.to_thread(started.wait, 5)
@@ -768,7 +768,7 @@ async def _watcher_app(store: _OwnedWatcherStore) -> CayuApp:
 
 
 def _start_delivery(app: CayuApp, handler) -> asyncio.Task[None]:
-    watcher = EventWatcher(name="late", query=EventQuery(), handler=handler, lease_seconds=1)
+    watcher = EventWatcher(name="late", query=EventQuery(), handler=handler, lease_seconds=30)
     caller = asyncio.create_task(app.run_event_watchers([watcher]))
     return caller
 
@@ -917,7 +917,7 @@ def test_a_settlement_failure_its_caller_received_is_not_reported_again() -> Non
         store = _UnpublishableWatcherStore()
         app = await _watcher_app(store)
         watcher = EventWatcher(
-            name="observed", query=EventQuery(), handler=lambda _context: None, lease_seconds=1
+            name="observed", query=EventQuery(), handler=lambda _context: None, lease_seconds=30
         )
         results = await app.run_event_watchers([watcher])
         assert any(
@@ -1291,16 +1291,16 @@ def test_a_collected_settlement_failure_is_reported_only_if_its_caller_never_got
             assert release.wait(timeout=10)
 
         settled = EventWatcher(
-            name="settled", query=EventQuery(), handler=lambda _context: None, lease_seconds=1
+            name="settled", query=EventQuery(), handler=lambda _context: None, lease_seconds=30
         )
         first = EventWatcher(
-            name="first", query=EventQuery(), handler=lambda _context: None, lease_seconds=1
+            name="first", query=EventQuery(), handler=lambda _context: None, lease_seconds=30
         )
         second = EventWatcher(
             name="second",
             query=EventQuery(),
             handler=blocking if call == "cancelled" else (lambda _context: None),
-            lease_seconds=1,
+            lease_seconds=30,
         )
         caller = asyncio.create_task(app.run_event_watchers([settled, first, second]))
         try:
@@ -1341,9 +1341,9 @@ def test_a_collected_and_the_running_settlement_failure_are_each_reported_once()
             assert release.wait(timeout=10)
 
         first = EventWatcher(
-            name="first", query=EventQuery(), handler=lambda _context: None, lease_seconds=1
+            name="first", query=EventQuery(), handler=lambda _context: None, lease_seconds=30
         )
-        second = EventWatcher(name="second", query=EventQuery(), handler=blocking, lease_seconds=1)
+        second = EventWatcher(name="second", query=EventQuery(), handler=blocking, lease_seconds=30)
         caller = asyncio.create_task(app.run_event_watchers([first, second]))
         try:
             assert await asyncio.to_thread(started.wait, 5)

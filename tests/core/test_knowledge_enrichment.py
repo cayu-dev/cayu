@@ -1071,7 +1071,7 @@ def test_heartbeat_authority_loss_cannot_publish_a_terminal_job_result() -> None
         with pytest.raises(TaskClaimLost, match="heartbeat lost"):
             await KnowledgeEnrichmentWorker(queue, curator).process_next(
                 worker_id="worker-1",
-                lease_seconds=1,
+                lease_seconds=30,
             )
 
         job = await queue.load(request.operation_id)

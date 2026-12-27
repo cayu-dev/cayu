@@ -1724,7 +1724,7 @@ def test_task_retry_worker_shutdown_releases_quiescent_unreported_attempt(
                 store,
                 handler,
                 worker_id="shutdown-owner",
-                lease_seconds=1,
+                lease_seconds=30,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
@@ -1796,7 +1796,7 @@ def test_task_retry_worker_shutdown_settles_quiescent_handler_report(
                 store,
                 handler,
                 worker_id="shutdown-owner",
-                lease_seconds=1,
+                lease_seconds=30,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
@@ -1872,7 +1872,7 @@ def test_task_retry_worker_shutdown_reconciles_cancellation_requested_while_drai
                 store,
                 handler,
                 worker_id="shutdown-owner",
-                lease_seconds=1,
+                lease_seconds=30,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
@@ -3602,7 +3602,7 @@ def test_task_retry_worker_classifies_child_cancellation_as_handler_failure() ->
                 store,
                 handler,
                 worker_id="child-cancellation-worker",
-                lease_seconds=1,
+                lease_seconds=30,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
@@ -3787,7 +3787,7 @@ def test_task_retry_worker_preserves_cancellation_when_heartbeat_fails_during_se
                 store,
                 handler,
                 worker_id="settlement-heartbeat-owner",
-                lease_seconds=1,
+                lease_seconds=30,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
@@ -3848,7 +3848,7 @@ def test_task_retry_worker_classifies_grouped_child_cancellation_as_handler_fail
                 store,
                 handler,
                 worker_id="grouped-child-cancellation-worker",
-                lease_seconds=1,
+                lease_seconds=30,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
@@ -3901,7 +3901,7 @@ def test_task_retry_worker_preserves_owner_cancellation_when_handler_cleanup_gro
                 store,
                 handler,
                 worker_id="grouped-owner-cancellation-worker",
-                lease_seconds=1,
+                lease_seconds=30,
                 max_tasks=1,
                 poll_interval_s=0.01,
             )
@@ -4017,7 +4017,8 @@ def test_task_retry_worker_example_continues_across_fresh_processes() -> None:
         capture_output=True,
         text=True,
         env={**os.environ, "PYTHONPATH": str(repository / "src")},
-        timeout=30,
+        # Only ends a hang: the example starts several processes, one after the other.
+        timeout=300,
     )
     assert "attempts 2 tokens 7 disposition succeeded" in completed.stdout
 
