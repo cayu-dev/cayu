@@ -13,8 +13,7 @@ The entry holds who denied it, when, the reason the outcome had, the subject and
 fingerprint. It has no expiry: it holds until someone archives or deletes it, also after
 the proposal's session is deleted, and across a restart when the knowledge store is
 durable. So an application needs no table of rejected proposals. The proposed arguments
-aren't kept in it. Where the outcome has no reason (``ToolApprovalRequest`` says in which
-environments), every denial there gets the ``default_kind``.
+aren't kept in it. A denial without a reason gets the ``default_kind``.
 """
 
 from __future__ import annotations

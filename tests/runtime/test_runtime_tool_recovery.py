@@ -1086,6 +1086,7 @@ def test_cayu_app_recover_tool_round_completed_outcome_resumes_without_unknown(
     recovery_message = (
         "manual-recovery-secret-canary" if dynamic_scope else "side effect verified externally"
     )
+    recovery_reason = "checked with the provider"
     environment = (
         Environment(
             EnvironmentSpec(name="dynamic"),
@@ -1119,8 +1120,8 @@ def test_cayu_app_recover_tool_round_completed_outcome_resumes_without_unknown(
                     "tool_execution_boundary": "posix_process",
                     "tool_timeout_strength": "hard_process_deadline",
                 },
-                reason=recovery_message,
-                metadata={"provided": recovery_message},
+                reason=recovery_reason,
+                metadata={"provided": recovery_reason},
                 resolved_by=ResolutionActor(
                     subject="operator@example.com",
                     tenant="tenant-a",
@@ -1160,10 +1161,8 @@ def test_cayu_app_recover_tool_round_completed_outcome_resumes_without_unknown(
     )
     assert durable_recovered.payload["result"]["content"] == expected_content
     assert durable_recovered.payload["result"]["is_error"] is False
-    assert durable_recovered.payload["reason"] == (None if dynamic_scope else recovery_message)
-    assert durable_recovered.payload["metadata"] == (
-        {} if dynamic_scope else {"provided": recovery_message}
-    )
+    assert durable_recovered.payload["reason"] == recovery_reason
+    assert durable_recovered.payload["metadata"] == {"provided": recovery_reason}
     assert recovered.payload["resolved_by"] == {
         "subject": "operator@example.com",
         "tenant": "tenant-a",

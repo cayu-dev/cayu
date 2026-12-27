@@ -98,6 +98,7 @@ def test_tool_approval_recovery_events_carry_resolved_by_and_expiry_stamp(
     recovery_message = (
         "approval-recovery-secret-canary" if dynamic_scope else "side effect completed externally"
     )
+    recovery_reason = "checked with the provider"
     store = FailingTerminalToolEventStore()
     tool = PureRecordingTool()
     provider = FakeProvider(
@@ -179,8 +180,8 @@ def test_tool_approval_recovery_events_carry_resolved_by_and_expiry_stamp(
                 outcome=ToolApprovalRecoveryOutcome.COMPLETED,
                 message=recovery_message,
                 structured={"provided": recovery_message},
-                reason=recovery_message,
-                metadata={"provided": recovery_message},
+                reason=recovery_reason,
+                metadata={"provided": recovery_reason},
                 resolved_by=_reviewer_actor(),
             ),
         )
@@ -191,7 +192,7 @@ def test_tool_approval_recovery_events_carry_resolved_by_and_expiry_stamp(
     resumed = next(event for event in recovery_events if event.type == EventType.SESSION_RESUMED)
     assert resumed.payload["resolved_by"]["subject"] == "reviewer@example.com"
     assert resumed.payload["expired"] is True
-    assert resumed.payload["reason"] == (None if dynamic_scope else recovery_message)
+    assert resumed.payload["reason"] == recovery_reason
     recovered = next(
         event
         for event in recovery_events
@@ -201,10 +202,8 @@ def test_tool_approval_recovery_events_carry_resolved_by_and_expiry_stamp(
     assert recovered.payload["resolved_by"]["subject"] == "reviewer@example.com"
     assert recovered.payload["resolved_by"]["source"] == "request"
     assert recovered.payload["expired"] is True
-    assert recovered.payload["reason"] == (None if dynamic_scope else recovery_message)
-    assert recovered.payload["metadata"] == (
-        {} if dynamic_scope else {"provided": recovery_message}
-    )
+    assert recovered.payload["reason"] == recovery_reason
+    assert recovered.payload["metadata"] == {"provided": recovery_reason}
     expected_content = (
         "Externally verified tool output is unavailable because the invocation "
         "secret scope could not be reconstructed."

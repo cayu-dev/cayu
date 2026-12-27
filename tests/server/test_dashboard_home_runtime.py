@@ -819,10 +819,7 @@ def test_inbox_explicitly_claims_its_own_interrupted_task_continuation(
             return
         assert response.status_code == 200, response.text
         assert response.json()["replayed"] is False
-        expected_reason = (
-            None if boundary in {"dynamic_scope", "unknown_scope"} else decision["reason"]
-        )
-        assert response.json()["item"]["settlement"]["reason"] == expected_reason
+        assert response.json()["item"]["settlement"]["reason"] == decision["reason"]
         retry = _settle(client, item["id"], "signer", **decision, task_continuation="claim")
         assert retry.status_code == 200, retry.text
         assert retry.json()["replayed"] is True

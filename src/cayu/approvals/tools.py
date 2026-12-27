@@ -164,12 +164,15 @@ class ToolApprovalRequest(BaseModel):
     into a table so that a restart can replay it. A copy is right when the decision has to
     outlive its session (``cayu guide long-running``, "Keep an outcome after its session").
 
-    What it may not keep: the event has the redacted ``reason`` and bounded ``metadata``
-    only when the call's environment has a static secret scope. With a vault, a credential
-    proxy or an environment factory that doesn't declare that scope it has neither. The
-    arguments can be missing after the call settled (see ``ToolCallProposalOutcome``);
-    ``CayuApp.inspect_decided_approval`` still shows the proposed ones that your human review
-    policy names. Keep your own copy of the reason and metadata if you must show them later.
+    The event has the ``reason`` and bounded ``metadata``, also when the environment has a
+    vault. What the application's ``secret_redactor`` recognizes is redacted there. A
+    vault's value isn't recognized, even if a tool of the same session has used it, so
+    don't put a secret into either: it would stay in the event.
+
+    What it may not keep: the arguments can be missing after the call settled (see
+    ``ToolCallProposalOutcome``). ``CayuApp.inspect_decided_approval`` still shows the
+    proposed ones that your human review policy names. With a vault, the policy must also
+    attest that they are safe to show.
 
     Sending an equal request again after the call settled runs nothing, and a different
     one is refused. The limit: when work stops after the decision is stored but

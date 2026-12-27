@@ -8021,9 +8021,13 @@ class IncompleteSessionRecovery:
             for call in pending_approval.tool_calls
             if call.tool_call_id == pending_approval.tool_call_id
         )
-        static_scope = pending_approval.secret_resolution_scope == "static"
         public_request = request.model_copy(
-            update={"reason": request.reason if static_scope else None, "metadata": {}}
+            update=approval_support.public_resolution_audit_fields(
+                secret_resolution_scope=pending_approval.secret_resolution_scope,
+                reason=request.reason,
+                metadata={},
+                redactor=self._secret_redactor,
+            )
         )
         result = approval_support.approval_denied_tool_result(
             public_request,

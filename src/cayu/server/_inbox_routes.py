@@ -1159,7 +1159,7 @@ def inbox_operations(
             artifacts=result.get("artifacts") or [],
         )
         # An answer read back that rebuilds under none of its attributions (a reviewed
-        # one, or one whose reason was withheld) can't be restated either.
+        # one, or one whose recorded reason was redacted) can't be restated either.
         return replace(question, answer=answer, attributions=() if answer is None else attributions)
 
     def claimed_answer(
@@ -1909,8 +1909,8 @@ def inbox_operations(
                 detail=(
                     "answer isn't the answer this question already received: send exactly "
                     "that answer. One given with a review, structured data, artifacts or other "
-                    "metadata, or whose reason the audit withheld, can't be restated, so its "
-                    "call can only be dismissed."
+                    "metadata, or whose recorded reason was redacted or withheld, can't be "
+                    "restated, so its call can only be dismissed."
                 ),
             )
         return answer
@@ -2096,7 +2096,7 @@ def inbox_operations(
         reason replays, and anything else is refused with who settled it.
 
         The call's terminal event records the decision as a private digest, since the
-        secret-scope policy can withhold the reason from the public settlement.
+        reason in the public settlement is redacted.
         """
 
         if state is None:

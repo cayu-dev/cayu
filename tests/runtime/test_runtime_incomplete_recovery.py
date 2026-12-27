@@ -577,22 +577,17 @@ def test_ambiguous_policy_acknowledgement_is_retried_without_execution_or_decisi
         )
         assert blocked.payload["decision"] == "ambiguous"
         assert blocked.payload["requested_decision"] == "approve"
-        expected_reason = "Continue safely without this side effect." if scope == "static" else None
+        expected_reason = "Continue safely without this side effect."
         assert blocked.payload["resolution_reason"] == expected_reason
         assert blocked.payload["resolved_by"] == {
             "subject": "operator-7",
             "tenant": "tenant-1",
             "source": "request",
         }
-        if scope == "static":
-            assert blocked.payload["metadata_truncated"] is True
-        else:
-            assert blocked.payload["metadata"] == {}
-            assert "metadata_truncated" not in blocked.payload
+        assert blocked.payload["metadata_truncated"] is True
         serialized_metadata = json.dumps(blocked.payload["metadata"])
         assert secret not in serialized_metadata
-        if scope == "static":
-            assert "[REDACTED_SECRET]" in serialized_metadata
+        assert "[REDACTED_SECRET]" in serialized_metadata
         assert first[-1].type is EventType.SESSION_INTERRUPTED
 
         conflicting = await collect_tool_approval_events(

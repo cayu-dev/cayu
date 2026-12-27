@@ -12,6 +12,7 @@ from cayu._validation import (
     copy_durable_record,
 )
 from cayu.approvals.actors import expiry_resolution_actor, recovery_resolution_actor
+from cayu.approvals.authorization_grants import TOOL_AUTHORIZATION_GRANT_METADATA_KEY
 from cayu.approvals.revisions import (
     APPROVAL_REVISION_METADATA_KEY,
     validate_approval_revision_metadata,
@@ -28,6 +29,7 @@ from cayu.approvals.tools import (
     pending_tool_call_for_approval_event,
     resolution_actor_payload,
 )
+from cayu.approvals.user_input import USER_INPUT_DECISION_REASON_KEY
 from cayu.context.structured_output import public_structured_output_payload
 from cayu.events import (
     Event,
@@ -298,6 +300,38 @@ def checkpoint_with_approval_resolution_intent(
     return copied
 
 
+# What Cayu writes into a resolution's metadata that is the decision itself: the fields that
+# are published under every secret scope, or None for all of them.
+_PUBLIC_RESOLUTION_METADATA: Mapping[str, frozenset[str] | None] = MappingProxyType(
+    {
+        # The routing beside these comes from the policy, which can derive it from arguments.
+        BUSINESS_APPROVAL_RESOLUTION_METADATA_KEY: frozenset(
+            {"kind", "outcome", "approver_id", "approver_tier", "condition_text"}
+        ),
+        TOOL_AUTHORIZATION_GRANT_METADATA_KEY: frozenset({"grant_id", "scope_kind", "scope_id"}),
+        APPROVAL_REVISION_METADATA_KEY: None,
+        USER_INPUT_DECISION_REASON_KEY: None,
+    }
+)
+
+
+def _metadata_without_private_output(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Keep the application's keys, and of Cayu's own only those that are known as public."""
+
+    public: dict[str, Any] = {}
+    for key, value in metadata.items():
+        if key.startswith(("cayu:", "cayu.")):
+            if key not in _PUBLIC_RESOLUTION_METADATA:
+                continue
+            fields = _PUBLIC_RESOLUTION_METADATA[key]
+            if fields is not None:
+                if type(value) is not dict:
+                    continue
+                value = {name: item for name, item in value.items() if name in fields}
+        public[key] = value
+    return public
+
+
 def public_resolution_audit_fields(
     *,
     secret_resolution_scope: SecretResolutionScope,
@@ -305,12 +339,19 @@ def public_resolution_audit_fields(
     metadata: dict[str, Any],
     redactor: SecretRedactor,
 ) -> dict[str, Any]:
-    """Project operator audit text only with positive static-scope evidence."""
+    """Project what a person wrote with a decision, whatever the secret scope.
+
+    What the application's ``secret_redactor`` recognizes is redacted; a vault's value isn't
+    recognized. Unlike policy output, a person's own words aren't derived from private
+    arguments, so a vault is no reason to withhold them. What Cayu adds to the metadata from
+    the policy is withheld as policy output is, unless the scope is static.
+    """
 
     if secret_resolution_scope != "static":
-        return {"reason": None, "metadata": {}}
+        metadata = _metadata_without_private_output(metadata)
+
     return {
-        "reason": reason,
+        "reason": None if reason is None else redactor.redact_text(reason),
         **bounded_resolution_metadata_payload(metadata, redactor=redactor),
     }
 

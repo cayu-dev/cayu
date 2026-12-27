@@ -406,8 +406,9 @@ def reconciliation_attribution(
 
     It goes on the validated receipt and the terminal event; the start and observation
     events are exact evidence of the effect record and never carry it. The reason is
-    published as manual recovery publishes it: only under a static secret scope. The
-    private digest of both lets the person's identical retry replay either way.
+    published as manual recovery publishes it, redacted by the application's
+    ``secret_redactor``. The private digest of both lets the person's identical retry
+    replay either way.
     """
     if request.resolved_by is None and request.reason is None:
         return {}

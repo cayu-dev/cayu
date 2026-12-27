@@ -815,11 +815,12 @@ dispatched work has drained; it does not prove a tool has stopped.
 
 Answer reasons use the documented `UserInputResponse.metadata` key
 `cayu.user_input.decision_reason`. It is included in the existing exact answer
-and recovery digests. Approval and answer operator text is published in events
-and settlement views only when the pause has positive `static` secret-scope
-evidence. Dynamic or unknown scope withholds that text, including after manual
-recovery; `settlement.reason` is null. This does not remove the private exact
-request binding: a different reason still conflicts on replay. Recovery must
+and recovery digests. The reason a person gives with an approval, a denial, an answer or a
+manual recovery is published in events and settlement views, also when the environment
+has a vault. What the application's `secret_redactor` recognizes is redacted there. A
+vault's value isn't recognized, even if a tool of the same session has used it, so don't put
+a secret into a reason: it stays in the event. The exact
+request is bound privately: a different reason conflicts on replay. Recovery must
 retain the answer metadata; its separate `reason` still describes the recovery.
 Knowledge keep reasons are part of the exact reviewed-approval annotations.
 Reviewed drops atomically publish an archived revision and its exact publication
@@ -934,7 +935,7 @@ resumed with the answer on record, so the recovery reuses it. When that answer c
 be read back, `recovery.answer_required` is true for an external call, so send the
 question's `answer` too: exactly as it was given, since it keeps the identity and
 reason of whoever gave it (one given with a review, structured data, artifacts or other
-metadata, or whose reason was withheld, can't be restated, and answers 422; nor can one
+metadata, or whose recorded reason was withheld or redacted, can't be restated, and answers 422; nor can one
 an authenticated caller with auth claims gave before this release). A call with no
 effect record in an answered question's round takes `outcome` and `message` when the
 accepted answer can be read back; otherwise it lists only `dismiss`. Dismissing it is
@@ -950,8 +951,8 @@ POST /api/inbox/{item_id}/settle
 
 `reason` is required. The person and reason are recorded on the call's terminal
 event (`resolved_by`, `reason`), and the settlement reads `decision: "recover"`
-with them. As for a manual recovery, the reason is published only when the call's
-secret scope is static; otherwise `reason` is null. The settle answers once the call's result is durable; the session goes on
+with them. As for a manual recovery, the reason is published, redacted by
+the application's `secret_redactor`. The settle answers once the call's result is durable; the session goes on
 in the background. With `ProxyIdentityAuth`, recovering requires a `full_access`
 role, as dismissing does, whether or not evidence is given.
 

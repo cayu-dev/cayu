@@ -859,28 +859,26 @@ def dynamic_scope(monkeypatch):
 
 
 @pytest.mark.parametrize("crashed", [("lookup", "succeeded")], indirect=True)
-def test_a_reconciliation_under_a_dynamic_scope_withholds_the_reason(crashed, dynamic_scope):
+def test_a_reconciliation_under_a_dynamic_scope_records_the_reason(crashed, dynamic_scope):
     client, app, sid, _ledger = crashed
     [item] = _items(client, "signer")
     recovered = _settle(client, item["id"], "signer", decision="recover", reason="Look it up.")
     assert recovered.status_code == 200, recovered.text
     settlement = recovered.json()["item"]["settlement"]
-    assert (settlement["decided_by"]["subject"], settlement["reason"]) == ("signer", None)
+    assert (settlement["decided_by"]["subject"], settlement["reason"]) == ("signer", "Look it up.")
     events = _portal(client).call(app.session_store.load_events, sid)
     [validated] = [e for e in events if e.type is EventType.TOOL_EFFECT_RECEIPT_VALIDATED]
     [terminal] = _terminal(client, app, sid)
     for event in (validated, terminal):
         assert event.payload["resolved_by"]["subject"] == "signer"
-        assert "reason" not in event.payload
-    # The receipt is shown as the events record it, and the reason stays withheld.
+        assert event.payload["reason"] == "Look it up."
+    # The receipt is shown as the events record it.
     shown = client.get(f"/api/inbox/{item['id']}", headers=_as("bystander")).json()
     assert shown["settlement"]["evidence"] == _recorded_evidence(terminal)
-    assert shown["settlement"]["reason"] is None
-    assert "Look it up." not in json.dumps(shown)
-    assert "Look it up." not in json.dumps([e.payload for e in events])
+    assert shown["settlement"]["reason"] == "Look it up."
 
 
-def test_a_recovery_whose_reason_is_withheld_succeeds_and_replays(dynamic_scope) -> None:
+def test_a_recovery_under_a_dynamic_scope_records_its_reason_and_replays(dynamic_scope) -> None:
     app, tool = _lost_terminal_app()
     with TestClient(create_server(app, config=ServerConfig.protected(_authenticate))) as client:
         _portal(client).call(_lose_the_terminal, app)
@@ -894,7 +892,7 @@ def test_a_recovery_whose_reason_is_withheld_succeeds_and_replays(dynamic_scope)
         recovered = _settle(client, item["id"], "signer", **body)
         assert recovered.status_code == 200, recovered.text
         assert recovered.json()["replayed"] is False
-        assert recovered.json()["item"]["settlement"]["reason"] is None
+        assert recovered.json()["item"]["settlement"]["reason"] == "The fact is stored."
         again = _settle(client, item["id"], "signer", **body)
         assert again.status_code == 200, again.text
         assert again.json()["replayed"] is True

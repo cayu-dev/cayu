@@ -49,11 +49,11 @@ and the decision and who made it until you delete the session. With SQLite or Po
 stores all of it survives a restart, so don't copy it into a table of your own. Read a
 decision from the session's `tool.call.approved` or `tool.call.approval_denied` event.
 
-Two things can be missing there. The event has the person's reason and metadata only
-when the call's environment has a static secret scope: not with a vault, a credential
-proxy, or an environment factory that doesn't declare one. A denied call's event doesn't
-have its arguments; `app.inspect_decided_approval(...)` reads them back (below). Keep your
-own copy of the reason if you must show it later.
+The event has the person's reason and metadata, redacted by the application's
+`secret_redactor`. A vault's value isn't recognized there, even if a tool of the same session
+has used it, so tell people not to put a secret into a reason. A denied call's event doesn't
+have its arguments; `app.inspect_decided_approval(...)` reads them back (below),
+with a vault only the ones your review policy attests.
 
 A process can also die after the decision is stored and before the tool starts. Then the
 call waits, decided and not run, until you finish it. You don't need the request again:

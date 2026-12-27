@@ -1207,8 +1207,8 @@ async def _run_approval_resolution_scenario() -> None:
             tool_round_id=approval.payload["tool_round_id"],
             tool_call_id=approval.payload["tool_call_id"],
             decision=ToolApprovalDecision.APPROVE,
-            reason=secret,
-            metadata={"provided": secret},
+            reason="looks right",
+            metadata={"ticket": 12},
         ),
     )
 
@@ -1220,10 +1220,11 @@ async def _run_approval_resolution_scenario() -> None:
         next(event for event in resumed if event.type is EventType.SESSION_RESUMED).payload[
             "reason"
         ]
-        is None
+        == "looks right"
     )
-    assert approved.payload["reason"] is None
-    assert approved.payload["metadata"] == {}
+    # The person's own words are kept. The arguments stay out of everything public.
+    assert approved.payload["reason"] == "looks right"
+    assert approved.payload["metadata"] == {"ticket": 12}
     assert secret not in repr(resumed)
     assert secret not in repr(sink.events)
     assert secret not in repr(await store.load_transcript("late-secret-approval"))

@@ -9218,8 +9218,8 @@ class RecoveryCoordinator:
         ``approved_with_changes`` marks a gating call a person approved with
         changed arguments: its receipt terminal begins with the notice and
         carries the marker, before it is persisted and its result digested.
-        ``secret_resolution_scope`` is the paused round's, which decides whether the
-        person's reason is published, as for manual recovery.
+        ``secret_resolution_scope`` is the paused round's, for publishing the person's
+        attribution as manual recovery does.
         """
         invocation_context._validate()
         invocation_context.with_admitted_session(session)

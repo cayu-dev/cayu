@@ -226,12 +226,12 @@ def test_a_grant_that_the_decision_did_not_ask_for_is_refused(
 @pytest.mark.parametrize("closed", [False, True])
 @pytest.mark.parametrize("scope", ToolAuthorizationGrantScopeKind)
 @pytest.mark.parametrize("caller", [_Python, _Http])
-@pytest.mark.parametrize("audit", ["whole", "left out", "cut off"])
+@pytest.mark.parametrize("audit", ["whole", "with a vault", "cut off"])
 def test_a_repeat_is_recognised_whatever_the_approvals_event_shows(
     tmp_path, audit, caller, scope, closed
 ) -> None:
-    # The event is for people: with a vault it has no metadata, and long metadata is cut.
-    vault = StaticVault({"key": "obviously-fake"}) if audit == "left out" else None
+    # The event is for people: long metadata is cut there, with a vault or without.
+    vault = StaticVault({"key": "obviously-fake"}) if audit == "with a vault" else None
     harness = _harness(tmp_path, vault=vault)
     note = {"checks": "x" * 12 * 1024} if audit == "cut off" else {"checks": "x"}
     ask = caller(harness, note)
@@ -250,7 +250,7 @@ def test_a_repeat_is_recognised_whatever_the_approvals_event_shows(
     events = asyncio.run(harness.sessions.load_events("s1"))
     (approved,) = [event for event in events if event.type == EventType.TOOL_CALL_APPROVED]
     shown = TOOL_AUTHORIZATION_GRANT_METADATA_KEY in approved.payload["metadata"]
-    assert shown is (audit == "whole")
+    assert shown is (audit != "cut off")
 
 
 @pytest.mark.parametrize("caller", [_Python, _Http])

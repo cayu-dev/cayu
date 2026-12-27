@@ -3099,6 +3099,7 @@ def test_recover_user_input_supplies_outcome_and_completes(
     counting = _CountingTool()
     session_id = f"s_rec_{'dynamic' if dynamic_scope else 'static'}"
     recovery_message = "manual-recovery-secret-canary" if dynamic_scope else "recovered externally"
+    reason = "Checked in the other system"
 
     class ObserveManualRecovery(RuntimeHook):
         def __init__(self) -> None:
@@ -3176,8 +3177,8 @@ def test_recover_user_input_supplies_outcome_and_completes(
                     answer="a",
                     structured={"answer_detail": "safe"},
                     metadata={
-                        "provided": recovery_message,
-                        "cayu.user_input.decision_reason": recovery_message,
+                        "provided": reason,
+                        "cayu.user_input.decision_reason": reason,
                     },
                 )
             )
@@ -3199,10 +3200,10 @@ def test_recover_user_input_supplies_outcome_and_completes(
                     # the recovered sibling result. Keep the answer unrelated so this test
                     # isolates the manual-recovery publication boundary.
                     structured={"answer_detail": "safe"},
-                    reason=recovery_message,
+                    reason=reason,
                     metadata={
-                        "provided": recovery_message,
-                        "cayu.user_input.decision_reason": recovery_message,
+                        "provided": reason,
+                        "cayu.user_input.decision_reason": reason,
                     },
                 )
             )
@@ -3225,18 +3226,15 @@ def test_recover_user_input_supplies_outcome_and_completes(
         tool_call_id="call_1",
         pause_id=private_input_id,
     )
-    assert private_recovered_tool_event.payload["reason"] == (
-        None if dynamic_scope else recovery_message
-    )
-    assert private_recovered_tool_event.payload["metadata"] == (
-        {}
-        if dynamic_scope
-        else {"provided": recovery_message, "cayu.user_input.decision_reason": recovery_message}
-    )
+    assert private_recovered_tool_event.payload["reason"] == reason
+    assert private_recovered_tool_event.payload["metadata"] == {
+        "provided": reason,
+        "cayu.user_input.decision_reason": reason,
+    }
     resumed_reason = next(
         event for event in recovered if event.type == EventType.SESSION_RESUMED
     ).payload["reason"]
-    assert resumed_reason == (None if dynamic_scope else recovery_message)
+    assert resumed_reason == reason
     assert recovered[-1].type == EventType.SESSION_COMPLETED
     assert counting.calls == 0  # the recovered tool was never re-executed
     assert observer.arguments
