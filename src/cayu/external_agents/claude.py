@@ -259,7 +259,16 @@ class ClaudeAgentAdapter:
                     permission_mode="default",
                     allowed_tools=[],
                     can_use_tool=permission,
-                    hooks={"PreToolUse": [sdk.HookMatcher(hooks=[pre_tool])]},
+                    # Without a timeout Claude Code gives up on the hook after ten minutes and
+                    # refuses the call, although a person may still be deciding.
+                    hooks={
+                        "PreToolUse": [
+                            sdk.HookMatcher(
+                                hooks=[pre_tool],
+                                timeout=context.execution_deadline.remaining_seconds(),
+                            )
+                        ]
+                    },
                     setting_sources=list(self.setting_sources),
                     include_partial_messages=True,
                     # Guest diagnostics bypass recorder policy and can contain

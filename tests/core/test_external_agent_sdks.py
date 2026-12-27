@@ -83,6 +83,8 @@ def test_claude_observations_deduplicate_usage_and_gate_every_tool(
             assert result["hookSpecificOutput"]["permissionDecision"] == "allow"
         denied = await hook({"tool_name": "Read", "tool_input": {"path": "other"}}, "call", {})
         assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
+        # Claude Code waits for a decision as long as the run may take.
+        assert 0 < options.hooks["PreToolUse"][0].timeout <= 20
         assert options.include_partial_messages
         assert callable(options.stderr)
         options.stderr("private guest diagnostic must not enter service logs")

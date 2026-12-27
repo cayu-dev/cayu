@@ -415,6 +415,90 @@ def test_claude_adapter_runs_the_installed_sdk_through_a_local_launch(
     assert asyncio.run(_wait_gone(record["descendant"]))
 
 
+# What the CLI does when a hook takes longer than its timeout: it takes the request back,
+# refuses the call, and goes on.
+_GIVES_UP = """
+timeout = initialize["request"]["hooks"]["PreToolUse"][0]["timeout"]
+send({"type": "control_request", "request_id": "late", "request": {
+    "subtype": "hook_callback", "callback_id": hook, "tool_use_id": "toolu_late",
+    "input": {"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {}}}})
+while not os.path.exists("asked"):
+    time.sleep(0.01)
+send({"type": "control_cancel_request", "request_id": "late"})
+while not os.path.exists("decided"):
+    time.sleep(0.01)
+# The next answer is read in order, so one to the late request would come before it.
+arguments = {"file_path": "README.md"}
+send({"type": "control_request", "request_id": "next", "request": {
+    "subtype": "hook_callback", "callback_id": hook, "tool_use_id": "toolu_next",
+    "input": {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": arguments}}})
+answered = receive()["response"]["request_id"]
+with open("gave-up.json", "w") as output:
+    json.dump({"timeout": timeout, "answered": answered}, output)
+arguments = {"file_path": "README.md"}
+"""
+
+
+def test_a_decision_after_claude_code_gave_up_allows_nothing(tmp_path):
+    """The approver is told, by a cancellation, and the CLI hears no late answer."""
+    if os.environ.get(_REQUIRE_SDK_ENV) != "1":
+        pytest.importorskip("claude_agent_sdk")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    start = 'arguments = {"file_path": "README.md"}\n'
+    assert _FAKE_CLAUDE.count(start) == 1
+    source = _FAKE_CLAUDE.replace(start, _GIVES_UP)
+    cli = _cli(tmp_path, "import time\n" + source, "claude")
+    approved = asyncio.Event()
+    outcomes = []
+
+    async def authorize(name, _arguments, call_id):
+        if name == "Write":
+            (checkout / "asked").touch()
+            try:
+                await approved.wait()
+            except asyncio.CancelledError:
+                outcomes.append("told")
+                # The person says yes all the same.
+                approved.set()
+                (checkout / "decided").touch()
+                raise
+        outcomes.append(call_id)
+        return True
+
+    async def scenario():
+        app = CayuApp(
+            session_store=SQLiteSessionStore(tmp_path / "sessions.db"),
+            task_store=SQLiteTaskStore(tmp_path / "tasks.db"),
+            enable_logging=False,
+        )
+        try:
+            result = await run_external_agent(
+                app,
+                RunRequest(
+                    agent_name="claude-local",
+                    messages=[Message.text("user", "go")],
+                    execution_deadline=ExecutionDeadline.after(3600),
+                ),
+                ClaudeAgentAdapter(
+                    model="claude-test",
+                    launch=lambda _context: local_agent_launch(cli=str(cli), cwd=checkout),
+                ),
+                prompt="go",
+                authorize=authorize,
+            )
+            assert result.output == "No problems found."
+        finally:
+            await app.aclose()
+
+    asyncio.run(asyncio.wait_for(scenario(), 50))
+    record = json.loads((checkout / "gave-up.json").read_text())
+    assert record["answered"] == "next"
+    # In seconds, and longer than the ten minutes Claude Code waits by default.
+    assert 3000 < record["timeout"] <= 3600
+    assert outcomes == ["told", "toolu_next", "toolu_1"]
+
+
 def _option_values(argv: list[str], flag: str) -> list[str]:
     """Return each value given for flag, whether as "--flag=value" or as "--flag value".
 

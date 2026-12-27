@@ -1267,6 +1267,34 @@ An approval can be resolved through Cayu's normal dashboard/API while the live
 SDK waits. Revocation joins in-flight calls; later approvals cannot execute a
 native tool once the external caller has left or the service has restarted.
 
+**How long a decision may take.** `authorize` may wait as long as the run's deadline allows,
+with both CLIs. Cayu tells Claude Code so, which would otherwise refuse a call after ten
+minutes. If a CLI gives up on a request by itself, `authorize` is cancelled, and a decision
+that comes later runs nothing.
+
+A tool that the CLI calls over MCP is different: the CLI has a time limit for the whole call,
+and the wait for an approval counts. By default Claude Code gives up after 60 seconds without a
+response from an HTTP server. Codex documents 60 seconds too; the version we tried waited five
+minutes. If a person approves your native tools, raise the limit in the CLI's MCP
+configuration, for example to the run's deadline:
+
+```python
+seconds = math.ceil(context.execution_deadline.remaining_seconds())
+
+# Claude Code: milliseconds, in the server's entry in mcp_servers.
+mcp_servers = {
+    "native": {
+        "type": "http",
+        "url": capability.mcp_url,
+        "headers": {"Authorization": f"Bearer {capability.token}"},
+        "timeout": seconds * 1000,
+    }
+}
+
+# Codex: seconds, beside the server's other codex_config_overrides.
+timeout_override = f"mcp_servers.native.tool_timeout_sec={seconds}"
+```
+
 ## CLI exit after the answer
 
 Both adapters give the CLI transport 0.25 seconds to exit naturally after its
