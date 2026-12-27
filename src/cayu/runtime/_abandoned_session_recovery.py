@@ -28,6 +28,8 @@ from cayu.tasks.records import Task, TaskStatus
 # Why a takeover interrupted the session of a lost owner, until its continuation settles it.
 ABANDONED_EXECUTION_RECOVERED = "continuation_recovered_abandoned_execution"
 
+ORPHAN_RECONCILED_FIELD = "orphan_reconciled"
+
 
 def takeover_interrupts(checkpoint: dict[str, Any] | None) -> bool:
     """Whether the stop a checkpoint still holds is one a takeover began."""
@@ -86,6 +88,8 @@ class AbandonedExecution:
     finishes_takeover: bool = False
     retain_recovery_run_epoch: Callable[[int], None] | None = None
     expired_attached_task: _ExpiredAttachedTaskAuthority | None = None
+    # Whether this is the reconciliation of an orphan, which nobody asked to stop.
+    reconciles_orphan: bool = False
 
     def require_matches(self, session: Session) -> None:
         if (session.id, session.instance_id, session.run_epoch) != (
@@ -109,6 +113,7 @@ def _abandoned_execution(
     finishes_takeover: bool = False,
     retain_recovery_run_epoch: Callable[[int], None] | None = None,
     expired_attached_task: Task | None = None,
+    reconciles_orphan: bool = False,
 ) -> Iterator[None]:
     # Only the private task-worker entrance passes its store-resolved claim.
     # Request metadata and identical durable session values cannot mint it.
@@ -127,6 +132,7 @@ def _abandoned_execution(
             finishes_takeover,
             retain_recovery_run_epoch,
             task_authority,
+            reconciles_orphan,
         )
     )
     try:
@@ -153,6 +159,22 @@ def abandoned_execution_takeover(session: Session) -> bool:
         current.session_id,
         current.session_instance_id,
     )
+
+
+def orphan_reconciliation_mark(session: Session) -> dict[str, Any]:
+    """What only the reconciliation of an orphan adds to the interruption it writes.
+
+    A recovery's ``reason`` and ``metadata`` are its caller's words and prove nothing.
+    """
+
+    current = _ABANDONED_EXECUTION.get()
+    if (
+        current is None
+        or not current.reconciles_orphan
+        or not abandoned_execution_takeover(session)
+    ):
+        return {}
+    return {ORPHAN_RECONCILED_FIELD: True}
 
 
 def abandoned_attached_task_takeover(session: Session) -> bool:

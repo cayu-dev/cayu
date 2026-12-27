@@ -44,14 +44,13 @@ def require_open_admission(status: str, checkpoint: object, *, admit_idle: bool 
     way: the run that set it has already decided that the queue is empty. So does a session that
     was closed for good, since no run is ever admitted to it again.
     """
-    from cayu.sessions._abandonment_checkpoint import ABANDONED_SESSION_CHECKPOINT_KEY
+    from cayu.sessions._abandonment_checkpoint import require_not_closed
     from cayu.sessions._completion_finalization import (
         PENDING_COMPLETION_FINALIZATION_CHECKPOINT_KEY,
     )
-    from cayu.sessions.records import SessionClosedConflict, SessionStatusConflict
+    from cayu.sessions.records import SessionStatusConflict
 
-    if isinstance(checkpoint, dict) and ABANDONED_SESSION_CHECKPOINT_KEY in checkpoint:
-        raise SessionClosedConflict("A closed session takes no messages.")
+    require_not_closed(checkpoint, "A closed session takes no messages.")
     if not admit_idle and status not in {"pending", "running"}:
         raise SessionStatusConflict(
             "Session messages may be enqueued only while a session is pending or running."

@@ -2847,6 +2847,8 @@ session reports the same.
   settles its model stage with `provider_effect_outcome_unknown`. A call that never
   reached its provider is settled as failed before any effect, and its reservations
   released. The call is never made again.
+- The abandonment record's `stop_requested` says whether someone had asked the run to stop
+  before its worker was lost, since the session then fails instead of ending `interrupted`.
 - A background provider operation is cancelled through the registered provider's
   `ProviderOperationAdapter`, recorded with `provider_operation.cancel_requested` and
   `provider_operation.cancel_resolved` as interruption records it. A confirmed
@@ -10890,6 +10892,87 @@ use a new session id to redo it. Both errors subclass `RunOnceRefused`, a `Value
 caller created the session in the meantime, `run_once` answers from that session.
 When the session was deleted, `run_once` raises `RunOnceSessionDeleted`, also a
 `RunOnceRefused`.
+
+`run_once(app, request, attempts=N)` allows the work `N` sessions in all, over every
+call, and returns the first attempt that completed or the last one that didn't.
+Attempt 1 has `request.session_id`; attempt `n` has
+`run_once_attempt_id(session_id, n)`, which is `<session_id>~attempt-<n>`. Attempts
+run one after another, and creating a session id once in the store decides which of
+two callers runs an attempt. The other one gets `RunOnceSessionNotFinished`.
+
+- The stored sessions alone decide whether another attempt may start. An exception in the
+  caller's own stream doesn't: after a lost acknowledgement or a lost lease, the stored
+  outcome is the answer.
+- Another attempt starts only if the last one ended by itself and received nothing but this
+  request. It is then closed for good: it can be read or forked, not resumed.
+- These endings count, when the stored state says so: `session.failed` with the run's own
+  `failure_evidence`; `session.interrupted` with `limit_reached`; `session.interrupted` with
+  `runtime_interrupted` for a closed event stream or a cancelled task (`abandoned`) or a
+  reconciled orphan (`orphan_reconciled`); and the abandonment record of an orphan settled
+  without its environment, when its `stop_requested` is `false`. Any other ending is
+  returned, one added later included. The runtime alone writes these fields. A `reason` or
+  `metadata` that a caller gave decides nothing, whatever it says.
+- An attempt received nothing else when its events are the run's own: one
+  `interaction.started`, and no event of a resume, a message, a decision, a fork or an
+  export. An event type that Cayu doesn't know, an application's own included, counts as
+  something received. A dispatch still waiting in the queue has not arrived: it fails with
+  `SessionClosedConflict` once the session is closed.
+- An attempt that left something open is returned too: a waiting approval, answer, child or
+  wake; an external call without a final effect record; a background model request that was
+  cut off; an unfinished task; a session below it, a fork included, that didn't complete; a
+  workspace copy-back that is owed; or a sandbox from an environment factory whose removal
+  isn't on record. The `custom.cayu.environment.allocation` events are that record. They
+  cover what the session's own factory allocates recoverably, so an attempt that was given a
+  shared or brokered sandbox, or one from a factory without recoverable allocation, is
+  returned. An environment registered as it is belongs to the application and doesn't count.
+- Closing writes an abandonment record with the reason `superseded` and the next session's
+  id in `next_session_id`. A tool round the session still held moves from the checkpoint
+  into the record's `tool_round`. The status and the last event stay as they were, and no
+  event is added.
+  `SessionStore.close_ended_session` writes it only if the session's instance, status, run
+  epoch and last event sequence are the ones the decision was read from; otherwise the
+  decision starts over. A store without that method gets no further attempt.
+- Whoever tries to continue or message the closed session gets a `SessionClosedConflict`
+  that names the next one. Cayu's stores themselves refuse to set a session `running` that
+  was closed for good, by whatever way the request came. If the caller stops between the closing and the next attempt,
+  the next call starts it.
+- A new attempt is a new session to the budget ledger. The model call that a lost or
+  cancelled attempt left unanswered has its reservations charged once, at their reserved
+  amount, before that attempt's interaction can close, so they are neither open nor
+  released when the next attempt reserves its own. A budget without a `reservation` counts
+  only calls that reported their usage. `limits` and a default `causal_budget_id` belong
+  to one attempt; a `causal_budget_id` set on the request spans them all.
+- An attempt without a settled outcome is first settled by the steps of
+  `CayuApp.reconcile_orphaned_sessions`, without its inactivity window: only
+  when the store attests that its execution owner is lost, or when its committed
+  outcome was never published and no live owner is publishing it. Settling fences
+  the old run. The stored outcome is then read again.
+- Without that evidence (a live owner, a `PENDING` session, a session store without
+  execution leases) it raises `RunOnceSessionNotFinished`, and no attempt starts. So it
+  does while another process, such as a worker's own sweep, is settling that session.
+- A mismatch is raised, and a setup failure that created no session is returned;
+  neither uses an attempt.
+- The sessions and the receipts of deleted ones are the only record of the attempts. The
+  last attempt that left either one decides; every attempt before it was used, whatever is
+  left of it:
+
+  | The last attempt with a trace | The answer |
+  | --- | --- |
+  | None | The work is new, and attempt 1 runs. |
+  | Its session is stored | Its outcome. After a failure as above the next attempt runs, unless `attempts` are used up. |
+  | Only its deletion's receipt is left | `RunOnceSessionDeleted`; nothing runs. |
+
+  That also holds when `attempts` is lower than in an earlier call, 1 included: an attempt
+  past the count still answers, and none starts after it.
+- Retention and `SessionStore.delete_session` leave no trace, so an attempt they removed
+  runs again unless a later one is left. Delete the attempts of a piece of work together.
+- `SessionStore.last_run_once_attempt` finds that attempt in one read, however many are
+  allowed. A store that doesn't implement it can run work with `attempts=1` only; more
+  raise `NotImplementedError`. When the work is done, a call costs that read, one
+  `load` and the events of the attempt that completed.
+- `request.execution_deadline` covers all attempts, and none starts after it has
+  passed. `request.limits` apply to each attempt. A request with a `task_id` raises
+  `ValueError` when `attempts` is more than one.
 
 When a caller already has a loaded transcript, `final_output_text(transcript)`
 returns the concatenated text from the most recent assistant message that

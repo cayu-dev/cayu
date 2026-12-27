@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from cayu.events import EventType
+from cayu.events import Event, EventType
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.records import EventRecord
 from cayu.sessions.store import SessionStore
@@ -157,14 +157,22 @@ async def _events(session_store: SessionStore, session_id: str) -> list[EventRec
 
 
 def _evidence(session_id: str, records: Iterable[EventRecord]) -> SessionEnvironmentEvidence:
+    return evidence_from_events(session_id, (record.event for record in records))
+
+
+def evidence_from_events(session_id: str, events: Iterable[Event]) -> SessionEnvironmentEvidence:
+    """The same for events that were read already. Those of other types may be among them."""
+
     start_stored = False
     allocations: list[dict[str, Any]] = []
     bindings: list[dict[str, Any]] = []
     # Each environment's start of a factory that nothing has answered for yet.
     starts: dict[str | None, dict[str, Any]] = {}
 
-    for record in records:
-        event, payload = record.event, record.event.payload
+    for event in events:
+        if event.type not in _EVENT_TYPES:
+            continue
+        payload = event.payload
         kind, environment = EventType(event.type), event.environment_name
         if kind is EventType.SESSION_STARTED:
             start_stored = True

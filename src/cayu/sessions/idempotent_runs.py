@@ -12,9 +12,10 @@ from typing import TYPE_CHECKING, Literal
 
 from cayu.events import Event, EventType, event_with_durable_sequence
 from cayu.resource_access import _runtime_owned_store_access, current_binding
+from cayu.sessions._run_attempt_ids import attempt_prefix
 from cayu.sessions.event_queries import EventQuery
 from cayu.sessions.outcomes import RunOutcome, run_to_completion
-from cayu.sessions.records import Session, SessionStatus
+from cayu.sessions.records import Session, SessionStatus, _require_bounded_session_id
 
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
@@ -126,7 +127,21 @@ def _deleted_run(session_id: str) -> RunOnceSessionDeleted:
     )
 
 
-async def run_once(app: CayuApp, request: RunRequest) -> RunOutcome:
+def run_once_attempt_id(session_id: str, attempt: int) -> str:
+    """The session id ``run_once(..., attempts=N)`` gives one attempt, counted from 1.
+
+    The first attempt keeps ``session_id``; attempt 2 of ``report-7`` is
+    ``report-7~attempt-2``.
+    """
+
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError("A run_once attempt must be an integer of at least 1.")
+    if attempt == 1:
+        return session_id
+    return _require_bounded_session_id(f"{attempt_prefix(session_id)}{attempt}", "session_id")
+
+
+async def run_once(app: CayuApp, request: RunRequest, *, attempts: int = 1) -> RunOutcome:
     """Run ``request`` unless its session already ran, and return the outcome.
 
     ``request.session_id`` is required and names the work:
@@ -149,10 +164,41 @@ async def run_once(app: CayuApp, request: RunRequest) -> RunOutcome:
     piece of work its own session id. A setup failure is not stored, so its
     reused outcome has no ``error_detail``.
 
+    ``attempts`` is how many sessions this work may use in all, over every call.
+    With more than one, ``run_once`` returns the first attempt that completed, or
+    the last one that didn't:
+
+    - Attempts run one after another, each a new session named by
+      :func:`run_once_attempt_id`. Later calls read the earlier attempts back.
+    - Another attempt starts only if the last one ended by itself and received nothing but
+      this request. It is then closed for good: it can be read or forked, not resumed.
+      ``cayu guide lost-worker`` lists what counts. Any other attempt is returned: continue
+      it under ``outcome.session_id``, or use a new session id to do the work after all.
+    - An attempt whose worker is provably gone (its execution lease lapsed or its
+      process died) is first settled as ``CayuApp.reconcile_orphaned_sessions``
+      settles it, so the old worker can't write to it any more. Without that proof
+      :class:`RunOnceSessionNotFinished` is raised, as for one that is still running.
+    - :class:`RunOnceMismatch`, and a setup failure that created no session, end
+      the call and use no attempt.
+    - No further attempt starts once ``request.execution_deadline`` has passed; it
+      covers all attempts, while ``request.limits`` apply to each.
+    - The last attempt that left a trace answers, also when earlier ones are gone or
+      ``attempts`` is lower than before. If it was deleted, :class:`RunOnceSessionDeleted` is
+      raised. Retention leaves no trace: an attempt it removed runs again unless a later one
+      is left, and with all of them gone the work starts anew.
+
+    A new attempt starts from the beginning, so its tools may repeat effects of an
+    earlier one. A request attached to a task can't have more than one attempt.
+
     Under scoped access a deleted session's ID is refused like one that another subject's
     session has: the outcome is ``FAILED``, says that the session already exists, and
     nothing was run.
     """
+    if request.session_id is not None:
+        # Refuse a bad count or id before any run.
+        run_once_attempt_id(request.session_id, attempts)
+        if attempts > 1 or await _made_more_attempts(app, request.session_id):
+            return await _run_attempts(app, request, request.session_id, attempts)
     return await run_call_once(app, request, own_call=False)
 
 
@@ -175,10 +221,98 @@ async def run_call_once(app: CayuApp, request: RunRequest, *, own_call: bool) ->
         if session is None:
             await refuse_deleted_run(app, session_id, own_call=own_call)
             return outcome
-    return await _stored_outcome(app, session, request)
+    outcome, _, _ = await _stored_outcome(app, session, request)
+    return outcome
 
 
-async def _stored_outcome(app: CayuApp, session: Session, request: RunRequest) -> RunOutcome:
+async def _run_attempts(
+    app: CayuApp, request: RunRequest, session_id: str, attempts: int
+) -> RunOutcome:
+    if request.task_id is not None and attempts > 1:
+        raise ValueError(
+            "run_once can't make several attempts for a request with a task_id: a task "
+            "belongs to one session. Leave out task_id, or retry the task."
+        )
+    from cayu.runtime._own_ending import close_for_next, ended_by_itself
+
+    ran: RunOutcome | None = None
+    started = 0
+    settled: set[str] = set()
+    while True:
+        # The last attempt that left a trace decides. Every one before it was used and closed
+        # for good, whatever is left of it, and also when it is past ``attempts``.
+        last = await _last_attempt(app, session_id)
+        used, retired = (0, False) if last is None else last
+        if ran is not None and used < started:
+            return ran  # Setup failed before the session existed.
+        following = used + 1
+        if used:
+            name = run_once_attempt_id(session_id, used)
+            newest = None if retired else await app.session_store.load(name)
+            if newest is None:
+                await refuse_deleted_run(app, name)
+                if ran is not None and used == started:
+                    return ran
+                if current_binding() is None:
+                    continue  # Deleted since its trace was read, without a receipt.
+                # Not the caller's to read. The store refuses the ID, and says no more.
+                following = used
+            else:
+                try:
+                    outcome, events, last_sequence = await _stored_outcome(app, newest, request)
+                except RunOnceSessionNotFinished as refused:
+                    if name not in settled:
+                        # Settle it if its worker is provably gone, and read everything again.
+                        settled.add(name)
+                        await app._reconcile_orphaned_session(newest)
+                        continue
+                    if ran is not None and ran.session_id == name and ran.events and ran.error:
+                        refused.add_note(f"This call's own run of it raised: {ran.error}")
+                    raise
+                if (
+                    outcome.ok
+                    or used >= attempts
+                    or request.execution_deadline.expired
+                    or not await ended_by_itself(app, newest, events)
+                ):
+                    return outcome
+                next_name = run_once_attempt_id(session_id, following)
+                try:
+                    if not await close_for_next(app, newest, last_sequence, next_name):
+                        continue  # Somebody continued or messaged it meanwhile.
+                except NotImplementedError:
+                    return outcome  # A store that can't close it can't rule out a second run.
+        # The store creates an id once, so of two callers here only one runs it.
+        named = request.model_copy(
+            update={"session_id": run_once_attempt_id(session_id, following)}
+        )
+        ran = await run_to_completion(app, named)
+        started = following
+        if ran.ok:
+            return ran
+
+
+async def _last_attempt(app: CayuApp, session_id: str) -> tuple[int, bool] | None:
+    # A tool may repeat its call, but the receipts are the runtime's to read.
+    async with _runtime_owned_store_access():
+        return await app.session_store.last_run_once_attempt(session_id)
+
+
+async def _made_more_attempts(app: CayuApp, session_id: str) -> bool:
+    """Whether an earlier call was allowed more than one attempt, and made them."""
+
+    try:
+        last = await _last_attempt(app, session_id)
+    except NotImplementedError:
+        return False  # Such a store never held a second attempt.
+    return last is not None and last[0] > 1
+
+
+async def _stored_outcome(
+    app: CayuApp, session: Session, request: RunRequest
+) -> tuple[RunOutcome, list[Event], int]:
+    """The outcome of the latest run, with all events and the sequence of the last one."""
+
     from cayu.runtime._session_queries import query_all_event_records
 
     _require_matching_request(session, request)
@@ -204,12 +338,12 @@ async def _stored_outcome(app: CayuApp, session: Session, request: RunRequest) -
         ),
         0,
     )
-    events = events[start:]
+    latest = events[start:]
     # The status is written before the terminal event is published. Reuse only
     # when the latest invocation's own terminal event matches it; otherwise the
     # outcome (an approval id, say) would be incomplete.
     last = next(
-        (event.type for event in reversed(events) if event.type in _SESSION_BOUNDARY_EVENTS),
+        (event.type for event in reversed(latest) if event.type in _SESSION_BOUNDARY_EVENTS),
         None,
     )
     if last is None or _SESSION_BOUNDARY_EVENTS[last] is not session.status:
@@ -221,7 +355,8 @@ async def _stored_outcome(app: CayuApp, session: Session, request: RunRequest) -
             session.status,
             reason="its latest run's terminal event was never published",
         )
-    return RunOutcome.from_events(events, session_id=session.id)
+    outcome = RunOutcome.from_events(latest, session_id=session.id)
+    return outcome, events, records[-1].sequence
 
 
 def _require_matching_request(session: Session, request: RunRequest) -> None:

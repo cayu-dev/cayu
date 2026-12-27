@@ -114,6 +114,14 @@ def transcript_cursor(session_id: str) -> FollowRead:
     )
 
 
+def last_event_sequence(session_id: str) -> FollowRead:
+    return FollowRead(
+        "SELECT MAX(sequence) FROM cayu_events WHERE session_id = %s",
+        (session_id,),
+        lambda rows: rows[0][0],
+    )
+
+
 def operation_row(session_id: str, idempotency_key: str) -> FollowRead:
     """An operation record's raw row, or None."""
 

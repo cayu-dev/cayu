@@ -24,9 +24,15 @@ from cayu.runtime._cost_accounting import CostAccountingSnapshot
 from cayu.runtime._usage_accounting import UsageAccountingSnapshot
 from cayu.session_metadata import SummaryTone, summary_metadata
 from cayu.sessions import _deadline_replacement as deadline_replacement
-from cayu.sessions import _numbered_ids, creation_fence
+from cayu.sessions import _numbered_ids, _run_attempt_ids, creation_fence
 from cayu.sessions import _page_reads as page_reads
-from cayu.sessions._abandonment_checkpoint import refused_by_status
+from cayu.sessions._abandonment_checkpoint import (
+    ClosingAt,
+    SessionPosition,
+    abandonment_checkpoint_publication,
+    refused_by_status,
+    require_not_closed,
+)
 from cayu.sessions._access_rules import runtime_session_mutation, runtime_session_query
 from cayu.sessions._closure_records import (
     CLOSURE_INVENTORY_SUMMARY,
@@ -287,8 +293,8 @@ from cayu.sessions._operation_records import (
 from cayu.sessions._paired_writes import (
     OWED_OUTCOME_STATUSES,
     checkpoint_settling_owed_decision,
+    require_ending_may_change,
     require_owed_decision_authority,
-    require_owed_outcome_kept,
     unsettled_owed_decision,
 )
 from cayu.sessions._provider_operation_cancellation_claim import (
@@ -2363,6 +2369,16 @@ class SQLiteSessionStore(
         )
         return None if found is None else _numbered_ids.session_number(prefix, found)
 
+    async def last_run_once_attempt(self, session_id: str) -> tuple[int, bool] | None:
+        found = await self._run_read(
+            lambda connection: page_read_ops.last_run_once_attempt(connection, session_id)
+        )
+        if found is None:
+            return None
+        number = _run_attempt_ids.attempt_number(session_id, found[0])
+        assert number is not None
+        return number, found[1]
+
     async def load_session_lineages(self, session_ids: Sequence[str]) -> dict[str, SessionLineage]:
         page = page_reads.page_session_ids(session_ids)
         if await page_reads.page_reads_are_bounded():
@@ -3775,7 +3791,7 @@ class SQLiteSessionStore(
                 current = self._load_unlocked(session_id)
                 admission_source = current if to_status is SessionStatus.RUNNING else None
                 if current is not None and current.status in OWED_OUTCOME_STATUSES:
-                    require_owed_outcome_kept(
+                    require_ending_may_change(
                         current.status, to_status, self._load_checkpoint_unlocked(session_id)
                     )
                 placeholders = ", ".join("?" for _ in allowed_statuses)
@@ -3932,7 +3948,7 @@ class SQLiteSessionStore(
                         f"Session status transition not allowed: {loaded.status} -> {to_status}",
                     )
                 if loaded.status in OWED_OUTCOME_STATUSES:
-                    require_owed_outcome_kept(
+                    require_ending_may_change(
                         loaded.status, to_status, self._load_checkpoint_unlocked(session_id)
                     )
                 if to_status is SessionStatus.RUNNING:
@@ -4900,6 +4916,8 @@ class SQLiteSessionStore(
                     )
                 for owner in self._closure_lineage_owners_unlocked((session_id,)):
                     _check_closure_lineage_owner(owner, (session_id,))
+                if to_status is SessionStatus.RUNNING:
+                    require_not_closed(self._load_checkpoint_unlocked(session_id))
                 pending = self._connection.execute(
                     "SELECT 1 FROM cayu_session_message_queue "
                     "WHERE session_id = ? AND status = 'queued' LIMIT 1",
@@ -5182,6 +5200,8 @@ class SQLiteSessionStore(
                     raise SessionStatusConflict(
                         f"Session status transition not allowed: {loaded.status} -> {target_status}"
                     )
+                if target_status is SessionStatus.RUNNING:
+                    require_not_closed(current_checkpoint)
                 require_owed_decision_authority(
                     to_status=target_status,
                     checkpoint_mutation=checkpoint_mutation_request,
@@ -9369,6 +9389,22 @@ class SQLiteSessionStore(
                 raise
 
         await self._run_write(statement)
+
+    async def close_ended_session(
+        self, session_id: str, *, position: SessionPosition, record: dict[str, Any]
+    ) -> bool:
+        closing = ClosingAt(position, record)
+
+        def close(session: Session, checkpoint: dict[str, Any] | None) -> dict[str, Any] | None:
+            # On the transaction's own connection, which no other writer passes.
+            [last] = self._connection.execute(
+                "SELECT MAX(sequence) FROM cayu_events WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            return closing(session, checkpoint, last)
+
+        with abandonment_checkpoint_publication():
+            await self.transform_checkpoint(session_id, close)
+        return closing.closed
 
     async def transform_checkpoint(
         self,

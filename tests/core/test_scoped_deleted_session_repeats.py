@@ -27,6 +27,7 @@ from cayu.sessions import (
     SessionStatus,
     SessionStore,
     run_once,
+    run_once_attempt_id,
 )
 from cayu.sessions._access_rules import SessionAccessRule, SessionAccessScope, SessionAccessSelector
 from cayu.sessions.forks import ForkRequestConflict
@@ -214,6 +215,28 @@ def test_a_deleted_session_of_another_subject_answers_like_one_that_is_there(
                     with pytest.raises(RunOnceSessionDeleted):
                         await made.named(name, deleted)
                 made.policy.may()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_a_later_attempt_of_another_subject_tells_nothing_more(scoped, attempts) -> None:
+    async def scenario() -> None:
+        async with scoped() as made:
+            works = [f"work-{uuid4().hex}" for _ in range(2)]
+            for work in works:
+                await made.named("run_once", run_once_attempt_id(work, 2), FOREIGN)
+            deleted = run_once_attempt_id(works[1], 2)
+            assert (await made.app.delete_session(deleted, finished_only=False)).complete
+            done, answers = made.effects(), []
+            for work in works:
+
+                async def ask(ctx, work=work):
+                    return await run_once(made.app, made.request(work, OWN), attempts=attempts)
+
+                answers.append(made.answer(await made.inside(ask), work))
+            assert answers[0] == answers[1] and "already exists" in answers[0][1]
+            assert made.effects() == done
 
     asyncio.run(scenario())
 

@@ -24,9 +24,15 @@ from cayu.runtime._cost_accounting import CostAccountingSnapshot
 from cayu.runtime._usage_accounting import UsageAccountingSnapshot
 from cayu.session_metadata import SummaryTone, summary_metadata
 from cayu.sessions import _deadline_replacement as deadline_replacement
-from cayu.sessions import _numbered_ids, creation_fence
+from cayu.sessions import _numbered_ids, _run_attempt_ids, creation_fence
 from cayu.sessions import _page_reads as page_reads
-from cayu.sessions._abandonment_checkpoint import refused_by_status
+from cayu.sessions._abandonment_checkpoint import (
+    ClosingAt,
+    SessionPosition,
+    abandonment_checkpoint_publication,
+    refused_by_status,
+    require_not_closed,
+)
 from cayu.sessions._access_rules import runtime_session_mutation, runtime_session_query
 from cayu.sessions._closure_records import (
     CLOSURE_INVENTORY_SUMMARY,
@@ -311,8 +317,8 @@ from cayu.sessions._operation_records import (
 from cayu.sessions._paired_writes import (
     OWED_OUTCOME_STATUSES,
     checkpoint_settling_owed_decision,
+    require_ending_may_change,
     require_owed_decision_authority,
-    require_owed_outcome_kept,
     unsettled_owed_decision,
 )
 from cayu.sessions._provider_operation_cancellation_claim import (
@@ -1768,6 +1774,15 @@ class PostgresSessionStore(
         async with self._checked_read_cursor() as cur:
             found = await page_read_ops.last_numbered_session_id(cur, prefix, *bounds, retired=True)
         return None if found is None else _numbered_ids.session_number(prefix, found)
+
+    async def last_run_once_attempt(self, session_id: str) -> tuple[int, bool] | None:
+        async with self._checked_read_cursor() as cur:
+            found = await page_read_ops.last_run_once_attempt(cur, session_id)
+        if found is None:
+            return None
+        number = _run_attempt_ids.attempt_number(session_id, found[0])
+        assert number is not None
+        return number, found[1]
 
     async def load_session_lineages(self, session_ids: Sequence[str]) -> dict[str, SessionLineage]:
         page = page_reads.page_session_ids(session_ids)
@@ -3368,7 +3383,7 @@ class PostgresSessionStore(
                 for owner in await self._closure_lineage_owners(cur, (session_id,)):
                     _check_closure_lineage_owner(owner, (session_id,))
                 if admission_source.status in OWED_OUTCOME_STATUSES:
-                    require_owed_outcome_kept(
+                    require_ending_may_change(
                         admission_source.status,
                         to_status,
                         await self._load_checkpoint(cur, session_id),
@@ -3521,7 +3536,7 @@ class PostgresSessionStore(
                             f"Session status transition not allowed: {loaded.status} -> {to_status}",
                         )
                     if loaded.status in OWED_OUTCOME_STATUSES:
-                        require_owed_outcome_kept(
+                        require_ending_may_change(
                             loaded.status, to_status, await self._load_checkpoint(cur, session_id)
                         )
                     if to_status is SessionStatus.RUNNING:
@@ -4218,6 +4233,8 @@ class PostgresSessionStore(
                         raise SessionStatusConflict(
                             f"Session status transition not allowed: {loaded.status} -> {to_status}"
                         )
+                    if to_status is SessionStatus.RUNNING:
+                        require_not_closed(await self._load_checkpoint(cur, session_id))
                     await cur.execute(
                         "SELECT 1 FROM cayu_session_message_queue "
                         "WHERE session_id = %s AND status = 'queued' LIMIT 1",
@@ -4490,6 +4507,8 @@ class PostgresSessionStore(
                             "Session status transition not allowed: "
                             f"{loaded.status} -> {target_status}"
                         )
+                    if target_status is SessionStatus.RUNNING:
+                        require_not_closed(checkpoint)
                     require_owed_decision_authority(
                         to_status=target_status,
                         checkpoint_mutation=checkpoint_mutation_request,
@@ -8704,10 +8723,28 @@ class PostgresSessionStore(
                 await self._upsert_checkpoint(cur, session_id, replacement, updated_at)
             await conn.commit()
 
+    async def close_ended_session(
+        self, session_id: str, *, position: SessionPosition, record: dict[str, Any]
+    ) -> bool:
+        closing = ClosingAt(position, record)
+        with abandonment_checkpoint_publication():
+            await self._transform_checkpoint(
+                session_id, closing, locked_reads.last_event_sequence(session_id)
+            )
+        return closing.closed
+
     async def transform_checkpoint(
         self,
         session_id: str,
         checkpoint_transform: CheckpointTransform,
+    ) -> None:
+        await self._transform_checkpoint(session_id, checkpoint_transform)
+
+    async def _transform_checkpoint(
+        self,
+        session_id: str,
+        checkpoint_transform: Callable[..., dict[str, Any] | None],
+        *reads: locked_reads.FollowRead,
     ) -> None:
         session_id = require_clean_nonblank(session_id, "session_id")
         if checkpoint_transform is None:
@@ -8715,21 +8752,24 @@ class PostgresSessionStore(
         async with self._ready_connection() as conn:
             try:
                 async with conn.cursor() as cur:
-                    session, (updated_at, owners, current) = await self._load_for_update_then_read(
+                    session, found = await self._load_for_update_then_read(
                         cur,
                         session_id,
                         locked_reads.store_now(),
                         locked_reads.closure_owners((session_id,)),
                         locked_reads.checkpoint_for_transform(session_id),
+                        *reads,
                     )
                     if session is None:
                         raise KeyError(f"Session not found: {session_id}")
+                    updated_at, owners, current, *extra = found
                     _assert_session_run_epoch(session_id, session)
                     for owner in owners:
                         _check_closure_lineage_owner(owner, (session_id,))
                     transformed = checkpoint_transform(
                         session,
                         _copy_checkpoint_for_transform(current, session_id=session_id),
+                        *extra,
                     )
                     if transformed is not None:
                         transformed = (

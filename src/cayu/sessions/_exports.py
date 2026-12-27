@@ -668,6 +668,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "replace_session_user_metadata": ("cayu.sessions.records", "replace_session_user_metadata"),
     "run_to_completion": ("cayu.sessions.outcomes", "run_to_completion"),
     "run_once": ("cayu.sessions.idempotent_runs", "run_once"),
+    "run_once_attempt_id": ("cayu.sessions.idempotent_runs", "run_once_attempt_id"),
     "runtime_publication_checkpoint_mutation": (
         "cayu.sessions._checkpoint_mutations",
         "runtime_publication_checkpoint_mutation",
@@ -1123,6 +1124,7 @@ PUBLIC_NAMES = [
     "project_terminal_child_session_result",
     "replace_session_user_metadata",
     "run_once",
+    "run_once_attempt_id",
     "run_to_completion",
     "runtime_publication_checkpoint_mutation",
     "runtime_publication_checkpoint_value_digest",

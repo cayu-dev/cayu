@@ -94,7 +94,7 @@ from cayu.sessions import _memory_transcripts as memory_transcripts
 from cayu.sessions import _model_failover_rules as model_failover_rules
 from cayu.sessions import _model_stage_publication as model_stage_publication
 from cayu.sessions import _model_stage_rules as model_stage_rules
-from cayu.sessions import _numbered_ids
+from cayu.sessions import _numbered_ids, _run_attempt_ids
 from cayu.sessions import _operation_records as operation_record_rules
 from cayu.sessions import _page_reads as page_reads
 from cayu.sessions import _paired_writes as paired_writes
@@ -112,7 +112,13 @@ from cayu.sessions import records as session_record_rules
 from cayu.sessions import recovery as session_recovery_rules
 from cayu.sessions import requests as session_request_contracts
 from cayu.sessions import terminal_evidence as terminal_session_evidence
-from cayu.sessions._abandonment_checkpoint import refused_by_status
+from cayu.sessions._abandonment_checkpoint import (
+    ClosingAt,
+    SessionPosition,
+    abandonment_checkpoint_publication,
+    refused_by_status,
+    require_not_closed,
+)
 from cayu.sessions._checkpoint_mutations import (
     RuntimePublicationMutation,
     SessionRuntimePublicationConflict,
@@ -2314,6 +2320,21 @@ class InMemorySessionStore(
                 default=None,
             )
 
+    async def last_run_once_attempt(self, session_id: str) -> tuple[int, bool] | None:
+        async with self._lock:
+            return max(
+                (
+                    (number, retired)
+                    for ids, retired in (
+                        (self._sessions, False),
+                        (self._session_closure_receipt_counts, True),
+                    )
+                    for found in ids
+                    if (number := _run_attempt_ids.attempt_number(session_id, found)) is not None
+                ),
+                default=None,
+            )
+
     async def load_state(self, session_id: str) -> SessionStateSnapshot | None:
         session_id = require_clean_nonblank(session_id, "session_id")
         async with self._lock:
@@ -3055,7 +3076,7 @@ class InMemorySessionStore(
                 )
             if to_status is SessionStatus.RUNNING:
                 self._require_external_wait_admission_unlocked(session)
-            paired_writes.require_owed_outcome_kept(
+            paired_writes.require_ending_may_change(
                 session.status, to_status, self._checkpoints.get(session_id)
             )
 
@@ -3244,7 +3265,7 @@ class InMemorySessionStore(
                 )
             if to_status is SessionStatus.RUNNING:
                 self._require_external_wait_admission_unlocked(session)
-            paired_writes.require_owed_outcome_kept(
+            paired_writes.require_ending_may_change(
                 session.status, to_status, self._checkpoints.get(session_id)
             )
             from cayu.sessions._standing_admission import current_standing_admission
@@ -3585,6 +3606,8 @@ class InMemorySessionStore(
                 raise SessionStatusConflict(
                     f"Session status transition not allowed: {session.status} -> {to_status}"
                 )
+            if to_status is SessionStatus.RUNNING:
+                require_not_closed(self._checkpoints.get(session_id))
             if any(
                 (session_id, delivery_mode) in self._pending_session_messages
                 for delivery_mode in SessionMessageDeliveryMode
@@ -3811,6 +3834,8 @@ class InMemorySessionStore(
                 raise SessionStatusConflict(
                     f"Session status transition not allowed: {session.status} -> {target_status}"
                 )
+            if target_status is SessionStatus.RUNNING:
+                require_not_closed(current_checkpoint)
             paired_writes.require_owed_decision_authority(
                 to_status=target_status,
                 checkpoint_mutation=checkpoint_mutation_request,
@@ -7372,6 +7397,20 @@ class InMemorySessionStore(
             self._sessions[session_id] = session.model_copy(
                 update={"last_activity_at": self._ownership_clock()}
             )
+
+    async def close_ended_session(
+        self, session_id: str, *, position: SessionPosition, record: dict[str, Any]
+    ) -> bool:
+        closing = ClosingAt(position, record)
+
+        def close(session: Session, checkpoint: dict[str, Any] | None) -> dict[str, Any] | None:
+            events = self._events.get(session_id)
+            last = self._event_records_by_id[session_id, events[-1].id].sequence if events else None
+            return closing(session, checkpoint, last)
+
+        with abandonment_checkpoint_publication():
+            await self.transform_checkpoint(session_id, close)
+        return closing.closed
 
     async def transform_checkpoint(
         self,

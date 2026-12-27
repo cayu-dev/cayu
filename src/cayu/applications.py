@@ -9808,6 +9808,7 @@ class CayuApp(
             async for event in owned_stream:
                 yield await self._project_emitted_event_for_public_api(event)
 
+    @says_closed
     async def _recover_tool_round_private(
         self,
         request: ToolRoundRecoveryRequest | ToolEffectReconciliationRequest,

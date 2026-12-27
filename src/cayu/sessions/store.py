@@ -73,6 +73,10 @@ from cayu.sessions import _tool_round_publication_rules as tool_publication_rule
 from cayu.sessions import authority as session_authority_rules
 from cayu.sessions import event_delivery as session_event_rules
 from cayu.sessions import inspection as session_inspection_rules
+from cayu.sessions._abandonment_checkpoint import (
+    SessionPosition,
+    require_not_closed,
+)
 from cayu.sessions._execution_profile_checkpoint import (
     ActiveInvocationExecutionProfile,
     active_invocation_execution_profile_from_checkpoint,
@@ -1310,8 +1314,6 @@ class SessionStore(ABC):
             checkpoint: dict[str, Any] | None,
             now: datetime | None = None,
         ) -> dict[str, Any]:
-            from cayu.sessions._abandonment_checkpoint import require_not_closed
-
             require_not_closed(checkpoint)
             current_active_profile = active_invocation_execution_profile_from_checkpoint(checkpoint)
             if current_active_profile is not None and not (
@@ -5656,6 +5658,19 @@ class SessionStore(ABC):
         _numbered_ids.require_prefix(prefix)
         return self._no_receipts("last_retired_session_number", None)
 
+    async def last_run_once_attempt(self, session_id: str) -> tuple[int, bool] | None:
+        """The last ``run_once`` attempt at ``session_id`` that the store knows of, or ``None``.
+
+        Its number, and whether a deletion's receipt is all that is left of it. Attempts are
+        numbered as ``run_once_attempt_id`` names them. The answer is one consistent read of
+        the sessions and the receipts, whatever is missing before that attempt.
+        """
+
+        raise NotImplementedError(
+            f"{type(self).__name__} can't look up the attempts at a piece of work, which "
+            "run_once needs for more than one. Implement last_run_once_attempt."
+        )
+
     def _no_receipts(self, method: str, answer: _Answer) -> _Answer:
         if self.supports_session_closure_receipts:
             raise NotImplementedError(
@@ -6607,6 +6622,18 @@ class SessionStore(ABC):
         execute it on a worker thread. Returning ``None`` leaves the checkpoint
         unchanged.
         """
+
+    async def close_ended_session(
+        self, session_id: str, *, position: SessionPosition, record: dict[str, Any]
+    ) -> bool:
+        """Close an ended session for good if it is still at ``position``, in one write.
+
+        ``record`` is its abandonment record. The status stays as it is, and no event is
+        written. Returns whether the session was there; one that already has a record keeps
+        it. Without this method ``run_once`` never starts a further attempt.
+        """
+
+        raise NotImplementedError("This SessionStore can't close an ended session.")
 
     @abstractmethod
     async def transform_checkpoint_with_store_time(

@@ -16,6 +16,7 @@ from cayu.sessions.recovery import IncompleteSessionRecoveryAction
 if TYPE_CHECKING:
     from cayu.applications import CayuApp
     from cayu.approvals.actors import ResolutionActor
+    from cayu.sessions.records import Session
     from cayu.sessions.recovery import IncompleteSessionRecoveryResult
 
 
@@ -117,6 +118,13 @@ class SessionAbandonmentEntrances:
                 )
             ]
         )
+
+    @_admitted_entrance
+    @execution_owned_by("recovery")
+    async def _reconcile_orphaned_session(self: CayuApp, session: Session) -> None:
+        """Settle one session as :meth:`reconcile_orphaned_sessions` would, if its owner is lost."""
+
+        await self._session_abandonment.reconcile_orphan(session)
 
     @_admitted_entrance
     @execution_owned_by("recovery")

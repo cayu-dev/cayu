@@ -29,7 +29,7 @@ from cayu.sessions._paired_writes import (
     owed_decision_from_install_mutation,
     owed_decision_install_mutation,
     owed_decision_of_status,
-    require_owed_outcome_kept,
+    require_ending_may_change,
 )
 from cayu.sessions.authority import SessionRunFenced
 from cayu.sessions.checkpoints import INVOCATION_TERMINAL_DECISION_CHECKPOINT_KEY
@@ -176,9 +176,9 @@ def test_a_session_keeps_its_decided_status_while_its_outcome_is_owed(
     assert owed_decision_of_status(checkpoint, status) == decision
     assert owed_decision_of_status(checkpoint, SessionStatus.COMPLETED) is None
     with pytest.raises(SessionRunFenced, match="keeps its terminal status"):
-        require_owed_outcome_kept(status, SessionStatus.RUNNING, checkpoint)
-    require_owed_outcome_kept(status, status, checkpoint)
-    require_owed_outcome_kept(SessionStatus.RUNNING, SessionStatus.FAILED, checkpoint)
+        require_ending_may_change(status, SessionStatus.RUNNING, checkpoint)
+    require_ending_may_change(status, status, checkpoint)
+    require_ending_may_change(SessionStatus.RUNNING, SessionStatus.FAILED, checkpoint)
 
 
 def test_rebuilt_events_carry_the_payload_authority_their_producer_attested() -> None:

@@ -35,7 +35,7 @@ from cayu.sessions.store import SessionStore
 
 AllocationStep = Literal["prepared", "acknowledged", "disposed", "never_created"]
 DisposalProof = Literal["finalized", "reaped", "attested"]
-_ENDINGS = frozenset({"disposed", "never_created"})
+ALLOCATION_ENDINGS = frozenset({"disposed", "never_created"})
 
 
 def allocation_event_id(intent: EnvironmentAllocationIntent, step: AllocationStep) -> str:
@@ -44,7 +44,7 @@ def allocation_event_id(intent: EnvironmentAllocationIntent, step: AllocationSte
     identity = {
         "session_id": intent.session_id,
         "allocation_id": intent.allocation_id,
-        "step": "ended" if step in _ENDINGS else step,
+        "step": "ended" if step in ALLOCATION_ENDINGS else step,
     }
     digest = sha256(canonical_durable_json_bytes(identity, "environment_allocation_step"))
     return f"evt_ealloc_{digest.hexdigest()}"
@@ -92,7 +92,7 @@ async def publish_allocation_step(
     on the event's id, as it would on a lost acknowledgement, and its caller reconciles.
     """
 
-    if event is not None and event.payload["phase"] in _ENDINGS:
+    if event is not None and event.payload["phase"] in ALLOCATION_ENDINGS:
         recorded = await store.query_events(
             EventQuery(session_id=session_id, event_id=event.id, limit=1)
         )

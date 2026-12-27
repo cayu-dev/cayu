@@ -245,7 +245,7 @@ id, and run it with `run_once`:
 ```python
 from cayu import Message, RunRequest
 from cayu.context import StructuredOutputSpec
-from cayu.sessions import RunOnceSessionNotFinished, run_once
+from cayu.sessions import run_once
 
 VERIFICATION = StructuredOutputSpec(
     name="verification",
@@ -259,25 +259,17 @@ VERIFICATION = StructuredOutputSpec(
 
 
 async def verify(app, task, finding_id):
-    for attempt in (1, 2, 3):
-        request = RunRequest(
-            agent_name="verifier",
-            session_id=f"{task.id}-{finding_id}-verify-{attempt}",
-            messages=[Message.text("user", f"Verify finding {finding_id}.")],
-            structured_output=VERIFICATION,
-        )
-        try:
-            outcome = await run_once(app, request)  # A finished attempt: no model call.
-        except RunOnceSessionNotFinished:
-            continue  # Lost with its worker and not settled yet.
-        if outcome.ok:
-            return outcome
-        if outcome.resumable:
-            # Paused for an approval or an answer: not lost, so keep this id.
-            raise RuntimeError(f"{request.session_id} is waiting on a person.")
-        # Failed, or a lost attempt that session recovery settled later:
-        # move on to the next id rather than stopping here.
-    raise RuntimeError(f"{finding_id}: no verification attempt completed.")
+    request = RunRequest(
+        agent_name="verifier",
+        session_id=f"{task.id}-{finding_id}-verify",
+        messages=[Message.text("user", f"Verify finding {finding_id}.")],
+        structured_output=VERIFICATION,
+    )
+    outcome = await run_once(app, request, attempts=3)  # A finished one: no model call.
+    if not outcome.ok:
+        # The last attempt failed, or this one waits for a person: see outcome.interruption.
+        raise RuntimeError(f"{outcome.session_id} ended {outcome.status}: {outcome.error}")
+    return outcome
 ```
 
 When no session has that id, `run_once` runs it. When a finished session has it,
@@ -285,14 +277,69 @@ When no session has that id, `run_once` runs it. When a finished session has it,
 text, structured output, usage and error) and calls no model. It raises
 `RunOnceMismatch` if the stored session used another agent or structured-output
 spec, and `RunOnceSessionNotFinished` if the session is still pending or
-running. That session belonged to the lost worker, so start a new attempt under
-a new id and leave the old one to the session recovery APIs. Once recovery
-settles it, the old id returns a failed or interrupted outcome, so the loop
-keeps going until it finds an attempt that completed. This recipe is for
-agents that don't pause for approvals or user input. A session paused that way
-isn't lost: `outcome.resumable` is true, and it has to be resumed under the same
-id once the person answers (`cayu guide long-running`), not replaced by a new
-attempt. Messages are not
+running.
+
+`attempts` is how many sessions the work may use in all, over every call; the
+default is one, whose failed or interrupted outcome is returned for good. With
+more, you get the first attempt that completed, or the last one that didn't.
+The first attempt has the id you gave, the next ones `ID~attempt-2`,
+`ID~attempt-3` and so on (`run_once_attempt_id(ID, 2)`), and
+`outcome.session_id` says which one answered. What happens to an earlier attempt:
+
+- It ended by itself and received nothing but this request: its run failed, or was
+  interrupted by a limit, a cancelled task or a worker's shutdown. It is closed for good,
+  and the next one starts. You can read or fork it, not resume it.
+- Its worker is gone: Cayu has proof when the worker's lease on the session has
+  lapsed or its process has died. `run_once` settles that session, so the old
+  worker can't write to it any more, and starts the next one. If it had completed
+  just before, its answer is returned instead.
+- It is still running, nothing proves that its worker is gone, or another process is
+  settling it at that moment (`cayu worker` does so when it starts):
+  `RunOnceSessionNotFinished`, and no other attempt starts. Ask again later: a
+  lease lapses a minute after the worker's last heartbeat by default
+  (`SessionExecutionConfig`).
+- It waits for an approval, an answer, a child session or a wake, or a person must
+  say what came of an external call or a background model request it was making: it is
+  returned, not replaced. Continue it under `outcome.session_id` (`cayu guide long-running`).
+- Someone resumed it, sent it a message, decided something for it, stopped, closed or
+  abandoned it: it is returned, and no other starts, also when its worker died before it
+  could stop. Resume a stopped one, or use a new id, to do the work after all.
+- A task or a subagent of it hasn't finished, or a subagent didn't complete: it is returned.
+- An environment factory made a sandbox for it and nothing records that the sandbox was
+  removed: it is returned, not tried again, because the sandbox could be left behind. An
+  interrupted run keeps its Docker container for a resume, for example. Cayu has no such
+  record for a sandbox that several sessions share, a brokered one, or one from a factory
+  without recoverable allocation, so those attempts are always returned, also when that
+  factory failed: it may have made one first. A factory that implements `allocation_scope`
+  and `create_recoverable`, as the Docker coding factory does, gets the record, and then
+  the work is tried again once the sandbox is gone. Resume an attempt to go on
+  in that sandbox. To start over, use a new id, and close an interrupted one with
+  `close_session` first.
+- Its files are not copied back yet: it is returned. Resume it, or close it and use a new id.
+- It ended in any other way: it is returned.
+
+A dispatch that still waits in the queue when its session is replaced fails with
+`SessionClosedConflict`, which names the session where the work goes on. An application
+event (`custom.…`) on the session counts as something it received, so such an attempt is
+returned.
+
+A new id is a new piece of work with attempts of its own. Before using one, check what the
+old session did outside.
+
+Delete the attempts of a piece of work together. The last one that left a trace answers,
+whatever happened to those before it and also when you lowered `attempts` since. When it
+was deleted with `app.delete_session(...)`, `run_once` raises `RunOnceSessionDeleted`.
+Retention leaves no trace: with all gone the work is new, and when only the newest is gone
+it runs again.
+
+Each attempt is a session of its own for limits too. `limits` start again with every
+attempt, and so does a budget keyed by the session's own causal id. To cap the work as a
+whole, set `causal_budget_id` on the request and budget that id. Give the budget a
+`reservation`: a model request that was cut off is then charged at its reserved amount,
+while a budget without one counts only requests that reported their usage.
+
+A new attempt starts from the beginning, so its tools can repeat an effect of the
+last one ([below](#make-external-effects-safe-to-repeat)). Messages are not
 compared: give each distinct piece of work its own id. Don't reuse the task's
 `restart_count` in these ids, or a restart would rerun every session.
 

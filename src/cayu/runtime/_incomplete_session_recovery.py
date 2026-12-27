@@ -85,6 +85,7 @@ from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _tool_call_replay as tool_call_replay
 from cayu.runtime import _tool_execution as tool_execution
 from cayu.runtime import _tool_round_recovery as tool_round_recovery
+from cayu.runtime._abandoned_session_recovery import orphan_reconciliation_mark
 from cayu.runtime._abandoned_tool_result_publication import (
     AbandonedToolResults,
     publish_abandoned_tool_results,
@@ -294,6 +295,7 @@ from cayu.sessions._model_stage import ActiveModelCompletionStage, ModelCompleti
 from cayu.sessions._paired_writes import OUTCOME_SESSION_STATUS, owed_decision_of_status
 from cayu.sessions._runtime_publication import RuntimePublicationReceipt
 from cayu.sessions._terminal_evidence import (
+    _INTERRUPTION_TYPE_OPERATOR_REQUESTED,
     _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
     _INTERRUPTION_TYPE_TOOL_APPROVAL_REQUIRED,
     _INTERRUPTION_TYPE_USER_INPUT_REQUIRED,
@@ -5692,6 +5694,7 @@ class IncompleteSessionRecovery:
                     "metadata": metadata,
                     "interruption_type": _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
                     "recovered": True,
+                    **orphan_reconciliation_mark(session),
                 }
             else:
                 interrupt_payload = {
@@ -5699,6 +5702,7 @@ class IncompleteSessionRecovery:
                     "metadata": metadata,
                     "interruption_type": _INTERRUPTION_TYPE_RUNTIME_INTERRUPTED,
                     "recovered": True,
+                    **orphan_reconciliation_mark(session),
                 }
             interrupt_payload["interruption_request_id"] = str(uuid4())
             try:
@@ -7530,7 +7534,7 @@ class IncompleteSessionRecovery:
                 )
             # Only an interruption without an elected outcome can be abandoned.
             _require_undecided_orphan(current_session, checkpoint)
-            copied.pop(_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY, None)
+            interruption = copied.pop(_PENDING_SESSION_INTERRUPT_CHECKPOINT_KEY, None)
             copied[ABANDONED_SESSION_CHECKPOINT_KEY] = abandoned_session_record(
                 reason=reason,
                 metadata=metadata,
@@ -7545,6 +7549,13 @@ class IncompleteSessionRecovery:
                 ),
                 provider_operation_disposition=(
                     None if disposition is None else disposition.record()
+                ),
+                # An ``interrupting`` run without its marker can't rule a stop out.
+                stop_requested=(
+                    claim.session_before_fence.status is SessionStatus.INTERRUPTING
+                    if interruption is None
+                    else interruption.get("interruption_type")
+                    == _INTERRUPTION_TYPE_OPERATOR_REQUESTED
                 ),
             )
             return copied

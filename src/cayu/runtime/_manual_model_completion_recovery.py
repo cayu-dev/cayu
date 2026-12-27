@@ -25,6 +25,7 @@ from cayu.events import (
 from cayu.execution_units import ModelAttemptIdentity
 from cayu.runtime import _runtime_records as runtime_records
 from cayu.runtime import _session_execution_profile
+from cayu.runtime._abandoned_session_recovery import orphan_reconciliation_mark
 from cayu.runtime._durable_model_terminalization import (
     inspect_terminalization,
     require_terminalization_checkpoint,
@@ -396,6 +397,7 @@ class ManualModelCompletionRecovery:
                     "interruption_type": "runtime_interrupted",
                     "reason": interruption_reason or "operator_model_outcome_unknown",
                     "recovered": True,
+                    **orphan_reconciliation_mark(session),
                 },
             )
             if interruption_payload is not None:

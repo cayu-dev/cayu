@@ -15,6 +15,8 @@ from cayu.events import EventType
 from cayu.messages import MessageRole
 from cayu.sessions._numbered_ids import NUMBER_PATTERN
 from cayu.sessions._page_reads import count_child_runs_from
+from cayu.sessions._run_attempt_ids import NUMBER_PATTERN as ATTEMPT_PATTERN
+from cayu.sessions._run_attempt_ids import attempt_bounds
 from cayu.sessions.records import (
     EventRecord,
     Session,
@@ -110,6 +112,37 @@ LAST_RETIRED_SESSION_ID = """
         AND substr(session_id, length(%(prefix)s) + 1) COLLATE "C" ~ %(pattern)s
     ORDER BY session_id DESC LIMIT 1
 """
+
+
+# The first attempt by its own ID, and the later ones between bounds that hold in every
+# collation. The exact prefix and the pattern keep out what else a collation sorts there.
+LAST_RUN_ONCE_ATTEMPT = """
+    SELECT id, retired FROM (
+        SELECT id, FALSE AS retired FROM cayu_sessions WHERE id = %(first)s
+        UNION ALL
+        SELECT id, FALSE FROM cayu_sessions
+        WHERE id > %(after)s AND id < %(before)s AND starts_with(id, %(after)s)
+            AND substr(id, length(%(after)s) + 1) COLLATE "C" ~ %(pattern)s
+        UNION ALL
+        SELECT session_id, TRUE FROM cayu_session_closure_receipts WHERE session_id = %(first)s
+        UNION ALL
+        SELECT session_id, TRUE FROM cayu_session_closure_receipts
+        WHERE session_id > %(after)s AND session_id < %(before)s
+            AND starts_with(session_id, %(after)s)
+            AND substr(session_id, length(%(after)s) + 1) COLLATE "C" ~ %(pattern)s
+    ) AS attempt
+    ORDER BY length(id) DESC, id COLLATE "C" DESC, retired DESC LIMIT 1
+"""
+
+
+async def last_run_once_attempt(cur: Any, session_id: str) -> tuple[str, bool] | None:
+    after, before = attempt_bounds(session_id)
+    await cur.execute(
+        LAST_RUN_ONCE_ATTEMPT,
+        {"first": session_id, "after": after, "before": before, "pattern": ATTEMPT_PATTERN},
+    )
+    row = await cur.fetchone()
+    return None if row is None else (row[0], row[1])
 
 
 async def session_id_retired(cur: Any, session_id: str) -> bool:

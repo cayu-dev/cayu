@@ -21,6 +21,7 @@ from typing import Any
 
 from cayu._validation import copy_durable_json_object
 from cayu.events import Event, EventType
+from cayu.sessions._abandonment_checkpoint import require_not_closed
 from cayu.sessions._checkpoint_mutations import (
     RuntimePublicationCheckpointOperation,
     RuntimePublicationMutation,
@@ -160,7 +161,7 @@ def checkpoint_settling_owed_decision(
     return settled
 
 
-def require_owed_outcome_kept(
+def require_ending_may_change(
     status: SessionStatus,
     to_status: SessionStatus,
     checkpoint: dict[str, Any] | None,
@@ -169,12 +170,17 @@ def require_owed_outcome_kept(
 
     Only the outcome's own publication, or recovery, may finish it; a later
     transition must not leave a decision that no release or sweep can settle.
+
+    A session that was closed for good never runs again, whoever asks: every store
+    method that can set ``running`` comes through here or calls ``require_not_closed``.
     """
 
     if to_status is not status and owed_decision_of_status(checkpoint, status) is not None:
         raise SessionRunFenced(
             "A session keeps its terminal status until its terminal outcome is published."
         )
+    if to_status is SessionStatus.RUNNING:
+        require_not_closed(checkpoint)
 
 
 def require_owed_decision_authority(

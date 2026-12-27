@@ -905,37 +905,32 @@ outcome without a model call, so the rerun pays only for what never finished.
 
 ```python
 from cayu import Message, RunRequest
-from cayu.sessions import RunOnceSessionNotFinished, run_once
+from cayu.sessions import run_once
 
 
 async def review_invoices(app, task):
     notes = {}
     for invoice_id in task.input["invoice_ids"]:
-        for attempt in (1, 2, 3):  # A new id only when an attempt did not succeed.
-            request = RunRequest(
-                agent_name="invoices", session_id=f"{task.id}-{invoice_id}-{attempt}",
-                messages=[Message.text("user", f"Summarize {invoice_id}.")],
-            )
-            try:
-                outcome = await run_once(app, request)  # Finished: no model call.
-            except RunOnceSessionNotFinished:
-                continue  # Lost with its worker; session recovery settles it.
-            if outcome.ok:
-                break  # A failed or interrupted attempt is redone under the next id.
-        else:
-            raise RuntimeError(f"{invoice_id}: no attempt succeeded.")
+        request = RunRequest(
+            agent_name="invoices", session_id=f"{task.id}-{invoice_id}",
+            messages=[Message.text("user", f"Summarize {invoice_id}.")],
+        )
+        outcome = await run_once(app, request, attempts=3)  # Finished: no model call.
+        if not outcome.ok:
+            raise RuntimeError(f"{invoice_id}: {outcome.session_id} ended {outcome.status}.")
         notes[invoice_id] = outcome.final_text
     return notes
 ```
 
-`run_once` returns a failed or interrupted session as it ended, so check
-`outcome.ok`. An attempt cancelled with its worker usually ends interrupted once
-recovery settles it. `run_once` raises `RunOnceMismatch` when the stored session
+`attempts` is how many sessions the work may use in all, over every call (one by
+default). You get the first that completed, or the last that didn't, so check
+`outcome.ok`. Another attempt starts only if the last one ended by itself and
+received nothing but this request. It is then closed for good: it can be read or
+forked, not resumed. `run_once` raises `RunOnceMismatch` when the stored session
 was run by another agent or with another structured-output spec, and
-`RunOnceSessionNotFinished` when it is still pending or running, or its terminal
-event was never published. That session may belong to a worker that died, or to
-one still running it, so `run_once` never touches it. A session deleted with
-`app.delete_session(...)` raises `RunOnceSessionDeleted`: its work may have been done, so
+`RunOnceSessionNotFinished` when it is still running somewhere, or nothing proves
+that its worker is gone: ask again later. `cayu guide lost-worker` has each
+case. A session deleted with `app.delete_session(...)` raises `RunOnceSessionDeleted`: its work may have been done, so
 decide yourself whether to do it under a new id. Messages are not compared:
 give each distinct piece of work its own session id.
 

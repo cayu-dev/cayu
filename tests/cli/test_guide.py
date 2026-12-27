@@ -1529,7 +1529,7 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
         again = await namespace["review_invoices"](app, task)
         assert first == again == {"INV-1": "INV-1 ok", "INV-2": "INV-2 ok"}
         assert len(provider.requests) == 3
-        lost = await app.session_store.load("review-1-INV-1-1")
+        lost = await app.session_store.load("review-1-INV-1")
         assert lost is not None and lost.status.value == "failed"
 
     asyncio.run(rerun_reuses_finished_sessions())
