@@ -35,7 +35,7 @@ class PostgresBackend:
         self._url = url
         self._pool: ConnectionPool[Any] | None = pool
         self._opening = threading.Lock()
-        self._closed = False
+        self.closed = False
 
     @contextmanager
     def transaction(self, *, migrating: bool) -> Iterator[psycopg.Connection[Any]]:
@@ -57,7 +57,7 @@ class PostgresBackend:
 
     def close(self) -> None:
         with self._opening:
-            self._closed = True
+            self.closed = True
             pool = None if self._url is None else self._pool
         if pool is not None:
             # Connections in use are closed when their transaction gives them back.
@@ -65,7 +65,7 @@ class PostgresBackend:
 
     def _ready(self) -> ConnectionPool[Any]:
         with self._opening:
-            if self._closed:
+            if self.closed:
                 raise AppDatabaseError("This application database is closed.")
             if self._pool is None:
                 self._pool = ConnectionPool(

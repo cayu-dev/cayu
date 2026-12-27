@@ -33,12 +33,12 @@ class SQLiteBackend:
         self._schema = schema
         # SQLite's own wait is a poll that can starve a thread among many; this is a queue.
         self._turn = threading.Lock()
-        self._closed = False
+        self.closed = False
 
     @contextmanager
     def transaction(self, *, migrating: bool) -> Iterator[sqlite3.Connection]:
         with self._turn:
-            if self._closed:
+            if self.closed:
                 raise AppDatabaseError("This application database is closed.")
             connection = self._open(foreign_keys=not migrating)
             try:
@@ -48,7 +48,7 @@ class SQLiteBackend:
                 _close(connection)
 
     def close(self) -> None:
-        self._closed = True
+        self.closed = True
 
     def _open(self, *, foreign_keys: bool) -> sqlite3.Connection:
         self._path.parent.mkdir(parents=True, exist_ok=True)

@@ -90,6 +90,7 @@ _GENERATED_PROJECT_PREFIXES = (
     "src/cayu/cli/templates/",
     # Generated organizations projects import it instead of carrying copies.
     "src/cayu/memberships/",
+    "src/cayu/app_database/",
     "tests/fixtures/preset_trees/",
 )
 _GENERATED_PROJECT_EXACT_PATHS = {

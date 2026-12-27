@@ -2991,6 +2991,12 @@ _RUN_LIMITS_FIELDS = frozenset(
 _TASK_RETRY_BUDGET_IMPORTS = frozenset(
     {("cayu.tasks", "TaskRetryBudget"), ("cayu.tasks.retry_budgets", "TaskRetryBudget")}
 )
+_SHARED_DATABASE_IMPORTS = frozenset(
+    {
+        ("cayu.app_database", "SharedDatabase"),
+        ("cayu.app_database.database", "SharedDatabase"),
+    }
+)
 # Cayu's own configuration models, by public import path. Validating literal
 # keyword values runs only their pure validators. A field added to one of these
 # models has to be reviewed here before the check admits it.
@@ -3138,6 +3144,13 @@ def _stdlib_declaration_is_inert(
         and _trusted_symbol(call.func.value, imports, rebound, root) in _TASK_RETRY_BUDGET_IMPORTS
     ):
         return not call.args and not call.keywords
+    if binding in _SHARED_DATABASE_IMPORTS:
+        # It stores what will open the database, and runs it at the first use.
+        opener = call.args[0] if len(call.args) == 1 and not call.keywords else None
+        return isinstance(opener, ast.Name) or (
+            isinstance(opener, ast.Lambda)
+            and not (opener.args.defaults or any(opener.args.kw_defaults))
+        )
     if binding not in {
         ("typing", "TypeVar"),
         ("typing", "ParamSpec"),

@@ -1,9 +1,10 @@
-"""Pin each preset's generated file tree without a web app.
+"""Pin each preset's generated file tree without a web app, and the default project with one.
 
 `tests/fixtures/preset_trees/<preset>.json` holds the SHA-256 of each file `cayu new --preset
 PRESET --without web-app` writes: no `web/`, Node or `/app` routes. The service preset has no
 web app, so its tree is its default project. The b2b app is recorded separately in
-`tests/fixtures/b2b_tree.json` (`test_scaffold_app_web.py`).
+`tests/fixtures/b2b_tree.json` (`test_scaffold_app_web.py`). `agent-web-app.json` is what plain
+`cayu new` writes. None of them has tables of its own.
 
 To record an intentional change to these projects, run
 
@@ -31,18 +32,20 @@ TREES = REPOSITORY / "tests/fixtures/preset_trees"
 PROJECT = "acme-desk"
 VERSION = "0.0.0"
 PRESETS = ("agent", "service", "coding")
+WEB_APP = "agent-web-app"
 
 
-def tree(preset: str) -> dict[str, str]:
+def tree(name: str) -> dict[str, str]:
+    preset, without = ("agent", ()) if name == WEB_APP else (name, ("web-app",))
     with ExitStack() as stack:
         stack.enter_context(mock.patch.object(scaffold, "_cayu_source_checkout", lambda: None))
         stack.enter_context(mock.patch.object(scaffold, "_installed_cayu_version", lambda: VERSION))
-        files = project_files(PROJECT, preset=preset, without_capabilities=("web-app",))
+        files = project_files(PROJECT, preset=preset, without_capabilities=without)
     return {path: hashlib.sha256(text.encode("utf-8")).hexdigest() for path, text in files.items()}
 
 
-@pytest.mark.parametrize("preset", PRESETS)
-def test_a_preset_without_the_web_app_is_the_recorded_tree(preset: str) -> None:
+@pytest.mark.parametrize("preset", [*PRESETS, WEB_APP])
+def test_a_preset_is_the_recorded_tree(preset: str) -> None:
     recorded = json.loads((TREES / f"{preset}.json").read_text(encoding="utf-8"))
     files = tree(preset)
 
@@ -57,16 +60,18 @@ def test_a_preset_without_the_web_app_is_the_recorded_tree(preset: str) -> None:
         ]
     )
     assert differences == [], (
-        f"A {preset} project without the web app is no longer the recorded tree. If the "
+        f"The {preset} project is no longer the recorded tree. If the "
         "change is meant, record it with "
         "`uv run --no-sync python tests/cli/test_scaffold_preset_trees.py --write`."
     )
-    assert not any(path.startswith(("web/", "integrations/http/")) for path in files)
+    web = any(path.startswith(("web/", "integrations/http/")) for path in files)
+    assert web == (preset == WEB_APP)
+    assert not any(path.startswith(("database/", "migrations/")) for path in files)
 
 
 def _write() -> None:
     TREES.mkdir(parents=True, exist_ok=True)
-    for preset in PRESETS:
+    for preset in (*PRESETS, WEB_APP):
         files = tree(preset)
         record = {"project": PROJECT, "cayu_version": VERSION, "files": files}
         (TREES / f"{preset}.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")

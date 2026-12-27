@@ -49,13 +49,17 @@ _T = TypeVar("_T")
 
 
 def create_app_engine(database: AppDatabase) -> Engine:
-    """An Engine on ``database``. Make one and keep it; nothing connects before it is used.
+    """The Engine on ``database``, the same one each time; nothing connects before it is used.
 
     A session holds the thread's one transaction from its first statement, and a connection
     from ``connect()``, until it commits, rolls back or closes. Close the database, not this.
     """
 
-    return engine_on(database, migrating=False)
+    # Atomic, so callers that arrive together get one Engine and its cache of statements.
+    engines: dict[str, Any] = vars(database)
+    return engines.get("_engine") or engines.setdefault(
+        "_engine", engine_on(database, migrating=False)
+    )
 
 
 async def run_in_thread(

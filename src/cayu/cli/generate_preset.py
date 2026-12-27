@@ -52,7 +52,11 @@ from cayu.cli.scaffold import (
 )
 from cayu.cli.scaffold_check import _scaffold_contract
 from cayu.cli.scaffold_ci import generated_ci_choice
-from cayu.cli.scaffold_convention import _creation_command, local_database_path
+from cayu.cli.scaffold_convention import (
+    _creation_command,
+    local_application_database_path,
+    local_database_path,
+)
 from cayu.cli.scaffold_plan import (
     REMOVED_PRESET_STEP,
     UNKNOWN_NAME_CODES,
@@ -470,6 +474,19 @@ def _notes(
             f"Sessions, tasks and knowledge in {old_database} are left in place and the "
             "converted app won't see them; copy the file to the new path before the first "
             "run to keep them. Deployments that set CAYU_DATABASE_URL are unaffected."
+        )
+    old_tables = local_application_database_path(source)
+    new_tables = local_application_database_path(target)
+    if old_tables is not None and old_tables != new_tables:
+        notes.append(
+            f"The application's own tables are in a second local file, {old_tables}, which is "
+            "left in place too. "
+            + (
+                f"The converted app reads {new_tables}: copy the file there as well to keep "
+                "their rows."
+                if new_tables is not None
+                else "The converted app doesn't read it."
+            )
         )
     if conflicted:
         reference = _creation_command(target, name=target.name).removesuffix(" --json")

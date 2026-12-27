@@ -31,12 +31,13 @@ opened = await db.run(open_order)
 
 | Piece | What it does |
 | --- | --- |
-| `app_database_url(project_root=None, *, direct=False)` | The address of the application's tables |
+| `app_database_url(project_root=None, *, direct=False, sqlite_path=None)` | The address of the application's tables |
 | `AppDatabase(url)`, `AppDatabase(pool=...)` | The database; `schema="app"` names where the tables live |
 | `db.transaction()` | One transaction, on the driver's own connection |
 | `await db.run(work)` | `work(connection)` in one transaction, in a worker thread |
 | `db.migrate(revisions)` | Applies the revisions the database doesn't have yet |
 | `lock(connection, key)`, `try_lock(connection, key)` | One transaction at a time on a key |
+| `SharedDatabase(open_database)` | One database for the process, opened at the first call |
 | `db.close()` | Refuses new transactions and closes the connections; call it at shutdown |
 
 A transaction's connection, cursors and unread results end with its block: read rows inside it.
@@ -45,7 +46,13 @@ named cursor that was closed and is run again, would reach the transaction of it
 not every such use is refused. When a block leaves a named cursor, a stream, a copy or a pipeline
 open, the connection is closed instead, and the pool opens another.
 
-An object belongs to the process that made it: open it after a fork, as with Cayu's stores.
+An object belongs to the process that made it (see [After a fork](#after-a-fork)).
+
+An application keeps one for its whole process, because each has its own connections:
+`database = SharedDatabase(lambda: AppDatabase(app_database_url(root)))` in a module, and
+`database()` where it is needed. Every thread gets the same object, also when many ask at once.
+Nothing is read or opened before the first call. After `database.close()` the next call opens
+another, a forked process opens its own, and the end of the process closes it.
 
 ## Which database
 
@@ -55,6 +62,8 @@ An object belongs to the process that made it: open it after a fork, as with Cay
   `CAYU_DATABASE_DIRECT_URL` is preferred, which migrations need behind a pooling proxy. It is
   another way to the same server: when the tables are in a SQLite file, it raises.
 - It isn't set: `data/cayu-app.db` in `project_root`.
+- `sqlite_path` is for a project that keeps Cayu's own file somewhere else: the tables' file is
+  beside that one.
 - It names a SQLite file: a file beside that one, so `state.db` gives `state-app.db`.
 - Without `project_root`, anything but PostgreSQL raises. Use this where a local file would be
   a mistake.
@@ -162,6 +171,23 @@ These differ, and nothing translates them:
 
 `db.backend` says which one is in use.
 
+## After a fork
+
+A forked process gets copies of its parent's objects, and none of its transactions:
+
+| In the forked process | What happens |
+| --- | --- |
+| `SharedDatabase` | The next call opens a database for this process |
+| An `AppDatabase` from before the fork | `transaction()`, `run` and `migrate` raise `AppDatabaseError`; `close()` does nothing. The same for its SQLAlchemy engine |
+| The connection of a block it was forked in | Every statement fails. Leaving the block neither commits nor undoes anything: the parent's block does |
+| A key the parent has locked | Not held here; `lock` waits for the parent as for anyone |
+| A SQLite file on which any thread of the parent had a transaction open | `transaction()` raises, also after the parent's transaction has ended: SQLite can't use the file again in such a process |
+| A listener on an engine | It stays with that engine: add it to the new one |
+
+The parent goes on as before, whatever the forked process does, and closing in one doesn't close
+in the other. A process started by `spawn` or `forkserver` has none of this. A pool of your own is
+yours to open again after a fork.
+
 ## SQLAlchemy
 
 `cayu.app_database.sqlalchemy` puts SQLAlchemy on an `AppDatabase`. It needs `cayu[sqlalchemy]`,
@@ -179,9 +205,9 @@ class Base(DeclarativeBase):
     metadata = MetaData(
         schema="app",
         naming_convention={
-            "ix": "ix_%(table_name)s_%(column_0_name)s",
-            "uq": "uq_%(table_name)s_%(column_0_name)s",
-            "fk": "fk_%(table_name)s_%(column_0_name)s",
+            "ix": "ix_%(table_name)s_%(column_0_N_name)s",
+            "uq": "uq_%(table_name)s_%(column_0_N_name)s",
+            "fk": "fk_%(table_name)s_%(column_0_N_name)s",
         },
     )
 
@@ -277,6 +303,18 @@ usual, and look only at the application's schema. The version table is `app.alem
 - More keyword arguments of `run_migrations` go to Alembic's `context.configure`. Your
   `include_name` and `include_object` leave out more within the schema. An option that would change
   the schema, the version table's schema or the transaction raises `ValueError`.
+
+Autogenerate writes a revision that runs on both databases:
+
+- It raises when PostgreSQL would refuse or cut a name: two tables, indexes or unique constraints
+  of the schema with one name, or a table, column or name of your own longer than 63 bytes.
+  SQLite takes them all, so the deploy would be the first to fail. Every column belongs in the
+  convention's names (`column_0_N_name`), or two constraints that start with one column collide.
+  A name the convention makes too long is shortened on PostgreSQL, the same way each time.
+- The defaults `sa.true()`, `sa.false()` and `sa.func.now()` are written as they are in the
+  models, not in the SQL of the database at hand. Another default is yours to check.
+- Set the convention with the first table. On tables that PostgreSQL has named itself, the next
+  revision would drop their constraints and add them again.
 
 `migrate` and Alembic keep separate histories, and moving an application from one to the other
 is not covered here: choose one for a schema.

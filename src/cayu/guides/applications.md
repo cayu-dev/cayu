@@ -209,6 +209,8 @@ the check accepts without executing them:
   `RunLimits(...)` and `RetryPolicy(...)` as module constants, imported from
   `cayu.tasks`, `cayu.budgets` or `cayu.providers`, with keyword arguments that
   are literals or a literal `Decimal(...)`, and `TaskRetryBudget.unlimited()`.
+- `SharedDatabase(open_database)` from `cayu.app_database`, with the name of a function or a
+  `lambda` without default arguments. It opens the database at its first use, not at import.
 - Pure builtins over plain data, for example `LEVELS = tuple(range(3))` or
   `ORDER = sorted(NAMES, reverse=True)`: `abs`, `all`, `any`, `bool`, `chr`,
   `dict`, `divmod`, `enumerate`, `float`, `frozenset`, `int`, `len`, `list`,
@@ -520,6 +522,8 @@ point finishes when you run it again. Converting between the agent-style presets
 (`data/cayu.db`) and the coding preset (`.cayu/runtime/cayu.db`) moves the local
 SQLite database path; the old file stays where it is and the plan says so, so
 copy it to the new path first if you need its sessions, tasks and knowledge.
+With `--with app-database` the application's own tables are in a second file beside
+it (`cayu-app.db`): copy both.
 
 A file you changed, or a file in the way that isn't the generated one, is
 listed as a conflict and nothing is written; restore it or move your change
@@ -624,38 +628,38 @@ authorization, claims, and settlement) in the same database with
 ### Application tables
 
 `cayu new NAME --with app-database` gives the application tables of its own, for
-every preset. They live in the `app` PostgreSQL schema of the database Cayu uses;
-Cayu's `cayu_*` tables stay in the default schema. Cayu itself takes no SQLAlchemy
-or Alembic dependency: the generated project does.
+every preset, in an `app` schema beside Cayu's `cayu_*` tables. The generated files use
+`cayu.app_database`, whose rules are in
+[the application database](https://github.com/cayu-dev/cayu/blob/main/docs/app-database.md).
 
+- One variable places Cayu's stores and these tables. With `CAYU_DATABASE_URL` both are in
+  that PostgreSQL database; without it both are local SQLite files. A deployment sets
+  `CAYU_DATABASE_URL` together with `CAYU_REQUIRE_POSTGRES=1`, which refuses both files, so a
+  missing address fails instead of writing to a disk that a deploy may discard.
+  Organizations need PostgreSQL locally too.
 - `database/models.py` declares SQLAlchemy 2 models on `MetaData(schema="app")`;
-  `database/session.py` opens the connection from `CAYU_DATABASE_URL` on first use.
-  Nothing connects or migrates while the application starts, because Cayu Cloud
-  smoke-tests a release without database credentials. There is no SQLite fallback
-  for application tables.
-- Those sessions are synchronous, while routes, tools and task handlers are async. A
-  session keeps its connection from its first query until it commits, rolls back or
-  closes, and the pool has five. Holding sessions across an `await` of slow work (a model
-  call, a file read or upload) can use all five; the next query then blocks the event
-  loop while it waits for one, so no holder can resume to give its connection back and
-  every request hangs until the pool times out. From async code, call
-  `await run_in_thread(work)` from `database/session.py`: it runs `work(db)` in a worker
-  thread in one transaction and closes the session before it returns. Otherwise copy the
-  plain values you need and end the transaction before you await.
-- `database/locks.py` has transaction-scoped locks for code that creates rows under a
-  deterministic key. Claim, then recheck: inside the transaction call `lock(db, key)`,
-  then read again before writing, so a second caller waits and then sees the first
-  one's row. `try_lock(db, key)` returns `False` instead of waiting. A lock ends with
-  its transaction; take several in one order everywhere. Keys are hashed under an
-  `app:` prefix, apart from the locks Cayu takes in the same database.
-- `alembic.ini` and `migrations/` migrate the `app` schema only. The environment
-  prefers `CAYU_DATABASE_DIRECT_URL`, as `cayu storage migrate` does, creates the
-  schema when it's missing, keeps `alembic_version` in it, serialises concurrent runs
-  with its own advisory lock, and never changes `search_path`. Autogenerate reflects
+  `database/session.py` opens the database on first use. Nothing connects or migrates while
+  the application starts, because Cayu Cloud smoke-tests a release without database
+  credentials.
+- Those sessions are synchronous, while routes, tools and task handlers are async. From async
+  code, call `await run_in_thread(work)` from `database/session.py`: it runs `work(db)` in a
+  worker thread in one transaction and closes the session before it returns. Copy the plain
+  values you need and end the transaction before you await slow work. A thread has one
+  transaction at a time: pass the session on, because opening a second one raises.
+- For code that creates rows under a deterministic key, claim, then recheck: inside the
+  transaction call `lock(db, key)` from `cayu.app_database`, then read again before
+  writing, so a second caller waits and then sees the first one's row. `try_lock(db, key)`
+  returns `False` instead of waiting. A lock ends with its transaction; take several in one
+  order everywhere.
+- `alembic.ini` and `migrations/` migrate the `app` schema only. The environment prefers
+  `CAYU_DATABASE_DIRECT_URL`, as `cayu storage migrate` does, creates the schema when it's
+  missing, keeps `alembic_version` in it and runs one process at a time. Autogenerate reflects
   only `app`, so it can't alter or drop Cayu's tables.
 - Add a table: define its model, run
   `uv run alembic revision --autogenerate -m "describe the change"`, review the file
-  in `migrations/versions/`, then migrate.
+  in `migrations/versions/`, then migrate. A name that only PostgreSQL would refuse, because
+  it is taken or too long, is refused here, on SQLite too. Other differences, such as types
+  and SQL of your own, show up when the tests run on a server.
 - Move data, such as records from an older store into new tables, with a data move
   (`cayu.data_moves`): a paged source and one idempotent step per item, run with
   `uv run cayu data-move run MODULE:NAME [--dry-run]`. It reports each item's outcome,
@@ -670,17 +674,16 @@ or Alembic dependency: the generated project does.
   an `app` schema provisioned for it. Don't name the role `app`: its default schema
   would then be `app` and Cayu's tables would land there; the migration environment
   refuses to run in that case.
-- `tests/test_app_database.py` runs without a database; with
-  `CAYU_TEST_POSTGRES_DSN` naming a server where it may create databases, it also
-  migrates a fresh database, runs both migrations in either order, and checks that
-  autogenerate finds nothing to change. `eval "$(cayu dev postgres up --export)"`
-  starts a throwaway server for the project in Docker, the image the generated CI
-  uses, and sets that variable; `cayu dev postgres down` removes it.
+- `tests/test_app_database.py` runs on a SQLite file; with `CAYU_TEST_POSTGRES_DSN` naming a
+  server where it may create databases, it runs there instead. It runs both migrations in
+  either order and checks that autogenerate finds nothing to change.
+  `eval "$(cayu dev postgres up --export)"` starts a throwaway server for the project in
+  Docker, the image the generated CI uses, and sets that variable; `cayu dev postgres down`
+  removes it. What only PostgreSQL has, such as `JSONB`, needs the server.
 - Tests that read and write the application's tables take the generated
-  `migrated_database` fixture: a scratch database on `CAYU_TEST_POSTGRES_DSN` with
-  Cayu's tables and the application's built by their migrations, not by `create_all`,
-  dropped afterwards; another test module takes it with
-  `from test_app_database import migrated_database`. It comes from
+  `migrated_database` fixture: a scratch database with Cayu's tables and the application's
+  built by their migrations, not by `create_all`; another test module takes it with
+  `from test_app_database import migrated_database`. On PostgreSQL it comes from
   `cayu.testing.postgres.scratch_database()`, which
   other test code can call directly (`cayu_migrations=False` or `app_migrations=False`
   leaves either set out).
@@ -690,10 +693,34 @@ or Alembic dependency: the generated project does.
   `--server`, else `CAYU_TEST_POSTGRES_DSN`, else the project's `cayu dev postgres up`
   server.
 
-An application that writes plain SQL needs neither SQLAlchemy nor Alembic:
-`cayu.app_database` has transactions, numbered revisions and the same locks as a library, on
-PostgreSQL or a local SQLite file. See
-[the application database](https://github.com/cayu-dev/cayu/blob/main/docs/app-database.md).
+An application that writes plain SQL needs neither SQLAlchemy nor Alembic, and no generated
+files: it calls `cayu.app_database` directly.
+
+A project generated before these files used `cayu.app_database` keeps working as it is. To
+adopt it, keep the tables, models and `migrations/versions/`, and:
+
+1. Copy `database/session.py`, `migrations/env.py` and `tests/test_app_database.py` from a
+   disposable `cayu new` reference with the same preset and capabilities. Without
+   organizations the tests also run on SQLite, and `requires_postgres` is gone from
+   `test_app_database`: in other test modules remove its import and its uses, and give a test
+   that only PostgreSQL can run a `skipif` of its own on `CAYU_TEST_POSTGRES_DSN`.
+2. Delete `database/locks.py` and import `lock` and `try_lock` from `cayu.app_database`. They
+   use the same keys, so old and new processes still wait for each other. Delete
+   `configured_app_database_url` from `configuration/settings.py`.
+3. Look for a thread that opens a second session while one is open, and for a revision that
+   uses `autocommit_block()`. Both raise now. Pass the first session on, and run such a
+   statement by itself, outside the migrations.
+4. Deploy it alone, with one migration at a time. The old and the new `migrations/env.py` take
+   different locks, so an old and a new `alembic upgrade head` don't wait for each other. After
+   that deploy they all take the new one.
+
+Keep `database/models.py` as it is, without the `naming_convention` that a new project has.
+PostgreSQL named the constraints of the existing tables, so with the convention the next
+autogenerated revision would drop them and add them again under other names.
+
+The project's earlier revisions may use what only PostgreSQL has. Local work then still needs a
+PostgreSQL address in `CAYU_DATABASE_URL`. The SQLite file is for a project whose revisions run
+on both.
 
 `cayu check` reports `SCAFFOLD_PLAN_DRIFT` with field `storage` when the storage
 module constructs a fixed SQLite or Postgres store, or when

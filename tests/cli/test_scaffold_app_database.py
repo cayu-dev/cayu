@@ -21,7 +21,6 @@ APP_DATABASE_FILES = (
     "database/__init__.py",
     "database/models.py",
     "database/session.py",
-    "database/locks.py",
     "database/CAPABILITY.md",
     "migrations/env.py",
     "migrations/script.py.mako",
@@ -61,12 +60,11 @@ def test_every_preset_generates_the_app_database_convention(preset: str) -> None
     assert "alembic upgrade head" in guidance
     assert "with their own table prefix" not in guidance
     # Cayu's own tables are never in reach of the application's migrations.
-    environment = files["migrations/env.py"]
-    assert "version_table_schema=SCHEMA" in environment
-    assert "include_name=include_name" in environment
-    assert "set search_path" not in environment.lower()
-    # `configuration/settings.py` stays the project's only environment reader.
-    assert "def configured_app_database_url(" in files["configuration/settings.py"]
+    assert "run_migrations(context, database, Base.metadata)" in files["migrations/env.py"]
+    # The one variable that places both, and the switch that refuses a local file, together.
+    assert "`CAYU_DATABASE_URL`" in guidance and "`CAYU_REQUIRE_POSTGRES=1`" in guidance
+    plain = project_files("demo", preset=preset)
+    assert files["configuration/settings.py"] == plain["configuration/settings.py"]
     for relative in ("database/session.py", "migrations/env.py"):
         assert "os.environ" not in files[relative], relative
 
@@ -117,10 +115,11 @@ def test_generated_suite_runs_without_a_database_and_against_postgres(
             timeout=600,
         )
 
-    # Without a database the hermetic checks pass and the PostgreSQL ones skip.
+    # Without a server every check runs on a SQLite file, and leaves the project's own alone.
     offline = generated_suite({})
     assert offline.returncode == 0, offline.stdout + offline.stderr
-    assert "SKIPPED" in offline.stdout
+    assert "SKIPPED" not in offline.stdout
+    assert not (project / "data" / "cayu-app.db").exists()
     # Unless PostgreSQL is required, as in the generated CI: then they fail.
     required = generated_suite({"CAYU_REQUIRE_POSTGRES_TESTS": "1"})
     assert required.returncode != 0, required.stdout
@@ -130,15 +129,13 @@ def test_generated_suite_runs_without_a_database_and_against_postgres(
     online = generated_suite({"CAYU_TEST_POSTGRES_DSN": _postgres_server_dsn})
     assert online.returncode == 0, online.stdout + online.stderr
     assert "SKIPPED" not in online.stdout
-    assert "test_more_async_callers_than_connections_all_finish PASSED" in online.stdout
-    assert "test_a_lock_holds_until_its_transaction_ends PASSED" in online.stdout
+    assert "test_concurrent_callers_create_a_row_once PASSED" in online.stdout
 
     # Another test module takes the migrated database the way the guidance says.
     (project / "tests" / "test_notes_elsewhere.py").write_text(
         "from database import session\n"
         "from database.models import Note\n"
-        "from test_app_database import migrated_database, requires_postgres  # noqa: F401\n\n\n"
-        "@requires_postgres\n"
+        "from test_app_database import migrated_database  # noqa: F401\n\n\n"
         "def test_a_note_is_stored(migrated_database) -> None:\n"
         "    with session.session() as db, db.begin():\n"
         '        db.add(Note(body="elsewhere"))\n'
@@ -160,7 +157,7 @@ def test_async_code_that_runs_its_queries_in_a_thread_passes_cayu_check(
     (project / "operations" / "notes.py").write_text(
         '"""Read notes from async code."""\n\n'
         "from __future__ import annotations\n\n"
-        "from database.locks import lock\n"
+        "from cayu.app_database import lock\n\n"
         "from database.models import Note\n"
         "from database.session import run_in_thread\n\n\n"
         "async def note_body(note_id: int) -> str | None:\n"
@@ -225,7 +222,9 @@ def test_offline_sql_keeps_percent_signs_as_written(
         "def downgrade() -> None:\n    pass\n",
         encoding="utf-8",
     )
-    result = _alembic(project, "upgrade", "head", "--sql")
+    result = _alembic(
+        project, "upgrade", "head", "--sql", database_url="postgresql://nowhere.invalid/none"
+    )
     assert result.returncode == 0, result.stderr
     assert 'CREATE SCHEMA IF NOT EXISTS "app"' in result.stdout
     assert "SET body = '100%';" in result.stdout
@@ -267,7 +266,7 @@ def test_a_role_named_app_is_refused_before_its_schema_is_kept(
     try:
         result = _alembic(project, "upgrade", "head", database_url=url)
         assert result.returncode != 0
-        assert "default schema is 'app'" in result.stderr
+        assert "role's default schema" in result.stderr
         with psycopg.connect(
             make_conninfo(_postgres_server_dsn, dbname=database), autocommit=True
         ) as connection:
@@ -281,3 +280,53 @@ def test_a_role_named_app_is_refused_before_its_schema_is_kept(
                 sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(database))
             )
             connection.execute("DROP ROLE IF EXISTS app")
+
+
+def test_a_local_project_migrates_keeps_its_rows_and_starts_again(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _generated_project(tmp_path, capsys)
+
+    def python(program: str) -> str:
+        done = subprocess.run(
+            [sys.executable, "-c", "from database.models import Note\n" + program],
+            cwd=project,
+            env={
+                **{k: v for k, v in os.environ.items() if not k.startswith("CAYU_")},
+                "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
+            },
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert done.returncode == 0, done.stderr
+        return done.stdout.strip()
+
+    read = (
+        "from database.session import session\nwith session() as db: print(db.query(Note).count())"
+    )
+    for rows in ("0", "1"):
+        assert _alembic(project, "upgrade", "head").returncode == 0
+        assert python(read) == rows
+        python(
+            "import asyncio\nfrom database.session import run_in_thread\n"
+            "asyncio.run(run_in_thread(lambda db: db.add(Note(body='kept'))))"
+        )
+    assert (project / "data" / "cayu-app.db").is_file()
+
+
+@pytest.mark.parametrize("preset", PRESETS)
+def test_the_application_file_is_beside_cayus(preset: str) -> None:
+    files = project_files("demo", preset=preset, with_capabilities=("app-database",))
+    store = tomllib.loads(files["pyproject.toml"])["tool"]["cayu"]["session_store"]["path"]
+    # For coding that is `.cayu/`, which the agent's workspace tools can't reach.
+    assert f'/ "{store}"' in files["database/session.py"]
+    assert store.replace("cayu.db", "cayu-app.db") in files["AGENTS.md"]
+
+
+def test_organizations_keep_needing_postgres() -> None:
+    files = project_files("demo", preset="agent", with_capabilities=("organizations",))
+    assert "app_database_url(direct=direct)" in files["database/session.py"]
+    assert "requires_postgres" in files["tests/test_app_database.py"]
+    assert "sqlite" not in files["tests/test_app_database.py"].lower()

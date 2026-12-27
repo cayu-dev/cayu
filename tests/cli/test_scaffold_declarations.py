@@ -80,6 +80,8 @@ def test_composed_declarations(tmp_path):
         ("import typing as t", 't.TypeVar("Result", covariant=True)'),
         ("from contextvars import ContextVar as C", 'C("validation", default=False)'),
         ("import contextvars as c", 'c.ContextVar("validation", default={"ready": [1]})'),
+        ("from cayu.app_database import SharedDatabase", "SharedDatabase(lambda: connect())"),
+        ("def connect(): ...\nimport cayu.app_database as d", "d.SharedDatabase(connect)"),
     ],
 )
 def test_declaration_aliases(tmp_path, binding, expression):
@@ -98,6 +100,11 @@ def test_declaration_aliases(tmp_path, binding, expression):
         'from contextvars import ContextVar\nvalue = ContextVar("v", default=unknown)',
         "from contextvars import ContextVar\nvalue = ContextVar(*args)",
         'from vendor import ContextVar\nvalue = ContextVar("v", default=False)',
+        "from cayu.app_database import SharedDatabase\nvalue = SharedDatabase(connect())",
+        "from cayu.app_database import SharedDatabase\nvalue = SharedDatabase(lambda x=run(): x)",
+        "from cayu.app_database import SharedDatabase\nvalue = SharedDatabase(*openers)",
+        "from cayu.app_database import SharedDatabase\nSharedDatabase = run\nv = SharedDatabase(f)",
+        "from vendor import SharedDatabase\nvalue = SharedDatabase(connect)",
         "import contextlib as c\nc = unknown\nclass Lease:\n    @c.asynccontextmanager\n    async def acquire(self):\n        yield self",
         "from contextlib import asynccontextmanager as cm\nclass Lease:\n    cm = unknown\n    @cm\n    async def acquire(self):\n        yield self",
         "from contextlib import asynccontextmanager\n@asynccontextmanager\nclass Lease:\n    pass",

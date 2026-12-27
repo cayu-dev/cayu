@@ -23,7 +23,7 @@ application's own: the store reads and writes only the columns above and leaves 
 as they are. :func:`check_membership_tables` checks what the store relies on.
 
 Every change raises the access revision in the same transaction, and :meth:`current` reads a
-person's memberships and the revision in one REPEATABLE READ snapshot, so Cayu refuses any
+person's memberships and the revision in one statement's snapshot, so Cayu refuses any
 decision read before a change. No change leaves an organization that has an admin without
 one.
 
@@ -172,19 +172,21 @@ class PostgresMemberships:
 
     def _current(self, subject: str) -> AccessSnapshot:
         def read(cursor: Any) -> AccessSnapshot:
-            # One snapshot, so the memberships and their revision agree.
-            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            # One statement reads one snapshot, so the memberships and their revision agree on
+            # a connection of any isolation level.
             cursor.execute(
-                f"SELECT organization_id FROM {self._memberships} "
-                "WHERE subject = %s ORDER BY organization_id",
-                (subject,),
+                "SELECT access.revision, member.organization_id "
+                f"FROM (SELECT (SELECT revision FROM {self._revision} WHERE id = %s) AS revision) "
+                f"AS access LEFT JOIN {self._memberships} AS member ON member.subject = %s "
+                "ORDER BY member.organization_id",
+                (_REVISION_ROW, subject),
             )
             rows = cursor.fetchall()
-            cursor.execute(f"SELECT revision FROM {self._revision} WHERE id = %s", (_REVISION_ROW,))
-            revision = cursor.fetchone()
             return AccessSnapshot(
-                memberships=tuple(Membership(organization) for (organization,) in rows),
-                revision=0 if revision is None or revision[0] is None else int(revision[0]),
+                memberships=tuple(
+                    Membership(organization) for _, organization in rows if organization is not None
+                ),
+                revision=int(rows[0][0] or 0),
             )
 
         return self._transaction(read)

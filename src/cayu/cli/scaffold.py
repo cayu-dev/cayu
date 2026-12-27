@@ -3378,7 +3378,12 @@ def _rendered_preset_files(
     files["README.md"] += application_guidance(plan)
     files["AGENTS.md"] += application_guidance(plan)
     if APP_DATABASE in plan.capabilities:
-        files.update(app_database_files(files["configuration/settings.py"]))
+        files.update(
+            app_database_files(
+                postgres_only="organizations" in plan.capabilities,
+                local_database=local_database_path(plan),
+            )
+        )
         # Only a project with the capability gets the card: it owns `database/`.
         files["database/CAPABILITY.md"] = capability_card(plan, APP_DATABASE)
     if "evals" not in plan.capabilities:

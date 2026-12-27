@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import inspect
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from cayu._task_wait import await_shielded_task_outcome, redeliver_task_cancellation
 from cayu.app_database._names import checked_name
+from cayu.app_database._process import LeftToItsProcess, Process, current
 from cayu.app_database.errors import AppDatabaseError
 from cayu.storage.targets import (
     CANONICAL_SQLITE_PATH,
@@ -35,9 +37,6 @@ if TYPE_CHECKING:
     from cayu.app_database.revisions import AppRevision
 
 _T = TypeVar("_T")
-
-# (thread, database) of every open transaction in this process.
-_open_transactions: set[tuple[int, tuple[object, ...]]] = set()
 
 
 class AppDatabase:
@@ -72,6 +71,11 @@ class AppDatabase:
             self.backend = SessionStoreBackend.POSTGRES
             dsn = None if target is None else target.postgres_dsn
             self._backend = PostgresBackend(dsn, pool)
+        self._process = current()
+
+    @property
+    def closed(self) -> bool:
+        return self._backend.closed
 
     @contextmanager
     def transaction(self) -> Iterator[Any]:
@@ -88,16 +92,23 @@ class AppDatabase:
     @contextmanager
     def _transaction(self, *, migrating: bool = False) -> Iterator[Any]:
         held = self._not_nested()
-        _open_transactions.add(held)
-        try:
-            with self._backend.transaction(migrating=migrating) as connection:
-                yield connection
-        finally:
-            _open_transactions.discard(held)
+        with LeftToItsProcess(held, self._backend.transaction(migrating=migrating)) as connection:
+            yield connection
 
     def _not_nested(self) -> tuple[int, tuple[object, ...]]:
-        held = (threading.get_ident(), self._backend.identity)
-        if held in _open_transactions:
+        process, held = current(), (threading.get_ident(), self._backend.identity)
+        if self._process is not process:
+            raise AppDatabaseError(
+                "This AppDatabase was made before the process was forked. Make one after the "
+                "fork, or use a SharedDatabase, which does."
+            )
+        if self._backend.identity in process.files_in_use:
+            raise AppDatabaseError(
+                "The process was forked while a transaction was open on this SQLite file, and "
+                "SQLite can't use the file here again. Start the process outside a transaction, "
+                "or without a fork."
+            )
+        if held in process.open:
             raise AppDatabaseError(
                 "This thread already has a transaction open on this database. Pass its connection "
                 "on, and end it before an await."
@@ -153,16 +164,59 @@ class AppDatabase:
         """Refuse new transactions and close the connections; a caller's pool stays open.
 
         A transaction that is running finishes normally, and then its connection closes.
-        Use an object only in the process that made it.
+        In a forked process it does nothing: the connections are the parent's.
         """
 
-        self._backend.close()
+        if self._process is current():
+            self._backend.close()
 
     def __enter__(self) -> AppDatabase:
         return self
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
+
+
+class SharedDatabase:
+    """One ``AppDatabase`` for the whole process, made by the first caller that needs it.
+
+    Keep it in a module and call it: ``database = SharedDatabase(open_database)``, then
+    ``database()``. Every thread gets the same object. After it was closed the next call makes a
+    new one, and a forked process makes its own. It is closed when the process ends. Making this
+    object only stores ``open_database``.
+    """
+
+    def __init__(self, open_database: Callable[[], AppDatabase]) -> None:
+        self._open = open_database
+        # One for each process. A forked one finds its parent's here, whose lock another thread
+        # may have held at the fork, and leaves it alone.
+        self._opened: dict[Process, _Opened] = {}
+        self._closes_at_exit = False
+
+    def __call__(self) -> AppDatabase:
+        opened = self._opened.setdefault(current(), _Opened())
+        with opened.lock:
+            if not self._closes_at_exit:
+                atexit.register(self.close)
+                self._closes_at_exit = True
+            if opened.database is None or opened.database.closed:
+                opened.database = self._open()
+            return opened.database
+
+    def close(self) -> None:
+        """Close the database if one was made. The next call makes a new one."""
+
+        opened = self._opened.setdefault(current(), _Opened())
+        with opened.lock:
+            database, opened.database = opened.database, None
+        if database is not None:
+            database.close()
+
+
+class _Opened:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.database: AppDatabase | None = None
 
 
 def refuse_coroutine_function(work: Callable[..., Any]) -> None:
@@ -174,7 +228,7 @@ def refuse_open_transaction() -> None:
     """Raise when this thread has a transaction open on any application database."""
 
     # A copy, because other threads begin and end theirs meanwhile.
-    if any(thread == threading.get_ident() for thread, _database in _open_transactions.copy()):
+    if any(thread == threading.get_ident() for thread, _database in current().open.copy()):
         raise AppDatabaseError("End this thread's open transaction before an await.")
 
 
@@ -214,23 +268,28 @@ def _require_file(path: Path) -> Path:
     return path
 
 
-def app_database_url(project_root: Path | None = None, *, direct: bool = False) -> str:
+def app_database_url(
+    project_root: Path | None = None, *, direct: bool = False, sqlite_path: Path | None = None
+) -> str:
     """The application tables' database, from the variables Cayu's own stores read.
 
     ``CAYU_DATABASE_URL`` names PostgreSQL, or the SQLite file Cayu uses. For SQLite, and
     without the variable, the tables get a file of their own: ``cayu-app.db`` beside Cayu's
     ``cayu.db``, by default in ``project_root``'s ``data/``. Without ``project_root`` only
-    PostgreSQL will do. ``direct`` prefers ``CAYU_DATABASE_DIRECT_URL``, the server's address
-    behind a pooling proxy; as in ``cayu storage migrate``, that can't replace a SQLite file.
+    PostgreSQL will do. A project that keeps Cayu's own file elsewhere names it in
+    ``sqlite_path`` instead, and the tables are beside that. ``direct`` prefers
+    ``CAYU_DATABASE_DIRECT_URL``, the server's address behind a pooling proxy; as in
+    ``cayu storage migrate``, that can't replace a SQLite file.
     """
 
     target = None
-    if project_root is not None:
-        local = project_root.resolve() / CANONICAL_SQLITE_PATH
-        target = application_store_target(configured_database_url(), sqlite_path=local)
+    if sqlite_path is None and project_root is not None:
+        sqlite_path = project_root.resolve() / CANONICAL_SQLITE_PATH
+    if sqlite_path is not None:
+        target = application_store_target(configured_database_url(), sqlite_path=sqlite_path)
     elif (value := configured_database_url()) is not None:
         target = parse_database_url(value, source=f"environment:{DATABASE_URL_ENV}")
-    if target is None or (project_root is None and target.postgres_dsn is None):
+    if target is None or (sqlite_path is None and target.postgres_dsn is None):
         raise SessionStoreTargetError(
             f"{DATABASE_URL_ENV} must name a PostgreSQL database for the application's tables."
         )

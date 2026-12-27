@@ -175,7 +175,7 @@ await memberships.change_as_admin("alice", "acme", RemoveMember("carol"))
 ```
 
 - `current(subject)` reads the person's memberships and the access revision in one
-  REPEATABLE READ snapshot, so they always agree. It makes the store a `MembershipDirectory`.
+  statement, so they always agree. It makes the store a `MembershipDirectory`.
 - `of_subject(subject)` and `of_organization(organization)` list `Member` rows (subject,
   organization, role).
 - `add(subject, organization, *, role="member")` adds a member, or gives one another role.

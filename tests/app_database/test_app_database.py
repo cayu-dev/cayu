@@ -6,11 +6,13 @@ import asyncio
 import concurrent.futures
 import contextlib
 import gc
+import os
 import signal
 import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import tracemalloc
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -24,6 +26,7 @@ from cayu.app_database import (
     AppDatabaseError,
     AppRevision,
     CommitOutcomeUnknown,
+    SharedDatabase,
     TransactionBroken,
     app_database_url,
     lock,
@@ -31,14 +34,21 @@ from cayu.app_database import (
 )
 from cayu.app_database._marker import UNMARK
 from cayu.app_database._sqlite import _commit
+from cayu.storage import SQLiteSessionStore
 from cayu.storage.migrations import SchemaTooNew
-from cayu.storage.targets import PostgresRequiredError, SessionStoreTargetError
+from cayu.storage.targets import (
+    PostgresRequiredError,
+    SessionStoreTargetError,
+    application_store_target,
+    configured_database_url,
+)
 
 # Both databases are the point here: neither variant stands in for the other.
 pytestmark = pytest.mark.store_semantics
 
 NOTES = AppRevision("CREATE TABLE app.notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
 ON_BOTH = pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+NEEDS_FORK = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
 
 
 @pytest.fixture
@@ -1003,6 +1013,307 @@ def test_sqlite_names_the_wait_when_another_process_holds_the_file(
     assert _bodies(sqlite_db) == []
 
 
+# One for the process
+
+
+@ON_BOTH
+def test_first_callers_share_one_database(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CAYU_DATABASE_POOL_MAX", "1")
+    made: list[AppDatabase] = []
+    together = threading.Barrier(16)
+
+    def open_database() -> AppDatabase:
+        time.sleep(0.05)  # Long enough for every caller to arrive.
+        made.append(AppDatabase(url))
+        return made[-1]
+
+    database = SharedDatabase(open_database)
+
+    def first(_: int) -> int | None:
+        together.wait()
+        db = database()
+        with db.transaction() as connection:
+            on_sqlite = isinstance(connection, sqlite3.Connection)
+            return None if on_sqlite else connection.info.backend_pid
+
+    assert not made
+    with concurrent.futures.ThreadPoolExecutor(16) as threads:
+        servers = set(threads.map(first, range(16)))
+    assert len(made) == len(servers) == 1
+
+    database.close()
+    assert made[0].closed
+    with database().transaction():
+        assert len(made) == 2
+    database().close()  # Closing the object itself is the same.
+    with database().transaction():
+        assert len(made) == 3
+    database.close()
+    database.close()
+
+
+def test_an_address_that_cannot_be_read_is_read_again(tmp_path: Path) -> None:
+    urls = ["mysql://nowhere/x", f"sqlite://{tmp_path}/app.db"]
+    database = SharedDatabase(lambda: AppDatabase(urls.pop(0)))
+    with pytest.raises(SessionStoreTargetError):
+        database()
+    assert database() is database()
+
+
+@NEEDS_FORK
+@ON_BOTH
+def test_a_forked_process_opens_its_own(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CAYU_DATABASE_POOL_MAX", "1")
+    process = _start(
+        """
+import gc, threading
+from cayu.app_database import SharedDatabase
+shared = SharedDatabase(lambda: AppDatabase(sys.argv[1]))
+def server():
+    with shared().transaction() as connection:
+        info = getattr(connection, "info", None)
+        return info.backend_pid if info else os.getpid()
+parent = shared()
+before = server()
+# The fork happens while another thread holds the lock, which nobody in the child gives back.
+held, go = threading.Event(), threading.Event()
+def hold():
+    with next(iter(shared._opened.values())).lock:
+        held.set()
+        go.wait()
+threading.Thread(target=hold).start()
+held.wait()
+child = os.fork()
+if child == 0:
+    ok = shared() is not parent and server() != before
+    shared.close()
+    gc.collect()
+    os._exit(0 if ok else 1)
+go.set()
+status = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+print(status, shared() is parent, server() == before)
+""",
+        url,
+    )
+    assert _finish(process).split() == ["0", "True", "True"]
+
+
+FORKS = """
+import asyncio, signal, threading
+from cayu.app_database import AppDatabaseError, SharedDatabase, try_lock
+shared = SharedDatabase(lambda: AppDatabase(sys.argv[1]))
+on_sqlite = shared().backend == "sqlite"
+shared().migrate([AppRevision("CREATE TABLE app.n (id INTEGER PRIMARY KEY)")])
+
+def child(work):
+    '''Run work() in a forked process; the function returned waits for what it says.'''
+    reads, writes = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(30)  # A lock that nobody gives back ends it, not the test's patience.
+        try:
+            said = work()
+        except BaseException as error:
+            said = f"{type(error).__name__}: {error}"
+        os.write(writes, str(said).encode())
+        os._exit(0)
+    os.close(writes)
+    def says():
+        with os.fdopen(reads) as pipe:
+            said = pipe.read()
+        os.waitpid(pid, 0)
+        return said
+    return says
+
+def server(connection):
+    return None if on_sqlite else connection.info.backend_pid
+
+def rows(connection):
+    return [row["id"] for row in connection.execute("SELECT id FROM app.n ORDER BY id")]
+
+def refused(work):
+    try:
+        work()
+    except Exception as error:
+        return f"{type(error).__name__}: {error}"
+    raise SystemExit("not refused")
+"""
+
+
+@NEEDS_FORK
+@ON_BOTH
+@pytest.mark.parametrize("leaves", ["normally", "with an error", "after the parent"])
+def test_a_process_forked_inside_a_block_leaves_the_parents_transaction_alone(
+    url: str, monkeypatch: pytest.MonkeyPatch, leaves: str
+) -> None:
+    monkeypatch.setenv("CAYU_DATABASE_POOL_MAX", "1")
+    process = _start(
+        FORKS
+        + """
+leaves = sys.argv[2]
+ended, end = os.pipe()
+reads, writes = os.pipe()
+pid = None
+
+def says():
+    os.close(writes)
+    with os.fdopen(reads) as pipe:
+        print(pipe.read())
+    os.waitpid(pid, 0)
+
+def block():
+    global pid
+    with shared().transaction() as connection:
+        before = server(connection)
+        connection.execute("INSERT INTO app.n VALUES (1)")
+        pid = os.fork()
+        if pid == 0:
+            signal.alarm(30)
+            for statement in ("INSERT INTO app.n VALUES (100)", "COMMIT", "ROLLBACK"):
+                refused(lambda: connection.execute(statement))
+            if leaves == "with an error":
+                raise ValueError("the child's own")
+            return
+        if leaves != "after the parent":
+            says()
+        connection.execute("INSERT INTO app.n VALUES (2)")
+        assert rows(connection) == [1, 2] and server(connection) == before
+    return before
+
+try:
+    before = block()
+    left = "left"
+except ValueError as error:
+    left = str(error)
+if pid == 0:
+    if leaves == "after the parent":
+        os.close(end)
+        os.read(ended, 1)
+    read = lambda: asyncio.run(shared().run(rows))
+    try:
+        said = refused(read) if on_sqlite else f"{read()} {read()}"
+    except BaseException as error:
+        said = repr(error)
+    os.write(writes, f"{left}: {said}".encode())
+    sys.exit(0)  # The whole end of a process, with what it closes.
+os.close(end)
+if leaves == "after the parent":
+    says()
+with shared().transaction() as connection:
+    assert rows(connection) == [1, 2] and server(connection) == before
+""",
+        url,
+        leaves,
+    )
+    said = _finish(process).strip()
+    assert said.startswith("the child's own: " if leaves == "with an error" else "left: ")
+    if url.startswith("sqlite"):
+        assert "forked while a transaction was open on this SQLite file" in said
+    else:
+        seen = "[1, 2]" if leaves == "after the parent" else "[]"
+        assert said.endswith(f": {seen} {seen}")
+
+
+@NEEDS_FORK
+@ON_BOTH
+def test_a_database_from_before_a_fork_is_refused_after_it(url: str) -> None:
+    process = _start(
+        FORKS
+        + """
+plain = AppDatabase(sys.argv[1])
+with plain.transaction() as connection:
+    before = server(connection)
+def work():
+    said = refused(lambda: plain.transaction().__enter__())
+    assert said == refused(lambda: asyncio.run(plain.run(rows)))
+    assert said == refused(lambda: plain.migrate([]))
+    plain.close()
+    return said
+print(child(work)())
+with plain.transaction() as connection:
+    assert rows(connection) == []
+""",
+        url,
+    )
+    assert "was made before the process was forked" in _finish(process)
+
+
+@NEEDS_FORK
+@ON_BOTH
+def test_a_fork_at_any_moment_of_other_threads_leaves_a_process_that_works(url: str) -> None:
+    process = _start(
+        FORKS
+        + """
+stop = threading.Event()
+def busy():
+    while not stop.is_set():
+        with shared().transaction() as connection:
+            rows(connection)
+        SharedDatabase(shared._open)().close()
+threads = [threading.Thread(target=busy) for _ in range(3)]
+for thread in threads:
+    thread.start()
+def work():
+    try:
+        with shared().transaction() as connection:
+            return rows(connection)
+    except AppDatabaseError as error:
+        return "in use" if on_sqlite and "SQLite file" in str(error) else error
+try:
+    for _ in range(25):
+        said = child(work)()
+        assert said == "[]" or (on_sqlite and said == "in use"), said
+        time.sleep(0.003)
+finally:
+    stop.set()
+    for thread in threads:
+        thread.join()
+with shared().transaction() as connection:
+    print(rows(connection))
+""",
+        url,
+    )
+    assert _finish(process).strip() == "[]"
+
+
+@NEEDS_FORK
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_a_forked_process_holds_none_of_its_parents_locks(url: str) -> None:
+    process = _start(
+        FORKS
+        + """
+def work():
+    with shared().transaction() as connection:
+        return try_lock(connection, "key")
+with shared().transaction() as connection:
+    lock(connection, "key")
+    print(child(work)())
+print(child(work)())
+""",
+        url,
+    )
+    assert _finish(process).split() == ["False", "True"]
+
+
+@pytest.mark.parametrize("backend", ["postgres"])
+def test_the_end_of_the_process_closes_it(url: str) -> None:
+    process = _start(
+        """
+from cayu.app_database import SharedDatabase
+shared = SharedDatabase(lambda: AppDatabase(sys.argv[1]))
+with shared().transaction():
+    pass
+import atexit
+atexit.register(lambda: print("open", not shared().closed))
+db = shared()
+close = db.close
+db.close = lambda: (close(), print("closed", db.closed))
+""",
+        url,
+    )
+    assert _finish(process).split() == ["open", "True", "closed", "True"]
+
+
 # Addresses
 
 
@@ -1018,6 +1329,10 @@ def test_the_url_names_one_defined_database(
     assert (root / "data" / "cayu-app.db").is_file()
     with pytest.raises(SessionStoreTargetError, match="must name a PostgreSQL"):
         app_database_url()
+    elsewhere = app_database_url(root, sqlite_path=tmp_path / "private" / "state.db")
+    assert elsewhere == f"sqlite://{tmp_path}/private/state-app.db"
+    with pytest.raises(SessionStoreTargetError, match="must be absolute"):
+        app_database_url(sqlite_path=Path("state.db"))
 
     monkeypatch.setenv("CAYU_DATABASE_URL", f"sqlite://{tmp_path}/state.sqlite")
     assert app_database_url(root) == f"sqlite://{tmp_path}/state-app.sqlite"
@@ -1030,6 +1345,46 @@ def test_the_url_names_one_defined_database(
     monkeypatch.setenv("CAYU_DATABASE_URL", "sqlite:///:memory:")
     with pytest.raises(SessionStoreTargetError, match=":memory:"):
         app_database_url(root)
+
+
+@pytest.mark.parametrize("required", [None, "0", "1"])
+@pytest.mark.parametrize("address", [None, "postgresql://server/app"])
+@pytest.mark.parametrize("url", [None, "", "sqlite", "postgresql://proxy/app"])
+def test_the_tables_are_never_apart_from_cayus_stores(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str | None,
+    address: str | None,
+    required: str | None,
+) -> None:
+    file = tmp_path / "state" / "cayu.db"
+    for name, value in (
+        ("CAYU_DATABASE_URL", f"sqlite://{file}" if url == "sqlite" else url),
+        ("CAYU_DATABASE_DIRECT_URL", address),
+        ("CAYU_REQUIRE_POSTGRES", required),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+    def kind(choose: Callable[[], str]) -> str:
+        try:
+            return choose()
+        except (SessionStoreTargetError, PostgresRequiredError):
+            return "refused"
+
+    def stores() -> str:
+        target = application_store_target(configured_database_url(), sqlite_path=file)
+        if target.sqlite_path is not None:
+            SQLiteSessionStore(target.sqlite_path).close()
+        return target.backend
+
+    def tables() -> str:
+        with AppDatabase(app_database_url(sqlite_path=file)) as database:
+            return database.backend
+
+    assert kind(stores) == kind(tables)
 
 
 PROXY, SERVER = "postgresql://proxy/app", "postgresql://server/app"
@@ -1130,16 +1485,18 @@ def test_sqlite_needs_no_postgres_driver(tmp_path: Path) -> None:
 def test_threads_that_begin_meanwhile_leave_the_check_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from cayu.app_database import database
+    from cayu.app_database import _process, database
 
-    class Changing(set[Any]):
+    class Changing(dict[Any, Any]):
         def __iter__(self) -> Iterator[Any]:
             for item in super().__iter__():
-                self.add(("another thread", len(self)))
+                self["another thread", len(self)] = None
                 yield item
 
-    monkeypatch.setattr(database, "_open_transactions", Changing({(0, ()), (1, ())}))
-    monkeypatch.setattr(Changing, "copy", lambda self: frozenset(set.copy(self)), raising=False)
+        def copy(self) -> dict[Any, Any]:
+            return dict(self.items())
+
+    monkeypatch.setattr(_process.current(), "open", Changing({(0, ()): None, (1, ()): None}))
     database.refuse_open_transaction()
 
 

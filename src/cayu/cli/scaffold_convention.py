@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from pathlib import PurePosixPath
 
-from cayu.cli.scaffold_app_database import APP_DATABASE, APP_DATABASE_TABLES
+from cayu.cli.scaffold_app_database import APP_DATABASE, app_database_guidance
 from cayu.cli.scaffold_knowledge_upkeep import (
     MAINTENANCE_PY,
     REGISTRATION_CALL,
@@ -13,6 +14,7 @@ from cayu.cli.scaffold_knowledge_upkeep import (
 )
 from cayu.cli.scaffold_plan import (
     CAPABILITIES,
+    ORGANIZATIONS,
     ApplicationPlan,
     capability_spec,
     preset_spec,
@@ -2850,6 +2852,15 @@ def local_database_path(plan: ApplicationPlan) -> str:
     return ".cayu/runtime/cayu.db" if plan.preset == "coding" else "data/cayu.db"
 
 
+def local_application_database_path(plan: ApplicationPlan) -> str | None:
+    """The project-relative SQLite file of the application's own tables, when it has one."""
+
+    if APP_DATABASE not in plan.capabilities or ORGANIZATIONS in plan.capabilities:
+        return None
+    file = PurePosixPath(local_database_path(plan))
+    return str(file.with_name(f"{file.stem}-app{file.suffix}"))
+
+
 _AGENT_SANDBOX_GUIDANCE = """
 ## Docker sandbox
 
@@ -2921,7 +2932,9 @@ def application_guidance(plan: ApplicationPlan) -> str:
     ).replace("__LOCAL_DATABASE__", local_database_path(plan))
     storage = storage.replace(
         "__APPLICATION_TABLES__",
-        APP_DATABASE_TABLES if APP_DATABASE in plan.capabilities else _APPLICATION_TABLES,
+        app_database_guidance(local_application_database_path(plan))
+        if APP_DATABASE in plan.capabilities
+        else _APPLICATION_TABLES,
     )
     coding = plan.preset == "coding"
     artifact_files = _ARTIFACT_FILES_GUIDANCE.replace(

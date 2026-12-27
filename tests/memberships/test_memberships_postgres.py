@@ -131,7 +131,7 @@ def test_reads_take_memberships_and_revision_from_one_snapshot(store) -> None:
     asyncio.run(run())
 
 
-def test_the_snapshot_is_repeatable_read_from_its_first_statement() -> None:
+def test_one_statement_reads_the_memberships_and_their_revision() -> None:
     statements: list[str] = []
 
     class Cursor:
@@ -141,10 +141,7 @@ def test_the_snapshot_is_repeatable_read_from_its_first_statement() -> None:
             statements.append(sql)
 
         def fetchall(self) -> list:
-            return []
-
-        def fetchone(self):
-            return (7,)
+            return [(7, None)]
 
         def close(self) -> None:
             pass
@@ -164,7 +161,8 @@ def test_the_snapshot_is_repeatable_read_from_its_first_statement() -> None:
 
     snapshot = asyncio.run(PostgresMemberships(Connection).current("alice"))
     assert snapshot == AccessSnapshot((), 7)
-    assert statements[0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    # Of several, each would read its own snapshot unless the connection's isolation level says so.
+    assert len(statements) == 3
     assert statements[-2:] == ["ROLLBACK", "CLOSE"]
 
 
@@ -334,6 +332,29 @@ def test_the_policy_reads_current_memberships_from_the_tables(store) -> None:
             await carol.sessions.load(shared)
 
     asyncio.run(run())
+
+
+def test_it_runs_on_an_application_databases_engine(postgres_dsn: str) -> None:
+    pytest.importorskip("sqlalchemy")
+    from psycopg_pool import ConnectionPool
+
+    from cayu.app_database import AppDatabase
+    from cayu.app_database.sqlalchemy import create_app_engine
+
+    _create(postgres_dsn, "app")
+    with ConnectionPool(postgres_dsn, min_size=1, max_size=1, open=True) as pool:
+        engine = create_app_engine(AppDatabase(pool=pool))
+        memberships = PostgresMemberships(engine.raw_connection)
+
+        async def run() -> None:
+            assert await memberships.current("alice") == AccessSnapshot((), 0)
+            await memberships.add("alice", "acme", role="admin")
+            assert await memberships.current("alice") == AccessSnapshot((Membership("acme"),), 1)
+            with pytest.raises(LastAdmin):
+                await memberships.remove("alice", "acme")
+            assert await memberships.current("alice") == AccessSnapshot((Membership("acme"),), 1)
+
+        asyncio.run(run())
 
 
 def test_it_runs_on_a_sqlalchemy_pool_and_in_another_schema(postgres_dsn: str) -> None:

@@ -11,9 +11,9 @@ A `DataMove` is a name and four plain callables. Each is ordinary application co
 call and test on its own.
 
 ```python
+from cayu.app_database import lock
 from cayu.data_moves import DataMove, SourcePage, StepOutcome, StepResult
 
-from database.locks import lock
 from database.models import Invoice
 from database.session import session
 

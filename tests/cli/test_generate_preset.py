@@ -7,10 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from cayu.cli import main
+from cayu.cli import generate_preset, main
 from cayu.cli.scaffold import project_files
 from cayu.cli.scaffold_app_web import CONVERSATIONS, KNOWLEDGE, OPERATORS, web_app_files
-from cayu.cli.scaffold_plan import REMOVED_PRESET_STEP, normalize_application_plan
+from cayu.cli.scaffold_plan import (
+    REMOVED_PRESET_STEP,
+    ApplicationPlan,
+    normalize_application_plan,
+)
 
 
 def _bypass_coding_dependency_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -189,8 +193,6 @@ def test_interrupted_conversion_still_removes_dropped_files_on_retry(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from cayu.cli import generate_preset
-
     project = _agent_project(tmp_path, capsys)
     monkeypatch.chdir(project)
     committed = generate_preset.apply_slice_plan
@@ -224,6 +226,24 @@ def test_moving_the_local_database_is_called_out(
 
     assert code == 0
     assert any("data/cayu.db" in note and ".cayu/runtime/cayu.db" in note for note in plan["notes"])
+
+
+def test_the_file_of_the_application_tables_is_called_out_too() -> None:
+    def plan(preset: str, *capabilities: str) -> ApplicationPlan:
+        return normalize_application_plan(
+            name="demo", agent_name="assistant", preset=preset, with_capabilities=capabilities
+        )
+
+    def notes(source: ApplicationPlan, target: ApplicationPlan) -> str:
+        return " ".join(generate_preset._notes(Path("."), source, target, conflicted=False))
+
+    agent, coding = plan("agent", "app-database"), plan("coding", "app-database")
+    moved = notes(agent, coding)
+    assert "data/cayu-app.db" in moved and "reads .cayu/runtime/cayu-app.db" in moved
+    assert "doesn't read it" in notes(agent, plan("agent", "organizations"))
+    assert "doesn't read it" in notes(agent, plan("agent"))
+    for unmoved in (notes(agent, agent), notes(plan("agent"), plan("coding"))):
+        assert "cayu-app.db" not in unmoved
 
 
 def test_conversion_needs_a_scaffold_contract(

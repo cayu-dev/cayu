@@ -19,11 +19,17 @@ except ModuleNotFoundError as exc:
         name=exc.name,
     ) from exc
 
-from sqlalchemy import event
+from sqlalchemy import PrimaryKeyConstraint, UniqueConstraint, event
+from sqlalchemy.dialects.postgresql.base import PGDialect
+from sqlalchemy.exc import IdentifierError
+from sqlalchemy.sql.elements import False_, True_
+from sqlalchemy.sql.functions import now
 
 from cayu.app_database.sqlalchemy import engine_on
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from alembic.runtime.environment import EnvironmentContext
     from sqlalchemy import MetaData
 
@@ -69,10 +75,27 @@ def run_migrations(
             return False
         return include is None or include(name, type_, parent_names)
 
+    render = options.pop("render_item", None)
+
+    def render_item(type_: str, item: Any, autogen_context: Any) -> str | bool:
+        rendered = False if render is None else render(type_, item, autogen_context)
+        if rendered is False and type_ == "server_default":
+            return _portable_default(item, autogen_context)
+        return rendered
+
+    directives = options.pop("process_revision_directives", None)
+
+    def process_revision_directives(*arguments: Any) -> None:
+        _refuse_names_postgres_would_refuse(metadata)
+        if directives is not None:
+            directives(*arguments)
+
     settings: dict[str, Any] = {
         "target_metadata": metadata,
         "include_schemas": True,
         "include_name": include_name,
+        "render_item": render_item,
+        "process_revision_directives": process_revision_directives,
         "version_table_schema": schema,
         # SQLite can't alter most of a table: a batch rebuilds it, and is plain ALTER elsewhere.
         "render_as_batch": True,
@@ -132,3 +155,65 @@ def _refuse_autocommit(context: Any) -> None:
         )
 
     context.get_context().autocommit_block = autocommit_block
+
+
+def _portable_default(default: Any, autogen_context: Any) -> str | bool:
+    """A default as the models write it. Alembic writes it in the SQL of the database in use:
+    ``false()`` as SQLite's ``0``, which PostgreSQL refuses, and ``now()``, which SQLite does."""
+
+    expression = getattr(default, "arg", None)
+    prefix = autogen_context.opts["sqlalchemy_module_prefix"] or ""
+    for kind, written in ((False_, "false()"), (True_, "true()"), (now, "func.now()")):
+        if isinstance(expression, kind):
+            return prefix + written
+    return False
+
+
+# PostgreSQL's NAMEDATALEN - 1, in bytes. It cuts a longer name without an error.
+_LONGEST_NAME = PGDialect.max_identifier_length
+
+
+def _refuse_names_postgres_would_refuse(metadata: MetaData) -> None:
+    """SQLite takes these names, so the revision would work there and fail at the deploy."""
+
+    owners: dict[tuple[str, str], str] = {}
+    for space, name, owner in _names(metadata):
+        if len(name.encode()) > _LONGEST_NAME:
+            raise AppDatabaseError(
+                f"{owner} has a name longer than the {_LONGEST_NAME} bytes PostgreSQL keeps: {name}."
+            )
+        if other := owners.get((space, name)):
+            both = " and ".join(sorted((owner, other)))
+            raise AppDatabaseError(
+                f"{both} would both be named {name}, which PostgreSQL refuses. "
+                "Give one of them a name=."
+            )
+        owners[space, name] = owner
+
+
+def _names(metadata: MetaData) -> Iterator[tuple[str, str, str]]:
+    """Where each name has to be unique on PostgreSQL, the name there, and what has it."""
+
+    preparer = PGDialect().identifier_preparer
+    for table in metadata.tables.values():
+        relations = f"schema {table.schema}"
+        yield relations, table.name, f"Table {table.name}"
+        for column in table.columns:
+            yield f"columns of {table.fullname}", column.name, f"Column {table.name}.{column.name}"
+        for item in (*table.constraints, *table.indexes):
+            columns = ", ".join(column.name for column in getattr(item, "columns", ()))
+            owner = f"{type(item).__name__}({columns}) of table {table.name}"
+            if item.name is None:
+                continue  # PostgreSQL finds a free one.
+            try:
+                name = preparer.format_constraint(item)
+            except IdentifierError as error:
+                raise AppDatabaseError(f"{owner}: {error}") from error
+            if name is None:
+                continue  # Nor does the convention name it.
+            name = name.strip('"')
+            if item in table.constraints:
+                yield f"constraints of {table.fullname}", name, owner
+            if item in table.indexes or isinstance(item, (PrimaryKeyConstraint, UniqueConstraint)):
+                # Such a constraint is kept as an index.
+                yield relations, name, owner
