@@ -3033,15 +3033,14 @@ class SessionCompaction:
                 )
                 raise heartbeat_failure
             if heartbeat_blocker is not None:
-                heartbeat_failure = SessionCompactionAttemptSuperseded(
-                    "Session compaction operation heartbeat could not stop before "
-                    "terminal publication."
-                )
-                _attach_context_build_termination_diagnostics(
-                    heartbeat_failure,
-                    compaction_telemetry=result.compaction_telemetry,
-                )
-                raise heartbeat_failure
+                # A renewal is still on its way to the store. That says nothing
+                # about who holds the claim, so publish now: the publication
+                # checks the claim against the store's time in its own
+                # transaction, behind a renewal that holds the store. Waiting
+                # here would use up the lease that the publication itself may
+                # need in full. A renewal that lands later finds the operation
+                # completed and is refused.
+                self._track_detached_session_operation_task(heartbeat_blocker, report_failure=False)
             terminal_claim_expires_at: datetime | None = None
 
             def capture_terminal_claim_expiry(expires_at: datetime) -> None:
