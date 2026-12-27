@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
@@ -27,16 +28,26 @@ from cayu.environments.factory import (
     EnvironmentAllocationState,
     EnvironmentFactoryOperation,
 )
+from cayu.events import Event
 from cayu.runtime._binding_cleanup import binding_finalize_fatal_signal
 from cayu.runtime._diagnostics import (
     _attach_runtime_exception_payload,
     _runtime_exception_payload,
 )
+from cayu.runtime._environment_allocation_records import (
+    DisposalProof,
+    allocation_event,
+    load_allocation_event,
+    publish_allocation_step,
+)
 from cayu.sessions._checkpoint_publication import _initial_transcript_pending_interaction_id
+from cayu.sessions._completion_finalization import pending_completion_finalization_from_checkpoint
 from cayu.sessions.forks import session_fork_profile_relationship
 from cayu.sessions.records import CheckpointTransform, Session
 from cayu.sessions.store import SessionStore
 from cayu.vaults.redaction import SecretRedactor
+
+logger = logging.getLogger(__name__)
 
 ENVIRONMENT_FACTORY_RECONNECT_CHECKPOINT_KEY = "environment_factory_reconnect"
 ENVIRONMENT_FACTORY_ALLOCATION_OWNER_CHECKPOINT_KEY = "environment_factory_allocation_owner"
@@ -383,6 +394,7 @@ class EnvironmentAllocationCoordinator:
         environment_name: str,
         expected: EnvironmentAllocationRecord | None,
         desired: EnvironmentAllocationRecord,
+        event: Event | None = None,
     ) -> EnvironmentAllocationRecord:
         if (
             desired.intent.session_id != session_id
@@ -503,7 +515,7 @@ class EnvironmentAllocationCoordinator:
             return transformed
 
         try:
-            await self._session_store.transform_checkpoint(session_id, transform)
+            await publish_allocation_step(self._session_store, session_id, transform, event)
         except EnvironmentAllocationTransitionConflict:
             raise
         except BaseException as exc:
@@ -526,6 +538,84 @@ class EnvironmentAllocationCoordinator:
         if persisted is None:
             raise RuntimeError("Environment allocation transition disappeared.")
         return persisted
+
+    async def retire_disposed(
+        self,
+        *,
+        session_id: str,
+        environment_name: str,
+        transform: CheckpointTransform,
+        proof: DisposalProof,
+    ) -> None:
+        """Drop a disposed allocation's authority with ``transform``, and record its ending.
+
+        The caller holds the proof. An allocation of another session, or one the factory
+        doesn't make recoverable, has no record here.
+        """
+
+        receipt = await self._own_receipt(session_id, environment_name)
+        if receipt is None:
+            await self._session_store.transform_checkpoint(session_id, transform)
+            return
+
+        def exact(session: Session, current: dict[str, Any] | None) -> dict[str, Any] | None:
+            if self.receipt_from_checkpoint(current, environment_name=environment_name) != receipt:
+                raise RuntimeError("The allocation changed before its disposal was recorded.")
+            return transform(session, current)
+
+        event = allocation_event(receipt.intent, "disposed", proof=proof)
+        await publish_allocation_step(self._session_store, session_id, exact, event)
+
+    async def record_finalized_disposal(
+        self, *, session_id: str, environment_name: str, state: Mapping[str, Any]
+    ) -> None:
+        """Record what a completed session's finalization, or its recovery, disposed of.
+
+        The receipt stays with the session, and a factory may use it again. So the record
+        is written only when ``state`` names the resource by the id the provider never
+        reuses. A failed write leaves the allocation unknown; the work is saved and the
+        resource gone, so the session must not fail for it.
+        """
+
+        try:
+            receipt = await self._own_receipt(session_id, environment_name)
+            if receipt is None:
+                return
+            acknowledged = await load_allocation_event(
+                self._session_store, receipt.intent, "acknowledged"
+            )
+            resource_id = None if acknowledged is None else acknowledged.payload.get("resource_id")
+            if resource_id is None or resource_id not in state.values():
+                return
+
+            def unchanged(_session: Session, current: dict[str, Any] | None) -> dict[str, Any]:
+                marker = pending_completion_finalization_from_checkpoint(current)
+                if marker is None or marker.get("disposal_state") != state:
+                    raise RuntimeError("Completion finalization lost its disposal state.")
+                return copy_durable_record(current, "checkpoint")
+
+            await self.retire_disposed(
+                session_id=session_id,
+                environment_name=environment_name,
+                transform=unchanged,
+                proof="finalized",
+            )
+        except Exception:
+            logger.warning(
+                "Recording the disposal of environment %r failed; its allocation stays unknown.",
+                environment_name,
+                exc_info=True,
+            )
+
+    async def _own_receipt(
+        self, session_id: str, environment_name: str
+    ) -> EnvironmentAllocationReceipt | None:
+        checkpoint = await self._session_store.load_checkpoint(session_id)
+        try:
+            receipt = self.receipt_from_checkpoint(checkpoint, environment_name=environment_name)
+        except (TypeError, ValueError):
+            return None  # The caller's own transform refuses a receipt it can't read.
+        return receipt if receipt is not None and receipt.intent.session_id == session_id else None
 
     async def _reconcile_record(
         self,
@@ -984,6 +1074,8 @@ class DurableEnvironmentAllocationContext(EnvironmentAllocationContext):
         self._intent = EnvironmentAllocationIntent.from_payload(intent.to_payload())
         self._state = state
         self._record = record
+        self._resource_id: str | None = None
+        self._resource_name: str | None = None
 
     @property
     def intent(self) -> EnvironmentAllocationIntent:
@@ -1006,6 +1098,20 @@ class DurableEnvironmentAllocationContext(EnvironmentAllocationContext):
             record.reconnect_metadata,
             "reconnect_metadata",
         )
+
+    def name_resource(
+        self, *, resource_id: str | None = None, resource_name: str | None = None
+    ) -> None:
+        for field_name, value in (("resource_id", resource_id), ("resource_name", resource_name)):
+            if value is None:
+                continue
+            try:
+                value = require_clean_nonblank(value, field_name)
+            except ValueError:
+                # The resource may exist by now, and only the record would have used it.
+                continue
+            self._coordinator._require_secret_free_value({field_name: value}, field_name=field_name)
+            setattr(self, f"_{field_name}", value)
 
     async def prepare(
         self,
@@ -1037,6 +1143,13 @@ class DurableEnvironmentAllocationContext(EnvironmentAllocationContext):
             environment_name=self._intent.environment_name,
             expected=None,
             desired=desired,
+            event=allocation_event(
+                prepared_intent,
+                "prepared",
+                provider=prepared_intent.provider,
+                adapter_generation=prepared_intent.adapter_generation,
+                resource_name=self._resource_name,
+            ),
         )
         self._adopt_record(persisted)
         return self.intent
@@ -1100,6 +1213,7 @@ class DurableEnvironmentAllocationContext(EnvironmentAllocationContext):
             environment_name=self._intent.environment_name,
             expected=self._record,
             desired=desired,
+            event=allocation_event(self._intent, "acknowledged", resource_id=self._resource_id),
         )
         self._adopt_record(persisted)
 
@@ -1121,6 +1235,11 @@ class DurableEnvironmentAllocationContext(EnvironmentAllocationContext):
             environment_name=self._intent.environment_name,
             expected=self._record,
             desired=desired,
+            event=(
+                allocation_event(self._intent, "never_created")
+                if self.dispatch_precluded
+                else allocation_event(self._intent, "disposed", proof="reaped")
+            ),
         )
         self._adopt_record(persisted)
 

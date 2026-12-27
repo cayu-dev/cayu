@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 
 import pytest
+from tests.core._checkpoint_write_hooks import AfterCheckpointWrite
 from tests.core.test_environment_allocation_recovery import _FakeRemoteFactory, _FakeRemoteProvider
 
 from cayu.agents import AgentSpec
@@ -60,12 +61,11 @@ def test_new_allocation_binding_rejection_retains_exact_cleanup(tmp_path, fault)
     }
     timed_out = fault in {"timeout", "release_timeout"}
 
-    class Store(SQLiteSessionStore):
+    class Store(AfterCheckpointWrite, SQLiteSessionStore):
         invocation_lifecycle_command_version = 1
         lost_ack = False
 
-        async def transform_checkpoint(self, session_id, transform):
-            await super().transform_checkpoint(session_id, transform)
+        async def after_checkpoint_write(self, session_id):
             checkpoint = await self.load_checkpoint(session_id) or {}
             record = checkpoint.get("environment_factory_allocation_intents", {}).get("remote")
             if (

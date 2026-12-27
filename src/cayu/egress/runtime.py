@@ -1650,6 +1650,10 @@ class VirtualEgressEnvironmentFactory(EnvironmentFactory):
                 )
             if allocation is not None:
                 if allocation.state is EnvironmentAllocationState.DISPATCHED:
+                    identity = adapter_reconnect_metadata or {}
+                    allocation.name_resource(
+                        resource_id=identity.get("container_id") or identity.get("microvm_id")
+                    )
                     await allocation.acknowledge(reconnect_metadata)
                 elif allocation.acknowledged_reconnect_metadata != reconnect_metadata:
                     raise RuntimeError(

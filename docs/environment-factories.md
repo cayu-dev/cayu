@@ -2144,6 +2144,16 @@ describe that as recovery. Cayu acquires the same fence before invoking a
 result's `DISCARD` release path, so a losing validation worker cannot delete an
 allocation concurrently published by another worker.
 
+Tell the context what the provider calls the resource, so the session's lasting
+record of it can name it: `allocation.name_resource(resource_name=...)` before
+`prepare(...)` when the adapter chooses the name, and
+`allocation.name_resource(resource_id=...)` before `acknowledge(...)` once the
+provider has given an id. Pass as `resource_id` only an id the provider never
+gives to another resource. Cayu records a completed session's resource as
+disposed only when the binding's disposal state names that same id; without one
+the record stays open until the factory attests the disposal. See
+[what became of a session's allocations](runtime-contracts.md#what-became-of-a-sessions-allocations).
+
 Once Cayu publishes an allocation receipt, reconnect must return the same
 non-secret reconnect identity. A provider whose attach identity changes needs
 an explicit durable transition of its own; ordinary reconnect cannot overwrite

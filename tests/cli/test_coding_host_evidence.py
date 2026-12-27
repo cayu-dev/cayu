@@ -67,6 +67,28 @@ def test_batched_history_requires_exact_inspected_correlation(fault):
             module._require_serial_check_quiescence(events, tool_call_ordinals=tuple(keys))
 
 
+def test_environment_allocation_steps_do_not_hide_a_settled_check():
+    from cayu.guides import coding_host_evidence as module
+
+    base = _events()
+    # As stored and read back: a step before the check, one after it, and an unknown event.
+    steps = [
+        Event.model_validate(
+            {
+                "type": "custom.cayu.environment.allocation",
+                "session_id": base[0].session_id,
+                "payload": {"phase": phase},
+            }
+        )
+        for phase in ("prepared", "acknowledged", "disposed")
+    ]
+    events = (*steps[:2], *base, steps[2])
+    module._require_serial_check_quiescence(events, tool_call_ordinals=_fixture_ordinals(events))
+    unknown = Event(type="custom.other", session_id=base[0].session_id)
+    with pytest.raises(module.MaintenanceReconciliationUnavailable):
+        module._require_serial_check_quiescence((*events, unknown))
+
+
 def _file_events(name):
     common = {"path": "range_ops.py"}
     values = {

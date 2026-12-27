@@ -4240,6 +4240,38 @@ A historical unacknowledged container without that identity is not adopted or
 deleted on the strength of its reusable name alone. An empty lookup cannot
 rule out a late create and therefore cannot establish `REAPED`.
 
+#### What became of a session's allocations
+
+The allocation's state above is working state: it goes away once the allocation
+is settled. The session keeps `custom.cayu.environment.allocation` events beside
+it, one per step, each written in the transaction that changes the checkpoint:
+
+| `phase` | What it proves | Facts |
+| --- | --- | --- |
+| `prepared` | An intent was stored; a resource may exist from here on | `provider`, `adapter_generation`, `resource_name` |
+| `acknowledged` | The factory recorded the identity it reconnects to. For a resource created only when it is first used, that is a reserved name, and nothing may exist yet | `resource_id`, when known |
+| `disposed` | No resource of the allocation is left | `proof` |
+| `never_created` | Cleanup acquired the intent before any provider call | |
+
+`proof` says how the ending is known: `finalized` when the session's own
+finalization removed it, `reaped` when recovery cleaned it up, and `attested`
+when the factory answered `is_allocation_disposed` with yes. An allocation has at
+most one ending. One without an ending is unknown: the resource may be running,
+or it may have gone without a proof reaching Cayu. A missing ending is never
+evidence that a resource lives, and never that it is gone or was never created. Allocations shared by
+several sessions are not recorded here.
+
+The events are stored with the session, and event sinks receive them when a run
+next delivers stored events; a run's own stream does not yield them. An
+ending can follow the session's terminal event, when cleanup is settled later.
+In these events the allocation id and the resource's id and name are private:
+server responses, sinks, runtime evidence, evaluation trajectories and support
+bundles leave them out or redact them, and `cayu session events` leaves out the
+resource's id and name. Other events, `environment.factory.completed` among them,
+can still show a provider's identifiers in their factory or reconnect metadata.
+
+`event.type` is `EventType.ENVIRONMENT_ALLOCATION`.
+
 When the session store does not outlive the process (the in-memory store, or
 SQLite `:memory:`), these records end with the process.
 `EnvironmentFactoryRequest.process_local_owner` (on creation and reconnect

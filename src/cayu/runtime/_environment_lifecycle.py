@@ -4292,7 +4292,12 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                     copied.pop(key, None)
             return copied
 
-        await self._session_store.transform_checkpoint(session.id, retire)
+        await self._allocation_coordinator.retire_disposed(
+            session_id=session.id,
+            environment_name=environment_name,
+            transform=retire,
+            proof="attested",
+        )
         self._retire_preserved_factory_runners(
             session.id, session.instance_id, environment_name, reconnect
         )
@@ -4394,7 +4399,12 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                     copied.pop(key, None)
             return copied
 
-        await self._session_store.transform_checkpoint(session_id, retire)
+        await self._allocation_coordinator.retire_disposed(
+            session_id=session_id,
+            environment_name=environment_name,
+            transform=retire,
+            proof="finalized",
+        )
         self._retire_preserved_factory_runners(
             session_id, session_instance_id, environment_name, expected["reconnect_metadata"]
         )
@@ -4418,9 +4428,10 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
         await self._leftover_teardown.await_settled((session_id, registered_environment.spec.name))
         pending_disposal: dict[str, Any] | None = None
         disposal_context: InvocationContext | None = None
+        completed_disposal: dict[str, Any] | None = None
 
         async def checkpoint_disposal(state: dict[str, Any]) -> None:
-            nonlocal pending_disposal, disposal_context
+            nonlocal pending_disposal, disposal_context, completed_disposal
             checkpoint = await self._session_store.load_checkpoint(session_id)
             expected = completion_finalization.pending_completion_finalization_from_checkpoint(
                 checkpoint
@@ -4524,6 +4535,7 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 return advance(current)
 
             await self._session_store.transform_checkpoint(session_id, retain_completion)
+            completed_disposal = state
 
         token = (
             finalization_disposal_checkpoint.set(checkpoint_disposal)
@@ -4538,6 +4550,12 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                     bound_workspace,
                     outcome=outcome,
                     metadata=metadata,
+                )
+            if completed_disposal is not None:
+                await self._allocation_coordinator.record_finalized_disposal(
+                    session_id=session_id,
+                    environment_name=registered_environment.spec.name,
+                    state=completed_disposal,
                 )
             if pending_disposal is not None:
                 assert disposal_context is not None
@@ -4765,6 +4783,10 @@ class EnvironmentLifecycle(EnvironmentExitOwnership):
                 pending_disposal,
                 session_instance_id=session.instance_id,
                 run_epoch=session.run_epoch,
+            )
+        else:
+            await self._allocation_coordinator.record_finalized_disposal(
+                session_id=session.id, environment_name=environment_name, state=state
             )
         return True
 

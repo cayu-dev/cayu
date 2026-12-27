@@ -2821,6 +2821,7 @@ async def _session_events(args: argparse.Namespace, reader: SessionReader) -> in
 
 
 def _event_row(record: EventRecord, *, payload_limit: int | None) -> dict[str, Any]:
+    from cayu.events import EventType
     from cayu.sessions._call_inspection import truncate_utf8 as _truncate_utf8
 
     event = record.event
@@ -2836,7 +2837,15 @@ def _event_row(record: EventRecord, *, payload_limit: int | None) -> dict[str, A
         "payload_bytes": payload_bytes,
     }
     if payload_limit is not None:
-        safe_payload = _redact_sensitive(event.payload)
+        payload = event.payload
+        if event.type == EventType.ENVIRONMENT_ALLOCATION:
+            # As the server shows it: without what the provider calls the resource.
+            payload = {
+                key: value
+                for key, value in payload.items()
+                if key not in {"resource_id", "resource_name"}
+            }
+        safe_payload = _redact_sensitive(payload)
         preview = json.dumps(
             safe_payload,
             ensure_ascii=False,

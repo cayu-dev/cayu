@@ -426,7 +426,12 @@ def _project_terminal_evidence(
 ) -> tuple[Session, tuple[Event, ...], tuple[Message, ...], SessionUsageSummary]:
     """Build one trajectory node's assertion substrate from exact terminal evidence."""
 
-    events = tuple(_trajectory_event(record.event) for record in evidence.events)
+    # Which sandbox served the run is no part of what the run did.
+    events = tuple(
+        _trajectory_event(record.event)
+        for record in evidence.events
+        if record.event.type != EventType.ENVIRONMENT_ALLOCATION
+    )
     transcript = tuple(record.message for record in evidence.transcript)
     usage_summary = session_usage_summary(evidence.session.id, list(events))
     return evidence.session, events, transcript, usage_summary

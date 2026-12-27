@@ -571,7 +571,8 @@ def _validate_runner_observed_event_identity_snapshot(
 
     Records after the terminal event, such as terminal hooks the run emitted or an
     environment's later cleanup, are outside the run. A newer run moves the terminal
-    event past every drained event, so its records still differ.
+    event past every drained event, so its records still differ. Environment allocation
+    records are stored with the checkpoint they describe and never emitted.
     """
 
     emitted = tuple(
@@ -579,7 +580,9 @@ def _validate_runner_observed_event_identity_snapshot(
         for identity in expected
         if identity.sequence is not None and identity.sequence <= terminal_sequence
     )
-    durable = tuple(actual)
+    durable = tuple(
+        identity for identity in actual if identity.event_type != EventType.ENVIRONMENT_ALLOCATION
+    )
     if durable == emitted:
         return
     position = next(

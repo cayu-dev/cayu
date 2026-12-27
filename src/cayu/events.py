@@ -243,6 +243,8 @@ class EventType(StrEnum):
     ENVIRONMENT_FACTORY_FAILED = "environment.factory.failed"
     ENVIRONMENT_LIFECYCLE_PROGRESS = "environment.lifecycle.progress"
     ENVIRONMENT_LIFECYCLE_TRANSITION = "environment.lifecycle.transition"
+    #: See :mod:`cayu.runtime._environment_allocation_records` for its ``custom.`` value.
+    ENVIRONMENT_ALLOCATION = "custom.cayu.environment.allocation"
     ENVIRONMENT_DEFERRED = "environment.deferred"
     ENVIRONMENT_MATERIALIZATION_STARTED = "environment.materialization.started"
     ENVIRONMENT_MATERIALIZATION_COMPLETED = "environment.materialization.completed"

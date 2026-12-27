@@ -18041,6 +18041,7 @@
         "environment.factory.failed",
         "environment.lifecycle.progress",
         "environment.lifecycle.transition",
+        "custom.cayu.environment.allocation",
         "environment.deferred",
         "environment.materialization.started",
         "environment.materialization.completed",

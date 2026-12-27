@@ -461,6 +461,7 @@ class LambdaMicroVMEnvironmentFactory(EnvironmentFactory):
         try:
             reconnect_metadata = self._reconnect_metadata(request, runner)
             if allocation.state is EnvironmentAllocationState.DISPATCHED:
+                allocation.name_resource(resource_id=runner.microvm_id)
                 await allocation.acknowledge(reconnect_metadata)
             elif allocation.acknowledged_reconnect_metadata != reconnect_metadata:
                 raise LambdaMicroVMAllocationRecoveryError(

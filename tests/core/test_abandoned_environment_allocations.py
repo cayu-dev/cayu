@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from tests.core._checkpoint_write_hooks import AfterCheckpointWrite
 
 from cayu.agents import AgentSpec
 from cayu.applications import CayuApp
@@ -45,12 +46,11 @@ async def _child(root: Path, mode: str, fault: str) -> None:
         with (root / "calls.jsonl").open("a") as stream:
             stream.write(json.dumps(operation) + "\n")
 
-    class Store(SQLiteSessionStore):
+    class Store(AfterCheckpointWrite, SQLiteSessionStore):
         invocation_lifecycle_command_version = 1
         lost_ack = False
 
-        async def transform_checkpoint(self, session_id, checkpoint_transform):
-            await super().transform_checkpoint(session_id, checkpoint_transform)
+        async def after_checkpoint_write(self, session_id):
             checkpoint = await self.load_checkpoint(session_id) or {}
             record = checkpoint.get("environment_factory_allocation_intents", {}).get("remote")
             if (

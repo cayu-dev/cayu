@@ -3330,6 +3330,12 @@ def _event_policies() -> dict[EventType, EventPayloadPolicy]:
         EventType.ENVIRONMENT_FACTORY_FAILED,
     ):
         policies[event_type] = factory_policy
+    # What the provider calls the resource stays with whoever holds the store.
+    policies[EventType.ENVIRONMENT_ALLOCATION] = _observed_policy(
+        "adapter_generation allocation_id phase proof provider resource_id resource_name "
+        "schema_version",
+        authority_keys={"resource_name"},
+    )
     materialization_policy = _observed_policy(
         "binding_generation_id elapsed_ms environment_name execution_profile_fingerprint mode "
         "reason trigger_tool_call_id trigger_tool_name",

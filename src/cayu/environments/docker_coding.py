@@ -1552,6 +1552,7 @@ class DockerCodingEnvironmentFactory(EnvironmentFactory):
         )
         expected_metadata = self._allocation_provider_metadata(expected_name)
         if allocation.state is EnvironmentAllocationState.UNPREPARED:
+            allocation.name_resource(resource_name=expected_name)
             await allocation.prepare(expected_metadata)
         if allocation.intent.provider_metadata != expected_metadata:
             raise RuntimeError("Docker coding allocation intent changed after preparation.")
@@ -1650,6 +1651,7 @@ class DockerCodingEnvironmentFactory(EnvironmentFactory):
                 toolchain_profile_fingerprint=self._evidence_toolchain_fingerprint,
                 allocation_id=intent.allocation_id,
             )
+            allocation.name_resource(resource_id=container_id)
             await allocation.acknowledge(acknowledged)
         if acknowledged is not None:
             self._validate_request(
@@ -1967,6 +1969,7 @@ class DockerCodingEnvironmentFactory(EnvironmentFactory):
             )
             if allocation is not None:
                 if allocation.state is EnvironmentAllocationState.DISPATCHED:
+                    allocation.name_resource(resource_id=exact_container_id)
                     await allocation.acknowledge(reconnect_metadata)
                 elif allocation.acknowledged_reconnect_metadata != reconnect_metadata:
                     raise RuntimeError(

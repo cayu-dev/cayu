@@ -7,6 +7,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 import pytest
+from tests.core._checkpoint_write_hooks import AfterCheckpointWrite
 
 from cayu import AgentSpec, CayuApp, Event, EventType, Message, ResumeRequest, RunRequest
 from cayu.approvals import ResolutionActor, ResolutionActorSource
@@ -341,7 +342,7 @@ class _FakeRemoteFactory(EnvironmentFactory):
         )
 
 
-class _AcknowledgementLossStore(InMemorySessionStore):
+class _AcknowledgementLossStore(AfterCheckpointWrite, InMemorySessionStore):
     invocation_lifecycle_command_version = 1
 
     def __init__(self, fail_after_transform: int) -> None:
@@ -353,19 +354,14 @@ class _AcknowledgementLossStore(InMemorySessionStore):
     def arm(self) -> None:
         self._armed = True
 
-    async def transform_checkpoint(
-        self,
-        session_id: str,
-        checkpoint_transform: CheckpointTransform,
-    ) -> None:
-        await super().transform_checkpoint(session_id, checkpoint_transform)
+    async def after_checkpoint_write(self, session_id: str) -> None:
         if self._armed:
             self._transform_count += 1
             if self._transform_count == self._fail_after_transform:
                 raise TimeoutError("checkpoint acknowledgement was lost")
 
 
-class _PublicationReadbackLossStore(InMemorySessionStore):
+class _PublicationReadbackLossStore(AfterCheckpointWrite, InMemorySessionStore):
     invocation_lifecycle_command_version = 1
 
     def __init__(self) -> None:
@@ -377,12 +373,7 @@ class _PublicationReadbackLossStore(InMemorySessionStore):
     def arm(self) -> None:
         self._armed = True
 
-    async def transform_checkpoint(
-        self,
-        session_id: str,
-        checkpoint_transform: CheckpointTransform,
-    ) -> None:
-        await super().transform_checkpoint(session_id, checkpoint_transform)
+    async def after_checkpoint_write(self, session_id: str) -> None:
         if self._armed:
             self._transform_count += 1
             if self._transform_count == 4:
@@ -395,7 +386,7 @@ class _PublicationReadbackLossStore(InMemorySessionStore):
         return await super().load_checkpoint(session_id)
 
 
-class _FatalSignalAfterTransformStore(InMemorySessionStore):
+class _FatalSignalAfterTransformStore(AfterCheckpointWrite, InMemorySessionStore):
     invocation_lifecycle_command_version = 1
 
     def __init__(self, fail_after_transform: int) -> None:
@@ -407,12 +398,7 @@ class _FatalSignalAfterTransformStore(InMemorySessionStore):
     def arm(self) -> None:
         self._armed = True
 
-    async def transform_checkpoint(
-        self,
-        session_id: str,
-        checkpoint_transform: CheckpointTransform,
-    ) -> None:
-        await super().transform_checkpoint(session_id, checkpoint_transform)
+    async def after_checkpoint_write(self, session_id: str) -> None:
         if self._armed:
             self._transform_count += 1
             if self._transform_count == self._fail_after_transform:

@@ -538,6 +538,18 @@ class EnvironmentAllocationContext(ABC):
     def acknowledged_reconnect_metadata(self) -> dict[str, Any] | None:
         """Return detached provider acknowledgement, when known."""
 
+    def name_resource(
+        self, *, resource_id: str | None = None, resource_name: str | None = None
+    ) -> None:
+        """Say what the provider calls the resource, for the allocation's lasting record.
+
+        Give a name the adapter chose before ``prepare``, and an id before ``acknowledge``.
+        ``resource_id`` must be one the provider never gives to another resource; leave it
+        out when the provider reuses them. What isn't a clean string is not recorded. A context that wraps another must pass this on,
+        or the record names no resource.
+        """
+        del resource_id, resource_name
+
     @abstractmethod
     async def prepare(
         self,
