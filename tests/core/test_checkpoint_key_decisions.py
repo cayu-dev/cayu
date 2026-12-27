@@ -38,9 +38,10 @@ NOT_CHECKPOINT_KEYS = frozenset(
         "compacted_transcript_cursor",
         "compaction_attempt_id",
         "compaction_model_calls_unrepresented",
-        "handover_start",
+        "handed_over",
         "no_progress",
         "progress",
+        "summary_start",
         # In ``pending_completion_finalization``.
         "turn_completed",
         # In a pause's or a stored model completion's payload.

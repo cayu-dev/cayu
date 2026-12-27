@@ -87,7 +87,8 @@ the source's direct children (`session_lineage`) list it.
   `CheckpointCompactionContextPolicy`, and its checkpoint must hold a summary.
   `compact_session` makes one on request. Under size-based compaction (always, for the
   adaptive policy) the successor also keeps the original user task, which that mode always
-  sends verbatim.
+  sends verbatim. So it does when a size-based policy wrote the summary, for example after
+  an overflow.
 - The summary has no length cap of its own. Its successor's first request (what it keeps,
   then the summary as the policy places it) must start below the input at which the policy
   would compact, because a summary on its own has nothing left to compact. Under

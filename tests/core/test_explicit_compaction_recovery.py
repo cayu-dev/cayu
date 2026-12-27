@@ -1721,6 +1721,7 @@ def test_compact_session_preserves_transcript_and_replays_original_outcome() -> 
             "version": 2,
             "summary": "durable compact summary",
             "compacted_transcript_cursor": 3,
+            "summary_start": 1,
             "metadata": {"compactor": "RecordingCompactor", "mode": "deterministic"},
         }
         for event in first:

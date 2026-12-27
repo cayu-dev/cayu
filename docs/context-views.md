@@ -97,10 +97,10 @@ worked before asks for the same view as before.
 
 A `whole-history.v1` view is built from one store snapshot:
 
-- **Compacted source.** The view holds the source's original task, its summary and
-  every message after the summary. The task is there even when the summary already
-  covers it: the stored summary does not say which policy wrote it, and size-based
-  policies keep the task outside. A summary that covers rows after the cut is not
+- **Compacted source.** The view holds the source's summary, every message after it and
+  what the summary left out: size-based policies keep the source's original task
+  outside. For a summary from a release that didn't store this, the view holds the
+  task too. A summary that covers rows after the cut is not
   used; the view then holds all rows. The summary starts with the prefix of the
   source agent's context policy, or of its overflow policy if only that one writes
   summaries. A process that doesn't register the agent uses the default prefix.

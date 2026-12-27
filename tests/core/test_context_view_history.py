@@ -133,10 +133,10 @@ async def test_compacted_source_gives_its_summary_and_everything_after_it(opened
         assert compaction["state"] == "compacted" and compaction["retained_suffix_frontier"] > 1
         _, child, _ = await value.fork(manifest)
         imported = await value.sessions.load_transcript(child.id)
-        # The original task, whichever policy wrote the summary, then exactly the
-        # source's last model request, its answer and the new input.
-        assert imported[0] == Message.text("user", "first question")
-        assert imported[1 : len(sent)] == sent[1:]
+        # Exactly the source's last model request, its answer and the new input. The
+        # summary holds the original task here, so it isn't repeated.
+        assert imported[: len(sent) - 1] == sent[1:]
+        assert "first question" not in texts(imported)
         assert "Previous session context summary:" in texts(imported)
         assert "first answer" not in texts(imported)
         assert "found late" in texts(imported) and "second answer" in texts(imported)
@@ -159,7 +159,8 @@ async def test_a_handed_over_summary_leads_the_view(opened, left_out, system_pro
                     "version": 2,
                     "summary": "Handed over: Monday is done.",
                     "compacted_transcript_cursor": start,
-                    "handover_start": start,
+                    "summary_start": start,
+                    "handed_over": True,
                 },
             },
             events=[],
@@ -212,7 +213,6 @@ async def test_summary_boundary_survives_a_model_switch(opened, last):
         sent = target.requests[-1].messages
         _, child, _ = await value.fork(manifest)
         assert await value.sessions.load_transcript(child.id) == [
-            Message.text("user", "first question"),
             *sent[1:],
             Message.text("assistant", "third answer"),
             Message.text("user", "fork question"),
@@ -262,8 +262,8 @@ async def test_summary_boundary_is_read_with_the_current_projection(opened, chan
         # The later run summarized the second answer too, so nothing before it is left.
         assert compaction["retained_suffix_frontier"] == rows
         kept = [item["content"][0]["text"] for item in json.loads(view.messages_json)]
-        assert kept[0] == "first question" and "durable compact summary" in kept[1]
-        assert kept[2:] == (["third question", "backup answer"] if failover else [])
+        assert "durable compact summary" in kept[0]
+        assert kept[1:] == (["third question", "backup answer"] if failover else [])
 
 
 @pytest.mark.parametrize("compacted", [False, True])

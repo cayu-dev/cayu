@@ -374,6 +374,7 @@ def test_context_overflow_policy_can_checkpoint_compaction_before_retry():
             "version": 2,
             "summary": "old request",
             "compacted_transcript_cursor": 1,
+            "summary_start": 0,
             "metadata": {"request_count": 1},
         },
     }

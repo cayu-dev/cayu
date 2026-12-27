@@ -150,10 +150,11 @@ _COMPACTION_PROGRESS_KEY = "key"
 # flag instead of a summary. It keeps the exhaustion marker without placing a
 # summary that represents nothing into model-facing context.
 _COMPACTION_NO_PROGRESS_KEY = "no_progress"
-# Only on a summary that also stands for text this session doesn't have: the one a
-# rolled-over session starts from, and every later one made from it. Its value is the first
-# of the session's own messages the summary covers; those before it are sent verbatim.
-_COMPACTION_HANDOVER_KEY = "handover_start"
+# The first message the summary covers. Those before it are sent verbatim beside it.
+_COMPACTION_SUMMARY_START_KEY = "summary_start"
+# True only on a summary that also stands for text this session doesn't have: the one a
+# rolled-over session starts from, and every later one made from it.
+_COMPACTION_HANDED_OVER_KEY = "handed_over"
 _CONTEXT_CHECKPOINT_EVENT_STRUCTURE_KEYS = frozenset(
     {
         "checkpoint",
@@ -6423,12 +6424,26 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
         system_prefix, _ = _split_system_prefix(request.messages, True)
         if self.compact_after_estimated_context_tokens is not None:
             system_prefix = _preserve_original_user_task(request.messages, system_prefix)
-        handover = _handover_range(previous, request.messages)
-        if handover is not None:
-            # Nothing else holds what this summary does, so no selection drops it, and
-            # what it left out is sent verbatim whichever policy reads it.
-            first_covered, previous_cursor = handover
-            system_prefix = request.messages[:first_covered]
+        policy_prefix = system_prefix
+        covered = _summary_range(previous, request.messages)
+        # Nothing else holds what a handed-over summary does, so no selection drops it.
+        handed_over = covered is not None and covered.handed_over
+        if covered is None:
+            previous_summary = None
+        elif handed_over or covered.end >= len(policy_prefix):
+            # What the summary left out is sent verbatim, whichever policy reads it.
+            previous_cursor = covered.end
+            first_verbatim = 0 if handed_over else len(policy_prefix)
+            system_prefix = request.messages[: max(covered.start, first_verbatim)]
+        if any(type(part) is FilePart for message in system_prefix for part in message.content):
+            # A summary may take the answer's place, so the whole transcript says which of
+            # these files were answered. All of them were when the summary was handed over: a
+            # rollover starts from a completed session, whose answers aren't in this one.
+            answered = [Message.text("assistant", "answered"), Message.text("user", "next")]
+            system_prefix = strip_old_file_attachments(
+                [*system_prefix, *answered] if handed_over else request.messages,
+                max_attachment_results=self.max_attachment_results,
+            )[: len(system_prefix)]
         first_compactable_cursor = len(system_prefix)
         size_selection_triggered = False
         size_selection_target_satisfied = True
@@ -6443,8 +6458,6 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
             previous_summary is None
             or type(previous_cursor) is not int
             or previous_cursor < first_compactable_cursor
-            or previous_cursor > len(request.messages)
-            or not _is_compaction_boundary(request.messages, previous_cursor)
         ):
             previous_cursor = first_compactable_cursor
             previous_summary = None
@@ -6466,11 +6479,13 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
                 request.messages,
                 max_user_turns=self.max_user_turns,
             )
-            if handover is not None:
+            if handed_over:
                 compactable_cursor = max(compactable_cursor, previous_cursor)
                 compactable_messages = request.messages[first_compactable_cursor:compactable_cursor]
                 recent_messages = request.messages[compactable_cursor:]
             elif previous_cursor > compactable_cursor:
+                system_prefix = policy_prefix
+                first_compactable_cursor = len(system_prefix)
                 previous_cursor = first_compactable_cursor
                 previous_summary = None
                 previous_progress = {}
@@ -6715,8 +6730,15 @@ class CheckpointCompactionContextPolicy(RuntimeManagedContextPolicy):
                     }
                     if represents_no_source:
                         compaction_checkpoint[_COMPACTION_NO_PROGRESS_KEY] = True
-                    if handover is not None:
-                        compaction_checkpoint[_COMPACTION_HANDOVER_KEY] = first_compactable_cursor
+                    else:
+                        # A summary made from an earlier one covers what that one did.
+                        compaction_checkpoint[_COMPACTION_SUMMARY_START_KEY] = (
+                            first_compactable_cursor
+                            if previous_summary is None or covered is None
+                            else covered.start
+                        )
+                    if handed_over:
+                        compaction_checkpoint[_COMPACTION_HANDED_OVER_KEY] = True
                     if result.progress_exhausted:
                         compaction_checkpoint[_COMPACTION_PROGRESS_STATE_KEY] = {
                             _COMPACTION_PROGRESS_EXHAUSTED_KEY: True,
@@ -7875,28 +7897,50 @@ def _compaction_checkpoint(checkpoint: dict[str, Any]) -> dict[str, Any] | None:
     return copy_json_value(value, _COMPACTION_CHECKPOINT_KEY)
 
 
-def _handover_range(
+@dataclass(frozen=True, slots=True)
+class _SummaryRange:
+    """The messages a stored summary covers; those before ``start`` are sent verbatim."""
+
+    start: int
+    end: int
+    handed_over: bool
+
+
+def _summary_range(
     compaction: dict[str, Any] | None, messages: list[Message]
-) -> tuple[int, int] | None:
-    """The messages a handed-over summary covers, or None for an ordinary summary.
+) -> _SummaryRange | None:
+    """What a stored summary covers here, or None when there is none to use.
 
     An ordinary summary's messages are all in the transcript, so a policy may drop it and
-    read them. A handed-over one also stands for text the transcript doesn't have: it is
-    always kept, and what comes before its first message is sent verbatim.
+    read them. A handed-over one also stands for text the transcript doesn't have, so it is
+    always kept.
     """
 
     if compaction is None or type(compaction.get("summary")) is not str:
         return None
-    start = compaction.get(_COMPACTION_HANDOVER_KEY)
-    if type(start) is not int:
-        return None
+    system = _split_system_prefix(messages, True)[0]
+    handed_over = compaction.get(_COMPACTION_HANDED_OVER_KEY) is True
     end = compaction.get("compacted_transcript_cursor")
-    if type(end) is not int or not 0 <= start <= end or not _is_compaction_boundary(messages, end):
+    start = compaction.get(_COMPACTION_SUMMARY_START_KEY)
+    if start is None and type(end) is int:
+        # An earlier release didn't say whether its policy left the user's task out.
+        # Repeating the task is harmless; losing it is not.
+        start = min(end, len(_preserve_original_user_task(messages, system)))
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or not 0 <= start <= end
+        or not _is_compaction_boundary(messages, end)
+    ):
+        if not handed_over:
+            return None
         # It no longer says what it covers here, so every message is sent beside it.
         start = end = 0
-    # A system message sent with the session's first input lands behind the handover.
-    start = max(start, len(_split_system_prefix(messages, True)[0]))
-    return start, max(start, end)
+    if handed_over:
+        # A system message sent with the session's first input lands behind the handover.
+        start = max(start, len(system))
+        end = max(start, end)
+    return _SummaryRange(start, end, handed_over)
 
 
 def project_compaction_invocation_checkpoint(

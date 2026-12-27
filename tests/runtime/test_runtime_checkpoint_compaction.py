@@ -563,6 +563,7 @@ def test_cayu_app_checkpoint_compacts_model_context_without_rewriting_transcript
             "version": 2,
             "summary": "old one|old answer one|old two|old answer two",
             "compacted_transcript_cursor": 5,
+            "summary_start": 1,
             "metadata": {"request_count": 1},
         },
     }
@@ -702,6 +703,7 @@ def test_cayu_app_checkpoint_compaction_can_use_model_compactor():
             "version": 2,
             "summary": "model summary",
             "compacted_transcript_cursor": 2,
+            "summary_start": 0,
             "metadata": {
                 "compactor": "ModelCompactor",
                 "provider": "fake",

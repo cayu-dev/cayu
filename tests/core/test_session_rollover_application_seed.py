@@ -369,6 +369,7 @@ def test_an_ordinary_summary_can_be_dropped_for_the_transcript(
         "version",
         "summary",
         "compacted_transcript_cursor",
+        "summary_start",
         "metadata",
     }
     sent, _ = _read(reader, messages, checkpoint)

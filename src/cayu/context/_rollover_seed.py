@@ -10,16 +10,16 @@ from cayu.context.adaptive import AdaptiveCompactionContextPolicy
 from cayu.context.base import (
     _COMPACTION_CHECKPOINT_KEY,
     _COMPACTION_CHECKPOINT_VERSION,
-    _COMPACTION_HANDOVER_KEY,
+    _COMPACTION_HANDED_OVER_KEY,
+    _COMPACTION_SUMMARY_START_KEY,
     CheckpointCompactionContextPolicy,
     ContextRequest,
     _compaction_checkpoint,
     _estimate_model_facing_context_pressure,
-    _handover_range,
-    _is_compaction_boundary,
     _messages_digest,
     _preserve_original_user_task,
     _split_system_prefix,
+    _summary_range,
 )
 from cayu.messages import Message, PeerContentPart
 
@@ -107,10 +107,11 @@ def successor_context_seed(
         # successor keeps it too and its summary starts after it.
         kept = _preserve_original_user_task(messages, kept)
     compaction = _compaction_checkpoint({} if checkpoint is None else checkpoint)
-    handover = _handover_range(compaction, messages)
-    if handover is not None:
-        # The source was itself rolled over: its own summary says what it left out.
-        kept = messages[: handover[0]]
+    covered = _summary_range(compaction, messages)
+    if covered is not None:
+        # The source may itself be a successor, whose summary says what it left out. Or
+        # another policy wrote the summary, and left the user's task out of it.
+        kept = messages[: covered.start if covered.handed_over else max(len(kept), covered.start)]
     if application_seed is not None:
         return SuccessorContextSeed(
             transcript_cursor=len(kept),
@@ -119,18 +120,12 @@ def successor_context_seed(
             carried_message_count=0,
         )
     summary = None if compaction is None else compaction.get("summary")
-    cursor = None if compaction is None else compaction.get("compacted_transcript_cursor")
-    if handover is not None:
-        cursor = handover[1]
-    if (
-        type(summary) is not str
-        or type(cursor) is not int
-        or not _is_compaction_boundary(messages, cursor)
-    ):
+    if type(summary) is not str or covered is None:
         raise NoSummaryToCarry(
             "The session has no context summary to carry over; compact it first "
             "(CayuApp.compact_session), or give the successor a seed of your own."
         )
+    cursor = covered.end
     if cursor < len(kept):
         raise ValueError("The session's context summary starts before its compactable messages.")
     latest = messages[cursor:]
@@ -151,7 +146,8 @@ def _seed_checkpoint(summary: str, cursor: int) -> dict[str, Any]:
             "version": _COMPACTION_CHECKPOINT_VERSION,
             "summary": summary,
             "compacted_transcript_cursor": cursor,
-            _COMPACTION_HANDOVER_KEY: cursor,
+            _COMPACTION_SUMMARY_START_KEY: cursor,
+            _COMPACTION_HANDED_OVER_KEY: True,
             "metadata": {"compactor": "session_rollover"},
         }
     }

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 from bisect import bisect_left
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -71,24 +70,22 @@ def _summary_prefix(policies: tuple[object, ...]) -> str:
 
 def _usable_summary(
     source: ContextViewPublicationSource, transcript: DurableTranscript
-) -> tuple[str, int, int | None] | None:
+) -> tuple[str, int, int] | None:
     """The source's summary and the durable index of the first row after it.
 
-    The third value is set for a summary handed over from an earlier session: the durable
-    index of the first row it covers. A summary that covers rows after the cut is not used.
+    The third value is the durable index of the first row it covers. A summary that covers
+    rows after the cut is not used.
     """
     from cayu.context.base import (
         _compaction_checkpoint,
-        _handover_range,
-        _is_compaction_boundary,
         _split_system_prefix,
+        _summary_range,
     )
     from cayu.runtime._transcript_view import model_transcript_view
 
     compaction = _compaction_checkpoint(source.checkpoint or {})
     if compaction is None:
         return None
-    summary, position = compaction.get("summary"), compaction.get("compacted_transcript_cursor")
     # The checkpoint counts in the list the source's model sees, which a model switch
     # or failover shortens, so its boundary is not an index of the stored rows.
     view = model_transcript_view(transcript, min(source.projection_cursor, transcript.cursor))
@@ -97,25 +94,13 @@ def _usable_summary(
     def durable(position: int) -> int:
         return view.durable_cursor if position == len(messages) else view.durable_index(position)
 
-    if type(summary) is str and (handover := _handover_range(compaction, messages)) is not None:
-        first, position = handover
-        return summary, durable(position), durable(first)
-    if (
-        type(summary) is not str
-        or type(position) is not int
-        or position < max(1, len(_split_system_prefix(messages, True)[0]))
-        or not _is_compaction_boundary(messages, position)
+    covered = _summary_range(compaction, messages)
+    if covered is None or (
+        not covered.handed_over
+        and covered.end < max(1, len(_split_system_prefix(messages, True)[0]))
     ):
         return None
-    return summary, durable(position), None
-
-
-def _original_task(messages: Sequence[Message]) -> int | None:
-    """Position of the user task a size-based policy keeps beside its summary."""
-    for position, message in enumerate(messages):
-        if message.role is not MessageRole.SYSTEM:
-            return position if message.role is MessageRole.USER else None
-    return None
+    return compaction["summary"], durable(covered.end), durable(covered.start)
 
 
 def project_whole_history(
@@ -144,18 +129,10 @@ def project_whole_history(
     start = 0
     retained = list(view.messages)
     if summary is not None:
-        text, start, handover = summary
+        text, start, first = summary
         covered = bisect_left(view.durable_indexes, start)
-        if handover is not None:
-            beside = view.messages[: bisect_left(view.durable_indexes, handover)]
-        else:
-            # The checkpoint doesn't say whether the policy that wrote the summary
-            # kept the original task out of it. Repeating the task is harmless;
-            # losing it is not.
-            task = _original_task(view.messages)
-            beside = view.messages[task : task + 1] if task is not None and task < covered else ()
         retained = [
-            *beside,
+            *view.messages[: bisect_left(view.durable_indexes, first)],
             Message.text(MessageRole.USER, f"{_summary_prefix(policies)}\n{text}"),
             *(
                 Message(role=MessageRole.ASSISTANT, content=parts)
