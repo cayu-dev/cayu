@@ -116,6 +116,38 @@ use it for access auditing without questions, arguments or private fingerprints.
 It must be fast and safe inside an atomic claim. Ordinary runtime projections
 continue to quarantine pre-execution arguments.
 
+## After the decision
+
+`CayuApp.inspect_decided_approval(session_id, approval_id=..., context=...)` reads back what
+a tool approval was about once it is no longer open: approved, denied, expired, one of
+several calls, or settled with `recover_tool_approval`. Cayu keeps the proposed arguments
+privately with the session, so an application needs no copy to show them later.
+
+The policy the app has **now** decides. It must authorize `inspect`, and its `project` gets the
+same `HumanReviewSource` with `decided=True`; a field it no longer selects isn't shown. The
+rules for secrets are those of an open review: a dynamic or unknown secret scope withholds
+the fields unless the projection attests them.
+
+`decision` is what was decided, from the moment it is stored: `approved`, `denied`, or
+`expired` when the answer came too late or was the expiry itself. It doesn't say what became of
+the call. An approved call may never have run, for example because the session was closed or
+stopped first; the session's events say whether it did. `decision` is empty when the session
+has no record of one, because it ended before there was a decision, or before a stored one
+was carried out.
+
+`DecidedApprovalView` shows the arguments as they were proposed. `changed_by_approver` says
+that a person approved the call with other ones. A tool hook can change them too; `effective_arguments` of the call's outcome is what ran, where it is readable.
+The view has no reference, so nothing can be decided from it, and it follows the
+publication rules above.
+
+What can't be shown is an answer, not an error. `reason` is `session_not_found` (deleted, or it
+never existed), `approval_not_found`, `still_open` (use `inspect_human_review`),
+`arguments_not_stored`, or `withheld_by_policy`. Without a policy or its permission the call
+raises `HumanReviewDenied`, and says the same whether the session or the approval exists, was
+deleted, or never did. The policy is asked about a missing session too, with empty
+`session_metadata`. One that lets a person see only some sessions has to refuse that, or the
+person learns which ids exist.
+
 ## Long fields
 
 A value that doesn't fit the display limits above can be shown in part in the view and read whole

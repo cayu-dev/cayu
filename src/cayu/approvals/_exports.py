@@ -42,6 +42,7 @@ EXPORTS: dict[str, tuple[str, str]] = {
     "HumanReviewReference": ("cayu.approvals.review", "HumanReviewReference"),
     "HumanReviewSource": ("cayu.approvals.review", "HumanReviewSource"),
     "HumanReviewView": ("cayu.approvals.review", "HumanReviewView"),
+    "DecidedApprovalView": ("cayu.approvals.review", "DecidedApprovalView"),
     "InMemoryToolAuthorizationGrantStore": (
         "cayu.approvals.authorization_grants",
         "InMemoryToolAuthorizationGrantStore",
@@ -288,6 +289,7 @@ PUBLIC_NAMES = [
     "HumanReviewReference",
     "HumanReviewSource",
     "HumanReviewView",
+    "DecidedApprovalView",
     "InMemoryToolAuthorizationGrantStore",
     "PendingToolApproval",
     "InMemoryToolCallPreauthorizationStore",

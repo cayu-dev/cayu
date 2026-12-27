@@ -6053,6 +6053,11 @@ class SessionStore(ABC):
         the storage layer where possible, and avoid per-session history queries.
         A supplied root guard runs on bounded opaque evidence in the same read
         snapshot before any pending state is interpreted.
+
+        An action leaves a waiting call's arguments out (``arguments`` is ``None``). To show
+        a person what they approve, give the app a human review policy such as
+        ``ToolArgumentReview`` and call ``CayuApp.inspect_human_review``;
+        ``cayu guide long-running`` has a whole approval queue.
         """
 
     async def validate_session_closure_admission(self, session_id: str) -> None:

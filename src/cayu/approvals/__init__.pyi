@@ -144,6 +144,7 @@ from cayu.approvals.proposals import ToolCallPreview as ToolCallPreview
 from cayu.approvals.proposals import ToolCallProposalOutcome as ToolCallProposalOutcome
 from cayu.approvals.proposals import ToolCallProposalStatus as ToolCallProposalStatus
 from cayu.approvals.proposals import tool_call_proposal_request as tool_call_proposal_request
+from cayu.approvals.review import DecidedApprovalView as DecidedApprovalView
 from cayu.approvals.review import HumanReviewCall as HumanReviewCall
 from cayu.approvals.review import HumanReviewConflict as HumanReviewConflict
 from cayu.approvals.review import HumanReviewContext as HumanReviewContext

@@ -167,8 +167,9 @@ class ToolApprovalRequest(BaseModel):
     What it may not keep: the event has the redacted ``reason`` and bounded ``metadata``
     only when the call's environment has a static secret scope. With a vault, a credential
     proxy or an environment factory that doesn't declare that scope it has neither. The
-    arguments can be missing after the call settled (see ``ToolCallProposalOutcome``). Keep
-    your own copy of any of these you must show later.
+    arguments can be missing after the call settled (see ``ToolCallProposalOutcome``);
+    ``CayuApp.inspect_decided_approval`` still shows the proposed ones that your human review
+    policy names. Keep your own copy of the reason and metadata if you must show them later.
 
     Sending an equal request again after the call settled runs nothing, and a different
     one is refused. The limit: when work stops after the decision is stored but

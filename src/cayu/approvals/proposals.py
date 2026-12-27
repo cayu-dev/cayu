@@ -178,7 +178,8 @@ class ToolCallProposalOutcome(BaseModel):
     has the proposed (``requested_arguments``) and run (``effective_arguments``) arguments,
     with secrets redacted. They are ``None`` for a denied call, a call settled with
     ``recover_tool_approval``, a tool that keeps its arguments private, and an approval in a
-    round of several calls, so keep a copy if you must show those later. In some
+    round of several calls; ``CayuApp.inspect_decided_approval`` shows the proposed ones that
+    your human review policy names. In some
     environments neither an approval nor a denial has its reason (``ToolApprovalRequest``
     says which).
 

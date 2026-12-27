@@ -1141,7 +1141,7 @@ def test_long_running_guide_snippets_run_together(capsys, tmp_path: Path) -> Non
         for snippet in re.findall(r"```python\n(.*?)```", guide, re.DOTALL)
         if not re.match(r"# [a-z_/]+\.py\n", snippet)
     ]
-    assert len(snippets) == 18
+    assert len(snippets) == 19
     namespace: dict[str, Any] = {}
     for snippet in snippets:
         exec(compile(snippet, "long-running", "exec"), namespace)

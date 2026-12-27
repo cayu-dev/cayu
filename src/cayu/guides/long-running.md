@@ -52,7 +52,8 @@ decision from the session's `tool.call.approved` or `tool.call.approval_denied` 
 Two things can be missing there. The event has the person's reason and metadata only
 when the call's environment has a static secret scope: not with a vault, a credential
 proxy, or an environment factory that doesn't declare one. A denied call's event doesn't
-have its arguments. Keep your own copy of either if you must show it later.
+have its arguments; `app.inspect_decided_approval(...)` reads them back (below). Keep your
+own copy of the reason if you must show it later.
 
 A process can also die after the decision is stored and before the tool starts. Then the
 call waits, decided and not run, until you finish it. You don't need the request again:
@@ -77,6 +78,125 @@ can be finished however old the decision is, so decide yourself which ones still
 If the request holds a secret, or you close the stream early, only an equal
 `ToolApprovalRequest` finishes the call. Keep it then, until `app.resolve_tool_approval(...)`
 yields a `session.checkpointed` event whose payload has `cleared` true.
+
+## Show a person what they approve
+
+A pending action leaves the call's arguments out on purpose: they can hold what not every
+reader of the list may see. The app's human review policy says who sees which of them.
+`ToolArgumentReview` shows the arguments you name:
+
+```python
+from cayu.approvals import ToolArgumentReview
+
+review_policy = ToolArgumentReview({"pay_invoice": ("invoice_id",)})
+```
+
+Pass it as `CayuApp(human_review_policy=review_policy, ...)`, in every process of the app. A
+durable store needs a key for it: `cayu keys generate --review-key --env-file .env` writes
+`CAYU_HUMAN_REVIEW_KEY`, and Cayu Cloud sets one for you. With a policy, a decision has to
+carry the `reference` of the review the person saw.
+
+This is a whole approval queue for the terminal, with no table of its own:
+
+```python
+# approval_queue.py
+import asyncio
+import html
+import sys
+
+from cayu.approvals import ToolApprovalDecision, ToolApprovalRequest
+from cayu.approvals.review import HumanReviewContext
+from cayu.sessions import PendingActionKind, PendingActionQuery
+
+from app import build_app
+
+# Who asks. In a server, take the recipient from the signed-in user.
+REVIEWER = HumanReviewContext(recipient="local-operator", purpose="approvals")
+
+
+def show(view):
+    for field in view.fields:  # The texts are HTML-escaped.
+        print(f"  {html.unescape(field.label)}: {html.unescape(field.text)}")
+    if view.status != "permitted":
+        print(f"  not shown: {view.status}")
+
+
+async def waiting(app):
+    cursor = None
+    while True:
+        page = await app.session_store.query_pending_actions(
+            PendingActionQuery(kind=PendingActionKind.TOOL_APPROVAL, cursor=cursor))
+        for action in page.actions:
+            print(f"{action.session.id}  {action.approval_id}  {action.tool_name}")
+            show(await app.inspect_human_review(action.session.id, context=REVIEWER))
+        if not page.has_more:
+            return
+        cursor = page.next_cursor
+
+
+async def decide(app, session_id, decision):
+    view = await app.inspect_human_review(session_id, context=REVIEWER)
+    if view.kind != "tool_approval":
+        sys.exit("No approval waits in that session.")
+    show(view)
+    if input(f"{decision}? [y/N] ") != "y":
+        return
+    request = ToolApprovalRequest(
+        session_id=session_id,
+        approval_id=view.interaction_id,
+        tool_round_id=view.tool_round_id,
+        tool_call_id=view.tool_call_id,
+        decision=ToolApprovalDecision(decision),
+        review_reference=view.reference,
+    )
+    async for _ in app.resolve_tool_approval(request):
+        pass
+
+
+async def decided(app, session_id, approval_id):
+    view = await app.inspect_decided_approval(
+        session_id, approval_id=approval_id, context=REVIEWER)
+    print(view.decision or view.reason)
+    show(view)
+    if view.changed_by_approver:
+        print("  These were proposed. The approver changed them.")
+
+
+async def main(command="list", *arguments):
+    async with build_app() as app:
+        if command == "list":
+            await waiting(app)
+        elif command == "show":
+            await decided(app, *arguments)
+        else:  # "approve" or "deny"
+            await decide(app, *arguments, command)
+
+
+if __name__ == "__main__":
+    asyncio.run(main(*sys.argv[1:]))
+```
+
+List what waits, decide, and read a decided one back. The app doesn't read `.env` itself, so
+`uv run` loads the key:
+
+```sh
+uv run --env-file .env python approval_queue.py
+uv run --env-file .env python approval_queue.py approve SESSION
+uv run --env-file .env python approval_queue.py deny SESSION
+uv run --env-file .env python approval_queue.py show SESSION APPROVAL
+```
+
+`app.inspect_decided_approval(...)` works for any decided approval, also a denied one, one of
+several calls, and one settled with `app.recover_tool_approval(...)`. `decision` is what was
+decided, not what became of the call: an approved call may never have run, for example because
+the session was stopped first. The arguments are shown as they were proposed, as far as the
+policy you have now names them, and `changed_by_approver` says that the approval was for other
+ones. What it can't show comes back `unavailable` or `redacted` with a `reason`, for example
+after the session was deleted.
+
+When the call's environment has a vault, a credential proxy, or a factory that doesn't
+declare a static secret scope, the policy shows nothing until you say that the named arguments
+are safe to show: `ToolArgumentReview(..., attest_listed_arguments=True)`.
 
 ## Approval without a model turn
 
@@ -116,7 +236,8 @@ decision back with only the `session_id`. It leaves out the arguments: once the 
 ran, `requested_arguments` and `effective_arguments` in
 `RunOutcome.from_events(...).tool_calls` have what was proposed and what ran, with
 secrets redacted. They are `None` when the tool keeps its arguments private or the call
-was settled with `app.recover_tool_approval(...)`. To withdraw a proposal, call
+was settled with `app.recover_tool_approval(...)`; `app.inspect_decided_approval(...)` still
+shows the proposed ones that your review policy names. To withdraw a proposal, call
 `app.close_session(session_id, reason=..., closed_by=..., waiting_on=approval_id)`,
 which is refused if a person answered first. It then reads `closed` with that `reason`
 and `closed_by`, so a withdrawal is not mistaken for a person's `denied` or for a lost

@@ -297,6 +297,8 @@ class PendingActionRecord(BaseModel):
     policy_evidence: ToolPolicyEvidence | None = None
     question: str | None = None
     options: list[str] = Field(default_factory=list)
+    # None for a waiting tool call: ``CayuApp.inspect_human_review`` shows its arguments, as far
+    # as the app's human review policy selects them.
     arguments: dict[str, Any] | None = None
     delegated_action: DelegatedActionReference | None = None
     # A WAKE action's sleeping call: ``wake_id`` names it for

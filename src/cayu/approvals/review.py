@@ -144,6 +144,8 @@ class HumanReviewSource:
     options: tuple[str, ...] = field(default=(), repr=False)
     expires_at: datetime | None = None
     executable: bool = True
+    # Read back after the decision (``CayuApp.inspect_decided_approval``).
+    decided: bool = False
 
 
 class HumanReviewView(_ReviewModel):
@@ -181,6 +183,48 @@ class HumanReviewView(_ReviewModel):
         description="The one line the policy chose to stand for this review in a list.",
     )
     reference: HumanReviewReference | None = Field(default=None, repr=False)
+    display_format: Literal["html_escaped_text"] = "html_escaped_text"
+
+
+DecidedApprovalUnavailable = Literal[
+    "session_not_found",
+    "approval_not_found",
+    "still_open",
+    "arguments_not_stored",
+    "withheld_by_policy",
+]
+
+
+class DecidedApprovalView(_ReviewModel):
+    """What a tool approval that is no longer open was about. Protected like ``HumanReviewView``.
+
+    ``fields`` and ``summary`` show the arguments as they were **proposed**, not what ran:
+    ``changed_by_approver`` says that a person approved the call with other arguments.
+    Nothing can be decided from this view, so it has no reference.
+
+    ``decision`` is what was decided, from the moment it is stored. It doesn't say what
+    became of the call: an approved one may never have run, for example because the session
+    was closed or stopped first. It is ``None`` when the session has no record of a
+    decision, because it ended before there was one, or before a stored one was carried out.
+
+    ``reason`` says why nothing is shown:
+
+    - ``session_not_found``: the session was deleted, or never existed.
+    - ``approval_not_found``: the session has no record of this approval, or no longer has it.
+    - ``still_open``: use ``CayuApp.inspect_human_review``.
+    - ``arguments_not_stored``: the approval is known, but its proposed arguments are gone.
+    - ``withheld_by_policy``: today's policy doesn't show them, or can't for safety.
+    """
+
+    status: Literal["permitted", "redacted", "unavailable"]
+    reason: DecidedApprovalUnavailable | None = None
+    session_id: str
+    approval_id: str
+    decision: Literal["approved", "denied", "expired"] | None = None
+    changed_by_approver: bool | None = None
+    calls: tuple[HumanReviewCall, ...] = ()
+    fields: tuple[HumanReviewField, ...] = Field(default=(), repr=False)
+    summary: HumanReviewField | None = Field(default=None, repr=False)
     display_format: Literal["html_escaped_text"] = "html_escaped_text"
 
 

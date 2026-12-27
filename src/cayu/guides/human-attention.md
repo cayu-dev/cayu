@@ -124,6 +124,9 @@ not questions, choices, arguments, checkpoints, transcripts, prompts, or arbitra
 exception messages. The demo's inspection output shows only the attention ID,
 kind, summary, and notification state.
 
+A pending action has no arguments of the waiting call; `cayu guide long-running` ("Show a
+person what they approve") has a queue that shows them.
+
 Keep detailed inspection access-controlled. Use `app.inspect_human_review(...)`
 with a configured `HumanReviewPolicy` and verified `HumanReviewContext` when a
 human needs permitted question/approval content. Recipient authorization and

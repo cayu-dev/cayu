@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from cayu.approvals.review import (
+    DecidedApprovalView,
     HumanReviewContext,
     HumanReviewLongFieldView,
     HumanReviewPolicy,
@@ -90,6 +91,29 @@ class HumanReviewEntrances:
         context = HumanReviewContext.model_validate(context.model_dump())
         session_id = await self._resolve_public_session_id(session_id)
         return await self._recovery_coordinator.inspect_human_review(session_id, context)
+
+    @_tracked_entrance
+    async def inspect_decided_approval(
+        self: CayuApp,
+        session_id: str,
+        *,
+        approval_id: str,
+        context: HumanReviewContext,
+    ) -> DecidedApprovalView:
+        """Read back the arguments a tool approval was about, once it is no longer open.
+
+        For any decided approval, also a denied one, one of several calls, and one settled
+        with ``recover_tool_approval``. The human review policy the app has now must
+        authorize ``inspect`` and selects what is shown, so a field it no longer names
+        isn't. The arguments are the proposed ones; the view says whether the approver
+        changed them. What Cayu can't show any more comes back as ``unavailable`` with its
+        ``reason``. Raises ``HumanReviewDenied`` without a policy or its permission, whatever
+        exists: the policy is asked about a session that isn't there too, with empty metadata.
+        """
+        from cayu.runtime._decided_approval_review import inspect_decided_approval
+
+        context = HumanReviewContext.model_validate(context.model_dump())
+        return await inspect_decided_approval(self, session_id, approval_id, context)
 
     @_tracked_entrance
     async def read_human_review_long_field(
