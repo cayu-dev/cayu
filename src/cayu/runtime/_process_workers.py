@@ -20,6 +20,8 @@ from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from cayu.runners._process_groups import _group_can_execute, _group_exists
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
@@ -398,16 +400,41 @@ async def supervise_process_workers(
             requested.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await requested
-        # A reaped leader does not imply that its process group is empty.
+        # A reaped leader does not imply that its process group is empty. When it
+        # is empty, its number may already belong to another group.
+        if wait.done() and not _group_exists(process.pid):
+            return
         send(process, signal.SIGTERM)
-        deadline = loop.time() + shutdown_grace_seconds
+        started = loop.time()
+        deadline = started + shutdown_grace_seconds
+        # A zombie that nobody reaps must not use up the grace, but finding it walks
+        # the whole process table: do that off the event loop, after the first pause,
+        # each time as much time has passed again, and when the grace is over.
+        next_look = started + 0.02
         while True:
-            try:
-                os.killpg(process.pid, 0)
-            except ProcessLookupError:
-                return
+            # Looking for the group collects exit statuses in it, so its leader's
+            # must have been taken first. Until then the leader holds the number.
+            if wait.done():
+                if not _group_exists(process.pid):
+                    return
+                now = loop.time()
+                if now >= min(next_look, deadline):
+                    # A member that starts another one and exits during a walk hides it:
+                    # the walk lists processes first. A second walk lists the new one.
+                    if not (
+                        await asyncio.to_thread(_group_can_execute, process.pid)
+                        or await asyncio.to_thread(_group_can_execute, process.pid)
+                    ):
+                        # Zombies don't notice a signal. Should both walks have missed a
+                        # member, it must not outlive the shutdown.
+                        with contextlib.suppress(PermissionError):
+                            send(process, signal.SIGKILL)
+                        return
+                    next_look = now + (now - started)
             remaining = deadline - loop.time()
             if remaining <= 0:
+                if wait.done() and not _group_exists(process.pid):
+                    return
                 forced = True
                 send(process, signal.SIGKILL)
                 return
