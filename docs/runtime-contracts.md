@@ -10698,6 +10698,16 @@ dead-letters an exhausted pending event and advances its cursor without another
 handler invocation, including when every previous worker died before publishing
 failure. A pending nonterminal event prevents admission of later events.
 
+A pending event can be deleted with its session before it is delivered again. The next
+pass that finds it gone calls `settle_missing_event`: the store dead-letters the event,
+with an error that says it was deleted and how its last attempt failed, and moves the
+cursor past it, so later events go on. The delivery reports `dead_lettered`. While a live
+lease holds the event, that worker's outcome counts instead. An event that still exists
+but no longer matches the watcher's query stays pending, and so does one whose deletion
+can't be told: when the pass runs with limited data access, or a custom session store has
+no `event_exists`. A dead letter whose event was
+deleted keeps nothing from being deleted; `resolve_dead_letter` settles it as any other.
+
 Runtime renews the claim before invoking a handler and throughout execution using
 the shared durable-worker heartbeat. `renew_claim` preserves claim identity and
 uses store-authoritative time sampled after locking (Postgres uses database
@@ -10746,6 +10756,8 @@ called on every pass. A query that contains a workload secret is refused, as a n
 Custom stores must implement atomic max-attempt admission, `renew_claim`, fenced
 settlement, and exact replay receipts with the same semantics. Missing renewal
 support fails before Runtime invokes the handler.
+A store without `settle_missing_event` keeps a deleted event pending, and each pass
+reports that in `EventWatcherRunResult.error`.
 
 `EventWatcher.lease_seconds` and every built-in claim/renew operation
 implementation accept only finite, positive seconds that remain a positive

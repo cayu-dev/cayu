@@ -386,6 +386,17 @@ class EventWatcherStore(ABC):
         event, so the store returns ``None`` instead of skipping what comes before this one.
         """
 
+    async def settle_missing_event(
+        self, watcher_name: str, *, event_id: str, event_sequence: int
+    ) -> EventWatcherDelivery | None:
+        """Dead-letter the pending event when it was deleted before it was delivered.
+
+        Runtime calls this once it found that the session store no longer has the event,
+        which can never be delivered. The cursor moves past it, so later events go on.
+        ``None`` when a live claim holds the event, or when it is no longer the pending one.
+        """
+        raise NotImplementedError("This event watcher store can't settle a deleted event.")
+
     async def renew_claim(
         self, claim: EventWatcherClaim, *, lease_seconds: float
     ) -> EventWatcherClaim:
@@ -499,11 +510,7 @@ def claim_event_watcher_transition(
     )
     if state.cursor_sequence < read_after or state.cursor_sequence >= record.sequence:
         return EventWatcherTransition(state, None)
-    if (
-        state.delivery_status is EventWatcherDeliveryStatus.LEASED
-        and state.lease_expires_at is not None
-        and state.lease_expires_at > now
-    ):
+    if _lease_is_live(state, now):
         return EventWatcherTransition(state, None)
     pending = state.pending_event_id is not None
     if pending and (
@@ -511,31 +518,10 @@ def claim_event_watcher_transition(
     ):
         raise EventWatcherLeaseLost("An earlier pending watcher event must settle first.")
     if pending and state.pending_attempt >= max_attempts:
-        exhausted = EventWatcherClaim(
-            watcher_name=state.watcher_name,
-            event_id=record.event.id,
-            event_sequence=record.sequence,
-            attempt=state.pending_attempt,
-            claim_id=state.pending_claim_id or str(uuid4()),
-            lease_expires_at=state.lease_expires_at or now,
-        )
-        error = "Event watcher attempt limit exhausted before durable handler acknowledgement."
-        updated = _terminal_watcher_state(
+        return _dead_letter_pending_transition(
             state,
-            exhausted,
-            status=EventWatcherDeliveryStatus.DEAD_LETTERED,
-            error=error,
             now=now,
-        )
-        return EventWatcherTransition(
-            updated,
-            _delivery_from_claim(
-                exhausted,
-                status=EventWatcherDeliveryStatus.DEAD_LETTERED,
-                cursor_sequence=updated.cursor_sequence,
-                error=error,
-            ),
-            _dead_letter_from_claim(exhausted, error=error, now=now),
+            error="Event watcher attempt limit exhausted before durable handler acknowledgement.",
         )
     claim = EventWatcherClaim(
         watcher_name=state.watcher_name,
@@ -559,6 +545,56 @@ def claim_event_watcher_transition(
             deep=True,
         ),
         claim,
+    )
+
+
+def missing_event_watcher_transition(
+    state: EventWatcherState, *, event_id: str, event_sequence: int, now: datetime
+) -> EventWatcherTransition:
+    """Dead-letter a pending event that was deleted, under the adapter's transaction."""
+
+    if (
+        state.pending_event_id != event_id
+        or state.pending_event_sequence != event_sequence
+        or _lease_is_live(state, now)
+    ):
+        return EventWatcherTransition(state, None)
+    error = "The event was deleted, with its session, before it was delivered."
+    if state.last_error is not None:
+        error = _clean_error(f"{error} The last attempt failed: {state.last_error}")
+    return _dead_letter_pending_transition(state, now=now, error=error)
+
+
+def _lease_is_live(state: EventWatcherState, now: datetime) -> bool:
+    return (
+        state.delivery_status is EventWatcherDeliveryStatus.LEASED
+        and state.lease_expires_at is not None
+        and state.lease_expires_at > now
+    )
+
+
+def _dead_letter_pending_transition(
+    state: EventWatcherState, *, now: datetime, error: str
+) -> EventWatcherTransition:
+    """Dead-letter the pending event without another delivery."""
+
+    assert state.pending_event_id is not None and state.pending_event_sequence is not None
+    claim = EventWatcherClaim(
+        watcher_name=state.watcher_name,
+        event_id=state.pending_event_id,
+        event_sequence=state.pending_event_sequence,
+        attempt=state.pending_attempt,
+        claim_id=state.pending_claim_id or str(uuid4()),
+        lease_expires_at=state.lease_expires_at or now,
+    )
+    status = EventWatcherDeliveryStatus.DEAD_LETTERED
+    updated = _terminal_watcher_state(state, claim, status=status, error=error, now=now)
+    return EventWatcherTransition(
+        updated,
+        _delivery_from_claim(
+            claim, status=status, cursor_sequence=updated.cursor_sequence, error=error
+        ),
+        _dead_letter_from_claim(claim, error=error, now=now),
     )
 
 
@@ -714,26 +750,48 @@ class InMemoryEventWatcherStore(EventWatcherStore):
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         record = copy_event_watcher_record(record)
         max_attempts = _validate_max_attempts(max_attempts)
-        async with self._lock:
-            now = self._clock()
-            state = self._states.get(watcher_name)
-            if state is None:
-                state = EventWatcherState(watcher_name=watcher_name, updated_at=now)
-            now = max(now, state.updated_at)
-            transition = claim_event_watcher_transition(
+        transition = await self._transition(
+            watcher_name,
+            lambda state, now: claim_event_watcher_transition(
                 state,
                 record,
                 now=now,
                 lease_seconds=lease_seconds,
                 max_attempts=max_attempts,
                 read_after=read_after,
-            )
+            ),
+        )
+        return transition.outcome
+
+    async def settle_missing_event(
+        self, watcher_name: str, *, event_id: str, event_sequence: int
+    ) -> EventWatcherDelivery | None:
+        watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
+        transition = await self._transition(
+            watcher_name,
+            lambda state, now: missing_event_watcher_transition(
+                state, event_id=event_id, event_sequence=event_sequence, now=now
+            ),
+        )
+        assert not isinstance(transition.outcome, EventWatcherClaim)
+        return transition.outcome
+
+    async def _transition(
+        self,
+        watcher_name: str,
+        step: Callable[[EventWatcherState, datetime], EventWatcherTransition],
+    ) -> EventWatcherTransition:
+        async with self._lock:
+            now = self._clock()
+            state = self._states.get(watcher_name)
+            if state is None:
+                state = EventWatcherState(watcher_name=watcher_name, updated_at=now)
+            transition = step(state, max(now, state.updated_at))
             self._states[watcher_name] = transition.state
-            if transition.dead_letter is not None:
-                self._dead_letters.setdefault(watcher_name, {})[record.sequence] = (
-                    transition.dead_letter
-                )
-            return transition.outcome
+            letter = transition.dead_letter
+            if letter is not None:
+                self._dead_letters.setdefault(watcher_name, {})[letter.event_sequence] = letter
+            return transition
 
     async def renew_claim(
         self, claim: EventWatcherClaim, *, lease_seconds: float

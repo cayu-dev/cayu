@@ -22,12 +22,14 @@ from cayu.observability.watchers import (
     EventWatcherSettlement,
     EventWatcherState,
     EventWatcherStore,
+    EventWatcherTransition,
     claim_event_watcher_transition,
     copy_event_watcher_claim,
     copy_event_watcher_record,
     dump_event_watcher_queries,
     forget_event_watcher_query,
     load_event_watcher_queries,
+    missing_event_watcher_transition,
     refuse_to_forget_a_delivery,
     renew_event_watcher_transition,
     replay_event_watcher_settlement,
@@ -209,24 +211,47 @@ class SQLiteEventWatcherStore(EventWatcherStore):
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         record = copy_event_watcher_record(record)
         max_attempts = validate_watcher_max_attempts(max_attempts)
+        transition = await self._transition(
+            watcher_name,
+            lambda state, now: claim_event_watcher_transition(
+                state,
+                record,
+                now=now,
+                lease_seconds=lease_seconds,
+                max_attempts=max_attempts,
+                read_after=read_after,
+            ),
+        )
+        return transition.outcome
+
+    async def settle_missing_event(
+        self, watcher_name: str, *, event_id: str, event_sequence: int
+    ) -> EventWatcherDelivery | None:
+        watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
+        transition = await self._transition(
+            watcher_name,
+            lambda state, now: missing_event_watcher_transition(
+                state, event_id=event_id, event_sequence=event_sequence, now=now
+            ),
+        )
+        assert not isinstance(transition.outcome, EventWatcherClaim)
+        return transition.outcome
+
+    async def _transition(
+        self,
+        watcher_name: str,
+        step: Callable[[EventWatcherState, datetime], EventWatcherTransition],
+    ) -> EventWatcherTransition:
         async with self._lock:
             try:
                 await self._begin_immediate()
                 state = self._load_state_unlocked(watcher_name)
-                now = max(self._clock(), state.updated_at)
-                transition = claim_event_watcher_transition(
-                    state,
-                    record,
-                    now=now,
-                    lease_seconds=lease_seconds,
-                    max_attempts=max_attempts,
-                    read_after=read_after,
-                )
+                transition = step(state, max(self._clock(), state.updated_at))
                 self._upsert_state_unlocked(transition.state)
                 if transition.dead_letter is not None:
                     self._insert_dead_letter_unlocked(transition.dead_letter)
                 self._connection.commit()
-                return transition.outcome
+                return transition
             except BaseException:
                 self._connection.rollback()
                 raise

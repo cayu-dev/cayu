@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -15,12 +16,14 @@ from cayu.observability.watchers import (
     EventWatcherSettlement,
     EventWatcherState,
     EventWatcherStore,
+    EventWatcherTransition,
     claim_event_watcher_transition,
     copy_event_watcher_claim,
     copy_event_watcher_record,
     dump_event_watcher_queries,
     forget_event_watcher_query,
     load_event_watcher_queries,
+    missing_event_watcher_transition,
     refuse_to_forget_a_delivery,
     renew_event_watcher_transition,
     replay_event_watcher_settlement,
@@ -205,25 +208,48 @@ class PostgresEventWatcherStore(postgres_base._PostgresStoreBase, EventWatcherSt
         watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
         record = copy_event_watcher_record(record)
         max_attempts = validate_watcher_max_attempts(max_attempts)
-        await self._ensure_ready()
-        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
-            state = await self._load_watcher_state_for_update(
-                cur, watcher_name, now=await self._watcher_database_now(cur)
-            )
-            now = max(await self._watcher_database_now(cur), state.updated_at)
-            transition = claim_event_watcher_transition(
+        transition = await self._transition(
+            watcher_name,
+            lambda state, now: claim_event_watcher_transition(
                 state,
                 record,
                 now=now,
                 lease_seconds=lease_seconds,
                 max_attempts=max_attempts,
                 read_after=read_after,
+            ),
+        )
+        return transition.outcome
+
+    async def settle_missing_event(
+        self, watcher_name: str, *, event_id: str, event_sequence: int
+    ) -> EventWatcherDelivery | None:
+        watcher_name = require_clean_nonblank(watcher_name, "watcher_name")
+        transition = await self._transition(
+            watcher_name,
+            lambda state, now: missing_event_watcher_transition(
+                state, event_id=event_id, event_sequence=event_sequence, now=now
+            ),
+        )
+        assert not isinstance(transition.outcome, EventWatcherClaim)
+        return transition.outcome
+
+    async def _transition(
+        self,
+        watcher_name: str,
+        step: Callable[[EventWatcherState, datetime], EventWatcherTransition],
+    ) -> EventWatcherTransition:
+        await self._ensure_ready()
+        async with PostgresTimingScope(self._pool.connection()) as conn, conn.cursor() as cur:
+            state = await self._load_watcher_state_for_update(
+                cur, watcher_name, now=await self._watcher_database_now(cur)
             )
+            transition = step(state, max(await self._watcher_database_now(cur), state.updated_at))
             await self._upsert_watcher_state(cur, transition.state)
             if transition.dead_letter is not None:
                 await self._insert_dead_letter(cur, transition.dead_letter)
             await conn.commit()
-            return transition.outcome
+            return transition
 
     async def renew_claim(
         self, claim: EventWatcherClaim, *, lease_seconds: float
