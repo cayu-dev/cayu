@@ -81,6 +81,7 @@ from cayu.knowledge.changes import (
     copy_knowledge_change_claim,
     copy_knowledge_change_consumer_state,
 )
+from cayu.knowledge.corrections import proposes_retirement
 from cayu.knowledge.indexing import (
     KNOWLEDGE_CHUNK_TEXT_PROJECTION,
     KnowledgeEmbeddingIdentity,
@@ -1023,7 +1024,11 @@ class InMemoryKnowledgeStore(KnowledgeStore):
             if (
                 entry is not None
                 and check.holds(entry, now)
-                and (entry.status is not KnowledgeStatus.ARCHIVED or entry.id in turned_down)
+                # A dropped retirement holds the text of the entry it left in use.
+                and (
+                    entry.status is not KnowledgeStatus.ARCHIVED
+                    or (entry.id in turned_down and not proposes_retirement(entry))
+                )
                 and (check.kinds is None or entry.kind in check.kinds)
                 and _knowledge_scope_allows_entry(scope, entry, now=now)
             ):

@@ -15,6 +15,10 @@ same correction is never proposed again for that revision and reason. Its metada
 (:data:`KNOWLEDGE_CORRECTION_METADATA_KEY`) says which revision it corrects, for which
 reason, which check proposed it and the check's evidence.
 
+A model proposes the same way (``cayu.tools.knowledge_flagging`` with a flag,
+``cayu.tools.knowledge_changes`` without one), and may propose to retire an entry
+(:func:`proposes_retirement`): keeping that archives the entry instead.
+
 Keeping it (``KnowledgeReviewWorkflow.approve``) is an edit of the entry it corrects: the
 corrected text and basis become that entry's next revision, through the same code as
 ``cayu knowledge edit``, so the entry keeps its id, labels, visibility, sources, retention
@@ -45,7 +49,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -55,6 +59,7 @@ from cayu.knowledge.records import (
     KnowledgeBasisItem,
     KnowledgeChunk,
     KnowledgeEntry,
+    KnowledgeEvidence,
     KnowledgeRevisionConflict,
     KnowledgeRevisionRef,
     KnowledgeStatus,
@@ -65,8 +70,9 @@ if TYPE_CHECKING:
     from cayu.knowledge.activation_contracts import (
         KnowledgeActivationDisposition,
         KnowledgeGovernanceConfig,
+        KnowledgeRetirementAsked,
     )
-    from cayu.knowledge.checks import KnowledgeCorrection
+    from cayu.knowledge.checks import KnowledgeBasisRefresh, KnowledgeCorrection
     from cayu.knowledge.governance import KnowledgeActivationPolicy
     from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
 
@@ -74,6 +80,11 @@ if TYPE_CHECKING:
 KNOWLEDGE_CORRECTION_METADATA_KEY = "cayu:correction"
 #: The annotation on the archive of a kept correction naming the entry it was applied to.
 KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION = "applied_to"
+#: What a model's proposal asks for when it came with no flag, in its record's ``change``:
+#: another text, or to archive the revision. A retirement's text is the revision's own, so a
+#: reviewer reads what would go.
+KNOWLEDGE_REVISION = "revise"
+KNOWLEDGE_RETIREMENT = "retire"
 #: Who a proposed correction is created by: this, then the id of the check that proposed it.
 KNOWLEDGE_CORRECTION_AUTHOR_PREFIX = "knowledge-check:"
 #: What wrote a correction: a check, or a model through a tool that names itself where a
@@ -122,6 +133,29 @@ def _require_author(author: object) -> KnowledgeCorrectionAuthor:
     if type(author) is not KnowledgeCorrectionAuthor:
         raise TypeError("author must be a KnowledgeCorrectionAuthor.")
     return author
+
+
+def _sources(basis: Sequence[KnowledgeBasisItem]) -> set[tuple[str, str, str | None]]:
+    return {(item.kind, item.reference, item.fingerprint) for item in basis}
+
+
+def rests_on_what_was_given(
+    written: KnowledgeEntry,
+    corrected: KnowledgeEntry,
+    basis: Sequence[KnowledgeBasisRefresh] | None,
+) -> bool:
+    """Whether ``written``, a proposal or the next revision of ``corrected``, rests on what a
+    call giving ``basis`` would have it rest on: those sources in any order, whenever they
+    were observed, or ``corrected``'s own when the call gives none."""
+
+    if basis is not None:
+        return _sources(written.basis) == {
+            (item.kind, item.reference, item.fingerprint) for item in basis
+        }
+    own = [_sources(validity_for_new_text(corrected)["basis"])]
+    if (written.id, written.text) == (corrected.id, corrected.text):
+        own.append(_sources(corrected.basis))
+    return _sources(written.basis) in own
 
 
 def _proposal_id(kind: str, ref: KnowledgeRevisionRef, what: str) -> str:
@@ -190,6 +224,30 @@ def knowledge_correction_target(entry: KnowledgeEntry) -> tuple[KnowledgeRevisio
     return ref, reason
 
 
+def proposes_retirement(entry: KnowledgeEntry) -> bool:
+    """Whether keeping ``entry``, a proposed change, archives the revision it names."""
+
+    return (
+        knowledge_correction_target(entry) is not None
+        and entry.metadata[KNOWLEDGE_CORRECTION_METADATA_KEY].get("change") == KNOWLEDGE_RETIREMENT
+    )
+
+
+def proposed_change_reason(entry: KnowledgeEntry) -> str | None:
+    """Why a model proposed to revise or retire a kept entry, in its words, redacted; ``None``
+    for any other entry. A correction that came with a flag has none here: its reason is for
+    ``cayu knowledge show``, not the inbox."""
+
+    if knowledge_correction_target(entry) is None:
+        return None
+    recorded = entry.metadata[KNOWLEDGE_CORRECTION_METADATA_KEY]
+    evidence = recorded.get("evidence")
+    if recorded.get("proposed_by") != "model" or "change" not in recorded:
+        return None
+    summary = evidence.get("summary") if isinstance(evidence, dict) else None
+    return summary if type(summary) is str else None
+
+
 def _dated_basis(correction: KnowledgeCorrection, at: datetime) -> list[KnowledgeBasisItem] | None:
     """The correction's basis dated ``at``, or ``None`` when the check gave none."""
 
@@ -240,6 +298,7 @@ def _build(
     at: datetime,
     author: KnowledgeCorrectionAuthor,
     audience: str | None = None,
+    change: str | None = None,
 ) -> tuple[KnowledgeEntry, list[KnowledgeChunk]]:
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
     proposal, chunks = build_revision_proposal(
@@ -254,6 +313,7 @@ def _build(
             "evidence": evidence.model_dump(mode="json"),
             **_written_in(correction),
             **({} if author.applied_by == "check" else {"proposed_by": author.applied_by}),
+            **({} if change is None else {"change": change}),
         },
         at=at,
     )
@@ -390,16 +450,18 @@ async def write_revision_proposal(
         chunks,
         scope if isinstance(scope, KnowledgeAccessScope) else KnowledgeAccessScope.privileged(),
     )
-    require_publishable(
-        entry,
-        kept_revision(
-            proposal,
-            operation_id=LONGEST_REVIEW_OPERATION_ID,
-            reviewer_version="1",
-            annotations=None,
-        ),
-        by=proposal.created_by,
-    )
+    # Keeping a retirement publishes no text, only the entry's own archive.
+    if not proposes_retirement(proposal):
+        require_publishable(
+            entry,
+            kept_revision(
+                proposal,
+                operation_id=LONGEST_REVIEW_OPERATION_ID,
+                reviewer_version="1",
+                annotations=None,
+            ),
+            by=proposal.created_by,
+        )
     try:
         await knowledge.create_entry(proposal, chunks)
     except (KnowledgeRevisionConflict, KnowledgePublicationConflict):
@@ -502,6 +564,7 @@ async def _propose(
     at: datetime,
     author: KnowledgeCorrectionAuthor,
     audience: str | None = None,
+    change: str | None = None,
 ) -> bool:
     try:
         proposal, chunks = _build(
@@ -513,6 +576,7 @@ async def _propose(
             at=at,
             author=author,
             audience=audience,
+            change=change,
         )
         # Written now, or proposed before for this revision and reason: one waits, or was
         # kept or dropped.
@@ -718,6 +782,21 @@ async def decide_knowledge_correction(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _RuleCandidate:
+    """What the application's rule is shown: the revision that would follow, or the entry a
+    model asks to retire, with that request."""
+
+    entry: KnowledgeEntry
+    chunks: list[KnowledgeChunk]
+    evidence: list[KnowledgeEvidence]
+    retirement: KnowledgeRetirementAsked | None = None
+
+
+#: What the rule said, and what a change it agrees to records of it.
+_Decided = tuple["KnowledgeActivationDisposition", dict[str, Any]]
+
+
 async def _decide(
     knowledge: Any,
     entry: KnowledgeEntry,
@@ -730,13 +809,60 @@ async def _decide(
     governance: KnowledgeGovernanceConfig,
     activation_policy: KnowledgeActivationPolicy | None,
     author: KnowledgeCorrectionAuthor,
-) -> tuple[KnowledgeActivationDisposition, dict[str, Any]] | None:
+) -> _Decided | None:
     """``decide_knowledge_correction`` for ``author``. A model's replacement is shown to
     the rule as the model wrote it (``author.actor_type`` and ``author.name``), not as the
     revision's own author: a rule that trusts what a person wrote must not pass a model's
     rewrite of it."""
 
-    from cayu.knowledge._flag_settlement import _text_successor
+    async def candidate() -> _RuleCandidate:
+        from cayu.knowledge._flag_settlement import _text_successor
+
+        successor, chunks = _text_successor(
+            entry,
+            correction.text,
+            correction.title,
+            f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
+            basis=_dated_basis(correction, at),
+            correction=_applied_record(
+                entry, correction, reason, check_id, evidence, at, applied_by=author.applied_by
+            ),
+        )
+        if author.applied_by != "check":
+            successor = successor.model_copy(
+                update={
+                    "created_by_type": author.actor_type,
+                    "created_by": author.name or f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
+                }
+            )
+        return _RuleCandidate(successor, chunks, [])
+
+    return await _ask_rule(
+        knowledge,
+        entry,
+        candidate,
+        reason=reason,
+        check_id=check_id,
+        session_id=correction.session_id,
+        governance=governance,
+        activation_policy=activation_policy,
+    )
+
+
+async def _ask_rule(
+    knowledge: Any,
+    entry: KnowledgeEntry,
+    candidate: Callable[[], Awaitable[_RuleCandidate]],
+    *,
+    reason: str,
+    check_id: str,
+    session_id: str | None,
+    governance: KnowledgeGovernanceConfig,
+    activation_policy: KnowledgeActivationPolicy | None,
+) -> _Decided | None:
+    """What the application's rule for new knowledge says to changing ``entry``, shown
+    ``candidate()``; ``None`` when it couldn't be asked or failed."""
+
     from cayu.knowledge.activation_contracts import (
         KnowledgeActivationSource,
         prepare_knowledge_activation_request,
@@ -750,35 +876,21 @@ async def _decide(
         return None
     ref = KnowledgeRevisionRef(entry_id=entry.id, revision=entry.revision)
     try:
-        candidate, chunks = _text_successor(
-            entry,
-            correction.text,
-            correction.title,
-            f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
-            basis=_dated_basis(correction, at),
-            correction=_applied_record(
-                entry, correction, reason, check_id, evidence, at, applied_by=author.applied_by
-            ),
-        )
-        if author.applied_by != "check":
-            candidate = candidate.model_copy(
-                update={
-                    "created_by_type": author.actor_type,
-                    "created_by": author.name or f"{KNOWLEDGE_CORRECTION_AUTHOR_PREFIX}{check_id}",
-                }
-            )
+        shown = await candidate()
         request = prepare_knowledge_activation_request(
-            candidate,
-            chunks,
+            shown.entry,
+            shown.chunks,
+            evidence=shown.evidence,
             access_scope=scope,
             operation_id=f"knowledge-correction:{knowledge_correction_id(ref, reason)}",
             governance_mode=governance.mode,
             source=(
                 KnowledgeActivationSource.CURATOR
-                if correction.session_id is None
+                if session_id is None
                 else KnowledgeActivationSource.MODEL_TOOL
             ),
             expected_revision=entry.revision,
+            retirement=shown.retirement,
         )
         authority = await decide_knowledge_activation(
             request, config=governance, policy=activation_policy
@@ -787,7 +899,7 @@ async def _decide(
         raise
     except Exception as error:
         _LOG.info(
-            "The rule for new knowledge couldn't decide %r's correction of %s@%d, so it is "
+            "The rule for new knowledge couldn't decide %r's change of %s@%d, so it is "
             "proposed: %s",
             check_id,
             entry.id,
@@ -979,6 +1091,7 @@ async def settle_model_knowledge_correction(
     governance: KnowledgeGovernanceConfig | None = None,
     activation_policy: KnowledgeActivationPolicy | None = None,
     may_publish: Callable[[], Awaitable[bool]] | None = None,
+    change: str | None = None,
 ) -> ModelCorrectionOutcome:
     """Propose a model's ``correction`` of ``entry``'s revision, or publish it.
 
@@ -988,6 +1101,9 @@ async def settle_model_knowledge_correction(
     model's replacement (shown as ``author`` wrote it), and ``may_publish``, asked just
     before the write, still agrees. Otherwise it is proposed for review, or written not at
     all when the rule rejects it or it says what the revision already says.
+
+    ``change`` is :data:`KNOWLEDGE_REVISION` when the model asked for it without a flag. A
+    model that asks to retire the entry has ``cayu.knowledge._model_retirements``.
     """
 
     from cayu.knowledge.activation_contracts import KnowledgeActivationDisposition
@@ -1030,7 +1146,7 @@ async def settle_model_knowledge_correction(
                     **found,
                 )
                 return "applied" if published else "not_written"
-    written = await _propose(knowledge, entry, correction, author=author, **found)
+    written = await _propose(knowledge, entry, correction, author=author, change=change, **found)
     return "proposed" if written else "not_written"
 
 
@@ -1039,6 +1155,8 @@ __all__ = [
     "KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION",
     "KNOWLEDGE_CORRECTION_AUTHOR_PREFIX",
     "KNOWLEDGE_CORRECTION_METADATA_KEY",
+    "KNOWLEDGE_RETIREMENT",
+    "KNOWLEDGE_REVISION",
     "KnowledgeCorrectionApplied",
     "KnowledgeCorrectionAuthor",
     "KnowledgeCorrector",
@@ -1055,8 +1173,10 @@ __all__ = [
     "model_correction_author",
     "pending_knowledge_correction",
     "propose_knowledge_correction",
+    "proposed_change_reason",
     "proposed_edit_id",
     "proposed_edit_record",
+    "proposes_retirement",
     "repeats_own_correction",
     "settle_model_knowledge_correction",
 ]

@@ -173,14 +173,7 @@ def _mutation_result(args: argparse.Namespace, body: dict[str, Any], result: Any
             or type(result.get("created")) is not bool
         ):
             raise invalid
-    elif (
-        not _receipt_identity(result.get("entry_id"))
-        # A kept correction answers with the entry it corrected, naming the proposal.
-        or (result["entry_id"] != args.entry_id and result.get("kept_correction") != args.entry_id)
-        or result.get("status") != ("active" if args.knowledge_command == "keep" else "archived")
-        or type(result.get("revision")) is not int
-        or result["revision"] < 1
-    ):
+    elif not answers_review(result, args.entry_id, keep=args.knowledge_command == "keep"):
         raise invalid
     elif body.get("reason") is not None and "reason" not in result:
         # An Agent on a Cayu from before reasons: the decision stands, without the reason.
@@ -190,6 +183,23 @@ def _mutation_result(args: argparse.Namespace, body: dict[str, Any], result: Any
             file=sys.stderr,
         )
     return _redact_sensitive(result)
+
+
+def answers_review(result: dict[str, Any], entry_id: str, *, keep: bool) -> bool:
+    """Whether ``result`` answers a decision on proposal ``entry_id``. A kept correction
+    answers with the entry it corrected, naming the proposal: at its next revision, or
+    archived when the proposal asked to retire it."""
+
+    if not _receipt_identity(result.get("entry_id")):
+        return False
+    if result["entry_id"] == entry_id:
+        statuses = ("active",) if keep else ("archived",)
+    elif keep and result.get("kept_correction") == entry_id:
+        statuses = ("active", "archived")
+    else:
+        return False
+    revision = result.get("revision")
+    return result.get("status") in statuses and type(revision) is int and revision >= 1
 
 
 #: The most text `cayu knowledge add` sends, in UTF-8 bytes; the server's own bound.

@@ -5481,6 +5481,10 @@
           "RememberKnowledgeTool",
           "SearchKnowledgeTool"
         ],
+        "cayu.tools.knowledge_changes": [
+          "RetireKnowledgeTool",
+          "ReviseKnowledgeTool"
+        ],
         "cayu.tools.knowledge_flagging": [
           "FlagKnowledgeTool"
         ],

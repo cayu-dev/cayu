@@ -63,7 +63,12 @@ from cayu.execution_profiles import (
 )
 from cayu.knowledge._approved_call_check import KnowledgeChangedSinceSeen
 from cayu.knowledge.activation_contracts import KnowledgeActivationConflict
-from cayu.knowledge.corrections import knowledge_correction_target, proposed_edit_record
+from cayu.knowledge.corrections import (
+    knowledge_correction_target,
+    proposed_change_reason,
+    proposed_edit_record,
+    proposes_retirement,
+)
 from cayu.knowledge.maintenance_contracts import KnowledgeMaintenanceConflict
 from cayu.knowledge.publication_contracts import KnowledgePublicationConflict
 from cayu.knowledge.records import KnowledgeRevisionConflict, KnowledgeStatus
@@ -608,6 +613,14 @@ def _knowledge_item(
         # Which entry it edits, who proposed it and why come before the new text.
         why = cayu_app.redact_json(
             f"Edit of {edit['entry_id']} proposed by {edit['proposer']}: {edit['reason']}"
+        )
+        detail = f"{why}\n\n{redacted}"
+    changed, change_reason = knowledge_correction_target(entry), proposed_change_reason(entry)
+    if changed is not None and change_reason is not None:
+        # A model's change of a kept entry: what it asks for and why, before the text.
+        asks = "Retire" if proposes_retirement(entry) else "Revise"
+        why = cayu_app.redact_json(
+            f"{asks} {changed[0].entry_id}, proposed by the agent: {change_reason}"
         )
         detail = f"{why}\n\n{redacted}"
     before = None
@@ -2273,9 +2286,13 @@ def inbox_operations(
         # Ordinary decisions preserve proposal content. Reviewed drops additionally
         # carry annotations authenticated by the exact atomic publication receipt.
         lifecycle_only = _proposal_content(successor) == _proposal_content(proposal)
+        # A kept retirement goes from pending to archived, with who kept it on the way.
+        applied = lifecycle_only or (
+            successor.status is KnowledgeStatus.ARCHIVED and proposes_retirement(proposal)
+        )
         kept = (
             await workflow.kept_correction(locator.entry_id)
-            if lifecycle_only and knowledge_correction_target(proposal) is not None
+            if applied and knowledge_correction_target(proposal) is not None
             else None
         )
         if kept is not None:
@@ -2287,6 +2304,18 @@ def inbox_operations(
                 decided_by=knowledge_decider(kept.annotations, kept.reviewer_identity),
                 decided_at=kept.kept_at,
                 reason=cayu_app.redact_json(reason) if type(reason) is str else None,
+            )
+        elif (
+            applied
+            and proposes_retirement(proposal)
+            and (ended := await workflow.archived_decision(successor))["decision"] == "archive"
+        ):
+            # Kept, and the note that records the keep left this reviewer's sight since.
+            settlement = InboxSettlement(
+                decision="keep",
+                decided_by=knowledge_decider({}, ended["decided_by"]),
+                decided_at=successor.updated_at,
+                reason=cayu_app.redact_json(ended["reason"]),
             )
         elif lifecycle_only and successor.status is KnowledgeStatus.ACTIVE:
             receipt = await workflow.load_review_approval(_knowledge_operation_id(locator))

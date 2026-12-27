@@ -653,32 +653,43 @@ knowledge keep PROPOSAL_ID`). Calling it twice the same way raises one flag and 
 proposal, and one session raises at most 10 flags in any 24 hours
 (`max_flags_per_window=`, `flag_window=`); the model is told when it can flag again.
 
-Under a member's access policy, the model flags only entries that member could write, and
-changes one only if the member could modify it. It changes the entry itself only when you
-grant it, and never a revision a person confirmed; after such a change its flag is
-resolved:
-
-```python
-FlagKnowledgeTool(correct_directly=True, governance=rewrite_governance, activation_policy=rewrite_policy)
-FlagKnowledgeTool(allow_archive=True)  # the model may archive an entry it flags
-```
-
-With `correct_directly=True`, your rule is asked whether the model's replacement of a kept
-entry may be kept without review, and the correction is published as the entry's next
-revision when it says yes. It is shown the replacement as a model wrote it, not as the
-entry's author, so write a rule for rewrites rather than reusing the one
-`remember_knowledge` uses for new notes as it is: a rule that keeps whatever a model writes
-lets the model rewrite any entry it was shown.
-
-A revision a person confirmed with `cayu knowledge confirm` stays confirmed for this even
-after a check confirms it again. The model can still flag such a revision, since a user's
-report is new information, but never changes or archives it. The limit rolls, so a session
-that serves a user for months can raise up to 10 flags a day, about 300 a month.
+Under a member's access policy, the model flags only entries that member could write. The
+limit rolls, so a session that serves a user for months can raise up to 10 flags a day, about
+300 a month.
 
 Tell the model in the agent's prompt when to flag: for example, only after the user says
 so plainly, or after it checked the source itself. Check it worked: after the model flags
 an entry, `cayu knowledge flags list` shows the flag, and the session's transcript shows
 the `flag_knowledge` call's result with the reason the model gave (`reason_text`).
+
+## Let the model revise or retire what it knows
+
+With `revise_knowledge` the model proposes a better text for a kept entry, and with
+`retire_knowledge` that an entry goes out of use. Give them the policy `remember_knowledge`
+has:
+
+```python
+from cayu.tools import RetireKnowledgeTool, ReviseKnowledgeTool
+
+tools.append(ReviseKnowledgeTool(policy=policy))
+tools.append(RetireKnowledgeTool(policy=policy))
+```
+
+Each needs the entry and revision the model was shown and a reason. By default the change
+waits for a person like any proposal (`cayu knowledge list --status pending`), and the entry
+stays in use until `cayu knowledge keep PROPOSAL_ID`: that publishes the new text as the
+entry's next revision, or archives the entry. The model can change only entries in the
+policy's namespace, with its required labels and of its allowed kinds.
+
+With automatic governance your `activation_policy` is asked instead, and a change it activates
+is made at once. `request.candidate_retirement` is set for a retirement, with the model's
+reason, and `request.expected_revision` names the revision that would be replaced. Write the rule for that
+question: one that keeps whatever a model writes lets the model change any entry the policy
+covers. A revision a person confirmed with `cayu knowledge confirm` is only ever proposed,
+even after a check confirms it again.
+
+Check it worked: after the model revises an entry, `cayu knowledge show PROPOSAL_ID` prints
+which entry it corrects (or `retires`) and why.
 
 ## What a call waiting for approval rests on
 
@@ -736,7 +747,7 @@ it when an approved call runs.
 | Flags shown to the model | On when the app has a notice store | `CayuApp(show_knowledge_flags=False)`; a tool's `flags=False` |
 | Rejected work | Nothing counted | The application reports outcomes and sets `RejectedWorkFlags(outcomes=...)` |
 | The model flagging an entry it was told is wrong | Off: no such tool | Register `FlagKnowledgeTool()`; its correction is proposed for review, and one session raises at most 10 flags in any 24 hours (`max_flags_per_window=`, `flag_window=`) |
-| The model changing the entry it flags | Never, and never a revision a person confirmed | `FlagKnowledgeTool(correct_directly=True, governance=..., activation_policy=...)` publishes a replacement your rule keeps without review; `allow_archive=True` lets it archive |
+| The model changing a kept entry | Off: no such tool | Register `ReviseKnowledgeTool(policy=...)` or `RetireKnowledgeTool(policy=...)`; a person decides, unless the policy's governance asks your `activation_policy`. A revision a person confirmed is only proposed |
 
 Not built yet: pausing a session to ask a person about a flag.
 

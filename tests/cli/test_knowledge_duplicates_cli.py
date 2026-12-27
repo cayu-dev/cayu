@@ -190,3 +190,64 @@ def test_group_lists_a_local_store(tmp_path, capsys):
     assert main(["knowledge", "list", "--status", "pending", "--group", "--sqlite", str(path)]) == 0
     table = capsys.readouterr().out
     assert "group" in table and "sources" in table
+
+
+@pytest.mark.parametrize("retires", [False, True])
+def test_keeping_a_proposed_change_drops_its_duplicates(monkeypatch, capsys, retires):
+    from datetime import UTC, datetime
+
+    from cayu.knowledge._model_retirements import settle_model_knowledge_retirement
+    from cayu.knowledge.checks import KnowledgeCorrection, scoped_knowledge_reader
+    from cayu.knowledge.corrections import (
+        knowledge_correction_id,
+        model_correction_author,
+        propose_knowledge_correction,
+    )
+    from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
+    from cayu.knowledge.records import KnowledgeRevisionRef
+
+    store = InMemoryKnowledgeStore(
+        [KnowledgeEntry(id="kept", text=_TEXT), _pending("copy")], access_scope=_SCOPE
+    )
+    reason = "retire" if retires else "outdated"
+    proposal = knowledge_correction_id(KnowledgeRevisionRef(entry_id="kept", revision=1), reason)
+
+    async def propose() -> None:
+        entry = await store.get_entry("kept", access_scope=_SCOPE)
+        reader, at = scoped_knowledge_reader(store, _SCOPE), datetime.now(UTC)
+        evidence = KnowledgeContradictionEvidence(source="agent", summary="No longer so.")
+        if retires:
+
+            async def retire(decision) -> bool:
+                raise AssertionError("no rule decides here")
+
+            await settle_model_knowledge_retirement(
+                reader,
+                entry,
+                tool="retire_knowledge",
+                evidence=evidence,
+                at=at,
+                author=model_correction_author("support"),
+                retire=retire,
+            )
+        else:
+            await propose_knowledge_correction(
+                reader,
+                entry,
+                KnowledgeCorrection(text="Deliveries are retried once."),
+                reason=reason,
+                check_id="delivery",
+                evidence=evidence,
+                at=at,
+            )
+
+    asyncio.run(propose())
+    with _serve(monkeypatch, store):
+        done = _run(
+            capsys, "drop-duplicates", "copy", "--keep", proposal, "--operation-id", "change-1"
+        )
+    assert [(d["entry_id"], d["decision"], d["revision"]) for d in done["decisions"]] == [
+        (proposal, "kept", 2),
+        ("copy", "dropped", 2),
+    ]
+    assert done["decisions"][0]["changed_entry_id"] == "kept"

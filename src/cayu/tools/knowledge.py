@@ -3078,8 +3078,9 @@ def _remember_contradiction_not_recorded(
 
     sources = ", ".join(f"`{name}`" for name in contradicting)
     what_now = (
-        f"If you have `flag_knowledge`, read {entry.id} with read_knowledge and then flag "
-        "that revision, saying what the source shows. Otherwise tell the user."
+        f"Read {entry.id} with read_knowledge, then use the tool you have for it: "
+        "`revise_knowledge` if you know what it should say, `retire_knowledge` if it no longer "
+        "holds, `flag_knowledge` if you aren't sure. With none of them, tell the user."
         if entry.status is KnowledgeStatus.ACTIVE
         else "It still waits for a person's review: tell the user, so that whoever reviews "
         "it knows."

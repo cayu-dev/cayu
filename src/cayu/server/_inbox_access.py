@@ -392,18 +392,26 @@ class InboxAccessGate:
     ) -> None:
         """Refuse keeping a proposed correction of an entry the rule hides from ``person``."""
 
-        from cayu.knowledge.corrections import knowledge_correction_target
+        from cayu.knowledge.corrections import (
+            knowledge_correction_target,
+            proposes_retirement,
+        )
 
         if not self.applies(person):
             return
+        retires, corrected = False, None
         try:
             proposal = await workflow.get_review_entry(entry_id)
             target = None if proposal is None else knowledge_correction_target(proposal)
-            corrected = (
-                None if target is None else await workflow.get_review_entry(target[0].entry_id)
-            )
+            if proposal is not None and target is not None:
+                retires = proposes_retirement(proposal)
+                corrected = await workflow.get_review_entry(target[0].entry_id)
         except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
+            if not retires:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if retires and corrected is None:
+            # The review can't read that entry either, so it retires nothing, and says so.
+            return
         if target is not None and corrected is None:
             # The entry it corrects is out of the review scope or gone: nothing to edit.
             raise HTTPException(status_code=404, detail="Knowledge entry not found.")

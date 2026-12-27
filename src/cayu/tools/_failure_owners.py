@@ -59,7 +59,8 @@ CODE_OWNERS = _decided(
         workspace_cleanup_deferred workspace_cleanup_uncertain
     """,
     agent="""
-        absolute_path already_exists attachment_requires_single_read destination_exists
+        absolute_path already_exists attachment_requires_single_read basis_required
+        destination_exists
         edit_does_not_change_text incompatible_upload_target invalid_arguments
         invalid_create_content invalid_edit_shape invalid_edit_text invalid_edits
         invalid_expected_replacements invalid_operation_shape invalid_path invalid_pattern
@@ -107,7 +108,8 @@ CODE_OWNERS = _decided(
         malformed_provider_response max_bytes_exhausted missing_artifact_store missing_element
         missing_knowledge_store move_settlement_ambiguous navigation_timeout no_connection_client
         no_flag_store not_allowed not_current not_found operation_conflict operation_failed
-        operation_not_dispatched outcome_ambiguous output_publication_incomplete oversized_artifact
+        operation_not_dispatched outcome_ambiguous output_publication_incomplete outside_policy
+        oversized_artifact
         oversized_page oversized_provider_response oversized_response oversized_screenshot
         oversized_snapshot overwrite_denied patch_result_bound_exceeded path_not_allowed
         policy_denied profile_checkpoint_failed proposal provider_authentication_failed

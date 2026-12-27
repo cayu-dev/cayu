@@ -48,6 +48,13 @@ class KnowledgeActivationPolicy(Protocol):
     ``candidate_validity``, its ``basis`` and ``valid_until``. What the note cites as
     supporting it is in ``evidence`` and as contradicting it in ``candidate_contradicting``.
     To refuse a note in words of your own, give ``RememberKnowledgeTool`` a ``note_refusal``.
+
+    Given to ``ReviseKnowledgeTool`` or ``RetireKnowledgeTool``, it is asked about changes to
+    kept entries: ``expected_revision`` is then the revision to replace, and
+    ``candidate_retirement`` is set when the entry would be archived: ``candidate_entry`` is
+    that entry as it stands, and the field says who asks and why. A rule that keeps
+    whatever a model writes would let the model rewrite or retire any entry those tools
+    reach, so write the rule for that question too.
     """
 
     async def decide_activation(

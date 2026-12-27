@@ -17,8 +17,14 @@ pytest.importorskip("sse_starlette")
 from fastapi.testclient import TestClient
 
 from cayu import CayuApp
+from cayu.knowledge._model_retirements import settle_model_knowledge_retirement
 from cayu.knowledge.checks import KnowledgeCorrection, scoped_knowledge_reader
-from cayu.knowledge.corrections import knowledge_correction_id, propose_knowledge_correction
+from cayu.knowledge.corrections import (
+    KNOWLEDGE_RETIREMENT,
+    knowledge_correction_id,
+    model_correction_author,
+    propose_knowledge_correction,
+)
 from cayu.knowledge.flags import raise_knowledge_flag
 from cayu.knowledge.maintenance import KnowledgeContradictionEvidence
 from cayu.knowledge.records import (
@@ -47,6 +53,7 @@ SCOPES = {
 KEEPING = ["active+pending", "active+pending+archived"]
 REASON = "function_renamed"
 OLD, NEW = "Refunds use compute_refund.", "Refunds use calculate_refund."
+WHY = "Refunds moved to another service."
 _BASIS = [
     KnowledgeBasisItem(
         kind="function", reference="compute_refund", observed_at=datetime(2026, 1, 1, tzinfo=UTC)
@@ -58,7 +65,18 @@ class Agent:
     """A running agent whose knowledge review has one scope, with one proposed correction
     of one entry and its open flag; two members who may review."""
 
-    def __init__(self, request, tmp_path, *, backend: str, binding: str, scope: str) -> None:
+    def __init__(
+        self,
+        request,
+        tmp_path,
+        *,
+        backend: str,
+        binding: str,
+        scope: str,
+        retires: bool = False,
+        team: str | None = None,
+        rule=None,
+    ) -> None:
         from cryptography.hazmat.primitives.asymmetric import ec
         from tests.server.test_proxy_identity import FakeJwks, _as, _auth, _token
 
@@ -70,7 +88,11 @@ class Agent:
             pytest.skip("a memory store shares nothing, so no other scope can propose into it")
         self.entry_id = f"refunds-{uuid.uuid4().hex[:8]}"
         self.ref = KnowledgeRevisionRef(entry_id=self.entry_id, revision=1)
-        self.proposal = knowledge_correction_id(self.ref, REASON)
+        self.retires = retires
+        self.labels = {} if team is None else {"team": team}
+        self.proposal = knowledge_correction_id(
+            self.ref, KNOWLEDGE_RETIREMENT if retires else REASON
+        )
         bound = binding == "bound"
         requirement = KnowledgeBasisRequirement()
         self.store = self._open(self.scope if bound else None, requirement)
@@ -88,11 +110,16 @@ class Agent:
         app = CayuApp(
             knowledge_store=self.store,
             knowledge_access_scope=self.scope,
+            knowledge_review_labels=self.labels or None,
             notice_store=self.notices,
             enable_logging=False,
         )
         self.client = TestClient(
-            create_server(app, config=ServerConfig.protected(_auth(FakeJwks(key))))
+            create_server(
+                app,
+                config=ServerConfig.protected(_auth(FakeJwks(key))),
+                inbox_access=rule,
+            )
         )
 
     def _open(self, scope, requirement):
@@ -122,9 +149,13 @@ class Agent:
 
     async def _seed(self, store, scope) -> None:
         await store.create_entry(
-            KnowledgeEntry(id=self.entry_id, text=OLD, basis=_BASIS), access_scope=scope
+            KnowledgeEntry(id=self.entry_id, text=OLD, basis=_BASIS, labels=self.labels),
+            access_scope=scope,
         )
         entry = await store.get_entry(self.entry_id, access_scope=scope)
+        if self.retires:
+            await self._propose_retirement(scoped_knowledge_reader(store, scope), entry)
+            return
         await raise_knowledge_flag(self.notices, self.ref, REASON, "Names a renamed function")
         assert await propose_knowledge_correction(
             scoped_knowledge_reader(store, scope),
@@ -137,6 +168,22 @@ class Agent:
             ),
             at=datetime.now(UTC),
         )
+
+    async def _propose_retirement(self, knowledge, entry) -> None:
+        async def retire(decision) -> bool:
+            raise AssertionError("no rule decides here")
+
+        outcome = await settle_model_knowledge_retirement(
+            knowledge,
+            entry,
+            session_id="told",
+            tool="retire_knowledge",
+            evidence=KnowledgeContradictionEvidence(source="agent", summary=WHY),
+            at=datetime.now(UTC),
+            author=model_correction_author("support"),
+            retire=retire,
+        )
+        assert outcome == "proposed"
 
     def read(self, entry_id: str) -> KnowledgeEntry | None:
         """``entry_id`` as it stands, read through a privileged store of its own (a bound
@@ -202,6 +249,29 @@ class Agent:
 
         asyncio.run(self._privileged(edit))
 
+    def move_to(self, team: str) -> None:
+        """The entry goes to another team, in use there."""
+
+        async def move(store, scope):
+            entry = await store.get_entry(self.entry_id, access_scope=scope)
+            # A bound memory store writes through its own scope only.
+            bound = store.bound_access_scope() if self.backend == "memory" else None
+            if bound is not None and entry.status not in bound.allowed_statuses:
+                pytest.skip("no other scope can write to a bound memory store")
+            await store.append_entry_revision(
+                entry.model_copy(
+                    update={
+                        "revision": entry.revision + 1,
+                        "status": _ACTIVE,
+                        "labels": {"team": team},
+                    }
+                ),
+                expected_revision=entry.revision,
+                access_scope=bound or scope,
+            )
+
+        asyncio.run(self._privileged(move))
+
     def flag_state(self) -> str:
         detail = self.client.get(f"/api/knowledge/{self.entry_id}/flags", headers=self.first)
         (flag,) = detail.json()["flags"]
@@ -242,8 +312,8 @@ def binding(request):
 
 @pytest.fixture
 def agent_for(request, tmp_path, backend, binding):
-    def make(scope: str) -> Agent:
-        return Agent(request, tmp_path, backend=backend, binding=binding, scope=scope)
+    def make(scope: str, **asked) -> Agent:
+        return Agent(request, tmp_path, backend=backend, binding=binding, scope=scope, **asked)
 
     return make
 
@@ -344,3 +414,93 @@ def test_a_review_scope_without_pending_entries_sees_no_proposal(agent_for) -> N
         assert agent.reject(agent.first, "drop-1").status_code == 404
         agent.untouched()
         assert agent.flag_state() == "open"
+
+
+@pytest.mark.parametrize("path", ["route", "inbox"])
+@pytest.mark.parametrize("scope", KEEPING)
+def test_keeping_a_proposed_retirement_archives_the_entry_on_both_paths(
+    agent_for, scope, path
+) -> None:
+    agent = agent_for(scope, retires=True)
+    with agent:
+        item = agent.item(agent.first)
+        assert item is not None
+        listed = agent.client.get(
+            "/api/inbox", params={"kind": "knowledge"}, headers=agent.first
+        ).json()["items"]
+        # What is asked and why come before the text that would go.
+        assert listed[0]["detail"].startswith(f"Retire {agent.entry_id}, proposed by the agent")
+        assert WHY in listed[0]["detail"] and OLD in listed[0]["detail"]
+
+        def keep(person, key: str):
+            if path == "inbox":
+                return agent.settle(person, item, "keep", reason="Agreed.")
+            return agent.approve(person, key, reason="Agreed.")
+
+        first = keep(agent.first, "keep-1")
+        assert first.status_code == 200, first.text
+        if path == "route":
+            body = first.json()
+            assert (body["entry_id"], body["status"]) == (agent.entry_id, "archived")
+            assert (body["kept_correction"], body["reason"]) == (agent.proposal, "Agreed.")
+        else:
+            settlement = first.json()["item"]["settlement"]
+            assert (settlement["decision"], settlement["reason"]) == ("keep", "Agreed.")
+        entry = agent.read(agent.entry_id)
+        assert (entry.revision, entry.status, entry.text) == (2, _ARCHIVED, OLD)
+        assert agent.read(agent.proposal).status is _ARCHIVED
+        assert keep(agent.first, "keep-1").status_code == 200
+        other = keep(agent.second, "keep-2")
+        assert other.status_code == 409, other.text
+        assert agent.read(agent.entry_id).revision == 2
+
+
+async def _sees_every_item(person, scope) -> bool:
+    return True
+
+
+@pytest.mark.parametrize("rule", [None, _sees_every_item])
+@pytest.mark.parametrize("path", ["route", "inbox"])
+@pytest.mark.parametrize("scope", KEEPING)
+def test_a_proposed_retirement_of_an_entry_that_moved_away_can_only_be_dropped(
+    agent_for, scope, path, rule
+) -> None:
+    agent = agent_for(scope, retires=True, team="a", rule=rule)
+    with agent:
+        agent.move_to("secret-b")
+        item = agent.item(agent.first)
+        assert item is not None
+        if path == "inbox":
+            refused = agent.settle(agent.first, item, "keep")
+            dropped = agent.settle(agent.first, item, "drop")
+            again = agent.settle(agent.first, item, "drop")
+        else:
+            refused = agent.approve(agent.first, "keep-1")
+            dropped = agent.reject(agent.first, "drop-1")
+            again = agent.reject(agent.first, "drop-1")
+        assert refused.status_code == 409, refused.text
+        assert "isn't among the notes you review any more" in refused.text
+        assert "drop the proposal" in refused.text
+        assert (dropped.status_code, again.status_code) == (200, 200), dropped.text + again.text
+        assert "secret-b" not in refused.text + dropped.text + again.text
+        assert agent.item(agent.first) is None
+        assert agent.read(agent.proposal).status is _ARCHIVED
+        entry = agent.read(agent.entry_id)
+        assert (entry.revision, entry.status) == (2, _ACTIVE)
+
+
+@pytest.mark.parametrize("rule", [None, _sees_every_item])
+@pytest.mark.parametrize("scope", KEEPING)
+def test_a_kept_retirement_still_reads_as_kept_once_its_entry_moved_away(
+    agent_for, scope, rule
+) -> None:
+    agent = agent_for(scope, retires=True, team="a", rule=rule)
+    with agent:
+        item = agent.item(agent.first)
+        assert agent.settle(agent.first, item, "keep", reason="Agreed.").status_code == 200
+        agent.move_to("secret-b")
+        dropped = agent.settle(agent.second, item, "drop")
+        assert dropped.status_code == 409, dropped.text
+        settlement = dropped.json()["detail"]["item"]["settlement"]
+        assert settlement["decision"] == "keep"
+        assert "secret-b" not in dropped.text

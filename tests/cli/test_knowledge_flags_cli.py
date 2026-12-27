@@ -473,6 +473,71 @@ def test_keep_and_drop_of_a_proposed_correction_against_a_running_agent(
     assert asyncio.run(store.get_entry("refunds", access_scope=SCOPE)).revision == 1
 
 
+@pytest.mark.parametrize("archived", [False, True])
+def test_keep_of_a_proposed_retirement_against_a_running_agent(
+    monkeypatch, capsys, archived
+) -> None:
+    from fastapi.testclient import TestClient
+    from tests.core.test_knowledge_change_tools import _call, _tools
+    from tests.core.test_knowledge_flag_tool import (
+        _OLD,
+        _SEARCH,
+        NAMESPACE,
+        WINDOW,
+        Script,
+        _session,
+    )
+    from tests.core.test_knowledge_flag_tool import _app as agent_app
+
+    from cayu import CayuApp
+    from cayu.cli import _control_plane_actions
+    from cayu.cli._cloud_agent_api import CayuApi
+    from cayu.knowledge.corrections import knowledge_correction_id
+    from cayu.notices import InMemoryNoticeStore
+    from cayu.server import ServerConfig, create_server
+    from cayu.storage.memory import InMemoryKnowledgeStore
+
+    store = InMemoryKnowledgeStore()
+
+    async def seed() -> None:
+        await store.create_entry(
+            KnowledgeEntry(id=WINDOW.entry_id, namespace=NAMESPACE, text=_OLD), access_scope=SCOPE
+        )
+        script = Script()
+        app = agent_app(store, InMemoryNoticeStore(), script, _tools()["retire"])
+        try:
+            _, made = await _session(app, script, "told", [_SEARCH, _call("retire")])
+            assert made.structured["outcome"] == "proposed"
+        finally:
+            await app.aclose()
+
+    asyncio.run(seed())
+    statuses = [KnowledgeStatus.ACTIVE, KnowledgeStatus.PENDING]
+    scope = KnowledgeAccessScope(
+        allow_all_namespaces=True,
+        allowed_statuses=[*statuses, KnowledgeStatus.ARCHIVED] if archived else statuses,
+    )
+    app = CayuApp(knowledge_store=store, knowledge_access_scope=scope, enable_logging=False)
+    proposal = knowledge_correction_id(WINDOW, "retire")
+    with TestClient(create_server(app, config=ServerConfig.local_development())) as client:
+        monkeypatch.setattr(
+            _control_plane_actions,
+            "open_action_api",
+            lambda args: CayuApi("http://testserver", http=client),
+        )
+        target = ("--server-url", "http://localhost")
+        for _ in range(2):  # the keep, then its replay under the same operation id
+            code, answer = _json(capsys, "keep", proposal, "--operation-id", "keep-1", *target)
+            assert code == 0, answer
+            result = answer["result"]
+            assert (result["entry_id"], result["revision"], result["status"]) == (
+                WINDOW.entry_id,
+                2,
+                "archived",
+            )
+            assert result["kept_correction"] == proposal
+
+
 def _edit(capsys, entry: str, revision: int, *args: str) -> tuple[int, dict]:
     # The text, when given, comes right after the entry id: argparse before Python 3.12.7
     # refuses an optional positional given after options.

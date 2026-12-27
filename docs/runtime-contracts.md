@@ -16068,6 +16068,7 @@ The first built-in tools are:
 - `search_knowledge`: search the active knowledge store with bounded previews and optional filters
 - `read_knowledge`: expand bounded chunks from a returned knowledge entry
 - `remember_knowledge`: propose a new knowledge entry through the active knowledge store, subject to application write policy
+- `revise_knowledge` and `retire_knowledge`: propose a new text for a kept entry, or that it goes out of use, under the same policy; not registered by default
 - `find_knowledge`: before remembering, find kept entries and pending proposals like a draft in the scope `remember_knowledge` would write to; returns ids, titles, statuses, kinds and source counts, never a proposal's body
 
 A path-addressed `read_file` whose workspace target is missing returns a recoverable
@@ -16112,6 +16113,7 @@ Default built-in tool caps are intentionally large enough for normal coding work
 - `remember_knowledge`: 64 KB app-configured accepted text by default, 512 KB maximum for a registered tool instance; internal indexing defaults to 4 KB target chunks and 100 chunks maximum for the built-in tool instance; writes that would exceed the configured text or chunk capacity are rejected before persistence
 - `find_knowledge`: 5 matches by default, 10 maximum per call; 64 KB of draft text; compares at most 500 kept and pending entries by default (`FindKnowledgeTool(max_candidates=...)`, up to 5,000) and says when there were more
 - `flag_knowledge`: a reason of 500 characters and 1 KB at most; 64 KB of corrected text by default (`FlagKnowledgeTool(max_text_bytes=...)`, up to 512 KB); 10 flags per session in any 24 hours by default (`max_flags_per_window=`, up to 1,000; `flag_window=`, 1 minute to 30 days), counted among the session's newest 2,000 completed calls of the tool; reads at most the session's newest 2,000 lookups to tell what it was shown
+- `revise_knowledge` and `retire_knowledge`: a reason of 500 characters and 1 KB at most; 64 KB of new text by default (`ReviseKnowledgeTool(max_text_bytes=...)`, up to 512 KB); one proposal per tool and revision; reads at most the session's newest 2,000 lookups to tell what it was shown
 
 ### Built-in terminal payload bounds
 

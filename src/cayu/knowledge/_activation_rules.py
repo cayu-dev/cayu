@@ -50,6 +50,7 @@ def _validate_review_approval_authority(
         or request.access_scope_sha256 != knowledge_access_scope_sha256(access_scope)
     ):
         raise ValueError("Reviewed activation authority is invalid for this operation.")
+    _revision_rules._refuse_active_retirement(request.candidate_entry)
 
 
 def _validate_review_approval_scope(

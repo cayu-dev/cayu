@@ -85,6 +85,14 @@ _ARCHIVE = _ReviewedKind(
     MAX_KNOWLEDGE_ARCHIVE_MATERIAL_BYTES,
     "entry_unavailable",
 )
+#: The end of a proposal whose change was made without the proposal itself becoming active:
+#: archived where an archive records itself, so nothing takes it for a drop.
+_APPLIED = _ReviewedKind(
+    KnowledgeStatus.PENDING,
+    ARCHIVE_METADATA_KEY,
+    MAX_KNOWLEDGE_ARCHIVE_MATERIAL_BYTES,
+    "proposal_unavailable",
+)
 
 
 class KnowledgeRejectionDecision(BaseModel):
@@ -318,6 +326,18 @@ async def reject(
     return await _publish_reviewed(workflow, entry_id, revision, operation_id, decision, _REJECTION)
 
 
+async def end_applied(
+    workflow: KnowledgeReviewWorkflow,
+    entry_id: str,
+    revision: int,
+    operation_id: str,
+    decision: KnowledgeRejectionDecision,
+) -> KnowledgeReviewRejection:
+    """Archive proposal ``revision`` whose change was made, with who kept it."""
+
+    return await _publish_reviewed(workflow, entry_id, revision, operation_id, decision, _APPLIED)
+
+
 async def _publish_reviewed(
     workflow: KnowledgeReviewWorkflow,
     entry_id: str,
@@ -387,7 +407,7 @@ async def verified_review_decision(
     ``decision`` (``archive`` or ``drop``), ``decided_by`` and ``reason``, each ``None``
     when no verified reviewed decision did (``_verified_decision``)."""
 
-    for kind, decision in ((_ARCHIVE, "archive"), (_REJECTION, "drop")):
+    for kind, decision in ((_ARCHIVE, "archive"), (_APPLIED, "archive"), (_REJECTION, "drop")):
         verified = await _verified_decision(workflow, entry, kind)
         if verified is not None:
             return {

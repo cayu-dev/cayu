@@ -8,20 +8,13 @@ from typing import Any
 import pytest
 
 from cayu import AgentSpec, CayuApp, Message, ResumeRequest, RunRequest
-from cayu.cli.knowledge import _applied_correction_rows, _correction_rows
+from cayu.cli.knowledge import _correction_rows
 from cayu.context.footprints import RequestFootprintConfig
 from cayu.environments import Environment, EnvironmentSpec
 from cayu.evals.testing import ScriptedModelProvider
 from cayu.events import Event, EventType
 from cayu.knowledge._flag_settlement import confirm_knowledge_entry
 from cayu.knowledge._flag_views import knowledge_flag_detail
-from cayu.knowledge.activation_contracts import (
-    KnowledgeActivationDecision,
-    KnowledgeActivationDisposition,
-    KnowledgeActivationSource,
-    KnowledgeGovernanceConfig,
-    KnowledgeGovernanceMode,
-)
 from cayu.knowledge.checks import (
     KnowledgeCheck,
     KnowledgeChecks,
@@ -30,7 +23,6 @@ from cayu.knowledge.checks import (
 )
 from cayu.knowledge.corrections import (
     KNOWLEDGE_CORRECTION_METADATA_KEY,
-    knowledge_correction_applied,
     knowledge_correction_id,
     knowledge_correction_target,
 )
@@ -41,9 +33,7 @@ from cayu.knowledge.outcomes import (
     knowledge_revision_shown,
 )
 from cayu.knowledge.records import (
-    KNOWLEDGE_CHECKS_CONFIRMER,
     KnowledgeActorType,
-    KnowledgeConfirmer,
     KnowledgeEntry,
     KnowledgeRevisionRef,
     KnowledgeStatus,
@@ -385,146 +375,6 @@ async def test_a_correction_waits_for_review_and_keeping_it_settles_the_flag(sto
         await app.aclose()
 
 
-class Policy:
-    """An activation policy that answers ``disposition`` and keeps what it was asked."""
-
-    def __init__(self, disposition: KnowledgeActivationDisposition) -> None:
-        self.disposition = disposition
-        self.requests: list[Any] = []
-
-    async def decide_activation(self, request: Any) -> KnowledgeActivationDecision:
-        self.requests.append(request)
-        return KnowledgeActivationDecision(
-            request_sha256=request.fingerprint,
-            disposition=self.disposition,
-            policy_identity="example-policy",
-            policy_version="1",
-            code="checked",
-        )
-
-
-_AUTOMATIC = KnowledgeGovernanceConfig(
-    mode=KnowledgeGovernanceMode.POLICY_AUTOMATIC,
-    policy_identity="example-policy",
-    policy_version="1",
-)
-
-
-async def test_the_correction_replaces_the_entry_only_under_the_applications_rule(
-    stores,
-) -> None:
-    knowledge, notices = stores
-    script = Script()
-    policy = Policy(KnowledgeActivationDisposition.ACTIVATE)
-    tool = FlagKnowledgeTool(correct_directly=True, governance=_AUTOMATIC, activation_policy=policy)
-    app = _app(knowledge, notices, script, tool)
-    try:
-        corrected = _flag(corrected_text=_NEW)
-        _, applied, replay, other = await _session(
-            app,
-            script,
-            "told",
-            [_SEARCH, corrected, corrected, _flag(corrected_text="Returns: 90 days.")],
-        )
-        assert (applied.structured or {}).get("correction") == "applied"
-        assert "now revision 2" in applied.content
-        assert (replay.structured or {}).get("replayed") is True
-        assert (replay.structured or {}).get("flag") == "resolved"
-        # Another correction of the replaced revision isn't a replay: read the new one.
-        assert (other.structured or {}).get("error") == "not_current"
-        # The rule was asked once, about a replacement the model wrote, not as the entry's
-        # own author.
-        [request] = policy.requests
-        assert request.source is KnowledgeActivationSource.MODEL_TOOL
-        assert (request.expected_revision, request.target_revision) == (1, 2)
-        assert request.candidate_entry.created_by_type is KnowledgeActorType.MODEL
-        assert request.candidate_entry.created_by == "support"
-        current = await _current(knowledge)
-        assert (current.revision, current.text) == (2, _NEW)
-        applied_record = knowledge_correction_applied(current)
-        assert applied_record is not None and applied_record.corrected == WINDOW
-        assert applied_record.applied_by == "model"
-        rows = {row["field"]: row["value"] for row in _applied_correction_rows(current.metadata, 2)}
-        assert rows["corrected_by"] == "model (flag_knowledge)" and rows["session"] == "told"
-        # The change settled the flag: it stays as the record of why, but asks no one.
-        assert await _flags(notices) == []
-        assert await _current(
-            knowledge, knowledge_correction_id(WINDOW, FLAG_KNOWLEDGE_REASON)
-        ) is (None)
-        detail = await knowledge_flag_detail(notices, _loader(knowledge), WINDOW.entry_id)
-        assert detail is not None and detail["flags"][0]["state"] == "resolved"
-    finally:
-        await app.aclose()
-
-
-@pytest.mark.parametrize("change", ["archive", "correct"])
-async def test_an_agents_archive_or_correction_resolves_the_question_through_the_app(
-    change, monkeypatch
-) -> None:
-    from cayu.knowledge.checks import RECHECK_CANNOT_TELL_REASON
-    from cayu.knowledge.flags import knowledge_flag_key
-
-    knowledge, notices, script = InMemoryKnowledgeStore(), InMemoryNoticeStore(), Script()
-    entry = KnowledgeEntry(id=WINDOW.entry_id, namespace=NAMESPACE, text=_OLD)
-    await knowledge.create_entry(entry, access_scope=SCOPE)
-    await raise_knowledge_flag(notices, WINDOW, RECHECK_CANNOT_TELL_REASON, "Asked")
-    policy = Policy(KnowledgeActivationDisposition.ACTIVATE)
-    grant = {"correct_directly": True, "governance": _AUTOMATIC, "activation_policy": policy}
-    tool = FlagKnowledgeTool(**({"allow_archive": True} if change == "archive" else grant))
-    checks = KnowledgeChecks(ask_on_cannot_tell=True)
-    app = _app(knowledge, notices, script, tool, knowledge_checks=checks)
-    resolved, resolve = [], app.resolve_notice
-
-    async def through_app(key):
-        resolved.append(key)
-        return await resolve(key)
-
-    monkeypatch.setattr(app, "resolve_notice", through_app)
-    try:
-        call = _flag(archive=True) if change == "archive" else _flag(corrected_text=_NEW)
-        _, changed = await _session(app, script, "told", [_SEARCH, call])
-        assert (changed.structured or {}).get("archived") is True or (
-            (changed.structured or {}).get("correction") == "applied"
-        )
-        asked = knowledge_flag_key(WINDOW, RECHECK_CANNOT_TELL_REASON)
-        assert asked in resolved and (await notices.get_notice(asked)).status == "resolved"
-    finally:
-        await app.aclose()
-
-
-async def test_archive_needs_the_grant_and_replays(stores) -> None:
-    knowledge, notices = stores
-    script = Script()
-    # Without the grant the model isn't offered `archive`, and naming it is refused.
-    assert "archive" not in FlagKnowledgeTool().spec.input_schema["properties"]
-    app = _app(knowledge, notices, script, FlagKnowledgeTool())
-    try:
-        _, refused = await _session(app, script, "no-grant", [_SEARCH, _flag(archive=True)])
-        assert refused.is_error
-        assert await _flags(notices) == []
-        assert (await _current(knowledge)).status is KnowledgeStatus.ACTIVE
-    finally:
-        await app.aclose()
-
-    app = _app(knowledge, notices, script, FlagKnowledgeTool(allow_archive=True))
-    try:
-        _, archived, replay, plain = await _session(
-            app, script, "granted", [_SEARCH, _flag(archive=True), _flag(archive=True), _flag()]
-        )
-        assert (archived.structured or {}).get("archived") is True
-        assert "no longer used" in archived.content
-        assert (replay.structured or {}).get("replayed") is True
-        # A call that didn't ask to archive isn't that call again.
-        assert (plain.structured or {}).get("error") == "not_current"
-        assert await _current(knowledge) is None  # the scope admits no archived entries
-        detail = await knowledge_flag_detail(notices, _loader(knowledge), WINDOW.entry_id)
-        assert detail is not None and detail["flags"][0]["state"] == "resolved"
-        assert await _flags(notices) == []
-        assert detail["entry_status"] == "archived"
-    finally:
-        await app.aclose()
-
-
 async def test_a_revision_the_session_was_not_shown_is_refused(stores) -> None:
     knowledge, notices = stores
     # Out of the session's scope: no tool could have shown it.
@@ -533,14 +383,14 @@ async def test_a_revision_the_session_was_not_shown_is_refused(stores) -> None:
         access_scope=KnowledgeAccessScope.privileged(),
     )
     script = Script()
-    app = _app(knowledge, notices, script, FlagKnowledgeTool(allow_archive=True))
+    app = _app(knowledge, notices, script, FlagKnowledgeTool())
     try:
         unshown, outside, guessed = await _session(
             app,
             script,
             "unshown",
             [
-                _flag(archive=True),
+                _flag(),
                 (
                     "flag_knowledge",
                     {"entry_id": "billing-rule", "revision": 1, "source": "work", "reason": "No."},
@@ -561,100 +411,6 @@ async def test_a_revision_the_session_was_not_shown_is_refused(stores) -> None:
         assert await list_knowledge_flags(notices) == []
         assert (await _current(knowledge)).status is KnowledgeStatus.ACTIVE
         assert guessed.content  # the search itself ran
-    finally:
-        await app.aclose()
-
-
-async def _confirm_by_person(knowledge, notices) -> None:
-    # No flag to answer: the confirmation, and the mark that a person made it.
-    await confirm_knowledge_entry(
-        knowledge,
-        notices,
-        notices,
-        await _current(knowledge),
-        by="reviewer",
-        expected_revision=1,
-        access_scope=SCOPE,
-    )
-
-
-@pytest.mark.parametrize(
-    "confirmed", ["check_flag", "plain", "plain_then_check", "flagged_then_reopened"]
-)
-async def test_a_revision_a_person_confirmed_is_never_changed_directly(stores, confirmed) -> None:
-    knowledge, notices = stores
-    if confirmed == "check_flag":
-        # A check flagged it, and a person said it is still correct.
-        flag = await raise_knowledge_flag(notices, WINDOW, "catalog_changed", "Catalog changed")
-        await notices.acknowledge_notice(flag.notice.key, flag.notice.occurrence, by="reviewer")
-    elif confirmed == "flagged_then_reopened":
-        # Rejected work flagged it, a person confirmed it, then more rejected work opened
-        # the flag again and a check confirmed the revision in its own name.
-        await raise_knowledge_flag(notices, WINDOW, "rejected_work", "Work rejected")
-        await _confirm_by_person(knowledge, notices)
-        [acknowledged] = [
-            f for f in await _flags(notices, ("acknowledged",)) if f.reason == "rejected_work"
-        ]
-        await raise_knowledge_flag(
-            notices,
-            WINDOW,
-            "rejected_work",
-            "Work rejected again",
-            reopen=acknowledged.notice.occurrence,
-        )
-        await knowledge.confirm_entry(
-            WINDOW.entry_id,
-            expected_revision=1,
-            access_scope=SCOPE,
-            confirmed_by=KnowledgeConfirmer(
-                type=KnowledgeActorType.SYSTEM,
-                identity=KNOWLEDGE_CHECKS_CONFIRMER,
-                checks=("catalog",),
-            ),
-        )
-    else:
-        # A person confirmed it with no flag at all.
-        await _confirm_by_person(knowledge, notices)
-        # The mark asks no one anything: no open flag, and the flag views leave it out.
-        assert await _flags(notices) == []
-        detail = await knowledge_flag_detail(notices, _loader(knowledge), WINDOW.entry_id)
-        assert detail is not None and detail["flags"] == []
-        if confirmed == "plain_then_check":
-            # A check's later confirmation replaces the store's one confirmation.
-            await knowledge.confirm_entry(
-                WINDOW.entry_id,
-                expected_revision=1,
-                access_scope=SCOPE,
-                confirmed_by=KnowledgeConfirmer(
-                    type=KnowledgeActorType.SYSTEM,
-                    identity=KNOWLEDGE_CHECKS_CONFIRMER,
-                    checks=("catalog",),
-                ),
-            )
-            latest = await knowledge.read_confirmation(WINDOW.entry_id, access_scope=SCOPE)
-            assert latest.confirmed_by.type is not KnowledgeActorType.USER
-    script = Script()
-    policy = Policy(KnowledgeActivationDisposition.ACTIVATE)
-    tool = FlagKnowledgeTool(
-        correct_directly=True,
-        governance=_AUTOMATIC,
-        activation_policy=policy,
-        allow_archive=True,
-    )
-    app = _app(knowledge, notices, script, tool)
-    try:
-        _, corrected, archived = await _session(
-            app, script, "told", [_SEARCH, _flag(corrected_text=_NEW), _flag(archive=True)]
-        )
-        assert (corrected.structured or {}).get("person_confirmed") is True
-        assert (corrected.structured or {}).get("correction") == "proposed"
-        assert "not changed directly" in corrected.content
-        assert (archived.structured or {}).get("archived") is False
-        assert policy.requests == []
-        current = await _current(knowledge)
-        assert (current.revision, current.status, current.text) == (1, KnowledgeStatus.ACTIVE, _OLD)
-        # The flag still asks a person to look again.
-        assert FLAG_KNOWLEDGE_REASON in {flag.reason for flag in await _flags(notices)}
     finally:
         await app.aclose()
 
@@ -827,19 +583,11 @@ async def test_a_reason_a_registered_check_owns_is_refused() -> None:
     assert await list_knowledge_flags(notices) == []
 
 
-def test_direct_changes_need_their_own_grant() -> None:
-    policy = Policy(KnowledgeActivationDisposition.ACTIVATE)
-    # The rule alone, as remember_knowledge is given it, grants nothing here.
-    with pytest.raises(ValueError, match="correct_directly=True"):
-        FlagKnowledgeTool(governance=_AUTOMATIC, activation_policy=policy)
-    with pytest.raises(ValueError, match="activation_policy"):
-        FlagKnowledgeTool(correct_directly=True, governance=_AUTOMATIC)
-    with pytest.raises(ValueError, match="automatic or autonomous"):
-        FlagKnowledgeTool(
-            correct_directly=True, governance=KnowledgeGovernanceConfig(), activation_policy=policy
-        )
-    with pytest.raises(TypeError, match="allow_archive"):
-        FlagKnowledgeTool(allow_archive="yes")  # type: ignore[arg-type]
+def test_the_tool_only_flags_and_proposes() -> None:
+    # Changing the entry itself is for revise_knowledge and retire_knowledge.
+    assert "archive" not in FlagKnowledgeTool().spec.input_schema["properties"]
+    with pytest.raises(TypeError, match="correct_directly"):
+        FlagKnowledgeTool(correct_directly=True)  # type: ignore[call-arg]
     with pytest.raises(ValueError, match="reason"):
         FlagKnowledgeTool(reason="Not A Code")
     with pytest.raises(ValueError, match="max_flags_per_window"):
@@ -892,32 +640,6 @@ async def test_a_tool_reads_only_its_own_session() -> None:
             )
         )
     assert not hasattr(reads, "sessions") and not hasattr(reads, "session_id")
-
-
-async def test_a_person_confirming_meanwhile_stops_the_direct_change() -> None:
-    store = InMemoryKnowledgeStore(access_scope=SCOPE)
-    await store.create_entry(
-        KnowledgeEntry(id=WINDOW.entry_id, namespace=NAMESPACE, text=_OLD), access_scope=SCOPE
-    )
-    notices = InMemoryNoticeStore()
-
-    class ConfirmsMeanwhile(Policy):
-        async def decide_activation(self, request: Any) -> KnowledgeActivationDecision:
-            # While the rule decides, a person confirms the revision.
-            flag = await raise_knowledge_flag(notices, WINDOW, "catalog_changed", "Changed")
-            await notices.acknowledge_notice(flag.notice.key, flag.notice.occurrence, by="p")
-            return await super().decide_activation(request)
-
-    policy = ConfirmsMeanwhile(KnowledgeActivationDisposition.ACTIVATE)
-    tool = FlagKnowledgeTool(
-        flags=notices, correct_directly=True, governance=_AUTOMATIC, activation_policy=policy
-    )
-    session = _KnowledgeSessionReads(_Events([_lookup(WINDOW)]), "s", "flag_knowledge")
-    with _knowledge_session_scope(session):
-        result = await tool.run(_ctx(store), _flag(corrected_text=_NEW)[1])
-    assert len(policy.requests) == 1
-    assert (result.structured or {}).get("correction") == "proposed"
-    assert (await store.get_entry(WINDOW.entry_id, access_scope=SCOPE)).revision == 1
 
 
 async def test_a_model_correction_needs_a_model_author_before_any_write() -> None:
@@ -1001,7 +723,7 @@ async def test_under_a_binding_the_entrys_labels_decide_what_may_be_written(
     from cayu import resource_access
     from cayu._resource_access_errors import ResourceAccessDenied
     from cayu.sessions._access_rules import SessionAccessScope
-    from cayu.tools import knowledge_flagging
+    from cayu.tools import _knowledge_change
 
     async def admitted(action: str = "read") -> bool:
         return False
@@ -1015,12 +737,12 @@ async def test_under_a_binding_the_entrys_labels_decide_what_may_be_written(
         )
         return SimpleNamespace(admitted=scope, current=scope)
 
-    monkeypatch.setattr(knowledge_flagging, "knowledge_not_admitted", admitted)
+    monkeypatch.setattr(_knowledge_change, "knowledge_not_admitted", admitted)
     monkeypatch.setattr(resource_access, "effective_bounds", bounds)
     token = resource_access._active.set(SimpleNamespace(binding=object(), policy=object()))
     try:
-        create = await knowledge_flagging._writes_refused(WINDOW, "create", labels)
-        modify = await knowledge_flagging._writes_refused(WINDOW, "modify", labels)
+        create = await _knowledge_change.writes_refused(WINDOW, "create", labels, nothing="No")
+        modify = await _knowledge_change.writes_refused(WINDOW, "modify", labels, nothing="No")
     finally:
         resource_access._active.reset(token)
     assert (None if create is None else (create.structured or {}).get("error")) == flags
@@ -1040,18 +762,13 @@ async def test_a_confirmation_in_the_applications_inbox_holds_for_a_tool_with_it
     # A person answered a check's flag in the application's inbox.
     flag = await raise_knowledge_flag(inbox, WINDOW, "catalog_changed", "Catalog changed")
     await inbox.acknowledge_notice(flag.notice.key, flag.notice.occurrence, by="reviewer")
-    tool = FlagKnowledgeTool(flags=own, allow_archive=True)
     session = _KnowledgeSessionReads(_Events([_lookup(WINDOW)]), "s", "flag_knowledge")
     with (
         _knowledge_session_scope(session),
         knowledge_checks_scope(KnowledgeChecks(), notices=inbox),
     ):
-        result = await tool.run(_ctx(store), _flag(archive=True)[1])
+        result = await FlagKnowledgeTool(flags=own).run(_ctx(store), _flag()[1])
     assert (result.structured or {}).get("person_confirmed") is True
-    assert (result.structured or {}).get("archived") is False
-    assert (
-        await store.get_entry(WINDOW.entry_id, access_scope=SCOPE)
-    ).status is KnowledgeStatus.ACTIVE
 
 
 async def test_a_mark_that_cannot_be_acknowledged_is_resolved_and_never_shown() -> None:

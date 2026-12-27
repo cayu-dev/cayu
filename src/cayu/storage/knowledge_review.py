@@ -43,6 +43,7 @@ from cayu.knowledge.corrections import (
     KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION,
     kept_revision,
     knowledge_correction_target,
+    proposes_retirement,
     require_publishable,
 )
 from cayu.knowledge.maintenance_contracts import (
@@ -95,13 +96,18 @@ from cayu.storage._knowledge_rejection import (
     reject,
     verified_review_decision,
 )
+from cayu.storage._knowledge_retirement import (
+    APPLIED_REVISION_ANNOTATION,
+    KeptRetirement,
+    keep_retirement,
+    kept_retirement,
+    refuse_drop_of_kept,
+)
 
 if TYPE_CHECKING:
     from cayu.knowledge.base import KnowledgeStore
 
 _LOG = logging.getLogger(__name__)
-#: Where the archive of an applied correction records the revision it became.
-_APPLIED_REVISION = "applied_revision"
 _CORRECTED_MEANWHILE = (
     "Kept correction %s, but %s changed before the correction was applied; the change "
     "stands and the correction stays as its own entry."
@@ -159,7 +165,8 @@ def _review_forbidden_activation_identities(entry: KnowledgeEntry) -> tuple[str,
 
 @dataclass(frozen=True)
 class KnowledgeCorrectionKept:
-    """A kept correction: the revision it became of the entry it corrects, the reason the
+    """A kept correction: the revision it became of the entry it corrects (the archived one,
+    when it proposed to retire the entry), the reason the
     keep recorded, and whether this keep repeated an earlier one; with the proposal, the
     keep's operation id, the reviewer, the decision's annotations and when it was kept."""
 
@@ -171,6 +178,22 @@ class KnowledgeCorrectionKept:
     reviewer_identity: str
     annotations: dict[str, object]
     kept_at: datetime
+
+
+def _correction_kept(
+    proposal: KnowledgeEntry, retirement: KeptRetirement, *, replayed: bool = False
+) -> KnowledgeCorrectionKept:
+    reason = retirement.annotations.get("reason")
+    return KnowledgeCorrectionKept(
+        entry=retirement.entry,
+        reason=reason if type(reason) is str else None,
+        replayed=replayed,
+        proposal_id=proposal.id,
+        operation_id=retirement.operation_id,
+        reviewer_identity=retirement.reviewer_identity,
+        annotations=retirement.annotations,
+        kept_at=retirement.entry.updated_at,
+    )
 
 
 @dataclass(frozen=True)
@@ -597,7 +620,8 @@ class KnowledgeReviewWorkflow:
         Once kept, its text and basis are published as the entry's next revision in the
         reviewer's name, which settles the flag, and the proposal is archived as applied.
         A retry under the same ``operation_id`` finishes what an interrupted keep left
-        undone. Whoever may keep it must be allowed to edit that entry.
+        undone. Whoever may keep it must be allowed to edit that entry. A proposed
+        retirement is refused: it never becomes an entry of its own, so :meth:`keep` it.
         """
 
         from cayu.knowledge.governance import reviewed_approval_authority
@@ -643,6 +667,11 @@ class KnowledgeReviewWorkflow:
         entry = await self._require_pending_entry(
             clean_entry_id, expected_revision=expected_revision
         )
+        if proposes_retirement(entry):
+            raise ValueError(
+                f"Knowledge entry {entry.id!r} proposes to retire a kept entry, so it can't be "
+                "approved as knowledge of its own; keep it (`keep`) to archive that entry."
+            )
         await self._require_correctable(
             entry, operation_id, reviewer_identity, reviewer_version, annotations
         )
@@ -805,7 +834,7 @@ class KnowledgeReviewWorkflow:
             reason=f"Applied to {ref.entry_id} as revision {ref.revision + 1}.",
             annotations={
                 KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION: ref.entry_id,
-                _APPLIED_REVISION: ref.revision + 1,
+                APPLIED_REVISION_ANNOTATION: ref.revision + 1,
             },
         )
 
@@ -828,16 +857,38 @@ class KnowledgeReviewWorkflow:
         same keep again (same ``operation_id`` and reviewer) answers the same, read from
         that revision; a keep of a correction someone else kept is refused
         (``ValueError``), naming the revision it became.
+
+        A proposed retirement archives the entry it names, with the reason it was proposed
+        for, and answers with that archived revision. The proposal never becomes active:
+        when the entry changed first the keep is refused (``ValueError``) and the proposal
+        can only be dropped, and a keep that stopped after the entry was archived is
+        finished by the next decision on the proposal.
         """
 
         kept = await self.kept_correction(entry_id)
         if kept is not None:
             if kept.operation_id != operation_id or kept.reviewer_identity != reviewer_identity:
+                became = (
+                    f"it retired {kept.entry.id!r}"
+                    if kept.entry.status is KnowledgeStatus.ARCHIVED
+                    else f"it is revision {kept.entry.revision} of {kept.entry.id!r}"
+                )
                 raise ValueError(
-                    f"Knowledge entry {kept.proposal_id!r} was already kept: it is revision "
-                    f"{kept.entry.revision} of {kept.entry.id!r}."
+                    f"Knowledge entry {kept.proposal_id!r} was already kept: {became}."
                 )
             return replace(kept, replayed=True)
+        proposal = await self.get_review_entry(entry_id)
+        if proposal is not None and proposes_retirement(proposal):
+            retirement, replayed = await keep_retirement(
+                self,
+                proposal,
+                operation_id=operation_id,
+                reviewer_identity=reviewer_identity,
+                reviewer_version=reviewer_version,
+                annotations=annotations,
+                expected_revision=expected_revision,
+            )
+            return _correction_kept(proposal, retirement, replayed=replayed)
         approval = await self.approve(
             entry_id,
             operation_id=operation_id,
@@ -859,7 +910,8 @@ class KnowledgeReviewWorkflow:
         """How a proposed correction was kept, once it was applied: read from the revision
         it became, which records the keep. The proposal itself (archived as applied) is read
         only for where it was applied, through the review read. ``None`` for anything else:
-        a proposal that waits, was dropped, or is being applied."""
+        a proposal that waits, was dropped, or is being applied. A retirement is read from
+        the revision it archived."""
 
         proposal = await self.get_review_entry(require_clean_nonblank(entry_id, "entry_id"))
         if (
@@ -868,20 +920,23 @@ class KnowledgeReviewWorkflow:
             or knowledge_correction_target(proposal) is None
         ):
             return None
+        if proposes_retirement(proposal):
+            retirement = await kept_retirement(self, proposal)
+            return None if retirement is None else _correction_kept(proposal, retirement)
         archive = proposal.metadata.get(ARCHIVE_METADATA_KEY)
         recorded = archive.get("annotations") if isinstance(archive, dict) else None
         if not isinstance(recorded, dict):
             return None
         corrected_id = recorded.get(KNOWLEDGE_CORRECTION_APPLIED_ANNOTATION)
-        revision = recorded.get(_APPLIED_REVISION)
+        revision = recorded.get(APPLIED_REVISION_ANNOTATION)
         if type(corrected_id) is not str or type(revision) is not int:
             return None
         entry = await self.get_review_entry(corrected_id, revision=revision)
         edit = None if entry is None else entry.metadata.get(KNOWLEDGE_EDIT_METADATA_KEY)
         keep = edit.get("correction") if isinstance(edit, dict) else None
+        reviewer = edit.get("edited_by") if isinstance(edit, dict) else None
         if entry is None or not isinstance(keep, dict) or keep.get("entry_id") != proposal.id:
             return None
-        assert isinstance(edit, dict)
         noted = keep.get("annotations")
         noted = dict(noted) if isinstance(noted, dict) else {}
         reason = noted.get("reason")
@@ -891,7 +946,7 @@ class KnowledgeReviewWorkflow:
             replayed=False,
             proposal_id=proposal.id,
             operation_id=str(keep.get("operation_id")),
-            reviewer_identity=str(edit.get("edited_by")),
+            reviewer_identity=str(reviewer),
             annotations=noted,
             kept_at=entry.updated_at,
         )
@@ -974,7 +1029,8 @@ class KnowledgeReviewWorkflow:
         did. The archived successor keeps the entry's content, chunks and evidence, and
         records the reviewer, the reason and the annotations, authenticated by the
         publication receipt ``operation_id`` names. Repeating the same decision under the
-        same ``operation_id`` replays it; a different decision under it conflicts.
+        same ``operation_id`` replays it; a different decision under it conflicts. A proposed
+        retirement whose entry a keep retired already is refused (``ValueError``).
         """
         decision = KnowledgeRejectionDecision(
             reviewer_identity=reviewer_identity,
@@ -982,7 +1038,15 @@ class KnowledgeReviewWorkflow:
             reason=reason,
             annotations={} if annotations is None else annotations,
         )
-        return await reject(self, entry_id, expected_revision, operation_id, decision)
+        proposal = await self.get_review_entry(entry_id)
+        if proposal is None or not proposes_retirement(proposal):
+            return await reject(self, entry_id, expected_revision, operation_id, decision)
+        await refuse_drop_of_kept(self, proposal)
+        dropped = await reject(self, entry_id, expected_revision, operation_id, decision)
+        # No store writes the entry and the proposal in one transaction, so a keep can have
+        # retired the entry since it was read: then this drop turned nothing down.
+        await refuse_drop_of_kept(self, proposal)
+        return dropped
 
     async def load_review_rejection(
         self,
@@ -1084,6 +1148,11 @@ class KnowledgeReviewWorkflow:
                 actual_revision=entry.revision,
             )
         return entry
+
+    def _may_not_keep(self, entry: KnowledgeEntry) -> tuple[str, ...]:
+        """Who proposed ``entry``, and so can't be the one who keeps it."""
+
+        return _review_forbidden_activation_identities(entry)
 
     def _require_entry_in_scope(self, entry: KnowledgeEntry) -> None:
         if self.namespace is not None and entry.namespace != self.namespace:

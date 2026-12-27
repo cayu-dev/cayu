@@ -904,7 +904,10 @@ def _review_rows(metadata: object) -> list[dict[str, Any]]:
 def _correction_rows(metadata: object) -> list[dict[str, Any]]:
     """What a correction a knowledge check proposed corrects, and the check's evidence."""
 
-    from cayu.knowledge.corrections import KNOWLEDGE_CORRECTION_METADATA_KEY
+    from cayu.knowledge.corrections import (
+        KNOWLEDGE_CORRECTION_METADATA_KEY,
+        KNOWLEDGE_RETIREMENT,
+    )
 
     if not isinstance(metadata, dict):
         return []
@@ -921,7 +924,7 @@ def _correction_rows(metadata: object) -> list[dict[str, Any]]:
         {"field": name, "value": value}
         for name, value in (
             (
-                "corrects",
+                "retires" if recorded.get("change") == KNOWLEDGE_RETIREMENT else "corrects",
                 f"{_display(recorded.get('entry_id'))} revision {_display(recorded.get('revision'))}",
             ),
             ("correction_reason", _display(recorded.get("reason"))),

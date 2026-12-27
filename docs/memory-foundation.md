@@ -742,7 +742,8 @@ cited. Text that is already known as a live entry keeps its evidence as it is, a
 says `evidence_recorded: false`. When a contradicting source is among what wasn't recorded, the
 answer warns that the entry stands as if nobody had contradicted it, names the source's place
 in the call (`contradiction_not_recorded` lists them), and says what the model can do:
-`flag_knowledge` for a kept entry, if the agent has it, or telling the user. With evidence or a confidence of its own, a pending entry
+`revise_knowledge`, `retire_knowledge` or `flag_knowledge` for a kept entry, whichever the
+agent has, or telling the user. With evidence or a confidence of its own, a pending entry
 isn't given a new basis by repeating it either, since that revision would drop them.
 
 With `evidence_confidence` in its `RememberKnowledgePolicy` the tool also takes a `confidence`
@@ -1612,8 +1613,8 @@ history, no confirmation of its own yet, and the editor recorded.
   revision, as it did on the first.
 - Who confirmed the old revision isn't carried over by any edit, one of the date included:
   the new revision isn't one a person confirmed. An application that lets the model change or
-  archive entries directly (`FlagKnowledgeTool` with `correct_directly=True` or
-  `allow_archive=True`) should have a person confirm the new revision to protect it again.
+  archive entries directly (`ReviseKnowledgeTool` or `RetireKnowledgeTool` with an
+  `activation_policy`) should have a person confirm the new revision to protect it again.
 
 No agent tool changes the date of a kept entry: a correction the model gives has no date.
 
@@ -2093,7 +2094,8 @@ rule lets decide the proposal but not see the entry it corrects is refused, on t
 route and in the inbox alike, also when repeating a keep. A retry of the keep with the
 same operation id finishes what an interrupted keep left undone. The keep route (and so
 `cayu knowledge keep`) answers with the entry it corrected, at the revision the correction
-became, naming the proposal in `kept_correction`: a caller whose scope admits no archived
+became (`archived`, when the proposal asked to retire the entry), naming the proposal in
+`kept_correction`: a caller whose scope admits no archived
 entries can read that, while the applied proposal is archived. Repeating the keep with the
 same operation id answers the same; a keep of a correction someone else kept is refused
 (409), naming the revision it became. The inbox answers a kept correction as settled
@@ -3443,7 +3445,8 @@ implement `read_store_identity`), or was recorded before lookups named their sto
 A session's lookups name everything it was shown only if every tool that read the store
 recorded what it showed. A tool that does takes the store with
 `ctx.reported_knowledge_store()`, as Cayu's knowledge tools do (`remember_knowledge` and
-`flag_knowledge` read kept revisions only to write and show none of their text). When a
+`flag_knowledge`, `revise_knowledge` and `retire_knowledge` read kept revisions only to
+write and show none of their text). When a
 tool takes `ctx.knowledge_store` during a call, the runtime records one more
 `knowledge.lookup` for that call as the tool's body ends, returning or raising, with
 `unreported: true` and the
@@ -3499,9 +3502,7 @@ personal details out of the reason. The tool then:
   `create` rules don't both match the entry's labels, in what the work was admitted with
   and in what its policy grants now, as the store checks a write (it says so apart from a
   binding whose access can't be confirmed). So a member who reads shared knowledge but
-  writes only their own can't flag the shared entries. Correcting or archiving the entry
-  itself needs `modify` on its labels as well; without it the correction is only proposed
-  and the archive is refused;
+  writes only their own can't flag the shared entries;
 - raises a [flag](#knowledge-flags) on the revision for the reason code `reported_wrong`
   (`FlagKnowledgeTool(reason=...)` names another; a reason a registered check owns is
   refused). The flag is the agent's report, which the tool can't verify, and reads as one:
@@ -3538,51 +3539,82 @@ personal details out of the reason. The tool then:
   reason is redacted. A flag of this tool's reason is not a check's, so the revision is
   marked but not withheld, and the model doesn't read the proposal in its place.
 
-Direct changes are the application's to grant, both off by default, and neither ever
-changes a revision a person confirmed: one with any acknowledged flag, or whose latest
-confirmation was a person's. Acknowledgements are read in the tool's own notice store and
-the application's. A store keeps one confirmation per revision, which a check's later
-confirmation replaces, and an acknowledged flag can be opened again later (more rejected
-work, a check), so every `cayu knowledge confirm` also leaves a `person_confirmed` flag on
-the revision (`_flag_settlement`): raised in the notice store
-and acknowledged at once in the person's name, or resolved if it can't be acknowledged,
-so it isn't left open (the confirmation stands either way, but then isn't kept past a
-check's). It asks no one anything: knowledge shown to the model, the human-attention
-handoff and the flag views (`cayu knowledge flags list|show|summary`) all leave it out,
-even if one were ever left open. Then a
-correction is only proposed and an archive is refused, and the model is told why. The
-model can still flag a person-confirmed revision, since a user's report is new information
-the person didn't have: the flag marks it "May be out of date" and asks a person to look
-again, but the model never changes or archives it. Whether
-a person confirmed the revision is read again just before the write; a confirmation that
-lands between that read and the write still loses, as a person's edit racing any other
-writer does, and the flag on the old revision tells them what happened.
+The tool never changes the entry itself; [the next section](#letting-the-model-revise-or-retire-kept-knowledge)
+has the tools that can. The same call again raises one flag and writes one proposal: an open
+flag is left as it was first raised, and a proposal that exists for the revision (waiting,
+kept or dropped) is not written again. A call on a revision that was replaced or archived is
+refused, so the model reads the entry again. The model can flag a revision a person
+confirmed, since a user's report is new information the person didn't have: the flag marks it
+"May be out of date" and asks a person to look again. The tool's arguments are kept out of
+terminal audit projections, as `remember_knowledge`'s text is.
 
-- `FlagKnowledgeTool(correct_directly=True, governance=..., activation_policy=...)` asks
-  the rule whether the model's replacement may be kept without review. The rule is shown
-  the corrected revision as a replacement a model wrote (`created_by_type` `model`,
-  `created_by` the agent's name, `KnowledgeActivationSource.MODEL_TOOL`, with the revision
-  it replaces as `expected_revision`), not as the revision's own author. Write the rule for
-  that question: a rule written for new notes, such as one that keeps whatever a trusted
-  author wrote, may not be the one you want deciding rewrites of kept entries, and one that
-  keeps whatever a model writes lets the model rewrite any entry it was shown. When the
-  rule activates, the correction is published at once as the entry's next revision, as a
-  check's direct correction is, recorded as `applied_by: model`; when it rejects, only the
-  flag stands; when it routes to review, the correction is proposed. `governance` and
-  `activation_policy` without `correct_directly=True` are refused, so the rule given to
-  `remember_knowledge` grants nothing here by being passed along.
-- `FlagKnowledgeTool(allow_archive=True)` adds an `archive` argument: the entry is then
-  archived as `cayu knowledge archive` does it, in the agent's name, with the reason and
-  the session recorded on the archived revision.
+## Letting the model revise or retire kept knowledge
 
-After a direct correction or archive the tool resolves its own flag: the change settled
-it, so it stays only as the record of why and asks no one anything more. The same call again raises one flag and writes one proposal: an open flag is
-left as it was first raised, a proposal that exists for the revision (waiting, kept or
-dropped) is not written again, and a call repeated after its own correction was published
-(the entry now says exactly what it asked) or after its own archive says so and changes
-nothing. Any other call on a revision that was replaced or archived is refused, so the
-model reads the entry again. The tool's arguments are kept out of terminal audit
-projections, as `remember_knowledge`'s text is.
+`ReviseKnowledgeTool` (`revise_knowledge`) replaces the text of a kept entry with a better
+one, and `RetireKnowledgeTool` (`retire_knowledge`) takes one out of use
+(`cayu.tools.knowledge_changes`). Both are off unless the application registers them, and take
+the same `RememberKnowledgePolicy` as `remember_knowledge`:
+
+```python
+from cayu.tools import RememberKnowledgePolicy, RememberKnowledgeTool, RetireKnowledgeTool, ReviseKnowledgeTool
+
+policy = RememberKnowledgePolicy(default_namespace="support")
+tools = [
+    SearchKnowledgeTool(),
+    ReadKnowledgeTool(),
+    RememberKnowledgeTool(policy=policy),
+    ReviseKnowledgeTool(policy=policy),
+    RetireKnowledgeTool(policy=policy),
+]
+```
+
+The model gives the `entry_id` and `revision` it was shown and a `reason` (at most 500
+characters, kept redacted on the change). A revision also takes the whole new `text` and
+optionally a `title` and a `basis`; without a `basis` it keeps the entry's sources, to be
+checked again. The entry keeps its id, kind, labels and dates.
+
+| Found | What happens |
+| --- | --- |
+| The policy asks for review, which is the default | One pending proposal; the entry stays as it is and in use |
+| The policy's rule activates the change | The next revision, or an archive, with the reason, the session and the decision |
+| The rule rejects it | Nothing is written |
+| The same call again | The same answer, nothing more written |
+| Another text for a revision that has a proposal, or one a person dropped | Nothing is written; the model is told |
+| The entry moved on | Refused: the model reads it again |
+| A person confirmed the revision | A proposal, whatever the rule would say |
+
+A proposal waits with the others: `cayu knowledge list --status pending`, the inbox (which
+shows what is asked and why above the text) and `cayu knowledge show`. Keeping a revision
+publishes it as the entry's next revision; keeping a retirement archives the entry, as `cayu
+knowledge archive` does, with the model's reason, in the reviewer's name. A proposed
+retirement never becomes active itself: the entry is archived first, then the proposal. When
+the entry changes while a proposal waits, a keep is refused and the proposal can only be
+dropped. A keep that stops after the entry was archived leaves the proposal waiting; the next
+keep or drop of it ends it as kept, in the name of whoever kept it. A direct change resolves
+the open flags on the replaced revision; after a keep, a flag pass does.
+
+Which entries the model may change comes from the policy too: those in its
+`default_namespace`, with its `require_labels`, of an allowed kind. `copy_session_labels`
+doesn't narrow it, so a session can revise what another one wrote. Like a flag, a change needs a
+revision this session was recently shown, and `create` on the entry's labels under a resource
+binding; making it directly needs `modify` as well, and is proposed without it.
+`refuse_similar` and `pending_caps` are about new notes and don't apply here.
+
+With `policy_automatic` or `autonomous` governance the `activation_policy` is asked. For a
+revision it sees the entry as it would become (`created_by_type` `model`, `created_by` the
+agent's name, with the reason in its edit record) and the revision it replaces as
+`expected_revision`. For a retirement it sees the entry as it stands, with its own author,
+confidence and evidence, and `candidate_retirement` is set: the `reason`, the agent
+(`requested_by`) and the `session_id`. A rule written for new
+notes may not be the one you want deciding these: one that keeps whatever a model writes lets
+the model rewrite or retire any entry the policy covers. Give these tools a policy with
+`reviewed` governance to have a person decide changes while new notes are kept without one.
+
+Whether a person confirmed the revision is asked before the rule and again just before the
+write. An acknowledged flag counts, in the application's notice store, and so does a
+confirmation; `cayu knowledge confirm` leaves a mark that a check's later confirmation doesn't
+replace. A confirmation that lands between that last read and the write still loses, as a
+person's edit racing any other writer does.
 
 ## Bounded maintenance planning and independent evaluation
 

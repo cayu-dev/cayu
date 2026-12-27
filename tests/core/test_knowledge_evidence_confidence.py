@@ -410,7 +410,7 @@ async def test_a_contradiction_that_is_not_recorded_is_said_loudly() -> None:
     )
     kept = await _remember(store, _tool(), contradicting=[other])
     assert f"speaks against {pending.id} at revision 2" in kept.content
-    assert "`flag_knowledge`, read" in kept.content
+    assert "`flag_knowledge` if you aren't sure" in kept.content
 
 
 async def test_a_contradiction_is_not_lost_when_another_session_stores_the_note_first() -> None:

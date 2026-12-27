@@ -149,6 +149,17 @@ def _evidence_an_activation_binds(evidence: Iterable[KnowledgeEvidence]) -> list
     return [item for item in evidence if item.role is not KnowledgeEvidenceRole.CONTRADICTING]
 
 
+class KnowledgeRetirementAsked(BaseModel):
+    """A model's request to take a kept entry out of use: why, in its words, the agent that
+    asks and its session."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    reason: str
+    requested_by: str | None = None
+    session_id: str | None = None
+
+
 class KnowledgeActivationRequest(BaseModel):
     """Copied bounded material presented to one application activation policy.
 
@@ -188,6 +199,11 @@ class KnowledgeActivationRequest(BaseModel):
     candidate_contradicting: tuple[KnowledgeEvidence, ...] | None = Field(
         default=None, exclude=True
     )
+    #: Set when a model asks to retire a kept entry instead of writing one, for the policy
+    #: that is asked: ``candidate_entry`` is then that entry as it stands, with its own
+    #: author, confidence and evidence, and this is who asks and why. Kept nowhere with the
+    #: request either, and ``None`` when read back.
+    candidate_retirement: KnowledgeRetirementAsked | None = Field(default=None, exclude=True)
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -652,6 +668,7 @@ def copy_knowledge_activation_request(
             **request.model_dump(mode="python"),
             "candidate_validity": request.candidate_validity,
             "candidate_contradicting": request.candidate_contradicting,
+            "candidate_retirement": request.candidate_retirement,
         }
     )
 
@@ -725,6 +742,7 @@ def prepare_knowledge_activation_request(
     evaluator_result: dict[str, Any] | None = None,
     evaluator_decision_sha256: str | None = None,
     forbidden_authority_identities: tuple[str, ...] = (),
+    retirement: KnowledgeRetirementAsked | None = None,
 ) -> KnowledgeActivationRequest:
     """Copy the exact bounded candidate material presented to activation policy."""
 
@@ -761,6 +779,7 @@ def prepare_knowledge_activation_request(
         candidate_contradicting=tuple(
             item for item in copied_evidence if item.role is KnowledgeEvidenceRole.CONTRADICTING
         ),
+        candidate_retirement=retirement,
     )
 
 

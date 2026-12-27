@@ -49,6 +49,21 @@ def _validate_revision_successor(
         raise ValueError("Knowledge revision must preserve the logical creation time.")
     if successor.updated_at < current.updated_at:
         raise ValueError("Knowledge revision `updated_at` cannot move backwards.")
+    if successor.status is KnowledgeStatus.ACTIVE:
+        _refuse_active_retirement(successor)
+
+
+def _refuse_active_retirement(entry: KnowledgeEntry) -> None:
+    """Refuse making ``entry`` active when it proposes to retire a kept entry: its text is
+    that entry's own, so it would keep in use what was to go."""
+
+    from cayu.knowledge.corrections import proposes_retirement
+
+    if proposes_retirement(entry):
+        raise ValueError(
+            f"Knowledge entry {entry.id!r} proposes to retire a kept entry, so it can't become "
+            "active; keep the proposal (`KnowledgeReviewWorkflow.keep`) to archive that entry."
+        )
 
 
 def _copy_evidence_for_revision(

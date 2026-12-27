@@ -93,7 +93,12 @@ def run_drop_duplicates(args: argparse.Namespace) -> int:
                     print(
                         terminal_safe(
                             f"{decision['decision']} {decision['entry_id']} "
-                            f"(revision {decision['revision']})"
+                            f"(revision {decision['revision']}"
+                            + (
+                                f" of {decision['changed_entry_id']})"
+                                if "changed_entry_id" in decision
+                                else ")"
+                            )
                         )
                     )
             return 0
@@ -147,18 +152,16 @@ def _require_kept(api: CayuApi, entry_id: str) -> None:
 def _decide(
     api: CayuApi, entry_id: str, action: str, *, operation_id: str, body: dict[str, Any]
 ) -> dict[str, Any]:
+    from cayu.cli._control_plane_actions import answers_review
+
     result = api.mutate(
         f"/knowledge/{quote(entry_id, safe='')}/{action}",
         body,
         resource="knowledge",
         operation_id=operation_id,
     )
-    expected = "active" if action == "approve" else "archived"
-    if (
-        not isinstance(result, dict)
-        or result.get("entry_id") != entry_id
-        or result.get("status") != expected
-        or type(result.get("revision")) is not int
+    if not isinstance(result, dict) or not answers_review(
+        result, entry_id, keep=action == "approve"
     ):
         raise CayuApiError("outcome_unknown", "The decision returned an invalid receipt.")
     return _redact_sensitive(
@@ -168,6 +171,8 @@ def _decide(
             "revision": result["revision"],
             "reason": result.get("reason"),
             "operation_id": operation_id,
+            # A kept correction changed another entry, whose revision this is.
+            **({} if result["entry_id"] == entry_id else {"changed_entry_id": result["entry_id"]}),
         }
     )
 

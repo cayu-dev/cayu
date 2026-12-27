@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from cayu.knowledge._revision_rules import REJECTION_METADATA_KEY
+from cayu.knowledge.corrections import KNOWLEDGE_CORRECTION_METADATA_KEY, KNOWLEDGE_RETIREMENT
 from cayu.knowledge.note_rules import _NoteCheck
 from cayu.knowledge.scopes import KnowledgeAccessScope
 
@@ -40,6 +41,17 @@ def rejected_sql(*, postgres: bool) -> str:
               AND published.entry_updated_at = e.updated_at
         )
     )"""
+
+
+def _retirement_sql(*, postgres: bool) -> str:
+    """Whether entry ``e`` proposes to retire a kept entry (``proposes_retirement``)."""
+
+    change = (
+        f"e.metadata -> '{KNOWLEDGE_CORRECTION_METADATA_KEY}' ->> 'change'"
+        if postgres
+        else f"""json_extract(e.metadata_json, '$."{KNOWLEDGE_CORRECTION_METADATA_KEY}".change')"""
+    )
+    return f"COALESCE({change}, '') = '{KNOWLEDGE_RETIREMENT}'"
 
 
 def note_check_sql(
@@ -104,7 +116,12 @@ def note_check_sql(
     own_sql, own = ("", []) if check.own_entry else (f"AND e.id <> {placeholder}", [check.note.id])
     rejected = ""
     if check.rejected:
-        rejected = f"AND (e.status <> 'archived' OR {rejected_sql(postgres=postgres)})"
+        # A dropped retirement holds the text of the entry it left in use, so nobody turned
+        # that text down.
+        turned_down = (
+            f"{rejected_sql(postgres=postgres)} AND NOT {_retirement_sql(postgres=postgres)}"
+        )
+        rejected = f"AND (e.status <> 'archived' OR ({turned_down}))"
     from_sql = f"""
         FROM ({ids_sql}) AS candidate
         CROSS JOIN cayu_knowledge_current_entries AS e

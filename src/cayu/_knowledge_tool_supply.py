@@ -30,6 +30,7 @@ def is_knowledge_tool(tool: object) -> bool:
         RememberKnowledgeTool,
         SearchKnowledgeTool,
     )
+    from cayu.tools.knowledge_changes import RetireKnowledgeTool, ReviseKnowledgeTool
     from cayu.tools.knowledge_flagging import FlagKnowledgeTool
     from cayu.tools.knowledge_lookup import FindKnowledgeTool
 
@@ -40,6 +41,8 @@ def is_knowledge_tool(tool: object) -> bool:
         | ListKnowledgeTool
         | ReadKnowledgeTool
         | RememberKnowledgeTool
+        | RetireKnowledgeTool
+        | ReviseKnowledgeTool
         | SearchKnowledgeTool,
     )
 
