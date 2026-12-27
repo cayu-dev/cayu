@@ -530,14 +530,14 @@ def test_the_gateways_own_code_says_whether_a_request_may_have_run(keyed, arrive
     if own is not None:
         error["code"] = own
     if supplier is not None:
-        error["provider_code"] = supplier
+        error["upstream_code"] = supplier
     in_stream = arrived == "in the stream"
     answer = (lambda: sse({"error": error})) if in_stream else refused(arrived, {"error": error})
     provider = GatewayProvider(base_url="https://gateway.example/v1", api_key="fake")
     failed = asyncio.run(last_error(provider, answer, step_key="step" if keyed else None))
-    assert failed is not None and failed.error_code == (supplier or own)
+    assert failed is not None and failed.error_code == own
     ran_nothing = GATEWAY_CODES[own] and not in_stream
-    assert policy_retryable_error_code(failed) == ((supplier or own) if ran_nothing else None)
+    assert policy_retryable_error_code(failed) == (own if ran_nothing else None)
 
 
 # ---- The surfaces ---------------------------------------------------------------------

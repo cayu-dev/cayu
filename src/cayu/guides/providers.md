@@ -304,6 +304,9 @@ Through the Cayu Gateway the proof is its own code instead: `admission_stale`,
 `capacity_exhausted` or `gateway_unavailable`. A context overflow and a policy, quota or
 limit refusal are never retried this way. A named code does not make the error eligible
 for a fallback target.
+Behind the Cayu Gateway, name the Gateway's codes. They are the same for every model
+supplier, and `error_code` is always one of them: a supplier's own code, which the Gateway
+passes on as `upstream_code`, is never compared.
 Every release that reads a saved session must know the field, so roll out the release
 to all workers before you name a code.
 

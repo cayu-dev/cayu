@@ -414,15 +414,11 @@ async def test_only_the_gateways_own_code_can_have_a_stream_sent_again(api, cust
         output = CHAT_CHUNKS["tool_call"]
         before = {"nothing": [], "opening": [opening], "output": [opening, output]}[after]
         done = [chunk({"content": "Hello"}), chunk(finish="stop")]
-    for own, supplier, verdict in product(
-        OWN_CODES, (None, "provider_code", "metadata", "upstream_code"), (True, False, None)
-    ):
+    for own, supplier, verdict in product(OWN_CODES, (None, "upstream_code"), (True, False, None)):
         error = {"message": "Gateway error."}
         if own is not None:
             error["code"] = own
-        if supplier == "metadata":
-            error["metadata"] = {"provider_code": "rate_limited"}
-        elif supplier is not None:
+        if supplier is not None:
             error[supplier] = "rate_limited"
         if verdict is not None:
             error["retryable"] = verdict
@@ -452,27 +448,25 @@ async def test_only_the_gateways_own_code_can_have_a_stream_sent_again(api, cust
 @both_apis
 @pytest.mark.parametrize("step_key", ["a", None], ids=["keyed", "unkeyed"])
 @pytest.mark.parametrize("where", ["http", "stream"])
-async def test_a_suppliers_code_is_reported_and_never_allows_a_retry(api, where, step_key):
+async def test_a_suppliers_code_is_not_reported_and_never_decides_a_retry(api, where, step_key):
     """``rate_limited`` allows a retry as the Gateway's code, not as the supplier's."""
     request = ModelRequest(model=MODEL, messages=[Message.text("user", "Go")], step_key=step_key)
     for own, supplier, again in (
         ("outcome_unknown", "rate_limited", False),
         (None, "rate_limited", False),
-        # Only the Chat parser reports a supplier's code, and there it can rule a retry out.
-        ("rate_limited", "supplier_busy", api == "responses"),
+        ("rate_limited", "supplier_busy", True),
         ("rate_limited", None, True),
     ):
         error = {"message": "Gateway error."}
         error |= {} if own is None else {"code": own}
-        error |= {} if supplier is None else {"provider_code": supplier}
+        error |= {} if supplier is None else {"upstream_code": supplier}
         in_stream = {"error": error} if api == "chat_completions" else {"type": "error", **error}
         response = httpx.Response(503, json={"error": error}) if where == "http" else None
         gateway = Gateway(api, lambda api, r=response, e=in_stream: r or sse(e))
         events = [event async for event in gateway.provider.stream(request)]
         payload = events[-1].payload
         assert payload["retryable"] is again, (own, supplier)
-        if api == "chat_completions":
-            assert payload["provider_error_code"] == (supplier or own)
+        assert payload.get("provider_error_code") == own
 
 
 @pytest.mark.anyio

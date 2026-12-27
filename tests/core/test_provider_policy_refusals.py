@@ -208,11 +208,10 @@ def gateway_refusal(**fields):
         (
             gateway_refusal(
                 message=f"{SUPPLIER_REFUSAL} Upstream error: provider_error: no",
-                supplier_code="cyber_policy",
+                upstream_code="cyber_policy",
             ),
             REFUSAL,
         ),
-        (gateway_refusal(provider_code="cyber_policy"), REFUSAL),
         (
             gateway_refusal(
                 code="unsupported_request",
@@ -224,12 +223,11 @@ def gateway_refusal(**fields):
         # An outcome the Gateway doesn't know is no refusal, whatever code it carries.
         (
             gateway_refusal(
-                code="outcome_unknown", message="Unknown.", provider_code="cyber_policy"
+                code="outcome_unknown", message="Unknown.", upstream_code="cyber_policy"
             ),
             {},
         ),
         (gateway_refusal(message=f"{SUPPLIER_REFUSAL} Upstream error: invalid_api_key"), {}),
-        (gateway_refusal(upstream_code="cyber_policy", provider_code="content_filter"), {}),
         (gateway_refusal(code="unsupported_request", message="Refused: cyber_policy"), {}),
         (gateway_refusal(message="Upstream error: cyber_policy " + "x" * 600), {}),
     ],
@@ -238,11 +236,9 @@ def gateway_refusal(**fields):
         "message_reason_with_words",
         "upstream_code",
         "supplier_code_over_message",
-        "provider_code",
         "unsupported_request_with_field",
         "outcome_unknown",
         "other_supplier_code",
-        "codes_disagree",
         "refused_message_only",
         "oversized_message",
     ],
@@ -288,12 +284,12 @@ def sse(*events):
         # A supplier code on an unknown outcome is no refusal, however the chunk is shaped.
         (
             {"choices": []},
-            {"code": "outcome_unknown", "provider_code": "cyber_policy", "retryable": False},
+            {"code": "outcome_unknown", "upstream_code": "cyber_policy", "retryable": False},
             {},
         ),
         (
             {"id": "chatcmpl-1"},
-            {"code": "outcome_unknown", "provider_code": "cyber_policy", "retryable": False},
+            {"code": "outcome_unknown", "upstream_code": "cyber_policy", "retryable": False},
             {},
         ),
         ({}, {"code": ["upstream_unavailable"], "message": "unavailable"}, {}),

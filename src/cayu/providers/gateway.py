@@ -18,7 +18,6 @@ from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar
 from urllib.parse import urlencode, urlsplit
-from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -35,6 +34,7 @@ from cayu.providers._http import (
     MAX_PROVIDER_ERROR_BODY_BYTES,
     _is_retryable_transport_error,
     _trusted_sse_retry_after_s,
+    optional_error_string,
     provider_request_timeout,
     response_json_object,
     retain_provider_error_metadata,
@@ -131,30 +131,13 @@ def _choices(event: Mapping[str, Any]) -> list[Mapping[str, Any]]:
 
 
 def _gateway_code(error: Any) -> str | None:
-    """The Gateway's own code in a raw error object, the only one that may allow a retry.
+    """The Gateway's own code in a raw error object, which the failure reports.
 
-    ``code`` holds one of the Gateway's fixed codes; it names a supplier's code in a field
-    of its own. A ``code`` of another type says nothing.
+    ``code`` holds one of the Gateway's fixed codes, the same for every supplier; it names a
+    supplier's code in a field of its own. A ``code`` of another type says nothing.
     """
     code = error.get("code") if isinstance(error, Mapping) else None
     return code if type(code) is str and code.strip() else None
-
-
-# The Gateway's own code of a failure built from its answer, kept apart from ``error_code``,
-# which reports the supplier's code when the answer names one. None: the answer had none.
-_GATEWAY_CODES: WeakKeyDictionary[ModelProviderError, str | None] = WeakKeyDictionary()
-
-
-def _names_supplier_code(error: Any) -> bool:
-    if not isinstance(error, Mapping):
-        return False
-    metadata = error.get("metadata")
-    nested = metadata if isinstance(metadata, Mapping) else {}
-    return any(
-        source.get(field) is not None
-        for source in (error, nested)
-        for field in _SUPPLIER_CODE_FIELDS
-    )
 
 
 def _apply_gateway_verdict(failure: ModelProviderError, error: Any, should_retry: str) -> None:
@@ -164,11 +147,13 @@ def _apply_gateway_verdict(failure: ModelProviderError, error: Any, should_retry
     Gateway's own code the verdict replaces what the generic tables guessed, and None
     leaves that code to decide. An error that names only a supplier's code is final. One
     with neither keeps its ordinary verdict unless ``x-should-retry`` gives one.
-    ``error_code`` stays as the parser reported it.
+    ``error_code`` is the Gateway's own code, never one that the generic parser took from
+    another field.
     """
+    failure.error_code = optional_error_string(_gateway_code(error))
     if _gateway_code(error) is not None:
         failure.retryable = server_retry_verdict(should_retry, error.get("retryable"))
-    elif failure.error_code is not None or _names_supplier_code(error):
+    elif isinstance(error, Mapping) and error.get(_SUPPLIER_CODE_FIELD) is not None:
         failure.retryable = False
     elif (verdict := server_retry_verdict(should_retry, None)) is not None:
         failure.retryable = verdict
@@ -177,8 +162,8 @@ def _apply_gateway_verdict(failure: ModelProviderError, error: Any, should_retry
 # Gateway codes for a request its model supplier refused before running it, so nothing
 # ran: the supplier's code, when it is a policy refusal's, says why.
 _SUPPLIER_REFUSAL_CODES = frozenset({"upstream_unavailable", "unsupported_request"})
-# Where the error object can name the supplier's own code beside the Gateway's.
-_SUPPLIER_CODE_FIELDS = ("upstream_code", "supplier_code", "provider_code")
+# Where the error object names the supplier's own code beside the Gateway's.
+_SUPPLIER_CODE_FIELD = "upstream_code"
 # The Gateway's message is its code's fixed text, then the supplier's reason as
 # ``Upstream error: <code>`` or ``Upstream error: <code>: <words>``.
 _SUPPLIER_REASON = " Upstream error: "
@@ -198,9 +183,8 @@ def _gateway_policy_refusal(error: Any) -> dict[str, str]:
         or error["code"] not in _SUPPLIER_REFUSAL_CODES
     ):
         return {}
-    named = {value for field in _SUPPLIER_CODE_FIELDS if type(value := error.get(field)) is str}
-    if named:
-        return policy_refusal(named.pop()) if len(named) == 1 else {}
+    if type(named := error.get(_SUPPLIER_CODE_FIELD)) is str:
+        return policy_refusal(named)
     message = error.get("message")
     if (
         error.get("code") != "upstream_unavailable"
@@ -226,7 +210,6 @@ def _apply_gateway_answer(failure: ModelProviderError, response: httpx.Response)
     """Apply the Gateway's verdict and refusal rule to a failure built from its HTTP answer."""
     decoded = response_json_object(response)
     error = decoded.get("error") if decoded is not None else None
-    _GATEWAY_CODES[failure] = _gateway_code(error)
     _apply_gateway_verdict(failure, error, should_retry_header(response))
     _apply_gateway_refusal(failure, error)
     # Only the Gateway's own code says whether the request may have run.
@@ -316,9 +299,8 @@ class GatewayStream:
     open a response, which carry no output, still says what happened to the request, as
     the Gateway means it to.
 
-    ``code`` is the Gateway's own code of the error that ended the stream, which decides
-    whether the request may be sent again. A transport that builds its own error for a
-    failed HTTP answer reports only an ``error_code``, so that one stands for it.
+    ``code`` is the code of the error that ended the stream, which decides whether the
+    request may be sent again.
     """
 
     def __init__(self, transport: Any) -> None:
@@ -338,7 +320,7 @@ class GatewayStream:
                 async for event in classified:
                     yield event
         except ModelProviderError as failure:
-            self.code = _GATEWAY_CODES.get(failure, failure.error_code)
+            self.code = failure.error_code
             raise
 
     async def _classified(
@@ -360,7 +342,6 @@ class GatewayStream:
                 # in place of the generic ones.
                 failure, error = self._failure(event)
                 if isinstance(failure, ModelProviderError):
-                    _GATEWAY_CODES[failure] = _gateway_code(error)
                     if _gateway_code(error) is not None:
                         self.started = output
                     if not isinstance(failure, ModelContextOverflowError):
@@ -1062,12 +1043,11 @@ def _gateway_error_event(
     (from ``x-should-retry`` for an error response, or the error's ``retryable``), and
     is absent when a Gateway code came without one.
 
-    ``code`` is the Gateway's own code. The event's ``provider_error_code`` may be the
-    supplier's: it never allows a retry, but without a verdict it can rule one out.
+    ``code`` is the Gateway's own code, and never a supplier's.
     """
     payload = dict(event.payload)
     verdict = payload.get("retryable")
-    ran_nothing = {code, payload.get("provider_error_code")} <= _RETRYABLE_GATEWAY_CODES
+    ran_nothing = code in _RETRYABLE_GATEWAY_CODES
     if started:
         # The answer began, so the Gateway admitted and ran the request.
         retryable = False

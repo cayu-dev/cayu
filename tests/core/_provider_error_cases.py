@@ -224,7 +224,7 @@ def cases():
             answer = refused(status, {"error": error}, **{"retry-after": "7"})
             yield "gateway", f"{name}, HTTP {status}", answer
     for code in ("rate_limited", "gateway_unavailable", "upstream_overloaded", "outcome_unknown"):
-        body = {"error": {"code": code, "provider_code": "supplier_busy", "message": "x"}}
+        body = {"error": {"code": code, "upstream_code": "supplier_busy", "message": "x"}}
         yield "gateway", code, refused(503, body)
 
 

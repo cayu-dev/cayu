@@ -260,8 +260,7 @@ kept, so the fields are kept even before the request's credentials are known.
   `recognized_identity`; a stream's refusal keeps no invented HTTP status.
 - **Cayu Gateway** (`cayu_gateway`) classifies a refusal only from a Gateway error
   that says the supplier ran nothing: `upstream_unavailable` or
-  `unsupported_request`. The supplier's code is read from `error.upstream_code`,
-  `error.supplier_code` or `error.provider_code` (they must agree), else, for
+  `unsupported_request`. The supplier's code is read from `error.upstream_code`, else, for
   `upstream_unavailable`, from the message's `Upstream error: <code>` reason, of
   which only the code is read. The Gateway's own code stays `provider_error_code`. A
   supplier code on any other Gateway error, `outcome_unknown` among them, is no
