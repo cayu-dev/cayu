@@ -111,6 +111,10 @@ transaction itself, with `COMMIT` or `executescript`, or it caught an error afte
 PostgreSQL keeps nothing. For a statement that may fail on PostgreSQL, use
 `with connection.transaction():` inside the block.
 
+psycopg's `Rollback`, raised in a `db.transaction()` block, undoes the block and ends it without an
+exception. Work given to `db.run` that raises it is undone too, and `db.run` raises
+`AppDatabaseError`: a result always means that the work was kept. A revision that raises it fails.
+
 Cayu tells the transaction it began from a later one by a savepoint, `cayu_app_transaction`,
 that it sets first and releases before the commit. A replacement goes unnoticed only when the
 block sets a savepoint of that name itself. On PostgreSQL the savepoint adds no round trip, but a

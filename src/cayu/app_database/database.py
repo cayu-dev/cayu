@@ -120,7 +120,8 @@ class AppDatabase:
 
         A thread can't be stopped, so a cancelled caller waits for the transaction to end. A
         note on its ``CancelledError`` then tells a person whether it committed; code that
-        needs to know reads the database.
+        needs to know reads the database. Work that raises psycopg's ``Rollback`` is undone and
+        raises ``AppDatabaseError`` here, because a result would mean that it was kept.
         """
 
         refuse_coroutine_function(work)
@@ -130,6 +131,9 @@ class AppDatabase:
         def unit() -> _T:
             with self.transaction() as connection:
                 return work(connection)
+            # Reached only when the block was undone without an exception, as psycopg's Rollback
+            # asks. A block's caller sees that it raised it; here a result would look committed.
+            raise AppDatabaseError("The work raised psycopg.Rollback, so nothing was kept.")
 
         return await run_unit_in_thread(unit)
 

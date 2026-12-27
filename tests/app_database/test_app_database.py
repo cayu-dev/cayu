@@ -244,6 +244,43 @@ def test_cancelling_run_waits_and_notes_the_outcome(db: AppDatabase) -> None:
     assert _bodies(db) == ["x"]
 
 
+@pytest.mark.parametrize("backend", ["postgres"])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_run_never_says_that_work_was_kept_which_asked_for_a_rollback(
+    db: AppDatabase, cancelled: bool
+) -> None:
+    import psycopg
+
+    db.migrate([NOTES])
+    started, go_on = threading.Event(), threading.Event()
+
+    def work(connection: Any) -> str:
+        _add(connection, 1)
+        started.set()
+        assert go_on.wait(30)
+        raise psycopg.Rollback
+
+    async def call() -> None:
+        task = asyncio.create_task(db.run(work))
+        await asyncio.to_thread(started.wait, 30)
+        if cancelled:
+            task.cancel()
+            await asyncio.sleep(0.05)
+        go_on.set()
+        await task
+
+    if cancelled:
+        with pytest.raises(asyncio.CancelledError) as caught:
+            asyncio.run(call())
+        (note,) = caught.value.__notes__
+        assert "nothing was kept" in note
+        assert "committed" not in note
+    else:
+        with pytest.raises(AppDatabaseError, match="nothing was kept"):
+            asyncio.run(call())
+    assert _bodies(db) == []
+
+
 def test_run_takes_a_plain_function(tmp_path: Path) -> None:
     async def work(connection: Any) -> None: ...
 
